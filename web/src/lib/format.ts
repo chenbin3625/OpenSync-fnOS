@@ -1,0 +1,211 @@
+import type { TagColor } from '@douyinfe/semi-ui/lib/es/tag';
+
+export type DriverKey =
+  | 'webdav'
+  | 'quark'
+  | 'uc'
+  | 'pan123'
+  | 'onedrive'
+  | 'gdrive'
+  | 'sftp'
+  | 'smb'
+  | 's3';
+export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional';
+
+export const DRIVER_META: Record<
+  DriverKey,
+  { label: string; shortLabel: string; color: TagColor; subtitle: string }
+> = {
+  webdav: {
+    label: 'WebDAV',
+    shortLabel: 'WebDAV',
+    color: 'blue',
+    subtitle: '标准 / Nextcloud / OpenList',
+  },
+  quark: {
+    label: '夸克网盘',
+    shortLabel: '夸克',
+    color: 'orange',
+    subtitle: '扫码登录 / Cookie',
+  },
+  uc: {
+    label: 'UC 网盘',
+    shortLabel: 'UC',
+    color: 'amber',
+    subtitle: '浏览器 Cookie 接入',
+  },
+  pan123: {
+    label: '123 云盘',
+    shortLabel: '123云盘',
+    color: 'indigo',
+    subtitle: '开放平台 / 个人 Web',
+  },
+  onedrive: {
+    label: 'OneDrive',
+    shortLabel: 'OneDrive',
+    color: 'cyan',
+    subtitle: '国际版 / 世纪互联',
+  },
+  gdrive: {
+    label: 'Google Drive',
+    shortLabel: 'GDrive',
+    color: 'green',
+    subtitle: 'OAuth / rclone Token',
+  },
+  sftp: {
+    label: 'SFTP',
+    shortLabel: 'SFTP',
+    color: 'teal',
+    subtitle: 'SSH 密钥 / 密码 · 公钥固定',
+  },
+  smb: {
+    label: 'SMB',
+    shortLabel: 'SMB',
+    color: 'purple',
+    subtitle: '局域网共享 / NAS / Windows',
+  },
+  s3: {
+    label: 'S3 对象存储',
+    shortLabel: 'S3',
+    color: 'light-blue',
+    subtitle: 'AWS / R2 / MinIO / OSS',
+  },
+};
+
+export const MODE_META: Record<
+  SyncModeKey,
+  { label: string; color: TagColor; desc: string }
+> = {
+  upload_only: {
+    label: '仅上传',
+    color: 'blue',
+    desc: '本地变更单向推送至云盘',
+  },
+  download_only: {
+    label: '仅下载',
+    color: 'cyan',
+    desc: '云盘变更单向拉取至本地',
+  },
+  bidirectional: {
+    label: '双向同步',
+    color: 'green',
+    desc: '本地与云端双向同步，默认保留冲突副本并内置大量删除熔断保护',
+  },
+};
+
+export const CONFLICT_POLICY_LABELS: Record<string, string> = {
+  keep_both_rename_local: '保留两份（本地重命名副本）',
+  local_wins: '本地优先覆盖远端',
+  remote_wins: '远端优先覆盖本地',
+  skip: '跳过冲突文件',
+};
+
+export const DELETE_POLICY_LABELS: Record<string, string> = {
+  propagate: '同步传播删除',
+  trash_local: '移入本地回收站',
+  ignore_delete: '忽略删除操作',
+};
+
+export const PRESET_IGNORE_RULES = [
+  '.DS_Store',
+  '@eaDir',
+  '#recycle',
+  '*.tmp',
+  '.git',
+];
+
+export function getStatusTagMeta(status: string): { label: string; color: TagColor } {
+  switch (status) {
+    case 'ready':
+      return { label: '就绪', color: 'green' };
+    case 'idle':
+      return { label: '空闲', color: 'grey' };
+    case 'scanning':
+      return { label: '扫描中', color: 'blue' };
+    case 'diffing':
+      return { label: '比对中', color: 'indigo' };
+    case 'running':
+      return { label: '同步中', color: 'cyan' };
+    case 'paused':
+      return { label: '已暂停', color: 'amber' };
+    case 'circuit_open':
+      return { label: '熔断拦截', color: 'red' };
+    case 'auth_expired':
+      return { label: '凭据过期', color: 'orange' };
+    case 'error':
+    case 'failed':
+      return { label: '异常', color: 'red' };
+    case 'ok':
+    case 'resolved':
+    case 'completed':
+    case 'success':
+      return { label: '成功', color: 'green' };
+    case 'partial':
+      return { label: '部分完成', color: 'amber' };
+    case 'cancelled':
+    case 'canceled':
+      return { label: '已取消', color: 'grey' };
+    case 'open':
+      return { label: '待处理', color: 'orange' };
+    case 'acknowledged':
+      return { label: '已确认', color: 'blue' };
+    case 'skipped':
+      return { label: '已跳过', color: 'grey' };
+    default:
+      return { label: status || '未知', color: 'grey' };
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let value = bytes;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) {
+    return '0 B/s';
+  }
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) {
+    return '—';
+  }
+  const rounded = Math.round(sec);
+  if (rounded < 60) {
+    return `${rounded}s`;
+  }
+  const hours = Math.floor(rounded / 3600);
+  const mins = Math.floor((rounded % 3600) / 60);
+  const s = rounded % 60;
+  if (hours > 0) {
+    return `${hours}h ${mins}m`;
+  }
+  return `${mins}m ${s}s`;
+}
+
+export function formatTimestamp(ts: number): string {
+  if (!ts) {
+    return '—';
+  }
+  // Backend stores unix seconds in DB and unix ms in some fields; normalize safely.
+  const ms = ts < 1e12 ? ts * 1000 : ts;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) {
+    return '—';
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
+    d.getMinutes(),
+  )}:${pad(d.getSeconds())}`;
+}

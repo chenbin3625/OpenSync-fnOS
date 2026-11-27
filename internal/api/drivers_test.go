@@ -1,0 +1,808 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/pan123"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+)
+
+func newDriversTestServer(t *testing.T) (*Server, *store.Store, *config.Cipher, http.Handler) {
+	t.Helper()
+	dir := t.TempDir()
+	cipher, err := config.LoadOrCreateCipher(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	st, err := store.Open(context.Background(), filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("store open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	provider.RegisterQuarkOpener(NewQuarkOpener())
+	provider.RegisterPan123Opener(NewPan123Opener())
+	provider.RegisterS3Opener(NewS3Opener())
+	factory := provider.NewFactory(provider.GlobalConfigStorage(), nil, func(remoteID string, revision int64, expected, changes map[string]string) error {
+		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
+	})
+
+	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{dir}))
+	srv.SetRuntime(factory, nil)
+	t.Cleanup(func() { srv.Close() })
+
+	return srv, st, cipher, srv.Handler()
+}
+
+func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	ctx := context.Background()
+
+	// 1. /api/v1/system/info advertises all 9 drivers.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/info", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("system/info failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sysInfo struct {
+		Data struct {
+			SupportedDrivers []string `json:"supported_drivers"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &sysInfo); err != nil {
+		t.Fatalf("decode system/info: %v", err)
+	}
+	wantDrivers := map[string]bool{
+		"webdav": true, "quark": true, "uc": true, "pan123": true,
+		"onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
+	}
+	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
+		t.Fatalf("unexpected supported_drivers: %v", sysInfo.Data.SupportedDrivers)
+	}
+	for _, d := range sysInfo.Data.SupportedDrivers {
+		if !wantDrivers[d] {
+			t.Fatalf("unexpected driver %q in %v", d, sysInfo.Data.SupportedDrivers)
+		}
+	}
+
+	// 2. Create UC Pan remote -> defaults QPS=2.0 and masks cookie.
+	ucPayload := `{"name":"我的 UC 网盘","driver":"uc","proxy_url":"direct","config":{"cookie":"__pus=uc1; __puus=uc2","root_folder_id":"dir-99"}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(ucPayload)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create uc remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ucResp struct {
+		Data store.Remote `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ucResp)
+	if ucResp.Data.Driver != "uc" || ucResp.Data.RateLimitQPS != 2.0 {
+		t.Fatalf("unexpected uc remote defaults: %+v", ucResp.Data)
+	}
+	if ucResp.Data.Config["cookie"] != "********" || ucResp.Data.Config["root_folder_id"] != "dir-99" {
+		t.Fatalf("unexpected masked uc config: %+v", ucResp.Data.Config)
+	}
+
+	// 3. Create 123Pan remote -> defaults QPS=3.0 and masks all secret fields.
+	panPayload := `{"name":"我的 123 云盘","driver":"pan123","proxy_url":"direct","config":{"protocol":"open_api","client_id":"cid-1","client_secret":"sec-1","access_token":"tok-1","web_user":"13800138000","web_password":"wpass","direct_link_key":"dlkey","root_folder_id":"0"}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(panPayload)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create pan123 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var panResp struct {
+		Data store.Remote `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &panResp)
+	if panResp.Data.Driver != "pan123" || panResp.Data.RateLimitQPS != 3.0 {
+		t.Fatalf("unexpected pan123 remote defaults: %+v", panResp.Data)
+	}
+	for _, k := range []string{"client_secret", "access_token", "web_password", "direct_link_key"} {
+		if panResp.Data.Config[k] != "********" {
+			t.Fatalf("expected pan123 field %q masked, got %q", k, panResp.Data.Config[k])
+		}
+	}
+
+	// 4. Update 123Pan remote with empty / masked secrets -> MUST preserve original stored secrets.
+	updBody := `{"name":"123 云盘重命名","config":{"client_id":"cid-1","client_secret":"","access_token":"********","web_password":"","direct_link_key":""}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+panResp.Data.ID, strings.NewReader(updBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update pan123 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(ctx, cipher, panResp.Data.ID)
+	if err != nil {
+		t.Fatalf("GetRemote pan123: %v", err)
+	}
+	if stored.Name != "123 云盘重命名" ||
+		stored.Config["client_secret"] != "sec-1" ||
+		stored.Config["access_token"] != "tok-1" ||
+		stored.Config["web_password"] != "wpass" ||
+		stored.Config["direct_link_key"] != "dlkey" {
+		t.Fatalf("pan123 secrets were not preserved on update: %+v", stored.Config)
+	}
+
+	// 5. SFTP validation, masking, and secret preservation on update.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad SFTP","driver":"sftp","config":{"host":"nas.local"}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SFTP without user, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	sftpPayload := `{"name":"家庭 SFTP","driver":"sftp","proxy_url":"direct","config":{"host":"192.168.1.20","port":"2222","user":"alice","pass":"sftp-pw","key_pem":"-----BEGIN KEY-----\nABC\n-----END KEY-----","key_file_pass":"pem-pw"}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(sftpPayload)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create sftp remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sftpResp struct {
+		Data store.Remote `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sftpResp)
+	for _, k := range []string{"pass", "key_pem", "key_file_pass"} {
+		if sftpResp.Data.Config[k] != "********" {
+			t.Fatalf("expected sftp field %q masked, got %q", k, sftpResp.Data.Config[k])
+		}
+	}
+	sftpUpd := `{"name":"家庭 SFTP 2","config":{"host":"192.168.1.20","port":"2222","user":"alice","pass":"","key_pem":"********","key_file_pass":""}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(sftpUpd)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update sftp remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSFTP, err := st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil {
+		t.Fatalf("GetRemote sftp: %v", err)
+	}
+	if storedSFTP.Config["pass"] != "sftp-pw" ||
+		storedSFTP.Config["key_pem"] != "-----BEGIN KEY-----\nABC\n-----END KEY-----" ||
+		storedSFTP.Config["key_file_pass"] != "pem-pw" {
+		t.Fatalf("sftp secrets were not preserved on update: %+v", storedSFTP.Config)
+	}
+
+	// 6. SMB validation, masking, and secret preservation on update.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad SMB","driver":"smb","config":{"user":"guest"}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SMB without host, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	smbPayload := `{"name":"局域网 SMB","driver":"smb","proxy_url":"direct","config":{"host":"192.168.1.30","user":"nas","pass":"smb-pw","domain":"WORKGROUP"}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(smbPayload)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create smb remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var smbResp struct {
+		Data store.Remote `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &smbResp)
+	if smbResp.Data.Config["pass"] != "********" {
+		t.Fatalf("expected smb pass masked, got %q", smbResp.Data.Config["pass"])
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+smbResp.Data.ID, strings.NewReader(`{"config":{"host":"192.168.1.30","user":"nas","pass":""}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update smb remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSMB, err := st.GetRemote(ctx, cipher, smbResp.Data.ID)
+	if err != nil || storedSMB.Config["pass"] != "smb-pw" {
+		t.Fatalf("smb pass was not preserved on update: %+v err=%v", storedSMB.Config, err)
+	}
+
+	// 7. S3 validation, masking, and secret preservation on update.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad S3","driver":"s3","config":{"bucket":"b1","access_key_id":"AK"}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for S3 without secret_access_key, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	s3Payload := `{"name":"我的 MinIO","driver":"s3","proxy_url":"direct","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","region":"us-east-1","bucket":"photos","access_key_id":"AK123","secret_access_key":"SK456","session_token":"ST789"}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(s3Payload)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create s3 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var s3Resp struct {
+		Data store.Remote `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &s3Resp)
+	for _, k := range []string{"secret_access_key", "session_token"} {
+		if s3Resp.Data.Config[k] != "********" {
+			t.Fatalf("expected s3 field %q masked, got %q", k, s3Resp.Data.Config[k])
+		}
+	}
+	s3Upd := `{"name":"我的 MinIO 2","config":{"bucket":"photos","access_key_id":"AK123","secret_access_key":"","session_token":"********"}}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+s3Resp.Data.ID, strings.NewReader(s3Upd)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update s3 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedS3, err := st.GetRemote(ctx, cipher, s3Resp.Data.ID)
+	if err != nil {
+		t.Fatalf("GetRemote s3: %v", err)
+	}
+	if storedS3.Config["secret_access_key"] != "SK456" || storedS3.Config["session_token"] != "ST789" {
+		t.Fatalf("s3 secrets were not preserved on update: %+v", storedS3.Config)
+	}
+}
+
+func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
+	srv, st, cipher, handler := newDriversTestServer(t)
+
+	var gotPR atomic.Value
+	ucSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/1/clouddrive/member":
+			gotPR.Store(r.URL.Query().Get("pr"))
+			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "uc-rotated-999", Path: "/"})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 200, "code": 0,
+				"data": map[string]any{
+					"nickname":       "UC用户",
+					"member_type":    "VIP",
+					"use_capacity":   1024,
+					"total_capacity": 8192,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ucSrv.Close()
+
+	srv.quarkVerifyConfigHook = func(cfg *quark.Config) {
+		cfg.BaseURL = ucSrv.URL
+		cfg.AccountURL = ucSrv.URL
+	}
+
+	// Verify UC cookie endpoint.
+	body := `{"cookie":"__pus=abc; __puus=old","provider":"uc","proxy_url":"direct"}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/verify", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("uc verify failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got, _ := gotPR.Load().(string); got != "UCBrowser" {
+		t.Fatalf("expected pr=UCBrowser for UC provider, got %q", got)
+	}
+	var verifyResp struct {
+		Data struct {
+			Valid           bool   `json:"valid"`
+			Nickname        string `json:"nickname"`
+			RefreshedCookie string `json:"refreshed_cookie"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &verifyResp)
+	if !verifyResp.Data.Valid || verifyResp.Data.Nickname != "UC用户" || !strings.Contains(verifyResp.Data.RefreshedCookie, "__puus=uc-rotated-999") {
+		t.Fatalf("unexpected uc verify response: %+v", verifyResp.Data)
+	}
+
+	// Test saved UC remote persists rotated cookie.
+	rem := store.Remote{
+		ID:       "uc-rem-1",
+		Name:     "UC Test",
+		Driver:   "uc",
+		ProxyURL: "direct",
+		Config: map[string]string{
+			"base_url": ucSrv.URL,
+			"cookie":   "__pus=abc; __puus=initial",
+		},
+		RateLimitQPS: 100,
+	}
+	if err := st.CreateRemote(context.Background(), cipher, rem); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/uc-rem-1/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("test uc remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	updated, err := st.GetRemote(context.Background(), cipher, "uc-rem-1")
+	if err != nil || !strings.Contains(updated.Config["cookie"], "__puus=uc-rotated-999") {
+		t.Fatalf("expected rotated UC cookie persisted, got %+v err=%v", updated.Config, err)
+	}
+}
+
+func TestQuarkQRAuthEndpointsLifecycle(t *testing.T) {
+	srv, _, _, handler := newDriversTestServer(t)
+
+	var pollStep atomic.Int32
+	qrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cas/ajax/getTokenForQrcodeLogin":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 2000000,
+				"data":   map[string]any{"members": map[string]any{"token": "qr-tok-abc"}},
+			})
+		case "/cas/ajax/getServiceTicketByQrcodeToken":
+			step := pollStep.Add(1)
+			if step == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": 50004001, "message": "waiting"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 2000000,
+				"data":   map[string]any{"members": map[string]any{"service_ticket": "st-xyz"}},
+			})
+		case "/account/info":
+			http.SetCookie(w, &http.Cookie{Name: "__pus", Value: "qr-pus-1", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    map[string]any{"nickname": "扫码达人"},
+			})
+		case "/1/clouddrive/file/sort":
+			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "qr-puus-2", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":   200,
+				"code":     0,
+				"metadata": map[string]any{"_total": 0},
+				"data":     map[string]any{"list": []any{}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer qrSrv.Close()
+
+	srv.quarkQRStartFn = func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error) {
+		cfg.BaseURL = qrSrv.URL
+		cfg.AccountURL = qrSrv.URL
+		cfg.QRAuthURL = qrSrv.URL
+		return quark.StartQRAuth(ctx, cfg)
+	}
+
+	// 1. Start QR session.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/qr/start", strings.NewReader(`{"proxy_url":"direct"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("qr start failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var startResp struct {
+		Data struct {
+			SessionID   string `json:"session_id"`
+			QRCodeURL   string `json:"qr_code_url"`
+			QRCodeImage string `json:"qr_code_image"`
+			ExpiresIn   int    `json:"expires_in"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
+	if startResp.Data.SessionID == "" || !strings.HasPrefix(startResp.Data.QRCodeImage, "data:image/svg+xml;base64,") || startResp.Data.ExpiresIn <= 0 {
+		t.Fatalf("unexpected qr start response: %+v", startResp.Data)
+	}
+
+	// 2. First poll -> waiting.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/remotes/quark/qr/"+startResp.Data.SessionID, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"waiting"`) {
+		t.Fatalf("expected waiting poll, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Second poll -> confirmed with exchanged cookie + nickname.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/remotes/quark/qr/"+startResp.Data.SessionID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirmed poll failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var pollResp struct {
+		Data struct {
+			Status   string `json:"status"`
+			Cookie   string `json:"cookie"`
+			Nickname string `json:"nickname"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pollResp)
+	if pollResp.Data.Status != "confirmed" || pollResp.Data.Nickname != "扫码达人" ||
+		!strings.Contains(pollResp.Data.Cookie, "__pus=qr-pus-1") ||
+		!strings.Contains(pollResp.Data.Cookie, "__puus=qr-puus-2") {
+		t.Fatalf("unexpected confirmed poll: %+v", pollResp.Data)
+	}
+
+	// 4. Subsequent poll on consumed session -> expired.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/remotes/quark/qr/"+startResp.Data.SessionID, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"expired"`) {
+		t.Fatalf("expected expired on consumed session, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Start another session and explicitly DELETE cancel it.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/qr/start", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second qr start failed: %d", rec.Code)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &startResp)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/remotes/quark/qr/"+startResp.Data.SessionID, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), startResp.Data.SessionID) {
+		t.Fatalf("qr cancel failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPan123VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
+	srv, st, cipher, handler := newDriversTestServer(t)
+
+	panSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/access_token":
+			var req struct {
+				ClientID     string `json:"clientID"`
+				ClientSecret string `json:"clientSecret"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ClientSecret != "good-secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "invalid credentials"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"accessToken": "pan123-fresh-token",
+					"expiredAt":   time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+				},
+			})
+		case "/api/v1/user/info":
+			if r.Header.Get("Authorization") != "Bearer pan123-fresh-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"uid":            8888,
+					"nickname":       "123用户",
+					"spaceUsed":      2048,
+					"spacePermanent": 10240,
+					"spaceTemp":      0,
+				},
+			})
+		case "/api/v2/file/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"lastFileId": -1,
+					"fileList":   []any{},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer panSrv.Close()
+
+	srv.pan123VerifyOptionsHook = func(opts *pan123.Options) {
+		opts.OpenAPIBaseURL = panSrv.URL
+	}
+
+	// 1. Valid OpenAPI verify -> acquires token and returns quota + access_token.
+	verifyReq := `{"protocol":"open_api","client_id":"cid-88","client_secret":"good-secret","root_folder_id":"0","proxy_url":"direct"}`
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/pan123/verify", bytes.NewBufferString(verifyReq)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pan123 verify failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var vResp struct {
+		Data struct {
+			Valid          bool   `json:"valid"`
+			UID            int64  `json:"uid"`
+			Nickname       string `json:"nickname"`
+			UsedBytes      int64  `json:"used_bytes"`
+			TotalBytes     int64  `json:"total_bytes"`
+			AccessToken    string `json:"access_token"`
+			TokenExpiresAt string `json:"token_expires_at"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &vResp)
+	if !vResp.Data.Valid || vResp.Data.UID != 8888 || vResp.Data.Nickname != "123用户" ||
+		vResp.Data.UsedBytes != 2048 || vResp.Data.TotalBytes != 10240 ||
+		vResp.Data.AccessToken != "pan123-fresh-token" || vResp.Data.TokenExpiresAt == "" {
+		t.Fatalf("unexpected pan123 verify response: %+v", vResp.Data)
+	}
+
+	// 2. Invalid secret -> HTTP 401 PAN123_AUTH_EXPIRED.
+	badReq := `{"protocol":"open_api","client_id":"cid-88","client_secret":"wrong-secret","proxy_url":"direct"}`
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/pan123/verify", bytes.NewBufferString(badReq)))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "PAN123_AUTH_EXPIRED") {
+		t.Fatalf("expected 401 PAN123_AUTH_EXPIRED, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Test saved 123Pan remote -> acquires & persists access_token to SQLite.
+	rem := store.Remote{
+		ID:       "pan123-rem-1",
+		Name:     "123Pan Saved",
+		Driver:   "pan123",
+		ProxyURL: "direct",
+		Config: map[string]string{
+			"protocol":          "open_api",
+			"client_id":         "cid-88",
+			"client_secret":     "good-secret",
+			"open_api_base_url": panSrv.URL,
+		},
+		RateLimitQPS: 100,
+	}
+	if err := st.CreateRemote(context.Background(), cipher, rem); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/pan123-rem-1/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("test pan123 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(context.Background(), cipher, "pan123-rem-1")
+	if err != nil || stored.Config["access_token"] != "pan123-fresh-token" || stored.Config["token_expires_at"] == "" {
+		t.Fatalf("expected persisted access_token & expiry, got %+v err=%v", stored.Config, err)
+	}
+
+	// 4. Diagnostics redaction strips 123Pan secrets in both JSON and KV formats.
+	sample := `{"web_password":"my-web-pass","direct_link_key":"my-dl-key","access_token":"my-tok"} web_password=p2 direct_link_key=k2 access_token=t2`
+	redacted := redactSecretsText(sample)
+	for _, leaked := range []string{"my-web-pass", "my-dl-key", "my-tok", "p2", "k2", "t2"} {
+		if strings.Contains(redacted, leaked) {
+			t.Fatalf("diagnostic redaction leaked %q in %q", leaked, redacted)
+		}
+	}
+	_ = io.Discard
+}
+
+func TestSFTPHostKeyEndpoint(t *testing.T) {
+	_, _, _, handler := newDriversTestServer(t)
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("ssh signer: %v", err)
+	}
+	serverCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			return nil, errors.New("no auth expected")
+		},
+	}
+	serverCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sc, _, _, err := ssh.NewServerConn(conn, serverCfg)
+				if err == nil && sc != nil {
+					_ = sc.Close()
+				}
+			}(c)
+		}
+	}()
+
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+	expectedPub := signer.PublicKey()
+	expectedHostKey := expectedPub.Type() + " " + base64.StdEncoding.EncodeToString(expectedPub.Marshal())
+	expectedKnownHost := knownhosts.Line([]string{net.JoinHostPort(host, port)}, expectedPub)
+	expectedFP := ssh.FingerprintSHA256(expectedPub)
+
+	// 1. Valid TOFU fetch against local SSH server (string port).
+	reqBody := fmt.Sprintf(`{"host":%q,"port":%q}`, host, port)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/sftp/hostkey", strings.NewReader(reqBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sftp hostkey failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var hkResp struct {
+		Data provider.SFTPHostKeyResult `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &hkResp); err != nil {
+		t.Fatalf("decode hostkey response: %v", err)
+	}
+	if hkResp.Data.Host != host || hkResp.Data.Port != port || hkResp.Data.KeyType != "ssh-ed25519" ||
+		hkResp.Data.HostKey != expectedHostKey || hkResp.Data.KnownHostLine != expectedKnownHost ||
+		hkResp.Data.FingerprintSHA256 != expectedFP {
+		t.Fatalf("unexpected sftp hostkey response: %+v", hkResp.Data)
+	}
+
+	// 2. Numeric port also accepted.
+	numBody := fmt.Sprintf(`{"host":%q,"port":%s}`, host, port)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/sftp/hostkey", strings.NewReader(numBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sftp hostkey numeric port failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Invalid host / port -> 400 INVALID_SFTP_HOST.
+	for _, bad := range []string{`{"host":"","port":"22"}`, `{"host":"bad host","port":"22"}`, `{"host":"127.0.0.1","port":"70000"}`} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/sftp/hostkey", strings.NewReader(bad)))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_SFTP_HOST") {
+			t.Fatalf("expected 400 INVALID_SFTP_HOST for %s, got %d %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Unreachable port -> 502 SFTP_HOSTKEY_FETCH_FAILED.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed port: %v", err)
+	}
+	cHost, cPort, _ := net.SplitHostPort(closedLn.Addr().String())
+	_ = closedLn.Close()
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/sftp/hostkey", strings.NewReader(fmt.Sprintf(`{"host":%q,"port":%q}`, cHost, cPort))))
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "SFTP_HOSTKEY_FETCH_FAILED") {
+		t.Fatalf("expected 502 SFTP_HOSTKEY_FETCH_FAILED, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") || !strings.Contains(auth, "Credential=AKIA_GOOD/") {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Error><Code>InvalidAccessKeyId</Code><Message>bad access key</Message></Error>`))
+			return
+		}
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		bucket, _, _ := strings.Cut(trimmed, "/")
+		if bucket != "my-bucket" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchBucket</Code><Message>missing bucket</Message></Error>`))
+			return
+		}
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer s3Srv.Close()
+
+	// 1. Valid S3 verify -> 200 OK.
+	validBody := fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_GOOD","secret_access_key":"SECRET_GOOD","force_path_style":true,"proxy_url":"direct"}`, s3Srv.URL)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(validBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("s3 verify failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var vResp struct {
+		Data struct {
+			Valid    bool   `json:"valid"`
+			Bucket   string `json:"bucket"`
+			Endpoint string `json:"endpoint"`
+			Region   string `json:"region"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &vResp)
+	if !vResp.Data.Valid || vResp.Data.Bucket != "my-bucket" || vResp.Data.Endpoint != s3Srv.URL || vResp.Data.Region != "us-east-1" {
+		t.Fatalf("unexpected s3 verify response: %+v", vResp.Data)
+	}
+
+	// 2. Auth failure -> 401 S3_AUTH_EXPIRED.
+	badAuthBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_BAD","secret_access_key":"SECRET_BAD","proxy_url":"direct"}`, s3Srv.URL)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(badAuthBody)))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "S3_AUTH_EXPIRED") {
+		t.Fatalf("expected 401 S3_AUTH_EXPIRED, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Bucket not found -> 404 S3_BUCKET_NOT_FOUND.
+	badBucketBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"no-such-bucket","access_key_id":"AKIA_GOOD","secret_access_key":"SECRET_GOOD","proxy_url":"direct"}`, s3Srv.URL)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(badBucketBody)))
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "S3_BUCKET_NOT_FOUND") {
+		t.Fatalf("expected 404 S3_BUCKET_NOT_FOUND, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Config invalid (missing bucket) -> 400 S3_CONFIG_INVALID.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(`{"endpoint":"http://127.0.0.1:9000","access_key_id":"AK","secret_access_key":"SK"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "S3_CONFIG_INVALID") {
+		t.Fatalf("expected 400 S3_CONFIG_INVALID, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Saved S3 remote test endpoint -> ok:true with bucket & endpoint, and auth_expired mapping on bad key.
+	goodRem := store.Remote{
+		ID:       "s3-rem-ok",
+		Name:     "S3 Saved OK",
+		Driver:   "s3",
+		ProxyURL: "direct",
+		Config: map[string]string{
+			"provider":          "Minio",
+			"endpoint":          s3Srv.URL,
+			"region":            "us-east-1",
+			"bucket":            "my-bucket",
+			"access_key_id":     "AKIA_GOOD",
+			"secret_access_key": "SECRET_GOOD",
+			"force_path_style":  "true",
+		},
+	}
+	if err := st.CreateRemote(context.Background(), cipher, goodRem); err != nil {
+		t.Fatalf("CreateRemote s3-rem-ok: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3-rem-ok/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) || !strings.Contains(rec.Body.String(), `"bucket":"my-bucket"`) {
+		t.Fatalf("test saved s3 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	badRem := store.Remote{
+		ID:       "s3-rem-authfail",
+		Name:     "S3 Saved BadAuth",
+		Driver:   "s3",
+		ProxyURL: "direct",
+		Config: map[string]string{
+			"endpoint":          s3Srv.URL,
+			"region":            "us-east-1",
+			"bucket":            "my-bucket",
+			"access_key_id":     "AKIA_BAD",
+			"secret_access_key": "SECRET_BAD",
+		},
+	}
+	if err := st.CreateRemote(context.Background(), cipher, badRem); err != nil {
+		t.Fatalf("CreateRemote s3-rem-authfail: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3-rem-authfail/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) {
+		t.Fatalf("expected ok:false for bad s3 remote, got %d %s", rec.Code, rec.Body.String())
+	}
+	updatedBad, err := st.GetRemote(context.Background(), cipher, "s3-rem-authfail")
+	if err != nil || updatedBad.Status != "auth_expired" {
+		t.Fatalf("expected saved S3 remote status=auth_expired, got status=%q err=%v", updatedBad.Status, err)
+	}
+
+	// 6. Diagnostics redaction strips S3 and SFTP secrets in both JSON and KV formats.
+	sample := `{"secret_access_key":"s3-sec-1","session_token":"s3-tok-1","key_pem":"pem-secret-1","key_file_pass":"kf-pass-1"} secret_access_key=s3sec2 session_token=s3tok2 key_pem=pem2 key_file_pass=kfp2`
+	redacted := redactSecretsText(sample)
+	for _, leaked := range []string{"s3-sec-1", "s3-tok-1", "pem-secret-1", "kf-pass-1", "s3sec2", "s3tok2", "pem2", "kfp2"} {
+		if strings.Contains(redacted, leaked) {
+			t.Fatalf("diagnostic redaction leaked %q in %q", leaked, redacted)
+		}
+	}
+}

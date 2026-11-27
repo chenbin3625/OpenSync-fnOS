@@ -1,0 +1,43 @@
+name: Nightly Stress & 100K Scale CI
+
+on:
+  schedule:
+    # Run daily at 19:00 UTC (03:00 CST)
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stress-10k:
+    name: 10K-Seed Bidirectional Model Stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run 10,000-seed bidirectional sync model stress test
+        run: FNCS_STRESS_SEEDS=10000 go test -v -timeout=15m -run TestStressBidirectionalModel ./internal/engine/...
+
+  bench-100k:
+    name: 100K-File Scale & Memory Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run 100K-file store & engine scale benchmark
+        run: FNCS_PERF_100K=1 go test -v -timeout=10m -run TestScale100K ./internal/store/... ./internal/engine/...

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>云盘同步 - fn-cloudsync</title>
+  </head>
+  <body>
+    <div id="root">
+      <div style="font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#555;font-size:14px;">
+        正在加载云盘同步界面...
+      </div>
+    </div>
+    <script>
+      function showBootError(msg) {
+        var el = document.getElementById('root');
+        if (el && el.innerText.indexOf('正在加载') !== -1) {
+          el.innerHTML =
+            '<div style="font-family:system-ui,sans-serif;padding:24px;color:#c0392b;">' +
+            '<h3>前端资源加载失败</h3><pre style="white-space:pre-wrap;font-size:12px;">' +
+            msg +
+            '\nURL: ' + window.location.href + '</pre></div>';
+        }
+      }
+      window.addEventListener('error', function (e) {
+        var target = e.target;
+        if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+          showBootError('Resource failed to load: ' + (target.src || target.href));
+          return;
+        }
+        showBootError(String(e.message || e.error || 'Unknown script error'));
+      }, true);
+      window.addEventListener('unhandledrejection', function (e) {
+        showBootError('Unhandled rejection: ' + String(e.reason));
+      });
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

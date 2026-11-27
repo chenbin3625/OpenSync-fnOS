@@ -1,0 +1,116 @@
+# 更新日志（Changelog）
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
+
+---
+
+## [v0.6.0] - 2026-11-27
+
+### 新增（Added）
+- **存储驱动扩展至 9 家**（新增 UC 网盘、123 云盘、SFTP、SMB 与纯 Go S3 对象存储）：
+  - **SFTP 后端（`sftp`）**：按需引入 `rclone/backend/sftp` 并新增 `internal/provider/sftp_hostkey.go`，支持密码与 PEM 私钥（`key_pem` / `key_file_pass`）认证、内置 **TOFU 主机公钥一键抓取与归一化校验**（`POST /api/v1/remotes/sftp/hostkey`，写入 `host_keys` 防 MITM）、服务端移动与原生 `rclone crypt` 加密。
+  - **SMB 后端（`smb`）**：按需引入 `rclone/backend/smb`，支持局域网 NAS / Windows 共享（`host` / `port` / `user` / `pass` / `domain` / `spn`）、服务端移动、修改时间保留与原生 `rclone crypt` 加密。
+  - **纯 Go S3 对象存储后端（`s3`）**：新增零外部依赖纯 Go SigV4 实现 `internal/provider/s3` 与 `rclone` 适配层（未引入 AWS SDK v2，静态单二进制保持约 ~30 MB），兼容 AWS S3、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS、Backblaze B2 等；支持 Path-Style / Virtual-Host 智能识别、分片上传与 `ListParts` 跨重启断点续传、服务端 `CopyObject + DeleteObject` 移动、原生 `rclone crypt` 加密与 `POST /api/v1/remotes/s3/verify` 连通性校验。
+  - **123 云盘双协议原生后端（`pan123`）**：新增零外部依赖纯 Go 实现 `internal/provider/pan123` 与 `rclone` 适配驱动，完整支持官方 **开放平台 OpenAPI**（`client_id` / `client_secret` 自动续期、≤1 MiB 小文件单步直传与可选直链签名鉴权）与 **个人账号 Web** 双协议；支持稳定 `FID`、MD5 秒传、分页 fail-closed 防截断校验、跨重启分片断点续传、原生 `rclone crypt` 加密与 `POST /api/v1/remotes/pan123/verify` 账号/空间校验。
+  - **UC 网盘支持（`uc`）**：扩展纯 Go `internal/provider/quark` 与 `rclone` 驱动多配置画像（`pr=UCBrowser`），完整支持 UC 网盘直连与 `rclone crypt` 加密、Cookie 校验与 `__puus` 自动续期、秒传、跨重启分片续传与原子覆盖替换。
+- **夸克网盘扫码登录与长传稳定性增强**：
+  - 新增零外部依赖纯 Go 二维码生成与夸克 App 扫码登录流程（`POST /api/v1/remotes/quark/qr/start`、`GET /api/v1/remotes/quark/qr/{sid}`、`DELETE /api/v1/remotes/quark/qr/{sid}`），前端新建与编辑夸克网盘默认支持「扫码登录 / 扫码续期」并保留手动 Cookie 页签。
+  - 新增 45 分钟长传保活与同名文件原子覆盖替换，降低大文件长传过期与覆盖中断风险。
+- **跨重启大文件分片断点续传**：
+  - 执行器为非加密任务在 `<dataDir>/upload_resume/` 持久化每任务每文件的分片断点状态，通过 `provider.WithUploadResumePath` 透传给夸克/UC、123 云盘与 S3，中断或重启后跳过已传分片继续上传（`rclone crypt` 模式因每次随机 Nonce 自动跳过分片续传）。
+- **fnOS 友好路径展示（`trim.file.convertPath`）**：
+  - 后端集成 fnOS Open API `trim.file.convertPath`（带 60 秒 TTL 缓存与子目录路径推导）并在 `GET /api/v1/system/folders` 返回 `display_path`，前端同步任务目录选择器优先展示友好虚拟路径。
+- **脱敏防护与测试覆盖**：
+  - 同步扩展 `MaskRemoteSecrets` 与诊断包正则脱敏规则，全面覆盖 `access_token`、`web_password`、`direct_link_key`、`secret_access_key`、`session_token`、`key_pem`、`key_file_pass` 等新增敏感字段；补充 `s3`、`pan123`、`quark`、`sftp_hostkey`、`fnos` 与 `internal/api/drivers_test.go` 端到端单元测试。
+
+### 变更（Changed）
+- 更新 [README.md](README.md)、[多云盘与存储后端接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md)、[rclone crypt 独立解密恢复指南](docs/RCLONE_CRYPT_DECRYPT.md)、[详细技术设计方案](docs/DESIGN.md) 与 `fpk/manifest.tmpl`，全面同步 9 种存储驱动与 `v0.6.0` 新增接口特性。
+
+---
+
+## [v0.5.0] - 2026-11-27
+
+### 新增（Added）
+- **Delta OAuth Token 自动刷新**：`OneDriveDeltaClient` 与 `GDriveDeltaClient` 在 AccessToken 距过期不足 2 分钟时自动持分网盘锁调用 `refresh_token` 换新并回写 SQLite，彻底消除长驻定时增量同步 1 小时后误报 401。
+- **Google Drive Changes 增量路径还原**：`RemoteEntry` 与 `tree_remote` 持久化 `remote_parent_id`，`DeltaChange` 透出 `Name` 与 `ParentID`，支持多遍按父子拓扑还原新增目录与文件相对路径，避免无谓退化为全量 BFS。
+- **夸克大文件零临时盘流式上传**：`RateLimitedReader` 与 `teeReadSeeker` 端到端保留 `io.ReadSeeker`，夸克单遍 MD5+SHA1 计算后原地回卷上传，彻底消除 >4 MiB 大文件落盘 `/tmp` 副本。
+- **动作队列持久化、瞬时重试与字节级断点续传下载**：执行器自动将 `diff.Actions` 落库 `sync_actions` 并暴露 `GET /api/v1/tasks/{id}/actions` 及前端「动作队列」视图；单文件瞬时网络/429 错误支持指数退避重试（最多 3 次）；大文件下载中断时基于固定临时文件与 `Range` 偏移续传。
+- **OneDrive 非法文件名预检**：上传、建目录、改名与冲突落盘前自动校验 OneDrive 保留字符并直接给出可读中文提示。
+- **真·冲突文件覆盖处理**：`POST /api/v1/conflicts/{id}/resolve` 与冲突中心前端接入真实的「以本地为准（恢复副本覆盖并同步到云端）」与「以远端为准（双端清理冲突副本）」。
+- **高级配置与分时段限速**：新增分时段限速策略（支持跨午夜如 `22:00 ~ 08:00`）、OneDrive `drive_id`（SharePoint/商业版）、Google Drive `team_drive`（共享云端硬盘）与公网 HTTPS 回调 `/api/v1/oauth/gdrive/callback`。
+
+### 修正（Fixed）
+- 对齐 OneDrive Client ID 必填引导文案与后端校验逻辑，消除空值误导。
+
+---
+
+## [v0.4.0] - 2026-11-27
+
+### 新增（Added）
+- **10,000 随机种子压力测试套件**：新增 `TestStressBidirectionalModel`（`FNCS_STRESS_SEEDS=10000`）与 `make stress-10k`，覆盖全部 5 种网盘能力画像（`onedrive_gdrive`、`webdav`、`webdav_no_move`、`quark`、`crypt`）的并发双端扰动与中途崩溃恢复压测。
+- **10 万文件规模性能基准**：新增 `TestScale100K`（`FNCS_PERF_100K=1`）与 `make bench-100k`，验证 SQLite WAL 读写分离连接池与三树 Diff 在 10 万级条目下的扫描耗时与内存占用。
+- **夜间压测 CI 流水线**：新增 `.github/workflows/stress.yml`（每日 UTC 19:00 / 北京时间 03:00 自动定时触发并支持 `workflow_dispatch` 手动触发），持续守护 `stress-10k` 与 `bench-100k`。
+- **完整开源用户文档与教程体系**：
+  - 全新开源主页 [README.md](README.md) 与贡献规范 [CONTRIBUTING.md](CONTRIBUTING.md)；
+  - [Google Drive BYOC 配置教程](docs/GDRIVE_BYOC_GUIDE.md)（含发布应用防 7 天过期警示、PKCE 回调粘贴与 `rclone authorize` 导入）；
+  - [WebDAV / OneDrive / 夸克网盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md)；
+  - [rclone crypt 独立解密恢复指南](docs/RCLONE_CRYPT_DECRYPT.md)。
+
+### 变更（Changed）
+- 双向三树同步引擎通过 10,000+ 随机种子压测与 10 万文件基准验证，达到开源生产可用标准。
+
+---
+
+## [v0.3.0] - 2026-11-20
+
+### 新增（Added）
+- **完整双向三树同步引擎（Phase 4）**：
+  - `tree_baseline` / `tree_local` / `tree_remote` 三树 3×3 决策矩阵，完整覆盖 `bidirectional`、`upload_only`、`download_only` 三种模式。
+  - 两阶段移动 / 改名识别：本地按 `(dev, ino)`、远端按 `remote_id` 归并 0 流量移动；支持互换环 `A ↔ B` 临时路径破环，以及 OneDrive 等大小写不敏感网盘的两步纯大小写改名。
+  - 冲突安全保留机制：支持 `keep_both_rename_local`（默认，本地副本命名为 `name.conflict-YYYYMMDD-HHMMSS.ext`）、`local_wins`、`remote_wins`、`skip`；Modify-Delete 冲突默认保留修改方不静默丢数据。
+  - **大量删除熔断（Mass Delete Guard）**：单轮计划删除文件 ≥ 50 且占比 ≥ 50%（可配置）时自动拦截并置为 `circuit_open`，需管理员显式审批放行。
+  - **本地实时监听（`fsnotify`）**：内置 3 秒防抖、1 秒写入稳定性探测、带 TTL 的回声抑制集合（Echo Suppression Set）与 Linux `/proc/sys/fs/inotify/max_user_watches` 80% 配额告警降级。
+  - 基于属性的随机化模型测试框架（`TestRandomizedSyncModel`），验证幂等性、字节级收敛、零静默数据丢失与中断可恢复 4 条不变量。
+
+---
+
+## [v0.2.0] - 2026-11-12
+
+### 新增（Added）
+- **React 18 + TypeScript + Semi Design 完整前端（Phase 3）**：
+  - 五大核心页面：总览（`Dashboard`）、同步任务（`Tasks`）、网盘管理（`Remotes`）、冲突与日志（`Activity`）、系统设置（`Settings`），全部 `go:embed` 内嵌单二进制并适配 fnOS 网关子路径（`base: './'` + `HashRouter`）。
+  - 4 大网盘专属配置向导：WebDAV 表单、OneDrive 设备码自动轮询卡片、Google Drive 3 步 BYOC PKCE 向导与 `rclone authorize` 导入页签、夸克 Cookie 校验与一键续期弹窗。
+  - 内置 **rclone crypt 独立解密指南弹窗**，按当前网盘配置动态生成 `rclone.conf` 模板与可一键复制的解密命令。
+  - 实时 WebSocket 推送（`WS /api/v1/ws`，500ms 节流广播活动传输进度、速率图表与任务状态变更）。
+  - 集成 fnOS 官方 `@trimjs/web-app` SDK（支持 `pickSharedFile` 目录授权、`openAppSetting` 与主题同步）及后端 Open API `trim.file.getSharedAccessibleFolders`。
+  - **脱敏诊断包导出**：`GET /api/v1/system/diagnostics` 生成 `.zip`（含系统信息、配置、任务、冲突、近期错误与日志尾部，自动正则抹除全部密码、Token、Cookie 与代理凭据）。
+  - **自动维护清理循环**：每 12 小时按保留天数自动清理超期传输日志、运行批次与本地 `.fncloudsync_trash/` 过期目录，支持设置页手动触发。
+
+---
+
+## [v0.1.1] - 2026-11-05
+
+### 新增（Added）
+- **夸克网盘洁净室后端（Phase 2，`internal/provider/quark`）**：
+  - 严格基于 `drive-pc.quark.cn` 协议从零独立实现（Apache-2.0，零 AGPL 代码），同时注册为标准 `rclone` `fs.Fs` 驱动，与 `rclone crypt` 无缝兼容。
+  - 浏览器 Cookie 鉴权与 `/1/clouddrive/member` 账号/空间校验；响应拦截器自动捕获 `Set-Cookie` 下发的新 `__puus` 并经 AES-256-GCM 加密回写 SQLite。
+  - 单遍顺序读盘同时计算 `MD5 + SHA1`，支持三段式秒传（`upload/pre` → `upload/update/hash`）与阿里云 OSS 分片上传（`upload/auth` → `PUT` → `upload/finish`）。
+  - 流式下载支持 `Range: bytes=<offset>-` 断点续传与下载直链自动申请。
+  - 4096 条目并发安全 `path ↔ fid` LRU 缓存与异步任务轮询（`move` / `delete`）。
+  - 保守默认 2.0 QPS 令牌桶限流、HTTP 429 指数退避（30s → 2m → 8m，上限 10m）及 401/403 `auth_expired` 自动熔断暂停。
+
+---
+
+## [v0.1.0] - 2026-10-28
+
+### 新增（Added）
+- **fnOS 原生工程底座与三大 rclone 后端（Phase 0 & Phase 1）**：
+  - 原生 `.fpk` 打包模板（`run-as: package`、`allUsers: false`、`trim.file.sharedAccess`）与 GitHub Actions `x86` / `arm` 双架构静态二进制构建流水线。
+  - Unix Socket 网关接入（`$TRIM_APPDEST/app.sock`）与 `AdminOnlyMiddleware`（生产模式强制校验 `X-Trim-Isadmin`，本地开发支持 `--dev` 模式）。
+  - SQLite WAL 读写分离连接池（`modernc.org/sqlite`，写池单连接 + 读池 4 连接）、Schema v1 全部 10 张表自动迁移、`$TRIM_PKGETC/master.key` AES-256-GCM 凭据加密。
+  - 按需裁剪引入 `rclone`（仅 `webdav`、`onedrive`、`drive`、`crypt`），通过内存 `SQLiteConfigStorage` 接管 `config.SetData`，彻底消除磁盘明文 `rclone.conf`。
+  - **WebDAV**（Nextcloud / OwnCloud / OpenList / 标准 WebDAV，支持自签名证书开关与上传后 `Stat` 回写远端真实 mtime）。
+  - **OneDrive**（国际版 / 21Vianet 世纪互联、Device Code Flow 设备码流、Microsoft Graph Delta 增量同步与 `410 Gone` 自动重扫、文件名合法性预检）。
+  - **Google Drive**（BYOC 桌面应用 PKCE 授权流、`rclone authorize` Token 导入、Drive API v3 Changes 增量同步、共享云端硬盘支持、虚拟 Google Docs 跳过与同目录重名去重）。
+  - 全局与单网盘级 `HTTP/HTTPS/SOCKS5` 代理配置与连通性测速。
+  - 5 阶段拓扑执行器、单向同步（仅上传 / 仅下载）、全局与任务级带宽限速及原子临时文件落盘。

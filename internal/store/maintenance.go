@@ -1,0 +1,344 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// LogFilter defines server-side filtering and cursor pagination options for transfer logs.
+type LogFilter struct {
+	TaskID   string `json:"task_id,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Query    string `json:"query,omitempty"`
+	BeforeID int64  `json:"before_id,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+}
+
+// LogSearchPage is a cursor-paginated transfer log search result.
+type LogSearchPage struct {
+	Items        []TransferLog `json:"items"`
+	Total        int           `json:"total"`
+	HasMore      bool          `json:"has_more"`
+	NextBeforeID int64         `json:"next_before_id"`
+}
+
+// DailyStats aggregates file transfer counts and byte totals since local midnight.
+type DailyStats struct {
+	UploadedCnt   int   `json:"uploaded_cnt"`
+	DownloadedCnt int   `json:"downloaded_cnt"`
+	FailedCnt     int   `json:"failed_cnt"`
+	BytesUp       int64 `json:"bytes_up"`
+	BytesDown     int64 `json:"bytes_down"`
+}
+
+// RemotesSummary summarizes configured remotes grouped by health status.
+type RemotesSummary struct {
+	Total       int `json:"total"`
+	Ready       int `json:"ready"`
+	AuthExpired int `json:"auth_expired"`
+	Error       int `json:"error"`
+}
+
+// UpdateTask updates editable configuration columns of an existing sync task by ID.
+// Returns ErrNotFound if no task with t.ID exists.
+func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
+	if t.ConflictPolicy == "" {
+		t.ConflictPolicy = "keep_both_rename_local"
+	}
+	if t.DeletePolicy == "" {
+		t.DeletePolicy = "propagate"
+	}
+	if t.ScanIntervalSec <= 0 {
+		t.ScanIntervalSec = 1800
+	}
+	if t.DeltaIntervalSec <= 0 {
+		t.DeltaIntervalSec = 120
+	}
+	if t.Concurrency <= 0 {
+		t.Concurrency = 3
+	}
+	if t.BandwidthUpKBps < 0 {
+		t.BandwidthUpKBps = 0
+	}
+	if t.BandwidthDownKBps < 0 {
+		t.BandwidthDownKBps = 0
+	}
+	if t.MassDeleteThreshold <= 0 {
+		t.MassDeleteThreshold = 0.5
+	}
+	if t.IgnoreRules == nil {
+		t.IgnoreRules = []string{}
+	}
+	rulesJSON, err := json.Marshal(t.IgnoreRules)
+	if err != nil {
+		return fmt.Errorf("marshal ignore rules: %w", err)
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var oldLocalPath, oldRemotePath, oldIgnoreRules string
+	err = tx.QueryRowContext(ctx, `SELECT local_path, remote_path, ignore_rules_json FROM sync_tasks WHERE id = ?`, t.ID).
+		Scan(&oldLocalPath, &oldRemotePath, &oldIgnoreRules)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().Unix()
+	_, err = tx.ExecContext(ctx, `
+		UPDATE sync_tasks
+		SET name = ?,
+		    local_path = ?,
+		    remote_path = ?,
+		    mode = ?,
+		    conflict_policy = ?,
+		    delete_policy = ?,
+		    ignore_rules_json = ?,
+		    watch_enabled = ?,
+		    scan_interval_sec = ?,
+		    delta_interval_sec = ?,
+		    concurrency = ?,
+		    bandwidth_up_kbps = ?,
+		    bandwidth_down_kbps = ?,
+		    mass_delete_threshold = ?,
+		    enabled = ?,
+		    updated_at = ?
+		WHERE id = ?;
+	`,
+		t.Name,
+		t.LocalPath,
+		t.RemotePath,
+		t.Mode,
+		t.ConflictPolicy,
+		t.DeletePolicy,
+		string(rulesJSON),
+		boolToInt(t.WatchEnabled),
+		t.ScanIntervalSec,
+		t.DeltaIntervalSec,
+		t.Concurrency,
+		t.BandwidthUpKBps,
+		t.BandwidthDownKBps,
+		t.MassDeleteThreshold,
+		boolToInt(t.Enabled),
+		now,
+		t.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("update task %s: %w", t.ID, err)
+	}
+	rootChanged := oldLocalPath != t.LocalPath || oldRemotePath != t.RemotePath
+	if rootChanged || oldIgnoreRules != string(rulesJSON) {
+		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
+			return err
+		}
+	}
+	if rootChanged {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tree_baseline WHERE task_id = ?`, t.ID); err != nil {
+			return fmt.Errorf("clear baseline for %s: %w", t.ID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE task_id = ? AND status = 'open'`, t.ID); err != nil {
+			return fmt.Errorf("invalidate conflicts for %s: %w", t.ID, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// SearchTransferLogs performs server-side filtered, cursor-paginated queries over transfer_logs.
+func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchPage, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	var whereBuilder strings.Builder
+	whereBuilder.WriteString(" WHERE 1=1")
+	baseArgs := make([]any, 0, 5)
+
+	if tid := strings.TrimSpace(f.TaskID); tid != "" {
+		whereBuilder.WriteString(" AND task_id = ?")
+		baseArgs = append(baseArgs, tid)
+	}
+	if st := strings.TrimSpace(f.Status); st != "" {
+		whereBuilder.WriteString(" AND status = ?")
+		baseArgs = append(baseArgs, st)
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		pattern := "%" + escapeLikePattern(strings.ToLower(q)) + "%"
+		whereBuilder.WriteString(` AND (LOWER(rel_path) LIKE ? ESCAPE '\' OR LOWER(error_msg) LIKE ? ESCAPE '\' OR LOWER(action_type) LIKE ? ESCAPE '\')`)
+		baseArgs = append(baseArgs, pattern, pattern, pattern)
+	}
+
+	whereClause := whereBuilder.String()
+
+	page := LogSearchPage{
+		Items: make([]TransferLog, 0),
+	}
+
+	// Count total matching entries without cursor constraint.
+	countSQL := "SELECT COUNT(*) FROM transfer_logs" + whereClause + ";"
+	if err := s.readDB.QueryRowContext(ctx, countSQL, baseArgs...).Scan(&page.Total); err != nil {
+		return LogSearchPage{}, fmt.Errorf("count transfer logs: %w", err)
+	}
+
+	// Fetch limit+1 rows to determine HasMore accurately.
+	selectSQL := `
+		SELECT id, task_id, run_id, action_type, rel_path, target_path,
+		       bytes, duration_ms, status, error_msg, created_at
+		FROM transfer_logs` + whereClause
+	selectArgs := make([]any, 0, len(baseArgs)+2)
+	selectArgs = append(selectArgs, baseArgs...)
+
+	if f.BeforeID > 0 {
+		selectSQL += " AND id < ?"
+		selectArgs = append(selectArgs, f.BeforeID)
+	}
+	selectSQL += " ORDER BY id DESC LIMIT ?;"
+	selectArgs = append(selectArgs, limit+1)
+
+	rows, err := s.readDB.QueryContext(ctx, selectSQL, selectArgs...)
+	if err != nil {
+		return LogSearchPage{}, fmt.Errorf("search transfer logs: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var l TransferLog
+		if err := rows.Scan(
+			&l.ID, &l.TaskID, &l.RunID, &l.ActionType, &l.RelPath, &l.TargetPath,
+			&l.Bytes, &l.DurationMs, &l.Status, &l.ErrorMsg, &l.CreatedAt,
+		); err != nil {
+			return LogSearchPage{}, fmt.Errorf("scan transfer log: %w", err)
+		}
+		page.Items = append(page.Items, l)
+	}
+	if err := rows.Err(); err != nil {
+		return LogSearchPage{}, err
+	}
+
+	if len(page.Items) > limit {
+		page.HasMore = true
+		page.Items = page.Items[:limit]
+		page.NextBeforeID = page.Items[len(page.Items)-1].ID
+	}
+
+	return page, nil
+}
+
+// TodayTransferStats aggregates upload, download, failure counts and transfer bytes
+// recorded since local midnight today.
+func (s *Store) TodayTransferStats(ctx context.Context) (DailyStats, error) {
+	now := time.Now()
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+
+	var stats DailyStats
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN action_type = 'upload'   AND status IN ('ok', 'success') THEN 1     ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN action_type = 'download' AND status IN ('ok', 'success') THEN 1     ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status IN ('failed', 'error')                            THEN 1     ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN action_type = 'upload'   AND status IN ('ok', 'success') THEN bytes ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN action_type = 'download' AND status IN ('ok', 'success') THEN bytes ELSE 0 END), 0)
+		FROM transfer_logs
+		WHERE created_at >= ?;
+	`, midnight).Scan(
+		&stats.UploadedCnt,
+		&stats.DownloadedCnt,
+		&stats.FailedCnt,
+		&stats.BytesUp,
+		&stats.BytesDown,
+	)
+	if err != nil {
+		return DailyStats{}, fmt.Errorf("aggregate today transfer stats: %w", err)
+	}
+	return stats, nil
+}
+
+// GetRemotesSummary returns remote counts grouped by health status without decrypting secrets.
+func (s *Store) GetRemotesSummary(ctx context.Context) (RemotesSummary, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT status, COUNT(*) FROM remotes GROUP BY status;`)
+	if err != nil {
+		return RemotesSummary{}, fmt.Errorf("query remotes summary: %w", err)
+	}
+	defer rows.Close()
+
+	var summary RemotesSummary
+	for rows.Next() {
+		var status string
+		var cnt int
+		if err := rows.Scan(&status, &cnt); err != nil {
+			return RemotesSummary{}, fmt.Errorf("scan remotes summary: %w", err)
+		}
+		summary.Total += cnt
+		switch status {
+		case "ready":
+			summary.Ready += cnt
+		case "auth_expired":
+			summary.AuthExpired += cnt
+		case "error":
+			summary.Error += cnt
+		}
+	}
+	return summary, rows.Err()
+}
+
+// CleanupOldRecords purges transfer_logs and finished sync_runs older than logRetentionDays.
+// In-flight sync_runs (status = 'running') are never deleted.
+func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays int) (logsDeleted int64, runsDeleted int64, err error) {
+	if logRetentionDays < 1 {
+		logRetentionDays = 30
+	}
+	cutoff := time.Now().Unix() - int64(logRetentionDays)*86400
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin cleanup old records: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	logRes, err := tx.ExecContext(ctx, `DELETE FROM transfer_logs WHERE created_at < ?;`, cutoff)
+	if err != nil {
+		return 0, 0, fmt.Errorf("cleanup old transfer_logs: %w", err)
+	}
+	logsDeleted, _ = logRes.RowsAffected()
+
+	runRes, err := tx.ExecContext(ctx, `
+		DELETE FROM sync_runs
+		WHERE status != 'running'
+		  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?));
+	`, cutoff, cutoff)
+	if err != nil {
+		return 0, 0, fmt.Errorf("cleanup old sync_runs: %w", err)
+	}
+	runsDeleted, _ = runRes.RowsAffected()
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit cleanup old records: %w", err)
+	}
+	return logsDeleted, runsDeleted, nil
+}
+
+// ListRecentRunsAll returns the most recent sync runs across all tasks.
+func (s *Store) ListRecentRunsAll(ctx context.Context, limit int) ([]SyncRun, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	return s.ListSyncRuns(ctx, "", limit)
+}
+
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}

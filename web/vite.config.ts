@@ -1,0 +1,64 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import path from 'node:path';
+
+export default defineConfig(({ command }) => ({
+  // Use the exact fnOS unified gateway prefix in production builds so assets ALWAYS
+  // resolve to /app/fn-cloudsync/assets/* even if the iframe loads /app/fn-cloudsync
+  // without a trailing slash. Our Go StripGatewayPrefix middleware serves /app/fn-cloudsync/*
+  // transparently both under fnOS gateway and on local --dev servers.
+  base: command === 'serve' ? '/' : '/app/fn-cloudsync/',
+  plugins: [react()],
+  build: {
+    outDir: path.resolve(__dirname, '../internal/webui/dist'),
+    emptyOutDir: true,
+    sourcemap: false,
+    chunkSizeWarningLimit: 750,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) {
+            return undefined;
+          }
+          const normalized = id.replace(/\\/g, '/');
+          const parts = normalized.split('/node_modules/');
+          const pkgPath = parts[parts.length - 1];
+          if (pkgPath.startsWith('@douyinfe/semi-icons') || pkgPath.startsWith('classnames/')) {
+            return 'semi-icons';
+          }
+          if (pkgPath.startsWith('@douyinfe/')) {
+            return 'semi-ui';
+          }
+          if (pkgPath.startsWith('@tanstack/')) {
+            return 'tanstack-query';
+          }
+          if (
+            pkgPath.startsWith('react/') ||
+            pkgPath.startsWith('react-dom/') ||
+            pkgPath.startsWith('scheduler/') ||
+            pkgPath.startsWith('react-router/') ||
+            pkgPath.startsWith('react-router-dom/') ||
+            pkgPath.startsWith('@remix-run/router/')
+          ) {
+            return 'react-vendor';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8080',
+        changeOrigin: true,
+        ws: true,
+      },
+      '/healthz': {
+        target: 'http://127.0.0.1:8080',
+        changeOrigin: true,
+      },
+    },
+  },
+}));

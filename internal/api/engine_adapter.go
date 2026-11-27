@@ -1,0 +1,525 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/pan123"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/s3"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+)
+
+// NewQuarkOpener returns a provider.QuarkOpener backed by the clean-room Quark/UC Pan client.
+func NewQuarkOpener() provider.QuarkOpener {
+	return func(_ context.Context, opts provider.QuarkOptions) (provider.Backend, error) {
+		httpClient := opts.HTTPClient
+		if httpClient == nil {
+			var err error
+			httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return quark.NewClient(quark.Config{
+			Provider:       opts.Provider,
+			BaseURL:        opts.BaseURL,
+			RootFolderID:   opts.RootFolderID,
+			Cookie:         opts.Cookie,
+			UserAgent:      opts.UserAgent,
+			HTTPClient:     httpClient,
+			RateLimitQPS:   opts.RateLimitQPS,
+			OnCookieUpdate: opts.OnCookieUpdate,
+		})
+	}
+}
+
+// NewPan123Opener returns a provider.Pan123Opener backed by the dual-protocol 123Pan client.
+func NewPan123Opener() provider.Pan123Opener {
+	return func(_ context.Context, opts provider.Pan123Options) (provider.Backend, error) {
+		httpClient := opts.HTTPClient
+		if httpClient == nil {
+			var err error
+			httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return pan123.NewClient(pan123.Options{
+			Protocol:           opts.Protocol,
+			ClientID:           opts.ClientID,
+			ClientSecret:       opts.ClientSecret,
+			AccessToken:        opts.AccessToken,
+			TokenExpiresAt:     opts.TokenExpiresAt,
+			UseDirectLink:      opts.UseDirectLink,
+			DirectLinkKey:      opts.DirectLinkKey,
+			DirectLinkTTL:      opts.DirectLinkTTL,
+			Username:           opts.Username,
+			Password:           opts.Password,
+			Platform:           opts.Platform,
+			RootFolderID:       opts.RootFolderID,
+			UserAgent:          opts.UserAgent,
+			HTTPClient:         httpClient,
+			ProxyURL:           opts.ProxyURL,
+			InsecureSkipVerify: opts.InsecureSkipVerify,
+			TPSLimit:           opts.RateLimitQPS,
+			UploadConcurrency:  opts.UploadConcurrency,
+			OnTokenUpdate:      opts.OnTokenUpdate,
+			OpenAPIBaseURL:     opts.OpenAPIBaseURL,
+			WebLoginURL:        opts.WebLoginURL,
+			WebAPIURL:          opts.WebAPIURL,
+			WebOrigin:          opts.WebOrigin,
+		})
+	}
+}
+
+// NewS3Opener returns a provider.S3Opener backed by the pure-Go S3-compatible client.
+func NewS3Opener() provider.S3Opener {
+	return func(_ context.Context, opts provider.S3Options) (provider.Backend, error) {
+		httpClient := opts.HTTPClient
+		if httpClient == nil {
+			var err error
+			httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return s3.NewClient(s3.Options{
+			Provider:             opts.Provider,
+			Endpoint:             opts.Endpoint,
+			Region:               opts.Region,
+			Bucket:               opts.Bucket,
+			AccessKeyID:          opts.AccessKeyID,
+			SecretAccessKey:      opts.SecretAccessKey,
+			SessionToken:         opts.SessionToken,
+			ForcePathStyle:       opts.ForcePathStyle,
+			ACL:                  opts.ACL,
+			StorageClass:         opts.StorageClass,
+			ServerSideEncryption: opts.ServerSideEncryption,
+			ChunkSize:            opts.ChunkSize,
+			UploadConcurrency:    opts.UploadConcurrency,
+			DirectoryMarkers:     opts.DirectoryMarkers,
+			HTTPClient:           httpClient,
+			ProxyURL:             opts.ProxyURL,
+			InsecureSkipVerify:   opts.InsecureSkipVerify,
+			RateLimitQPS:         opts.RateLimitQPS,
+		})
+	}
+}
+
+// StoreEngineAdapter bridges *store.Store and *provider.Factory to engine.StateStore,
+// engine.ActionQueueStore, and engine.BackendOpener without introducing import cycles.
+type StoreEngineAdapter struct {
+	store   *store.Store
+	cipher  *config.Cipher
+	factory *provider.Factory
+}
+
+var (
+	_ engine.StateStore       = (*StoreEngineAdapter)(nil)
+	_ engine.ActionQueueStore = (*StoreEngineAdapter)(nil)
+	_ engine.LocalTreeLoader  = (*StoreEngineAdapter)(nil)
+	_ engine.BackendOpener    = (*StoreEngineAdapter)(nil)
+)
+
+// NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
+func NewStoreEngineAdapter(st *store.Store, cipher *config.Cipher, factory *provider.Factory) *StoreEngineAdapter {
+	return &StoreEngineAdapter{
+		store:   st,
+		cipher:  cipher,
+		factory: factory,
+	}
+}
+
+func (a *StoreEngineAdapter) OpenBackend(ctx context.Context, remoteID, remotePath string) (provider.Backend, bool, error) {
+	rem, err := a.store.GetRemote(ctx, a.cipher, remoteID)
+	if err != nil {
+		return nil, false, err
+	}
+	driver, err := provider.ParseDriverType(rem.Driver)
+	if err != nil {
+		return nil, false, err
+	}
+	b, err := a.factory.Open(ctx, provider.RemoteSpec{
+		ID:           rem.ID,
+		Revision:     rem.Revision,
+		Driver:       driver,
+		Config:       rem.Config,
+		ProxyURL:     rem.ProxyURL,
+		CryptEnabled: rem.CryptEnabled,
+		CryptConfig:  rem.CryptConfig,
+		RateLimitQPS: rem.RateLimitQPS,
+		RemoteRoot:   remotePath,
+	})
+	if err != nil {
+		return nil, rem.CryptEnabled, err
+	}
+	return b, rem.CryptEnabled, nil
+}
+
+func (a *StoreEngineAdapter) ListEnabledTasks(ctx context.Context) ([]engine.TaskSpec, error) {
+	tasks, err := a.store.ListTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]engine.TaskSpec, 0, len(tasks))
+	for _, t := range tasks {
+		if !t.Enabled {
+			continue
+		}
+		spec, err := a.GetTaskSpec(ctx, t.ID)
+		if err != nil {
+			continue
+		}
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (engine.TaskSpec, error) {
+	rt, err := a.store.GetTaskRuntime(ctx, taskID)
+	if err != nil {
+		return engine.TaskSpec{}, err
+	}
+	t := rt.Task
+	var cryptEnabled bool
+	var remoteRevision int64
+	if rem, rerr := a.store.GetRemote(ctx, a.cipher, t.RemoteID); rerr == nil {
+		cryptEnabled = rem.CryptEnabled
+		remoteRevision = rem.Revision
+	}
+	return engine.TaskSpec{
+		ID:                  t.ID,
+		Name:                t.Name,
+		RemoteID:            t.RemoteID,
+		RemoteRevision:      remoteRevision,
+		LocalPath:           t.LocalPath,
+		RemotePath:          t.RemotePath,
+		Mode:                engine.SyncMode(t.Mode),
+		ConflictPolicy:      engine.ConflictPolicy(t.ConflictPolicy),
+		DeletePolicy:        engine.DeletePolicy(t.DeletePolicy),
+		IgnoreRules:         t.IgnoreRules,
+		WatchEnabled:        t.WatchEnabled,
+		ScanIntervalSec:     t.ScanIntervalSec,
+		DeltaIntervalSec:    t.DeltaIntervalSec,
+		Concurrency:         t.Concurrency,
+		BandwidthUpKBps:     t.BandwidthUpKBps,
+		BandwidthDownKBps:   t.BandwidthDownKBps,
+		MassDeleteThreshold: t.MassDeleteThreshold,
+		Enabled:             t.Enabled,
+		Status:              t.Status,
+		CryptEnabled:        cryptEnabled,
+		RemoteCursor:        rt.RemoteCursor,
+	}, nil
+}
+
+func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error {
+	return a.store.UpdateTaskStatus(ctx, taskID, status, lastError)
+}
+
+func (a *StoreEngineAdapter) UpdateTaskCursor(ctx context.Context, taskID, cursor string) error {
+	return a.store.UpdateTaskCursor(ctx, taskID, cursor)
+}
+
+func (a *StoreEngineAdapter) UpdateTaskSyncTimes(ctx context.Context, taskID string, lastSyncAt, nextSyncAt int64) error {
+	return a.store.UpdateTaskSyncTimes(ctx, taskID, lastSyncAt, nextSyncAt)
+}
+
+func (a *StoreEngineAdapter) ResetTaskSyncState(ctx context.Context, taskID string) error {
+	return a.store.ResetTaskSyncState(ctx, taskID)
+}
+
+func (a *StoreEngineAdapter) MarkRemoteAuthExpired(ctx context.Context, remoteID, errMsg string) error {
+	return a.store.UpdateRemoteStatus(ctx, remoteID, "auth_expired", errMsg)
+}
+
+func (a *StoreEngineAdapter) LoadBaseline(ctx context.Context, taskID string) (map[string]engine.BaselineEntry, error) {
+	rows, err := a.store.LoadBaseline(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]engine.BaselineEntry, len(rows))
+	for k, r := range rows {
+		out[k] = engine.BaselineEntry{
+			RelPath:         r.RelPath,
+			EntryType:       engine.EntryType(r.EntryType),
+			Size:            r.Size,
+			LocalModTimeNs:  r.LocalModTimeNs,
+			LocalDev:        r.LocalDev,
+			LocalIno:        r.LocalIno,
+			LocalHashAlgo:   r.LocalHashAlgo,
+			LocalHash:       r.LocalHash,
+			RemoteID:        r.RemoteID,
+			RemoteSize:      r.RemoteSize,
+			RemoteModTimeNs: r.RemoteModTimeNs,
+			RemoteHashAlgo:  r.RemoteHashAlgo,
+			RemoteHash:      r.RemoteHash,
+			RemoteETag:      r.RemoteETag,
+			SyncedAt:        r.SyncedAt,
+		}
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) BatchUpdateBaseline(ctx context.Context, taskID string, upserts []engine.BaselineEntry, deletes []string) error {
+	rows := make([]store.TreeBaselineRow, 0, len(upserts))
+	convergedPaths := make([]string, 0, len(upserts))
+	for _, b := range upserts {
+		rows = append(rows, toStoreBaselineRow(taskID, b))
+		convergedPaths = append(convergedPaths, b.RelPath)
+	}
+	if err := a.store.BatchUpdateBaseline(ctx, taskID, rows, deletes); err != nil {
+		return err
+	}
+	if len(convergedPaths) > 0 {
+		_, _ = a.store.ResolveOpenSkippedConflicts(ctx, taskID, convergedPaths)
+	}
+	return nil
+}
+
+func (a *StoreEngineAdapter) LoadLocalTree(ctx context.Context, taskID string) (map[string]engine.LocalEntry, error) {
+	rows, err := a.store.LoadLocalTree(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]engine.LocalEntry, len(rows))
+	for k, r := range rows {
+		out[k] = engine.LocalEntry{
+			RelPath:   r.RelPath,
+			EntryType: engine.EntryType(r.EntryType),
+			Size:      r.Size,
+			ModTimeNs: r.ModTimeNs,
+			Dev:       r.Dev,
+			Ino:       r.Ino,
+			HashAlgo:  r.HashAlgo,
+			Hash:      r.Hash,
+		}
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string, entries map[string]engine.LocalEntry) error {
+	gen, err := a.store.NextLocalScanGen(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	rows := make([]store.TreeLocalRow, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, store.TreeLocalRow{
+			TaskID:     taskID,
+			RelPath:    e.RelPath,
+			ParentPath: engine.ParentPath(e.RelPath),
+			EntryType:  string(e.EntryType),
+			Size:       e.Size,
+			ModTimeNs:  e.ModTimeNs,
+			Dev:        e.Dev,
+			Ino:        e.Ino,
+			HashAlgo:   e.HashAlgo,
+			Hash:       e.Hash,
+			ScanGen:    gen,
+		})
+	}
+	return a.store.ReplaceLocalTree(ctx, taskID, gen, rows)
+}
+
+func (a *StoreEngineAdapter) LoadRemoteTree(ctx context.Context, taskID string) (map[string]engine.RemoteEntry, error) {
+	rows, err := a.store.LoadRemoteTree(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]engine.RemoteEntry, len(rows))
+	for k, r := range rows {
+		out[k] = engine.RemoteEntry{
+			RelPath:        r.RelPath,
+			EntryType:      engine.EntryType(r.EntryType),
+			RemoteID:       r.RemoteID,
+			RemoteParentID: r.RemoteParentID,
+			Size:           r.Size,
+			ModTimeNs:      r.ModTimeNs,
+			HashAlgo:       r.HashAlgo,
+			Hash:           r.Hash,
+			ETag:           r.ETag,
+		}
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) ReplaceRemoteTree(ctx context.Context, taskID string, entries map[string]engine.RemoteEntry) error {
+	gen, err := a.store.NextRemoteScanGen(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	rows := make([]store.TreeRemoteRow, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, store.TreeRemoteRow{
+			TaskID:         taskID,
+			RelPath:        e.RelPath,
+			ParentPath:     engine.ParentPath(e.RelPath),
+			EntryType:      string(e.EntryType),
+			RemoteID:       e.RemoteID,
+			RemoteParentID: e.RemoteParentID,
+			Size:           e.Size,
+			ModTimeNs:      e.ModTimeNs,
+			HashAlgo:       e.HashAlgo,
+			Hash:           e.Hash,
+			ETag:           e.ETag,
+			ScanGen:        gen,
+		})
+	}
+	return a.store.ReplaceRemoteTree(ctx, taskID, gen, rows)
+}
+
+func (a *StoreEngineAdapter) CreateRun(ctx context.Context, run engine.RunRecord) error {
+	return a.store.CreateSyncRun(ctx, toStoreRun(run))
+}
+
+func (a *StoreEngineAdapter) UpdateRun(ctx context.Context, run engine.RunRecord) error {
+	return a.store.UpdateSyncRun(ctx, toStoreRun(run))
+}
+
+func (a *StoreEngineAdapter) RecordConflict(ctx context.Context, taskID, runID string, c engine.Conflict) error {
+	localJSON, _ := json.Marshal(c.LocalMeta)
+	remoteJSON, _ := json.Marshal(c.RemoteMeta)
+	_, err := a.store.RecordConflict(ctx, store.ConflictRecord{
+		ID:                ulid.Make().String(),
+		TaskID:            taskID,
+		RunID:             runID,
+		RelPath:           c.RelPath,
+		ConflictType:      string(c.ConflictType),
+		ResolutionApplied: c.ResolutionApplied,
+		ConflictCopyPath:  c.ConflictCopyPath,
+		LocalMetaJSON:     string(localJSON),
+		RemoteMetaJSON:    string(remoteJSON),
+		Status:            "open",
+		CreatedAt:         time.Now().Unix(),
+	})
+	return err
+}
+
+func (a *StoreEngineAdapter) CommitFileBaseline(ctx context.Context, taskID string, upsert *engine.BaselineEntry, deletePath string, log engine.TransferLogEntry) error {
+	var upserts []store.TreeBaselineRow
+	if upsert != nil {
+		upserts = []store.TreeBaselineRow{toStoreBaselineRow(taskID, *upsert)}
+	}
+	var deletes []string
+	if deletePath != "" {
+		deletes = []string{deletePath}
+	}
+	if len(upserts) > 0 || len(deletes) > 0 {
+		if err := a.store.BatchUpdateBaseline(ctx, taskID, upserts, deletes); err != nil {
+			return fmt.Errorf("commit baseline: %w", err)
+		}
+		if upsert != nil {
+			_, _ = a.store.ResolveOpenSkippedConflicts(ctx, taskID, []string{upsert.RelPath})
+		}
+	}
+	if log.ActionType != "" {
+		if err := a.store.InsertTransferLog(ctx, store.TransferLog{
+			TaskID:     log.TaskID,
+			RunID:      log.RunID,
+			ActionType: log.ActionType,
+			RelPath:    log.RelPath,
+			TargetPath: log.TargetPath,
+			Bytes:      log.Bytes,
+			DurationMs: log.DurationMs,
+			Status:     log.Status,
+			ErrorMsg:   log.ErrorMsg,
+			CreatedAt:  log.CreatedAt,
+		}); err != nil {
+			return fmt.Errorf("insert transfer log: %w", err)
+		}
+	}
+	return nil
+}
+
+func (a *StoreEngineAdapter) GlobalBandwidthLimits(ctx context.Context) (int, int) {
+	settings, err := a.store.GetSettings(ctx)
+	if err != nil {
+		return 0, 0
+	}
+	return settings.EffectiveBandwidthLimits(time.Now())
+}
+
+func (a *StoreEngineAdapter) InsertSyncActions(ctx context.Context, runID, taskID string, actions []engine.ActionRecord) ([]int64, error) {
+	rows := make([]store.SyncActionRow, 0, len(actions))
+	for _, act := range actions {
+		rows = append(rows, store.SyncActionRow{
+			RunID:      runID,
+			TaskID:     taskID,
+			Phase:      act.Phase,
+			ActionType: act.ActionType,
+			RelPath:    act.RelPath,
+			TargetPath: act.TargetPath,
+			EntryType:  act.EntryType,
+			Size:       act.Size,
+			State:      act.State,
+			RetryCount: act.RetryCount,
+			ErrorMsg:   act.ErrorMsg,
+		})
+	}
+	return a.store.InsertSyncActions(ctx, runID, taskID, rows)
+}
+
+func (a *StoreEngineAdapter) UpdateSyncActionState(ctx context.Context, actionID int64, state, errMsg string) error {
+	return a.store.UpdateSyncActionState(ctx, actionID, state, errMsg)
+}
+
+func toStoreBaselineRow(taskID string, b engine.BaselineEntry) store.TreeBaselineRow {
+	synced := b.SyncedAt
+	if synced == 0 {
+		synced = time.Now().Unix()
+	}
+	return store.TreeBaselineRow{
+		TaskID:          taskID,
+		RelPath:         b.RelPath,
+		ParentPath:      engine.ParentPath(b.RelPath),
+		EntryType:       string(b.EntryType),
+		Size:            b.Size,
+		LocalModTimeNs:  b.LocalModTimeNs,
+		LocalDev:        b.LocalDev,
+		LocalIno:        b.LocalIno,
+		LocalHashAlgo:   b.LocalHashAlgo,
+		LocalHash:       b.LocalHash,
+		RemoteID:        b.RemoteID,
+		RemoteSize:      b.RemoteSize,
+		RemoteModTimeNs: b.RemoteModTimeNs,
+		RemoteHashAlgo:  b.RemoteHashAlgo,
+		RemoteHash:      b.RemoteHash,
+		RemoteETag:      b.RemoteETag,
+		SyncedAt:        synced,
+	}
+}
+
+func toStoreRun(r engine.RunRecord) store.SyncRun {
+	return store.SyncRun{
+		ID:            r.ID,
+		TaskID:        r.TaskID,
+		TriggerType:   r.TriggerType,
+		Status:        r.Status,
+		FilesScanned:  r.FilesScanned,
+		UploadedCnt:   r.UploadedCnt,
+		DownloadedCnt: r.DownloadedCnt,
+		MovedCnt:      r.MovedCnt,
+		DeletedCnt:    r.DeletedCnt,
+		ConflictCnt:   r.ConflictCnt,
+		FailedCnt:     r.FailedCnt,
+		BytesUp:       r.BytesUp,
+		BytesDown:     r.BytesDown,
+		ErrorSummary:  r.ErrorSummary,
+		StartedAt:     r.StartedAt,
+		FinishedAt:    r.FinishedAt,
+	}
+}
+
+// isNotFound checks store.ErrNotFound cleanly.
+func isNotFound(err error) bool {
+	return errors.Is(err, store.ErrNotFound)
+}

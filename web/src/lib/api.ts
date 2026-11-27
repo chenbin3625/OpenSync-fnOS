@@ -1,0 +1,672 @@
+import type { DriverKey } from './format';
+
+export interface ApiError {
+  code: string;
+  message: string;
+}
+
+interface ApiEnvelope<T> {
+  data?: T;
+  error?: ApiError;
+}
+
+const GATEWAY_PREFIX = '/app/fn-cloudsync';
+
+/**
+ * Resolves the active base path so API & WebSocket calls work seamlessly
+ * under fnOS gateway (/app/fn-cloudsync or /app/fn-cloudsync/) and local dev (/).
+ */
+export function getGatewayBasePath(): string {
+  const p = window.location.pathname;
+  if (p === GATEWAY_PREFIX || p.startsWith(`${GATEWAY_PREFIX}/`)) {
+    return `${GATEWAY_PREFIX}/`;
+  }
+  if (p.endsWith('/')) {
+    return p;
+  }
+  const idx = p.lastIndexOf('/');
+  if (idx <= 0) {
+    return '/';
+  }
+  return p.slice(0, idx + 1);
+}
+
+export function apiUrl(path: string): string {
+  const clean = path.replace(/^\/+/, '');
+  return `${getGatewayBasePath()}${clean}`;
+}
+
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${apiUrl(path)}`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(apiUrl(path), {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const body = (await resp.json().catch(() => ({}))) as ApiEnvelope<T>;
+  if (!resp.ok || body.error) {
+    const msg = body.error?.message || `HTTP ${resp.status}`;
+    throw new Error(msg);
+  }
+  return body.data as T;
+}
+
+export interface SystemInfo {
+  version: string;
+  commit: string;
+  build_time: string;
+  go_version: string;
+  os: string;
+  arch: string;
+  dev_mode: boolean;
+  uptime_sec: number;
+  ws_clients: number;
+  gateway: {
+    user_id: string;
+    username: string;
+    is_admin: string;
+  };
+  fnos: {
+    app_name: string;
+    app_dest: string;
+    pkg_var: string;
+    pkg_etc: string;
+    run_username: string;
+    process_uid: number;
+    process_gid: number;
+    accessible_paths_raw: string;
+    authorized_roots: string[];
+    open_api_socket_exists: boolean;
+    inotify: {
+      supported: boolean;
+      max_user_watches: number;
+      max_user_instances: number;
+    };
+  };
+  db: {
+    path: string;
+    journal_mode: string;
+    schema_version: number;
+    file_size_bytes: number;
+    remotes_count: number;
+    tasks_count: number;
+    open_conflicts: number;
+  };
+  supported_drivers: string[];
+}
+
+export interface FolderEntry {
+  name: string;
+  path: string;
+  display_path?: string;
+  is_root: boolean;
+  readable: boolean;
+}
+
+export interface FolderProbeResult {
+  path: string;
+  authorized: boolean;
+  exists: boolean;
+  readable: boolean;
+  writable: boolean;
+  entry_count: number;
+  dir_mode: string;
+  probe_file_mode?: string;
+  error?: string;
+  checked_at: number;
+}
+
+export interface BandwidthSchedule {
+  enabled: boolean;
+  start_hour: number;
+  end_hour: number;
+  up_kbps: number;
+  down_kbps: number;
+}
+
+export interface AppSettings {
+  proxy_url: string;
+  bandwidth_up_kbps: number;
+  bandwidth_down_kbps: number;
+  bandwidth_schedule?: BandwidthSchedule;
+  log_retention_days: number;
+  trash_retention_days: number;
+  enable_beta_bidi_sync: boolean;
+}
+
+export interface ProxyTargetResult {
+  name: string;
+  url: string;
+  reachable: boolean;
+  status_code?: number;
+  latency_ms: number;
+  error?: string;
+}
+
+export interface RemoteItem {
+  id: string;
+  name: string;
+  driver: DriverKey;
+  config?: Record<string, string>;
+  proxy_url: string;
+  crypt_enabled: boolean;
+  crypt_config?: Record<string, string>;
+  rate_limit_qps: number;
+  status: string;
+  last_error: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RemoteTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message?: string;
+  account?: {
+    nickname?: string;
+    used_bytes?: number;
+    total_bytes?: number;
+  };
+}
+
+export interface RemoteBrowseEntry {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+  mod_time: string;
+}
+
+export interface RemoteBrowseResult {
+  path: string;
+  entries: RemoteBrowseEntry[];
+}
+
+export interface OneDriveDeviceStartResult {
+  session_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+  message?: string;
+}
+
+export interface OneDriveDevicePollResult {
+  status: 'pending' | 'slow_down' | 'expired' | 'denied' | 'authorized';
+  token_json?: string;
+  expiry?: string;
+  drive_id?: string;
+  drive_type?: string;
+  drive_name?: string;
+  owner_name?: string;
+  used_bytes?: number;
+  total_bytes?: number;
+  message?: string;
+}
+
+export interface OneDriveAuthStartResult {
+  session_id: string;
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface OneDriveAuthExchangeResult {
+  token_json: string;
+  expiry?: string;
+  drive_id?: string;
+  drive_type?: string;
+  drive_name?: string;
+  owner_name?: string;
+  used_bytes?: number;
+  total_bytes?: number;
+}
+
+export interface GDriveAuthStartResult {
+  session_id: string;
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface GDriveAuthExchangeResult {
+  token_json: string;
+  expiry?: string;
+}
+
+export interface QuarkVerifyResult {
+  valid: boolean;
+  nickname: string;
+  member_type: string;
+  use_capacity: number;
+  total_capacity: number;
+  refreshed_cookie?: string;
+}
+
+export interface QuarkQRStartResult {
+  session_id: string;
+  qr_code_url: string;
+  qr_code_image: string;
+  expires_in: number;
+}
+
+export interface QuarkQRPollResult {
+  status: 'waiting' | 'confirmed' | 'expired';
+  cookie?: string;
+  nickname?: string;
+  message?: string;
+}
+
+export interface Pan123VerifyPayload {
+  protocol: 'open_api' | 'web';
+  client_id?: string;
+  client_secret?: string;
+  access_token?: string;
+  token_expires_at?: string;
+  web_user?: string;
+  web_password?: string;
+  root_folder_id?: string;
+  use_direct_link?: boolean;
+  direct_link_key?: string;
+  direct_link_ttl?: number;
+  proxy_url?: string;
+}
+
+export interface Pan123VerifyResult {
+  valid: boolean;
+  uid: number;
+  nickname: string;
+  used_bytes: number;
+  total_bytes: number;
+  free_bytes: number;
+  access_token?: string;
+  token_expires_at?: string;
+}
+
+export interface SFTPHostKeyResult {
+  host: string;
+  port: string;
+  addr: string;
+  known_host_line: string;
+  host_key: string;
+  key_type: string;
+  fingerprint_sha256: string;
+}
+
+export interface S3VerifyPayload {
+  provider?: string;
+  endpoint?: string;
+  region?: string;
+  bucket: string;
+  access_key_id: string;
+  secret_access_key: string;
+  session_token?: string;
+  force_path_style?: string;
+  insecure_skip_verify?: boolean;
+  proxy_url?: string;
+}
+
+export interface S3VerifyResult {
+  valid: boolean;
+  bucket: string;
+  endpoint: string;
+  region: string;
+}
+
+export interface SyncTaskItem {
+  id: string;
+  name: string;
+  remote_id: string;
+  local_path: string;
+  remote_path: string;
+  mode: 'upload_only' | 'download_only' | 'bidirectional';
+  conflict_policy: string;
+  delete_policy: string;
+  ignore_rules: string[];
+  watch_enabled: boolean;
+  scan_interval_sec: number;
+  delta_interval_sec: number;
+  concurrency: number;
+  bandwidth_up_kbps: number;
+  bandwidth_down_kbps: number;
+  enabled: boolean;
+  status: string;
+  last_error: string;
+  delete_plan_id?: string;
+  last_sync_at: number;
+  created_at: number;
+}
+
+export interface SyncRunItem {
+  id: string;
+  task_id: string;
+  trigger_type: string;
+  status: string;
+  files_scanned: number;
+  uploaded_cnt: number;
+  downloaded_cnt: number;
+  moved_cnt: number;
+  deleted_cnt: number;
+  conflict_cnt: number;
+  failed_cnt: number;
+  bytes_up: number;
+  bytes_down: number;
+  error_summary: string;
+  started_at: number;
+  finished_at: number;
+}
+
+export interface SyncActionItem {
+  id: number;
+  run_id: string;
+  task_id: string;
+  phase: number;
+  action_type: string;
+  rel_path: string;
+  target_path: string;
+  entry_type: string;
+  size: number;
+  state: string;
+  retry_count: number;
+  next_retry_at?: number;
+  error_msg: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConflictItem {
+  id: string;
+  task_id: string;
+  run_id?: string;
+  rel_path: string;
+  conflict_type: string;
+  resolution_applied: string;
+  conflict_copy_path: string;
+  local_meta_json?: string;
+  remote_meta_json?: string;
+  status: string;
+  created_at: number;
+  resolved_at?: number;
+}
+
+export interface SystemStats {
+  today: {
+    uploaded_cnt: number;
+    downloaded_cnt: number;
+    failed_cnt: number;
+    bytes_up: number;
+    bytes_down: number;
+  };
+  watch_used: number;
+  watch_limit: number;
+  remotes_summary: {
+    total: number;
+    ready: number;
+    auth_expired: number;
+    error: number;
+  };
+}
+
+export interface CleanupResult {
+  logs_deleted: number;
+  runs_deleted: number;
+  trash_dirs_deleted: number;
+}
+
+export interface LogSearchResult {
+  items: TransferLogItem[];
+  total: number;
+  has_more: boolean;
+  next_before_id: number;
+}
+
+export type ConflictResolveAction = 'acknowledge' | 'delete_copy' | 'keep_local' | 'keep_remote';
+
+export interface TransferLogItem {
+  id: number;
+  task_id: string;
+  action_type: string;
+  rel_path: string;
+  bytes: number;
+  duration_ms: number;
+  status: string;
+  error_msg: string;
+  created_at: number;
+}
+
+export interface ActiveTransfer {
+  task_id: string;
+  rel_path: string;
+  direction: 'upload' | 'download';
+  bytes_done: number;
+  bytes_total: number;
+  speed_bps: number;
+  eta_sec: number;
+}
+
+export interface TransferSnapshot {
+  upload_bps: number;
+  download_bps: number;
+  transfers: ActiveTransfer[];
+}
+
+export const api = {
+  getSystemInfo: () => request<SystemInfo>('api/v1/system/info'),
+  listFolders: (path = '') =>
+    request<{ path: string; entries: FolderEntry[] }>(
+      `api/v1/system/folders${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+    ),
+  probeFolder: (path: string) =>
+    request<FolderProbeResult>('api/v1/system/folders/probe', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  getSettings: () => request<AppSettings>('api/v1/system/settings'),
+  saveSettings: (settings: AppSettings) =>
+    request<AppSettings>('api/v1/system/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  testProxy: (proxyUrl: string) =>
+    request<{ proxy_url: string; results: ProxyTargetResult[] }>('api/v1/system/proxy/test', {
+      method: 'POST',
+      body: JSON.stringify({ proxy_url: proxyUrl }),
+    }),
+
+  // Remotes
+  listRemotes: () => request<RemoteItem[]>('api/v1/remotes'),
+  createRemote: (payload: Partial<RemoteItem>) =>
+    request<RemoteItem>('api/v1/remotes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateRemote: (id: string, payload: Partial<RemoteItem>) =>
+    request<RemoteItem>(`api/v1/remotes/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteRemote: (id: string) =>
+    request<{ deleted: string }>(`api/v1/remotes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testRemote: (id: string) =>
+    request<RemoteTestResult>(`api/v1/remotes/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+  browseRemote: (id: string, path = '') =>
+    request<RemoteBrowseResult>(
+      `api/v1/remotes/${encodeURIComponent(id)}/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+    ),
+
+  // Remote OAuth & Cookie Helpers
+  startOneDriveDevice: (payload: {
+    region: 'global' | 'cn';
+    tenant_id?: string;
+    client_id: string;
+    proxy_url?: string;
+  }) =>
+    request<OneDriveDeviceStartResult>('api/v1/remotes/oauth/onedrive/device', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pollOneDriveDevice: (sid: string) =>
+    request<OneDriveDevicePollResult>(`api/v1/remotes/oauth/onedrive/device/${encodeURIComponent(sid)}`),
+  startOneDriveAuth: (payload: {
+    region: 'global' | 'cn';
+    tenant_id?: string;
+    client_id: string;
+    client_secret?: string;
+    redirect_uri?: string;
+    proxy_url?: string;
+  }) =>
+    request<OneDriveAuthStartResult>('api/v1/remotes/oauth/onedrive/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exchangeOneDriveCode: (payload: { session_id: string; callback_input: string; proxy_url?: string }) =>
+    request<OneDriveAuthExchangeResult>('api/v1/remotes/oauth/onedrive/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startGDriveAuth: (payload: { client_id: string; client_secret: string; redirect_uri?: string }) =>
+    request<GDriveAuthStartResult>('api/v1/remotes/oauth/gdrive/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exchangeGDriveCode: (payload: { session_id: string; callback_input: string; proxy_url?: string }) =>
+    request<GDriveAuthExchangeResult>('api/v1/remotes/oauth/gdrive/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyQuarkCookie: (payload: {
+    cookie: string;
+    provider?: 'quark' | 'uc';
+    root_folder_id?: string;
+    proxy_url?: string;
+  }) =>
+    request<QuarkVerifyResult>('api/v1/remotes/quark/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startQuarkQR: (payload?: { proxy_url?: string }) =>
+    request<QuarkQRStartResult>('api/v1/remotes/quark/qr/start', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  pollQuarkQR: (sid: string) =>
+    request<QuarkQRPollResult>(`api/v1/remotes/quark/qr/${encodeURIComponent(sid)}`),
+  cancelQuarkQR: (sid: string) =>
+    request<{ cancelled: string }>(`api/v1/remotes/quark/qr/${encodeURIComponent(sid)}`, {
+      method: 'DELETE',
+    }),
+  verifyPan123: (payload: Pan123VerifyPayload) =>
+    request<Pan123VerifyResult>('api/v1/remotes/pan123/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  fetchSFTPHostKey: (payload: { host: string; port?: string }) =>
+    request<SFTPHostKeyResult>('api/v1/remotes/sftp/hostkey', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyS3: (payload: S3VerifyPayload) =>
+    request<S3VerifyResult>('api/v1/remotes/s3/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Tasks
+  listTasks: () => request<SyncTaskItem[]>('api/v1/tasks'),
+  createTask: (payload: Partial<SyncTaskItem>) =>
+    request<SyncTaskItem>('api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTask: (id: string, payload: Partial<SyncTaskItem>) =>
+    request<SyncTaskItem>(`api/v1/tasks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTask: (id: string) =>
+    request<{ deleted: string }>(`api/v1/tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  runTask: (id: string) =>
+    request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+    }),
+  pauseTask: (id: string) =>
+    request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/pause`, {
+      method: 'POST',
+    }),
+  resumeTask: (id: string) =>
+    request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+    }),
+  rescanTask: (id: string) =>
+    request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/rescan`, {
+      method: 'POST',
+    }),
+  approveTaskCircuit: (id: string, planId: string) =>
+    request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/circuit/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ plan_id: planId }),
+    }),
+  listTaskRuns: (id: string, limit = 20) =>
+    request<SyncRunItem[]>(`api/v1/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`),
+  listTaskActions: (id: string, limit = 100) =>
+    request<SyncActionItem[]>(
+      `api/v1/tasks/${encodeURIComponent(id)}/actions?limit=${encodeURIComponent(String(limit))}`,
+    ),
+
+  // Conflicts, Logs, Active Transfers, Stats & Maintenance
+  listConflicts: () => request<ConflictItem[]>('api/v1/conflicts'),
+  searchConflicts: (params: { status?: string; task_id?: string; q?: string; before_id?: string; before_created_at?: number }) => {
+    const query = new URLSearchParams();
+    if (params.status && params.status !== 'all') query.set('status', params.status);
+    if (params.task_id && params.task_id !== 'all') query.set('task_id', params.task_id);
+    if (params.q) query.set('q', params.q);
+    if (params.before_id) {
+      query.set('before_id', params.before_id);
+      query.set('before_created_at', String(params.before_created_at ?? 0));
+    }
+    return request<{ items: ConflictItem[]; next_id?: string; next_created_at?: number }>(
+      `api/v1/conflicts/search?${query}`,
+    );
+  },
+  resolveConflict: (id: string, action: ConflictResolveAction) =>
+    request<Record<string, unknown>>(`api/v1/conflicts/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+  listLogs: () => request<TransferLogItem[]>('api/v1/logs'),
+  searchLogs: (params: {
+    task_id?: string;
+    status?: string;
+    q?: string;
+    before_id?: number;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+    if (params.before_id && params.before_id > 0) qs.set('before_id', String(params.before_id));
+    if (params.limit && params.limit > 0) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<LogSearchResult>(`api/v1/logs/search${suffix}`);
+  },
+  getActiveTransfers: () => request<TransferSnapshot>('api/v1/transfers/active'),
+  getSystemStats: () => request<SystemStats>('api/v1/system/stats'),
+  triggerCleanup: () =>
+    request<CleanupResult>('api/v1/system/maintenance/cleanup', {
+      method: 'POST',
+    }),
+  diagnosticsDownloadUrl: () => apiUrl('api/v1/system/diagnostics'),
+};

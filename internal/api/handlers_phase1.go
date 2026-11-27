@@ -1,0 +1,1603 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/pan123"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/s3"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+)
+
+const (
+	quarkQRSessionTTL  = 5 * time.Minute
+	maxQuarkQRSessions = 16
+)
+
+type oneDriveDeviceSession struct {
+	Region     string
+	TenantID   string
+	ClientID   string
+	DeviceCode string
+	ProxyURL   string
+	ExpiresAt  time.Time
+}
+
+type oneDrivePKCESession struct {
+	Region       string
+	TenantID     string
+	ClientID     string
+	ClientSecret string
+	RedirectURI  string
+	State        string
+	Verifier     string
+	ProxyURL     string
+	ExpiresAt    time.Time
+}
+
+type gdrivePKCESession struct {
+	ClientID     string
+	ClientSecret string
+	RedirectURI  string
+	State        string
+	Verifier     string
+	ExpiresAt    time.Time
+}
+
+type quarkQRSessionEntry struct {
+	mu        *sync.Mutex
+	Session   *quark.QRAuthSession
+	ExpiresAt time.Time
+}
+
+type oauthSessionStore struct {
+	mu           sync.Mutex
+	onedrive     map[string]oneDriveDeviceSession
+	onedrivePKCE map[string]oneDrivePKCESession
+	gdrive       map[string]gdrivePKCESession
+	quarkQR      map[string]quarkQRSessionEntry
+}
+
+func newOAuthSessionStore() *oauthSessionStore {
+	return &oauthSessionStore{
+		onedrive:     make(map[string]oneDriveDeviceSession),
+		onedrivePKCE: make(map[string]oneDrivePKCESession),
+		gdrive:       make(map[string]gdrivePKCESession),
+		quarkQR:      make(map[string]quarkQRSessionEntry),
+	}
+}
+
+func (o *oauthSessionStore) pruneLocked(now time.Time) {
+	for k, v := range o.onedrive {
+		if now.After(v.ExpiresAt) {
+			delete(o.onedrive, k)
+		}
+	}
+	for k, v := range o.onedrivePKCE {
+		if now.After(v.ExpiresAt) {
+			delete(o.onedrivePKCE, k)
+		}
+	}
+	for k, v := range o.gdrive {
+		if now.After(v.ExpiresAt) {
+			delete(o.gdrive, k)
+		}
+	}
+	for k, v := range o.quarkQR {
+		if now.After(v.ExpiresAt) {
+			if v.Session != nil {
+				_ = v.Session.Close()
+			}
+			delete(o.quarkQR, k)
+		}
+	}
+}
+
+func (o *oauthSessionStore) putQuarkQR(sid string, sess *quark.QRAuthSession, ttl time.Duration) {
+	now := time.Now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.pruneLocked(now)
+	for len(o.quarkQR) >= maxQuarkQRSessions {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range o.quarkQR {
+			if oldestKey == "" || v.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		if old := o.quarkQR[oldestKey]; old.Session != nil {
+			_ = old.Session.Close()
+		}
+		delete(o.quarkQR, oldestKey)
+	}
+	o.quarkQR[sid] = quarkQRSessionEntry{
+		mu:        &sync.Mutex{},
+		Session:   sess,
+		ExpiresAt: now.Add(ttl),
+	}
+}
+
+func (o *oauthSessionStore) deleteQuarkQR(sid string) {
+	o.mu.Lock()
+	entry, ok := o.quarkQR[sid]
+	if ok {
+		delete(o.quarkQR, sid)
+	}
+	o.mu.Unlock()
+	if ok && entry.Session != nil {
+		if entry.mu != nil {
+			entry.mu.Lock()
+			_ = entry.Session.Close()
+			entry.mu.Unlock()
+		} else {
+			_ = entry.Session.Close()
+		}
+	}
+}
+
+func (o *oauthSessionStore) Close() {
+	o.mu.Lock()
+	sessions := make([]quarkQRSessionEntry, 0, len(o.quarkQR))
+	for k, v := range o.quarkQR {
+		sessions = append(sessions, v)
+		delete(o.quarkQR, k)
+	}
+	clear(o.onedrive)
+	clear(o.onedrivePKCE)
+	clear(o.gdrive)
+	o.mu.Unlock()
+
+	for _, entry := range sessions {
+		if entry.Session != nil {
+			if entry.mu != nil {
+				entry.mu.Lock()
+				_ = entry.Session.Close()
+				entry.mu.Unlock()
+			} else {
+				_ = entry.Session.Close()
+			}
+		}
+	}
+}
+
+func (s *Server) resolveProxy(ctx context.Context, override string) string {
+	override = strings.TrimSpace(override)
+	if override != "" {
+		return override
+	}
+	if settings, err := s.store.GetSettings(ctx); err == nil {
+		return strings.TrimSpace(settings.ProxyURL)
+	}
+	return ""
+}
+
+func (s *Server) openRemoteBackend(ctx context.Context, rem store.Remote, remotePath string) (provider.Backend, error) {
+	if s.factory == nil {
+		return nil, errors.New("storage provider factory is not initialized")
+	}
+	driver, err := provider.ParseDriverType(rem.Driver)
+	if err != nil {
+		return nil, err
+	}
+	return s.factory.Open(ctx, provider.RemoteSpec{
+		ID:           rem.ID,
+		Revision:     rem.Revision,
+		Driver:       driver,
+		Config:       rem.Config,
+		ProxyURL:     rem.ProxyURL,
+		CryptEnabled: rem.CryptEnabled,
+		CryptConfig:  rem.CryptConfig,
+		RateLimitQPS: rem.RateLimitQPS,
+		RemoteRoot:   remotePath,
+	})
+}
+
+func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetRemote(r.Context(), s.cipher, id)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	var req struct {
+		Name         *string           `json:"name"`
+		Config       map[string]string `json:"config"`
+		ProxyURL     *string           `json:"proxy_url"`
+		CryptEnabled *bool             `json:"crypt_enabled"`
+		CryptConfig  map[string]string `json:"crypt_config"`
+		RateLimitQPS *float64          `json:"rate_limit_qps"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		existing.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.ProxyURL != nil {
+		existing.ProxyURL = strings.TrimSpace(*req.ProxyURL)
+	}
+	if req.RateLimitQPS != nil {
+		existing.RateLimitQPS = *req.RateLimitQPS
+	}
+	if req.CryptEnabled != nil {
+		existing.CryptEnabled = *req.CryptEnabled
+	}
+
+	credentialsChanged := false
+	if req.Config != nil {
+		if existing.Config == nil {
+			existing.Config = map[string]string{}
+		}
+		for k, v := range req.Config {
+			// Preserve existing stored secrets if the UI sent a mask placeholder or empty secret.
+			if v == "********" {
+				continue
+			}
+			if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
+				k == "access_token" || k == "web_password" || k == "direct_link_key" ||
+				k == "refresh_token" || k == "bearer_token" ||
+				k == "secret_access_key" || k == "session_token" ||
+				k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
+				continue
+			}
+			if existing.Config[k] != v {
+				credentialsChanged = true
+			}
+			existing.Config[k] = v
+		}
+	}
+	if req.CryptConfig != nil {
+		if existing.CryptConfig == nil {
+			existing.CryptConfig = map[string]string{}
+		}
+		for k, v := range req.CryptConfig {
+			if v == "********" || ((k == "password" || k == "password2") && strings.TrimSpace(v) == "") {
+				continue
+			}
+			existing.CryptConfig[k] = v
+		}
+	}
+	if credentialsChanged {
+		existing.Status = "ready"
+		existing.LastError = ""
+	}
+
+	update := func() error { return s.store.UpdateRemote(r.Context(), s.cipher, existing) }
+	if s.scheduler != nil {
+		err = s.scheduler.UpdateRemoteSettings(id, update)
+	} else {
+		err = update()
+	}
+	if errors.Is(err, engine.ErrTaskAlreadyRunning) || errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "REMOTE_UPDATE_CONFLICT", "有任务正在运行或网盘配置已变化，请刷新后重试")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "REMOTE_UPDATE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, store.MaskRemoteSecrets(existing))
+}
+
+func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rem, err := s.store.GetRemote(r.Context(), s.cipher, id)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	var accountInfo map[string]any
+	var testErr error
+	updateCredentials := provider.NewCredentialUpdater(provider.RemoteSpec{
+		ID: rem.ID, Revision: rem.Revision, Driver: provider.DriverType(rem.Driver), Config: rem.Config,
+	}, func(id string, revision int64, expected, changes map[string]string) error {
+		return s.store.UpdateRemoteConfig(ctx, s.cipher, id, revision, expected, changes)
+	})
+
+	switch rem.Driver {
+	case string(provider.DriverQuark), string(provider.DriverUC):
+		proxyURL := s.resolveProxy(ctx, rem.ProxyURL)
+		httpClient, herr := provider.NewHTTPClient(proxyURL, rem.Config["insecure_skip_verify"] == "true", 20*time.Second)
+		if herr != nil {
+			testErr = herr
+		} else {
+			qc, cerr := quark.NewClient(quark.Config{
+				Provider:     rem.Driver,
+				BaseURL:      rem.Config["base_url"],
+				RootFolderID: strings.TrimSpace(rem.Config["root_folder_id"]),
+				Cookie:       rem.Config["cookie"],
+				UserAgent:    rem.Config["user_agent"],
+				HTTPClient:   httpClient,
+				RateLimitQPS: rem.RateLimitQPS,
+				OnCookieUpdate: func(newCookie string) {
+					_ = updateCredentials(map[string]string{"cookie": newCookie})
+				},
+			})
+			if cerr != nil {
+				testErr = cerr
+			} else {
+				defer qc.Close()
+				info, verr := qc.VerifyAccount(ctx)
+				if verr != nil {
+					testErr = verr
+				} else {
+					accountInfo = map[string]any{
+						"nickname":    info.Nickname,
+						"member_type": info.MemberType,
+						"used_bytes":  info.UseCapacity,
+						"total_bytes": info.TotalCapacity,
+					}
+				}
+			}
+		}
+	case string(provider.DriverPan123):
+		proxyURL := s.resolveProxy(ctx, rem.ProxyURL)
+		insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
+		httpClient, herr := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
+		if herr != nil {
+			testErr = herr
+		} else {
+			username := firstNonEmptyTrimmed(rem.Config["web_user"], rem.Config["web_username"], rem.Config["username"])
+			password := rem.Config["web_password"]
+			if password == "" {
+				password = rem.Config["password"]
+			}
+			pc, cerr := pan123.NewClient(pan123.Options{
+				Protocol:           pan123.NormalizeProtocol(rem.Config["protocol"]),
+				ClientID:           strings.TrimSpace(rem.Config["client_id"]),
+				ClientSecret:       strings.TrimSpace(rem.Config["client_secret"]),
+				AccessToken:        strings.TrimSpace(rem.Config["access_token"]),
+				TokenExpiresAt:     parseAPIRFC3339(rem.Config["token_expires_at"]),
+				UseDirectLink:      parseAPIBool(rem.Config["use_direct_link"]),
+				DirectLinkKey:      strings.TrimSpace(rem.Config["direct_link_key"]),
+				DirectLinkTTL:      parseAPIPosInt(rem.Config["direct_link_ttl"]),
+				Username:           username,
+				Password:           password,
+				Platform:           strings.TrimSpace(rem.Config["platform"]),
+				RootFolderID:       strings.TrimSpace(rem.Config["root_folder_id"]),
+				UserAgent:          strings.TrimSpace(rem.Config["user_agent"]),
+				HTTPClient:         httpClient,
+				ProxyURL:           proxyURL,
+				InsecureSkipVerify: insecure,
+				TPSLimit:           rem.RateLimitQPS,
+				UploadConcurrency:  parseAPIPosInt(rem.Config["upload_concurrency"]),
+				OpenAPIBaseURL:     strings.TrimSpace(rem.Config["open_api_base_url"]),
+				WebLoginURL:        strings.TrimSpace(rem.Config["web_login_url"]),
+				WebAPIURL:          strings.TrimSpace(rem.Config["web_api_url"]),
+				WebOrigin:          strings.TrimSpace(rem.Config["web_origin"]),
+				OnTokenUpdate: func(accessToken string, expiresAt time.Time) {
+					updated := map[string]string{"access_token": accessToken}
+					if !expiresAt.IsZero() {
+						updated["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+					}
+					_ = updateCredentials(updated)
+				},
+			})
+			if cerr != nil {
+				testErr = cerr
+			} else {
+				defer pc.Close()
+				info, quota, verr := pc.VerifyAccount(ctx)
+				if verr != nil {
+					testErr = verr
+				} else {
+					accountInfo = map[string]any{
+						"uid":         info.UID,
+						"nickname":    info.Nickname,
+						"used_bytes":  quota.Used,
+						"total_bytes": quota.Total,
+					}
+				}
+			}
+		}
+	case string(provider.DriverS3):
+		backend, oerr := s.openRemoteBackend(ctx, rem, "")
+		if oerr != nil {
+			testErr = oerr
+		} else {
+			defer backend.Close()
+			testErr = backend.TestConnection(ctx)
+			if testErr == nil {
+				info := map[string]any{
+					"bucket": strings.TrimSpace(rem.Config["bucket"]),
+				}
+				if ep := strings.TrimSpace(rem.Config["endpoint"]); ep != "" {
+					info["endpoint"] = ep
+				}
+				if reg := strings.TrimSpace(rem.Config["region"]); reg != "" {
+					info["region"] = reg
+				}
+				if sc, ok := backend.(*s3.Client); ok {
+					info["bucket"] = sc.Bucket()
+					info["endpoint"] = sc.Endpoint()
+					info["region"] = sc.Region()
+				}
+				accountInfo = info
+			}
+		}
+	default:
+		backend, oerr := s.openRemoteBackend(ctx, rem, "")
+		if oerr != nil {
+			testErr = oerr
+		} else {
+			defer backend.Close()
+			testErr = backend.TestConnection(ctx)
+		}
+	}
+
+	latency := time.Since(start).Milliseconds()
+	if testErr != nil {
+		status := "error"
+		if errors.Is(testErr, provider.ErrAuthExpired) {
+			status = "auth_expired"
+		}
+		_ = s.store.UpdateRemoteStatus(r.Context(), rem.ID, status, testErr.Error())
+		writeData(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"latency_ms": latency,
+			"message":    testErr.Error(),
+		})
+		return
+	}
+
+	_ = s.store.UpdateRemoteStatus(r.Context(), rem.ID, "ready", "")
+	resp := map[string]any{
+		"ok":         true,
+		"latency_ms": latency,
+		"message":    "连接正常",
+	}
+	if accountInfo != nil {
+		resp["account"] = accountInfo
+	}
+	writeData(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	browsePath := r.URL.Query().Get("path")
+	if !provider.ValidTaskRoot(browsePath) {
+		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的目录段")
+		return
+	}
+
+	rem, err := s.store.GetRemote(r.Context(), s.cipher, id)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+
+	backend, err := s.openRemoteBackend(ctx, rem, "")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "BACKEND_OPEN_FAILED", err.Error())
+		return
+	}
+	defer backend.Close()
+
+	entries, err := backend.List(ctx, browsePath)
+	if err != nil {
+		if errors.Is(err, provider.ErrAuthExpired) {
+			_ = s.store.UpdateRemoteStatus(r.Context(), rem.ID, "auth_expired", err.Error())
+			writeError(w, http.StatusUnauthorized, "AUTH_EXPIRED", err.Error())
+			return
+		}
+		writeError(w, http.StatusBadGateway, "REMOTE_BROWSE_FAILED", err.Error())
+		return
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	})
+
+	type browseEntry struct {
+		Name    string `json:"name"`
+		RelPath string `json:"rel_path"`
+		IsDir   bool   `json:"is_dir"`
+		Size    int64  `json:"size"`
+		ModTime string `json:"mod_time"`
+	}
+	out := make([]browseEntry, 0, len(entries))
+	for _, e := range entries {
+		mt := ""
+		if !e.ModTime.IsZero() {
+			mt = e.ModTime.UTC().Format(time.RFC3339)
+		}
+		out = append(out, browseEntry{
+			Name:    e.Name,
+			RelPath: e.RelPath,
+			IsDir:   e.IsDir,
+			Size:    e.Size,
+			ModTime: mt,
+		})
+	}
+
+	writeData(w, http.StatusOK, map[string]any{
+		"path":    browsePath,
+		"entries": out,
+	})
+}
+
+func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Region   string `json:"region"`
+		TenantID string `json:"tenant_id"`
+		ClientID string `json:"client_id"`
+		ProxyURL string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	req.ClientID = strings.TrimSpace(req.ClientID)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" {
+		req.TenantID = "common"
+	}
+	if req.ClientID == "" {
+		writeError(w, http.StatusBadRequest, "MISSING_CLIENT_ID", "请填写 Azure 应用 Client ID")
+		return
+	}
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	dc, err := provider.StartDeviceCodeWithTenant(r.Context(), httpClient, req.Region, req.TenantID, req.ClientID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "ONEDRIVE_DEVICE_START_FAILED", err.Error())
+		return
+	}
+
+	sid := ulid.Make().String()
+	expSec := dc.ExpiresIn
+	if expSec <= 0 {
+		expSec = 900
+	}
+	s.oauthSessions.mu.Lock()
+	s.oauthSessions.pruneLocked(time.Now())
+	s.oauthSessions.onedrive[sid] = oneDriveDeviceSession{
+		Region:     req.Region,
+		TenantID:   req.TenantID,
+		ClientID:   req.ClientID,
+		DeviceCode: dc.DeviceCode,
+		ProxyURL:   proxyURL,
+		ExpiresAt:  time.Now().Add(time.Duration(expSec) * time.Second),
+	}
+	s.oauthSessions.mu.Unlock()
+
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id":       sid,
+		"user_code":        dc.UserCode,
+		"verification_uri": dc.VerificationURI,
+		"expires_in":       dc.ExpiresIn,
+		"interval":         dc.Interval,
+		"message":          dc.Message,
+	})
+}
+
+func (s *Server) handleOneDrivePollDevice(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("sid")
+	s.oauthSessions.mu.Lock()
+	sess, ok := s.oauthSessions.onedrive[sid]
+	s.oauthSessions.mu.Unlock()
+	if !ok || time.Now().After(sess.ExpiresAt) {
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  string(provider.DevicePollExpired),
+			"message": "设备码会话已过期，请重新获取",
+		})
+		return
+	}
+
+	httpClient, err := provider.NewHTTPClient(sess.ProxyURL, false, 15*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	res, err := provider.PollDeviceTokenWithTenant(r.Context(), httpClient, sess.Region, sess.TenantID, sess.ClientID, sess.DeviceCode)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "ONEDRIVE_DEVICE_POLL_FAILED", err.Error())
+		return
+	}
+
+	out := map[string]any{
+		"status":  string(res.Status),
+		"message": res.Message,
+	}
+	if res.Status == provider.DevicePollAuthorized && res.Token != nil {
+		raw, _ := json.Marshal(res.Token)
+		out["token_json"] = string(raw)
+		if !res.Token.Expiry.IsZero() {
+			out["expiry"] = res.Token.Expiry.UTC().Format(time.RFC3339)
+		}
+		if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", res.Token.AccessToken); derr == nil && driveInfo != nil {
+			out["drive_id"] = driveInfo.DriveID
+			out["drive_type"] = driveInfo.DriveType
+			if driveInfo.DriveName != "" {
+				out["drive_name"] = driveInfo.DriveName
+			}
+			if driveInfo.OwnerName != "" {
+				out["owner_name"] = driveInfo.OwnerName
+			}
+			if driveInfo.TotalBytes > 0 {
+				out["used_bytes"] = driveInfo.UsedBytes
+				out["total_bytes"] = driveInfo.TotalBytes
+			}
+		}
+		s.oauthSessions.mu.Lock()
+		delete(s.oauthSessions.onedrive, sid)
+		s.oauthSessions.mu.Unlock()
+	} else if res.Status == provider.DevicePollExpired || res.Status == provider.DevicePollDenied {
+		s.oauthSessions.mu.Lock()
+		delete(s.oauthSessions.onedrive, sid)
+		s.oauthSessions.mu.Unlock()
+	}
+	writeData(w, http.StatusOK, out)
+}
+
+func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Region       string `json:"region"`
+		TenantID     string `json:"tenant_id"`
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+		RedirectURI  string `json:"redirect_uri"`
+		ProxyURL     string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	req.ClientID = strings.TrimSpace(req.ClientID)
+	req.ClientSecret = strings.TrimSpace(req.ClientSecret)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" {
+		req.TenantID = "common"
+	}
+	if req.ClientID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_ONEDRIVE_CLIENT", "请填写 Azure 应用 Client ID")
+		return
+	}
+	redirectURI := strings.TrimSpace(req.RedirectURI)
+	if redirectURI == "" {
+		redirectURI = provider.OneDriveLoopbackRedirectURI
+	}
+
+	pkce, err := provider.GeneratePKCE()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PKCE_FAILED", err.Error())
+		return
+	}
+	sid := ulid.Make().String()
+	state := ulid.Make().String()
+	authURL, err := provider.BuildOneDriveAuthURL(req.Region, req.TenantID, req.ClientID, state, pkce, redirectURI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "AUTH_URL_FAILED", err.Error())
+		return
+	}
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	s.oauthSessions.mu.Lock()
+	s.oauthSessions.pruneLocked(time.Now())
+	s.oauthSessions.onedrivePKCE[sid] = oneDrivePKCESession{
+		Region:       req.Region,
+		TenantID:     req.TenantID,
+		ClientID:     req.ClientID,
+		ClientSecret: req.ClientSecret,
+		RedirectURI:  redirectURI,
+		State:        state,
+		Verifier:     pkce.Verifier,
+		ProxyURL:     proxyURL,
+		ExpiresAt:    time.Now().Add(15 * time.Minute),
+	}
+	s.oauthSessions.mu.Unlock()
+
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id":   sid,
+		"auth_url":     authURL,
+		"state":        state,
+		"redirect_uri": redirectURI,
+	})
+}
+
+func (s *Server) handleOneDriveExchange(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID     string `json:"session_id"`
+		CallbackInput string `json:"callback_input"`
+		ProxyURL      string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	sid := strings.TrimSpace(req.SessionID)
+	s.oauthSessions.mu.Lock()
+	sess, ok := s.oauthSessions.onedrivePKCE[sid]
+	s.oauthSessions.mu.Unlock()
+	if !ok || time.Now().After(sess.ExpiresAt) {
+		writeError(w, http.StatusBadRequest, "SESSION_EXPIRED", "授权会话不存在或已过期，请重新生成微软授权链接")
+		return
+	}
+
+	code, _, err := provider.ParseCodeFromInput(req.CallbackInput, sess.State)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_AUTH_CODE", err.Error())
+		return
+	}
+
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	if proxyURL == "" {
+		proxyURL = sess.ProxyURL
+	}
+	proxyURL = s.resolveProxy(r.Context(), proxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	tok, err := provider.ExchangeOneDriveAuthCode(
+		r.Context(),
+		httpClient,
+		sess.Region,
+		sess.TenantID,
+		sess.ClientID,
+		sess.ClientSecret,
+		code,
+		sess.Verifier,
+		sess.RedirectURI,
+	)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "ONEDRIVE_EXCHANGE_FAILED", err.Error())
+		return
+	}
+
+	s.oauthSessions.mu.Lock()
+	delete(s.oauthSessions.onedrivePKCE, sid)
+	s.oauthSessions.mu.Unlock()
+
+	raw, _ := json.Marshal(tok)
+	expiry := ""
+	if !tok.Expiry.IsZero() {
+		expiry = tok.Expiry.UTC().Format(time.RFC3339)
+	}
+	resp := map[string]any{
+		"token_json": string(raw),
+		"expiry":     expiry,
+	}
+	if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", tok.AccessToken); derr == nil && driveInfo != nil {
+		resp["drive_id"] = driveInfo.DriveID
+		resp["drive_type"] = driveInfo.DriveType
+		if driveInfo.DriveName != "" {
+			resp["drive_name"] = driveInfo.DriveName
+		}
+		if driveInfo.OwnerName != "" {
+			resp["owner_name"] = driveInfo.OwnerName
+		}
+		if driveInfo.TotalBytes > 0 {
+			resp["used_bytes"] = driveInfo.UsedBytes
+			resp["total_bytes"] = driveInfo.TotalBytes
+		}
+	}
+	writeData(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleGDriveAuthURL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+		RedirectURI  string `json:"redirect_uri"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	req.ClientID = strings.TrimSpace(req.ClientID)
+	req.ClientSecret = strings.TrimSpace(req.ClientSecret)
+	if req.ClientID == "" || req.ClientSecret == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CLIENT", "请填写 Google OAuth Client ID 与 Client Secret")
+		return
+	}
+	redirectURI := strings.TrimSpace(req.RedirectURI)
+	if redirectURI == "" {
+		redirectURI = provider.GDriveLoopbackRedirectURI
+	}
+
+	pkce, err := provider.GeneratePKCE()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PKCE_FAILED", err.Error())
+		return
+	}
+	sid := ulid.Make().String()
+	state := ulid.Make().String()
+	authURL, err := provider.BuildAuthURL(req.ClientID, state, pkce, redirectURI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "AUTH_URL_FAILED", err.Error())
+		return
+	}
+
+	s.oauthSessions.mu.Lock()
+	s.oauthSessions.pruneLocked(time.Now())
+	s.oauthSessions.gdrive[sid] = gdrivePKCESession{
+		ClientID:     req.ClientID,
+		ClientSecret: req.ClientSecret,
+		RedirectURI:  redirectURI,
+		State:        state,
+		Verifier:     pkce.Verifier,
+		ExpiresAt:    time.Now().Add(15 * time.Minute),
+	}
+	s.oauthSessions.mu.Unlock()
+
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id":   sid,
+		"auth_url":     authURL,
+		"state":        state,
+		"redirect_uri": redirectURI,
+	})
+}
+
+func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID     string `json:"session_id"`
+		CallbackInput string `json:"callback_input"`
+		ProxyURL      string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	s.oauthSessions.mu.Lock()
+	sess, ok := s.oauthSessions.gdrive[strings.TrimSpace(req.SessionID)]
+	s.oauthSessions.mu.Unlock()
+	if !ok || time.Now().After(sess.ExpiresAt) {
+		writeError(w, http.StatusBadRequest, "SESSION_EXPIRED", "授权会话不存在或已过期，请重新生成授权链接")
+		return
+	}
+
+	code, _, err := provider.ParseCodeFromInput(req.CallbackInput, sess.State)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_AUTH_CODE", err.Error())
+		return
+	}
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	tok, err := provider.ExchangeAuthCode(r.Context(), httpClient, sess.ClientID, sess.ClientSecret, code, sess.Verifier, sess.RedirectURI)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "GDRIVE_EXCHANGE_FAILED", err.Error())
+		return
+	}
+
+	s.oauthSessions.mu.Lock()
+	delete(s.oauthSessions.gdrive, req.SessionID)
+	s.oauthSessions.mu.Unlock()
+
+	raw, _ := json.Marshal(tok)
+	expiry := ""
+	if !tok.Expiry.IsZero() {
+		expiry = tok.Expiry.UTC().Format(time.RFC3339)
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"token_json": string(raw),
+		"expiry":     expiry,
+	})
+}
+
+func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Cookie       string `json:"cookie"`
+		Provider     string `json:"provider"`
+		RootFolderID string `json:"root_folder_id"`
+		ProxyURL     string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	req.Cookie = strings.TrimSpace(req.Cookie)
+	if req.Cookie == "" {
+		writeError(w, http.StatusBadRequest, "EMPTY_COOKIE", "Cookie 不能为空")
+		return
+	}
+	providerName := strings.ToLower(strings.TrimSpace(req.Provider))
+	if providerName == "" {
+		providerName = quark.ProviderQuark
+	}
+	if providerName != quark.ProviderQuark && providerName != quark.ProviderUC {
+		writeError(w, http.StatusBadRequest, "UNSUPPORTED_PROVIDER", fmt.Sprintf("不支持的网盘类型: %s（仅支持 quark 或 uc）", req.Provider))
+		return
+	}
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	var (
+		refMu     sync.Mutex
+		refreshed string
+	)
+	cfg := quark.Config{
+		Provider:     providerName,
+		RootFolderID: strings.TrimSpace(req.RootFolderID),
+		Cookie:       req.Cookie,
+		HTTPClient:   httpClient,
+		RateLimitQPS: 2.0,
+		OnCookieUpdate: func(newCookie string) {
+			refMu.Lock()
+			refreshed = newCookie
+			refMu.Unlock()
+		},
+	}
+	if s.quarkVerifyConfigHook != nil {
+		s.quarkVerifyConfigHook(&cfg)
+	}
+	qc, err := quark.NewClient(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "QUARK_INIT_FAILED", err.Error())
+		return
+	}
+	defer qc.Close()
+
+	info, err := qc.VerifyAccount(r.Context())
+	if err != nil {
+		code := http.StatusBadGateway
+		errCode := "QUARK_VERIFY_FAILED"
+		if errors.Is(err, provider.ErrAuthExpired) {
+			code = http.StatusUnauthorized
+			errCode = "QUARK_AUTH_EXPIRED"
+		}
+		writeError(w, code, errCode, err.Error())
+		return
+	}
+
+	refMu.Lock()
+	refreshedCookie := refreshed
+	refMu.Unlock()
+
+	resp := map[string]any{
+		"valid":          true,
+		"nickname":       info.Nickname,
+		"member_type":    info.MemberType,
+		"use_capacity":   info.UseCapacity,
+		"total_capacity": info.TotalCapacity,
+	}
+	if refreshedCookie != "" && refreshedCookie != req.Cookie {
+		resp["refreshed_cookie"] = refreshedCookie
+	}
+	writeData(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleQuarkQRStart(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProxyURL string `json:"proxy_url"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+			return
+		}
+	}
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	startFn := quark.StartQRAuth
+	if s.quarkQRStartFn != nil {
+		startFn = s.quarkQRStartFn
+	}
+	sess, err := startFn(r.Context(), quark.Config{HTTPClient: httpClient})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "QUARK_QR_START_FAILED", err.Error())
+		return
+	}
+
+	sid := ulid.Make().String()
+	s.oauthSessions.putQuarkQR(sid, sess, quarkQRSessionTTL)
+
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id":    sid,
+		"qr_code_url":   sess.QRCodeURL(),
+		"qr_code_image": sess.QRCodeImage(),
+		"expires_in":    int(quarkQRSessionTTL / time.Second),
+	})
+}
+
+func (s *Server) handleQuarkQRPoll(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("sid"))
+	s.oauthSessions.mu.Lock()
+	entry, ok := s.oauthSessions.quarkQR[sid]
+	expired := !ok || time.Now().After(entry.ExpiresAt)
+	if ok && expired {
+		delete(s.oauthSessions.quarkQR, sid)
+	}
+	s.oauthSessions.mu.Unlock()
+
+	if expired {
+		if ok && entry.Session != nil {
+			_ = entry.Session.Close()
+		}
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  string(quark.QRAuthExpired),
+			"message": "二维码会话已过期，请刷新二维码重新扫码",
+		})
+		return
+	}
+
+	entry.mu.Lock()
+	res, err := entry.Session.Poll(r.Context())
+	entry.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "QUARK_QR_POLL_FAILED", err.Error())
+		return
+	}
+
+	switch res.State {
+	case quark.QRAuthWaiting:
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  string(quark.QRAuthWaiting),
+			"message": "请使用夸克 App 扫描二维码并在手机上确认",
+		})
+	case quark.QRAuthExpired:
+		s.oauthSessions.deleteQuarkQR(sid)
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  string(quark.QRAuthExpired),
+			"message": "登录二维码已过期，请刷新二维码重新扫码",
+		})
+	case quark.QRAuthConfirmed:
+		s.oauthSessions.deleteQuarkQR(sid)
+		writeData(w, http.StatusOK, map[string]any{
+			"status":   string(quark.QRAuthConfirmed),
+			"cookie":   res.Cookie,
+			"nickname": res.Nickname,
+			"message":  "扫码登录成功",
+		})
+	default:
+		writeError(w, http.StatusBadGateway, "QUARK_QR_POLL_FAILED", fmt.Sprintf("未知扫码状态: %s", res.State))
+	}
+}
+
+func (s *Server) handleQuarkQRCancel(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("sid"))
+	s.oauthSessions.deleteQuarkQR(sid)
+	writeData(w, http.StatusOK, map[string]string{
+		"cancelled": sid,
+	})
+}
+
+func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Protocol       string `json:"protocol"`
+		ClientID       string `json:"client_id"`
+		ClientSecret   string `json:"client_secret"`
+		AccessToken    string `json:"access_token"`
+		TokenExpiresAt string `json:"token_expires_at"`
+		WebUser        string `json:"web_user"`
+		WebPassword    string `json:"web_password"`
+		RootFolderID   string `json:"root_folder_id"`
+		UseDirectLink  bool   `json:"use_direct_link"`
+		DirectLinkKey  string `json:"direct_link_key"`
+		DirectLinkTTL  int    `json:"direct_link_ttl"`
+		ProxyURL       string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	parsedExp := parseAPIRFC3339(req.TokenExpiresAt)
+	var (
+		tokMu        sync.Mutex
+		latestToken  = strings.TrimSpace(req.AccessToken)
+		latestExpiry = parsedExp
+	)
+
+	opts := pan123.Options{
+		Protocol:       pan123.NormalizeProtocol(req.Protocol),
+		ClientID:       strings.TrimSpace(req.ClientID),
+		ClientSecret:   strings.TrimSpace(req.ClientSecret),
+		AccessToken:    strings.TrimSpace(req.AccessToken),
+		TokenExpiresAt: parsedExp,
+		UseDirectLink:  req.UseDirectLink,
+		DirectLinkKey:  strings.TrimSpace(req.DirectLinkKey),
+		DirectLinkTTL:  req.DirectLinkTTL,
+		Username:       strings.TrimSpace(req.WebUser),
+		Password:       req.WebPassword,
+		RootFolderID:   strings.TrimSpace(req.RootFolderID),
+		HTTPClient:     httpClient,
+		ProxyURL:       proxyURL,
+		TPSLimit:       3.0,
+		OnTokenUpdate: func(accessToken string, expiresAt time.Time) {
+			tokMu.Lock()
+			latestToken = accessToken
+			latestExpiry = expiresAt
+			tokMu.Unlock()
+		},
+	}
+	if s.pan123VerifyOptionsHook != nil {
+		s.pan123VerifyOptionsHook(&opts)
+	}
+
+	pc, err := pan123.NewClient(opts)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "PAN123_INIT_FAILED", err.Error())
+		return
+	}
+	defer pc.Close()
+
+	info, quota, err := pc.VerifyAccount(r.Context())
+	if err != nil {
+		code := http.StatusBadGateway
+		errCode := "PAN123_VERIFY_FAILED"
+		if errors.Is(err, provider.ErrAuthExpired) {
+			code = http.StatusUnauthorized
+			errCode = "PAN123_AUTH_EXPIRED"
+		}
+		writeError(w, code, errCode, err.Error())
+		return
+	}
+
+	tokMu.Lock()
+	tok := latestToken
+	exp := latestExpiry
+	tokMu.Unlock()
+
+	resp := map[string]any{
+		"valid":       true,
+		"uid":         info.UID,
+		"nickname":    info.Nickname,
+		"used_bytes":  quota.Used,
+		"total_bytes": quota.Total,
+		"free_bytes":  quota.Free,
+	}
+	if tok != "" {
+		resp["access_token"] = tok
+	}
+	if !exp.IsZero() {
+		resp["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+	}
+	writeData(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Host string          `json:"host"`
+		Port json.RawMessage `json:"port"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	host := strings.TrimSpace(req.Host)
+	if host == "" || strings.ContainsAny(host, "/\\ \t\r\n") {
+		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
+		return
+	}
+	if strings.HasPrefix(host, "[") != strings.HasSuffix(host, "]") {
+		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
+		return
+	}
+	cleanHost := strings.TrimSpace(strings.Trim(host, "[]"))
+	if cleanHost == "" || strings.ContainsAny(cleanHost, "/\\ \t\r\n[]") {
+		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
+		return
+	}
+
+	port := "22"
+	if trimmedPort := bytes.TrimSpace(req.Port); len(trimmedPort) > 0 && string(trimmedPort) != "null" {
+		var portStr string
+		if err := json.Unmarshal(trimmedPort, &portStr); err == nil {
+			portStr = strings.TrimSpace(portStr)
+			if portStr != "" {
+				port = portStr
+			}
+		} else {
+			var portInt int
+			if err := json.Unmarshal(trimmedPort, &portInt); err == nil {
+				port = strconv.Itoa(portInt)
+			} else {
+				writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 端口格式不正确")
+				return
+			}
+		}
+	}
+	if portNum, err := strconv.ParseUint(port, 10, 16); err != nil || portNum == 0 {
+		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", fmt.Sprintf("SFTP 端口无效: %s（须为 1-65535）", port))
+		return
+	}
+
+	fetchFn := provider.FetchSFTPHostKey
+	if s.sftpHostKeyFn != nil {
+		fetchFn = s.sftpHostKeyFn
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	res, err := fetchFn(ctx, host, port)
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "invalid sftp host") || strings.Contains(lower, "invalid sftp port") {
+			writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", err.Error())
+			return
+		}
+		writeError(w, http.StatusBadGateway, "SFTP_HOSTKEY_FETCH_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, res)
+}
+
+func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider           string          `json:"provider"`
+		Endpoint           string          `json:"endpoint"`
+		Region             string          `json:"region"`
+		Bucket             string          `json:"bucket"`
+		AccessKeyID        string          `json:"access_key_id"`
+		SecretAccessKey    string          `json:"secret_access_key"`
+		SessionToken       string          `json:"session_token"`
+		ForcePathStyle     json.RawMessage `json:"force_path_style"`
+		InsecureSkipVerify json.RawMessage `json:"insecure_skip_verify"`
+		ProxyURL           string          `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	forcePathStyle, err := parseOptionalJSONBool(req.ForcePathStyle)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", "force_path_style 参数格式不正确")
+		return
+	}
+	insecurePtr, err := parseOptionalJSONBool(req.InsecureSkipVerify)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", "insecure_skip_verify 参数格式不正确")
+		return
+	}
+	insecure := insecurePtr != nil && *insecurePtr
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", err.Error())
+		return
+	}
+
+	opts := s3.Options{
+		Provider:           strings.TrimSpace(req.Provider),
+		Endpoint:           strings.TrimSpace(req.Endpoint),
+		Region:             strings.TrimSpace(req.Region),
+		Bucket:             strings.TrimSpace(req.Bucket),
+		AccessKeyID:        strings.TrimSpace(req.AccessKeyID),
+		SecretAccessKey:    req.SecretAccessKey,
+		SessionToken:       strings.TrimSpace(req.SessionToken),
+		ForcePathStyle:     forcePathStyle,
+		HTTPClient:         httpClient,
+		ProxyURL:           proxyURL,
+		InsecureSkipVerify: insecure,
+	}
+	if s.s3VerifyOptionsHook != nil {
+		s.s3VerifyOptionsHook(&opts)
+	}
+
+	client, err := s3.NewClient(opts)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", err.Error())
+		return
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	if err := client.TestConnection(ctx); err != nil {
+		switch {
+		case errors.Is(err, provider.ErrAuthExpired):
+			writeError(w, http.StatusUnauthorized, "S3_AUTH_EXPIRED", err.Error())
+		case errors.Is(err, provider.ErrNotFound):
+			writeError(w, http.StatusNotFound, "S3_BUCKET_NOT_FOUND", err.Error())
+		default:
+			writeError(w, http.StatusBadGateway, "S3_VERIFY_FAILED", err.Error())
+		}
+		return
+	}
+
+	writeData(w, http.StatusOK, map[string]any{
+		"valid":            true,
+		"bucket":           client.Bucket(),
+		"endpoint":         client.Endpoint(),
+		"region":           client.Region(),
+		"force_path_style": client.ForcePathStyle(),
+	})
+}
+
+func parseOptionalJSONBool(raw json.RawMessage) (*bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err == nil {
+		return &b, nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, nil
+		}
+		switch strings.ToLower(s) {
+		case "1", "true", "yes", "on":
+			v := true
+			return &v, nil
+		case "0", "false", "no", "off":
+			v := false
+			return &v, nil
+		default:
+			return nil, fmt.Errorf("invalid boolean value %q", s)
+		}
+	}
+	return nil, errors.New("invalid boolean field")
+}
+
+func parseAPIRFC3339(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+func parseAPIBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseAPIPosInt(raw string) int {
+	if v, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && v > 0 {
+		return v
+	}
+	return 0
+}
+
+func firstNonEmptyTrimmed(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
+		return
+	}
+	err := s.scheduler.RunNow(context.Background(), id, engine.TriggerManual)
+	if errors.Is(err, engine.ErrTaskAlreadyRunning) {
+		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务正在同步中")
+		return
+	}
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "TASK_RUN_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusAccepted, map[string]string{
+		"task_id": id,
+		"status":  "running",
+	})
+}
+
+func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
+		return
+	}
+	if err := s.scheduler.Pause(id); err != nil {
+		writeError(w, http.StatusBadRequest, "TASK_PAUSE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]string{"task_id": id, "status": "paused"})
+}
+
+func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
+		return
+	}
+	if err := s.scheduler.Resume(context.Background(), id); err != nil {
+		writeError(w, http.StatusBadRequest, "TASK_RESUME_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": "running"})
+}
+
+func (s *Server) handleRescanTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
+		return
+	}
+	if err := s.scheduler.Rescan(context.Background(), id); err != nil {
+		writeError(w, http.StatusBadRequest, "TASK_RESCAN_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": "scanning"})
+}
+
+func (s *Server) handleApproveCircuit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
+		return
+	}
+	var req struct {
+		PlanID string `json:"plan_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.PlanID == "" {
+		writeError(w, http.StatusBadRequest, "DELETE_PLAN_REQUIRED", "请先检查任务的删除计划")
+		return
+	}
+	if err := s.scheduler.ApproveCircuit(r.Context(), id, req.PlanID); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, engine.ErrDeletePlanChanged) || errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, "CIRCUIT_APPROVE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": "scanning"})
+}
+
+func (s *Server) handleListTaskRuns(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 20
+	}
+	runs, err := s.store.ListSyncRuns(r.Context(), id, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "RUNS_LIST_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, runs)
+}
+
+func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Action string `json:"action"` // acknowledge | delete_copy | keep_local | keep_remote
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	c, err := s.store.GetConflict(r.Context(), id)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "冲突记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "CONFLICT_READ_FAILED", err.Error())
+		return
+	}
+	if c.Status != "open" {
+		writeError(w, http.StatusConflict, "CONFLICT_CLOSED", "此冲突记录已关闭或已失效")
+		return
+	}
+
+	nextStatus := "resolved"
+	switch req.Action {
+	case "acknowledge":
+		nextStatus = "acknowledged"
+	case "delete_copy", "keep_local", "keep_remote":
+		if err := s.resolveConflictFiles(r.Context(), c, req.Action); err != nil {
+			code := http.StatusInternalServerError
+			errCode := "CONFLICT_FILES_FAILED"
+			if errors.Is(err, errInvalidConflictPath) {
+				code = http.StatusBadRequest
+				errCode = "INVALID_CONFLICT_PATH"
+			} else if errors.Is(err, fnos.ErrPathNotAuthorized) {
+				code = http.StatusForbidden
+				errCode = "PATH_NOT_AUTHORIZED"
+			}
+			writeError(w, code, errCode, fmt.Sprintf("执行冲突文件处理失败: %v", err))
+			return
+		}
+		nextStatus = "resolved"
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_ACTION", "不支持的冲突处理动作")
+		return
+	}
+
+	if err := s.store.ResolveConflict(r.Context(), id, nextStatus); err != nil {
+		writeError(w, http.StatusInternalServerError, "CONFLICT_RESOLVE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]string{
+		"id":     id,
+		"status": nextStatus,
+	})
+}

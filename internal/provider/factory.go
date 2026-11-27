@@ -1,0 +1,1130 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+	"github.com/rclone/rclone/fs"
+)
+
+// RemoteSpec describes everything needed to open a configured cloud storage Backend,
+// optionally scoped to RemoteRoot and/or wrapped with rclone client-side crypt encryption.
+type RemoteSpec struct {
+	ID           string
+	Revision     int64
+	Driver       DriverType
+	Config       map[string]string
+	ProxyURL     string
+	CryptEnabled bool
+	CryptConfig  map[string]string
+	RateLimitQPS float64
+	RemoteRoot   string // task-specific remote path prefix, e.g. "/Photos"
+}
+
+// CredentialPersistFunc updates selected credentials against the version and values that produced them.
+type CredentialPersistFunc func(id string, revision int64, expected, changes map[string]string) error
+
+// Factory constructs provider.Backend instances backed by SQLiteConfigStorage,
+// per-remote proxy resolution, rclone crypt wrapping, and Delta API clients.
+type Factory struct {
+	storage         *SQLiteConfigStorage
+	globalProxyFunc func(context.Context) string
+	onConfigPersist CredentialPersistFunc
+	quarkOpener     QuarkOpener
+	pan123Opener    Pan123Opener
+	s3Opener        S3Opener
+}
+
+// NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
+// optional global proxy resolver, and credential persistence callback.
+func NewFactory(
+	storage *SQLiteConfigStorage,
+	globalProxyFunc func(context.Context) string,
+	onConfigPersist CredentialPersistFunc,
+) *Factory {
+	if storage == nil {
+		storage = GlobalConfigStorage()
+	} else {
+		storage.Install()
+	}
+	return &Factory{
+		storage:         storage,
+		globalProxyFunc: globalProxyFunc,
+		onConfigPersist: onConfigPersist,
+	}
+}
+
+// NewCredentialUpdater keeps refresh writes ordered and advances the expected config only after saving it.
+func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(map[string]string) error {
+	var keys []string
+	switch spec.Driver {
+	case DriverQuark, DriverUC:
+		keys = []string{"cookie"}
+	case DriverPan123:
+		keys = []string{"access_token", "token_expires_at"}
+	case DriverOneDrive:
+		keys = []string{"token", "drive_id", "drive_type"}
+	case DriverGDrive:
+		keys = []string{"token"}
+	}
+	expected := cloneStringMap(spec.Config)
+	var mu sync.Mutex
+	return func(updated map[string]string) error {
+		if persist == nil {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		changes := make(map[string]string, len(keys))
+		for _, key := range keys {
+			if (key == "drive_id" || key == "drive_type") && expected[key] != "" {
+				continue
+			}
+			if value, ok := updated[key]; ok && value != "" && expected[key] != value {
+				changes[key] = value
+			}
+		}
+		if len(changes) == 0 {
+			return nil
+		}
+		if err := persist(spec.ID, spec.Revision, expected, changes); err != nil {
+			return err
+		}
+		maps.Copy(expected, changes)
+		return nil
+	}
+}
+
+// Storage returns the underlying SQLiteConfigStorage used by this factory.
+func (f *Factory) Storage() *SQLiteConfigStorage {
+	return f.storage
+}
+
+// SetQuarkOpener overrides the Quark/UC backend opener for this Factory instance.
+// When unset, Factory falls back to the globally registered RegisterQuarkOpener.
+func (f *Factory) SetQuarkOpener(opener QuarkOpener) {
+	f.quarkOpener = opener
+}
+
+// SetPan123Opener overrides the 123Pan backend opener for this Factory instance.
+// When unset, Factory falls back to the globally registered RegisterPan123Opener.
+func (f *Factory) SetPan123Opener(opener Pan123Opener) {
+	f.pan123Opener = opener
+}
+
+// SetS3Opener overrides the pure-Go S3 backend opener for this Factory instance.
+// When unset, Factory falls back to the globally registered RegisterS3Opener.
+func (f *Factory) SetS3Opener(opener S3Opener) {
+	f.s3Opener = opener
+}
+
+// Open instantiates a ready-to-use Backend for spec.
+func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
+	if !spec.Driver.Valid() {
+		return nil, fmt.Errorf("unsupported storage driver: %q", spec.Driver)
+	}
+	if strings.TrimSpace(spec.ID) == "" {
+		return nil, errors.New("remote spec ID must not be empty")
+	}
+
+	effectiveProxy := f.resolveProxy(ctx, spec.ProxyURL)
+	if err := validateProxySetting(effectiveProxy); err != nil {
+		return nil, err
+	}
+	insecureSkipVerify := parseBoolFlag(spec.Config["insecure_skip_verify"])
+	if !ValidTaskRoot(spec.RemoteRoot) {
+		return nil, fmt.Errorf("invalid remote root %q", spec.RemoteRoot)
+	}
+	remoteRoot := normalizeRemotePath(spec.RemoteRoot)
+
+	var persistFn ConfigPersistFunc
+	var persistUpdate func(map[string]string) error
+	if f.onConfigPersist != nil {
+		persistUpdate = NewCredentialUpdater(spec, f.onConfigPersist)
+		persistFn = func(_ string, updated map[string]string) error {
+			return persistUpdate(updated)
+		}
+	}
+
+	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
+	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled {
+		return f.openDirectQuark(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
+	}
+
+	// Direct 123Pan (no crypt): use the dual-protocol 123Pan client directly without rclone overhead.
+	if spec.Driver == DriverPan123 && !spec.CryptEnabled {
+		return f.openDirectPan123(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
+	}
+
+	// Direct S3 (no crypt): use the pure-Go S3 client directly without rclone overhead.
+	if spec.Driver == DriverS3 && !spec.CryptEnabled {
+		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
+	}
+
+	// Ensure our storage is active before invoking fs.NewFs.
+	f.storage.Install()
+
+	// Auto-discover OneDrive drive_id / drive_type when absent so rclone/backend/onedrive
+	// can open immediately without requiring manual `rclone config`.
+	if spec.Driver == DriverOneDrive {
+		if err := f.ensureOneDriveDriveMeta(ctx, &spec, effectiveProxy, insecureSkipVerify, persistUpdate); err != nil {
+			return nil, err
+		}
+	}
+
+	instanceID := ulid.Make().String()
+	baseSection := sanitizeSectionName(fmt.Sprintf("%s_%s_%s", spec.Driver, spec.ID, instanceID))
+	baseValues, err := buildRcloneSectionValues(spec, effectiveProxy, insecureSkipVerify)
+	if err != nil {
+		return nil, err
+	}
+	f.storage.SetSection(baseSection, baseValues, persistFn)
+	cryptSection := ""
+	cleanup := func() error {
+		if cryptSection != "" {
+			f.storage.DeleteSection(cryptSection)
+		}
+		f.storage.DeleteSection(baseSection)
+		return nil
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			_ = cleanup()
+		}
+	}()
+
+	fsSpec := formatRemoteSpec(baseSection, remoteRoot)
+	if spec.CryptEnabled {
+		cryptSection = "crypt_" + instanceID
+		if err := f.storage.RegisterCryptSection(cryptSection, fsSpec, spec.CryptConfig); err != nil {
+			return nil, fmt.Errorf("configure crypt for remote %q: %w", spec.ID, err)
+		}
+		fsSpec = cryptSection + ":"
+	}
+
+	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
+	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && f.quarkOpener != nil {
+		rcloneCtx = withQuarkOpener(rcloneCtx, f.quarkOpener)
+	}
+	if spec.Driver == DriverPan123 && f.pan123Opener != nil {
+		rcloneCtx = withPan123Opener(rcloneCtx, f.pan123Opener)
+	}
+	if spec.Driver == DriverS3 && f.s3Opener != nil {
+		rcloneCtx = withS3Opener(rcloneCtx, f.s3Opener)
+	}
+
+	rfs, err := fs.NewFs(rcloneCtx, fsSpec)
+	if err != nil {
+		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
+	}
+
+	deltaClient, err := f.buildDeltaClient(spec, baseSection, effectiveProxy, insecureSkipVerify, remoteRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	opened = true
+	return NewRcloneBackend(
+		spec.Driver,
+		rfs,
+		spec.CryptEnabled,
+		effectiveProxy,
+		insecureSkipVerify,
+		spec.RateLimitQPS,
+		deltaClient,
+		cleanup,
+	), nil
+}
+
+func (f *Factory) openDirectQuark(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+) (Backend, error) {
+	opener := f.quarkOpener
+	if opener == nil {
+		opener = GetQuarkOpener()
+	}
+	if opener == nil {
+		return nil, errors.New("quark backend opener is not registered: call provider.RegisterQuarkOpener first")
+	}
+
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure quark http client: %w", err)
+	}
+
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
+			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
+				qps = parsed
+			}
+		}
+	}
+
+	var onCookieUpdate func(string)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onCookieUpdate = func(newCookie string) {
+			_ = update(map[string]string{"cookie": newCookie})
+		}
+	}
+
+	providerName := strings.TrimSpace(spec.Config["provider"])
+	if providerName == "" {
+		providerName = string(spec.Driver)
+	}
+
+	backend, err := opener(ctx, QuarkOptions{
+		Provider:           providerName,
+		BaseURL:            strings.TrimSpace(spec.Config["base_url"]),
+		RootFolderID:       strings.TrimSpace(spec.Config["root_folder_id"]),
+		Cookie:             spec.Config["cookie"],
+		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:         httpClient,
+		ProxyURL:           effectiveProxy,
+		InsecureSkipVerify: insecureSkipVerify,
+		RateLimitQPS:       qps,
+		OnCookieUpdate:     onCookieUpdate,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectPan123(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+) (Backend, error) {
+	opener := f.pan123Opener
+	if opener == nil {
+		opener = GetPan123Opener()
+	}
+	if opener == nil {
+		return nil, errors.New("pan123 backend opener is not registered: call provider.RegisterPan123Opener first")
+	}
+
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure pan123 http client: %w", err)
+	}
+
+	var tokenExpiresAt time.Time
+	if rawExp := strings.TrimSpace(spec.Config["token_expires_at"]); rawExp != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, rawExp); parseErr == nil {
+			tokenExpiresAt = parsed.UTC()
+		} else if parsed, parseErr := time.Parse(time.RFC3339, rawExp); parseErr == nil {
+			tokenExpiresAt = parsed.UTC()
+		}
+	}
+
+	var directLinkTTL int
+	if rawTTL := strings.TrimSpace(spec.Config["direct_link_ttl"]); rawTTL != "" {
+		if parsed, parseErr := strconv.Atoi(rawTTL); parseErr == nil && parsed > 0 {
+			directLinkTTL = parsed
+		}
+	}
+
+	var uploadConc int
+	if rawConc := strings.TrimSpace(spec.Config["upload_concurrency"]); rawConc != "" {
+		if parsed, parseErr := strconv.Atoi(rawConc); parseErr == nil && parsed > 0 {
+			uploadConc = parsed
+		}
+	}
+
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
+			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
+				qps = parsed
+			}
+		}
+	}
+
+	username := strings.TrimSpace(spec.Config["web_user"])
+	if username == "" {
+		username = strings.TrimSpace(spec.Config["web_username"])
+	}
+	if username == "" {
+		username = strings.TrimSpace(spec.Config["username"])
+	}
+	password := spec.Config["web_password"]
+	if password == "" {
+		password = spec.Config["password"]
+	}
+
+	var onTokenUpdate func(string, time.Time)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onTokenUpdate = func(accessToken string, expiresAt time.Time) {
+			values := map[string]string{"access_token": accessToken}
+			if !expiresAt.IsZero() {
+				values["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+			}
+			_ = update(values)
+		}
+	}
+
+	backend, err := opener(ctx, Pan123Options{
+		Protocol:           strings.TrimSpace(spec.Config["protocol"]),
+		ClientID:           strings.TrimSpace(spec.Config["client_id"]),
+		ClientSecret:       strings.TrimSpace(spec.Config["client_secret"]),
+		AccessToken:        strings.TrimSpace(spec.Config["access_token"]),
+		TokenExpiresAt:     tokenExpiresAt,
+		UseDirectLink:      parseBoolFlag(spec.Config["use_direct_link"]),
+		DirectLinkKey:      strings.TrimSpace(spec.Config["direct_link_key"]),
+		DirectLinkTTL:      directLinkTTL,
+		Username:           username,
+		Password:           password,
+		Platform:           strings.TrimSpace(spec.Config["platform"]),
+		RootFolderID:       strings.TrimSpace(spec.Config["root_folder_id"]),
+		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:         httpClient,
+		ProxyURL:           effectiveProxy,
+		InsecureSkipVerify: insecureSkipVerify,
+		RateLimitQPS:       qps,
+		UploadConcurrency:  uploadConc,
+		OnTokenUpdate:      onTokenUpdate,
+		OpenAPIBaseURL:     strings.TrimSpace(spec.Config["open_api_base_url"]),
+		WebLoginURL:        strings.TrimSpace(spec.Config["web_login_url"]),
+		WebAPIURL:          strings.TrimSpace(spec.Config["web_api_url"]),
+		WebOrigin:          strings.TrimSpace(spec.Config["web_origin"]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectS3(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+) (Backend, error) {
+	opener := f.s3Opener
+	if opener == nil {
+		opener = GetS3Opener()
+	}
+	if opener == nil {
+		return nil, errors.New("s3 backend opener is not registered: call provider.RegisterS3Opener first")
+	}
+
+	proxyURL := effectiveProxy
+	if proxyURL == "" {
+		if cfgProxy := strings.TrimSpace(spec.Config["proxy_url"]); cfgProxy != "" {
+			if err := validateProxySetting(cfgProxy); err != nil {
+				return nil, err
+			}
+			proxyURL = cfgProxy
+		}
+	}
+
+	httpClient, err := NewHTTPClient(proxyURL, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure s3 http client: %w", err)
+	}
+
+	var forcePathStyle *bool
+	if rawFPS := strings.TrimSpace(spec.Config["force_path_style"]); rawFPS != "" {
+		v := parseBoolFlag(rawFPS)
+		forcePathStyle = &v
+	}
+
+	var chunkSize int64
+	if rawChunk := strings.TrimSpace(spec.Config["chunk_size"]); rawChunk != "" {
+		if parsed, parseErr := parseS3ByteSize(rawChunk); parseErr == nil && parsed > 0 {
+			chunkSize = parsed
+		}
+	}
+
+	var uploadConc int
+	if rawConc := strings.TrimSpace(spec.Config["upload_concurrency"]); rawConc != "" {
+		if parsed, parseErr := strconv.Atoi(rawConc); parseErr == nil && parsed > 0 {
+			uploadConc = parsed
+		}
+	}
+
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
+			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
+				qps = parsed
+			}
+		}
+	}
+
+	backend, err := opener(ctx, S3Options{
+		Provider:             strings.TrimSpace(spec.Config["provider"]),
+		Endpoint:             strings.TrimSpace(spec.Config["endpoint"]),
+		Region:               strings.TrimSpace(spec.Config["region"]),
+		Bucket:               strings.TrimSpace(spec.Config["bucket"]),
+		AccessKeyID:          strings.TrimSpace(spec.Config["access_key_id"]),
+		SecretAccessKey:      spec.Config["secret_access_key"],
+		SessionToken:         strings.TrimSpace(spec.Config["session_token"]),
+		ForcePathStyle:       forcePathStyle,
+		ACL:                  strings.TrimSpace(spec.Config["acl"]),
+		StorageClass:         strings.TrimSpace(spec.Config["storage_class"]),
+		ServerSideEncryption: strings.TrimSpace(spec.Config["server_side_encryption"]),
+		ChunkSize:            chunkSize,
+		UploadConcurrency:    uploadConc,
+		DirectoryMarkers:     parseBoolFlag(spec.Config["directory_markers"]),
+		HTTPClient:           httpClient,
+		ProxyURL:             proxyURL,
+		InsecureSkipVerify:   insecureSkipVerify,
+		RateLimitQPS:         qps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) resolveProxy(ctx context.Context, specProxy string) string {
+	if p := strings.TrimSpace(specProxy); p != "" {
+		return p
+	}
+	if f.globalProxyFunc != nil {
+		return strings.TrimSpace(f.globalProxyFunc(ctx))
+	}
+	return ""
+}
+
+func (f *Factory) buildDeltaClient(
+	spec RemoteSpec,
+	baseSection string,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+) (DeltaProvider, error) {
+	switch spec.Driver {
+	case DriverOneDrive:
+		httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("configure onedrive delta http client: %w", err)
+		}
+		return NewOneDriveDeltaClient(OneDriveDeltaConfig{
+			BaseURL:    strings.TrimSpace(spec.Config["graph_base_url"]),
+			Region:     strings.TrimSpace(spec.Config["region"]),
+			DriveID:    strings.TrimSpace(spec.Config["drive_id"]),
+			RemoteRoot: remoteRoot,
+			HTTPClient: httpClient,
+			TokenFunc:  f.oauthTokenFunc(spec, baseSection, httpClient),
+		}), nil
+
+	case DriverGDrive:
+		httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("configure gdrive delta http client: %w", err)
+		}
+		return NewGDriveDeltaClient(GDriveDeltaConfig{
+			BaseURL:     strings.TrimSpace(spec.Config["api_base_url"]),
+			TeamDriveID: strings.TrimSpace(spec.Config["team_drive"]),
+			HTTPClient:  httpClient,
+			TokenFunc:   f.oauthTokenFunc(spec, baseSection, httpClient),
+		}), nil
+
+	default:
+		return nil, nil
+	}
+}
+
+const oauthRefreshLeeway = 2 * time.Minute
+
+func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *http.Client) func(context.Context) (string, error) {
+	var refreshMu sync.Mutex
+	driver := spec.Driver
+	region := strings.TrimSpace(spec.Config["region"])
+	tenant := strings.TrimSpace(spec.Config["tenant_id"])
+	if tenant == "" {
+		tenant = strings.TrimSpace(spec.Config["tenant"])
+	}
+	clientID := strings.TrimSpace(spec.Config["client_id"])
+	clientSecret := strings.TrimSpace(spec.Config["client_secret"])
+
+	readToken := func() (*OAuthToken, error) {
+		raw, ok := f.storage.GetValue(section, "token")
+		if !ok || strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("%w: empty oauth token in section %q", ErrAuthExpired, section)
+		}
+		var tok OAuthToken
+		if err := json.Unmarshal([]byte(raw), &tok); err != nil {
+			return nil, fmt.Errorf("parse oauth token in section %q: %w", section, err)
+		}
+		return &tok, nil
+	}
+
+	return func(ctx context.Context) (string, error) {
+		tok, err := readToken()
+		if err != nil {
+			return "", err
+		}
+		access := strings.TrimSpace(tok.AccessToken)
+		refresh := strings.TrimSpace(tok.RefreshToken)
+
+		// Fast path: non-empty access token with >2m remaining before expiry.
+		if !tok.Expiry.IsZero() && time.Until(tok.Expiry) > oauthRefreshLeeway && access != "" {
+			return access, nil
+		}
+		// Static token with no expiry and no refresh_token.
+		if tok.Expiry.IsZero() && access != "" && refresh == "" {
+			return access, nil
+		}
+		// Expired (or missing access_token) with no refresh_token available.
+		if refresh == "" {
+			if !tok.Expiry.IsZero() && time.Until(tok.Expiry) > 0 && access != "" {
+				return access, nil
+			}
+			return "", fmt.Errorf("%w: oauth token expired and missing refresh_token in section %q", ErrAuthExpired, section)
+		}
+
+		// Double-checked per-section locking ensures concurrent Delta calls for the
+		// same remote perform only a single token refresh.
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
+		tok, err = readToken()
+		if err != nil {
+			return "", err
+		}
+		access = strings.TrimSpace(tok.AccessToken)
+		refresh = strings.TrimSpace(tok.RefreshToken)
+
+		if !tok.Expiry.IsZero() && time.Until(tok.Expiry) > oauthRefreshLeeway && access != "" {
+			return access, nil
+		}
+		if refresh == "" {
+			if (tok.Expiry.IsZero() || time.Until(tok.Expiry) > 0) && access != "" {
+				return access, nil
+			}
+			return "", fmt.Errorf("%w: oauth token expired and missing refresh_token in section %q", ErrAuthExpired, section)
+		}
+
+		var refreshed *OAuthToken
+		switch driver {
+		case DriverOneDrive:
+			refreshed, err = RefreshOneDriveToken(ctx, httpClient, region, tenant, clientID, clientSecret, refresh)
+		case DriverGDrive:
+			refreshed, err = RefreshGDriveToken(ctx, httpClient, clientID, clientSecret, refresh)
+		default:
+			return "", fmt.Errorf("%w: unsupported oauth refresh driver %q in section %q", ErrAuthExpired, driver, section)
+		}
+		if err != nil {
+			return "", err
+		}
+
+		if strings.TrimSpace(refreshed.TokenType) == "" && strings.TrimSpace(tok.TokenType) != "" {
+			refreshed.TokenType = tok.TokenType
+		}
+		if strings.TrimSpace(refreshed.Scope) == "" && strings.TrimSpace(tok.Scope) != "" {
+			refreshed.Scope = tok.Scope
+		}
+
+		raw, err := json.Marshal(refreshed)
+		if err != nil {
+			return "", fmt.Errorf("marshal refreshed oauth token in section %q: %w", section, err)
+		}
+		f.storage.SetValue(section, "token", string(raw))
+		return strings.TrimSpace(refreshed.AccessToken), nil
+	}
+}
+
+func (f *Factory) ensureOneDriveDriveMeta(
+	ctx context.Context,
+	spec *RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	persistUpdate func(map[string]string) error,
+) error {
+	if spec == nil {
+		return nil
+	}
+	if strings.TrimSpace(spec.Config["drive_id"]) != "" && strings.TrimSpace(spec.Config["drive_type"]) != "" {
+		return nil
+	}
+	rawTok := strings.TrimSpace(spec.Config["token"])
+	if rawTok == "" {
+		return nil
+	}
+
+	var tok OAuthToken
+	if err := json.Unmarshal([]byte(rawTok), &tok); err != nil {
+		return fmt.Errorf("parse onedrive token for drive discovery: %w", err)
+	}
+
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("configure onedrive drive discovery http client: %w", err)
+	}
+
+	cfg := cloneStringMap(spec.Config)
+	region := strings.TrimSpace(cfg["region"])
+	tenant := strings.TrimSpace(cfg["tenant_id"])
+	if tenant == "" {
+		tenant = strings.TrimSpace(cfg["tenant"])
+	}
+	clientID := strings.TrimSpace(cfg["client_id"])
+	clientSecret := strings.TrimSpace(cfg["client_secret"])
+	graphBase := strings.TrimSpace(cfg["graph_base_url"])
+
+	refreshIfPossible := func() (string, error) {
+		if strings.TrimSpace(tok.RefreshToken) == "" || clientID == "" {
+			return "", fmt.Errorf("%w: onedrive access token expired and cannot refresh without client_id/refresh_token", ErrAuthExpired)
+		}
+		refreshed, rerr := RefreshOneDriveToken(ctx, httpClient, region, tenant, clientID, clientSecret, tok.RefreshToken)
+		if rerr != nil {
+			return "", rerr
+		}
+		if strings.TrimSpace(refreshed.TokenType) == "" && strings.TrimSpace(tok.TokenType) != "" {
+			refreshed.TokenType = tok.TokenType
+		}
+		if strings.TrimSpace(refreshed.Scope) == "" && strings.TrimSpace(tok.Scope) != "" {
+			refreshed.Scope = tok.Scope
+		}
+		raw, merr := json.Marshal(refreshed)
+		if merr != nil {
+			return "", fmt.Errorf("marshal refreshed onedrive token: %w", merr)
+		}
+		tok = *refreshed
+		cfg["token"] = string(raw)
+		return strings.TrimSpace(refreshed.AccessToken), nil
+	}
+
+	accessToken := strings.TrimSpace(tok.AccessToken)
+	refreshedOnce := false
+	if accessToken == "" || (!tok.Expiry.IsZero() && time.Until(tok.Expiry) <= 30*time.Second) {
+		if strings.TrimSpace(tok.RefreshToken) != "" && clientID != "" {
+			nextToken, rerr := refreshIfPossible()
+			if rerr != nil {
+				return rerr
+			}
+			accessToken = nextToken
+			refreshedOnce = true
+		}
+	}
+
+	info, err := DiscoverOneDriveDrive(ctx, httpClient, region, graphBase, accessToken)
+	if err != nil && errors.Is(err, ErrAuthExpired) && !refreshedOnce && strings.TrimSpace(tok.RefreshToken) != "" && clientID != "" {
+		if nextToken, rerr := refreshIfPossible(); rerr == nil {
+			info, err = DiscoverOneDriveDrive(ctx, httpClient, region, graphBase, nextToken)
+		}
+	}
+	if err != nil {
+		return ClassifyError(fmt.Errorf("discover onedrive drive metadata: %w", err))
+	}
+
+	if strings.TrimSpace(cfg["drive_id"]) == "" {
+		cfg["drive_id"] = info.DriveID
+	}
+	if strings.TrimSpace(cfg["drive_type"]) == "" {
+		cfg["drive_type"] = info.DriveType
+	}
+	spec.Config = cfg
+
+	if persistUpdate != nil {
+		if err := persistUpdate(cfg); err != nil {
+			return fmt.Errorf("save discovered onedrive configuration: %w", err)
+		}
+	}
+	return nil
+}
+
+func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSkipVerify bool) (map[string]string, error) {
+	vals := make(map[string]string, len(spec.Config)+4)
+	for k, v := range spec.Config {
+		if k == "insecure_skip_verify" || k == "graph_base_url" || k == "api_base_url" {
+			continue
+		}
+		vals[k] = v
+	}
+
+	switch spec.Driver {
+	case DriverWebDAV:
+		vals["type"] = "webdav"
+		vals["vendor"] = normalizeWebDAVVendor(spec.Config["vendor"])
+		if rawPass := spec.Config["pass"]; rawPass != "" {
+			obscured, err := EnsureObscured(rawPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure webdav password: %w", err)
+			}
+			vals["pass"] = obscured
+		}
+
+	case DriverOneDrive:
+		vals["type"] = "onedrive"
+		if strings.TrimSpace(vals["region"]) == "" {
+			vals["region"] = OneDriveRegionGlobal
+		}
+		// Map fn-cloudsync's tenant_id field to rclone's native `tenant` option when set to a non-default tenant.
+		if strings.TrimSpace(vals["tenant"]) == "" {
+			if tid := strings.TrimSpace(vals["tenant_id"]); tid != "" && !strings.EqualFold(tid, "common") {
+				vals["tenant"] = tid
+			}
+		}
+
+	case DriverGDrive:
+		vals["type"] = "drive"
+		if strings.TrimSpace(vals["skip_gdocs"]) == "" {
+			vals["skip_gdocs"] = "true"
+		}
+
+	case DriverQuark, DriverUC:
+		vals["type"] = string(spec.Driver)
+		vals["provider"] = string(spec.Driver)
+		if spec.RateLimitQPS > 0 {
+			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
+		}
+		if effectiveProxy != "" {
+			vals["proxy_url"] = effectiveProxy
+		}
+		if insecureSkipVerify {
+			vals["insecure_skip_verify"] = "true"
+		}
+
+	case DriverPan123:
+		vals["type"] = "pan123"
+		if spec.RateLimitQPS > 0 {
+			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
+		}
+		if effectiveProxy != "" {
+			vals["proxy_url"] = effectiveProxy
+		}
+		if insecureSkipVerify {
+			vals["insecure_skip_verify"] = "true"
+		}
+
+	case DriverSFTP:
+		vals["type"] = "sftp"
+		if host := strings.TrimSpace(spec.Config["host"]); host != "" {
+			vals["host"] = host
+		} else {
+			delete(vals, "host")
+		}
+		if user := strings.TrimSpace(spec.Config["user"]); user != "" {
+			vals["user"] = user
+		} else {
+			delete(vals, "user")
+		}
+		port := strings.TrimSpace(spec.Config["port"])
+		if port == "" {
+			port = "22"
+		}
+		vals["port"] = port
+
+		if rawPass := spec.Config["pass"]; rawPass != "" {
+			obscured, err := EnsureObscured(rawPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure sftp password: %w", err)
+			}
+			vals["pass"] = obscured
+		} else {
+			delete(vals, "pass")
+		}
+		if rawKeyPass := spec.Config["key_file_pass"]; rawKeyPass != "" {
+			obscured, err := EnsureObscured(rawKeyPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure sftp key_file_pass: %w", err)
+			}
+			vals["key_file_pass"] = obscured
+		} else {
+			delete(vals, "key_file_pass")
+		}
+		if rawPEM := strings.TrimSpace(spec.Config["key_pem"]); rawPEM != "" {
+			normPEM := strings.ReplaceAll(rawPEM, "\r\n", "\n")
+			normPEM = strings.ReplaceAll(normPEM, "\r", "\n")
+			normPEM = strings.ReplaceAll(normPEM, "\n", `\n`)
+			vals["key_pem"] = normPEM
+		} else {
+			delete(vals, "key_pem")
+		}
+
+		delete(vals, "known_hosts")
+		if khf := strings.TrimSpace(vals["known_hosts_file"]); khf != "" {
+			vals["known_hosts_file"] = khf
+		} else {
+			delete(vals, "known_hosts_file")
+		}
+		combinedHostKeys := strings.TrimSpace(strings.Join([]string{
+			spec.Config["host_keys"],
+			spec.Config["known_hosts"],
+		}, "\n"))
+		if normalized := NormalizeSFTPHostKeys(combinedHostKeys); normalized != "" {
+			vals["host_keys"] = normalized
+			if strings.EqualFold(vals["known_hosts_file"], "none") {
+				delete(vals, "known_hosts_file")
+			}
+		} else {
+			delete(vals, "host_keys")
+			if vals["known_hosts_file"] == "" && !parseBoolFlag(vals["pin_host_key"]) {
+				vals["known_hosts_file"] = "none"
+			}
+		}
+
+		for _, k := range []string{
+			"shell_type", "disable_hashcheck", "set_modtime",
+			"idle_timeout", "concurrency", "chunk_size",
+			"key_file", "pubkey", "pubkey_file",
+		} {
+			if v := strings.TrimSpace(spec.Config[k]); v != "" {
+				vals[k] = v
+			} else {
+				delete(vals, k)
+			}
+		}
+
+	case DriverSMB:
+		vals["type"] = "smb"
+		if host := strings.TrimSpace(spec.Config["host"]); host != "" {
+			vals["host"] = host
+		} else {
+			delete(vals, "host")
+		}
+		port := strings.TrimSpace(spec.Config["port"])
+		if port == "" {
+			port = "445"
+		}
+		vals["port"] = port
+		if user := strings.TrimSpace(spec.Config["user"]); user != "" {
+			vals["user"] = user
+		} else {
+			delete(vals, "user")
+		}
+		if rawPass := spec.Config["pass"]; rawPass != "" {
+			obscured, err := EnsureObscured(rawPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure smb password: %w", err)
+			}
+			vals["pass"] = obscured
+		} else {
+			delete(vals, "pass")
+		}
+		domain := strings.TrimSpace(spec.Config["domain"])
+		if domain == "" {
+			domain = "WORKGROUP"
+		}
+		vals["domain"] = domain
+
+		for _, k := range []string{
+			"spn", "hide_special_share", "case_insensitive", "idle_timeout",
+		} {
+			if v := strings.TrimSpace(spec.Config[k]); v != "" {
+				vals[k] = v
+			} else {
+				delete(vals, k)
+			}
+		}
+
+	case DriverS3:
+		vals["type"] = "s3"
+		for _, k := range []string{
+			"provider", "endpoint", "region", "bucket", "access_key_id",
+			"session_token", "force_path_style", "acl", "storage_class",
+			"server_side_encryption", "chunk_size", "upload_concurrency",
+			"directory_markers", "proxy_url", "rate_limit_qps",
+		} {
+			if v := strings.TrimSpace(spec.Config[k]); v != "" {
+				vals[k] = v
+			} else {
+				delete(vals, k)
+			}
+		}
+		if spec.Config["secret_access_key"] != "" {
+			vals["secret_access_key"] = spec.Config["secret_access_key"]
+		} else {
+			delete(vals, "secret_access_key")
+		}
+		if spec.RateLimitQPS > 0 {
+			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
+		}
+		if effectiveProxy != "" {
+			vals["proxy_url"] = effectiveProxy
+		}
+		if insecureSkipVerify {
+			vals["insecure_skip_verify"] = "true"
+		}
+
+	default:
+		return nil, fmt.Errorf("unsupported storage driver: %q", spec.Driver)
+	}
+
+	return vals, nil
+}
+
+func normalizeWebDAVVendor(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "standard", "openlist", "alist", "other":
+		return "other"
+	case "nextcloud":
+		return "nextcloud"
+	case "owncloud":
+		return "owncloud"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func validateProxySetting(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "direct") {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid proxy URL %q: %w", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("unsupported proxy scheme %q: must be http, https, socks5, or direct", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid proxy URL %q: missing host", raw)
+	}
+	return nil
+}
+
+func sanitizeSectionName(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "remote"
+	}
+	return out
+}
+
+func formatRemoteSpec(section, remoteRoot string) string {
+	if remoteRoot == "" {
+		return section + ":"
+	}
+	return section + ":" + remoteRoot
+}
+
+// rootScopedBackend prefixes all paths with root for direct (non-rclone) backends like Quark Pan.
+type rootScopedBackend struct {
+	inner Backend
+	root  string
+}
+
+var _ Backend = (*rootScopedBackend)(nil)
+
+func (b *rootScopedBackend) prefix(p string) string {
+	norm := normalizeRemotePath(p)
+	if norm == "" {
+		return b.root
+	}
+	return b.root + "/" + norm
+}
+
+func (b *rootScopedBackend) strip(rel string) string {
+	norm := normalizeRemotePath(rel)
+	if norm == b.root {
+		return ""
+	}
+	return strings.TrimPrefix(norm, b.root+"/")
+}
+
+func (b *rootScopedBackend) Capabilities() Capabilities { return b.inner.Capabilities() }
+
+func (b *rootScopedBackend) List(ctx context.Context, remotePath string) ([]RemoteEntry, error) {
+	entries, err := b.inner.List(ctx, b.prefix(remotePath))
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		entry := &entries[i]
+		if !ValidRelativePath(entry.RelPath) || !strings.HasPrefix(entry.RelPath, b.root+"/") {
+			return nil, fmt.Errorf("invalid path %q in remote root %q", entry.RelPath, b.root)
+		}
+		entry.RelPath = strings.TrimPrefix(entry.RelPath, b.root+"/")
+	}
+	return entries, nil
+}
+
+func (b *rootScopedBackend) Stat(ctx context.Context, remotePath string) (RemoteEntry, error) {
+	entry, err := b.inner.Stat(ctx, b.prefix(remotePath))
+	if err != nil {
+		return RemoteEntry{}, err
+	}
+	entry.RelPath = b.strip(entry.RelPath)
+	return entry, nil
+}
+
+func (b *rootScopedBackend) Put(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time) (RemoteEntry, error) {
+	entry, err := b.inner.Put(ctx, b.prefix(remotePath), r, size, modTime)
+	if err != nil {
+		return RemoteEntry{}, err
+	}
+	entry.RelPath = b.strip(entry.RelPath)
+	return entry, nil
+}
+
+func (b *rootScopedBackend) Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
+	return b.inner.Open(ctx, b.prefix(remotePath), offset)
+}
+
+func (b *rootScopedBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEntry, error) {
+	entry, err := b.inner.Mkdir(ctx, b.prefix(remotePath))
+	if err != nil {
+		return RemoteEntry{}, err
+	}
+	entry.RelPath = b.strip(entry.RelPath)
+	return entry, nil
+}
+
+func (b *rootScopedBackend) Delete(ctx context.Context, remotePath string) error {
+	return b.inner.Delete(ctx, b.prefix(remotePath))
+}
+
+func (b *rootScopedBackend) Move(ctx context.Context, srcPath, dstPath string) error {
+	return b.inner.Move(ctx, b.prefix(srcPath), b.prefix(dstPath))
+}
+
+func (b *rootScopedBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaChange, string, bool, error) {
+	return b.inner.DeltaList(ctx, cursor)
+}
+
+func (b *rootScopedBackend) TestConnection(ctx context.Context) error {
+	return b.inner.TestConnection(ctx)
+}
+
+func (b *rootScopedBackend) Close() error {
+	return b.inner.Close()
+}

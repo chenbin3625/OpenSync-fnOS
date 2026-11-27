@@ -1,0 +1,663 @@
+package api
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+)
+
+const (
+	diagnosticsLogTailBytes = 64 * 1024
+	maintenanceLoopInterval = 12 * time.Hour
+)
+
+var (
+	reURLCredentials  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s"']+?)@`)
+	reAuthHeader      = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"',;}\]]+)`)
+	reBearerToken     = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9\-._~+/]+=*)`)
+	reCookieKV        = regexp.MustCompile(`(?i)(__puus|__pus|__kp|__kps|__ktd|__uid|b-user-id)\s*=\s*([^\s;"',}\]]+)`)
+	reCookieHeader    = regexp.MustCompile(`(?i)((?:set-)?cookie\s*[:=]\s*["']?)([^"'\r\n}]+)`)
+	reJSONSecretField = regexp.MustCompile(`(?i)(\\?"?(?:access_token|refresh_token|id_token|bearer_token|session_token|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\\?"?\s*:\s*\\?")((?:[^"\\]|\\[^"])+)(\\?")`)
+	reKVSecretField   = regexp.MustCompile(`(?i)(\b(?:access_token|refresh_token|id_token|bearer_token|session_token|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\s*=\s*)([^\s"',;}\]]+)`)
+)
+
+// RegisterPhase3Routes wires Phase 3 task editing, log search, system stats,
+// diagnostics export, and maintenance cleanup endpoints onto mux.
+func (s *Server) RegisterPhase3Routes(mux *http.ServeMux) {
+	mux.HandleFunc("PUT /api/v1/tasks/{id}", s.handleUpdateTask)
+	mux.HandleFunc("GET /api/v1/logs/search", s.handleSearchLogs)
+	mux.HandleFunc("GET /api/v1/system/stats", s.handleSystemStats)
+	mux.HandleFunc("GET /api/v1/system/diagnostics", s.handleDiagnosticsExport)
+	mux.HandleFunc("POST /api/v1/system/maintenance/cleanup", s.handleMaintenanceCleanup)
+}
+
+func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetTask(r.Context(), id)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
+		return
+	}
+
+	var req struct {
+		Name                *string   `json:"name"`
+		LocalPath           *string   `json:"local_path"`
+		RemotePath          *string   `json:"remote_path"`
+		Mode                *string   `json:"mode"`
+		ConflictPolicy      *string   `json:"conflict_policy"`
+		DeletePolicy        *string   `json:"delete_policy"`
+		IgnoreRules         *[]string `json:"ignore_rules"`
+		WatchEnabled        *bool     `json:"watch_enabled"`
+		ScanIntervalSec     *int      `json:"scan_interval_sec"`
+		DeltaIntervalSec    *int      `json:"delta_interval_sec"`
+		Concurrency         *int      `json:"concurrency"`
+		BandwidthUpKBps     *int      `json:"bandwidth_up_kbps"`
+		BandwidthDownKBps   *int      `json:"bandwidth_down_kbps"`
+		MassDeleteThreshold *float64  `json:"mass_delete_threshold"`
+		Enabled             *bool     `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "INVALID_TASK", "任务名称不能为空")
+			return
+		}
+		existing.Name = name
+	}
+	if req.RemotePath != nil {
+		rp := *req.RemotePath
+		if rp == "" || !provider.ValidTaskRoot(rp) {
+			writeError(w, http.StatusBadRequest, "INVALID_TASK", "远端路径为空或包含不支持的目录段")
+			return
+		}
+		existing.RemotePath = rp
+	}
+	if req.Mode != nil {
+		mode := strings.TrimSpace(*req.Mode)
+		switch mode {
+		case "upload_only", "download_only", "bidirectional":
+			existing.Mode = mode
+		default:
+			writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
+			return
+		}
+	}
+	if req.ConflictPolicy != nil {
+		cp := strings.TrimSpace(*req.ConflictPolicy)
+		if cp != "" {
+			switch cp {
+			case "keep_both_rename_local", "local_wins", "remote_wins", "skip":
+				existing.ConflictPolicy = cp
+			default:
+				writeError(w, http.StatusBadRequest, "INVALID_CONFLICT_POLICY", "不支持的冲突处理策略")
+				return
+			}
+		}
+	}
+	if req.DeletePolicy != nil {
+		dp := strings.TrimSpace(*req.DeletePolicy)
+		if dp != "" {
+			switch dp {
+			case "propagate", "trash_local", "ignore_delete":
+				existing.DeletePolicy = dp
+			default:
+				writeError(w, http.StatusBadRequest, "INVALID_DELETE_POLICY", "不支持的删除传播策略")
+				return
+			}
+		}
+	}
+	if req.LocalPath != nil {
+		if s.fnosMgr == nil {
+			writeError(w, http.StatusInternalServerError, "FNOS_UNAVAILABLE", "fnOS 路径校验器未初始化")
+			return
+		}
+		validLocal, verr := s.fnosMgr.ValidatePath(*req.LocalPath)
+		if verr != nil {
+			code := http.StatusBadRequest
+			if errors.Is(verr, fnos.ErrPathNotAuthorized) {
+				code = http.StatusForbidden
+			}
+			writeError(w, code, "INVALID_LOCAL_PATH", verr.Error())
+			return
+		}
+		existing.LocalPath = validLocal
+	}
+	if req.IgnoreRules != nil {
+		if *req.IgnoreRules == nil {
+			existing.IgnoreRules = []string{}
+		} else {
+			rules := make([]string, len(*req.IgnoreRules))
+			copy(rules, *req.IgnoreRules)
+			existing.IgnoreRules = rules
+		}
+	}
+	if req.WatchEnabled != nil {
+		existing.WatchEnabled = *req.WatchEnabled
+	}
+	if req.ScanIntervalSec != nil {
+		if *req.ScanIntervalSec <= 0 {
+			existing.ScanIntervalSec = 1800
+		} else {
+			existing.ScanIntervalSec = *req.ScanIntervalSec
+		}
+	}
+	if req.DeltaIntervalSec != nil {
+		if *req.DeltaIntervalSec <= 0 {
+			existing.DeltaIntervalSec = 120
+		} else {
+			existing.DeltaIntervalSec = *req.DeltaIntervalSec
+		}
+	}
+	if req.Concurrency != nil {
+		c := *req.Concurrency
+		if c <= 0 {
+			c = 3
+		} else if c > 16 {
+			c = 16
+		}
+		existing.Concurrency = c
+	}
+	if req.BandwidthUpKBps != nil {
+		if *req.BandwidthUpKBps < 0 {
+			existing.BandwidthUpKBps = 0
+		} else {
+			existing.BandwidthUpKBps = *req.BandwidthUpKBps
+		}
+	}
+	if req.BandwidthDownKBps != nil {
+		if *req.BandwidthDownKBps < 0 {
+			existing.BandwidthDownKBps = 0
+		} else {
+			existing.BandwidthDownKBps = *req.BandwidthDownKBps
+		}
+	}
+	if req.MassDeleteThreshold != nil {
+		th := *req.MassDeleteThreshold
+		if th <= 0 {
+			th = 0.5
+		} else if th > 1.0 {
+			th = 1.0
+		}
+		existing.MassDeleteThreshold = th
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+
+	update := func() error { return s.store.UpdateTask(r.Context(), existing) }
+	if s.scheduler == nil {
+		err = update()
+	} else {
+		err = s.scheduler.UpdateTaskConfig(id, update)
+	}
+	if err != nil {
+		if errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			writeError(w, http.StatusConflict, "TASK_ALREADY_RUNNING", "请等待当前同步结束后再编辑任务")
+			return
+		}
+		if isNotFound(err) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "同步任务不存在")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "TASK_UPDATE_FAILED", err.Error())
+		return
+	}
+
+	updated, err := s.store.GetTask(r.Context(), id)
+	if err != nil {
+		updated = existing
+	}
+
+	if s.scheduler != nil {
+		_ = s.scheduler.ReloadTasks(context.Background())
+	}
+	if s.wsHub != nil {
+		s.wsHub.Broadcast("task.state", map[string]any{
+			"task_id": updated.ID,
+			"status":  updated.Status,
+			"enabled": updated.Enabled,
+		})
+	}
+	writeData(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	beforeID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("before_id")), 10, 64)
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+
+	page, err := s.store.SearchTransferLogs(r.Context(), store.LogFilter{
+		TaskID:   strings.TrimSpace(q.Get("task_id")),
+		Status:   strings.TrimSpace(q.Get("status")),
+		Query:    strings.TrimSpace(q.Get("q")),
+		BeforeID: beforeID,
+		Limit:    limit,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "LOGS_SEARCH_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, page)
+}
+
+func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
+	today, err := s.store.TodayTransferStats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "STATS_READ_FAILED", err.Error())
+		return
+	}
+	remotesSummary, err := s.store.GetRemotesSummary(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTES_SUMMARY_FAILED", err.Error())
+		return
+	}
+	watchUsed, watchLimit := s.currentWatchStats()
+
+	writeData(w, http.StatusOK, map[string]any{
+		"today":           today,
+		"watch_used":      watchUsed,
+		"watch_limit":     watchLimit,
+		"remotes_summary": remotesSummary,
+	})
+}
+
+func (s *Server) currentWatchStats() (used int, limit int) {
+	if s.scheduler != nil {
+		used, limit = s.scheduler.WatchStats()
+	}
+	if limit == 0 {
+		limit = fnos.ReadInotifyInfo().MaxUserWatches
+	}
+	return used, limit
+}
+
+func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	dbStats, err := s.store.Stats(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	settings.ProxyURL = redactURLCredentials(settings.ProxyURL)
+
+	remotes, err := s.store.ListRemotes(ctx, s.cipher)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	redactedRemotes := make([]store.Remote, 0, len(remotes))
+	for _, rm := range remotes {
+		redactedRemotes = append(redactedRemotes, sanitizeRemoteForDiagnostics(rm))
+	}
+
+	tasks, err := s.store.ListTasks(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	for i := range tasks {
+		tasks[i].LastError = redactSecretsText(tasks[i].LastError)
+	}
+
+	recentRuns, err := s.store.ListRecentRunsAll(ctx, 30)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	for i := range recentRuns {
+		recentRuns[i].ErrorSummary = redactSecretsText(recentRuns[i].ErrorSummary)
+	}
+
+	openConflicts, err := s.store.ListConflicts(ctx, "open", "", 200)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+
+	errorPage, err := s.store.SearchTransferLogs(ctx, store.LogFilter{
+		Status: "failed",
+		Limit:  200,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	for i := range errorPage.Items {
+		errorPage.Items[i].ErrorMsg = redactSecretsText(errorPage.Items[i].ErrorMsg)
+	}
+
+	watchUsed, watchLimit := s.currentWatchStats()
+	var fnosSnap any
+	if s.fnosMgr != nil {
+		fnosSnap = s.fnosMgr.Snapshot()
+	}
+	systemDoc := map[string]any{
+		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"version":      config.Version,
+		"commit":       config.Commit,
+		"build_time":   config.BuildTime,
+		"go_version":   runtime.Version(),
+		"os":           runtime.GOOS,
+		"arch":         runtime.GOARCH,
+		"dev_mode":     s.devMode,
+		"uptime_sec":   int64(time.Since(s.startedAt).Seconds()),
+		"fnos":         fnosSnap,
+		"db":           dbStats,
+		"watch_stats": map[string]int{
+			"watch_used":  watchUsed,
+			"watch_limit": watchLimit,
+		},
+	}
+
+	appLogTail := readAppLogTail(diagnosticsLogTailBytes)
+
+	type zipPayload struct {
+		name    string
+		content []byte
+	}
+	entries := make([]zipPayload, 0, 8)
+	appendJSON := func(name string, v any) error {
+		raw, merr := json.MarshalIndent(v, "", "  ")
+		if merr != nil {
+			return fmt.Errorf("marshal %s: %w", name, merr)
+		}
+		scrubbed := redactSecretsText(string(raw))
+		entries = append(entries, zipPayload{name: name, content: []byte(scrubbed + "\n")})
+		return nil
+	}
+
+	if err := appendJSON("system.json", systemDoc); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	if err := appendJSON("settings.json", settings); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	if err := appendJSON("remotes.json", redactedRemotes); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	if err := appendJSON("tasks.json", tasks); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	if err := appendJSON("recent_runs.json", recentRuns); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	if err := appendJSON("open_conflicts.json", openConflicts); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	if err := appendJSON("recent_errors.json", errorPage.Items); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_FAILED", err.Error())
+		return
+	}
+	entries = append(entries, zipPayload{
+		name:    "app_log_tail.txt",
+		content: []byte(redactSecretsText(appLogTail)),
+	})
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	now := time.Now()
+	for _, item := range entries {
+		hdr := &zip.FileHeader{
+			Name:     item.name,
+			Method:   zip.Deflate,
+			Modified: now,
+		}
+		fw, cerr := zw.CreateHeader(hdr)
+		if cerr != nil {
+			_ = zw.Close()
+			writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_ZIP_FAILED", cerr.Error())
+			return
+		}
+		if _, werr := fw.Write(item.content); werr != nil {
+			_ = zw.Close()
+			writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_ZIP_FAILED", werr.Error())
+			return
+		}
+	}
+	if err := zw.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "DIAGNOSTICS_ZIP_FAILED", err.Error())
+		return
+	}
+
+	filename := fmt.Sprintf("fn-cloudsync-diagnostics-%s.zip", now.Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request) {
+	logsDeleted, runsDeleted, trashDeleted, err := s.RunMaintenanceCleanup(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "MAINTENANCE_CLEANUP_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"logs_deleted":       logsDeleted,
+		"runs_deleted":       runsDeleted,
+		"trash_dirs_deleted": trashDeleted,
+	})
+}
+
+// RunMaintenanceCleanup executes SQLite log/run retention pruning and local .fncloudsync_trash
+// cleanup across all configured sync task roots.
+func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, runsDeleted int64, trashDeleted int, err error) {
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("load settings for cleanup: %w", err)
+	}
+	if settings.LogRetentionDays < 1 {
+		settings.LogRetentionDays = 30
+	}
+	if settings.TrashRetentionDays < 1 {
+		settings.TrashRetentionDays = 14
+	}
+
+	logsDeleted, runsDeleted, err = s.store.CleanupOldRecords(ctx, settings.LogRetentionDays)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	tasks, err := s.store.ListTasks(ctx)
+	if err != nil {
+		return logsDeleted, runsDeleted, 0, fmt.Errorf("list tasks for trash cleanup: %w", err)
+	}
+	roots := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		if s.fnosMgr == nil {
+			break
+		}
+		if info, err := os.Lstat(t.LocalPath); err == nil && info.IsDir() {
+			if p, err := s.fnosMgr.ValidatePath(t.LocalPath); err == nil {
+				roots = append(roots, p)
+			}
+		}
+	}
+
+	trashDeleted, err = fnos.CleanupTrashDirs(roots, settings.TrashRetentionDays)
+	if err != nil {
+		return logsDeleted, runsDeleted, trashDeleted, err
+	}
+	return logsDeleted, runsDeleted, trashDeleted, nil
+}
+
+// StartMaintenanceLoop launches a background goroutine that invokes RunMaintenanceCleanup
+// every 12 hours until ctx is canceled.
+func (s *Server) StartMaintenanceLoop(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		ticker := time.NewTicker(maintenanceLoopInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				logsDel, runsDel, trashDel, err := s.RunMaintenanceCleanup(runCtx)
+				cancel()
+				if err != nil {
+					slog.Warn("scheduled maintenance cleanup failed", "err", err)
+					continue
+				}
+				if logsDel > 0 || runsDel > 0 || trashDel > 0 {
+					slog.Info("scheduled maintenance cleanup completed",
+						"logs_deleted", logsDel,
+						"runs_deleted", runsDel,
+						"trash_dirs_deleted", trashDel,
+					)
+				}
+			}
+		}
+	}()
+}
+
+func sanitizeRemoteForDiagnostics(rm store.Remote) store.Remote {
+	masked := store.MaskRemoteSecrets(rm)
+	masked.ProxyURL = redactURLCredentials(masked.ProxyURL)
+	masked.LastError = redactSecretsText(masked.LastError)
+
+	if len(masked.Config) > 0 {
+		clean := make(map[string]string, len(masked.Config))
+		for k, v := range masked.Config {
+			if isSecretKeyName(k) && v != "" {
+				clean[k] = "********"
+			} else {
+				clean[k] = redactSecretsText(v)
+			}
+		}
+		masked.Config = clean
+	}
+	if len(masked.CryptConfig) > 0 {
+		clean := make(map[string]string, len(masked.CryptConfig))
+		for k, v := range masked.CryptConfig {
+			if isSecretKeyName(k) && v != "" {
+				clean[k] = "********"
+			} else {
+				clean[k] = redactSecretsText(v)
+			}
+		}
+		masked.CryptConfig = clean
+	}
+	return masked
+}
+
+func isSecretKeyName(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{"pass", "secret", "token", "cookie", "auth", "key", "cred"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactURLCredentials(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.User != nil {
+		var b strings.Builder
+		b.WriteString(u.Scheme)
+		b.WriteString("://***:***@")
+		b.WriteString(u.Host)
+		b.WriteString(u.EscapedPath())
+		if u.RawQuery != "" {
+			b.WriteByte('?')
+			b.WriteString(u.RawQuery)
+		}
+		if u.Fragment != "" {
+			b.WriteByte('#')
+			b.WriteString(u.Fragment)
+		}
+		return b.String()
+	}
+	return reURLCredentials.ReplaceAllString(raw, "${1}***:***@")
+}
+
+func redactSecretsText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = reURLCredentials.ReplaceAllString(s, "${1}***:***@")
+	s = reAuthHeader.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reCookieKV.ReplaceAllString(s, "${1}=[REDACTED]")
+	s = reJSONSecretField.ReplaceAllString(s, `${1}********${3}`)
+	s = reKVSecretField.ReplaceAllString(s, "${1}********")
+	s = reCookieHeader.ReplaceAllString(s, "${1}[REDACTED]")
+	return s
+}
+
+func readAppLogTail(maxBytes int64) string {
+	pkgVar := strings.TrimSpace(os.Getenv("TRIM_PKGVAR"))
+	if pkgVar == "" {
+		return "(app.log unavailable: TRIM_PKGVAR not set)\n"
+	}
+	logPath := filepath.Join(pkgVar, "logs", "app.log")
+	f, err := os.Open(logPath)
+	if err != nil {
+		return fmt.Sprintf("(app.log unavailable: %v)\n", err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Sprintf("(app.log stat failed: %v)\n", err)
+	}
+	if fi.Size() > maxBytes {
+		if _, serr := f.Seek(fi.Size()-maxBytes, io.SeekStart); serr != nil {
+			return fmt.Sprintf("(app.log seek failed: %v)\n", serr)
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return fmt.Sprintf("(app.log read failed: %v)\n", err)
+	}
+	return string(data)
+}

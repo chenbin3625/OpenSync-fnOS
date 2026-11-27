@@ -1,0 +1,235 @@
+import { create } from 'zustand';
+import { wsUrl, type ActiveTransfer, type TransferSnapshot } from './api';
+
+export interface WSEventFrame {
+  type: string;
+  timestamp: number;
+  payload: Record<string, unknown>;
+}
+
+export interface WSAlert {
+  id: number;
+  type: string;
+  message: string;
+  timestamp: number;
+}
+
+export interface SpeedSample {
+  ts: number;
+  upBps: number;
+  downBps: number;
+}
+
+interface WSState {
+  status: 'connecting' | 'connected' | 'disconnected';
+  socket: WebSocket | null;
+  transferSnapshot: TransferSnapshot;
+  transferUpdatedAt: number | null;
+  speedHistory: SpeedSample[];
+  lastAlert: WSAlert | null;
+  taskStateRevision: number;
+  connect: () => void;
+  setTransferSnapshot: (snapshot: TransferSnapshot) => void;
+  clearAlert: () => void;
+}
+
+const EMPTY_SNAPSHOT: TransferSnapshot = {
+  upload_bps: 0,
+  download_bps: 0,
+  transfers: [],
+};
+
+const MAX_SPEED_SAMPLES = 60;
+const INITIAL_SEED_SAMPLES = 20;
+
+let reconnectTimer: number | null = null;
+let alertSeq = 0;
+
+function normalizeTimestampMs(raw: number | undefined, fallback: number): number {
+  if (!raw || !Number.isFinite(raw) || raw <= 0) {
+    return fallback;
+  }
+  return raw < 1e12 ? raw * 1000 : raw;
+}
+
+function createInitialSpeedHistory(): SpeedSample[] {
+  const now = Date.now();
+  return Array.from({ length: INITIAL_SEED_SAMPLES }, (_, idx) => ({
+    ts: now - (INITIAL_SEED_SAMPLES - 1 - idx) * 2000,
+    upBps: 0,
+    downBps: 0,
+  }));
+}
+
+function appendSpeedSample(history: SpeedSample[], sample: SpeedSample): SpeedSample[] {
+  const normalized: SpeedSample = {
+    ts: normalizeTimestampMs(sample.ts, Date.now()),
+    upBps: Math.max(0, Number.isFinite(sample.upBps) ? sample.upBps : 0),
+    downBps: Math.max(0, Number.isFinite(sample.downBps) ? sample.downBps : 0),
+  };
+  const next = [...history, normalized];
+  if (next.length > MAX_SPEED_SAMPLES) {
+    return next.slice(next.length - MAX_SPEED_SAMPLES);
+  }
+  return next;
+}
+
+function parseTransferSnapshot(payload: Record<string, unknown> | undefined): TransferSnapshot {
+  if (!payload || typeof payload !== 'object') {
+    return EMPTY_SNAPSHOT;
+  }
+  const rawTransfers = Array.isArray(payload.transfers) ? payload.transfers : [];
+  const transfers: ActiveTransfer[] = rawTransfers
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      task_id: String(item.task_id ?? ''),
+      rel_path: String(item.rel_path ?? ''),
+      direction: item.direction === 'download' ? 'download' : 'upload',
+      bytes_done: Number(item.bytes_done ?? 0) || 0,
+      bytes_total: Number(item.bytes_total ?? 0) || 0,
+      speed_bps: Number(item.speed_bps ?? 0) || 0,
+      eta_sec: Number(item.eta_sec ?? 0) || 0,
+    }));
+
+  return {
+    upload_bps: Number(payload.upload_bps ?? 0) || 0,
+    download_bps: Number(payload.download_bps ?? 0) || 0,
+    transfers,
+  };
+}
+
+function buildAlertMessage(type: string, payload: Record<string, unknown> | undefined): string {
+  const p = payload ?? {};
+  const direct = p.message ?? p.error ?? p.reason ?? p.detail;
+  if (typeof direct === 'string' && direct.trim()) {
+    const prefix =
+      typeof p.remote_name === 'string' && p.remote_name.trim()
+        ? `[${p.remote_name.trim()}] `
+        : typeof p.task_name === 'string' && p.task_name.trim()
+          ? `[${p.task_name.trim()}] `
+          : '';
+    return `${prefix}${direct.trim()}`;
+  }
+  if (type === 'conflict.new') {
+    const relPath = typeof p.rel_path === 'string' ? p.rel_path : '';
+    return relPath ? `检测到新文件冲突：${relPath}` : '检测到新的文件同步冲突';
+  }
+  if (type === 'remote.alert') {
+    const remoteId = typeof p.remote_id === 'string' ? p.remote_id : '';
+    return remoteId ? `网盘 ${remoteId} 凭据或连接异常，请检查状态` : '网盘连接异常，请检查凭据或网络状态';
+  }
+  return '收到同步告警事件';
+}
+
+export const useWSStore = create<WSState>((set, get) => ({
+  status: 'disconnected',
+  socket: null,
+  transferSnapshot: EMPTY_SNAPSHOT,
+  transferUpdatedAt: null,
+  speedHistory: createInitialSpeedHistory(),
+  lastAlert: null,
+  taskStateRevision: 0,
+
+  connect: () => {
+    const existing = get().socket;
+    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    set({ status: 'connecting' });
+    const ws = new WebSocket(wsUrl('api/v1/ws'));
+    set({ socket: ws });
+
+    ws.onopen = () => {
+      set({ status: 'connected' });
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        const frame = JSON.parse(evt.data) as WSEventFrame;
+        const now = Date.now();
+        const frameTs = normalizeTimestampMs(frame.timestamp, now);
+
+        if (frame.type === 'transfer.snapshot') {
+          const snapshot = parseTransferSnapshot(frame.payload);
+          set((state) => ({
+            transferSnapshot: snapshot,
+            transferUpdatedAt: frameTs,
+            speedHistory: appendSpeedSample(state.speedHistory, {
+              ts: frameTs,
+              upBps: snapshot.upload_bps,
+              downBps: snapshot.download_bps,
+            }),
+          }));
+          return;
+        }
+
+        if (frame.type === 'system.heartbeat') {
+          set((state) => {
+            const hasActive = state.transferSnapshot.transfers.length > 0;
+            return {
+              speedHistory: appendSpeedSample(state.speedHistory, {
+                ts: frameTs,
+                upBps: hasActive ? state.transferSnapshot.upload_bps : 0,
+                downBps: hasActive ? state.transferSnapshot.download_bps : 0,
+              }),
+            };
+          });
+          return;
+        }
+
+        if (frame.type === 'task.state') {
+          set((state) => ({
+            taskStateRevision: state.taskStateRevision + 1,
+          }));
+          return;
+        }
+
+        if (frame.type === 'remote.alert' || frame.type === 'system.alert' || frame.type === 'conflict.new') {
+          alertSeq += 1;
+          set({
+            lastAlert: {
+              id: alertSeq,
+              type: frame.type,
+              message: buildAlertMessage(frame.type, frame.payload),
+              timestamp: frameTs,
+            },
+          });
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onclose = () => {
+      set({ status: 'disconnected', socket: null });
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      reconnectTimer = window.setTimeout(() => {
+        get().connect();
+      }, 3000);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  },
+
+  setTransferSnapshot: (snapshot) => {
+    const now = Date.now();
+    set((state) => ({
+      transferSnapshot: snapshot,
+      transferUpdatedAt: now,
+      speedHistory: appendSpeedSample(state.speedHistory, {
+        ts: now,
+        upBps: snapshot.upload_bps,
+        downBps: snapshot.download_bps,
+      }),
+    }));
+  },
+
+  clearAlert: () => {
+    set({ lastAlert: null });
+  },
+}));

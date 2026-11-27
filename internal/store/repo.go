@@ -1,0 +1,495 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+)
+
+var (
+	ErrNotFound = errors.New("record not found")
+	ErrConflict = errors.New("record conflict or in use")
+)
+
+// Remote represents a configured cloud storage remote.
+type Remote struct {
+	ID             string            `json:"id"`
+	Revision       int64             `json:"-"`
+	Name           string            `json:"name"`
+	Driver         string            `json:"driver"` // webdav | quark | uc | pan123 | onedrive | gdrive
+	Config         map[string]string `json:"config,omitempty"`
+	ProxyURL       string            `json:"proxy_url"`
+	CryptEnabled   bool              `json:"crypt_enabled"`
+	CryptConfig    map[string]string `json:"crypt_config,omitempty"`
+	RateLimitQPS   float64           `json:"rate_limit_qps"`
+	Status         string            `json:"status"`
+	LastError      string            `json:"last_error"`
+	CreatedAt      int64             `json:"created_at"`
+	UpdatedAt      int64             `json:"updated_at"`
+}
+
+// SyncTask represents a sync job binding a local NAS path to a remote path.
+type SyncTask struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	RemoteID            string   `json:"remote_id"`
+	LocalPath           string   `json:"local_path"`
+	RemotePath          string   `json:"remote_path"`
+	Mode                string   `json:"mode"` // upload_only | download_only | bidirectional
+	ConflictPolicy      string   `json:"conflict_policy"`
+	DeletePolicy        string   `json:"delete_policy"`
+	IgnoreRules         []string `json:"ignore_rules"`
+	WatchEnabled        bool     `json:"watch_enabled"`
+	ScanIntervalSec     int      `json:"scan_interval_sec"`
+	DeltaIntervalSec    int      `json:"delta_interval_sec"`
+	Concurrency         int      `json:"concurrency"`
+	BandwidthUpKBps     int      `json:"bandwidth_up_kbps"`
+	BandwidthDownKBps   int      `json:"bandwidth_down_kbps"`
+	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
+	Enabled             bool     `json:"enabled"`
+	Status              string   `json:"status"`
+	LastError           string   `json:"last_error"`
+	LastSyncAt          int64    `json:"last_sync_at"`
+	NextSyncAt          int64    `json:"next_sync_at"`
+	CreatedAt           int64    `json:"created_at"`
+	UpdatedAt           int64    `json:"updated_at"`
+}
+
+// ConflictRecord tracks unresolved or resolved sync conflicts.
+type ConflictRecord struct {
+	ID                string `json:"id"`
+	TaskID            string `json:"task_id"`
+	RunID             string `json:"run_id"`
+	RelPath           string `json:"rel_path"`
+	ConflictType      string `json:"conflict_type"`
+	ResolutionApplied string `json:"resolution_applied"`
+	ConflictCopyPath  string `json:"conflict_copy_path"`
+	LocalMetaJSON     string `json:"local_meta_json"`
+	RemoteMetaJSON    string `json:"remote_meta_json"`
+	Status            string `json:"status"`
+	CreatedAt         int64  `json:"created_at"`
+	ResolvedAt        int64  `json:"resolved_at"`
+}
+
+// TransferLog records individual file sync actions.
+type TransferLog struct {
+	ID         int64  `json:"id"`
+	TaskID     string `json:"task_id"`
+	RunID      string `json:"run_id"`
+	ActionType string `json:"action_type"`
+	RelPath    string `json:"rel_path"`
+	TargetPath string `json:"target_path"`
+	Bytes      int64  `json:"bytes"`
+	DurationMs int64  `json:"duration_ms"`
+	Status     string `json:"status"`
+	ErrorMsg   string `json:"error_msg"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+// MaskRemoteSecrets redacts sensitive credential fields before sending to UI.
+func MaskRemoteSecrets(r Remote) Remote {
+	secretKeys := map[string]bool{
+		"pass": true, "password": true, "password2": true,
+		"token": true, "cookie": true, "client_secret": true,
+		"bearer_token": true, "refresh_token": true,
+		"access_token": true, "web_password": true, "direct_link_key": true,
+		"secret_access_key": true, "session_token": true,
+		"key_pem": true, "key_file_pass": true,
+	}
+	if len(r.Config) > 0 {
+		masked := make(map[string]string, len(r.Config))
+		for k, v := range r.Config {
+			if secretKeys[k] && v != "" {
+				masked[k] = "********"
+			} else {
+				masked[k] = v
+			}
+		}
+		r.Config = masked
+	}
+	if len(r.CryptConfig) > 0 {
+		masked := make(map[string]string, len(r.CryptConfig))
+		for k, v := range r.CryptConfig {
+			if secretKeys[k] && v != "" {
+				masked[k] = "********"
+			} else {
+				masked[k] = v
+			}
+		}
+		r.CryptConfig = masked
+	}
+	return r
+}
+
+const appSettingsKey = "global"
+
+// GetSettings loads global settings or returns defaults.
+func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
+	settings := config.DefaultAppSettings()
+	var raw string
+	err := s.readDB.QueryRowContext(ctx, "SELECT value_json FROM app_settings WHERE key = ?;", appSettingsKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return settings, nil
+	}
+	if err != nil {
+		return settings, fmt.Errorf("query settings: %w", err)
+	}
+	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+		return settings, fmt.Errorf("decode settings: %w", err)
+	}
+	return settings, nil
+}
+
+// SaveSettings persists global settings.
+func (s *Store) SaveSettings(ctx context.Context, settings config.AppSettings) error {
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode settings: %w", err)
+	}
+	_, err = s.writeDB.ExecContext(ctx, `
+		INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;
+	`, appSettingsKey, string(raw), time.Now().Unix())
+	return err
+}
+
+// CreateRemote encrypts sensitive config fields and stores a remote.
+func (s *Store) CreateRemote(ctx context.Context, cipher *config.Cipher, r Remote) error {
+	now := time.Now().Unix()
+	if r.CreatedAt == 0 {
+		r.CreatedAt = now
+	}
+	r.UpdatedAt = now
+	if r.Status == "" {
+		r.Status = "ready"
+	}
+
+	cfgBytes, err := json.Marshal(r.Config)
+	if err != nil {
+		return fmt.Errorf("marshal remote config: %w", err)
+	}
+	cfgEnc, err := cipher.Encrypt(cfgBytes)
+	if err != nil {
+		return fmt.Errorf("encrypt remote config: %w", err)
+	}
+
+	var cryptEnc []byte
+	if r.CryptEnabled && len(r.CryptConfig) > 0 {
+		cb, err := json.Marshal(r.CryptConfig)
+		if err != nil {
+			return fmt.Errorf("marshal crypt config: %w", err)
+		}
+		cryptEnc, err = cipher.Encrypt(cb)
+		if err != nil {
+			return fmt.Errorf("encrypt crypt config: %w", err)
+		}
+	}
+
+	cryptFlag := 0
+	if r.CryptEnabled {
+		cryptFlag = 1
+	}
+
+	_, err = s.writeDB.ExecContext(ctx, `
+		INSERT INTO remotes(id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc, rate_limit_qps, status, last_error, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	`, r.ID, r.Name, r.Driver, cfgEnc, r.ProxyURL, cryptFlag, cryptEnc, r.RateLimitQPS, r.Status, r.LastError, r.CreatedAt, r.UpdatedAt)
+	return err
+}
+
+// ListRemotes returns all configured remotes with decrypted configs (callers must mask before returning to UI).
+func (s *Store) ListRemotes(ctx context.Context, cipher *config.Cipher) ([]Remote, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc, rate_limit_qps, status, last_error, created_at, updated_at
+		FROM remotes ORDER BY created_at DESC;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make([]Remote, 0)
+	for rows.Next() {
+		var r Remote
+		var cfgEnc, cryptEnc []byte
+		var cryptFlag int
+		if err := rows.Scan(&r.ID, &r.Name, &r.Driver, &cfgEnc, &r.ProxyURL, &cryptFlag, &cryptEnc, &r.RateLimitQPS, &r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.CryptEnabled = cryptFlag == 1
+		if len(cfgEnc) > 0 {
+			plain, err := cipher.Decrypt(cfgEnc)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt remote %s config: %w", r.ID, err)
+			}
+			_ = json.Unmarshal(plain, &r.Config)
+		}
+		if len(cryptEnc) > 0 {
+			plain, err := cipher.Decrypt(cryptEnc)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt remote %s crypt config: %w", r.ID, err)
+			}
+			_ = json.Unmarshal(plain, &r.CryptConfig)
+		}
+		res = append(res, r)
+	}
+	return res, rows.Err()
+}
+
+// DeleteRemote deletes a remote if no sync tasks reference it.
+func (s *Store) DeleteRemote(ctx context.Context, id string) error {
+	var taskCnt int
+	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sync_tasks WHERE remote_id = ?;", id).Scan(&taskCnt); err != nil {
+		return err
+	}
+	if taskCnt > 0 {
+		return ErrConflict
+	}
+	res, err := s.writeDB.ExecContext(ctx, "DELETE FROM remotes WHERE id = ?;", id)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// CreateTask inserts a new sync task.
+func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
+	now := time.Now().Unix()
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+	if t.Status == "" {
+		t.Status = "idle"
+	}
+	if t.ConflictPolicy == "" {
+		t.ConflictPolicy = "keep_both_rename_local"
+	}
+	if t.DeletePolicy == "" {
+		t.DeletePolicy = "propagate"
+	}
+	if t.ScanIntervalSec <= 0 {
+		t.ScanIntervalSec = 1800
+	}
+	if t.DeltaIntervalSec <= 0 {
+		t.DeltaIntervalSec = 120
+	}
+	if t.Concurrency <= 0 {
+		t.Concurrency = 3
+	}
+	if t.MassDeleteThreshold <= 0 {
+		t.MassDeleteThreshold = 0.5
+	}
+	if t.IgnoreRules == nil {
+		t.IgnoreRules = []string{}
+	}
+	rulesJSON, err := json.Marshal(t.IgnoreRules)
+	if err != nil {
+		return err
+	}
+	watchFlag, enabledFlag := 0, 0
+	if t.WatchEnabled {
+		watchFlag = 1
+	}
+	if t.Enabled {
+		enabledFlag = 1
+	}
+
+	_, err = s.writeDB.ExecContext(ctx, `
+		INSERT INTO sync_tasks(
+			id, name, remote_id, local_path, remote_path, mode,
+			conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
+			scan_interval_sec, delta_interval_sec, concurrency,
+			bandwidth_up_kbps, bandwidth_down_kbps, mass_delete_threshold,
+			enabled, status, last_error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	`,
+		t.ID, t.Name, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
+		t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
+		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
+		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MassDeleteThreshold,
+		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
+	)
+	return err
+}
+
+// ListTasks returns all sync tasks.
+func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, name, remote_id, local_path, remote_path, mode,
+		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
+		       scan_interval_sec, delta_interval_sec, concurrency,
+		       bandwidth_up_kbps, bandwidth_down_kbps, mass_delete_threshold,
+		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
+		FROM sync_tasks ORDER BY created_at DESC;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make([]SyncTask, 0)
+	for rows.Next() {
+		var t SyncTask
+		var rulesRaw string
+		var watchFlag, enabledFlag int
+		if err := rows.Scan(
+			&t.ID, &t.Name, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
+			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
+			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
+			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MassDeleteThreshold,
+			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.WatchEnabled = watchFlag == 1
+		t.Enabled = enabledFlag == 1
+		_ = json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules)
+		if t.IgnoreRules == nil {
+			t.IgnoreRules = []string{}
+		}
+		res = append(res, t)
+	}
+	return res, rows.Err()
+}
+
+// DeleteTask deletes a sync task (cascading its trees, runs, actions, and conflicts).
+func (s *Store) DeleteTask(ctx context.Context, id string) error {
+	res, err := s.writeDB.ExecContext(ctx, "DELETE FROM sync_tasks WHERE id = ?;", id)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListConflicts returns conflict records filtered by optional status and taskID.
+func (s *Store) ListConflicts(ctx context.Context, status, taskID string, limit int) ([]ConflictRecord, error) {
+	page, err := s.SearchConflicts(ctx, ConflictFilter{Status: status, TaskID: taskID, Limit: limit})
+	return page.Items, err
+}
+
+type ConflictFilter struct {
+	Status, TaskID, Query, BeforeID string
+	BeforeCreatedAt                 int64
+	Limit                           int
+}
+
+type ConflictPage struct {
+	Items         []ConflictRecord `json:"items"`
+	NextID        string           `json:"next_id,omitempty"`
+	NextCreatedAt int64            `json:"next_created_at,omitempty"`
+}
+
+func (s *Store) SearchConflicts(ctx context.Context, f ConflictFilter) (ConflictPage, error) {
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	query := `
+		SELECT id, task_id, run_id, rel_path, conflict_type, resolution_applied,
+		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
+		FROM conflicts WHERE 1=1
+	`
+	args := make([]any, 0, 7)
+	if f.Status != "" {
+		query += " AND status = ?"
+		args = append(args, f.Status)
+	}
+	if f.TaskID != "" {
+		query += " AND task_id = ?"
+		args = append(args, f.TaskID)
+	}
+	if text := strings.TrimSpace(f.Query); text != "" {
+		pattern := "%" + escapeLikePattern(strings.ToLower(text)) + "%"
+		query += ` AND (LOWER(rel_path) LIKE ? ESCAPE '\' OR LOWER(conflict_copy_path) LIKE ? ESCAPE '\')`
+		args = append(args, pattern, pattern)
+	}
+	if f.BeforeID != "" {
+		query += " AND (created_at, id) < (?, ?)"
+		args = append(args, f.BeforeCreatedAt, f.BeforeID)
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?;"
+	args = append(args, f.Limit+1)
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return ConflictPage{}, err
+	}
+	defer rows.Close()
+
+	page := ConflictPage{Items: make([]ConflictRecord, 0, f.Limit+1)}
+	for rows.Next() {
+		var c ConflictRecord
+		if err := rows.Scan(
+			&c.ID, &c.TaskID, &c.RunID, &c.RelPath, &c.ConflictType, &c.ResolutionApplied,
+			&c.ConflictCopyPath, &c.LocalMetaJSON, &c.RemoteMetaJSON, &c.Status, &c.CreatedAt, &c.ResolvedAt,
+		); err != nil {
+			return ConflictPage{}, err
+		}
+		page.Items = append(page.Items, c)
+	}
+	if err := rows.Err(); err != nil {
+		return ConflictPage{}, err
+	}
+	if len(page.Items) > f.Limit {
+		page.Items = page.Items[:f.Limit]
+		last := page.Items[len(page.Items)-1]
+		page.NextID = last.ID
+		page.NextCreatedAt = last.CreatedAt
+	}
+	return page, nil
+}
+
+// ListTransferLogs returns recent transfer logs.
+func (s *Store) ListTransferLogs(ctx context.Context, taskID, status string, limit int) ([]TransferLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	query := `
+		SELECT id, task_id, run_id, action_type, rel_path, target_path, bytes, duration_ms, status, error_msg, created_at
+		FROM transfer_logs WHERE 1=1
+	`
+	args := make([]any, 0, 3)
+	if taskID != "" {
+		query += " AND task_id = ?"
+		args = append(args, taskID)
+	}
+	if status != "" {
+		query += " AND status = ?"
+		args = append(args, status)
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?;"
+	args = append(args, limit)
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make([]TransferLog, 0)
+	for rows.Next() {
+		var l TransferLog
+		if err := rows.Scan(
+			&l.ID, &l.TaskID, &l.RunID, &l.ActionType, &l.RelPath, &l.TargetPath,
+			&l.Bytes, &l.DurationMs, &l.Status, &l.ErrorMsg, &l.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		res = append(res, l)
+	}
+	return res, rows.Err()
+}

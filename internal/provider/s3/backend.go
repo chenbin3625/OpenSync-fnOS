@@ -1,0 +1,350 @@
+// Copyright 2026 fn-cloudsync Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package s3
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+)
+
+// Compile-time check that *Client implements provider.Backend directly.
+var _ provider.Backend = (*Client)(nil)
+
+// Capabilities implements provider.Backend.
+func (c *Client) Capabilities() provider.Capabilities {
+	caps := provider.DefaultCapabilities(provider.DriverS3)
+	caps.DefaultConcurrency = c.uploadConcurrency
+	if c.rateLimitQPS > 0 {
+		caps.DefaultQPS = c.rateLimitQPS
+	}
+	return caps
+}
+
+// List implements provider.Backend by enumerating direct children under remotePath
+// using ListObjectsV2 with delimiter="/".
+func (c *Client) List(ctx context.Context, remotePath string) ([]provider.RemoteEntry, error) {
+	clean := cleanRemotePath(remotePath)
+	prefix := ""
+	if clean != "" {
+		prefix = clean + "/"
+	}
+
+	var (
+		entries  []provider.RemoteEntry
+		seenDirs = make(map[string]struct{})
+		token    string
+	)
+
+	for {
+		page, err := c.listObjectsV2Page(ctx, prefix, "/", token, defaultListMaxKeys)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, cp := range page.CommonPrefixes {
+			dirPath := strings.TrimSuffix(strings.TrimPrefix(cp.Prefix, "/"), "/")
+			if dirPath == "" || dirPath == clean {
+				continue
+			}
+			if _, exists := seenDirs[dirPath]; exists {
+				continue
+			}
+			seenDirs[dirPath] = struct{}{}
+			entries = append(entries, provider.RemoteEntry{
+				Name:    path.Base(dirPath),
+				RelPath: dirPath,
+				IsDir:   true,
+			})
+		}
+
+		for _, obj := range page.Contents {
+			objKey := strings.TrimPrefix(obj.Key, "/")
+			// Skip empty keys and the exact directory placeholder marker itself (e.g. "dir/").
+			if objKey == "" || objKey == prefix {
+				continue
+			}
+			if strings.HasSuffix(objKey, "/") {
+				dirPath := strings.TrimSuffix(objKey, "/")
+				if dirPath == "" || dirPath == clean {
+					continue
+				}
+				if _, exists := seenDirs[dirPath]; exists {
+					continue
+				}
+				seenDirs[dirPath] = struct{}{}
+				entries = append(entries, provider.RemoteEntry{
+					Name:    path.Base(dirPath),
+					RelPath: dirPath,
+					IsDir:   true,
+					ModTime: parseS3Time(obj.LastModified),
+				})
+				continue
+			}
+
+			etag, hashAlgo, hashVal := parseETag(obj.ETag)
+			entries = append(entries, provider.RemoteEntry{
+				Name:     path.Base(objKey),
+				RelPath:  objKey,
+				IsDir:    false,
+				Size:     obj.Size,
+				ModTime:  parseS3Time(obj.LastModified),
+				HashAlgo: hashAlgo,
+				Hash:     hashVal,
+				ETag:     etag,
+			})
+		}
+
+		if !page.IsTruncated || page.NextContinuationToken == "" {
+			break
+		}
+		token = page.NextContinuationToken
+	}
+
+	return entries, nil
+}
+
+// Stat implements provider.Backend. It checks HeadObject on the exact key first;
+// on 404 it probes ListObjectsV2(prefix=key+"/", max-keys=1) to recognize virtual
+// directories before returning provider.ErrNotFound.
+func (c *Client) Stat(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
+	clean := cleanRemotePath(remotePath)
+	if clean == "" {
+		return provider.RemoteEntry{
+			Name:    "",
+			RelPath: "",
+			IsDir:   true,
+		}, nil
+	}
+
+	entry, err := c.headObject(ctx, clean)
+	if err == nil {
+		return entry, nil
+	}
+	if !errors.Is(err, provider.ErrNotFound) {
+		return provider.RemoteEntry{}, err
+	}
+
+	// Probe whether any object exists beneath key+"/" (virtual directory or marker).
+	dirPrefix := clean + "/"
+	page, listErr := c.listObjectsV2Page(ctx, dirPrefix, "", "", 1)
+	if listErr != nil {
+		return provider.RemoteEntry{}, listErr
+	}
+	if len(page.Contents) > 0 || len(page.CommonPrefixes) > 0 {
+		var modTime time.Time
+		if len(page.Contents) > 0 && page.Contents[0].Key == dirPrefix {
+			modTime = parseS3Time(page.Contents[0].LastModified)
+		}
+		return provider.RemoteEntry{
+			Name:    path.Base(clean),
+			RelPath: clean,
+			IsDir:   true,
+			ModTime: modTime,
+		}, nil
+	}
+	return provider.RemoteEntry{}, fmt.Errorf("%w: %s", provider.ErrNotFound, clean)
+}
+
+// Put implements provider.Backend using single-shot PutObject for files <= chunkSize
+// and zero-spill concurrent multipart upload (with optional cross-restart ListParts
+// resume via provider.UploadResumePathFromContext) for larger files.
+func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time) (provider.RemoteEntry, error) {
+	clean := cleanRemotePath(remotePath)
+	if clean == "" {
+		return provider.RemoteEntry{}, errors.New("s3: put requires a non-empty remote path")
+	}
+	if r == nil {
+		return provider.RemoteEntry{}, errors.New("s3: put reader must not be nil")
+	}
+	if modTime.IsZero() {
+		modTime = c.now().UTC()
+	}
+
+	ra, actualSize, seekable, err := extractSeekableReaderAt(r, size)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+
+	var rawETag string
+	if seekable {
+		if actualSize <= c.chunkSize {
+			buf := make([]byte, actualSize)
+			if actualSize > 0 {
+				if _, readErr := io.ReadFull(io.NewSectionReader(ra, 0, actualSize), buf); readErr != nil {
+					return provider.RemoteEntry{}, fmt.Errorf("s3: read upload body: %w", readErr)
+				}
+			}
+			rawETag, err = c.putObject(ctx, clean, buf, "")
+		} else {
+			resumePath := provider.UploadResumePathFromContext(ctx)
+			rawETag, err = c.uploadSeekableMultipart(ctx, clean, ra, actualSize, resumePath)
+		}
+	} else {
+		rawETag, actualSize, err = c.uploadStreaming(ctx, clean, r, size)
+	}
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+
+	etag, hashAlgo, hashVal := parseETag(rawETag)
+	return provider.RemoteEntry{
+		Name:     path.Base(clean),
+		RelPath:  clean,
+		IsDir:    false,
+		Size:     actualSize,
+		ModTime:  modTime.UTC(),
+		HashAlgo: hashAlgo,
+		Hash:     hashVal,
+		ETag:     etag,
+	}, nil
+}
+
+// Open implements provider.Backend by streaming remotePath starting at byte offset.
+func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("s3: invalid open offset: %d", offset)
+	}
+	clean := cleanRemotePath(remotePath)
+	if clean == "" {
+		return nil, errors.New("s3: open requires a non-empty file path")
+	}
+	return c.getObject(ctx, clean, offset)
+}
+
+// Mkdir implements provider.Backend. When DirectoryMarkers is enabled it writes
+// a 0-byte "key/" placeholder object; otherwise it succeeds as a virtual directory.
+func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
+	clean := cleanRemotePath(remotePath)
+	if clean == "" {
+		return provider.RemoteEntry{
+			Name:    "",
+			RelPath: "",
+			IsDir:   true,
+		}, nil
+	}
+	if c.directoryMarkers {
+		if _, err := c.putObject(ctx, clean+"/", nil, "application/x-directory"); err != nil {
+			return provider.RemoteEntry{}, err
+		}
+	}
+	return provider.RemoteEntry{
+		Name:    path.Base(clean),
+		RelPath: clean,
+		IsDir:   true,
+		ModTime: c.now().UTC(),
+	}, nil
+}
+
+// Delete implements provider.Backend by deleting the exact object key and, if it
+// is a directory or missing, removing any objects beneath key+"/" cleanly.
+func (c *Client) Delete(ctx context.Context, remotePath string) error {
+	clean := cleanRemotePath(remotePath)
+	if clean == "" {
+		return errors.New("s3: cannot delete bucket root")
+	}
+
+	if err := c.deleteObject(ctx, clean); err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return err
+	}
+
+	keys, err := c.listAllKeys(ctx, clean+"/")
+	if err != nil {
+		if errors.Is(err, provider.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	for _, k := range keys {
+		if delErr := c.deleteObject(ctx, k); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
+			return delErr
+		}
+	}
+	return nil
+}
+
+// Move implements provider.Backend via CopyObject + DeleteObject for files, or by
+// copying all objects under srcPath+"/" to dstPath+"/" and deleting the originals.
+func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
+	srcClean := cleanRemotePath(srcPath)
+	dstClean := cleanRemotePath(dstPath)
+	if srcClean == "" || dstClean == "" {
+		return errors.New("s3: move requires non-empty source and destination paths")
+	}
+	if srcClean == dstClean {
+		return nil
+	}
+
+	// Single file move fast path.
+	if _, err := c.headObject(ctx, srcClean); err == nil {
+		if copyErr := c.copyObject(ctx, srcClean, dstClean); copyErr != nil {
+			return copyErr
+		}
+		if delErr := c.deleteObject(ctx, srcClean); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
+			return delErr
+		}
+		return nil
+	} else if !errors.Is(err, provider.ErrNotFound) {
+		return err
+	}
+
+	// Directory prefix move.
+	srcPrefix := srcClean + "/"
+	keys, err := c.listAllKeys(ctx, srcPrefix)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("%w: %s", provider.ErrNotFound, srcClean)
+	}
+
+	// Copy all objects first so partial failure leaves source intact.
+	for _, srcKey := range keys {
+		suffix := strings.TrimPrefix(srcKey, srcPrefix)
+		dstKey := dstClean + "/" + suffix
+		if copyErr := c.copyObject(ctx, srcKey, dstKey); copyErr != nil {
+			return copyErr
+		}
+	}
+	for _, srcKey := range keys {
+		if delErr := c.deleteObject(ctx, srcKey); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
+			return delErr
+		}
+	}
+	return nil
+}
+
+// DeltaList implements provider.Backend (S3 does not expose a native delta cursor).
+func (c *Client) DeltaList(ctx context.Context, cursor string) ([]provider.DeltaChange, string, bool, error) {
+	return nil, "", false, provider.ErrUnsupported
+}
+
+// TestConnection implements provider.Backend using HeadBucket with a ListObjectsV2
+// max-keys=1 fallback when HeadBucket returns HTTP 405 Method Not Allowed.
+func (c *Client) TestConnection(ctx context.Context) error {
+	status, err := c.headBucket(ctx)
+	if err == nil {
+		return nil
+	}
+	if status == http.StatusMethodNotAllowed {
+		_, listErr := c.listObjectsV2Page(ctx, "", "/", "", 1)
+		return listErr
+	}
+	return err
+}
+
+// Close implements provider.Backend by releasing idle HTTP connections.
+func (c *Client) Close() error {
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	return nil
+}

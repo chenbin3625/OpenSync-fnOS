@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            echo "Expected an fnOS version tag vX.Y.Z[-R], such as v0.1.0" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "commit=${COMMIT}"
+            echo "build_time=${BUILD_TIME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend (go:embed assets)
+        working-directory: web
+        run: |
+          npm ci && npm run build
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go unit tests
+        run: go test -race ./...
+
+      - name: Cross-compile static linux/amd64 and linux/arm64 binaries
+        run: |
+          make build-linux-amd64 build-linux-arm64 \
+            VERSION="${{ steps.meta.outputs.version }}" \
+            COMMIT="${{ steps.meta.outputs.commit }}" \
+            BUILD_TIME="${{ steps.meta.outputs.build_time }}"
+
+      - name: Install optional fnpack CLI if configured
+        env:
+          FNPACK_CLI_URL: ${{ vars.FNPACK_CLI_URL }}
+        run: |
+          if [ -n "${FNPACK_CLI_URL}" ]; then
+            echo "Downloading fnpack from FNPACK_CLI_URL..."
+            curl -fsSL "${FNPACK_CLI_URL}" -o /tmp/fnpack
+            chmod +x /tmp/fnpack
+            sudo mv /tmp/fnpack /usr/local/bin/fnpack
+          else
+            echo "FNPACK_CLI_URL not configured; release will include staged FPK tarballs and static binaries."
+          fi
+
+      - name: Stage FPK directories (x86 & arm) and package release assets
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          RELEASE_DIR="dist/release"
+          mkdir -p "${RELEASE_DIR}"
+
+          ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/fn-cloudsync "${VERSION}" dist/fpk-x86
+          ./scripts/stage-fpk.sh arm dist/bin/linux-arm64/fn-cloudsync "${VERSION}" dist/fpk-arm
+
+          # Copy standalone static binaries.
+          cp dist/bin/linux-amd64/fn-cloudsync "${RELEASE_DIR}/fn-cloudsync-${VERSION}-linux-amd64"
+          cp dist/bin/linux-arm64/fn-cloudsync "${RELEASE_DIR}/fn-cloudsync-${VERSION}-linux-arm64"
+
+          # Package staged fpk trees as tarballs for reproducible downstream fnpack builds.
+          tar -C dist -czf "${RELEASE_DIR}/fn-cloudsync-${VERSION}-fpk-x86.tar.gz" fpk-x86
+          tar -C dist -czf "${RELEASE_DIR}/fn-cloudsync-${VERSION}-fpk-arm.tar.gz" fpk-arm
+
+          # Collect built .fpk packages if fnpack ran during staging.
+          for arch in x86 arm; do
+            fpk_name="fn-cloudsync-${VERSION}-${arch}.fpk"
+            if [ -f "dist/${fpk_name}" ]; then
+              cp "dist/${fpk_name}" "${RELEASE_DIR}/${fpk_name}"
+            fi
+          done
+
+          # Generate SHA256SUMS over all release artifacts.
+          (cd "${RELEASE_DIR}" && sha256sum * > SHA256SUMS)
+          ls -la "${RELEASE_DIR}"
+          cat "${RELEASE_DIR}/SHA256SUMS"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: fn-cloudsync ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: dist/release/*

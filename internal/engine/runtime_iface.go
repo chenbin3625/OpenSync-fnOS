@@ -1,0 +1,198 @@
+package engine
+
+import (
+	"context"
+	"errors"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+)
+
+// Task status constants aligned with sync_tasks.status and WebSocket task.state events.
+const (
+	StatusIdle        = "idle"
+	StatusScanning    = "scanning"
+	StatusDiffing     = "diffing"
+	StatusRunning     = "running"
+	StatusPaused      = "paused"
+	StatusCircuitOpen = "circuit_open"
+	StatusError       = "error"
+	StatusAuthExpired = "auth_expired"
+)
+
+// Run status constants aligned with sync_runs.status.
+const (
+	RunStatusRunning     = "running"
+	RunStatusSuccess     = "success"
+	RunStatusPartial     = "partial"
+	RunStatusFailed      = "failed"
+	RunStatusCancelled   = "cancelled"
+	RunStatusCircuitOpen = "circuit_open"
+)
+
+// Trigger type constants aligned with sync_runs.trigger_type.
+const (
+	TriggerManual   = "manual"
+	TriggerSchedule = "schedule"
+	TriggerWatch    = "watch"
+	TriggerDelta    = "delta"
+)
+
+// Sentinel errors returned by runtime scheduler operations.
+var (
+	ErrTaskAlreadyRunning = errors.New("sync task is already running")
+	ErrTaskPaused         = errors.New("sync task is paused")
+)
+
+// TaskSpec carries all configuration fields required by the runtime sync engine
+// to execute a sync task without coupling internal/engine to internal/store.
+type TaskSpec struct {
+	ID                  string         `json:"id"`
+	Name                string         `json:"name"`
+	RemoteID            string         `json:"remote_id"`
+	RemoteRevision      int64          `json:"-"`
+	LocalPath           string         `json:"local_path"`
+	RemotePath          string         `json:"remote_path"`
+	Mode                SyncMode       `json:"mode"`
+	ConflictPolicy      ConflictPolicy `json:"conflict_policy"`
+	DeletePolicy        DeletePolicy   `json:"delete_policy"`
+	IgnoreRules         []string       `json:"ignore_rules"`
+	WatchEnabled        bool           `json:"watch_enabled"`
+	ScanIntervalSec     int            `json:"scan_interval_sec"`
+	DeltaIntervalSec    int            `json:"delta_interval_sec"`
+	Concurrency         int            `json:"concurrency"`
+	BandwidthUpKBps     int            `json:"bandwidth_up_kbps"`
+	BandwidthDownKBps   int            `json:"bandwidth_down_kbps"`
+	MassDeleteThreshold float64        `json:"mass_delete_threshold"`
+	Enabled             bool           `json:"enabled"`
+	Status              string         `json:"status"`
+	CryptEnabled        bool           `json:"crypt_enabled"`
+	RemoteCursor        string         `json:"remote_cursor"`
+}
+
+// RunRecord captures summary metrics and status for a single sync execution pass.
+type RunRecord struct {
+	ID            string `json:"id"`
+	TaskID        string `json:"task_id"`
+	TriggerType   string `json:"trigger_type"`
+	Status        string `json:"status"`
+	FilesScanned  int    `json:"files_scanned"`
+	UploadedCnt   int    `json:"uploaded_cnt"`
+	DownloadedCnt int    `json:"downloaded_cnt"`
+	MovedCnt      int    `json:"moved_cnt"`
+	DeletedCnt    int    `json:"deleted_cnt"`
+	ConflictCnt   int    `json:"conflict_cnt"`
+	FailedCnt     int    `json:"failed_cnt"`
+	BytesUp       int64  `json:"bytes_up"`
+	BytesDown     int64  `json:"bytes_down"`
+	ErrorSummary  string `json:"error_summary"`
+	StartedAt     int64  `json:"started_at"`
+	FinishedAt    int64  `json:"finished_at"`
+}
+
+// TransferLogEntry represents a single executed file/dir operation for audit logging.
+type TransferLogEntry struct {
+	TaskID     string `json:"task_id"`
+	RunID      string `json:"run_id"`
+	ActionType string `json:"action_type"`
+	RelPath    string `json:"rel_path"`
+	TargetPath string `json:"target_path"`
+	Bytes      int64  `json:"bytes"`
+	DurationMs int64  `json:"duration_ms"`
+	Status     string `json:"status"` // ok | failed | skipped
+	ErrorMsg   string `json:"error_msg"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+// ActionRecord represents a persisted planned/executed sync action in sync_actions.
+type ActionRecord struct {
+	ID         int64  `json:"id"`
+	RunID      string `json:"run_id"`
+	TaskID     string `json:"task_id"`
+	Phase      int    `json:"phase"`
+	ActionType string `json:"action_type"`
+	RelPath    string `json:"rel_path"`
+	TargetPath string `json:"target_path"`
+	EntryType  string `json:"entry_type"`
+	Size       int64  `json:"size"`
+	State      string `json:"state"`
+	RetryCount int    `json:"retry_count"`
+	ErrorMsg   string `json:"error_msg"`
+}
+
+// ActionQueueStore is an optional extension of StateStore for persisting per-action
+// execution state and retries into SQLite sync_actions.
+type ActionQueueStore interface {
+	InsertSyncActions(ctx context.Context, runID, taskID string, actions []ActionRecord) ([]int64, error)
+	UpdateSyncActionState(ctx context.Context, actionID int64, state, errMsg string) error
+}
+
+// LocalTreeLoader is an optional extension of StateStore that loads the previously
+// persisted tree_local snapshot so cross-side content verification can reuse cached
+// local hashes for unchanged files without re-reading disk.
+type LocalTreeLoader interface {
+	LoadLocalTree(ctx context.Context, taskID string) (map[string]LocalEntry, error)
+}
+
+// StateStore abstracts SQLite persistence for the sync engine so internal/engine
+// stays free of import cycles with internal/store or internal/api.
+type StateStore interface {
+	ListEnabledTasks(ctx context.Context) ([]TaskSpec, error)
+	GetTaskSpec(ctx context.Context, taskID string) (TaskSpec, error)
+	UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error
+	UpdateTaskCursor(ctx context.Context, taskID, cursor string) error
+	UpdateTaskSyncTimes(ctx context.Context, taskID string, lastSyncAt, nextSyncAt int64) error
+	ResetTaskSyncState(ctx context.Context, taskID string) error
+	MarkRemoteAuthExpired(ctx context.Context, remoteID, errMsg string) error
+	LoadBaseline(ctx context.Context, taskID string) (map[string]BaselineEntry, error)
+	BatchUpdateBaseline(ctx context.Context, taskID string, upserts []BaselineEntry, deletes []string) error
+	ReplaceLocalTree(ctx context.Context, taskID string, entries map[string]LocalEntry) error
+	LoadRemoteTree(ctx context.Context, taskID string) (map[string]RemoteEntry, error)
+	ReplaceRemoteTree(ctx context.Context, taskID string, entries map[string]RemoteEntry) error
+	CreateRun(ctx context.Context, run RunRecord) error
+	UpdateRun(ctx context.Context, run RunRecord) error
+	RecordConflict(ctx context.Context, taskID, runID string, c Conflict) error
+	CommitFileBaseline(ctx context.Context, taskID string, upsert *BaselineEntry, deletePath string, log TransferLogEntry) error
+	GlobalBandwidthLimits(ctx context.Context) (upKBps int, downKBps int)
+}
+
+// BackendOpener instantiates a provider.Backend scoped to remotePath for a remoteID.
+type BackendOpener interface {
+	OpenBackend(ctx context.Context, remoteID, remotePath string) (provider.Backend, bool /* cryptEnabled */, error)
+}
+
+// EventSink broadcasts live sync events (transfer.snapshot, task.state, conflict.new,
+// remote.alert, system.alert) to connected WebSocket clients.
+type EventSink interface {
+	Broadcast(eventType string, payload any)
+}
+
+// ActiveTransfer represents one currently active upload or download in flight.
+type ActiveTransfer struct {
+	TaskID     string `json:"task_id"`
+	RelPath    string `json:"rel_path"`
+	Direction  string `json:"direction"` // "upload" | "download"
+	BytesDone  int64  `json:"bytes_done"`
+	BytesTotal int64  `json:"bytes_total"`
+	SpeedBPS   int64  `json:"speed_bps"`
+	ETASec     int64  `json:"eta_sec"`
+}
+
+// TransferSnapshot is the aggregate live bandwidth and active transfers payload
+// served by GET /api/v1/transfers/active and pushed on WebSocket transfer.snapshot.
+type TransferSnapshot struct {
+	UploadBPS   int64            `json:"upload_bps"`
+	DownloadBPS int64            `json:"download_bps"`
+	Transfers   []ActiveTransfer `json:"transfers"`
+}
+
+// ProviderCapsFromBackend maps provider.Capabilities + crypt state into diff engine ProviderCaps.
+func ProviderCapsFromBackend(caps provider.Capabilities, cryptEnabled bool) ProviderCaps {
+	return ProviderCaps{
+		HasFileID:          caps.HasFileID,
+		SupportsServerMove: caps.SupportsServerMove,
+		SupportsSetModTime: caps.SupportsSetModTime,
+		ModTimeWindowSec:   1,
+		CaseInsensitive:    caps.CaseInsensitive,
+		CryptEnabled:       cryptEnabled,
+	}
+}

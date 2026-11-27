@@ -1,0 +1,91 @@
+#!/bin/bash
+set -euo pipefail
+
+TRIM_APPDEST="${TRIM_APPDEST:?TRIM_APPDEST is required}"
+TRIM_PKGVAR="${TRIM_PKGVAR:?TRIM_PKGVAR is required}"
+TRIM_PKGETC="${TRIM_PKGETC:?TRIM_PKGETC is required}"
+
+BIN="${TRIM_APPDEST}/bin/fn-cloudsync"
+SOCK="${TRIM_APPDEST}/app.sock"
+VAR_DIR="${TRIM_PKGVAR}"
+ETC_DIR="${TRIM_PKGETC}"
+PID_FILE="${VAR_DIR}/app.pid"
+LOG_FILE="${VAR_DIR}/logs/app.log"
+
+is_running() {
+    [ -f "${PID_FILE}" ] || return 1
+    local pid
+    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+
+case "${1:-}" in
+    start)
+        if is_running; then
+            exit 0
+        fi
+        if [ ! -x "${BIN}" ]; then
+            echo "fn-cloudsync binary is missing or not executable: ${BIN}" >&2
+            exit 1
+        fi
+
+        mkdir -p "${VAR_DIR}/logs" "${ETC_DIR}"
+        rm -f "${PID_FILE}" "${SOCK}"
+
+        nohup "${BIN}" \
+            --socket="${SOCK}" \
+            --data-dir="${VAR_DIR}" \
+            --etc-dir="${ETC_DIR}" \
+            >> "${LOG_FILE}" 2>&1 < /dev/null &
+        echo "$!" > "${PID_FILE}"
+
+        # Wait up to 10 seconds (50 * 0.2s) for the Unix domain socket to become ready.
+        for ((i = 0; i < 50; i++)); do
+            if [ -S "${SOCK}" ] && is_running; then
+                exit 0
+            fi
+            if ! is_running; then
+                break
+            fi
+            sleep 0.2
+        done
+
+        echo "fn-cloudsync failed to start within 10s, check ${LOG_FILE}" >&2
+        if ! is_running; then
+            rm -f "${PID_FILE}" "${SOCK}"
+        fi
+        exit 1
+        ;;
+    stop)
+        if ! is_running; then
+            rm -f "${PID_FILE}" "${SOCK}"
+            exit 0
+        fi
+
+        pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+        if [ -n "${pid}" ]; then
+            # Send SIGTERM to trigger graceful Go shutdown (checkpointing & SQLite close).
+            kill -TERM "${pid}" 2>/dev/null || true
+            for ((i = 0; i < 50; i++)); do
+                if ! kill -0 "${pid}" 2>/dev/null; then
+                    rm -f "${PID_FILE}" "${SOCK}"
+                    exit 0
+                fi
+                sleep 0.2
+            done
+            kill -KILL "${pid}" 2>/dev/null || true
+        fi
+        rm -f "${PID_FILE}" "${SOCK}"
+        exit 0
+        ;;
+    status)
+        if is_running && [ -S "${SOCK}" ]; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}" >&2
+        exit 1
+        ;;
+esac

@@ -1,0 +1,581 @@
+package engine
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"hash"
+	"io"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+)
+
+// BandwidthLimiter implements a thread-safe, context-aware token bucket rate limiter
+// in bytes/sec that can be shared across concurrent transfers and dynamically reconfigured.
+type BandwidthLimiter struct {
+	mu      sync.Mutex
+	rateBPS float64
+	burst   float64
+	tokens  float64
+	last    time.Time
+}
+
+// NewBandwidthLimiter creates a limiter capped at kbps KiB/s (<= 0 means unlimited).
+func NewBandwidthLimiter(kbps int) *BandwidthLimiter {
+	l := &BandwidthLimiter{last: time.Now()}
+	l.SetLimitKBps(kbps)
+	return l
+}
+
+// SetLimitKBps dynamically updates the bandwidth cap in KiB/s (<= 0 disables throttling).
+func (l *BandwidthLimiter) SetLimitKBps(kbps int) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if kbps <= 0 {
+		l.rateBPS = 0
+		l.burst = 0
+		l.tokens = 0
+		return
+	}
+	rate := float64(kbps) * 1024.0
+	burst := rate / 2.0
+	if burst < 4096 {
+		burst = 4096
+	}
+	if burst > 256*1024 {
+		burst = 256 * 1024
+	}
+	l.rateBPS = rate
+	l.burst = burst
+	if l.tokens > burst || l.tokens == 0 {
+		l.tokens = burst
+	}
+	l.last = time.Now()
+}
+
+// LimitBPS returns the current limit in bytes/sec (0 if unlimited).
+func (l *BandwidthLimiter) LimitBPS() int64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return int64(l.rateBPS)
+}
+
+func (l *BandwidthLimiter) maxChunk() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.rateBPS <= 0 {
+		return 0
+	}
+	chunk := int(l.burst / 2)
+	if chunk < 1024 {
+		chunk = 1024
+	}
+	if chunk > 32*1024 {
+		chunk = 32 * 1024
+	}
+	return chunk
+}
+
+// WaitN blocks until n bytes of bandwidth quota are available or ctx is cancelled.
+func (l *BandwidthLimiter) WaitN(ctx context.Context, n int) error {
+	if l == nil || n <= 0 {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	l.mu.Lock()
+	if l.rateBPS <= 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+		l.tokens += elapsed * l.rateBPS
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.last = now
+	}
+	l.tokens -= float64(n)
+	var waitDur time.Duration
+	if l.tokens < 0 {
+		waitDur = time.Duration((-l.tokens / l.rateBPS) * float64(time.Second))
+	}
+	l.mu.Unlock()
+
+	if waitDur <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	if ctx == nil {
+		<-timer.C
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		// Refund unused reservation so other active transfers are not penalized.
+		l.mu.Lock()
+		if l.rateBPS > 0 {
+			l.tokens += float64(n)
+			if l.tokens > l.burst {
+				l.tokens = l.burst
+			}
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// RateLimitedReader wraps an io.Reader with dual (task + global) token-bucket
+// bandwidth caps, context cancellation, optional io.Seeker delegation, and live
+// byte progress callbacks.
+type RateLimitedReader struct {
+	ctx           context.Context
+	r             io.Reader
+	taskLimiter   *BandwidthLimiter
+	globalLimiter *BandwidthLimiter
+	onProgress    func(delta int64)
+
+	pos       int64
+	highWater int64
+}
+
+var _ io.ReadSeeker = (*RateLimitedReader)(nil)
+
+// NewRateLimitedReader constructs a RateLimitedReader. Any nil limiter is skipped.
+func NewRateLimitedReader(
+	ctx context.Context,
+	r io.Reader,
+	taskLimiter *BandwidthLimiter,
+	globalLimiter *BandwidthLimiter,
+	onProgress func(delta int64),
+) *RateLimitedReader {
+	return &RateLimitedReader{
+		ctx:           ctx,
+		r:             r,
+		taskLimiter:   taskLimiter,
+		globalLimiter: globalLimiter,
+		onProgress:    onProgress,
+	}
+}
+
+func (r *RateLimitedReader) Read(p []byte) (int, error) {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return 0, r.ctx.Err()
+	}
+
+	buf := p
+	if chunk := r.effectiveMaxChunk(); chunk > 0 && len(buf) > chunk {
+		buf = buf[:chunk]
+	}
+
+	n, err := r.r.Read(buf)
+	if n > 0 {
+		if r.taskLimiter != nil {
+			if werr := r.taskLimiter.WaitN(r.ctx, n); werr != nil {
+				return n, werr
+			}
+		}
+		if r.globalLimiter != nil {
+			if werr := r.globalLimiter.WaitN(r.ctx, n); werr != nil {
+				return n, werr
+			}
+		}
+		r.pos += int64(n)
+		if r.pos > r.highWater {
+			delta := r.pos - r.highWater
+			if delta > int64(n) {
+				delta = int64(n)
+			}
+			r.highWater = r.pos
+			if r.onProgress != nil && delta > 0 {
+				r.onProgress(delta)
+			}
+		}
+	}
+	return n, err
+}
+
+// Seek delegates to the underlying io.Seeker when supported, tracking stream
+// position so rewinds (e.g. pre-upload hashing before upload) do not double-count
+// or distort progress callbacks.
+func (r *RateLimitedReader) Seek(offset int64, whence int) (int64, error) {
+	seeker, ok := r.r.(io.Seeker)
+	if !ok {
+		return 0, errors.New("rate limited reader: underlying reader does not implement io.Seeker")
+	}
+	newPos, err := seeker.Seek(offset, whence)
+	if err != nil {
+		return newPos, err
+	}
+	r.pos = newPos
+	return newPos, nil
+}
+
+// teeReadSeeker wraps an io.ReadSeeker and tees read bytes into a hash.Hash while
+// preserving io.ReadSeeker so providers (such as Quark) can pre-hash and rewind
+// without spooling to disk.
+type teeReadSeeker struct {
+	rs          io.ReadSeeker
+	h           hash.Hash
+	pos         int64
+	bytesHashed int64
+	invalidated bool
+	lastSum     []byte
+	lastHashed  int64
+}
+
+var _ io.ReadSeeker = (*teeReadSeeker)(nil)
+
+func newTeeReadSeeker(rs io.ReadSeeker, h hash.Hash) *teeReadSeeker {
+	return &teeReadSeeker{
+		rs: rs,
+		h:  h,
+	}
+}
+
+func (t *teeReadSeeker) Read(p []byte) (int, error) {
+	n, err := t.rs.Read(p)
+	if n > 0 {
+		t.pos += int64(n)
+		if t.h != nil && !t.invalidated {
+			if _, werr := t.h.Write(p[:n]); werr != nil {
+				return n, werr
+			}
+			t.bytesHashed += int64(n)
+		}
+	}
+	return n, err
+}
+
+func (t *teeReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	prevPos := t.pos
+	newPos, err := t.rs.Seek(offset, whence)
+	if err != nil {
+		return newPos, err
+	}
+	t.pos = newPos
+	if newPos == 0 && t.h != nil {
+		if !t.invalidated && t.bytesHashed > 0 {
+			t.lastSum = t.h.Sum(nil)
+			t.lastHashed = t.bytesHashed
+		}
+		t.h.Reset()
+		t.bytesHashed = 0
+		t.invalidated = false
+	} else if newPos != prevPos {
+		t.invalidated = true
+	}
+	return newPos, nil
+}
+
+// SumHex returns the hex-encoded digest for a complete read of expectedSize bytes,
+// preserving the digest captured before a Seek(0, io.SeekStart) rewind if the
+// provider short-circuited (e.g. rapid upload) without re-reading the stream.
+func (t *teeReadSeeker) SumHex(expectedSize int64) string {
+	if t == nil || t.h == nil {
+		return ""
+	}
+	if !t.invalidated && t.bytesHashed == expectedSize {
+		return hex.EncodeToString(t.h.Sum(nil))
+	}
+	if len(t.lastSum) > 0 && t.lastHashed == expectedSize {
+		return hex.EncodeToString(t.lastSum)
+	}
+	return ""
+}
+
+func (r *RateLimitedReader) effectiveMaxChunk() int {
+	tc := r.taskLimiter.maxChunk()
+	gc := r.globalLimiter.maxChunk()
+	switch {
+	case tc > 0 && gc > 0:
+		if tc < gc {
+			return tc
+		}
+		return gc
+	case tc > 0:
+		return tc
+	default:
+		return gc
+	}
+}
+
+type progressSample struct {
+	at    time.Time
+	bytes int64
+}
+
+type activeTransferState struct {
+	taskID     string
+	relPath    string
+	direction  string
+	bytesDone  int64
+	bytesTotal int64
+	startedAt  time.Time
+	samples    []progressSample
+}
+
+const (
+	defaultProgressBroadcastInterval = 500 * time.Millisecond
+	speedRollingWindow               = 3 * time.Second
+)
+
+// ProgressTracker tracks all active uploads and downloads across tasks, computes
+// rolling SpeedBPS and ETASec, and emits throttled transfer.snapshot events.
+type ProgressTracker struct {
+	events   EventSink
+	interval time.Duration
+
+	mu       sync.Mutex
+	active   map[string]*activeTransferState
+	running  bool
+	closed   bool
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
+}
+
+// NewProgressTracker creates a ProgressTracker. Broadcast interval defaults to 500ms.
+func NewProgressTracker(events EventSink, interval ...time.Duration) *ProgressTracker {
+	iv := defaultProgressBroadcastInterval
+	if len(interval) > 0 && interval[0] > 0 {
+		iv = interval[0]
+	}
+	return &ProgressTracker{
+		events:   events,
+		interval: iv,
+		active:   make(map[string]*activeTransferState),
+	}
+}
+
+// Close stops any running broadcast ticker and waits for clean shutdown.
+func (p *ProgressTracker) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	if p.running && p.stopCh != nil {
+		close(p.stopCh)
+		p.running = false
+	}
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
+// StartTransfer registers a new active transfer and returns its tracking ID.
+func (p *ProgressTracker) StartTransfer(taskID, relPath, direction string, totalBytes int64) string {
+	if p == nil {
+		return ""
+	}
+	id := ulid.Make().String()
+	now := time.Now()
+
+	p.mu.Lock()
+	p.active[id] = &activeTransferState{
+		taskID:     taskID,
+		relPath:    relPath,
+		direction:  direction,
+		bytesTotal: totalBytes,
+		startedAt:  now,
+		samples:    []progressSample{{at: now, bytes: 0}},
+	}
+	if !p.running && !p.closed && p.events != nil {
+		p.running = true
+		p.stopCh = make(chan struct{})
+		stopCh := p.stopCh
+		p.wg.Add(1)
+		go p.broadcastLoop(stopCh)
+	}
+	p.mu.Unlock()
+	return id
+}
+
+// AddBytes records delta bytes transferred for transferID.
+func (p *ProgressTracker) AddBytes(transferID string, delta int64) {
+	if p == nil || transferID == "" || delta <= 0 {
+		return
+	}
+	now := time.Now()
+
+	p.mu.Lock()
+	st, ok := p.active[transferID]
+	if ok {
+		st.bytesDone += delta
+		// Record rolling sample (coalesce sub-50ms bursts to keep slice compact).
+		if n := len(st.samples); n > 0 && now.Sub(st.samples[n-1].at) < 50*time.Millisecond {
+			st.samples[n-1] = progressSample{at: now, bytes: st.bytesDone}
+		} else {
+			st.samples = append(st.samples, progressSample{at: now, bytes: st.bytesDone})
+		}
+		// Prune samples older than rolling window while retaining at least one anchor.
+		cutoff := now.Add(-speedRollingWindow)
+		trim := 0
+		for trim+1 < len(st.samples) && st.samples[trim+1].at.Before(cutoff) {
+			trim++
+		}
+		if trim > 0 {
+			st.samples = st.samples[trim:]
+		}
+	}
+	p.mu.Unlock()
+}
+
+// FinishTransfer removes transferID from active transfers. When the last active
+// transfer finishes, a final zero TransferSnapshot is emitted immediately.
+func (p *ProgressTracker) FinishTransfer(transferID string) {
+	if p == nil || transferID == "" {
+		return
+	}
+
+	var emitIdle bool
+	p.mu.Lock()
+	delete(p.active, transferID)
+	if len(p.active) == 0 {
+		emitIdle = true
+		if p.running && p.stopCh != nil {
+			close(p.stopCh)
+			p.running = false
+		}
+	}
+	events := p.events
+	closed := p.closed
+	p.mu.Unlock()
+
+	if emitIdle && events != nil && !closed {
+		events.Broadcast("transfer.snapshot", TransferSnapshot{
+			UploadBPS:   0,
+			DownloadBPS: 0,
+			Transfers:   []ActiveTransfer{},
+		})
+	}
+}
+
+// Snapshot returns an immutable point-in-time TransferSnapshot with rolling SpeedBPS and ETASec.
+func (p *ProgressTracker) Snapshot() TransferSnapshot {
+	if p == nil {
+		return TransferSnapshot{Transfers: []ActiveTransfer{}}
+	}
+	now := time.Now()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	transfers := make([]ActiveTransfer, 0, len(p.active))
+	var uploadBPS, downloadBPS int64
+
+	for _, st := range p.active {
+		speed := computeRollingSpeed(st, now)
+		var eta int64
+		if speed > 0 && st.bytesTotal > st.bytesDone {
+			eta = (st.bytesTotal - st.bytesDone) / speed
+			if eta == 0 && st.bytesTotal > st.bytesDone {
+				eta = 1
+			}
+		}
+
+		transfers = append(transfers, ActiveTransfer{
+			TaskID:     st.taskID,
+			RelPath:    st.relPath,
+			Direction:  st.direction,
+			BytesDone:  st.bytesDone,
+			BytesTotal: st.bytesTotal,
+			SpeedBPS:   speed,
+			ETASec:     eta,
+		})
+
+		switch st.direction {
+		case "upload":
+			uploadBPS += speed
+		case "download":
+			downloadBPS += speed
+		}
+	}
+
+	sort.Slice(transfers, func(i, j int) bool {
+		if transfers[i].TaskID != transfers[j].TaskID {
+			return transfers[i].TaskID < transfers[j].TaskID
+		}
+		if transfers[i].RelPath != transfers[j].RelPath {
+			return transfers[i].RelPath < transfers[j].RelPath
+		}
+		return transfers[i].Direction < transfers[j].Direction
+	})
+
+	return TransferSnapshot{
+		UploadBPS:   uploadBPS,
+		DownloadBPS: downloadBPS,
+		Transfers:   transfers,
+	}
+}
+
+func (p *ProgressTracker) broadcastLoop(stopCh chan struct{}) {
+	defer p.wg.Done()
+	ticker := time.NewTicker(p.interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			snap := p.Snapshot()
+			if len(snap.Transfers) == 0 {
+				return
+			}
+			if p.events != nil {
+				p.events.Broadcast("transfer.snapshot", snap)
+			}
+		}
+	}
+}
+
+func computeRollingSpeed(st *activeTransferState, now time.Time) int64 {
+	if st.bytesDone <= 0 {
+		return 0
+	}
+	if len(st.samples) >= 2 {
+		first := st.samples[0]
+		last := st.samples[len(st.samples)-1]
+		// If transfer stalled past window, measure against now so speed decays smoothly.
+		endTime := now
+		if last.at.After(endTime) {
+			endTime = last.at
+		}
+		if dt := endTime.Sub(first.at).Seconds(); dt >= 0.05 {
+			delta := last.bytes - first.bytes
+			if delta < 0 {
+				delta = 0
+			}
+			return int64(float64(delta) / dt)
+		}
+	}
+	elapsed := now.Sub(st.startedAt).Seconds()
+	if elapsed < 0.05 {
+		elapsed = 0.05
+	}
+	return int64(float64(st.bytesDone) / elapsed)
+}

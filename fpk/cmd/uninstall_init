@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+
+# Clean up transient runtime artifacts (process, PID file, Unix socket) on uninstall.
+# Persistent user data in TRIM_PKGVAR / TRIM_PKGETC is left to fnOS package retention policy.
+
+VAR_DIR="${TRIM_PKGVAR:-}"
+APP_DEST="${TRIM_APPDEST:-}"
+PID_FILE="${VAR_DIR:+${VAR_DIR}/app.pid}"
+SOCK="${APP_DEST:+${APP_DEST}/app.sock}"
+
+if [ -n "${PID_FILE}" ] && [ -f "${PID_FILE}" ]; then
+    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        for ((i = 0; i < 25; i++)); do
+            if ! kill -0 "${pid}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.2
+        done
+        kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    rm -f "${PID_FILE}"
+fi
+
+if [ -n "${SOCK}" ]; then
+    rm -f "${SOCK}"
+fi
+
+exit 0

@@ -1,0 +1,457 @@
+package provider
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// DriverType identifies a supported cloud storage backend.
+type DriverType string
+
+const (
+	DriverWebDAV   DriverType = "webdav"
+	DriverQuark    DriverType = "quark"
+	DriverUC       DriverType = "uc"
+	DriverPan123   DriverType = "pan123"
+	DriverOneDrive DriverType = "onedrive"
+	DriverGDrive   DriverType = "gdrive"
+	DriverSFTP     DriverType = "sftp"
+	DriverSMB      DriverType = "smb"
+	DriverS3       DriverType = "s3"
+)
+
+// Valid reports whether d is a recognized driver type.
+func (d DriverType) Valid() bool {
+	switch d {
+	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseDriverType normalizes and validates a driver name.
+func ParseDriverType(s string) (DriverType, error) {
+	d := DriverType(strings.ToLower(strings.TrimSpace(s)))
+	if !d.Valid() {
+		return "", fmt.Errorf("unsupported storage driver: %q", s)
+	}
+	return d, nil
+}
+
+// HashAlgo represents a content hash algorithm supported by a backend.
+type HashAlgo string
+
+const (
+	HashNone     HashAlgo = "none"
+	HashMD5      HashAlgo = "md5"
+	HashSHA1     HashAlgo = "sha1"
+	HashQuickXor HashAlgo = "quickxor"
+)
+
+// Sentinel errors returned by storage providers for consistent engine classification.
+var (
+	ErrAuthExpired      = errors.New("provider authentication expired or invalid")
+	ErrRateLimited      = errors.New("provider rate limited")
+	ErrNotFound         = errors.New("remote entry not found")
+	ErrCursorExpired    = errors.New("delta cursor expired")
+	ErrUnsupported      = errors.New("operation unsupported by provider")
+	ErrRecoveryRequired = errors.New("remote operation requires recovery before retrying")
+)
+
+// RateLimitError wraps ErrRateLimited with optional Retry-After metadata.
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	if e.Message != "" {
+		if e.RetryAfter > 0 {
+			return fmt.Sprintf("%s (retry after %s): %s", ErrRateLimited, e.RetryAfter, e.Message)
+		}
+		return fmt.Sprintf("%s: %s", ErrRateLimited, e.Message)
+	}
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("%s (retry after %s)", ErrRateLimited, e.RetryAfter)
+	}
+	return ErrRateLimited.Error()
+}
+
+func (e *RateLimitError) Unwrap() error {
+	return ErrRateLimited
+}
+
+// Capabilities describes behavioral properties of a storage provider.
+type Capabilities struct {
+	HasFileID           bool     `json:"has_file_id"`
+	SupportsServerMove  bool     `json:"supports_server_move"`
+	SupportsDelta       bool     `json:"supports_delta"`
+	SupportsSetModTime  bool     `json:"supports_set_mod_time"`
+	PreferredHash       HashAlgo `json:"preferred_hash"`
+	CaseInsensitive     bool     `json:"case_insensitive"`
+	AllowsDuplicateName bool     `json:"allows_duplicate_name"`
+	DefaultConcurrency  int      `json:"default_concurrency"`
+	DefaultQPS          float64  `json:"default_qps"`
+}
+
+// DefaultCapabilities returns the baseline capabilities for a given driver.
+func DefaultCapabilities(driver DriverType) Capabilities {
+	switch driver {
+	case DriverWebDAV:
+		return Capabilities{
+			HasFileID:           false,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverOneDrive:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       true,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashQuickXor,
+			CaseInsensitive:     true,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverGDrive:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       true,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: true,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverQuark, DriverUC:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  2,
+			DefaultQPS:          2.0,
+		}
+	case DriverPan123:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          3.0,
+		}
+	case DriverSFTP:
+		return Capabilities{
+			HasFileID:           false,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverSMB:
+		return Capabilities{
+			HasFileID:           false,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     true,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverS3:
+		return Capabilities{
+			HasFileID:           false,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	default:
+		return Capabilities{
+			PreferredHash:      HashNone,
+			DefaultConcurrency: 1,
+		}
+	}
+}
+
+type uploadResumePathCtxKey struct{}
+
+// WithUploadResumePath returns a derived context carrying a deterministic local
+// state file path that multipart-capable backends (Quark/UC, 123Pan, S3) can use
+// to persist completed upload parts and resume seamlessly across restarts.
+func WithUploadResumePath(ctx context.Context, statePath string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(statePath)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, uploadResumePathCtxKey{}, trimmed)
+}
+
+// UploadResumePathFromContext extracts the upload resume state file path attached
+// via WithUploadResumePath, or "" when upload resume persistence is disabled.
+func UploadResumePathFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(uploadResumePathCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+// RemoteEntry represents metadata for a file or directory on a remote provider.
+type RemoteEntry struct {
+	RemoteID string    `json:"remote_id,omitempty"`
+	ParentID string    `json:"parent_id,omitempty"`
+	Name     string    `json:"name"`
+	RelPath  string    `json:"rel_path"`
+	IsDir    bool      `json:"is_dir"`
+	Size     int64     `json:"size"`
+	ModTime  time.Time `json:"mod_time"`
+	HashAlgo HashAlgo  `json:"hash_algo,omitempty"`
+	Hash     string    `json:"hash,omitempty"`
+	ETag     string    `json:"etag,omitempty"`
+	MimeType string    `json:"mime_type,omitempty"`
+}
+
+// ValidRelativePath validates a non-root storage path without changing any name.
+func ValidRelativePath(p string) bool {
+	return p != "." && fs.ValidPath(p) && !strings.ContainsAny(p, "\\\x00")
+}
+
+// ValidTaskRoot accepts root or a path with optional surrounding slash separators.
+func ValidTaskRoot(p string) bool {
+	return p == "" || p == "/" || ValidRelativePath(strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/"))
+}
+
+// DeltaChange represents an incremental change returned by Delta/Changes APIs.
+type DeltaChange struct {
+	RemoteID  string    `json:"remote_id,omitempty"`
+	ParentID  string    `json:"parent_id,omitempty"`
+	Name      string    `json:"name,omitempty"`
+	RelPath   string    `json:"rel_path,omitempty"`
+	EntryType string    `json:"entry_type"` // "file" | "dir"
+	Deleted   bool      `json:"deleted"`
+	Size      int64     `json:"size"`
+	ModTime   time.Time `json:"mod_time"`
+	HashAlgo  HashAlgo  `json:"hash_algo,omitempty"`
+	Hash      string    `json:"hash,omitempty"`
+	ETag      string    `json:"etag,omitempty"`
+}
+
+// OAuthToken holds OAuth 2.0 credentials for cloud providers such as OneDrive and Google Drive.
+type OAuthToken struct {
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token,omitempty"`
+	TokenType    string    `json:"token_type,omitempty"`
+	Scope        string    `json:"scope,omitempty"`
+	ExpiresIn    int       `json:"expires_in,omitempty"`
+	Expiry       time.Time `json:"expiry,omitempty"`
+}
+
+// Backend defines the unified storage abstraction over all cloud providers.
+type Backend interface {
+	Capabilities() Capabilities
+	List(ctx context.Context, remotePath string) ([]RemoteEntry, error)
+	Stat(ctx context.Context, remotePath string) (RemoteEntry, error)
+	Put(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time) (RemoteEntry, error)
+	Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error)
+	Mkdir(ctx context.Context, remotePath string) (RemoteEntry, error)
+	Delete(ctx context.Context, remotePath string) error
+	Move(ctx context.Context, srcPath, dstPath string) error
+	DeltaList(ctx context.Context, cursor string) (changes []DeltaChange, nextCursor string, resetRequired bool, err error)
+	TestConnection(ctx context.Context) error
+	Close() error
+}
+
+// NewHTTPClient creates an isolated *http.Client with optional proxy and TLS settings.
+// proxyURL accepts:
+//   - "" (empty): inherits system environment proxy settings (http.ProxyFromEnvironment)
+//   - "direct": disables all proxies including environment variables
+//   - "http://...", "https://...", "socks5://...", "socks5h://...": routes through the specified proxy
+func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Duration) (*http.Client, error) {
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if ok && baseTransport != nil {
+		transport = baseTransport.Clone()
+	} else {
+		transport = &http.Transport{
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          100,
+		}
+	}
+
+	raw := strings.TrimSpace(proxyURL)
+	switch {
+	case raw == "":
+		transport.Proxy = http.ProxyFromEnvironment
+	case strings.EqualFold(raw, "direct"):
+		transport.Proxy = nil
+	default:
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL %q: %w", raw, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("unsupported proxy scheme %q: must be http, https, socks5, or direct", u.Scheme)
+		}
+		if u.Host == "" {
+			return nil, fmt.Errorf("invalid proxy URL %q: missing host", raw)
+		}
+		transport.Proxy = http.ProxyURL(u)
+	}
+
+	if insecureSkipVerify {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		}
+		transport.TLSClientConfig.InsecureSkipVerify = true
+	}
+
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}, nil
+}
+
+// oneDriveForbiddenChars contains characters disallowed in OneDrive/SharePoint file names.
+const oneDriveForbiddenChars = `"*:<>?\/|`
+
+var windowsReservedNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM0": {}, "COM1": {}, "COM2": {}, "COM3": {}, "COM4": {},
+	"COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT0": {}, "LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {},
+	"LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+// ValidateOneDriveFilename checks whether a single path component (file or folder name)
+// satisfies Microsoft OneDrive naming restrictions.
+func ValidateOneDriveFilename(name string) error {
+	if name == "" {
+		return errors.New("onedrive filename must not be empty")
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("onedrive filename %q is reserved", name)
+	}
+	if strings.HasPrefix(name, " ") {
+		return fmt.Errorf("onedrive filename %q must not start with a space", name)
+	}
+	if strings.HasSuffix(name, " ") {
+		return fmt.Errorf("onedrive filename %q must not end with a space", name)
+	}
+	if strings.HasSuffix(name, ".") {
+		return fmt.Errorf("onedrive filename %q must not end with a period", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("onedrive filename %q contains control character 0x%02x", name, r)
+		}
+		if strings.ContainsRune(oneDriveForbiddenChars, r) {
+			return fmt.Errorf("onedrive filename %q contains forbidden character %q", name, r)
+		}
+	}
+
+	// Windows / OneDrive reserve device names both bare ("CON") and with any extension ("CON.txt").
+	base := name
+	if dotIdx := strings.IndexByte(base, '.'); dotIdx >= 0 {
+		base = base[:dotIdx]
+	}
+	if _, reserved := windowsReservedNames[strings.ToUpper(base)]; reserved {
+		return fmt.Errorf("onedrive filename %q uses reserved Windows device name %q", name, strings.ToUpper(base))
+	}
+	return nil
+}
+
+const (
+	googleAppsMimePrefix   = "application/vnd.google-apps."
+	googleAppsFolderMime   = "application/vnd.google-apps.folder"
+	googleAppsShortcutMime = "application/vnd.google-apps.shortcut"
+)
+
+// IsGoogleVirtualDoc reports whether mimeType denotes a native Google Workspace virtual document
+// (Docs, Sheets, Slides, Forms, Drawings, etc.) that cannot be synced as a raw binary file.
+// Folders and shortcuts return false.
+func IsGoogleVirtualDoc(mimeType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	if !strings.HasPrefix(mt, googleAppsMimePrefix) {
+		return false
+	}
+	if mt == googleAppsFolderMime || mt == googleAppsShortcutMime {
+		return false
+	}
+	return true
+}
+
+// DeduplicateGDriveEntries resolves Google Drive duplicate names within the same parent folder.
+// For entries sharing the same (ParentID, Name), it keeps the entry with the latest ModTime
+// (breaking ties by keeping the first encountered) and returns the remaining duplicates in skipped.
+func DeduplicateGDriveEntries(entries []RemoteEntry) (kept []RemoteEntry, skipped []RemoteEntry) {
+	type dedupKey struct {
+		parentID string
+		name     string
+	}
+
+	bestIdx := make(map[dedupKey]int, len(entries))
+	for i, e := range entries {
+		k := dedupKey{parentID: e.ParentID, name: e.Name}
+		prev, exists := bestIdx[k]
+		if !exists || e.ModTime.After(entries[prev].ModTime) {
+			bestIdx[k] = i
+		}
+	}
+
+	kept = make([]RemoteEntry, 0, len(bestIdx))
+	skipped = make([]RemoteEntry, 0, len(entries)-len(bestIdx))
+	for i, e := range entries {
+		k := dedupKey{parentID: e.ParentID, name: e.Name}
+		if bestIdx[k] == i {
+			kept = append(kept, e)
+		} else {
+			skipped = append(skipped, e)
+		}
+	}
+	return kept, skipped
+}

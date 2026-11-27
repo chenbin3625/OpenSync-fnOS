@@ -1,0 +1,235 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	oauthTokenEndpointMu          sync.RWMutex
+	oneDriveTokenEndpointOverride string
+	gdriveTokenEndpointOverride   string
+)
+
+// SetOAuthTokenEndpointOverrides overrides the OneDrive and Google Drive OAuth token
+// refresh endpoints (intended for tests) and returns a restore callback.
+// Empty strings leave the production Microsoft/Google endpoints active.
+func SetOAuthTokenEndpointOverrides(oneDriveEndpoint, gdriveEndpoint string) func() {
+	oauthTokenEndpointMu.Lock()
+	prevOD := oneDriveTokenEndpointOverride
+	prevGD := gdriveTokenEndpointOverride
+	oneDriveTokenEndpointOverride = strings.TrimSpace(oneDriveEndpoint)
+	gdriveTokenEndpointOverride = strings.TrimSpace(gdriveEndpoint)
+	oauthTokenEndpointMu.Unlock()
+
+	return func() {
+		oauthTokenEndpointMu.Lock()
+		oneDriveTokenEndpointOverride = prevOD
+		gdriveTokenEndpointOverride = prevGD
+		oauthTokenEndpointMu.Unlock()
+	}
+}
+
+func resolveOneDriveTokenEndpoint(region, tenant string) (string, error) {
+	oauthTokenEndpointMu.RLock()
+	override := oneDriveTokenEndpointOverride
+	oauthTokenEndpointMu.RUnlock()
+	if override != "" {
+		return override, nil
+	}
+
+	authBase, err := OneDriveAuthBaseURL(region)
+	if err != nil {
+		return "", err
+	}
+	tenant = strings.TrimSpace(tenant)
+	if tenant == "" {
+		tenant = "common"
+	}
+	return authBase + "/" + url.PathEscape(tenant) + "/oauth2/v2.0/token", nil
+}
+
+func resolveGDriveTokenEndpoint() string {
+	oauthTokenEndpointMu.RLock()
+	override := gdriveTokenEndpointOverride
+	oauthTokenEndpointMu.RUnlock()
+	if override != "" {
+		return override
+	}
+	return GDriveTokenEndpoint
+}
+
+// RefreshOneDriveToken exchanges a Microsoft Identity Platform refresh_token for a new OAuthToken.
+// It preserves refreshToken if Microsoft does not issue a rotated refresh_token, computes Expiry from
+// expires_in, and wraps ErrAuthExpired on invalid_grant, interaction_required, or HTTP 400/401 auth errors.
+func RefreshOneDriveToken(
+	ctx context.Context,
+	client *http.Client,
+	region, tenant, clientID, clientSecret, refreshToken string,
+) (*OAuthToken, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return nil, fmt.Errorf("%w: onedrive refresh_token must not be empty", ErrAuthExpired)
+	}
+	clientID = strings.TrimSpace(clientID)
+	clientSecret = strings.TrimSpace(clientSecret)
+
+	endpoint, err := resolveOneDriveTokenEndpoint(region, tenant)
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	if clientID != "" {
+		form.Set("client_id", clientID)
+	}
+	if clientSecret != "" {
+		form.Set("client_secret", clientSecret)
+	}
+	form.Set("refresh_token", refreshToken)
+	form.Set("scope", OneDriveDefaultScope)
+
+	return postOAuthTokenRefresh(ctx, client, endpoint, form, refreshToken, "onedrive")
+}
+
+// RefreshGDriveToken exchanges a Google OAuth 2.0 refresh_token for a new OAuthToken.
+// It preserves refreshToken when Google omits a rotated refresh_token, computes Expiry from
+// expires_in, and wraps ErrAuthExpired on invalid_grant or HTTP 400/401 auth errors.
+func RefreshGDriveToken(
+	ctx context.Context,
+	client *http.Client,
+	clientID, clientSecret, refreshToken string,
+) (*OAuthToken, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return nil, fmt.Errorf("%w: gdrive refresh_token must not be empty", ErrAuthExpired)
+	}
+	clientID = strings.TrimSpace(clientID)
+	clientSecret = strings.TrimSpace(clientSecret)
+
+	endpoint := resolveGDriveTokenEndpoint()
+	if client == nil {
+		client = http.DefaultClient
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	if clientID != "" {
+		form.Set("client_id", clientID)
+	}
+	if clientSecret != "" {
+		form.Set("client_secret", clientSecret)
+	}
+	form.Set("refresh_token", refreshToken)
+
+	return postOAuthTokenRefresh(ctx, client, endpoint, form, refreshToken, "gdrive")
+}
+
+func postOAuthTokenRefresh(
+	ctx context.Context,
+	client *http.Client,
+	endpoint string,
+	form url.Values,
+	origRefreshToken string,
+	providerName string,
+) (*OAuthToken, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("build %s token refresh request: %w", providerName, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("execute %s token refresh: %w", providerName, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read %s token refresh response: %w", providerName, err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, classifyOAuthRefreshError(resp, body, providerName)
+	}
+
+	var tok OAuthToken
+	if err := json.Unmarshal(body, &tok); err != nil {
+		return nil, fmt.Errorf("decode %s token refresh response: %w", providerName, err)
+	}
+	if strings.TrimSpace(tok.AccessToken) == "" {
+		return nil, fmt.Errorf("%s token refresh response missing access_token", providerName)
+	}
+	if strings.TrimSpace(tok.RefreshToken) == "" {
+		tok.RefreshToken = origRefreshToken
+	}
+	if strings.TrimSpace(tok.TokenType) == "" {
+		tok.TokenType = "Bearer"
+	}
+	if tok.ExpiresIn > 0 {
+		tok.Expiry = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
+	}
+	return &tok, nil
+}
+
+func classifyOAuthRefreshError(resp *http.Response, body []byte, providerName string) error {
+	var errBody oauthErrorPayload
+	_ = json.Unmarshal(body, &errBody)
+
+	errCode := strings.ToLower(strings.TrimSpace(errBody.Error))
+	errDesc := strings.TrimSpace(errBody.ErrorDescription)
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		msg := errDesc
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		return &RateLimitError{
+			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("%s token refresh HTTP 429: %s", providerName, msg),
+		}
+	}
+
+	isAuthError := resp.StatusCode == http.StatusUnauthorized ||
+		errCode == "invalid_grant" ||
+		errCode == "interaction_required" ||
+		errCode == "consent_required" ||
+		errCode == "login_required" ||
+		errCode == "invalid_token" ||
+		errCode == "invalid_client" ||
+		errCode == "unauthorized_client" ||
+		errCode == "access_denied" ||
+		(resp.StatusCode == http.StatusBadRequest && errCode != "temporarily_unavailable" && errCode != "server_error")
+
+	if isAuthError {
+		if errCode != "" && errDesc != "" {
+			return fmt.Errorf("%w: %s token refresh failed (%d %s): %s", ErrAuthExpired, providerName, resp.StatusCode, errCode, errDesc)
+		}
+		if errCode != "" {
+			return fmt.Errorf("%w: %s token refresh failed (%d %s)", ErrAuthExpired, providerName, resp.StatusCode, errCode)
+		}
+		return fmt.Errorf("%w: %s token refresh failed with HTTP %d: %s", ErrAuthExpired, providerName, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	if errCode != "" {
+		return fmt.Errorf("%s token refresh failed (%d %s): %s", providerName, resp.StatusCode, errCode, errDesc)
+	}
+	if len(body) == 0 {
+		return errors.New(providerName + " token refresh failed with empty HTTP " + fmt.Sprint(resp.StatusCode) + " response")
+	}
+	return fmt.Errorf("%s token refresh failed with HTTP %d: %s", providerName, resp.StatusCode, strings.TrimSpace(string(body)))
+}

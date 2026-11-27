@@ -1,0 +1,267 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "initial_schema_v1",
+		sql: `
+-- 1. 网盘连接配置
+CREATE TABLE IF NOT EXISTS remotes (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE,
+    driver            TEXT NOT NULL,
+    config_enc        BLOB NOT NULL,
+    proxy_url         TEXT NOT NULL DEFAULT '',
+    crypt_enabled     INTEGER NOT NULL DEFAULT 0,
+    crypt_config_enc  BLOB,
+    rate_limit_qps    REAL NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'ready',
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+-- 2. 同步任务
+CREATE TABLE IF NOT EXISTS sync_tasks (
+    id                    TEXT PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    remote_id             TEXT NOT NULL REFERENCES remotes(id) ON DELETE RESTRICT,
+    local_path            TEXT NOT NULL,
+    remote_path           TEXT NOT NULL,
+    mode                  TEXT NOT NULL,
+    conflict_policy       TEXT NOT NULL DEFAULT 'keep_both_rename_local',
+    delete_policy         TEXT NOT NULL DEFAULT 'propagate',
+    ignore_rules_json     TEXT NOT NULL DEFAULT '[]',
+    watch_enabled         INTEGER NOT NULL DEFAULT 1,
+    scan_interval_sec     INTEGER NOT NULL DEFAULT 1800,
+    delta_interval_sec    INTEGER NOT NULL DEFAULT 120,
+    concurrency           INTEGER NOT NULL DEFAULT 3,
+    bandwidth_up_kbps     INTEGER NOT NULL DEFAULT 0,
+    bandwidth_down_kbps   INTEGER NOT NULL DEFAULT 0,
+    mass_delete_threshold REAL NOT NULL DEFAULT 0.5,
+    enabled               INTEGER NOT NULL DEFAULT 1,
+    status                TEXT NOT NULL DEFAULT 'idle',
+    last_error            TEXT NOT NULL DEFAULT '',
+    remote_cursor         TEXT NOT NULL DEFAULT '',
+    cursor_updated_at     INTEGER NOT NULL DEFAULT 0,
+    local_scan_gen        INTEGER NOT NULL DEFAULT 0,
+    remote_scan_gen       INTEGER NOT NULL DEFAULT 0,
+    last_sync_at          INTEGER NOT NULL DEFAULT 0,
+    next_sync_at          INTEGER NOT NULL DEFAULT 0,
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL
+);
+
+-- 3. 基准树
+CREATE TABLE IF NOT EXISTS tree_baseline (
+    task_id          TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    rel_path         TEXT NOT NULL,
+    parent_path      TEXT NOT NULL,
+    entry_type       TEXT NOT NULL,
+    size             INTEGER NOT NULL DEFAULT 0,
+    local_mtime_ns   INTEGER NOT NULL DEFAULT 0,
+    local_dev        INTEGER NOT NULL DEFAULT 0,
+    local_ino        INTEGER NOT NULL DEFAULT 0,
+    local_hash_algo  TEXT NOT NULL DEFAULT '',
+    local_hash       TEXT NOT NULL DEFAULT '',
+    remote_id        TEXT NOT NULL DEFAULT '',
+    remote_size      INTEGER NOT NULL DEFAULT 0,
+    remote_mtime_ns  INTEGER NOT NULL DEFAULT 0,
+    remote_hash_algo TEXT NOT NULL DEFAULT '',
+    remote_hash      TEXT NOT NULL DEFAULT '',
+    remote_etag      TEXT NOT NULL DEFAULT '',
+    synced_at        INTEGER NOT NULL,
+    PRIMARY KEY (task_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_base_parent    ON tree_baseline(task_id, parent_path);
+CREATE INDEX IF NOT EXISTS idx_base_local_ino ON tree_baseline(task_id, local_dev, local_ino) WHERE local_ino != 0;
+CREATE INDEX IF NOT EXISTS idx_base_remote_id ON tree_baseline(task_id, remote_id) WHERE remote_id != '';
+
+-- 4. 本地树
+CREATE TABLE IF NOT EXISTS tree_local (
+    task_id      TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    parent_path  TEXT NOT NULL,
+    entry_type   TEXT NOT NULL,
+    size         INTEGER NOT NULL DEFAULT 0,
+    mtime_ns     INTEGER NOT NULL DEFAULT 0,
+    dev          INTEGER NOT NULL DEFAULT 0,
+    ino          INTEGER NOT NULL DEFAULT 0,
+    hash_algo    TEXT NOT NULL DEFAULT '',
+    hash         TEXT NOT NULL DEFAULT '',
+    scan_gen     INTEGER NOT NULL DEFAULT 0,
+    dirty        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_local_parent ON tree_local(task_id, parent_path);
+CREATE INDEX IF NOT EXISTS idx_local_gen    ON tree_local(task_id, scan_gen);
+CREATE INDEX IF NOT EXISTS idx_local_ino    ON tree_local(task_id, dev, ino) WHERE ino != 0;
+
+-- 5. 远端树
+CREATE TABLE IF NOT EXISTS tree_remote (
+    task_id          TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    rel_path         TEXT NOT NULL,
+    parent_path      TEXT NOT NULL,
+    entry_type       TEXT NOT NULL,
+    remote_id        TEXT NOT NULL DEFAULT '',
+    remote_parent_id TEXT NOT NULL DEFAULT '',
+    size             INTEGER NOT NULL DEFAULT 0,
+    mtime_ns         INTEGER NOT NULL DEFAULT 0,
+    hash_algo        TEXT NOT NULL DEFAULT '',
+    hash             TEXT NOT NULL DEFAULT '',
+    etag             TEXT NOT NULL DEFAULT '',
+    scan_gen         INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_remote_parent ON tree_remote(task_id, parent_path);
+CREATE INDEX IF NOT EXISTS idx_remote_gen    ON tree_remote(task_id, scan_gen);
+CREATE INDEX IF NOT EXISTS idx_remote_id     ON tree_remote(task_id, remote_id) WHERE remote_id != '';
+
+-- 6. 同步批次记录
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id             TEXT PRIMARY KEY,
+    task_id        TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    trigger_type   TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    files_scanned  INTEGER NOT NULL DEFAULT 0,
+    uploaded_cnt   INTEGER NOT NULL DEFAULT 0,
+    downloaded_cnt INTEGER NOT NULL DEFAULT 0,
+    moved_cnt      INTEGER NOT NULL DEFAULT 0,
+    deleted_cnt    INTEGER NOT NULL DEFAULT 0,
+    conflict_cnt   INTEGER NOT NULL DEFAULT 0,
+    failed_cnt     INTEGER NOT NULL DEFAULT 0,
+    bytes_up       INTEGER NOT NULL DEFAULT 0,
+    bytes_down     INTEGER NOT NULL DEFAULT 0,
+    error_summary  TEXT NOT NULL DEFAULT '',
+    started_at     INTEGER NOT NULL,
+    finished_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_runs_task ON sync_runs(task_id, started_at DESC);
+
+-- 7. 持久化动作队列
+CREATE TABLE IF NOT EXISTS sync_actions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        TEXT NOT NULL REFERENCES sync_runs(id) ON DELETE CASCADE,
+    task_id       TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    phase         INTEGER NOT NULL,
+    action_type   TEXT NOT NULL,
+    rel_path      TEXT NOT NULL,
+    target_path   TEXT NOT NULL DEFAULT '',
+    entry_type    TEXT NOT NULL DEFAULT 'file',
+    size          INTEGER NOT NULL DEFAULT 0,
+    state         TEXT NOT NULL DEFAULT 'pending',
+    retry_count   INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    error_msg     TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actions_run_phase ON sync_actions(run_id, state, phase, id);
+
+-- 8. 冲突记录
+CREATE TABLE IF NOT EXISTS conflicts (
+    id                 TEXT PRIMARY KEY,
+    task_id            TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    run_id             TEXT NOT NULL,
+    rel_path           TEXT NOT NULL,
+    conflict_type      TEXT NOT NULL,
+    resolution_applied TEXT NOT NULL,
+    conflict_copy_path TEXT NOT NULL DEFAULT '',
+    local_meta_json    TEXT NOT NULL,
+    remote_meta_json   TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'open',
+    created_at         INTEGER NOT NULL,
+    resolved_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_conflicts_status ON conflicts(status, created_at DESC);
+
+-- 9. 单文件传输与操作日志
+CREATE TABLE IF NOT EXISTS transfer_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    target_path TEXT NOT NULL DEFAULT '',
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL,
+    error_msg   TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tlogs_task_time ON transfer_logs(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tlogs_status    ON transfer_logs(status, created_at DESC);
+
+-- 10. 全局配置（KV）
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+`,
+	},
+	{
+		version: 2,
+		name:    "version_remote_config_and_refresh_path_snapshots",
+		sql: `
+ALTER TABLE remotes ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 0;
+UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0;
+CREATE INDEX IF NOT EXISTS idx_conflicts_created_id ON conflicts(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_conflicts_status_created_id ON conflicts(status, created_at DESC, id DESC);
+`,
+	},
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	if _, err := s.writeDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at INTEGER NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	var current int
+	if err := s.writeDB.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;").Scan(&current); err != nil {
+		return fmt.Errorf("read current migration version: %w", err)
+	}
+
+	for _, m := range migrations {
+		if m.version <= current {
+			continue
+		}
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?);",
+			m.version, m.name, time.Now().Unix(),
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}

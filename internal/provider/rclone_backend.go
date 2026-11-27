@@ -1,0 +1,664 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
+	_ "github.com/rclone/rclone/backend/crypt"
+	_ "github.com/rclone/rclone/backend/drive"
+	_ "github.com/rclone/rclone/backend/onedrive"
+	_ "github.com/rclone/rclone/backend/sftp"
+	_ "github.com/rclone/rclone/backend/smb"
+	_ "github.com/rclone/rclone/backend/webdav"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/object"
+)
+
+// DeltaProvider supplies incremental change listings for backends that support Delta/Changes APIs.
+type DeltaProvider interface {
+	DeltaList(ctx context.Context, cursor string) (changes []DeltaChange, nextCursor string, resetRequired bool, err error)
+}
+
+// RcloneBackend adapts an rclone fs.Fs (plain or crypt-wrapped) into provider.Backend.
+type RcloneBackend struct {
+	driver             DriverType
+	rfs                fs.Fs
+	cryptEnabled       bool
+	proxyURL           string
+	insecureSkipVerify bool
+	caps               Capabilities
+	delta              DeltaProvider
+	onClose            func() error
+}
+
+// Compile-time check that *RcloneBackend implements Backend.
+var _ Backend = (*RcloneBackend)(nil)
+
+// NewRcloneBackend wraps an instantiated rclone fs.Fs into a provider.Backend.
+func NewRcloneBackend(
+	driver DriverType,
+	rfs fs.Fs,
+	cryptEnabled bool,
+	proxyURL string,
+	insecureSkipVerify bool,
+	rateLimitQPS float64,
+	delta DeltaProvider,
+	onClose func() error,
+) *RcloneBackend {
+	caps := computeCapabilities(driver, rfs, cryptEnabled, rateLimitQPS)
+	return &RcloneBackend{
+		driver:             driver,
+		rfs:                rfs,
+		cryptEnabled:       cryptEnabled,
+		proxyURL:           strings.TrimSpace(proxyURL),
+		insecureSkipVerify: insecureSkipVerify,
+		caps:               caps,
+		delta:              delta,
+		onClose:            onClose,
+	}
+}
+
+func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled bool, rateLimitQPS float64) Capabilities {
+	caps := DefaultCapabilities(driver)
+
+	if rfs != nil {
+		if driver == DriverWebDAV || driver == DriverSFTP {
+			feats := rfs.Features()
+			if feats != nil {
+				caps.SupportsServerMove = feats.Move != nil
+			}
+			caps.SupportsSetModTime = rfs.Precision() != fs.ModTimeNotSupported
+			hashes := rfs.Hashes()
+			switch {
+			case hashes.Contains(hash.MD5):
+				caps.PreferredHash = HashMD5
+			case hashes.Contains(hash.SHA1):
+				caps.PreferredHash = HashSHA1
+			default:
+				caps.PreferredHash = HashNone
+			}
+		}
+	}
+
+	if cryptEnabled {
+		// Under rclone crypt, remote objects hold ciphertext so plaintext hash comparison
+		// is impossible; preserve HasFileID, SupportsServerMove, and SupportsDelta from the
+		// underlying driver.
+		caps.PreferredHash = HashNone
+	}
+
+	if rateLimitQPS > 0 {
+		caps.DefaultQPS = rateLimitQPS
+	}
+	return caps
+}
+
+// FS returns the underlying (or crypt-wrapped) rclone fs.Fs.
+func (b *RcloneBackend) FS() fs.Fs {
+	return b.rfs
+}
+
+// Capabilities returns the resolved capabilities for this backend.
+func (b *RcloneBackend) Capabilities() Capabilities {
+	return b.caps
+}
+
+func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
+	return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
+}
+
+// buildRcloneContext returns a derived context carrying an isolated *fs.ConfigInfo configured
+// with per-remote HTTP proxy and TLS verification settings for rclone's fshttp client factory.
+func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool) context.Context {
+	rctx, ci := fs.AddConfig(ctx)
+	p := strings.TrimSpace(proxyURL)
+	switch {
+	case p == "", strings.EqualFold(p, "direct"):
+		ci.HTTPProxy = ""
+	default:
+		ci.HTTPProxy = p
+	}
+	ci.InsecureSkipVerify = insecureSkipVerify
+	return rctx
+}
+
+// List enumerates direct children under remotePath.
+func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEntry, error) {
+	rctx := b.withConfig(ctx)
+	rel := normalizeRemotePath(remotePath)
+
+	entries, err := b.rfs.List(rctx, rel)
+	if err != nil {
+		return nil, ClassifyError(err)
+	}
+
+	out := make([]RemoteEntry, 0, len(entries))
+	for _, de := range entries {
+		if remote := de.Remote(); !ValidRelativePath(remote) {
+			return nil, fmt.Errorf("invalid rclone path %q in directory %q", remote, rel)
+		}
+		out = append(out, b.dirEntryToRemoteEntry(rctx, de))
+	}
+	return out, nil
+}
+
+// Stat retrieves metadata for a single file or directory at remotePath.
+func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntry, error) {
+	rctx := b.withConfig(ctx)
+	rel := normalizeRemotePath(remotePath)
+	if rel == "" {
+		return RemoteEntry{
+			Name:    "",
+			RelPath: "",
+			IsDir:   true,
+		}, nil
+	}
+
+	obj, err := b.rfs.NewObject(rctx, rel)
+	if err == nil {
+		return b.objectToRemoteEntry(rctx, obj), nil
+	}
+	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+		return RemoteEntry{}, ClassifyError(err)
+	}
+
+	// Fallback: inspect parent directory listing for directory metadata.
+	parent, base := splitRemoteParentBase(rel)
+	entries, listErr := b.rfs.List(rctx, parent)
+	if listErr != nil {
+		if errors.Is(listErr, fs.ErrorDirNotFound) || errors.Is(listErr, fs.ErrorObjectNotFound) {
+			return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
+		}
+		return RemoteEntry{}, ClassifyError(listErr)
+	}
+
+	for _, de := range entries {
+		entryRel := normalizeRemotePath(de.Remote())
+		if entryRel == rel || path.Base(entryRel) == base {
+			return b.dirEntryToRemoteEntry(rctx, de), nil
+		}
+	}
+	return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
+}
+
+// Put uploads r to remotePath and returns the post-upload remote metadata.
+// For WebDAV remotes (plain or crypt-wrapped), Put performs a follow-up Stat so
+// server-assigned mtimes and ciphertext sizes are faithfully recorded.
+func (b *RcloneBackend) Put(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time) (RemoteEntry, error) {
+	rel := normalizeRemotePath(remotePath)
+	if rel == "" {
+		return RemoteEntry{}, errors.New("put requires a non-empty remote path")
+	}
+	if r == nil {
+		return RemoteEntry{}, errors.New("put reader must not be nil")
+	}
+	if modTime.IsZero() {
+		modTime = time.Now().UTC()
+	}
+
+	rctx := b.withConfig(ctx)
+	srcInfo := object.NewStaticObjectInfo(rel, modTime, size, true, nil, b.rfs)
+	obj, err := b.rfs.Put(rctx, r, srcInfo)
+	if err != nil {
+		return RemoteEntry{}, ClassifyError(err)
+	}
+
+	// WebDAV servers frequently ignore client ModTime on PUT; re-stat to capture real server metadata.
+	if b.driver == DriverWebDAV || obj == nil {
+		if st, statErr := b.Stat(ctx, rel); statErr == nil {
+			return st, nil
+		}
+	}
+	if obj != nil {
+		return b.objectToRemoteEntry(rctx, obj), nil
+	}
+	return RemoteEntry{
+		Name:    path.Base(rel),
+		RelPath: rel,
+		IsDir:   false,
+		Size:    size,
+		ModTime: modTime,
+	}, nil
+}
+
+// Open opens remotePath for streaming reads starting at byte offset.
+func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("invalid open offset: %d", offset)
+	}
+	rel := normalizeRemotePath(remotePath)
+	if rel == "" {
+		return nil, errors.New("open requires a non-empty file path")
+	}
+
+	rctx := b.withConfig(ctx)
+	obj, err := b.rfs.NewObject(rctx, rel)
+	if err != nil {
+		return nil, ClassifyError(err)
+	}
+
+	var rc io.ReadCloser
+	if offset > 0 {
+		rc, err = obj.Open(rctx, &fs.RangeOption{Start: offset, End: -1})
+	} else {
+		rc, err = obj.Open(rctx)
+	}
+	if err != nil {
+		return nil, ClassifyError(err)
+	}
+	return rc, nil
+}
+
+// Mkdir creates remotePath (and any missing parent directories supported by the backend).
+func (b *RcloneBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEntry, error) {
+	rctx := b.withConfig(ctx)
+	rel := normalizeRemotePath(remotePath)
+
+	if err := b.rfs.Mkdir(rctx, rel); err != nil {
+		return RemoteEntry{}, ClassifyError(err)
+	}
+	if rel == "" {
+		return RemoteEntry{IsDir: true}, nil
+	}
+	if b.caps.HasFileID {
+		if st, err := b.Stat(ctx, rel); err == nil {
+			return st, nil
+		}
+	}
+	return RemoteEntry{
+		Name:    path.Base(rel),
+		RelPath: rel,
+		IsDir:   true,
+		ModTime: time.Now().UTC(),
+	}, nil
+}
+
+// Delete removes either a file (via Object.Remove) or an empty directory (via Fs.Rmdir).
+func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
+	rctx := b.withConfig(ctx)
+	rel := normalizeRemotePath(remotePath)
+	if rel == "" {
+		return errors.New("cannot delete remote root directory")
+	}
+
+	obj, err := b.rfs.NewObject(rctx, rel)
+	if err == nil {
+		return ClassifyError(obj.Remove(rctx))
+	}
+	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+		return ClassifyError(err)
+	}
+
+	rmErr := b.rfs.Rmdir(rctx, rel)
+	if rmErr != nil {
+		if errors.Is(rmErr, fs.ErrorDirNotFound) || errors.Is(rmErr, fs.ErrorObjectNotFound) {
+			return fmt.Errorf("%w: %s", ErrNotFound, rel)
+		}
+		return ClassifyError(rmErr)
+	}
+	return nil
+}
+
+// Move executes a server-side move/rename for either a file (fs.Mover) or directory (fs.DirMover),
+// returning ErrUnsupported when the underlying backend does not support server-side moves.
+func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error {
+	srcRel := normalizeRemotePath(srcPath)
+	dstRel := normalizeRemotePath(dstPath)
+	if srcRel == "" || dstRel == "" {
+		return errors.New("move requires non-empty source and destination paths")
+	}
+	if srcRel == dstRel {
+		return nil
+	}
+
+	rctx := b.withConfig(ctx)
+	feats := b.rfs.Features()
+
+	obj, err := b.rfs.NewObject(rctx, srcRel)
+	if err == nil {
+		if feats == nil || feats.Move == nil {
+			return ErrUnsupported
+		}
+		if _, moveErr := feats.Move(rctx, obj, dstRel); moveErr != nil {
+			if errors.Is(moveErr, fs.ErrorCantMove) {
+				return ErrUnsupported
+			}
+			return ClassifyError(moveErr)
+		}
+		return nil
+	}
+
+	if !errors.Is(err, fs.ErrorIsDir) && !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) {
+		return ClassifyError(err)
+	}
+
+	// Ensure source directory actually exists before checking DirMove support.
+	if !errors.Is(err, fs.ErrorIsDir) {
+		st, statErr := b.Stat(ctx, srcRel)
+		if statErr != nil {
+			return statErr
+		}
+		if !st.IsDir {
+			return fmt.Errorf("%w: %s", ErrNotFound, srcRel)
+		}
+	}
+
+	if feats == nil || feats.DirMove == nil {
+		return ErrUnsupported
+	}
+	if dmErr := feats.DirMove(rctx, b.rfs, srcRel, dstRel); dmErr != nil {
+		if errors.Is(dmErr, fs.ErrorCantDirMove) {
+			return ErrUnsupported
+		}
+		return ClassifyError(dmErr)
+	}
+	return nil
+}
+
+// DeltaList delegates to the configured DeltaProvider (OneDrive Graph Delta or Google Drive Changes),
+// or returns ErrUnsupported for backends without native delta cursors.
+func (b *RcloneBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaChange, string, bool, error) {
+	if b.delta == nil {
+		return nil, "", false, ErrUnsupported
+	}
+	return b.delta.DeltaList(ctx, cursor)
+}
+
+// TestConnection verifies connectivity and credentials by listing the backend root.
+func (b *RcloneBackend) TestConnection(ctx context.Context) error {
+	rctx := b.withConfig(ctx)
+	_, err := b.rfs.List(rctx, "")
+	return ClassifyError(err)
+}
+
+// Close shuts down the underlying rclone Fs (if it implements Shutdown) and releases resources.
+func (b *RcloneBackend) Close() error {
+	var firstErr error
+	if b.rfs != nil {
+		if feats := b.rfs.Features(); feats != nil && feats.Shutdown != nil {
+			if err := feats.Shutdown(context.Background()); err != nil {
+				firstErr = err
+			}
+		}
+	}
+	if b.onClose != nil {
+		if err := b.onClose(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (b *RcloneBackend) dirEntryToRemoteEntry(ctx context.Context, de fs.DirEntry) RemoteEntry {
+	switch v := de.(type) {
+	case fs.Object:
+		return b.objectToRemoteEntry(ctx, v)
+	case fs.Directory:
+		rel := normalizeRemotePath(v.Remote())
+		name := ""
+		if rel != "" {
+			name = path.Base(rel)
+		}
+		entry := RemoteEntry{
+			RemoteID: v.ID(),
+			Name:     name,
+			RelPath:  rel,
+			IsDir:    true,
+			Size:     0,
+			ModTime:  v.ModTime(ctx),
+		}
+		type parentIDer interface {
+			ParentID() string
+		}
+		if p, ok := v.(parentIDer); ok {
+			entry.ParentID = p.ParentID()
+		}
+		return entry
+	default:
+		rel := normalizeRemotePath(de.Remote())
+		name := ""
+		if rel != "" {
+			name = path.Base(rel)
+		}
+		return RemoteEntry{
+			Name:    name,
+			RelPath: rel,
+			Size:    de.Size(),
+			ModTime: de.ModTime(ctx),
+		}
+	}
+}
+
+func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) RemoteEntry {
+	rel := normalizeRemotePath(obj.Remote())
+	name := ""
+	if rel != "" {
+		name = path.Base(rel)
+	}
+
+	rawObj := unwrapObject(obj)
+
+	size := obj.Size()
+	if b.cryptEnabled && rawObj != nil {
+		// Record the remote ciphertext size so tree_baseline tracks remote ciphertext metadata
+		// independently from local plaintext size (see DESIGN.md §3.3).
+		size = rawObj.Size()
+	}
+
+	remoteID := ""
+	if ider, ok := obj.(fs.IDer); ok {
+		remoteID = ider.ID()
+	}
+	if remoteID == "" && rawObj != nil {
+		if ider, ok := rawObj.(fs.IDer); ok {
+			remoteID = ider.ID()
+		}
+	}
+
+	hashTarget := obj
+	if b.cryptEnabled && rawObj != nil {
+		hashTarget = rawObj
+	}
+	hashAlgo, hashVal := extractObjectHash(ctx, hashTarget, b.driver)
+
+	return RemoteEntry{
+		RemoteID: remoteID,
+		Name:     name,
+		RelPath:  rel,
+		IsDir:    false,
+		Size:     size,
+		ModTime:  obj.ModTime(ctx),
+		HashAlgo: hashAlgo,
+		Hash:     hashVal,
+	}
+}
+
+func unwrapObject(o fs.Object) fs.Object {
+	type objectUnwrapper interface {
+		UnWrap() fs.Object
+	}
+	cur := o
+	for cur != nil {
+		u, ok := cur.(objectUnwrapper)
+		if !ok {
+			return cur
+		}
+		next := u.UnWrap()
+		if next == nil || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (HashAlgo, string) {
+	if obj == nil {
+		return HashNone, ""
+	}
+	tryHash := func(ht hash.Type, algo HashAlgo) (HashAlgo, string, bool) {
+		if ht == hash.None {
+			return HashNone, "", false
+		}
+		h, err := obj.Hash(ctx, ht)
+		if err == nil && h != "" {
+			return algo, strings.ToLower(h), true
+		}
+		return HashNone, "", false
+	}
+
+	switch driver {
+	case DriverOneDrive:
+		var qx hash.Type
+		if err := qx.Set("quickxor"); err == nil {
+			if algo, h, ok := tryHash(qx, HashQuickXor); ok {
+				return algo, h
+			}
+		}
+		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
+			return algo, h
+		}
+	case DriverGDrive, DriverQuark, DriverUC, DriverPan123:
+		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
+			return algo, h
+		}
+		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
+			return algo, h
+		}
+	case DriverS3:
+		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
+			return algo, h
+		}
+	case DriverWebDAV, DriverSFTP:
+		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
+			return algo, h
+		}
+		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
+			return algo, h
+		}
+	}
+	return HashNone, ""
+}
+
+// ClassifyError maps rclone, OAuth2, and HTTP status errors into provider sentinel errors
+// (ErrAuthExpired, ErrRateLimited, ErrNotFound, ErrCursorExpired, ErrUnsupported).
+func ClassifyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrAuthExpired) ||
+		errors.Is(err, ErrRateLimited) ||
+		errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrCursorExpired) ||
+		errors.Is(err, ErrUnsupported) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+
+	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	if errors.Is(err, fs.ErrorCantMove) || errors.Is(err, fs.ErrorCantDirMove) || errors.Is(err, fs.ErrorNotImplemented) {
+		return fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	if strings.Contains(msg, "401") && (strings.Contains(msg, "unauthorized") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "status")) ||
+		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalidauthenticationtoken") ||
+		strings.Contains(msg, "token has been expired or revoked") ||
+		strings.Contains(msg, "token expired") ||
+		strings.Contains(msg, "unauthorized") {
+		return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+	}
+
+	if strings.Contains(msg, "429") ||
+		strings.Contains(msg, "too many requests") ||
+		strings.Contains(msg, "ratelimitexceeded") ||
+		strings.Contains(msg, "userratelimitexceeded") ||
+		strings.Contains(msg, "activitylimitreached") ||
+		strings.Contains(msg, "throttl") {
+		return &RateLimitError{Message: err.Error()}
+	}
+
+	if (strings.Contains(msg, "410") && strings.Contains(msg, "gone")) ||
+		strings.Contains(msg, "resyncrequired") {
+		return fmt.Errorf("%w: %v", ErrCursorExpired, err)
+	}
+
+	return err
+}
+
+func parseHTTPStatusError(resp *http.Response, body []byte, op string) error {
+	msg := strings.TrimSpace(string(body))
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%w: %s HTTP 401: %s", ErrAuthExpired, op, msg)
+	case http.StatusTooManyRequests:
+		return &RateLimitError{
+			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("%s HTTP 429: %s", op, msg),
+		}
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: %s HTTP 404: %s", ErrNotFound, op, msg)
+	default:
+		return fmt.Errorf("%s failed with HTTP %d: %s", op, resp.StatusCode, msg)
+	}
+}
+
+func parseRetryAfterHeader(val string, now time.Time) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	var secs int
+	if _, err := fmt.Sscanf(val, "%d", &secs); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func normalizeRemotePath(p string) string {
+	if p == "" || p == "/" || p == "." {
+		return ""
+	}
+	cleaned := path.Clean("/" + p)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+func splitRemoteParentBase(norm string) (string, string) {
+	idx := strings.LastIndexByte(norm, '/')
+	if idx < 0 {
+		return "", norm
+	}
+	return norm[:idx], norm[idx+1:]
+}
+
+func parseBoolFlag(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
