@@ -348,14 +348,19 @@ func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string)
 	}
 	var r Remote
 	var cfgEnc, cryptEnc []byte
-	var cryptFlag int
+	var cryptFlag, schedFlag int
+	var schedGridJSON string
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc,
-		       rate_limit_qps, status, last_error, created_at, updated_at, config_revision
+		       rate_limit_qps, polling_interval_sec, bandwidth_up_kbps, bandwidth_down_kbps,
+		       schedule_enabled, schedule_grid_json,
+		       status, last_error, created_at, updated_at, config_revision
 		FROM remotes WHERE id = ?;
 	`, id).Scan(
 		&r.ID, &r.Name, &r.Driver, &cfgEnc, &r.ProxyURL, &cryptFlag, &cryptEnc,
-		&r.RateLimitQPS, &r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Revision,
+		&r.RateLimitQPS, &r.PollingIntervalSec, &r.BandwidthUpKBps, &r.BandwidthDownKBps,
+		&schedFlag, &schedGridJSON,
+		&r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Revision,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Remote{}, ErrNotFound
@@ -364,6 +369,10 @@ func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string)
 		return Remote{}, fmt.Errorf("query remote %s: %w", id, err)
 	}
 	r.CryptEnabled = cryptFlag == 1
+	r.ScheduleEnabled = schedFlag == 1
+	if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr == nil {
+		r.ScheduleGrid = grid
+	}
 	if len(cfgEnc) > 0 {
 		plain, err := cipher.Decrypt(cfgEnc)
 		if err != nil {
@@ -390,6 +399,19 @@ func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string)
 func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remote) error {
 	if cipher == nil {
 		return errors.New("cipher is required")
+	}
+	if r.PollingIntervalSec <= 0 {
+		r.PollingIntervalSec = 120
+	}
+	if r.BandwidthUpKBps < 0 {
+		r.BandwidthUpKBps = 0
+	}
+	if r.BandwidthDownKBps < 0 {
+		r.BandwidthDownKBps = 0
+	}
+	schedGridJSON, err := encodeScheduleGrid(r.ScheduleGrid)
+	if err != nil {
+		return err
 	}
 	cfgBytes, err := json.Marshal(r.Config)
 	if err != nil {
@@ -452,13 +474,20 @@ func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 		    crypt_enabled = ?,
 		    crypt_config_enc = ?,
 		    rate_limit_qps = ?,
+		    polling_interval_sec = ?,
+		    bandwidth_up_kbps = ?,
+		    bandwidth_down_kbps = ?,
+		    schedule_enabled = ?,
+		    schedule_grid_json = ?,
 		    status = CASE WHEN ? = '' THEN status ELSE ? END,
 		    last_error = ?,
 		    config_revision = config_revision + ?,
 		    updated_at = ?
 		WHERE id = ?;
 	`, r.Name, r.Driver, cfgEnc, r.ProxyURL, boolToInt(r.CryptEnabled), cryptEnc,
-		r.RateLimitQPS, r.Status, r.Status, r.LastError, boolToInt(changed), now, r.ID)
+		r.RateLimitQPS, r.PollingIntervalSec, r.BandwidthUpKBps, r.BandwidthDownKBps,
+		boolToInt(r.ScheduleEnabled), schedGridJSON,
+		r.Status, r.Status, r.LastError, boolToInt(changed), now, r.ID)
 	if err != nil {
 		return fmt.Errorf("update remote %s: %w", r.ID, err)
 	}
@@ -592,7 +621,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		SELECT id, name, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
-		       bandwidth_up_kbps, bandwidth_down_kbps, mass_delete_threshold,
+		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
 		       enabled, status, last_error,
 		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen,
 		       last_sync_at, next_sync_at, created_at, updated_at
@@ -601,7 +630,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.ID, &rt.Task.Name, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Mode,
 		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &watchFlag,
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
-		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MassDeleteThreshold,
+		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MaxFileSizeMB, &rt.Task.MassDeleteThreshold,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
 		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen,
 		&rt.Task.LastSyncAt, &rt.Task.NextSyncAt, &rt.Task.CreatedAt, &rt.Task.UpdatedAt,

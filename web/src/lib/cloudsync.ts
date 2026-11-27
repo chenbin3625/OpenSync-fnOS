@@ -1,0 +1,283 @@
+import type { DriverKey, SyncModeKey } from './format';
+import type { RemoteItem } from './api';
+
+export const DRIVER_ORDER: DriverKey[] = [
+  'onedrive',
+  'gdrive',
+  'quark',
+  'uc',
+  'pan123',
+  'webdav',
+  's3',
+  'sftp',
+  'smb',
+];
+
+export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
+  onedrive: 'cloud',
+  gdrive: 'cloud',
+  quark: 'cloud',
+  uc: 'cloud',
+  pan123: 'cloud',
+  webdav: 'protocol',
+  s3: 'protocol',
+  sftp: 'protocol',
+  smb: 'protocol',
+};
+
+export interface FileTypeFilterGroup {
+  id: string;
+  label: string;
+  hint: string;
+  rules: string[];
+}
+
+export const FILE_TYPE_GROUPS: FileTypeFilterGroup[] = [
+  {
+    id: 'temp',
+    label: '临时与系统文件',
+    hint: '.DS_Store, @eaDir, #recycle, *.tmp, ~$*',
+    rules: ['.DS_Store', '@eaDir', '#recycle', '*.tmp', '~$*'],
+  },
+  {
+    id: 'video',
+    label: '视频',
+    hint: '*.mp4, *.mkv, *.mov, *.avi, *.rmvb',
+    rules: ['*.mp4', '*.mkv', '*.mov', '*.avi', '*.rmvb'],
+  },
+  {
+    id: 'audio',
+    label: '音频',
+    hint: '*.mp3, *.flac, *.wav, *.aac, *.m4a',
+    rules: ['*.mp3', '*.flac', '*.wav', '*.aac', '*.m4a'],
+  },
+  {
+    id: 'image',
+    label: '图片',
+    hint: '*.jpg, *.jpeg, *.png, *.heic, *.raw, *.webp',
+    rules: ['*.jpg', '*.jpeg', '*.png', '*.heic', '*.raw', '*.webp'],
+  },
+  {
+    id: 'doc',
+    label: '文档',
+    hint: '*.doc*, *.xls*, *.ppt*, *.pdf',
+    rules: ['*.doc*', '*.xls*', '*.ppt*', '*.pdf'],
+  },
+  {
+    id: 'code',
+    label: '代码与缓存目录',
+    hint: '.git, node_modules/, __pycache__/',
+    rules: ['.git', 'node_modules/', '__pycache__/'],
+  },
+];
+
+export const SYNOLOGY_MODE_LABELS: Record<SyncModeKey, { label: string; short: string; desc: string }> = {
+  bidirectional: {
+    label: '双向',
+    short: '双向同步',
+    desc: 'NAS 本地与云端互相保持完全一致',
+  },
+  download_only: {
+    label: '仅下载远程更改',
+    short: '仅下载',
+    desc: '仅将云端文件变更单向拉取至 NAS',
+  },
+  upload_only: {
+    label: '仅上传本地更改',
+    short: '仅上传',
+    desc: '仅将 NAS 本地变更单向推送至云端',
+  },
+};
+
+export const ACTION_TYPE_TEXT: Record<string, string> = {
+  upload: '上传',
+  download: '下载',
+  move_local: '本地移动',
+  move_remote: '远端移动',
+  delete_local: '删除本地',
+  trash_local: '移入回收站',
+  delete_remote: '删除远端',
+  mkdir_local: '建本地目录',
+  mkdir_remote: '建远端目录',
+  conflict_keep_both: '冲突副本',
+};
+
+export const CONFLICT_TYPE_TEXT: Record<string, string> = {
+  modify_modify: '双端同时修改',
+  create_create: '双端同名新建',
+  modify_delete: '一端修改一端删除',
+  type_mismatch: '文件与目录类型冲突',
+  move_move: '双端同时移动',
+};
+
+export const TRIGGER_TYPE_TEXT: Record<string, string> = {
+  manual: '手动触发',
+  schedule: '定时校验',
+  watch: '实时监听',
+  rescan: '全量重扫',
+  delta: '增量游标',
+  circuit_approve: '熔断放行',
+};
+
+export const SCHEDULE_DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+export function makeScheduleGrid(fillFn: (dayIdx: number, hour: number) => boolean): boolean[][] {
+  return Array.from({ length: 7 }, (_, d) => Array.from({ length: 24 }, (_, h) => Boolean(fillFn(d, h))));
+}
+
+export function normalizeScheduleGrid(raw?: boolean[][] | null): boolean[][] {
+  if (!Array.isArray(raw) || raw.length !== 7) {
+    return makeScheduleGrid(() => true);
+  }
+  return raw.map((row) => {
+    if (!Array.isArray(row) || row.length !== 24) {
+      return Array.from({ length: 24 }, () => true);
+    }
+    return row.map((v) => Boolean(v));
+  });
+}
+
+export function countScheduledHours(grid: boolean[][]): number {
+  let count = 0;
+  for (const row of grid) {
+    for (const v of row) {
+      if (v) count += 1;
+    }
+  }
+  return count;
+}
+
+export function formatSpeedLimitHint(kbps: number): string {
+  if (!kbps || kbps <= 0) return '不限速';
+  return kbps >= 1024 ? `约 ${(kbps / 1024).toFixed(2)} MB/s` : `${kbps} KB/s`;
+}
+
+export interface DecomposedIgnoreRules {
+  excludedFolders: string[];
+  excludedTypes: string[];
+  customIgnores: string[];
+}
+
+/**
+ * Splits a flat gitignore_rules array into Synology-style structured filters:
+ * - Anchored subfolder exclusions ("/FolderName/" or "/a/b/")
+ * - Checked file-type groups (only when all rules of a group are present)
+ * - Remaining custom rules
+ */
+export function decomposeIgnoreRules(rawRules: string[] | undefined): DecomposedIgnoreRules {
+  const rules = Array.isArray(rawRules) ? rawRules.map((r) => r.trim()).filter(Boolean) : [];
+  const ruleSet = new Set(rules);
+
+  const excludedTypes: string[] = [];
+  const consumed = new Set<string>();
+
+  for (const group of FILE_TYPE_GROUPS) {
+    if (group.rules.every((r) => ruleSet.has(r))) {
+      excludedTypes.push(group.id);
+      group.rules.forEach((r) => consumed.add(r));
+    }
+  }
+
+  const excludedFolders: string[] = [];
+  const customIgnores: string[] = [];
+
+  for (const rule of rules) {
+    if (consumed.has(rule)) continue;
+    // Anchored directory rules like "/SubDir/" represent selective-sync excluded folders
+    if (rule.startsWith('/') && rule.endsWith('/') && rule.length > 2 && !rule.includes('*') && !rule.includes('?')) {
+      const folder = rule.slice(1, -1);
+      if (!excludedFolders.includes(folder)) {
+        excludedFolders.push(folder);
+      }
+      continue;
+    }
+    if (!customIgnores.includes(rule)) {
+      customIgnores.push(rule);
+    }
+  }
+
+  return { excludedFolders, excludedTypes, customIgnores };
+}
+
+export function composeIgnoreRules(parts: DecomposedIgnoreRules): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (r: string) => {
+    const clean = r.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+
+  for (const f of parts.excludedFolders) {
+    const clean = f.replace(/^\/+|\/+$/g, '');
+    if (clean) add(`/${clean}/`);
+  }
+  for (const gid of parts.excludedTypes) {
+    const group = FILE_TYPE_GROUPS.find((g) => g.id === gid);
+    if (group) {
+      group.rules.forEach(add);
+    }
+  }
+  for (const c of parts.customIgnores) {
+    add(c);
+  }
+  return out;
+}
+
+export function getRemoteAccountSummary(rm: RemoteItem): string {
+  const cfg = rm.config ?? {};
+  switch (rm.driver) {
+    case 'webdav': {
+      const u = (cfg.url || '').trim();
+      const user = (cfg.user || '').trim();
+      return u ? `${u}${user ? ` (${user})` : ''}` : 'WebDAV 服务';
+    }
+    case 'onedrive': {
+      const region = cfg.region === 'cn' ? '世纪互联' : '国际版';
+      const driveType = (cfg.drive_type || '').trim();
+      return `${region}${driveType ? ` · ${driveType}` : ''}`;
+    }
+    case 'gdrive':
+      return cfg.team_drive ? `共享云端硬盘 (${cfg.team_drive})` : 'Google 云端硬盘';
+    case 'quark':
+      return cfg.root_folder_id ? `根目录 ID: ${cfg.root_folder_id}` : '夸克个人网盘';
+    case 'uc':
+      return cfg.root_folder_id ? `根目录 ID: ${cfg.root_folder_id}` : 'UC 个人网盘';
+    case 'pan123':
+      return cfg.protocol === 'web' ? '个人 Web 协议' : '开放平台 API';
+    case 'sftp': {
+      const host = (cfg.host || '').trim();
+      const port = (cfg.port || '22').trim();
+      const user = (cfg.user || '').trim();
+      return host ? `sftp://${user ? `${user}@` : ''}${host}:${port}` : 'SFTP 服务器';
+    }
+    case 'smb': {
+      const host = (cfg.host || '').trim();
+      const port = (cfg.port || '445').trim();
+      const domain = (cfg.domain || '').trim();
+      return host ? `smb://${host}:${port}${domain ? ` (${domain})` : ''}` : 'SMB 共享';
+    }
+    case 's3': {
+      const prov = (cfg.provider || 'S3').trim();
+      const bucket = (cfg.bucket || '').trim();
+      const endpoint = (cfg.endpoint || '').trim();
+      return `${prov}${bucket ? ` / ${bucket}` : ''}${endpoint ? ` · ${endpoint}` : ''}`;
+    }
+    default:
+      return rm.driver;
+  }
+}
+
+export function formatDriverStatusText(status: string): string {
+  switch (status) {
+    case 'ready':
+      return '正常';
+    case 'auth_expired':
+      return '凭据已过期';
+    case 'error':
+      return '连接异常';
+    default:
+      return status || '未知';
+  }
+}

@@ -32,13 +32,18 @@ func ScanLocal(
 	ignore *IgnoreMatcher,
 	baseline map[string]BaselineEntry,
 	preferredHash provider.HashAlgo,
+	maxFileSizeBytes ...int64,
 ) (map[string]LocalEntry, error) {
 	root, err := openLocalRoot(rootDir)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	return scanLocalRoot(ctx, root, ignore, baseline, preferredHash)
+	var maxBytes int64
+	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
+		maxBytes = maxFileSizeBytes[0]
+	}
+	return scanLocalRoot(ctx, root, ignore, baseline, preferredHash, maxBytes)
 }
 
 func openLocalRoot(dir string) (*os.Root, error) {
@@ -64,7 +69,7 @@ func openLocalRoot(dir string) (*os.Root, error) {
 	return root, nil
 }
 
-func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo) (map[string]LocalEntry, error) {
+func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, maxFileSizeBytes int64) (map[string]LocalEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -134,6 +139,9 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 		} else {
 			entry.EntryType = EntryFile
 			entry.Size = info.Size()
+			if maxFileSizeBytes > 0 && entry.Size > maxFileSizeBytes {
+				return nil
+			}
 
 			// Level 1 Lazy Hashing: only compute hash if file is in baseline with
 			// matching size but drifted mtime.

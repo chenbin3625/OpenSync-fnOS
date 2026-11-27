@@ -1,0 +1,403 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+)
+
+func makeAPIScheduleGrid(fill bool) [][]bool {
+	g := make([][]bool, 7)
+	for d := 0; d < 7; d++ {
+		g[d] = make([]bool, 24)
+		for h := 0; h < 24; h++ {
+			g[d][h] = fill
+		}
+	}
+	return g
+}
+
+func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
+	srv, allowed := setupTestServer(t, true)
+	factory := provider.NewFactory(provider.GlobalConfigStorage(), nil, nil)
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, factory)
+	sched := engine.NewScheduler(adapter, adapter, srv.WSHub(), engine.WithTickInterval(time.Hour))
+	srv.SetRuntime(factory, sched)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Stop()
+	})
+	if err := sched.Start(ctx); err != nil {
+		t.Fatalf("scheduler start: %v", err)
+	}
+	handler := srv.Handler()
+
+	// 1. Reject polling_interval_sec < 30 on POST
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{
+		"name":"TooFast","driver":"webdav","polling_interval_sec":15,"config":{"url":"https://dav.example.com"}
+	}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for polling_interval_sec=15, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Reject negative bandwidth on POST
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{
+		"name":"NegBW","driver":"webdav","bandwidth_up_kbps":-10,"config":{"url":"https://dav.example.com"}
+	}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative bandwidth, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Reject malformed schedule_grid on POST
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{
+		"name":"BadGrid","driver":"webdav","schedule_enabled":true,"schedule_grid":[[true,false]],"config":{"url":"https://dav.example.com"}
+	}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed schedule_grid, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Create remote with valid polling, bandwidth, and 7x24 schedule_grid
+	grid := makeAPIScheduleGrid(true)
+	grid[2][4] = false
+	body, _ := json.Marshal(map[string]any{
+		"name":                 "DSM Connection",
+		"driver":               "webdav",
+		"config":               map[string]string{"url": "https://dav.example.com", "user": "u", "pass": "p"},
+		"polling_interval_sec": 180,
+		"bandwidth_up_kbps":    500,
+		"bandwidth_down_kbps":  1500,
+		"schedule_enabled":     true,
+		"schedule_grid":        grid,
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", bytes.NewReader(body)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode remote: %v", err)
+	}
+	if created.Data.PollingIntervalSec != 180 || created.Data.BandwidthUpKBps != 500 ||
+		created.Data.BandwidthDownKBps != 1500 || !created.Data.ScheduleEnabled ||
+		len(created.Data.ScheduleGrid) != 7 || created.Data.ScheduleGrid[2][4] {
+		t.Fatalf("unexpected created remote: %+v", created.Data)
+	}
+
+	// 5. Create task with negative max_file_size_mb -> clamped to 0, then update to 50.
+	taskBody, _ := json.Marshal(map[string]any{
+		"name":             "Folder Sync",
+		"remote_id":        created.Data.ID,
+		"local_path":       allowed,
+		"remote_path":      "/sync",
+		"mode":             "bidirectional",
+		"max_file_size_mb": -10,
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader(taskBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST task failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var createdTask struct {
+		Data store.SyncTask `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdTask); err != nil {
+		t.Fatalf("decode task: %v", err)
+	}
+	if createdTask.Data.MaxFileSizeMB != 0 {
+		t.Fatalf("expected negative max_file_size_mb clamped to 0, got %d", createdTask.Data.MaxFileSizeMB)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+createdTask.Data.ID, strings.NewReader(`{"max_file_size_mb":50}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT task failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var updTask struct {
+		Data store.SyncTask `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &updTask)
+	if updTask.Data.MaxFileSizeMB != 50 {
+		t.Fatalf("expected max_file_size_mb=50, got %d", updTask.Data.MaxFileSizeMB)
+	}
+
+	// 6. Verify StoreEngineAdapter.GetTaskSpec inherits remote bandwidth & schedule + task max_file_size_mb.
+	spec, err := adapter.GetTaskSpec(ctx, createdTask.Data.ID)
+	if err != nil {
+		t.Fatalf("GetTaskSpec: %v", err)
+	}
+	if spec.BandwidthUpKBps != 500 || spec.BandwidthDownKBps != 1500 ||
+		!spec.ScheduleEnabled || len(spec.ScheduleGrid) != 7 || spec.MaxFileSizeMB != 50 {
+		t.Fatalf("unexpected inherited TaskSpec: %+v", spec)
+	}
+
+	// 7. PUT remote validation & live update.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, strings.NewReader(`{"polling_interval_sec":10}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on PUT polling_interval_sec=10, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, strings.NewReader(`{"schedule_grid":[[true]]}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on PUT invalid schedule_grid, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, strings.NewReader(`{
+		"polling_interval_sec": 90,
+		"bandwidth_up_kbps": 800,
+		"bandwidth_down_kbps": 0,
+		"schedule_enabled": false
+	}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	spec2, err := adapter.GetTaskSpec(ctx, createdTask.Data.ID)
+	if err != nil {
+		t.Fatalf("GetTaskSpec after remote PUT: %v", err)
+	}
+	if spec2.BandwidthUpKBps != 800 || spec2.BandwidthDownKBps != 0 || spec2.ScheduleEnabled {
+		t.Fatalf("expected updated TaskSpec after PUT remote, got %+v", spec2)
+	}
+}
+
+func TestConnectionRedesignPauseResumeRunCascadeAndFilters(t *testing.T) {
+	srv, allowed := setupTestServer(t, true)
+	ctx := context.Background()
+
+	dir1 := filepath.Join(allowed, "d1")
+	dir2 := filepath.Join(allowed, "d2")
+	dir3 := filepath.Join(allowed, "d3")
+	for _, d := range []string{dir1, dir2, dir3} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	handler := srv.Handler()
+
+	// Seed 2 remotes
+	for _, r := range []store.Remote{
+		{ID: "rem1", Name: "Conn 1", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:1"}},
+		{ID: "rem2", Name: "Conn 2", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:1"}},
+	} {
+		if err := srv.store.CreateRemote(ctx, srv.cipher, r); err != nil {
+			t.Fatalf("create remote %s: %v", r.ID, err)
+		}
+	}
+
+	// Seed 3 tasks: t1 (rem1, enabled), t2 (rem1, disabled), t3 (rem2, enabled)
+	for _, tk := range []store.SyncTask{
+		{ID: "t1", Name: "T1", RemoteID: "rem1", LocalPath: dir1, RemotePath: "/1", Mode: "bidirectional", Enabled: true},
+		{ID: "t2", Name: "T2", RemoteID: "rem1", LocalPath: dir2, RemotePath: "/2", Mode: "upload_only", Enabled: false},
+		{ID: "t3", Name: "T3", RemoteID: "rem2", LocalPath: dir3, RemotePath: "/3", Mode: "download_only", Enabled: true},
+	} {
+		if err := srv.store.CreateTask(ctx, tk); err != nil {
+			t.Fatalf("create task %s: %v", tk.ID, err)
+		}
+	}
+
+	// 404 on pause/resume/run for nonexistent remote
+	for _, ep := range []string{"/api/v1/remotes/missing/pause", "/api/v1/remotes/missing/resume", "/api/v1/remotes/missing/run"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, ep, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("POST %s expected 404, got %d", ep, rec.Code)
+		}
+	}
+
+	// Pause remote rem1 (no scheduler -> updates status in store directly)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/rem1/pause", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST pause failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var pauseResp struct {
+		Data struct {
+			RemoteID string `json:"remote_id"`
+			Affected int    `json:"affected"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pauseResp)
+	if pauseResp.Data.RemoteID != "rem1" || pauseResp.Data.Affected != 2 {
+		t.Fatalf("unexpected pause response: %+v", pauseResp.Data)
+	}
+	t1, _ := srv.store.GetTask(ctx, "t1")
+	t3, _ := srv.store.GetTask(ctx, "t3")
+	if t1.Status != "paused" || t3.Status != "idle" {
+		t.Fatalf("expected t1 paused and t3 idle, got t1=%q t3=%q", t1.Status, t3.Status)
+	}
+
+	// Resume remote rem1 -> resumes paused tasks of rem1 only
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/rem1/resume", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST resume failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resumeResp struct {
+		Data struct {
+			RemoteID string `json:"remote_id"`
+			Affected int    `json:"affected"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resumeResp)
+	if resumeResp.Data.RemoteID != "rem1" || resumeResp.Data.Affected != 2 {
+		t.Fatalf("unexpected resume response: %+v", resumeResp.Data)
+	}
+	t1, _ = srv.store.GetTask(ctx, "t1")
+	if t1.Status != "idle" {
+		t.Fatalf("expected t1 idle after resume, got %q", t1.Status)
+	}
+
+	// Attach a live scheduler to test POST /api/v1/remotes/{id}/run (skipping disabled & circuit_open tasks).
+	factory := provider.NewFactory(provider.GlobalConfigStorage(), nil, nil)
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, factory)
+	sched := engine.NewScheduler(adapter, adapter, srv.WSHub(), engine.WithTickInterval(time.Hour))
+	srv.SetRuntime(factory, sched)
+	sctx, scancel := context.WithCancel(ctx)
+	t.Cleanup(func() {
+		scancel()
+		sched.Stop()
+	})
+	if err := sched.Start(sctx); err != nil {
+		t.Fatalf("scheduler start: %v", err)
+	}
+
+	// t1 is enabled & idle -> should trigger; t2 is disabled -> skipped.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/rem1/run", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST run failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var runResp struct {
+		Data struct {
+			RemoteID  string `json:"remote_id"`
+			Triggered int    `json:"triggered"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &runResp)
+	if runResp.Data.RemoteID != "rem1" || runResp.Data.Triggered != 1 {
+		t.Fatalf("unexpected run response: %+v", runResp.Data)
+	}
+	waitCtx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+	defer wcancel()
+	_ = sched.WaitTaskIdle(waitCtx, "t1")
+
+	// Seed runs, logs, conflicts across rem1 & rem2 and verify connection-level API filtering.
+	now := time.Now().Unix()
+	_ = srv.store.CreateSyncRun(ctx, store.SyncRun{ID: "r-rem1", TaskID: "t1", TriggerType: "manual", Status: "success", StartedAt: now - 5, FinishedAt: now})
+	_ = srv.store.CreateSyncRun(ctx, store.SyncRun{ID: "r-rem2", TaskID: "t3", TriggerType: "manual", Status: "success", StartedAt: now - 2, FinishedAt: now})
+	_ = srv.store.InsertTransferLog(ctx, store.TransferLog{TaskID: "t1", RunID: "r-rem1", ActionType: "upload", RelPath: "a.txt", Bytes: 1234, Status: "ok", CreatedAt: now})
+	_ = srv.store.InsertTransferLog(ctx, store.TransferLog{TaskID: "t3", RunID: "r-rem2", ActionType: "download", RelPath: "b.txt", Bytes: 5678, Status: "ok", CreatedAt: now})
+	_ = srv.store.InsertConflict(ctx, store.ConflictRecord{ID: "cf1", TaskID: "t1", RunID: "r-rem1", RelPath: "a.txt", ConflictType: "modify_modify", ResolutionApplied: "skipped", Status: "open", CreatedAt: now})
+	_ = srv.store.InsertConflict(ctx, store.ConflictRecord{ID: "cf2", TaskID: "t3", RunID: "r-rem2", RelPath: "b.txt", ConflictType: "modify_modify", ResolutionApplied: "skipped", Status: "open", CreatedAt: now})
+
+	// GET /api/v1/runs?remote_id=rem2
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/runs?remote_id=rem2&limit=10", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/runs failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var runsResp struct {
+		Data []store.SyncRun `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &runsResp)
+	if len(runsResp.Data) != 1 || runsResp.Data[0].ID != "r-rem2" {
+		t.Fatalf("unexpected /api/v1/runs?remote_id=rem2: %+v", runsResp.Data)
+	}
+
+	// GET /api/v1/logs/search?remote_id=rem1
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/logs/search?remote_id=rem1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/logs/search failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var logsResp struct {
+		Data store.LogSearchPage `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &logsResp)
+	if logsResp.Data.Total != 1 || len(logsResp.Data.Items) != 1 || logsResp.Data.Items[0].RelPath != "a.txt" {
+		t.Fatalf("unexpected /api/v1/logs/search?remote_id=rem1: %+v", logsResp.Data)
+	}
+
+	// GET /api/v1/conflicts?remote_id=rem2
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/conflicts?remote_id=rem2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/conflicts failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var confResp struct {
+		Data []store.ConflictRecord `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &confResp)
+	if len(confResp.Data) != 1 || confResp.Data[0].ID != "cf2" {
+		t.Fatalf("unexpected /api/v1/conflicts?remote_id=rem2: %+v", confResp.Data)
+	}
+
+	// GET /api/v1/conflicts/search?remote_id=rem1
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/conflicts/search?remote_id=rem1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/conflicts/search failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var confSearchResp struct {
+		Data store.ConflictPage `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &confSearchResp)
+	if len(confSearchResp.Data.Items) != 1 || confSearchResp.Data.Items[0].ID != "cf1" {
+		t.Fatalf("unexpected /api/v1/conflicts/search?remote_id=rem1: %+v", confSearchResp.Data)
+	}
+
+	// GET /api/v1/system/stats includes today_by_remote
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/stats", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/system/stats failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var statsResp struct {
+		Data struct {
+			Today         store.DailyStats            `json:"today"`
+			TodayByRemote map[string]store.TodayStats `json:"today_by_remote"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &statsResp)
+	if statsResp.Data.TodayByRemote["rem1"].BytesUp != 1234 || statsResp.Data.TodayByRemote["rem2"].BytesDown != 5678 {
+		t.Fatalf("unexpected today_by_remote: %+v", statsResp.Data.TodayByRemote)
+	}
+
+	// DELETE /api/v1/remotes/rem1 without cascade -> 409 REMOTE_IN_USE
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/remotes/rem1", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 REMOTE_IN_USE without cascade, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// DELETE /api/v1/remotes/rem1?cascade=true -> 200 and removes child tasks/runs/conflicts
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/remotes/rem1?cascade=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for cascade delete, got %d: %s", rec.Code, rec.Body.String())
+	}
+	tasksAfter, _ := srv.store.ListTasks(ctx)
+	if len(tasksAfter) != 1 || tasksAfter[0].ID != "t3" {
+		t.Fatalf("expected only t3 after cascade delete of rem1, got %+v", tasksAfter)
+	}
+}

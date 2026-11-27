@@ -222,6 +222,18 @@ CREATE INDEX IF NOT EXISTS idx_conflicts_created_id ON conflicts(created_at DESC
 CREATE INDEX IF NOT EXISTS idx_conflicts_status_created_id ON conflicts(status, created_at DESC, id DESC);
 `,
 	},
+	{
+		version: 3,
+		name:    "remote_schedule_bandwidth_polling_and_task_max_file_size",
+		sql: `
+ALTER TABLE remotes ADD COLUMN polling_interval_sec INTEGER NOT NULL DEFAULT 120;
+ALTER TABLE remotes ADD COLUMN bandwidth_up_kbps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE remotes ADD COLUMN bandwidth_down_kbps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE remotes ADD COLUMN schedule_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE remotes ADD COLUMN schedule_grid_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE sync_tasks ADD COLUMN max_file_size_mb INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -25,9 +25,14 @@ func ScanRemote(
 	existing map[string]RemoteEntry,
 	cursor string,
 	allowMissingRoot bool,
+	maxFileSizeBytes ...int64,
 ) (entries map[string]RemoteEntry, nextCursor string, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
+	}
+	var maxBytes int64
+	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
+		maxBytes = maxFileSizeBytes[0]
 	}
 	caps := backend.Capabilities()
 
@@ -42,7 +47,7 @@ func ScanRemote(
 			resetRequired = true
 		}
 		if !resetRequired {
-			merged, needFull := applyDeltaChanges(existing, changes, ignore)
+			merged, needFull := applyDeltaChanges(existing, changes, ignore, maxBytes)
 			if !needFull {
 				if deltaNext == "" {
 					deltaNext = cursor
@@ -65,7 +70,7 @@ func ScanRemote(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, maxBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -76,6 +81,7 @@ func applyDeltaChanges(
 	existing map[string]RemoteEntry,
 	changes []provider.DeltaChange,
 	ignore *IgnoreMatcher,
+	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, bool /* needFullRescan */) {
 	out := make(map[string]RemoteEntry, len(existing))
 	idToPath := make(map[string]string, len(existing))
@@ -96,7 +102,8 @@ func applyDeltaChanges(
 		if ParentPath(p) == "" && e.RemoteParentID != "" {
 			rootParentIDs[e.RemoteParentID] = true
 		}
-		if isReservedRemotePath(p) || (ignore != nil && ignore.Match(p, e.EntryType == EntryDir)) {
+		if isReservedRemotePath(p) || (ignore != nil && ignore.Match(p, e.EntryType == EntryDir)) ||
+			(e.EntryType != EntryDir && maxFileSizeBytes > 0 && e.Size > maxFileSizeBytes) {
 			if e.RemoteID != "" {
 				ignoredIDToPath[e.RemoteID] = p
 			}
@@ -293,7 +300,8 @@ func applyDeltaChanges(
 				}
 			}
 
-			if isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, etype == EntryDir)) {
+			if isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, etype == EntryDir)) ||
+				(etype != EntryDir && maxFileSizeBytes > 0 && ch.Size > maxFileSizeBytes) {
 				delete(out, rel)
 				if ch.RemoteID != "" {
 					delete(idToPath, ch.RemoteID)
@@ -358,6 +366,7 @@ func scanRemoteFullBFS(
 	caps provider.Capabilities,
 	ignore *IgnoreMatcher,
 	allowMissingRoot bool,
+	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, error) {
 	out := make(map[string]RemoteEntry)
 	queue := []string{""}
@@ -414,6 +423,9 @@ func scanRemoteFullBFS(
 				continue
 			}
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
+				continue
+			}
+			if !it.IsDir && maxFileSizeBytes > 0 && it.Size > maxFileSizeBytes {
 				continue
 			}
 

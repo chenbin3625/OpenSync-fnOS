@@ -1,0 +1,176 @@
+/// <reference types="vite/client" />
+import type { CSSProperties } from 'react';
+import { DRIVER_META, type DriverKey } from '../lib/format';
+
+import gdriveIcon from '../assets/providers/gdrive.svg';
+import onedriveIcon from '../assets/providers/onedrive.svg';
+import pan123Icon from '../assets/providers/pan123.png';
+import quarkIcon from '../assets/providers/quark.png';
+import s3Icon from '../assets/providers/s3.svg';
+import ucIcon from '../assets/providers/uc.svg';
+
+export interface ProviderIconProps {
+  driver: DriverKey;
+  size?: 'xs' | 'sm' | 'md' | 'lg'; // 22px | 28px | 34px | 40px container
+  framed?: boolean; // default true: restrained Semi Design neutral square frame
+}
+
+const SIZE_SPECS: Record<
+  NonNullable<ProviderIconProps['size']>,
+  { box: number; framedIcon: number; unframedIcon: number; radius: number }
+> = {
+  xs: { box: 22, framedIcon: 14, unframedIcon: 18, radius: 5 },
+  sm: { box: 28, framedIcon: 18, unframedIcon: 22, radius: 6 },
+  md: { box: 34, framedIcon: 21, unframedIcon: 26, radius: 7 },
+  lg: { box: 40, framedIcon: 25, unframedIcon: 32, radius: 8 },
+};
+
+const BRAND_ICON_SRC: Partial<Record<DriverKey, string>> = {
+  onedrive: onedriveIcon,
+  gdrive: gdriveIcon,
+  quark: quarkIcon,
+  uc: ucIcon,
+  pan123: pan123Icon,
+  s3: s3Icon,
+};
+
+function ProtocolGlyph({
+  driver,
+  px,
+}: {
+  driver: 'webdav' | 'sftp' | 'smb';
+  px: number;
+}): JSX.Element {
+  const shared = {
+    width: px,
+    height: px,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.75,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    style: { display: 'block', flexShrink: 0 } as CSSProperties,
+    'aria-hidden': true as const,
+  };
+
+  if (driver === 'sftp') {
+    return (
+      <svg {...shared}>
+        <path
+          d="M12 2.75L4.75 5.8v5.45c0 4.65 3.05 8.65 7.25 9.95 4.2-1.3 7.25-5.3 7.25-9.95V5.8L12 2.75z"
+          fill="currentColor"
+          fillOpacity={0.08}
+        />
+        <path d="M8.75 10l2.25 2.25-2.25 2.25" />
+        <path d="M12.5 14.5h2.75" />
+      </svg>
+    );
+  }
+
+  if (driver === 'smb') {
+    return (
+      <svg {...shared}>
+        <path
+          d="M4.25 6.25A1.5 1.5 0 0 1 5.75 4.75h3.6l1.55 1.75h7.35a1.5 1.5 0 0 1 1.5 1.5v5.25a1.5 1.5 0 0 1-1.5 1.5H5.75a1.5 1.5 0 0 1-1.5-1.5v-7z"
+          fill="currentColor"
+          fillOpacity={0.08}
+        />
+        <path d="M12 14.75v2.75" />
+        <path d="M3.75 19.5h6" />
+        <path d="M14.25 19.5h6" />
+        <rect
+          x="9.75"
+          y="17.5"
+          width="4.5"
+          height="4"
+          rx="1"
+          fill="currentColor"
+          fillOpacity={0.16}
+        />
+      </svg>
+    );
+  }
+
+  return (
+    <svg {...shared}>
+      <circle cx="12" cy="12" r="8.75" fill="currentColor" fillOpacity={0.08} />
+      <ellipse cx="12" cy="12" rx="4" ry="8.75" />
+      <path d="M3.5 12h17" />
+      <path d="M5.2 7.4c2.1.85 4.4 1.3 6.8 1.3s4.7-.45 6.8-1.3" />
+      <path d="M5.2 16.6c2.1-.85 4.4-1.3 6.8-1.3s4.7.45 6.8 1.3" />
+    </svg>
+  );
+}
+
+export default function ProviderIcon({
+  driver,
+  size = 'md',
+  framed = true,
+}: ProviderIconProps): JSX.Element {
+  const spec = SIZE_SPECS[size];
+  const iconPx = framed ? spec.framedIcon : spec.unframedIcon;
+  const label = DRIVER_META[driver]?.label ?? driver;
+  const brandSrc = BRAND_ICON_SRC[driver];
+
+  const containerStyle: CSSProperties = framed
+    ? {
+        width: spec.box,
+        height: spec.box,
+        borderRadius: spec.radius,
+        backgroundColor: 'var(--semi-color-bg-1)',
+        border: '1px solid var(--semi-color-border)',
+        boxShadow: '0 1px 2px rgba(0, 0, 0, 0.04)',
+        color: 'var(--semi-color-text-1)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+        lineHeight: 0,
+        userSelect: 'none',
+      }
+    : {
+        width: spec.box,
+        height: spec.box,
+        color: 'var(--semi-color-text-1)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+        lineHeight: 0,
+        userSelect: 'none',
+      };
+
+  return (
+    <span
+      className={`fn-provider-icon fn-provider-icon-${size}${framed ? ' fn-provider-icon-framed' : ''}`}
+      style={containerStyle}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      {brandSrc ? (
+        <img
+          src={brandSrc}
+          alt=""
+          aria-hidden="true"
+          width={iconPx}
+          height={iconPx}
+          draggable={false}
+          style={{
+            width: iconPx,
+            height: iconPx,
+            objectFit: 'contain',
+            display: 'block',
+            flexShrink: 0,
+          }}
+        />
+      ) : (
+        <ProtocolGlyph
+          driver={driver === 'sftp' || driver === 'smb' ? driver : 'webdav'}
+          px={iconPx}
+        />
+      )}
+    </span>
+  );
+}

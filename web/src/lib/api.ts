@@ -158,6 +158,11 @@ export interface RemoteItem {
   crypt_enabled: boolean;
   crypt_config?: Record<string, string>;
   rate_limit_qps: number;
+  polling_interval_sec?: number;
+  bandwidth_up_kbps?: number;
+  bandwidth_down_kbps?: number;
+  schedule_enabled?: boolean;
+  schedule_grid?: boolean[][];
   status: string;
   last_error: string;
   created_at: number;
@@ -335,6 +340,8 @@ export interface SyncTaskItem {
   concurrency: number;
   bandwidth_up_kbps: number;
   bandwidth_down_kbps: number;
+  mass_delete_threshold?: number;
+  max_file_size_mb?: number;
   enabled: boolean;
   status: string;
   last_error: string;
@@ -395,14 +402,17 @@ export interface ConflictItem {
   resolved_at?: number;
 }
 
+export interface TodayStats {
+  uploaded_cnt: number;
+  downloaded_cnt: number;
+  failed_cnt: number;
+  bytes_up: number;
+  bytes_down: number;
+}
+
 export interface SystemStats {
-  today: {
-    uploaded_cnt: number;
-    downloaded_cnt: number;
-    failed_cnt: number;
-    bytes_up: number;
-    bytes_down: number;
-  };
+  today: TodayStats;
+  today_by_remote?: Record<string, TodayStats>;
   watch_used: number;
   watch_limit: number;
   remotes_summary: {
@@ -491,9 +501,24 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  deleteRemote: (id: string) =>
-    request<{ deleted: string }>(`api/v1/remotes/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
+  deleteRemote: (id: string, cascade = false) =>
+    request<{ deleted: string }>(
+      `api/v1/remotes/${encodeURIComponent(id)}${cascade ? '?cascade=true' : ''}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  pauseRemote: (id: string) =>
+    request<{ remote_id: string; affected: number }>(`api/v1/remotes/${encodeURIComponent(id)}/pause`, {
+      method: 'POST',
+    }),
+  resumeRemote: (id: string) =>
+    request<{ remote_id: string; affected: number }>(`api/v1/remotes/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+    }),
+  runRemote: (id: string) =>
+    request<{ remote_id: string; triggered: number }>(`api/v1/remotes/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
     }),
   testRemote: (id: string) =>
     request<RemoteTestResult>(`api/v1/remotes/${encodeURIComponent(id)}/test`, {
@@ -618,6 +643,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plan_id: planId }),
     }),
+  listRuns: (params?: { remote_id?: string; task_id?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
+    if (params?.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
+    if (params?.limit && params.limit > 0) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<SyncRunItem[]>(`api/v1/runs${suffix}`);
+  },
   listTaskRuns: (id: string, limit = 20) =>
     request<SyncRunItem[]>(`api/v1/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`),
   listTaskActions: (id: string, limit = 100) =>
@@ -626,11 +659,19 @@ export const api = {
     ),
 
   // Conflicts, Logs, Active Transfers, Stats & Maintenance
-  listConflicts: () => request<ConflictItem[]>('api/v1/conflicts'),
-  searchConflicts: (params: { status?: string; task_id?: string; q?: string; before_id?: string; before_created_at?: number }) => {
+  listConflicts: (params?: { remote_id?: string; task_id?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
+    if (params?.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<ConflictItem[]>(`api/v1/conflicts${suffix}`);
+  },
+  searchConflicts: (params: { status?: string; task_id?: string; remote_id?: string; q?: string; before_id?: string; before_created_at?: number }) => {
     const query = new URLSearchParams();
     if (params.status && params.status !== 'all') query.set('status', params.status);
     if (params.task_id && params.task_id !== 'all') query.set('task_id', params.task_id);
+    if (params.remote_id && params.remote_id !== 'all') query.set('remote_id', params.remote_id);
     if (params.q) query.set('q', params.q);
     if (params.before_id) {
       query.set('before_id', params.before_id);
@@ -648,6 +689,7 @@ export const api = {
   listLogs: () => request<TransferLogItem[]>('api/v1/logs'),
   searchLogs: (params: {
     task_id?: string;
+    remote_id?: string;
     status?: string;
     q?: string;
     before_id?: number;
@@ -655,6 +697,7 @@ export const api = {
   }) => {
     const qs = new URLSearchParams();
     if (params.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
+    if (params.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
     if (params.status && params.status !== 'all') qs.set('status', params.status);
     if (params.q && params.q.trim()) qs.set('q', params.q.trim());
     if (params.before_id && params.before_id > 0) qs.set('before_id', String(params.before_id));

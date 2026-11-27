@@ -226,12 +226,17 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name         *string           `json:"name"`
-		Config       map[string]string `json:"config"`
-		ProxyURL     *string           `json:"proxy_url"`
-		CryptEnabled *bool             `json:"crypt_enabled"`
-		CryptConfig  map[string]string `json:"crypt_config"`
-		RateLimitQPS *float64          `json:"rate_limit_qps"`
+		Name               *string           `json:"name"`
+		Config             map[string]string `json:"config"`
+		ProxyURL           *string           `json:"proxy_url"`
+		CryptEnabled       *bool             `json:"crypt_enabled"`
+		CryptConfig        map[string]string `json:"crypt_config"`
+		RateLimitQPS       *float64          `json:"rate_limit_qps"`
+		PollingIntervalSec *int              `json:"polling_interval_sec"`
+		BandwidthUpKBps    *int              `json:"bandwidth_up_kbps"`
+		BandwidthDownKBps  *int              `json:"bandwidth_down_kbps"`
+		ScheduleEnabled    *bool             `json:"schedule_enabled"`
+		ScheduleGrid       json.RawMessage   `json:"schedule_grid"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -249,6 +254,46 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.CryptEnabled != nil {
 		existing.CryptEnabled = *req.CryptEnabled
+	}
+	if req.PollingIntervalSec != nil {
+		if *req.PollingIntervalSec < 30 {
+			writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "轮询间隔不能小于 30 秒")
+			return
+		}
+		existing.PollingIntervalSec = *req.PollingIntervalSec
+	}
+	if req.BandwidthUpKBps != nil {
+		if *req.BandwidthUpKBps < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "上传限速不能为负数")
+			return
+		}
+		existing.BandwidthUpKBps = *req.BandwidthUpKBps
+	}
+	if req.BandwidthDownKBps != nil {
+		if *req.BandwidthDownKBps < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "下载限速不能为负数")
+			return
+		}
+		existing.BandwidthDownKBps = *req.BandwidthDownKBps
+	}
+	if req.ScheduleEnabled != nil {
+		existing.ScheduleEnabled = *req.ScheduleEnabled
+	}
+	if trimmedGrid := bytes.TrimSpace(req.ScheduleGrid); len(trimmedGrid) > 0 {
+		if string(trimmedGrid) == "null" {
+			existing.ScheduleGrid = nil
+		} else {
+			var grid [][]bool
+			if err := json.Unmarshal(trimmedGrid, &grid); err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE_GRID", "排程网格格式不正确")
+				return
+			}
+			if err := store.ValidateScheduleGrid(grid); err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE_GRID", err.Error())
+				return
+			}
+			existing.ScheduleGrid = grid
+		}
 	}
 
 	credentialsChanged := false
@@ -304,7 +349,139 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "REMOTE_UPDATE_FAILED", err.Error())
 		return
 	}
+	if s.scheduler != nil {
+		_ = s.scheduler.ReloadTasks(context.Background())
+	}
 	writeData(w, http.StatusOK, store.MaskRemoteSecrets(existing))
+}
+
+func (s *Server) handlePauseRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetRemote(r.Context(), s.cipher, id); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	tasks, err := s.store.ListTasks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return
+	}
+
+	affected := 0
+	for _, t := range tasks {
+		if t.RemoteID != id {
+			continue
+		}
+		if s.scheduler != nil {
+			if err := s.scheduler.Pause(t.ID); err == nil {
+				affected++
+			}
+		} else {
+			if err := s.store.UpdateTaskStatus(r.Context(), t.ID, engine.StatusPaused, ""); err == nil {
+				affected++
+				if s.wsHub != nil {
+					s.wsHub.Broadcast("task.state", map[string]any{"task_id": t.ID, "status": engine.StatusPaused})
+				}
+			}
+		}
+	}
+
+	writeData(w, http.StatusOK, map[string]any{
+		"remote_id": id,
+		"affected":  affected,
+	})
+}
+
+func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetRemote(r.Context(), s.cipher, id); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	tasks, err := s.store.ListTasks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return
+	}
+
+	affected := 0
+	for _, t := range tasks {
+		if t.RemoteID != id || t.Status != engine.StatusPaused {
+			continue
+		}
+		if s.scheduler != nil {
+			if err := s.scheduler.Resume(context.Background(), t.ID); err == nil || errors.Is(err, engine.ErrTaskAlreadyRunning) {
+				affected++
+			}
+		} else {
+			if err := s.store.UpdateTaskStatus(r.Context(), t.ID, engine.StatusIdle, ""); err == nil {
+				affected++
+				if s.wsHub != nil {
+					s.wsHub.Broadcast("task.state", map[string]any{"task_id": t.ID, "status": engine.StatusIdle})
+				}
+			}
+		}
+	}
+
+	writeData(w, http.StatusOK, map[string]any{
+		"remote_id": id,
+		"affected":  affected,
+	})
+}
+
+func (s *Server) handleRunRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetRemote(r.Context(), s.cipher, id); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	tasks, err := s.store.ListTasks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return
+	}
+
+	triggered := 0
+	for _, t := range tasks {
+		if t.RemoteID != id || !t.Enabled || t.Status == engine.StatusCircuitOpen {
+			continue
+		}
+		if s.scheduler != nil {
+			if err := s.scheduler.RunNow(context.Background(), t.ID, engine.TriggerManual); err == nil {
+				triggered++
+			}
+		}
+	}
+
+	writeData(w, http.StatusOK, map[string]any{
+		"remote_id": id,
+		"triggered": triggered,
+	})
+}
+
+func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	taskID := strings.TrimSpace(q.Get("task_id"))
+	remoteID := strings.TrimSpace(q.Get("remote_id"))
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	runs, err := s.store.ListSyncRunsByFilter(r.Context(), taskID, remoteID, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "RUNS_LIST_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, runs)
 }
 
 func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {

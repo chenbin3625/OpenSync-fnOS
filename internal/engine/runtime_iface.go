@@ -62,6 +62,9 @@ type TaskSpec struct {
 	Concurrency         int            `json:"concurrency"`
 	BandwidthUpKBps     int            `json:"bandwidth_up_kbps"`
 	BandwidthDownKBps   int            `json:"bandwidth_down_kbps"`
+	ScheduleEnabled     bool           `json:"schedule_enabled"`
+	ScheduleGrid        [][]bool       `json:"schedule_grid,omitempty"`
+	MaxFileSizeMB       int            `json:"max_file_size_mb"`
 	MassDeleteThreshold float64        `json:"mass_delete_threshold"`
 	Enabled             bool           `json:"enabled"`
 	Status              string         `json:"status"`

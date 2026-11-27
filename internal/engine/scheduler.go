@@ -72,6 +72,7 @@ func WithUploadResumeDir(dir string) SchedulerOption {
 type taskRuntime struct {
 	spec          TaskSpec
 	running       bool
+	triggerType   string
 	paused        bool
 	circuitOpen   bool
 	deletePlan    *deletePlan
@@ -83,6 +84,22 @@ type taskRuntime struct {
 	lastDeltaAt   time.Time
 	supportsDelta bool
 	watchedRoot   string
+}
+
+// IsScheduleAllowed reports whether automatic sync is permitted at time now
+// under a 7x24 schedule grid (Mon=0..Sun=6, hour 0..23).
+// When enabled is false or the grid is missing/malformed, it returns true.
+func IsScheduleAllowed(enabled bool, grid [][]bool, now time.Time) bool {
+	if !enabled || len(grid) != 7 {
+		return true
+	}
+	dayIdx := (int(now.Weekday()) + 6) % 7
+	row := grid[dayIdx]
+	hour := now.Hour()
+	if len(row) != 24 || hour < 0 || hour >= 24 {
+		return true
+	}
+	return row[hour]
 }
 
 // Scheduler coordinates all enabled sync tasks with per-task concurrency isolation,
@@ -385,10 +402,13 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 			continue
 		}
 		spec, err := s.store.GetTaskSpec(s.ctx, id)
-		if err == nil && task.spec.RemoteRevision != spec.RemoteRevision {
+		if err == nil {
+			revChanged := task.spec.RemoteRevision != spec.RemoteRevision
 			task.spec = spec
-			task.authExpired = spec.Status == StatusAuthExpired
-			task.deletePlan = nil
+			if revChanged {
+				task.authExpired = spec.Status == StatusAuthExpired
+				task.deletePlan = nil
+			}
 		}
 	}
 	return nil
@@ -456,6 +476,9 @@ func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID stri
 	} else if !spec.Enabled || tr.circuitOpen || tr.authExpired {
 		s.mu.Unlock()
 		return nil
+	} else if !IsScheduleAllowed(spec.ScheduleEnabled, spec.ScheduleGrid, time.Now()) {
+		s.mu.Unlock()
+		return nil
 	}
 
 	baseCtx := s.ctx
@@ -465,6 +488,7 @@ func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID stri
 	runCtx, runCancel := context.WithCancel(baseCtx)
 	doneCh := make(chan struct{})
 	tr.running = true
+	tr.triggerType = triggerType
 	tr.pendingWatch = false
 	tr.cancel = runCancel
 	tr.doneCh = doneCh
@@ -601,6 +625,10 @@ func (s *Scheduler) handleWatchDirty(taskID string) {
 		s.mu.Unlock()
 		return
 	}
+	if ok && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, time.Now()) {
+		s.mu.Unlock()
+		return
+	}
 	if ok && tr.running {
 		tr.pendingWatch = true
 		s.mu.Unlock()
@@ -633,10 +661,20 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		trigger string
 	}
 	var jobs []dueJob
+	var toCancel []context.CancelFunc
 
 	s.mu.Lock()
 	for id, tr := range s.tasks {
-		if !tr.spec.Enabled || tr.running || tr.paused || tr.circuitOpen || tr.authExpired {
+		if tr.running {
+			if tr.triggerType != TriggerManual && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) && tr.cancel != nil {
+				toCancel = append(toCancel, tr.cancel)
+			}
+			continue
+		}
+		if !tr.spec.Enabled || tr.paused || tr.circuitOpen || tr.authExpired {
+			continue
+		}
+		if !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) {
 			continue
 		}
 		scanSec := tr.spec.ScanIntervalSec
@@ -656,6 +694,10 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	}
 	ctx := s.ctx
 	s.mu.Unlock()
+
+	for _, cancel := range toCancel {
+		cancel()
+	}
 
 	for _, job := range jobs {
 		_ = s.RunNow(ctx, job.taskID, job.trigger)
@@ -677,9 +719,11 @@ func (s *Scheduler) executeTaskRun(
 	defer func() {
 		s.mu.Lock()
 		tr.running = false
+		tr.triggerType = ""
 		tr.cancel = nil
 		tr.doneCh = nil
-		if tr.pendingWatch && !tr.paused && !tr.circuitOpen && !tr.authExpired && !s.stopped && tr.spec.Enabled {
+		if tr.pendingWatch && !tr.paused && !tr.circuitOpen && !tr.authExpired && !s.stopped && tr.spec.Enabled &&
+			IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, time.Now()) {
 			tr.pendingWatch = false
 			rerunWatch = true
 		}
@@ -744,6 +788,18 @@ func (s *Scheduler) executeTaskRun(
 		setStatus(taskStatus, errMsg)
 	}
 
+	finishIfCanceled := func() bool {
+		if s.isTaskPaused(tr) {
+			finishRun(RunStatusCancelled, StatusPaused, "")
+			return true
+		}
+		if runCtx.Err() != nil {
+			finishRun(RunStatusCancelled, StatusIdle, "")
+			return true
+		}
+		return false
+	}
+
 	// Stage 1: Scanning
 	setStatus(StatusScanning, "")
 
@@ -765,12 +821,7 @@ func (s *Scheduler) executeTaskRun(
 			finishRun(RunStatusFailed, StatusAuthExpired, err.Error())
 			return
 		}
-		if s.isTaskPaused(tr) {
-			finishRun(RunStatusCancelled, StatusPaused, "")
-			return
-		}
-		if runCtx.Err() != nil {
-			finishRun(RunStatusCancelled, StatusIdle, "")
+		if finishIfCanceled() {
 			return
 		}
 		finishRun(RunStatusFailed, StatusError, err.Error())
@@ -789,11 +840,17 @@ func (s *Scheduler) executeTaskRun(
 
 	baseline, err := s.store.LoadBaseline(runCtx, spec.ID)
 	if err != nil {
+		if finishIfCanceled() {
+			return
+		}
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("load baseline: %v", err))
 		return
 	}
 	existingRemote, err := s.store.LoadRemoteTree(runCtx, spec.ID)
 	if err != nil {
+		if finishIfCanceled() {
+			return
+		}
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("load remote tree: %v", err))
 		return
 	}
@@ -802,6 +859,11 @@ func (s *Scheduler) executeTaskRun(
 	cursor := spec.RemoteCursor
 	if triggerType == TriggerSchedule || checkingCircuit {
 		cursor = ""
+	}
+
+	var maxFileSizeBytes int64
+	if spec.MaxFileSizeMB > 0 {
+		maxFileSizeBytes = int64(spec.MaxFileSizeMB) * 1024 * 1024
 	}
 
 	// Scan local and remote trees concurrently.
@@ -816,12 +878,12 @@ func (s *Scheduler) executeTaskRun(
 	scanWG.Add(2)
 	go func() {
 		defer scanWG.Done()
-		localSnap, localErr = scanLocalRoot(runCtx, localRoot, ignore, baseline, caps.PreferredHash)
+		localSnap, localErr = scanLocalRoot(runCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
 	}()
 	go func() {
 		defer scanWG.Done()
 		allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-		remoteSnap, nextCursor, remoteErr = ScanRemote(runCtx, backend, ignore, existingRemote, cursor, allowMissingRoot)
+		remoteSnap, nextCursor, remoteErr = ScanRemote(runCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
 	}()
 	scanWG.Wait()
 
@@ -830,12 +892,7 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusAuthExpired, remoteErr.Error())
 		return
 	}
-	if s.isTaskPaused(tr) {
-		finishRun(RunStatusCancelled, StatusPaused, "")
-		return
-	}
-	if runCtx.Err() != nil {
-		finishRun(RunStatusCancelled, StatusIdle, "")
+	if finishIfCanceled() {
 		return
 	}
 	if localErr != nil {
@@ -860,12 +917,7 @@ func (s *Scheduler) executeTaskRun(
 			}
 		}
 		if hashErr := populateCrossSideLocalHashes(runCtx, localRoot, baseline, loadPrevLocal, localSnap, remoteSnap, diffCaps); hashErr != nil {
-			if s.isTaskPaused(tr) {
-				finishRun(RunStatusCancelled, StatusPaused, "")
-				return
-			}
-			if runCtx.Err() != nil {
-				finishRun(RunStatusCancelled, StatusIdle, "")
+			if finishIfCanceled() {
 				return
 			}
 			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("local content hash: %v", hashErr))
@@ -881,8 +933,11 @@ func (s *Scheduler) executeTaskRun(
 	}
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && cursor != "" {
-		remoteSnap, nextCursor, remoteErr = ScanRemote(runCtx, backend, ignore, existingRemote, "", false)
+		remoteSnap, nextCursor, remoteErr = ScanRemote(runCtx, backend, ignore, existingRemote, "", false, maxFileSizeBytes)
 		if remoteErr != nil {
+			if finishIfCanceled() {
+				return
+			}
 			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify remote deletion plan: %v", remoteErr))
 			return
 		}
@@ -891,10 +946,16 @@ func (s *Scheduler) executeTaskRun(
 	run.FilesScanned = len(localSnap) + len(remoteSnap)
 
 	if err := s.store.ReplaceLocalTree(runCtx, spec.ID, localSnap); err != nil {
+		if finishIfCanceled() {
+			return
+		}
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist local tree: %v", err))
 		return
 	}
 	if err := s.store.ReplaceRemoteTree(runCtx, spec.ID, remoteSnap); err != nil {
+		if finishIfCanceled() {
+			return
+		}
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist remote tree: %v", err))
 		return
 	}
@@ -944,6 +1005,9 @@ func (s *Scheduler) executeTaskRun(
 	}
 	if nextCursor != spec.RemoteCursor {
 		if err := s.store.UpdateTaskCursor(runCtx, spec.ID, nextCursor); err != nil {
+			if finishIfCanceled() {
+				return
+			}
 			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist remote cursor: %v", err))
 			return
 		}

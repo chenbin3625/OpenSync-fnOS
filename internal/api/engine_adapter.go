@@ -190,11 +190,25 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		return engine.TaskSpec{}, err
 	}
 	t := rt.Task
-	var cryptEnabled bool
-	var remoteRevision int64
+	var (
+		cryptEnabled    bool
+		remoteRevision  int64
+		scheduleEnabled bool
+		scheduleGrid    [][]bool
+		bwUp            = t.BandwidthUpKBps
+		bwDown          = t.BandwidthDownKBps
+	)
 	if rem, rerr := a.store.GetRemote(ctx, a.cipher, t.RemoteID); rerr == nil {
 		cryptEnabled = rem.CryptEnabled
 		remoteRevision = rem.Revision
+		scheduleEnabled = rem.ScheduleEnabled
+		scheduleGrid = rem.ScheduleGrid
+		if bwUp == 0 && rem.BandwidthUpKBps > 0 {
+			bwUp = rem.BandwidthUpKBps
+		}
+		if bwDown == 0 && rem.BandwidthDownKBps > 0 {
+			bwDown = rem.BandwidthDownKBps
+		}
 	}
 	return engine.TaskSpec{
 		ID:                  t.ID,
@@ -211,8 +225,11 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		ScanIntervalSec:     t.ScanIntervalSec,
 		DeltaIntervalSec:    t.DeltaIntervalSec,
 		Concurrency:         t.Concurrency,
-		BandwidthUpKBps:     t.BandwidthUpKBps,
-		BandwidthDownKBps:   t.BandwidthDownKBps,
+		BandwidthUpKBps:     bwUp,
+		BandwidthDownKBps:   bwDown,
+		ScheduleEnabled:     scheduleEnabled,
+		ScheduleGrid:        scheduleGrid,
+		MaxFileSizeMB:       t.MaxFileSizeMB,
 		MassDeleteThreshold: t.MassDeleteThreshold,
 		Enabled:             t.Enabled,
 		Status:              t.Status,

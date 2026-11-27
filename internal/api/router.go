@@ -109,6 +109,9 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("PUT /api/v1/remotes/{id}", s.handleUpdateRemote)
 	protected.HandleFunc("DELETE /api/v1/remotes/{id}", s.handleDeleteRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/test", s.handleTestRemote)
+	protected.HandleFunc("POST /api/v1/remotes/{id}/pause", s.handlePauseRemote)
+	protected.HandleFunc("POST /api/v1/remotes/{id}/resume", s.handleResumeRemote)
+	protected.HandleFunc("POST /api/v1/remotes/{id}/run", s.handleRunRemote)
 	protected.HandleFunc("GET /api/v1/remotes/{id}/browse", s.handleBrowseRemote)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/device", s.handleOneDriveStartDevice)
 	protected.HandleFunc("GET /api/v1/remotes/oauth/onedrive/device/{sid}", s.handleOneDrivePollDevice)
@@ -134,6 +137,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/tasks/{id}/rescan", s.handleRescanTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/circuit/approve", s.handleApproveCircuit)
 	protected.HandleFunc("GET /api/v1/tasks/{id}/runs", s.handleListTaskRuns)
+	protected.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 
 	// Conflicts, logs & live transfer snapshots
 	protected.HandleFunc("GET /api/v1/conflicts", s.handleListConflicts)
@@ -347,13 +351,75 @@ func (s *Server) handleListRemotes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
-	var req store.Remote
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var rawReq struct {
+		Name               string            `json:"name"`
+		Driver             string            `json:"driver"`
+		Config             map[string]string `json:"config"`
+		ProxyURL           string            `json:"proxy_url"`
+		CryptEnabled       bool              `json:"crypt_enabled"`
+		CryptConfig        map[string]string `json:"crypt_config"`
+		RateLimitQPS       float64           `json:"rate_limit_qps"`
+		PollingIntervalSec *int              `json:"polling_interval_sec"`
+		BandwidthUpKBps    *int              `json:"bandwidth_up_kbps"`
+		BandwidthDownKBps  *int              `json:"bandwidth_down_kbps"`
+		ScheduleEnabled    bool              `json:"schedule_enabled"`
+		ScheduleGrid       json.RawMessage   `json:"schedule_grid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
-	req.Driver = strings.ToLower(strings.TrimSpace(req.Driver))
+
+	pollingInterval := 120
+	if rawReq.PollingIntervalSec != nil {
+		if *rawReq.PollingIntervalSec < 30 {
+			writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "轮询间隔不能小于 30 秒")
+			return
+		}
+		pollingInterval = *rawReq.PollingIntervalSec
+	}
+	bwUp := 0
+	if rawReq.BandwidthUpKBps != nil {
+		if *rawReq.BandwidthUpKBps < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "上传限速不能为负数")
+			return
+		}
+		bwUp = *rawReq.BandwidthUpKBps
+	}
+	bwDown := 0
+	if rawReq.BandwidthDownKBps != nil {
+		if *rawReq.BandwidthDownKBps < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "下载限速不能为负数")
+			return
+		}
+		bwDown = *rawReq.BandwidthDownKBps
+	}
+	var schedGrid [][]bool
+	if trimmedGrid := strings.TrimSpace(string(rawReq.ScheduleGrid)); trimmedGrid != "" && trimmedGrid != "null" {
+		if err := json.Unmarshal([]byte(trimmedGrid), &schedGrid); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE_GRID", "排程网格格式不正确")
+			return
+		}
+		if err := store.ValidateScheduleGrid(schedGrid); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE_GRID", err.Error())
+			return
+		}
+	}
+
+	req := store.Remote{
+		Name:               strings.TrimSpace(rawReq.Name),
+		Driver:             strings.ToLower(strings.TrimSpace(rawReq.Driver)),
+		Config:             rawReq.Config,
+		ProxyURL:           strings.TrimSpace(rawReq.ProxyURL),
+		CryptEnabled:       rawReq.CryptEnabled,
+		CryptConfig:        rawReq.CryptConfig,
+		RateLimitQPS:       rawReq.RateLimitQPS,
+		PollingIntervalSec: pollingInterval,
+		BandwidthUpKBps:    bwUp,
+		BandwidthDownKBps:  bwDown,
+		ScheduleEnabled:    rawReq.ScheduleEnabled,
+		ScheduleGrid:       schedGrid,
+	}
 	if req.Name == "" {
 		writeError(w, http.StatusBadRequest, "INVALID_NAME", "网盘名称不能为空")
 		return
@@ -400,6 +466,33 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	cascadeRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("cascade")))
+	if cascadeRaw == "true" || cascadeRaw == "1" {
+		if s.scheduler != nil {
+			if tasks, terr := s.store.ListTasks(r.Context()); terr == nil {
+				for _, t := range tasks {
+					if t.RemoteID == id {
+						_ = s.scheduler.Pause(t.ID)
+					}
+				}
+			}
+		}
+		err := s.store.DeleteRemoteCascade(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "REMOTE_DELETE_FAILED", err.Error())
+			return
+		}
+		if s.scheduler != nil {
+			_ = s.scheduler.ReloadTasks(context.Background())
+		}
+		writeData(w, http.StatusOK, map[string]string{"deleted": id})
+		return
+	}
+
 	err := s.store.DeleteRemote(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
@@ -467,6 +560,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, "INVALID_LOCAL_PATH", err.Error())
 		return
 	}
+	if req.MaxFileSizeMB < 0 {
+		req.MaxFileSizeMB = 0
+	}
 	req.LocalPath = validLocal
 	req.ID = ulid.Make().String()
 	req.Enabled = true
@@ -504,8 +600,9 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListConflicts(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	taskID := r.URL.Query().Get("task_id")
+	remoteID := strings.TrimSpace(r.URL.Query().Get("remote_id"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	items, err := s.store.ListConflicts(r.Context(), status, taskID, limit)
+	items, err := s.store.ListConflicts(r.Context(), status, taskID, limit, remoteID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "CONFLICTS_LIST_FAILED", err.Error())
 		return
@@ -523,7 +620,7 @@ func (s *Server) handleSearchConflicts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, err := s.store.SearchConflicts(r.Context(), store.ConflictFilter{
-		Status: q.Get("status"), TaskID: q.Get("task_id"), Query: q.Get("q"),
+		Status: q.Get("status"), TaskID: q.Get("task_id"), RemoteID: strings.TrimSpace(q.Get("remote_id")), Query: q.Get("q"),
 		BeforeID: beforeID, BeforeCreatedAt: beforeAt, Limit: limit,
 	})
 	if err != nil {

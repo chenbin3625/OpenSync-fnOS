@@ -19,19 +19,24 @@ var (
 
 // Remote represents a configured cloud storage remote.
 type Remote struct {
-	ID             string            `json:"id"`
-	Revision       int64             `json:"-"`
-	Name           string            `json:"name"`
-	Driver         string            `json:"driver"` // webdav | quark | uc | pan123 | onedrive | gdrive
-	Config         map[string]string `json:"config,omitempty"`
-	ProxyURL       string            `json:"proxy_url"`
-	CryptEnabled   bool              `json:"crypt_enabled"`
-	CryptConfig    map[string]string `json:"crypt_config,omitempty"`
-	RateLimitQPS   float64           `json:"rate_limit_qps"`
-	Status         string            `json:"status"`
-	LastError      string            `json:"last_error"`
-	CreatedAt      int64             `json:"created_at"`
-	UpdatedAt      int64             `json:"updated_at"`
+	ID                 string            `json:"id"`
+	Revision           int64             `json:"-"`
+	Name               string            `json:"name"`
+	Driver             string            `json:"driver"` // webdav | quark | uc | pan123 | onedrive | gdrive
+	Config             map[string]string `json:"config,omitempty"`
+	ProxyURL           string            `json:"proxy_url"`
+	CryptEnabled       bool              `json:"crypt_enabled"`
+	CryptConfig        map[string]string `json:"crypt_config,omitempty"`
+	RateLimitQPS       float64           `json:"rate_limit_qps"`
+	PollingIntervalSec int               `json:"polling_interval_sec"`
+	BandwidthUpKBps    int               `json:"bandwidth_up_kbps"`
+	BandwidthDownKBps  int               `json:"bandwidth_down_kbps"`
+	ScheduleEnabled    bool              `json:"schedule_enabled"`
+	ScheduleGrid       [][]bool          `json:"schedule_grid,omitempty"`
+	Status             string            `json:"status"`
+	LastError          string            `json:"last_error"`
+	CreatedAt          int64             `json:"created_at"`
+	UpdatedAt          int64             `json:"updated_at"`
 }
 
 // SyncTask represents a sync job binding a local NAS path to a remote path.
@@ -51,6 +56,7 @@ type SyncTask struct {
 	Concurrency         int      `json:"concurrency"`
 	BandwidthUpKBps     int      `json:"bandwidth_up_kbps"`
 	BandwidthDownKBps   int      `json:"bandwidth_down_kbps"`
+	MaxFileSizeMB       int      `json:"max_file_size_mb"`
 	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
 	Enabled             bool     `json:"enabled"`
 	Status              string   `json:"status"`
@@ -59,6 +65,49 @@ type SyncTask struct {
 	NextSyncAt          int64    `json:"next_sync_at"`
 	CreatedAt           int64    `json:"created_at"`
 	UpdatedAt           int64    `json:"updated_at"`
+}
+
+// ValidateScheduleGrid validates that a schedule grid is a 7x24 boolean matrix
+// (Mon=0..Sun=6, hour 0..23).
+func ValidateScheduleGrid(grid [][]bool) error {
+	if len(grid) != 7 {
+		return fmt.Errorf("schedule_grid must have 7 rows, got %d", len(grid))
+	}
+	for i, row := range grid {
+		if len(row) != 24 {
+			return fmt.Errorf("schedule_grid row %d must have 24 columns, got %d", i, len(row))
+		}
+	}
+	return nil
+}
+
+func encodeScheduleGrid(grid [][]bool) (string, error) {
+	if len(grid) == 0 {
+		return "", nil
+	}
+	if err := ValidateScheduleGrid(grid); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(grid)
+	if err != nil {
+		return "", fmt.Errorf("marshal schedule_grid: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeScheduleGrid(raw string) ([][]bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var grid [][]bool
+	if err := json.Unmarshal([]byte(trimmed), &grid); err != nil {
+		return nil, fmt.Errorf("decode schedule_grid: %w", err)
+	}
+	if len(grid) == 0 {
+		return nil, nil
+	}
+	return grid, nil
 }
 
 // ConflictRecord tracks unresolved or resolved sync conflicts.
@@ -169,6 +218,19 @@ func (s *Store) CreateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 	if r.Status == "" {
 		r.Status = "ready"
 	}
+	if r.PollingIntervalSec <= 0 {
+		r.PollingIntervalSec = 120
+	}
+	if r.BandwidthUpKBps < 0 {
+		r.BandwidthUpKBps = 0
+	}
+	if r.BandwidthDownKBps < 0 {
+		r.BandwidthDownKBps = 0
+	}
+	schedGridJSON, err := encodeScheduleGrid(r.ScheduleGrid)
+	if err != nil {
+		return err
+	}
 
 	cfgBytes, err := json.Marshal(r.Config)
 	if err != nil {
@@ -195,18 +257,32 @@ func (s *Store) CreateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 	if r.CryptEnabled {
 		cryptFlag = 1
 	}
+	schedFlag := 0
+	if r.ScheduleEnabled {
+		schedFlag = 1
+	}
 
 	_, err = s.writeDB.ExecContext(ctx, `
-		INSERT INTO remotes(id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc, rate_limit_qps, status, last_error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`, r.ID, r.Name, r.Driver, cfgEnc, r.ProxyURL, cryptFlag, cryptEnc, r.RateLimitQPS, r.Status, r.LastError, r.CreatedAt, r.UpdatedAt)
+		INSERT INTO remotes(
+			id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc,
+			rate_limit_qps, polling_interval_sec, bandwidth_up_kbps, bandwidth_down_kbps,
+			schedule_enabled, schedule_grid_json,
+			status, last_error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	`, r.ID, r.Name, r.Driver, cfgEnc, r.ProxyURL, cryptFlag, cryptEnc,
+		r.RateLimitQPS, r.PollingIntervalSec, r.BandwidthUpKBps, r.BandwidthDownKBps,
+		schedFlag, schedGridJSON,
+		r.Status, r.LastError, r.CreatedAt, r.UpdatedAt)
 	return err
 }
 
 // ListRemotes returns all configured remotes with decrypted configs (callers must mask before returning to UI).
 func (s *Store) ListRemotes(ctx context.Context, cipher *config.Cipher) ([]Remote, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc, rate_limit_qps, status, last_error, created_at, updated_at
+		SELECT id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc,
+		       rate_limit_qps, polling_interval_sec, bandwidth_up_kbps, bandwidth_down_kbps,
+		       schedule_enabled, schedule_grid_json,
+		       status, last_error, created_at, updated_at, config_revision
 		FROM remotes ORDER BY created_at DESC;
 	`)
 	if err != nil {
@@ -218,11 +294,21 @@ func (s *Store) ListRemotes(ctx context.Context, cipher *config.Cipher) ([]Remot
 	for rows.Next() {
 		var r Remote
 		var cfgEnc, cryptEnc []byte
-		var cryptFlag int
-		if err := rows.Scan(&r.ID, &r.Name, &r.Driver, &cfgEnc, &r.ProxyURL, &cryptFlag, &cryptEnc, &r.RateLimitQPS, &r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		var cryptFlag, schedFlag int
+		var schedGridJSON string
+		if err := rows.Scan(
+			&r.ID, &r.Name, &r.Driver, &cfgEnc, &r.ProxyURL, &cryptFlag, &cryptEnc,
+			&r.RateLimitQPS, &r.PollingIntervalSec, &r.BandwidthUpKBps, &r.BandwidthDownKBps,
+			&schedFlag, &schedGridJSON,
+			&r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Revision,
+		); err != nil {
 			return nil, err
 		}
 		r.CryptEnabled = cryptFlag == 1
+		r.ScheduleEnabled = schedFlag == 1
+		if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr == nil {
+			r.ScheduleGrid = grid
+		}
 		if len(cfgEnc) > 0 {
 			plain, err := cipher.Decrypt(cfgEnc)
 			if err != nil {
@@ -262,6 +348,39 @@ func (s *Store) DeleteRemote(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteRemoteCascade deletes all child sync tasks (which cascade-delete trees, runs,
+// actions, and conflicts) and the remote row inside a single transaction.
+func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete remote cascade %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM remotes WHERE id = ?;", id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("check remote %s: %w", id, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sync_tasks WHERE remote_id = ?;", id); err != nil {
+		return fmt.Errorf("delete child sync_tasks for remote %s: %w", id, err)
+	}
+	res, err := tx.ExecContext(ctx, "DELETE FROM remotes WHERE id = ?;", id)
+	if err != nil {
+		return fmt.Errorf("delete remote %s: %w", id, err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete remote cascade %s: %w", id, err)
+	}
+	return nil
+}
+
 // CreateTask inserts a new sync task.
 func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	now := time.Now().Unix()
@@ -287,6 +406,9 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	if t.Concurrency <= 0 {
 		t.Concurrency = 3
 	}
+	if t.MaxFileSizeMB < 0 {
+		t.MaxFileSizeMB = 0
+	}
 	if t.MassDeleteThreshold <= 0 {
 		t.MassDeleteThreshold = 0.5
 	}
@@ -310,14 +432,14 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 			id, name, remote_id, local_path, remote_path, mode,
 			conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
-			bandwidth_up_kbps, bandwidth_down_kbps, mass_delete_threshold,
+			bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.Name, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
-		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MassDeleteThreshold,
+		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MaxFileSizeMB, t.MassDeleteThreshold,
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
 	return err
@@ -329,7 +451,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		SELECT id, name, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
-		       bandwidth_up_kbps, bandwidth_down_kbps, mass_delete_threshold,
+		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
 	`)
@@ -347,7 +469,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 			&t.ID, &t.Name, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
-			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MassDeleteThreshold,
+			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MaxFileSizeMB, &t.MassDeleteThreshold,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -376,16 +498,20 @@ func (s *Store) DeleteTask(ctx context.Context, id string) error {
 	return nil
 }
 
-// ListConflicts returns conflict records filtered by optional status and taskID.
-func (s *Store) ListConflicts(ctx context.Context, status, taskID string, limit int) ([]ConflictRecord, error) {
-	page, err := s.SearchConflicts(ctx, ConflictFilter{Status: status, TaskID: taskID, Limit: limit})
+// ListConflicts returns conflict records filtered by optional status, taskID, and optional remoteID.
+func (s *Store) ListConflicts(ctx context.Context, status, taskID string, limit int, remoteID ...string) ([]ConflictRecord, error) {
+	var rid string
+	if len(remoteID) > 0 {
+		rid = strings.TrimSpace(remoteID[0])
+	}
+	page, err := s.SearchConflicts(ctx, ConflictFilter{Status: status, TaskID: taskID, RemoteID: rid, Limit: limit})
 	return page.Items, err
 }
 
 type ConflictFilter struct {
-	Status, TaskID, Query, BeforeID string
-	BeforeCreatedAt                 int64
-	Limit                           int
+	Status, TaskID, RemoteID, Query, BeforeID string
+	BeforeCreatedAt                           int64
+	Limit                                     int
 }
 
 type ConflictPage struct {
@@ -403,7 +529,7 @@ func (s *Store) SearchConflicts(ctx context.Context, f ConflictFilter) (Conflict
 		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
 		FROM conflicts WHERE 1=1
 	`
-	args := make([]any, 0, 7)
+	args := make([]any, 0, 8)
 	if f.Status != "" {
 		query += " AND status = ?"
 		args = append(args, f.Status)
@@ -411,6 +537,10 @@ func (s *Store) SearchConflicts(ctx context.Context, f ConflictFilter) (Conflict
 	if f.TaskID != "" {
 		query += " AND task_id = ?"
 		args = append(args, f.TaskID)
+	}
+	if rid := strings.TrimSpace(f.RemoteID); rid != "" {
+		query += " AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)"
+		args = append(args, rid)
 	}
 	if text := strings.TrimSpace(f.Query); text != "" {
 		pattern := "%" + escapeLikePattern(strings.ToLower(text)) + "%"

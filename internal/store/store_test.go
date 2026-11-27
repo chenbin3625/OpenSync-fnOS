@@ -31,8 +31,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 2 {
-		t.Fatalf("expected schema_version 2, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 3 {
+		t.Fatalf("expected schema_version 3, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip

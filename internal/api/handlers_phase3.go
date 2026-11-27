@@ -77,6 +77,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		Concurrency         *int      `json:"concurrency"`
 		BandwidthUpKBps     *int      `json:"bandwidth_up_kbps"`
 		BandwidthDownKBps   *int      `json:"bandwidth_down_kbps"`
+		MaxFileSizeMB       *int      `json:"max_file_size_mb"`
 		MassDeleteThreshold *float64  `json:"mass_delete_threshold"`
 		Enabled             *bool     `json:"enabled"`
 	}
@@ -200,6 +201,13 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			existing.BandwidthDownKBps = *req.BandwidthDownKBps
 		}
 	}
+	if req.MaxFileSizeMB != nil {
+		if *req.MaxFileSizeMB < 0 {
+			existing.MaxFileSizeMB = 0
+		} else {
+			existing.MaxFileSizeMB = *req.MaxFileSizeMB
+		}
+	}
 	if req.MassDeleteThreshold != nil {
 		th := *req.MassDeleteThreshold
 		if th <= 0 {
@@ -257,6 +265,7 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 
 	page, err := s.store.SearchTransferLogs(r.Context(), store.LogFilter{
 		TaskID:   strings.TrimSpace(q.Get("task_id")),
+		RemoteID: strings.TrimSpace(q.Get("remote_id")),
 		Status:   strings.TrimSpace(q.Get("status")),
 		Query:    strings.TrimSpace(q.Get("q")),
 		BeforeID: beforeID,
@@ -275,6 +284,11 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "STATS_READ_FAILED", err.Error())
 		return
 	}
+	todayByRemote, err := s.store.TodayTransferStatsByRemote(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "STATS_BY_REMOTE_FAILED", err.Error())
+		return
+	}
 	remotesSummary, err := s.store.GetRemotesSummary(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "REMOTES_SUMMARY_FAILED", err.Error())
@@ -284,6 +298,7 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 
 	writeData(w, http.StatusOK, map[string]any{
 		"today":           today,
+		"today_by_remote": todayByRemote,
 		"watch_used":      watchUsed,
 		"watch_limit":     watchLimit,
 		"remotes_summary": remotesSummary,

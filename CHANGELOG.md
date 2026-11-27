@@ -4,6 +4,26 @@
 
 ---
 
+## [v0.7.0] - 2026-11-27
+
+### 新增（Added）
+- **全新「云盘连接为中心」桌面工作台（UI 全面重构）**：
+  - 将原多页路由重构为**左侧云盘连接列表 + 右侧五标签详情面板**（总览、任务列表、7×24 排程、连接设置、历史与冲突），支持按连接实时查看健康状态、任务进度与今日同步统计。
+  - 新增顶部全局传输活动浮层（`ActivityPopover`）、全局历史与冲突弹窗（`GlobalHistoryModal`）、全局设置弹窗（`GlobalSettingsModal`）、冲突对比处置弹窗（`ConflictDiffModal`）、重新认证弹窗（`ReauthRemoteModal`）、加密解密指南弹窗（`CryptGuideModal`）、双端目录选择弹窗（`FolderPickerModal`）及 9 家存储服务商图标墙与全新连接创建向导（`CreateConnectionWizard`）。
+- **连接级 7×24 排程、轮询间隔、限速与任务文件体积上限（SQLite Schema v3）**：
+  - 新增数据库迁移 v3：为 `remotes` 表增加 `polling_interval_sec`（默认 120 秒，最小 30 秒）、`bandwidth_up_kbps` / `bandwidth_down_kbps`、`schedule_enabled` 与 `schedule_grid_json`（7×24 布尔矩阵）；为 `sync_tasks` 表增加 `max_file_size_mb` 单文件体积上限过滤。
+  - 调度器新增 `IsScheduleAllowed` 排程时间窗控制：在非允许时段自动跳过定时与监听触发，并自动取消跨入禁用时段的非手动同步任务，同时允许管理员手动立即同步；任务未单独配置限速时自动继承连接级上下行限速。
+  - 本地扫描器与远端全量/增量（Delta）扫描器统一支持 `max_file_size_mb` 超大文件跳过，修改该阈值时自动重置扫描状态以重新评估。
+- **连接级批量控制、级联解除与多维度聚合 API**：
+  - 新增连接级一键操作接口：`POST /api/v1/remotes/{id}/pause`（批量暂停）、`POST /api/v1/remotes/{id}/resume`（批量恢复）、`POST /api/v1/remotes/{id}/run`（批量立即同步），以及 `DELETE /api/v1/remotes/{id}?cascade=true` 级联删除连接及关联任务。
+  - 新增 `GET /api/v1/runs`（支持按 `remote_id` / `task_id` 筛选运行历史），扩展日志搜索、冲突列表与 `GET /api/v1/system/stats` 支持 `remote_id` 过滤与 `today_by_remote` 按连接聚合今日统计。
+  - 补充 `internal/api/connection_api_test.go`、`internal/engine/schedule_and_size_test.go` 与 `internal/store/connection_features_test.go` 专项单元测试。
+
+### 修正（Fixed）
+- 统一同步任务各阶段（扫描、哈希、写树、游标更新）的暂停/取消检测逻辑，避免人为暂停或排程取消时被误报为任务失败。
+
+---
+
 ## [v0.6.0] - 2026-11-27
 
 ### 新增（Added）

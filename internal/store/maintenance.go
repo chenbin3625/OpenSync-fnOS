@@ -13,6 +13,7 @@ import (
 // LogFilter defines server-side filtering and cursor pagination options for transfer logs.
 type LogFilter struct {
 	TaskID   string `json:"task_id,omitempty"`
+	RemoteID string `json:"remote_id,omitempty"`
 	Status   string `json:"status,omitempty"`
 	Query    string `json:"query,omitempty"`
 	BeforeID int64  `json:"before_id,omitempty"`
@@ -35,6 +36,9 @@ type DailyStats struct {
 	BytesUp       int64 `json:"bytes_up"`
 	BytesDown     int64 `json:"bytes_down"`
 }
+
+// TodayStats is an alias for DailyStats.
+type TodayStats = DailyStats
 
 // RemotesSummary summarizes configured remotes grouped by health status.
 type RemotesSummary struct {
@@ -68,6 +72,9 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if t.BandwidthDownKBps < 0 {
 		t.BandwidthDownKBps = 0
 	}
+	if t.MaxFileSizeMB < 0 {
+		t.MaxFileSizeMB = 0
+	}
 	if t.MassDeleteThreshold <= 0 {
 		t.MassDeleteThreshold = 0.5
 	}
@@ -85,8 +92,9 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	}
 	defer tx.Rollback()
 	var oldLocalPath, oldRemotePath, oldIgnoreRules string
-	err = tx.QueryRowContext(ctx, `SELECT local_path, remote_path, ignore_rules_json FROM sync_tasks WHERE id = ?`, t.ID).
-		Scan(&oldLocalPath, &oldRemotePath, &oldIgnoreRules)
+	var oldMaxFileSizeMB int
+	err = tx.QueryRowContext(ctx, `SELECT local_path, remote_path, ignore_rules_json, max_file_size_mb FROM sync_tasks WHERE id = ?`, t.ID).
+		Scan(&oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMaxFileSizeMB)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -110,6 +118,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    concurrency = ?,
 		    bandwidth_up_kbps = ?,
 		    bandwidth_down_kbps = ?,
+		    max_file_size_mb = ?,
 		    mass_delete_threshold = ?,
 		    enabled = ?,
 		    updated_at = ?
@@ -128,6 +137,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.Concurrency,
 		t.BandwidthUpKBps,
 		t.BandwidthDownKBps,
+		t.MaxFileSizeMB,
 		t.MassDeleteThreshold,
 		boolToInt(t.Enabled),
 		now,
@@ -137,7 +147,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return fmt.Errorf("update task %s: %w", t.ID, err)
 	}
 	rootChanged := oldLocalPath != t.LocalPath || oldRemotePath != t.RemotePath
-	if rootChanged || oldIgnoreRules != string(rulesJSON) {
+	if rootChanged || oldIgnoreRules != string(rulesJSON) || oldMaxFileSizeMB != t.MaxFileSizeMB {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
 			return err
 		}
@@ -165,11 +175,15 @@ func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchP
 
 	var whereBuilder strings.Builder
 	whereBuilder.WriteString(" WHERE 1=1")
-	baseArgs := make([]any, 0, 5)
+	baseArgs := make([]any, 0, 6)
 
 	if tid := strings.TrimSpace(f.TaskID); tid != "" {
 		whereBuilder.WriteString(" AND task_id = ?")
 		baseArgs = append(baseArgs, tid)
+	}
+	if rid := strings.TrimSpace(f.RemoteID); rid != "" {
+		whereBuilder.WriteString(" AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)")
+		baseArgs = append(baseArgs, rid)
 	}
 	if st := strings.TrimSpace(f.Status); st != "" {
 		whereBuilder.WriteString(" AND status = ?")
@@ -264,6 +278,48 @@ func (s *Store) TodayTransferStats(ctx context.Context) (DailyStats, error) {
 		return DailyStats{}, fmt.Errorf("aggregate today transfer stats: %w", err)
 	}
 	return stats, nil
+}
+
+// TodayTransferStatsByRemote aggregates today's transfer counts and bytes grouped by remote_id.
+func (s *Store) TodayTransferStatsByRemote(ctx context.Context) (map[string]TodayStats, error) {
+	now := time.Now()
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT
+			st.remote_id,
+			COALESCE(SUM(CASE WHEN tl.action_type = 'upload'   AND tl.status IN ('ok', 'success') THEN 1        ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tl.action_type = 'download' AND tl.status IN ('ok', 'success') THEN 1        ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tl.status IN ('failed', 'error')                               THEN 1        ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tl.action_type = 'upload'   AND tl.status IN ('ok', 'success') THEN tl.bytes ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN tl.action_type = 'download' AND tl.status IN ('ok', 'success') THEN tl.bytes ELSE 0 END), 0)
+		FROM transfer_logs tl
+		INNER JOIN sync_tasks st ON st.id = tl.task_id
+		WHERE tl.created_at >= ?
+		GROUP BY st.remote_id;
+	`, midnight)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate today transfer stats by remote: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[string]TodayStats)
+	for rows.Next() {
+		var remoteID string
+		var stats TodayStats
+		if err := rows.Scan(
+			&remoteID,
+			&stats.UploadedCnt,
+			&stats.DownloadedCnt,
+			&stats.FailedCnt,
+			&stats.BytesUp,
+			&stats.BytesDown,
+		); err != nil {
+			return nil, fmt.Errorf("scan today transfer stats by remote: %w", err)
+		}
+		res[remoteID] = stats
+	}
+	return res, rows.Err()
 }
 
 // GetRemotesSummary returns remote counts grouped by health status without decrypting secrets.

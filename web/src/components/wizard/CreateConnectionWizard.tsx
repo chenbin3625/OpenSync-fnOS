@@ -1,0 +1,4875 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import {
+  Banner,
+  Button,
+  Card,
+  Checkbox,
+  CheckboxGroup,
+  Collapse,
+  Descriptions,
+  Divider,
+  Empty,
+  Input,
+  InputNumber,
+  Modal,
+  Progress,
+  Radio,
+  RadioGroup,
+  Select,
+  Slider,
+  Space,
+  Spin,
+  Steps,
+  Switch,
+  TabPane,
+  Tabs,
+  Tag,
+  TagInput,
+  TextArea,
+  Typography,
+} from '@douyinfe/semi-ui';
+import {
+  IconCheckCircleStroked,
+  IconCloud,
+  IconCopy,
+  IconExternalOpen,
+  IconFolder,
+  IconKey,
+  IconLink,
+  IconLock,
+  IconQrCode,
+  IconRefresh,
+  IconSearch,
+  IconSetting,
+  IconShield,
+  IconTickCircle,
+} from '@douyinfe/semi-icons';
+import {
+  api,
+  type GDriveAuthStartResult,
+  type OneDriveAuthStartResult,
+  type OneDriveDevicePollResult,
+  type OneDriveDeviceStartResult,
+  type Pan123VerifyPayload,
+  type Pan123VerifyResult,
+  type QuarkQRStartResult,
+  type QuarkVerifyResult,
+  type RemoteItem,
+  type S3VerifyPayload,
+  type S3VerifyResult,
+  type SFTPHostKeyResult,
+  type SyncTaskItem,
+} from '../../lib/api';
+import { copyText } from '../../lib/clipboard';
+import {
+  DRIVER_ORDER,
+  FILE_TYPE_GROUPS,
+  PROVIDER_CATEGORIES,
+  SYNOLOGY_MODE_LABELS,
+  composeIgnoreRules,
+  formatSpeedLimitHint,
+} from '../../lib/cloudsync';
+import { openExternalUrl } from '../../lib/fnosSdk';
+import {
+  CONFLICT_POLICY_LABELS,
+  DELETE_POLICY_LABELS,
+  DRIVER_META,
+  formatBytes,
+  type DriverKey,
+  type SyncModeKey,
+} from '../../lib/format';
+import { notify } from '../../lib/notify';
+import FolderPickerModal from '../FolderPickerModal';
+import ProviderIcon from '../ProviderIcon';
+
+const { Text } = Typography;
+
+const MONO_FONT =
+  "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+const GDRIVE_REDIRECT_URI = 'http://127.0.0.1:53682/';
+const ONEDRIVE_REDIRECT_URI = 'http://localhost:53682/';
+
+const S3_PROVIDER_OPTIONS = [
+  { value: 'AWS', label: 'AWS S3' },
+  { value: 'Cloudflare', label: 'Cloudflare R2' },
+  { value: 'Minio', label: 'MinIO / 自建对象存储' },
+  { value: 'Alibaba', label: '阿里云 OSS' },
+  { value: 'TencentCOS', label: '腾讯云 COS' },
+  { value: 'Backblaze', label: 'Backblaze B2' },
+  { value: 'Other', label: '其他 S3 兼容' },
+];
+
+const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPlaceholder: string }> = {
+  AWS: {
+    endpointPlaceholder: '留空使用标准 AWS 节点（s3.<region>.amazonaws.com）',
+    regionPlaceholder: 'us-east-1',
+  },
+  Cloudflare: {
+    endpointPlaceholder: 'https://<account_id>.r2.cloudflarestorage.com',
+    regionPlaceholder: 'auto',
+  },
+  Minio: {
+    endpointPlaceholder: 'http://192.168.1.100:9000',
+    regionPlaceholder: 'us-east-1',
+  },
+  Alibaba: {
+    endpointPlaceholder: 'https://oss-cn-hangzhou.aliyuncs.com',
+    regionPlaceholder: 'oss-cn-hangzhou',
+  },
+  TencentCOS: {
+    endpointPlaceholder: 'https://cos.ap-shanghai.myqcloud.com',
+    regionPlaceholder: 'ap-shanghai',
+  },
+  Backblaze: {
+    endpointPlaceholder: 'https://s3.us-west-004.backblazeb2.com',
+    regionPlaceholder: 'us-west-004',
+  },
+  Other: {
+    endpointPlaceholder: 'https://s3.example.com',
+    regionPlaceholder: 'us-east-1',
+  },
+};
+
+const TWO_COL_STYLE: React.CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+  gap: 12,
+};
+
+const SECTION_STYLE: React.CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 12,
+};
+
+const FIELD_STYLE: React.CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 5,
+  minWidth: 0,
+};
+
+const FIELD_HEADER_STYLE: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: 8,
+  flexWrap: 'wrap',
+};
+
+const LABEL_STYLE: React.CSSProperties = {
+  fontSize: 13,
+  fontWeight: 500,
+  color: 'var(--semi-color-text-0)',
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 6,
+};
+
+const HINT_STYLE: React.CSSProperties = {
+  fontSize: 12,
+  color: 'var(--semi-color-text-2)',
+  lineHeight: 1.5,
+};
+
+const CODE_PILL_STYLE: React.CSSProperties = {
+  fontFamily: MONO_FONT,
+  fontSize: 12,
+  backgroundColor: 'var(--semi-color-fill-0)',
+  border: '1px solid var(--semi-color-border)',
+  borderRadius: 4,
+  padding: '2px 7px',
+  wordBreak: 'break-all',
+};
+
+function isValidPortString(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (!/^\d+$/.test(trimmed)) return false;
+  const n = Number(trimmed);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function isDirectByDefaultDriver(drv: DriverKey): boolean {
+  return drv === 'quark' || drv === 'uc' || drv === 'pan123' || drv === 'sftp' || drv === 'smb';
+}
+
+export function getDefaultProxyForDriver(drv: DriverKey): string {
+  return isDirectByDefaultDriver(drv) ? 'direct' : '';
+}
+
+export function getDefaultQpsForDriver(drv: DriverKey): number {
+  if (drv === 'quark' || drv === 'uc') return 2.0;
+  if (drv === 'pan123') return 3.0;
+  return 0;
+}
+
+export function getQpsHintForDriver(drv: DriverKey): string {
+  if (drv === 'quark') return '夸克默认 2.0 QPS，过高易触发风控';
+  if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
+  if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
+  if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
+  if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
+  return '0 表示按默认速率';
+}
+
+function isMaskedPlaceholder(value: string | undefined): boolean {
+  if (!value) return true;
+  const trimmed = value.trim();
+  return trimmed === '' || /^\*+$/.test(trimmed) || trimmed === '******' || trimmed === '[REDACTED]';
+}
+
+function extractOAuthCode(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const code = parsed.searchParams.get('code');
+    if (code) return code;
+  } catch {
+    // Raw authorization code pasted directly
+  }
+  return null;
+}
+
+function extractTokenJsonString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start < 0 || end < start) return null;
+  const candidate = trimmed.slice(start, end + 1);
+  try {
+    const parsed = JSON.parse(candidate);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function formatCountdown(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function deriveTaskNameFromPath(localPath: string, connName: string): string {
+  const cleaned = localPath.trim().replace(/\/+$/, '');
+  if (cleaned) {
+    const seg = cleaned.split('/').filter(Boolean).pop();
+    if (seg) return `${seg} 同步`;
+  }
+  return `${connName.trim() || '默认'} 同步任务`;
+}
+
+function normalizeRemotePathInput(raw: string): string {
+  const cleaned = raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  return cleaned ? `/${cleaned}` : '/';
+}
+
+/* =====================================================================
+   Shared Quark QR Session Hook
+   ===================================================================== */
+
+type QuarkQRStatus = 'idle' | 'waiting' | 'confirmed' | 'expired' | 'error';
+
+interface UseQuarkQROptions {
+  active: boolean;
+  getProxyUrl: () => string;
+  onConfirmed: (cookie: string, nickname?: string) => void;
+}
+
+function useQuarkQRSession({ active, getProxyUrl, onConfirmed }: UseQuarkQROptions) {
+  const [session, setSession] = useState<QuarkQRStartResult | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [status, setStatus] = useState<QuarkQRStatus>('idle');
+  const [message, setMessage] = useState('');
+  const [nickname, setNickname] = useState('');
+  const [remainingSec, setRemainingSec] = useState(0);
+
+  const activeSessionIdRef = useRef<string | null>(null);
+  const startSeqRef = useRef(0);
+  const pollInFlightRef = useRef(false);
+  const getProxyUrlRef = useRef(getProxyUrl);
+  const onConfirmedRef = useRef(onConfirmed);
+  getProxyUrlRef.current = getProxyUrl;
+  onConfirmedRef.current = onConfirmed;
+
+  const cancelActiveSession = useCallback(() => {
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      activeSessionIdRef.current = null;
+      void api.cancelQuarkQR(sid).catch(() => {});
+    }
+  }, []);
+
+  const reset = useCallback(() => {
+    startSeqRef.current += 1;
+    cancelActiveSession();
+    setSession(null);
+    setStarting(false);
+    setStatus('idle');
+    setMessage('');
+    setNickname('');
+    setRemainingSec(0);
+    pollInFlightRef.current = false;
+  }, [cancelActiveSession]);
+
+  const cancelIfWaiting = useCallback(() => {
+    if (activeSessionIdRef.current || starting) {
+      startSeqRef.current += 1;
+      cancelActiveSession();
+      setSession(null);
+      setStarting(false);
+      setStatus('idle');
+      setMessage('');
+      setRemainingSec(0);
+      pollInFlightRef.current = false;
+    }
+  }, [cancelActiveSession, starting]);
+
+  const start = useCallback(async () => {
+    const seq = ++startSeqRef.current;
+    cancelActiveSession();
+    setStarting(true);
+    setSession(null);
+    setStatus('idle');
+    setMessage('');
+    setNickname('');
+    setRemainingSec(0);
+    pollInFlightRef.current = false;
+    try {
+      const proxy = getProxyUrlRef.current().trim();
+      const res = await api.startQuarkQR({
+        proxy_url: proxy || undefined,
+      });
+      if (seq !== startSeqRef.current) {
+        void api.cancelQuarkQR(res.session_id).catch(() => {});
+        return;
+      }
+      activeSessionIdRef.current = res.session_id;
+      setSession(res);
+      setStatus('waiting');
+      setRemainingSec(Math.max(30, res.expires_in || 180));
+      setMessage('请使用夸克 App 扫描二维码并在手机上确认');
+    } catch (err) {
+      if (seq !== startSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : '获取夸克登录二维码失败';
+      setStatus('error');
+      setMessage(msg);
+      notify.error(msg);
+    } finally {
+      if (seq === startSeqRef.current) {
+        setStarting(false);
+      }
+    }
+  }, [cancelActiveSession]);
+
+  // Cancel active session when deactivated
+  useEffect(() => {
+    if (!active && (activeSessionIdRef.current || status === 'waiting')) {
+      reset();
+    }
+  }, [active, status, reset]);
+
+  const isPolling = Boolean(active && session && status === 'waiting');
+
+  // Countdown timer
+  useEffect(() => {
+    if (!isPolling) return;
+    const timer = window.setInterval(() => {
+      setRemainingSec((prev) => {
+        if (prev <= 1) {
+          cancelActiveSession();
+          setStatus('expired');
+          setMessage('二维码已过期，请点击「刷新二维码」重新获取');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isPolling, cancelActiveSession]);
+
+  // Automatic 2s polling
+  useEffect(() => {
+    if (!isPolling || !session) return;
+    const sessionId = session.session_id;
+    let disposed = false;
+
+    const pollOnce = async () => {
+      if (disposed || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      try {
+        const res = await api.pollQuarkQR(sessionId);
+        if (disposed) return;
+        if (res.status === 'confirmed') {
+          activeSessionIdRef.current = null;
+          setStatus('confirmed');
+          setNickname(res.nickname || '');
+          setMessage(
+            res.message ||
+              (res.nickname
+                ? `已扫码确认登录：${res.nickname}，Cookie 已自动填入`
+                : '扫码登录成功，Cookie 已自动填入'),
+          );
+          onConfirmedRef.current(res.cookie || '', res.nickname);
+        } else if (res.status === 'expired') {
+          activeSessionIdRef.current = null;
+          setStatus('expired');
+          setMessage(res.message || '二维码已过期，请点击「刷新二维码」重新获取');
+          notify.warning('夸克登录二维码已过期，请点击刷新重试');
+        } else if (res.message) {
+          setMessage(res.message);
+        }
+      } catch (err) {
+        if (!disposed) {
+          setMessage(err instanceof Error ? `轮询暂遇异常：${err.message}` : '轮询暂遇异常，稍后重试…');
+        }
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollOnce();
+    }, 2000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      pollInFlightRef.current = false;
+    };
+  }, [isPolling, session]);
+
+  // Best-effort cleanup on unmount
+  useEffect(() => {
+    return () => {
+      startSeqRef.current += 1;
+      const sid = activeSessionIdRef.current;
+      if (sid) {
+        activeSessionIdRef.current = null;
+        void api.cancelQuarkQR(sid).catch(() => {});
+      }
+    };
+  }, []);
+
+  return {
+    session,
+    starting,
+    status,
+    message,
+    nickname,
+    remainingSec,
+    start,
+    reset,
+    cancelIfWaiting,
+  };
+}
+
+/* =====================================================================
+   Shared Driver Auth State & Validation (Reused by ReauthRemoteModal)
+   ===================================================================== */
+
+export interface DriverAuthState {
+  // WebDAV
+  wdUrl: string;
+  wdVendor: string;
+  wdUser: string;
+  wdPass: string;
+  wdHasPass: boolean;
+  wdInsecure: boolean;
+  // Quark
+  quarkTab: 'qr' | 'cookie';
+  quarkCookie: string;
+  quarkRootFolderId: string;
+  // UC
+  ucCookie: string;
+  ucRootFolderId: string;
+  // 123Pan
+  p123Protocol: 'open_api' | 'web';
+  p123ClientId: string;
+  p123ClientSecret: string;
+  p123HasClientSecret: boolean;
+  p123AccessToken: string;
+  p123TokenExpiresAt: string;
+  p123WebUser: string;
+  p123WebPassword: string;
+  p123HasWebPassword: boolean;
+  p123RootFolderId: string;
+  p123UploadConcurrency: number;
+  p123UseDirectLink: boolean;
+  p123DirectLinkKey: string;
+  p123HasDirectLinkKey: boolean;
+  p123DirectLinkTtl: number;
+  // OneDrive
+  odTab: 'auth_code' | 'device_code' | 'rclone_token';
+  odRegion: 'global' | 'cn';
+  odClientId: string;
+  odClientSecret: string;
+  odHasClientSecret: boolean;
+  odTenantId: string;
+  odRedirectUri: string;
+  odDriveId: string;
+  odDriveType: string;
+  odTokenJson: string;
+  odHasToken: boolean;
+  // Google Drive
+  gdTab: 'byoc' | 'token';
+  gdClientId: string;
+  gdClientSecret: string;
+  gdHasClientSecret: boolean;
+  gdExchangedToken: string;
+  gdCallbackInput: string;
+  gdRedirectUri: string;
+  gdRcloneToken: string;
+  gdHasToken: boolean;
+  // SFTP
+  sftpHost: string;
+  sftpPort: string;
+  sftpUser: string;
+  sftpAuthMode: 'password' | 'key' | 'both';
+  sftpPass: string;
+  sftpHasPass: boolean;
+  sftpKeyPem: string;
+  sftpHasKeyPem: boolean;
+  sftpKeyFilePass: string;
+  sftpHasKeyFilePass: boolean;
+  sftpHostKeys: string;
+  // SMB
+  smbHost: string;
+  smbPort: string;
+  smbUser: string;
+  smbPass: string;
+  smbHasPass: boolean;
+  smbDomain: string;
+  smbSpn: string;
+  smbHideSpecialShare: boolean;
+  smbCaseInsensitive: boolean;
+  // S3
+  s3Provider: string;
+  s3Endpoint: string;
+  s3Region: string;
+  s3Bucket: string;
+  s3AccessKeyId: string;
+  s3SecretAccessKey: string;
+  s3HasSecret: boolean;
+  s3SessionToken: string;
+  s3HasSessionToken: boolean;
+  s3ForcePathStyle: string;
+  s3ChunkSize: string;
+  s3StorageClass: string;
+  s3Sse: string;
+  s3Insecure: boolean;
+}
+
+export function createDefaultDriverAuthState(): DriverAuthState {
+  return {
+    wdUrl: '',
+    wdVendor: 'standard',
+    wdUser: '',
+    wdPass: '',
+    wdHasPass: false,
+    wdInsecure: false,
+
+    quarkTab: 'qr',
+    quarkCookie: '',
+    quarkRootFolderId: '',
+
+    ucCookie: '',
+    ucRootFolderId: '',
+
+    p123Protocol: 'open_api',
+    p123ClientId: '',
+    p123ClientSecret: '',
+    p123HasClientSecret: false,
+    p123AccessToken: '',
+    p123TokenExpiresAt: '',
+    p123WebUser: '',
+    p123WebPassword: '',
+    p123HasWebPassword: false,
+    p123RootFolderId: '',
+    p123UploadConcurrency: 3,
+    p123UseDirectLink: false,
+    p123DirectLinkKey: '',
+    p123HasDirectLinkKey: false,
+    p123DirectLinkTtl: 30,
+
+    odTab: 'auth_code',
+    odRegion: 'global',
+    odClientId: '',
+    odClientSecret: '',
+    odHasClientSecret: false,
+    odTenantId: 'common',
+    odRedirectUri: ONEDRIVE_REDIRECT_URI,
+    odDriveId: '',
+    odDriveType: '',
+    odTokenJson: '',
+    odHasToken: false,
+
+    gdTab: 'byoc',
+    gdClientId: '',
+    gdClientSecret: '',
+    gdHasClientSecret: false,
+    gdExchangedToken: '',
+    gdCallbackInput: '',
+    gdRedirectUri: GDRIVE_REDIRECT_URI,
+    gdRcloneToken: '',
+    gdHasToken: false,
+
+    sftpHost: '',
+    sftpPort: '22',
+    sftpUser: '',
+    sftpAuthMode: 'password',
+    sftpPass: '',
+    sftpHasPass: false,
+    sftpKeyPem: '',
+    sftpHasKeyPem: false,
+    sftpKeyFilePass: '',
+    sftpHasKeyFilePass: false,
+    sftpHostKeys: '',
+
+    smbHost: '',
+    smbPort: '445',
+    smbUser: '',
+    smbPass: '',
+    smbHasPass: false,
+    smbDomain: 'WORKGROUP',
+    smbSpn: '',
+    smbHideSpecialShare: true,
+    smbCaseInsensitive: true,
+
+    s3Provider: 'AWS',
+    s3Endpoint: '',
+    s3Region: 'us-east-1',
+    s3Bucket: '',
+    s3AccessKeyId: '',
+    s3SecretAccessKey: '',
+    s3HasSecret: false,
+    s3SessionToken: '',
+    s3HasSessionToken: false,
+    s3ForcePathStyle: '',
+    s3ChunkSize: '8M',
+    s3StorageClass: '',
+    s3Sse: '',
+    s3Insecure: false,
+  };
+}
+
+export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState {
+  const cfg = rm.config ?? {};
+  const base = createDefaultDriverAuthState();
+  const sftpHasPass = Boolean(cfg.pass);
+  const sftpHasKey = Boolean(cfg.key_pem);
+  const odFlow =
+    cfg.auth_flow === 'device_code' || cfg.auth_flow === 'rclone_token'
+      ? cfg.auth_flow
+      : 'auth_code';
+  const gdMode = cfg.auth_mode === 'rclone_token' ? 'token' : 'byoc';
+
+  return {
+    ...base,
+    wdUrl: cfg.url || '',
+    wdVendor: cfg.vendor || 'standard',
+    wdUser: cfg.user || '',
+    wdPass: '',
+    wdHasPass: Boolean(cfg.pass),
+    wdInsecure: cfg.insecure_skip_verify === 'true',
+
+    quarkTab: 'qr',
+    quarkCookie: '',
+    quarkRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
+
+    ucCookie: '',
+    ucRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
+
+    p123Protocol: cfg.protocol === 'web' ? 'web' : 'open_api',
+    p123ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
+    p123ClientSecret: '',
+    p123HasClientSecret: Boolean(cfg.client_secret),
+    p123AccessToken: '',
+    p123TokenExpiresAt: cfg.token_expires_at || '',
+    p123WebUser: isMaskedPlaceholder(cfg.web_user) ? '' : (cfg.web_user ?? ''),
+    p123WebPassword: '',
+    p123HasWebPassword: Boolean(cfg.web_password),
+    p123RootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
+    p123UploadConcurrency: Math.min(8, Math.max(1, Number(cfg.upload_concurrency) || 3)),
+    p123UseDirectLink: cfg.use_direct_link === 'true',
+    p123DirectLinkKey: '',
+    p123HasDirectLinkKey: Boolean(cfg.direct_link_key),
+    p123DirectLinkTtl: Math.max(1, Number(cfg.direct_link_ttl) || 30),
+
+    odTab: odFlow,
+    odRegion: cfg.region === 'cn' ? 'cn' : 'global',
+    odClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
+    odClientSecret: '',
+    odHasClientSecret: Boolean(cfg.client_secret),
+    odTenantId: cfg.tenant_id || 'common',
+    odRedirectUri: cfg.redirect_uri || ONEDRIVE_REDIRECT_URI,
+    odDriveId: isMaskedPlaceholder(cfg.drive_id) ? '' : (cfg.drive_id ?? ''),
+    odDriveType: cfg.drive_type || '',
+    odTokenJson: '',
+    odHasToken: Boolean(cfg.token),
+
+    gdTab: gdMode,
+    gdClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
+    gdClientSecret: '',
+    gdHasClientSecret: Boolean(cfg.client_secret),
+    gdExchangedToken: '',
+    gdCallbackInput: '',
+    gdRedirectUri: cfg.redirect_uri || GDRIVE_REDIRECT_URI,
+    gdRcloneToken: '',
+    gdHasToken: Boolean(cfg.token),
+
+    sftpHost: cfg.host || '',
+    sftpPort: cfg.port || '22',
+    sftpUser: isMaskedPlaceholder(cfg.user) ? '' : (cfg.user ?? ''),
+    sftpAuthMode: sftpHasPass && sftpHasKey ? 'both' : sftpHasKey ? 'key' : 'password',
+    sftpPass: '',
+    sftpHasPass,
+    sftpKeyPem: '',
+    sftpHasKeyPem: sftpHasKey,
+    sftpKeyFilePass: '',
+    sftpHasKeyFilePass: Boolean(cfg.key_file_pass),
+    sftpHostKeys: isMaskedPlaceholder(cfg.host_keys) ? '' : (cfg.host_keys ?? ''),
+
+    smbHost: cfg.host || '',
+    smbPort: cfg.port || '445',
+    smbUser: isMaskedPlaceholder(cfg.user) ? '' : (cfg.user ?? ''),
+    smbPass: '',
+    smbHasPass: Boolean(cfg.pass),
+    smbDomain: cfg.domain || 'WORKGROUP',
+    smbSpn: isMaskedPlaceholder(cfg.spn) ? '' : (cfg.spn ?? ''),
+    smbHideSpecialShare: cfg.hide_special_share !== 'false',
+    smbCaseInsensitive: cfg.case_insensitive !== 'false',
+
+    s3Provider: cfg.provider || 'AWS',
+    s3Endpoint: cfg.endpoint || '',
+    s3Region: cfg.region || 'us-east-1',
+    s3Bucket: cfg.bucket || '',
+    s3AccessKeyId: isMaskedPlaceholder(cfg.access_key_id) ? '' : (cfg.access_key_id ?? ''),
+    s3SecretAccessKey: '',
+    s3HasSecret: Boolean(cfg.secret_access_key),
+    s3SessionToken: '',
+    s3HasSessionToken: Boolean(cfg.session_token),
+    s3ForcePathStyle:
+      cfg.force_path_style === 'true' || cfg.force_path_style === 'false' ? cfg.force_path_style : '',
+    s3ChunkSize: cfg.chunk_size || '8M',
+    s3StorageClass: cfg.storage_class || '',
+    s3Sse: cfg.server_side_encryption || '',
+    s3Insecure: cfg.insecure_skip_verify === 'true',
+  };
+}
+
+export function validateAndBuildDriverConfig(params: {
+  driver: DriverKey;
+  mode: 'create' | 'edit';
+  state: DriverAuthState;
+  existingConfig?: Record<string, string>;
+}): { config: Record<string, string> } | { error: string } {
+  const { driver, mode, state, existingConfig } = params;
+  const isEdit = mode === 'edit';
+  const config: Record<string, string> = {};
+
+  if (driver === 'webdav') {
+    if (!state.wdUrl.trim()) {
+      return { error: '请填写 WebDAV 服务地址 (URL)' };
+    }
+    config.url = state.wdUrl.trim();
+    config.vendor = state.wdVendor || 'standard';
+    if (isEdit || state.wdUser.trim()) {
+      config.user = state.wdUser.trim();
+    }
+    if (state.wdPass) {
+      config.pass = state.wdPass;
+    }
+    config.insecure_skip_verify = state.wdInsecure ? 'true' : 'false';
+  } else if (driver === 'quark') {
+    if (!isEdit && !state.quarkCookie.trim()) {
+      return { error: '请先使用夸克 App 扫码登录，或粘贴夸克网盘浏览器 Cookie' };
+    }
+    if (state.quarkCookie.trim()) {
+      config.cookie = state.quarkCookie.trim();
+    }
+    const nextRoot = state.quarkRootFolderId.trim();
+    if (nextRoot) {
+      config.root_folder_id = nextRoot;
+    } else if (isEdit && existingConfig?.root_folder_id) {
+      config.root_folder_id = '0';
+    }
+  } else if (driver === 'uc') {
+    if (!isEdit && !state.ucCookie.trim()) {
+      return { error: '请粘贴 UC 网盘浏览器 Cookie' };
+    }
+    if (state.ucCookie.trim()) {
+      config.cookie = state.ucCookie.trim();
+    }
+    const nextRoot = state.ucRootFolderId.trim();
+    if (nextRoot) {
+      config.root_folder_id = nextRoot;
+    } else if (isEdit && existingConfig?.root_folder_id) {
+      config.root_folder_id = '0';
+    }
+  } else if (driver === 'pan123') {
+    const trimmedRoot = state.p123RootFolderId.trim();
+    if (trimmedRoot && !/^\d+$/.test(trimmedRoot)) {
+      return { error: '123 云盘根目录 ID 必须为非负数字（默认 0）' };
+    }
+    config.protocol = state.p123Protocol;
+    if (state.p123Protocol === 'open_api') {
+      if (
+        !isEdit &&
+        !(state.p123ClientId.trim() && state.p123ClientSecret.trim()) &&
+        !state.p123AccessToken.trim()
+      ) {
+        return { error: '请填写 123 云盘开放平台 Client ID 与 Client Secret，或直接填写 Access Token' };
+      }
+      if (state.p123ClientId.trim()) config.client_id = state.p123ClientId.trim();
+      if (state.p123ClientSecret.trim()) config.client_secret = state.p123ClientSecret.trim();
+      if (state.p123AccessToken.trim()) {
+        config.access_token = state.p123AccessToken.trim();
+        if (state.p123TokenExpiresAt.trim()) config.token_expires_at = state.p123TokenExpiresAt.trim();
+      }
+      config.use_direct_link = state.p123UseDirectLink ? 'true' : 'false';
+      if (state.p123UseDirectLink) {
+        if (state.p123DirectLinkKey.trim()) config.direct_link_key = state.p123DirectLinkKey.trim();
+        config.direct_link_ttl = String(Math.max(1, Math.round(state.p123DirectLinkTtl || 30)));
+      }
+    } else {
+      if (
+        !isEdit &&
+        !(state.p123WebUser.trim() && state.p123WebPassword) &&
+        !state.p123AccessToken.trim()
+      ) {
+        return { error: '请填写 123 云盘手机号/邮箱与登录密码，或直接填写 Web Access Token' };
+      }
+      if (state.p123WebUser.trim()) config.web_user = state.p123WebUser.trim();
+      if (state.p123WebPassword) config.web_password = state.p123WebPassword;
+      if (state.p123AccessToken.trim()) {
+        config.access_token = state.p123AccessToken.trim();
+        if (state.p123TokenExpiresAt.trim()) config.token_expires_at = state.p123TokenExpiresAt.trim();
+      }
+    }
+    if (trimmedRoot) {
+      config.root_folder_id = trimmedRoot;
+    } else if (isEdit && existingConfig?.root_folder_id) {
+      config.root_folder_id = '0';
+    }
+    config.upload_concurrency = String(
+      Math.min(8, Math.max(1, Math.round(state.p123UploadConcurrency || 3))),
+    );
+  } else if (driver === 'onedrive') {
+    config.region = state.odRegion;
+    if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
+    if (state.odTab !== 'device_code' && state.odClientSecret.trim()) {
+      config.client_secret = state.odClientSecret.trim();
+    }
+    if (state.odTenantId.trim()) config.tenant_id = state.odTenantId.trim();
+    if (state.odDriveId.trim()) config.drive_id = state.odDriveId.trim();
+    if (state.odDriveType.trim()) config.drive_type = state.odDriveType.trim();
+
+    if (state.odTokenJson.trim()) {
+      const normalizedToken = extractTokenJsonString(state.odTokenJson);
+      if (!normalizedToken) {
+        return { error: 'OneDrive Token JSON 格式不正确，请检查粘贴内容' };
+      }
+      config.token = normalizedToken;
+      config.auth_flow = state.odTab;
+      if (state.odTab === 'auth_code') {
+        config.redirect_uri = state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI;
+      }
+    } else if (!isEdit) {
+      return { error: '请先完成 OneDrive 授权换取 Token，或手动粘贴 Token JSON' };
+    }
+  } else if (driver === 'gdrive') {
+    if (state.gdTab === 'byoc') {
+      if (!isEdit && (!state.gdClientId.trim() || !state.gdClientSecret.trim())) {
+        return { error: '请填写 Google Cloud Desktop App 的 Client ID 和 Client Secret' };
+      }
+      if (state.gdClientId.trim()) config.client_id = state.gdClientId.trim();
+      if (state.gdClientSecret.trim()) config.client_secret = state.gdClientSecret.trim();
+      if (!isEdit || state.gdExchangedToken.trim() || state.gdCallbackInput.trim()) {
+        config.auth_mode = 'byoc_desktop';
+        config.redirect_uri = state.gdRedirectUri.trim() || GDRIVE_REDIRECT_URI;
+      }
+      if (state.gdExchangedToken.trim()) {
+        const normalized = extractTokenJsonString(state.gdExchangedToken);
+        if (!normalized) {
+          return { error: 'Google Drive Token JSON 格式不合法' };
+        }
+        config.token = normalized;
+      } else if (state.gdCallbackInput.trim()) {
+        config.callback_url = state.gdCallbackInput.trim();
+        const parsedCode = extractOAuthCode(state.gdCallbackInput);
+        if (parsedCode) {
+          config.auth_code = parsedCode;
+        }
+      }
+    } else {
+      if (state.gdClientId.trim()) config.client_id = state.gdClientId.trim();
+      if (state.gdClientSecret.trim()) config.client_secret = state.gdClientSecret.trim();
+      if (state.gdRcloneToken.trim()) {
+        const normalized = extractTokenJsonString(state.gdRcloneToken);
+        if (!normalized) {
+          return { error: '粘贴的 rclone Token 不是合法 JSON，请完整复制花括号内容' };
+        }
+        config.auth_mode = 'rclone_token';
+        config.token = normalized;
+      } else if (!isEdit) {
+        return { error: '请粘贴 rclone authorize "drive" 输出的 Token JSON' };
+      }
+    }
+  } else if (driver === 'sftp') {
+    const host = state.sftpHost.trim();
+    const port = state.sftpPort.trim() || '22';
+    const user = state.sftpUser.trim();
+    if (!host) return { error: '请填写 SFTP 主机地址' };
+    if (!isValidPortString(port)) return { error: 'SFTP 端口必须为 1~65535 之间的整数' };
+    if (!user) return { error: '请填写 SFTP 用户名' };
+    if (!isEdit) {
+      if (state.sftpAuthMode === 'password' && !state.sftpPass) {
+        return { error: '请填写 SSH 登录密码' };
+      }
+      if (state.sftpAuthMode === 'key' && !state.sftpKeyPem.trim()) {
+        return { error: '请粘贴 PEM 格式私钥' };
+      }
+      if (state.sftpAuthMode === 'both' && !state.sftpPass && !state.sftpKeyPem.trim()) {
+        return { error: '请至少填写 SSH 密码或 PEM 私钥之一' };
+      }
+    }
+    config.host = host;
+    config.port = port;
+    config.user = user;
+    const usePass = state.sftpAuthMode === 'password' || state.sftpAuthMode === 'both';
+    const useKey = state.sftpAuthMode === 'key' || state.sftpAuthMode === 'both';
+    if (usePass && state.sftpPass) config.pass = state.sftpPass;
+    if (useKey && state.sftpKeyPem.trim()) config.key_pem = state.sftpKeyPem.trim();
+    if (useKey && state.sftpKeyFilePass) config.key_file_pass = state.sftpKeyFilePass;
+    if (isEdit || state.sftpHostKeys.trim()) {
+      config.host_keys = state.sftpHostKeys.trim();
+    }
+  } else if (driver === 'smb') {
+    const host = state.smbHost.trim();
+    const port = state.smbPort.trim() || '445';
+    if (!host) return { error: '请填写 SMB 服务器地址 / IP' };
+    if (!isValidPortString(port)) return { error: 'SMB 端口必须为 1~65535 之间的整数' };
+    config.host = host;
+    config.port = port;
+    if (isEdit || state.smbUser.trim()) config.user = state.smbUser.trim();
+    if (state.smbPass) config.pass = state.smbPass;
+    config.domain = state.smbDomain.trim() || 'WORKGROUP';
+    if (isEdit || state.smbSpn.trim()) config.spn = state.smbSpn.trim();
+    config.hide_special_share = state.smbHideSpecialShare ? 'true' : 'false';
+    config.case_insensitive = state.smbCaseInsensitive ? 'true' : 'false';
+  } else if (driver === 's3') {
+    const endpoint = state.s3Endpoint.trim();
+    const region = state.s3Region.trim() || (state.s3Provider === 'Cloudflare' ? 'auto' : 'us-east-1');
+    const bucket = state.s3Bucket.trim();
+    const accessKeyId = state.s3AccessKeyId.trim();
+    if (state.s3Provider !== 'AWS' && !endpoint) {
+      return { error: '非 AWS S3 厂商请填写 Endpoint URL' };
+    }
+    if (!bucket) return { error: '请填写 S3 存储桶名称 (Bucket)' };
+    if (!accessKeyId) return { error: '请填写 Access Key ID' };
+    if (!isEdit && !state.s3SecretAccessKey) {
+      return { error: '请填写 Secret Access Key' };
+    }
+    config.provider = state.s3Provider || 'AWS';
+    if (isEdit || endpoint) config.endpoint = endpoint;
+    config.region = region;
+    config.bucket = bucket;
+    config.access_key_id = accessKeyId;
+    if (state.s3SecretAccessKey) config.secret_access_key = state.s3SecretAccessKey;
+    if (state.s3SessionToken.trim()) config.session_token = state.s3SessionToken.trim();
+    if (isEdit || state.s3ForcePathStyle) config.force_path_style = state.s3ForcePathStyle;
+    config.chunk_size = state.s3ChunkSize.trim() || '8M';
+    if (isEdit || state.s3StorageClass.trim()) config.storage_class = state.s3StorageClass.trim();
+    if (isEdit || state.s3Sse.trim()) config.server_side_encryption = state.s3Sse.trim();
+    config.insecure_skip_verify = state.s3Insecure ? 'true' : 'false';
+  }
+
+  return { config };
+}
+
+/* =====================================================================
+   Shared Driver Auth Panel (All 9 Drivers — Wizard Step 1 & Reauth Modal)
+   ===================================================================== */
+
+interface OneDriveDriveMeta {
+  drive_name?: string;
+  owner_name?: string;
+  used_bytes?: number;
+  total_bytes?: number;
+}
+
+export interface DriverAuthPanelProps {
+  driver: DriverKey;
+  mode: 'create' | 'edit';
+  active: boolean;
+  state: DriverAuthState;
+  proxyUrl: string;
+  onChange: (patch: Partial<DriverAuthState>) => void;
+  onSuggestedName?: (name: string) => void;
+  onVerifiedSummary?: (summary: string) => void;
+}
+
+export function DriverAuthPanel({
+  driver,
+  mode,
+  active,
+  state,
+  proxyUrl,
+  onChange,
+  onSuggestedName,
+  onVerifiedSummary,
+}: DriverAuthPanelProps) {
+  const isEdit = mode === 'edit';
+
+  // Transient verification & OAuth session states
+  const [quarkVerifying, setQuarkVerifying] = useState(false);
+  const [quarkVerifyResult, setQuarkVerifyResult] = useState<QuarkVerifyResult | null>(null);
+
+  const [ucVerifying, setUcVerifying] = useState(false);
+  const [ucVerifyResult, setUcVerifyResult] = useState<QuarkVerifyResult | null>(null);
+
+  const [p123Verifying, setP123Verifying] = useState(false);
+  const [p123VerifyResult, setP123VerifyResult] = useState<Pan123VerifyResult | null>(null);
+
+  // OneDrive OAuth & Device Code transient state
+  const [odAuthStarting, setOdAuthStarting] = useState(false);
+  const [odAuthSession, setOdAuthSession] = useState<OneDriveAuthStartResult | null>(null);
+  const [odCallbackInput, setOdCallbackInput] = useState('');
+  const [odExchanging, setOdExchanging] = useState(false);
+  const [odTokenExpiry, setOdTokenExpiry] = useState('');
+  const [odDriveMeta, setOdDriveMeta] = useState<OneDriveDriveMeta | null>(null);
+  const [odSession, setOdSession] = useState<OneDriveDeviceStartResult | null>(null);
+  const [odStarting, setOdStarting] = useState(false);
+  const [odPollStatus, setOdPollStatus] = useState<OneDriveDevicePollResult['status'] | null>(null);
+  const [odPollMessage, setOdPollMessage] = useState('');
+  const [odPollIntervalSec, setOdPollIntervalSec] = useState(5);
+  const [odRemainingSec, setOdRemainingSec] = useState(0);
+  const [odAuthorized, setOdAuthorized] = useState(false);
+  const odPollInFlightRef = useRef(false);
+
+  // GDrive OAuth transient state
+  const [gdAuthStarting, setGdAuthStarting] = useState(false);
+  const [gdSession, setGdSession] = useState<GDriveAuthStartResult | null>(null);
+  const [gdExchanging, setGdExchanging] = useState(false);
+  const [gdTokenExpiry, setGdTokenExpiry] = useState('');
+
+  // SFTP hostkey transient state
+  const [sftpHostKeyLoading, setSftpHostKeyLoading] = useState(false);
+  const [sftpHostKeyInfo, setSftpHostKeyInfo] = useState<SFTPHostKeyResult | null>(null);
+
+  // S3 verify transient state
+  const [s3Verifying, setS3Verifying] = useState(false);
+  const [s3VerifyResult, setS3VerifyResult] = useState<S3VerifyResult | null>(null);
+
+  const onChangeRef = useRef(onChange);
+  const onSuggestedNameRef = useRef(onSuggestedName);
+  const onVerifiedSummaryRef = useRef(onVerifiedSummary);
+  onChangeRef.current = onChange;
+  onSuggestedNameRef.current = onSuggestedName;
+  onVerifiedSummaryRef.current = onVerifiedSummary;
+
+  const resetOneDriveTransient = useCallback(() => {
+    setOdAuthSession(null);
+    setOdCallbackInput('');
+    setOdTokenExpiry('');
+    setOdSession(null);
+    setOdPollStatus(null);
+    setOdPollMessage('');
+    setOdPollIntervalSec(5);
+    setOdRemainingSec(0);
+    setOdAuthorized(false);
+    setOdDriveMeta(null);
+    odPollInFlightRef.current = false;
+  }, []);
+
+  const resetGDriveTransient = useCallback(() => {
+    setGdSession(null);
+    setGdTokenExpiry('');
+  }, []);
+
+  // Reset transient states when deactivated or switching drivers
+  useEffect(() => {
+    if (!active) {
+      resetOneDriveTransient();
+      resetGDriveTransient();
+      setQuarkVerifyResult(null);
+      setUcVerifyResult(null);
+      setP123VerifyResult(null);
+      setSftpHostKeyInfo(null);
+      setS3VerifyResult(null);
+    }
+  }, [active, resetOneDriveTransient, resetGDriveTransient]);
+
+  useEffect(() => {
+    resetOneDriveTransient();
+    resetGDriveTransient();
+    setQuarkVerifyResult(null);
+    setUcVerifyResult(null);
+    setP123VerifyResult(null);
+    setSftpHostKeyInfo(null);
+    setS3VerifyResult(null);
+  }, [driver, resetOneDriveTransient, resetGDriveTransient]);
+
+  const quarkQr = useQuarkQRSession({
+    active: active && driver === 'quark' && state.quarkTab === 'qr',
+    getProxyUrl: () => proxyUrl,
+    onConfirmed: (cookie, nickname) => {
+      if (cookie.trim()) {
+        onChangeRef.current({ quarkCookie: cookie.trim() });
+        setQuarkVerifyResult(null);
+      }
+      const trimmedNick = nickname?.trim() || '';
+      if (trimmedNick) {
+        onSuggestedNameRef.current?.(`夸克网盘 - ${trimmedNick}`);
+        onVerifiedSummaryRef.current?.(trimmedNick);
+        notify.success(`夸克扫码登录成功：${trimmedNick}，Cookie 已自动填入`);
+      } else {
+        onVerifiedSummaryRef.current?.('夸克扫码已确认');
+        notify.success('夸克扫码登录成功，Cookie 已自动填入');
+      }
+    },
+  });
+
+  // OneDrive & Google Drive OAuth web callback postMessage listener
+  useEffect(() => {
+    if (!active || (driver !== 'onedrive' && driver !== 'gdrive')) return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object') return;
+
+      if (driver === 'onedrive') {
+        if (data.type === 'fn-cloudsync:onedrive-token' && typeof data.token_json === 'string') {
+          const patch: Partial<DriverAuthState> = { odTokenJson: data.token_json };
+          if (typeof data.drive_id === 'string' && data.drive_id) patch.odDriveId = data.drive_id;
+          if (typeof data.drive_type === 'string' && data.drive_type) {
+            patch.odDriveType = data.drive_type;
+          }
+          onChangeRef.current(patch);
+          setOdAuthorized(true);
+          if (typeof data.expiry === 'string') setOdTokenExpiry(data.expiry);
+          const owner = typeof data.owner_name === 'string' ? data.owner_name : undefined;
+          const driveName = typeof data.drive_name === 'string' ? data.drive_name : undefined;
+          setOdDriveMeta({
+            drive_name: driveName,
+            owner_name: owner,
+            used_bytes: typeof data.used_bytes === 'number' ? data.used_bytes : undefined,
+            total_bytes: typeof data.total_bytes === 'number' ? data.total_bytes : undefined,
+          });
+          if (owner || driveName) {
+            onVerifiedSummaryRef.current?.(owner || driveName || 'OneDrive 已授权');
+          }
+          notify.success('OneDrive 授权回调成功，Token 已自动填入');
+        } else if (data.type === 'fn-cloudsync:onedrive-error' && typeof data.error === 'string') {
+          notify.error(`OneDrive 授权失败：${data.error}`);
+        }
+      } else if (driver === 'gdrive') {
+        if (data.type === 'fn-cloudsync:gdrive-token' && typeof data.token_json === 'string') {
+          onChangeRef.current({ gdExchangedToken: data.token_json });
+          onVerifiedSummaryRef.current?.('Google Drive 已授权');
+          notify.success('Google Drive 授权回调成功，Token 已自动填入');
+        } else if (data.type === 'fn-cloudsync:gdrive-error' && typeof data.error === 'string') {
+          notify.error(`Google Drive 授权失败：${data.error}`);
+        }
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [active, driver]);
+
+  // OneDrive Device Code polling & countdown
+  const isOdPolling = Boolean(
+    active &&
+      driver === 'onedrive' &&
+      state.odTab === 'device_code' &&
+      odSession &&
+      (odPollStatus === 'pending' || odPollStatus === 'slow_down'),
+  );
+
+  useEffect(() => {
+    if (!isOdPolling) return;
+    const timer = window.setInterval(() => {
+      setOdRemainingSec((prev) => {
+        if (prev <= 1) {
+          setOdPollStatus('expired');
+          setOdPollMessage('设备码已超时过期，请点击「重新获取设备码」');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isOdPolling]);
+
+  useEffect(() => {
+    if (!isOdPolling || !odSession) return;
+    const sessionId = odSession.session_id;
+    const intervalMs = Math.max(2000, odPollIntervalSec * 1000);
+    let disposed = false;
+
+    const pollOnce = async () => {
+      if (disposed || odPollInFlightRef.current) return;
+      odPollInFlightRef.current = true;
+      try {
+        const res = await api.pollOneDriveDevice(sessionId);
+        if (disposed) return;
+        if (res.status === 'authorized') {
+          setOdPollStatus('authorized');
+          setOdAuthorized(true);
+          setOdPollMessage(res.message || 'OneDrive 授权完成，Token 已自动填入');
+          const patch: Partial<DriverAuthState> = {};
+          if (res.token_json) patch.odTokenJson = res.token_json;
+          if (res.drive_id) patch.odDriveId = res.drive_id;
+          if (res.drive_type) patch.odDriveType = res.drive_type;
+          onChangeRef.current(patch);
+          if (res.expiry) setOdTokenExpiry(res.expiry);
+          if (res.drive_name || res.owner_name || (res.total_bytes ?? 0) > 0) {
+            setOdDriveMeta({
+              drive_name: res.drive_name,
+              owner_name: res.owner_name,
+              used_bytes: res.used_bytes,
+              total_bytes: res.total_bytes,
+            });
+          }
+          onVerifiedSummaryRef.current?.(res.owner_name || res.drive_name || 'OneDrive 已授权');
+          notify.success('OneDrive 设备码授权成功');
+        } else if (res.status === 'slow_down') {
+          setOdPollStatus('slow_down');
+          setOdPollIntervalSec((prev) => Math.min(30, prev + 5));
+          setOdPollMessage(res.message || '微软服务端要求放慢轮询频率，已自动调整间隔…');
+        } else if (res.status === 'expired' || res.status === 'denied') {
+          setOdPollStatus(res.status);
+          setOdPollMessage(
+            res.message || (res.status === 'denied' ? '用户已拒绝授权申请' : '设备码已过期，请重新获取'),
+          );
+          notify.warning(res.status === 'denied' ? 'OneDrive 授权被拒绝' : 'OneDrive 设备码已过期');
+        } else {
+          setOdPollStatus('pending');
+          if (res.message) setOdPollMessage(res.message);
+        }
+      } catch (err) {
+        if (!disposed) {
+          setOdPollMessage(
+            err instanceof Error ? `轮询暂遇异常：${err.message}` : '轮询暂遇异常，稍后重试…',
+          );
+        }
+      } finally {
+        odPollInFlightRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollOnce();
+    }, intervalMs);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      odPollInFlightRef.current = false;
+    };
+  }, [isOdPolling, odSession, odPollIntervalSec]);
+
+  const parsedOdCode = useMemo(() => extractOAuthCode(odCallbackInput), [odCallbackInput]);
+  const parsedGdCode = useMemo(
+    () => extractOAuthCode(state.gdCallbackInput),
+    [state.gdCallbackInput],
+  );
+
+  const handleCopy = async (value: string, label: string) => {
+    const ok = await copyText(value);
+    if (ok) notify.success(`已复制${label}`);
+    else notify.warning('浏览器限制剪贴板写入，请手动选中复制');
+  };
+
+  const handleVerifyQuarkOrUC = async (provider: 'quark' | 'uc') => {
+    const isUC = provider === 'uc';
+    const providerName = isUC ? 'UC 网盘' : '夸克网盘';
+    const loginHost = isUC ? 'drive.uc.cn' : 'pan.quark.cn';
+    const rawCookie = (isUC ? state.ucCookie : state.quarkCookie).trim();
+    const rawRoot = (isUC ? state.ucRootFolderId : state.quarkRootFolderId).trim();
+    if (!rawCookie) {
+      notify.warning(`请先粘贴${providerName} Cookie 再执行校验`);
+      return;
+    }
+    const setVerifying = isUC ? setUcVerifying : setQuarkVerifying;
+    const setResult = isUC ? setUcVerifyResult : setQuarkVerifyResult;
+    setVerifying(true);
+    try {
+      const res = await api.verifyQuarkCookie({
+        cookie: rawCookie,
+        provider,
+        root_folder_id: rawRoot || undefined,
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      setResult(res);
+      if (res.valid) {
+        if (res.refreshed_cookie?.trim()) {
+          onChange(
+            isUC
+              ? { ucCookie: res.refreshed_cookie.trim() }
+              : { quarkCookie: res.refreshed_cookie.trim() },
+          );
+        }
+        const nick = res.nickname || (isUC ? 'UC 账号' : '夸克账号');
+        onVerifiedSummary?.(nick);
+        if (res.nickname?.trim()) {
+          onSuggestedName?.(`${providerName} - ${res.nickname.trim()}`);
+        }
+        notify.success(
+          res.refreshed_cookie?.trim()
+            ? `校验通过：${nick}（已自动应用刷新后的 Cookie）`
+            : `校验通过：${nick}`,
+        );
+      } else {
+        notify.error(`Cookie 无效或已过期，请重新登录 ${loginHost} 获取最新 Cookie`);
+      }
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : `校验${providerName} Cookie 失败`);
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleVerifyPan123 = async () => {
+    const rootFolderId = state.p123RootFolderId.trim();
+    if (rootFolderId && !/^\d+$/.test(rootFolderId)) {
+      notify.warning('123 云盘根目录 ID 必须为非负数字（默认 0）');
+      return;
+    }
+    if (state.p123Protocol === 'open_api') {
+      if (!(state.p123ClientId.trim() && state.p123ClientSecret.trim()) && !state.p123AccessToken.trim()) {
+        notify.warning(
+          isEdit
+            ? '校验新凭证需填写完整的 Client ID + Client Secret，或填写新的 Access Token'
+            : '请先填写 Client ID 与 Client Secret，或填写 Access Token 再执行校验',
+        );
+        return;
+      }
+    } else if (!(state.p123WebUser.trim() && state.p123WebPassword) && !state.p123AccessToken.trim()) {
+      notify.warning(
+        isEdit
+          ? '校验新凭证需填写完整的账号密码，或填写新的 Web Access Token'
+          : '请先填写手机号/邮箱与密码，或填写 Web Access Token 再执行校验',
+      );
+      return;
+    }
+
+    const payload: Pan123VerifyPayload = {
+      protocol: state.p123Protocol,
+      root_folder_id: rootFolderId || undefined,
+      proxy_url: proxyUrl.trim() || undefined,
+    };
+    if (state.p123Protocol === 'open_api') {
+      if (state.p123ClientId.trim()) payload.client_id = state.p123ClientId.trim();
+      if (state.p123ClientSecret.trim()) payload.client_secret = state.p123ClientSecret.trim();
+      if (state.p123AccessToken.trim()) payload.access_token = state.p123AccessToken.trim();
+      if (state.p123TokenExpiresAt.trim()) payload.token_expires_at = state.p123TokenExpiresAt.trim();
+      payload.use_direct_link = state.p123UseDirectLink;
+      if (state.p123UseDirectLink) {
+        if (state.p123DirectLinkKey.trim()) payload.direct_link_key = state.p123DirectLinkKey.trim();
+        if (state.p123DirectLinkTtl > 0) payload.direct_link_ttl = Math.round(state.p123DirectLinkTtl);
+      }
+    } else {
+      if (state.p123WebUser.trim()) payload.web_user = state.p123WebUser.trim();
+      if (state.p123WebPassword) payload.web_password = state.p123WebPassword;
+      if (state.p123AccessToken.trim()) payload.access_token = state.p123AccessToken.trim();
+      if (state.p123TokenExpiresAt.trim()) payload.token_expires_at = state.p123TokenExpiresAt.trim();
+    }
+
+    setP123Verifying(true);
+    try {
+      const res = await api.verifyPan123(payload);
+      setP123VerifyResult(res);
+      if (res.valid) {
+        const patch: Partial<DriverAuthState> = {};
+        if (res.access_token?.trim()) patch.p123AccessToken = res.access_token.trim();
+        if (res.token_expires_at?.trim()) patch.p123TokenExpiresAt = res.token_expires_at.trim();
+        if (Object.keys(patch).length > 0) onChange(patch);
+        const label = res.nickname || (res.uid ? `UID ${res.uid}` : '123 云盘账号');
+        onVerifiedSummary?.(label);
+        if (res.nickname?.trim()) onSuggestedName?.(`123 云盘 - ${res.nickname.trim()}`);
+        notify.success(
+          res.access_token ? `校验通过：${label}（已自动保存 Access Token）` : `校验通过：${label}`,
+        );
+      } else {
+        notify.error('123 云盘凭证校验未通过，请检查填写内容');
+      }
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '校验 123 云盘凭证失败');
+    } finally {
+      setP123Verifying(false);
+    }
+  };
+
+  const handleStartOneDriveDevice = async () => {
+    if (!state.odClientId.trim()) {
+      notify.warning('请先填写已启用公共客户端流的 Azure Client ID');
+      return;
+    }
+    setOdStarting(true);
+    resetOneDriveTransient();
+    try {
+      const res = await api.startOneDriveDevice({
+        region: state.odRegion,
+        tenant_id: state.odTenantId.trim() || 'common',
+        client_id: state.odClientId.trim(),
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      setOdSession(res);
+      setOdPollStatus('pending');
+      setOdPollIntervalSec(Math.max(2, res.interval || 5));
+      setOdRemainingSec(Math.max(60, res.expires_in || 900));
+      setOdPollMessage(res.message || '等待浏览器中完成登录并输入上方设备码…');
+      notify.info('已获取设备码，请在微软登录页输入设备码完成授权');
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '获取 OneDrive 设备码失败');
+    } finally {
+      setOdStarting(false);
+    }
+  };
+
+  const handleStartOneDriveAuth = async () => {
+    if (!state.odClientId.trim()) {
+      notify.warning('请先填写 Azure 应用 Client ID');
+      return;
+    }
+    setOdAuthStarting(true);
+    setOdAuthorized(false);
+    setOdTokenExpiry('');
+    setOdDriveMeta(null);
+    try {
+      const res = await api.startOneDriveAuth({
+        region: state.odRegion,
+        tenant_id: state.odTenantId.trim() || 'common',
+        client_id: state.odClientId.trim(),
+        client_secret: state.odClientSecret.trim() || undefined,
+        redirect_uri: state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI,
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      setOdAuthSession(res);
+      onChange({ odRedirectUri: res.redirect_uri });
+      notify.success('已生成微软授权链接，正在打开登录页…');
+      void openExternalUrl(res.auth_url);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '生成 OneDrive 授权链接失败');
+    } finally {
+      setOdAuthStarting(false);
+    }
+  };
+
+  const handleExchangeOneDriveCode = async () => {
+    if (!odAuthSession?.session_id) {
+      notify.warning('请先点击「生成微软授权链接」创建授权会话');
+      return;
+    }
+    if (!odCallbackInput.trim()) {
+      notify.warning('请粘贴浏览器重定向后的回调 URL 或授权码');
+      return;
+    }
+    setOdExchanging(true);
+    try {
+      const res = await api.exchangeOneDriveCode({
+        session_id: odAuthSession.session_id,
+        callback_input: odCallbackInput.trim(),
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      const patch: Partial<DriverAuthState> = { odTokenJson: res.token_json };
+      if (res.drive_id) patch.odDriveId = res.drive_id;
+      if (res.drive_type) patch.odDriveType = res.drive_type;
+      onChange(patch);
+      setOdTokenExpiry(res.expiry || '');
+      setOdAuthorized(true);
+      if (res.drive_name || res.owner_name || (res.total_bytes ?? 0) > 0) {
+        setOdDriveMeta({
+          drive_name: res.drive_name,
+          owner_name: res.owner_name,
+          used_bytes: res.used_bytes,
+          total_bytes: res.total_bytes,
+        });
+      }
+      onVerifiedSummary?.(res.owner_name || res.drive_name || 'OneDrive 已授权');
+      notify.success(
+        res.drive_id
+          ? `OneDrive Token 换取成功，已自动识别 ${res.drive_type || 'OneDrive'} 网盘`
+          : 'OneDrive Token 换取成功并已自动填充',
+      );
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '换取 OneDrive Token 失败');
+    } finally {
+      setOdExchanging(false);
+    }
+  };
+
+  const handleStartGDriveAuth = async () => {
+    if (!state.gdClientId.trim() || !state.gdClientSecret.trim()) {
+      notify.warning('请先填写 Google Cloud Desktop App 的 Client ID 和 Client Secret');
+      return;
+    }
+    setGdAuthStarting(true);
+    onChange({ gdExchangedToken: '' });
+    setGdTokenExpiry('');
+    try {
+      const res = await api.startGDriveAuth({
+        client_id: state.gdClientId.trim(),
+        client_secret: state.gdClientSecret.trim(),
+        redirect_uri: GDRIVE_REDIRECT_URI,
+      });
+      setGdSession(res);
+      onChange({ gdRedirectUri: res.redirect_uri });
+      notify.success('已生成 PKCE 授权链接，正在打开 Google 授权页…');
+      void openExternalUrl(res.auth_url);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '生成 Google 授权链接失败');
+    } finally {
+      setGdAuthStarting(false);
+    }
+  };
+
+  const handleExchangeGDriveCode = async () => {
+    if (!gdSession?.session_id) {
+      notify.warning('请先点击「生成 PKCE 授权链接」创建授权会话');
+      return;
+    }
+    if (!state.gdCallbackInput.trim()) {
+      notify.warning('请粘贴浏览器重定向后的 127.0.0.1 回调地址或授权码');
+      return;
+    }
+    setGdExchanging(true);
+    try {
+      const res = await api.exchangeGDriveCode({
+        session_id: gdSession.session_id,
+        callback_input: state.gdCallbackInput.trim(),
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      onChange({ gdExchangedToken: res.token_json });
+      setGdTokenExpiry(res.expiry || '');
+      onVerifiedSummary?.('Google Drive 已授权');
+      notify.success('Google Drive Token 换取成功并已自动填充');
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '换取 Google Drive Token 失败');
+    } finally {
+      setGdExchanging(false);
+    }
+  };
+
+  const handleFetchSFTPHostKey = async () => {
+    const host = state.sftpHost.trim();
+    const port = state.sftpPort.trim() || '22';
+    if (!host) {
+      notify.warning('请先填写 SFTP 主机地址');
+      return;
+    }
+    if (!isValidPortString(port)) {
+      notify.warning('SFTP 端口必须为 1~65535 之间的整数');
+      return;
+    }
+    setSftpHostKeyLoading(true);
+    try {
+      const res = await api.fetchSFTPHostKey({ host, port });
+      onChange({ sftpHostKeys: res.known_host_line || res.host_key });
+      setSftpHostKeyInfo(res);
+      onVerifiedSummary?.(`${host}:${port}`);
+      notify.success(`已捕获主机公钥（${res.key_type} · ${res.fingerprint_sha256}）`);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '获取 SFTP 主机公钥失败');
+    } finally {
+      setSftpHostKeyLoading(false);
+    }
+  };
+
+  const handleVerifyS3 = async () => {
+    const endpoint = state.s3Endpoint.trim();
+    const bucket = state.s3Bucket.trim();
+    const accessKeyId = state.s3AccessKeyId.trim();
+    if (state.s3Provider !== 'AWS' && !endpoint) {
+      notify.warning('非 AWS S3 厂商请先填写 Endpoint URL');
+      return;
+    }
+    if (!bucket) {
+      notify.warning('请先填写存储桶名称 (Bucket)');
+      return;
+    }
+    if (!accessKeyId) {
+      notify.warning('请先填写 Access Key ID');
+      return;
+    }
+    if (!state.s3SecretAccessKey) {
+      notify.warning(
+        isEdit
+          ? '验证新存储桶连通性需填写 Secret Access Key（或保存后使用「测试连通性」）'
+          : '请先填写 Secret Access Key',
+      );
+      return;
+    }
+
+    const payload: S3VerifyPayload = {
+      provider: state.s3Provider || undefined,
+      endpoint: endpoint || undefined,
+      region: state.s3Region.trim() || undefined,
+      bucket,
+      access_key_id: accessKeyId,
+      secret_access_key: state.s3SecretAccessKey,
+      session_token: state.s3SessionToken.trim() || undefined,
+      force_path_style: state.s3ForcePathStyle || undefined,
+      insecure_skip_verify: state.s3Insecure,
+      proxy_url: proxyUrl.trim() || undefined,
+    };
+
+    setS3Verifying(true);
+    try {
+      const res = await api.verifyS3(payload);
+      setS3VerifyResult(res);
+      if (res.valid) {
+        onVerifiedSummary?.(`${state.s3Provider} / ${res.bucket}`);
+        notify.success(`存储桶连通正常：${res.bucket}${res.region ? ` (${res.region})` : ''}`);
+      } else {
+        notify.error('S3 存储桶连通性验证失败，请检查 Endpoint、Bucket 与密钥权限');
+      }
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '验证 S3 存储桶连通性失败');
+    } finally {
+      setS3Verifying(false);
+    }
+  };
+
+  const renderQuarkVerifyCard = (res: QuarkVerifyResult | null, provider: 'quark' | 'uc') => {
+    if (!res || !res.valid) return null;
+    const isUC = provider === 'uc';
+    const percent =
+      res.total_capacity > 0 ? Math.min(100, Math.round((res.use_capacity / res.total_capacity) * 100)) : 0;
+    return (
+      <Card
+        style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+        bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}
+      >
+        <div style={FIELD_HEADER_STYLE}>
+          <Space spacing={6}>
+            <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+            <Text strong>{res.nickname || (isUC ? 'UC 账号' : '夸克账号')}</Text>
+            {res.member_type && (
+              <Tag size="small" color="grey" type="light">
+                {res.member_type}
+              </Tag>
+            )}
+          </Space>
+          <Text type="secondary" size="small" style={{ fontFamily: MONO_FONT }}>
+            {formatBytes(res.use_capacity)} / {formatBytes(res.total_capacity)} ({percent}%)
+          </Text>
+        </div>
+        <Progress
+          percent={percent}
+          size="small"
+          stroke={percent > 90 ? 'var(--semi-color-danger)' : 'var(--semi-color-primary)'}
+          aria-label={isUC ? 'UC 网盘容量使用率' : '夸克网盘容量使用率'}
+        />
+        {res.refreshed_cookie && (
+          <Text type="secondary" size="small">
+            已自动同步服务端下发的新 Cookie（__puus）
+          </Text>
+        )}
+      </Card>
+    );
+  };
+
+  const renderPan123VerifyCard = (res: Pan123VerifyResult | null) => {
+    if (!res || !res.valid) return null;
+    const percent =
+      res.total_bytes > 0 ? Math.min(100, Math.round((res.used_bytes / res.total_bytes) * 100)) : 0;
+    return (
+      <Card
+        style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+        bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}
+      >
+        <div style={FIELD_HEADER_STYLE}>
+          <Space spacing={6}>
+            <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+            <Text strong>{res.nickname || '123 云盘账号'}</Text>
+            {res.uid > 0 && (
+              <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                UID: {res.uid}
+              </Tag>
+            )}
+          </Space>
+          <Text type="secondary" size="small" style={{ fontFamily: MONO_FONT }}>
+            {formatBytes(res.used_bytes)} / {formatBytes(res.total_bytes)} ({percent}%)
+          </Text>
+        </div>
+        <Progress
+          percent={percent}
+          size="small"
+          stroke={percent > 90 ? 'var(--semi-color-danger)' : 'var(--semi-color-primary)'}
+          aria-label="123 云盘容量使用率"
+        />
+        <div style={FIELD_HEADER_STYLE}>
+          <Text type="tertiary" size="small" style={{ fontFamily: MONO_FONT }}>
+            剩余空间：{formatBytes(res.free_bytes)}
+          </Text>
+          {res.access_token && (
+            <Text type="secondary" size="small">
+              已同步 Access Token{res.token_expires_at ? `（至 ${res.token_expires_at}）` : ''}
+            </Text>
+          )}
+        </div>
+      </Card>
+    );
+  };
+
+  if (driver === 'webdav') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>WebDAV 服务地址 (URL) *</label>
+            <Input
+              value={state.wdUrl}
+              onChange={(val) => onChange({ wdUrl: val })}
+              placeholder="https://dav.example.com/remote.php/dav/files/user"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>服务端类型 (Vendor)</label>
+            <Select
+              style={{ width: '100%' }}
+              value={state.wdVendor}
+              onChange={(val) => onChange({ wdVendor: String(val ?? 'standard') })}
+              optionList={[
+                { value: 'standard', label: '标准 WebDAV (Standard)' },
+                { value: 'nextcloud', label: 'Nextcloud (支持 Mtime 与校验和)' },
+                { value: 'owncloud', label: 'OwnCloud' },
+                { value: 'openlist', label: 'OpenList / AList' },
+              ]}
+            />
+          </div>
+        </div>
+
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>用户名</label>
+            <Input
+              value={state.wdUser}
+              onChange={(val) => onChange({ wdUser: val })}
+              placeholder="WebDAV 登录账号"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <div style={FIELD_HEADER_STYLE}>
+              <label style={LABEL_STYLE}>
+                密码 / 应用专用密码{isEdit ? '（留空不变）' : ''}
+              </label>
+              {isEdit && state.wdHasPass && (
+                <Tag size="small" color="grey" type="light">
+                  已配置密码
+                </Tag>
+              )}
+            </div>
+            <Input
+              mode="password"
+              value={state.wdPass}
+              onChange={(val) => onChange({ wdPass: val })}
+              placeholder={isEdit ? '留空保留原已加密密码' : '将加密保存'}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <Switch
+            checked={state.wdInsecure}
+            onChange={(checked) => onChange({ wdInsecure: checked })}
+            size="small"
+          />
+          <Text size="small">允许自签名 HTTPS 证书（仅建议局域网内 OpenList / Nextcloud 开启）</Text>
+        </div>
+      </div>
+    );
+  }
+
+  if (driver === 'quark') {
+    return (
+      <div style={SECTION_STYLE}>
+        <Tabs
+          activeKey={state.quarkTab}
+          onChange={(k) => {
+            const nextTab = k as 'qr' | 'cookie';
+            if (nextTab !== 'qr') {
+              quarkQr.cancelIfWaiting();
+            }
+            onChange({ quarkTab: nextTab });
+          }}
+          type="line"
+        >
+          <TabPane tab={isEdit ? '扫码续期（推荐）' : '扫码登录（推荐）'} itemKey="qr">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                <div style={FIELD_HEADER_STYLE}>
+                  <Space spacing={6}>
+                    <IconQrCode style={{ color: 'var(--semi-color-primary)' }} />
+                    <Text strong>夸克 App 扫码登录</Text>
+                    {!isEdit && (
+                      <Tag size="small" color="grey" type="light">
+                        默认限频 2.0 QPS
+                      </Tag>
+                    )}
+                  </Space>
+                  <Space spacing={6}>
+                    {quarkQr.status === 'confirmed' && (
+                      <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                        已获取 Cookie
+                      </Tag>
+                    )}
+                    <Button
+                      size="small"
+                      type={
+                        quarkQr.status === 'idle' ||
+                        quarkQr.status === 'expired' ||
+                        quarkQr.status === 'error'
+                          ? 'primary'
+                          : 'tertiary'
+                      }
+                      theme={
+                        quarkQr.status === 'idle' ||
+                        quarkQr.status === 'expired' ||
+                        quarkQr.status === 'error'
+                          ? 'solid'
+                          : 'light'
+                      }
+                      icon={
+                        quarkQr.session || quarkQr.status === 'expired' || quarkQr.status === 'error' ? (
+                          <IconRefresh />
+                        ) : (
+                          <IconQrCode />
+                        )
+                      }
+                      loading={quarkQr.starting}
+                      onClick={() => void quarkQr.start()}
+                    >
+                      {quarkQr.status === 'idle'
+                        ? '获取登录二维码'
+                        : quarkQr.status === 'confirmed'
+                          ? '重新扫码'
+                          : '刷新二维码'}
+                    </Button>
+                  </Space>
+                </div>
+
+                {quarkQr.starting ? (
+                  <div style={{ padding: '20px 0', textAlign: 'center' }}>
+                    <Spin size="small" tip="正在获取夸克登录二维码..." />
+                  </div>
+                ) : quarkQr.status === 'confirmed' ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={FIELD_HEADER_STYLE}>
+                      <Space spacing={6}>
+                        <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+                        <Text strong>
+                          {quarkQr.nickname ? `已登录账号：${quarkQr.nickname}` : '扫码登录成功'}
+                        </Text>
+                      </Space>
+                      <Button
+                        size="small"
+                        type="primary"
+                        theme="light"
+                        icon={<IconCheckCircleStroked />}
+                        loading={quarkVerifying}
+                        disabled={!state.quarkCookie.trim()}
+                        onClick={() => void handleVerifyQuarkOrUC('quark')}
+                      >
+                        校验并查看容量
+                      </Button>
+                    </div>
+                    <Text size="small" type="secondary">
+                      {isEdit
+                        ? '新 Cookie 已自动填入，点击下方「保存更新」即可立即生效并恢复同步。'
+                        : '夸克登录态 Cookie 已自动填入，可继续下一步设置同步目录，或切至「手动 Cookie」查看详情。'}
+                    </Text>
+                  </div>
+                ) : quarkQr.session ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 16,
+                      padding: 12,
+                      borderRadius: 6,
+                      border: '1px dashed var(--semi-color-border)',
+                      backgroundColor: 'var(--semi-color-bg-1)',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div
+                      style={{
+                        position: 'relative',
+                        display: 'inline-flex',
+                        padding: 8,
+                        borderRadius: 6,
+                        backgroundColor: '#ffffff',
+                        border: '1px solid var(--semi-color-border)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <img
+                        src={quarkQr.session.qr_code_image}
+                        alt="夸克 App 扫码登录二维码"
+                        style={{
+                          display: 'block',
+                          width: 144,
+                          height: 144,
+                          objectFit: 'contain',
+                          opacity: quarkQr.status === 'expired' ? 0.25 : 1,
+                        }}
+                      />
+                      {quarkQr.status === 'expired' && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            inset: 0,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Button
+                            size="small"
+                            type="primary"
+                            theme="solid"
+                            icon={<IconRefresh />}
+                            onClick={() => void quarkQr.start()}
+                          >
+                            刷新二维码
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        flex: 1,
+                        minWidth: 200,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <Space spacing={6} wrap>
+                        {quarkQr.status === 'waiting' && (
+                          <>
+                            <Spin size="small" />
+                            <Tag size="small" color="blue" type="light">
+                              等待扫码确认
+                            </Tag>
+                            <Tag
+                              size="small"
+                              color="grey"
+                              type="light"
+                              style={{ fontFamily: MONO_FONT }}
+                            >
+                              剩余 {formatCountdown(quarkQr.remainingSec)}
+                            </Tag>
+                          </>
+                        )}
+                        {quarkQr.status === 'expired' && (
+                          <Tag size="small" color="red" type="light">
+                            二维码已过期
+                          </Tag>
+                        )}
+                      </Space>
+                      <Text size="small" strong={quarkQr.status === 'waiting'}>
+                        {quarkQr.message || '请使用夸克 App 扫描二维码并在手机上确认'}
+                      </Text>
+                      <Text size="small" type="tertiary">
+                        打开手机「夸克 App」→ 点击右上角扫一扫 → 扫描左侧二维码并在手机端点击「确认登录」。
+                      </Text>
+                    </div>
+                  </div>
+                ) : quarkQr.status === 'error' ? (
+                  <Banner
+                    fullMode={false}
+                    type="danger"
+                    bordered
+                    closeIcon={null}
+                    description={`获取二维码失败：${quarkQr.message || '请检查网络连接或代理配置后重试'}`}
+                  />
+                ) : (
+                  <Text size="small" type="secondary">
+                    {isEdit
+                      ? '点击「获取登录二维码」扫码即可快速续期；如仅修改名称或根目录，留空保存将保留原 Cookie。'
+                      : '点击「获取登录二维码」，使用手机夸克 App 扫码确认即可自动填入 Cookie，无需手动抓包。'}
+                  </Text>
+                )}
+              </Card>
+              {renderQuarkVerifyCard(quarkVerifyResult, 'quark')}
+            </div>
+          </TabPane>
+
+          <TabPane tab="手动 Cookie" itemKey="cookie">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label style={LABEL_STYLE}>
+                    {isEdit ? '更新夸克 Cookie（留空保持不变）' : '浏览器 Cookie *'}
+                  </label>
+                  <Button
+                    size="small"
+                    type="primary"
+                    theme="light"
+                    icon={<IconCheckCircleStroked />}
+                    loading={quarkVerifying}
+                    disabled={!state.quarkCookie.trim()}
+                    onClick={() => void handleVerifyQuarkOrUC('quark')}
+                  >
+                    {isEdit ? '校验新 Cookie' : '校验 Cookie'}
+                  </Button>
+                </div>
+                <TextArea
+                  rows={4}
+                  style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                  value={state.quarkCookie}
+                  onChange={(val) => {
+                    onChange({ quarkCookie: val });
+                    if (quarkVerifyResult) setQuarkVerifyResult(null);
+                  }}
+                  placeholder={
+                    isEdit
+                      ? '仅在 Cookie 失效续期时粘贴新值；留空将保留原 Cookie 不变'
+                      : '粘贴完整 Cookie 字符串，需包含 __pus / __puus 等登录态字段...'
+                  }
+                />
+                <span style={HINT_STYLE}>
+                  获取方式：登录 <code style={CODE_PILL_STYLE}>pan.quark.cn</code> → 按 F12 打开开发者工具 → 切至 Network
+                  面板 → 任选一条发往 <code style={CODE_PILL_STYLE}>drive-pc.quark.cn</code> 的请求并复制完整 Cookie。
+                </span>
+              </div>
+              {renderQuarkVerifyCard(quarkVerifyResult, 'quark')}
+            </div>
+          </TabPane>
+        </Tabs>
+
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>根目录 FID（可选，默认 0 为网盘根目录）</label>
+          <Input
+            style={{ fontFamily: MONO_FONT }}
+            value={state.quarkRootFolderId}
+            onChange={(val) => onChange({ quarkRootFolderId: val })}
+            placeholder="0（留空表示整个网盘根目录，也可填特定文件夹 FID 隔离同步范围）"
+          />
+        </div>
+
+        <Banner
+          fullMode={false}
+          type="warning"
+          bordered
+          closeIcon={null}
+          description="夸克为非官方协议，存在风控限流或登录态过期风险，请勿作为唯一备份介质。"
+        />
+      </div>
+    );
+  }
+
+  if (driver === 'uc') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <div style={FIELD_HEADER_STYLE}>
+            <label style={LABEL_STYLE}>
+              {isEdit ? '更新 UC 网盘 Cookie（留空保持不变）' : '浏览器 Cookie *'}
+              {!isEdit && (
+                <Tag size="small" color="grey" type="light">
+                  默认限频 2.0 QPS
+                </Tag>
+              )}
+            </label>
+            <Button
+              size="small"
+              type="primary"
+              theme="light"
+              icon={<IconCheckCircleStroked />}
+              loading={ucVerifying}
+              disabled={!state.ucCookie.trim()}
+              onClick={() => void handleVerifyQuarkOrUC('uc')}
+            >
+              {isEdit ? '校验新 Cookie' : '校验 Cookie'}
+            </Button>
+          </div>
+          <TextArea
+            rows={4}
+            style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+            value={state.ucCookie}
+            onChange={(val) => {
+              onChange({ ucCookie: val });
+              if (ucVerifyResult) setUcVerifyResult(null);
+            }}
+            placeholder={
+              isEdit
+                ? '仅在 Cookie 失效续期时粘贴新值；留空将保留原 Cookie 不变'
+                : '粘贴完整 UC 网盘 Cookie 字符串，需包含 __pus / __puus 等登录态字段...'
+            }
+          />
+          <span style={HINT_STYLE}>
+            获取方式：登录 <code style={CODE_PILL_STYLE}>drive.uc.cn</code> → 按 F12 打开开发者工具 → 切至 Network
+            面板 → 任选一条发往 <code style={CODE_PILL_STYLE}>pc-api.uc.cn</code> 的请求并复制完整 Cookie。
+          </span>
+        </div>
+
+        {renderQuarkVerifyCard(ucVerifyResult, 'uc')}
+
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>根目录 FID（可选，默认 0 为网盘根目录）</label>
+          <Input
+            style={{ fontFamily: MONO_FONT }}
+            value={state.ucRootFolderId}
+            onChange={(val) => onChange({ ucRootFolderId: val })}
+            placeholder="0（留空表示整个网盘根目录）"
+          />
+        </div>
+
+        <Banner
+          fullMode={false}
+          type="warning"
+          bordered
+          closeIcon={null}
+          description="UC 网盘为非官方 Cookie 协议，存在风控限流或过期风险，请勿作为唯一备份介质。"
+        />
+      </div>
+    );
+  }
+
+  if (driver === 'pan123') {
+    const clearVerify = () => {
+      if (p123VerifyResult) setP123VerifyResult(null);
+    };
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <div style={FIELD_HEADER_STYLE}>
+            <label style={LABEL_STYLE}>
+              接入协议
+              {!isEdit && (
+                <Tag size="small" color="grey" type="light">
+                  默认限频 3.0 QPS
+                </Tag>
+              )}
+            </label>
+            <Button
+              size="small"
+              type="primary"
+              theme="light"
+              icon={<IconCheckCircleStroked />}
+              loading={p123Verifying}
+              onClick={() => void handleVerifyPan123()}
+            >
+              校验凭证并查看配额
+            </Button>
+          </div>
+          <RadioGroup
+            type="button"
+            value={state.p123Protocol}
+            onChange={(e) => {
+              onChange({ p123Protocol: e.target.value as 'open_api' | 'web' });
+              clearVerify();
+            }}
+          >
+            <Radio value="open_api">开放平台 OpenAPI（推荐）</Radio>
+            <Radio value="web">个人盘 Web 协议</Radio>
+          </RadioGroup>
+        </div>
+
+        {state.p123Protocol === 'open_api' ? (
+          <div style={SECTION_STYLE}>
+            <div style={TWO_COL_STYLE}>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>Client ID</label>
+                <Input
+                  value={state.p123ClientId}
+                  onChange={(val) => {
+                    onChange({ p123ClientId: val });
+                    clearVerify();
+                  }}
+                  placeholder={isEdit ? '留空保持不变' : '123 云盘开放平台 Client ID'}
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label style={LABEL_STYLE}>Client Secret{isEdit ? '（留空不变）' : ''}</label>
+                  {isEdit && state.p123HasClientSecret && (
+                    <Tag size="small" color="grey" type="light">
+                      已配置
+                    </Tag>
+                  )}
+                </div>
+                <Input
+                  mode="password"
+                  value={state.p123ClientSecret}
+                  onChange={(val) => {
+                    onChange({ p123ClientSecret: val });
+                    clearVerify();
+                  }}
+                  placeholder={isEdit ? '留空保持原有 Secret' : '将加密保存并自动刷新 Token'}
+                />
+              </div>
+            </div>
+
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>Access Token（可选，填写 Client ID/Secret 时可留空）</label>
+                {state.p123TokenExpiresAt && (
+                  <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                    有效期至 {state.p123TokenExpiresAt}
+                  </Tag>
+                )}
+              </div>
+              <Input
+                mode="password"
+                style={{ fontFamily: MONO_FONT }}
+                value={state.p123AccessToken}
+                onChange={(val) => {
+                  onChange({ p123AccessToken: val, p123TokenExpiresAt: '' });
+                  clearVerify();
+                }}
+                placeholder={
+                  isEdit
+                    ? '留空保持原有 Token 不变'
+                    : '留空则自动通过 Client ID/Secret 换取，或粘贴已有静态 Token'
+                }
+              />
+              <span style={HINT_STYLE}>
+                推荐使用 Client ID + Client Secret 自动签发并续期官方 OpenAPI Token，稳定免维护。
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div style={SECTION_STYLE}>
+            <div style={TWO_COL_STYLE}>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>手机号或邮箱 (web_user)</label>
+                <Input
+                  value={state.p123WebUser}
+                  onChange={(val) => {
+                    onChange({ p123WebUser: val });
+                    clearVerify();
+                  }}
+                  placeholder={isEdit ? '留空保持不变' : '123 云盘账号手机号或邮箱'}
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label style={LABEL_STYLE}>登录密码{isEdit ? '（留空不变）' : ''}</label>
+                  {isEdit && state.p123HasWebPassword && (
+                    <Tag size="small" color="grey" type="light">
+                      已配置
+                    </Tag>
+                  )}
+                </div>
+                <Input
+                  mode="password"
+                  value={state.p123WebPassword}
+                  onChange={(val) => {
+                    onChange({ p123WebPassword: val });
+                    clearVerify();
+                  }}
+                  placeholder={isEdit ? '留空保持原有密码' : '将加密保存'}
+                />
+              </div>
+            </div>
+
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>Web Access Token（可选，可替代账号密码）</label>
+                {state.p123TokenExpiresAt && (
+                  <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                    有效期至 {state.p123TokenExpiresAt}
+                  </Tag>
+                )}
+              </div>
+              <Input
+                mode="password"
+                style={{ fontFamily: MONO_FONT }}
+                value={state.p123AccessToken}
+                onChange={(val) => {
+                  onChange({ p123AccessToken: val, p123TokenExpiresAt: '' });
+                  clearVerify();
+                }}
+                placeholder={
+                  isEdit ? '留空保持原有 Token 不变' : '可选：粘贴网页端登录后的 Authorization Token'
+                }
+              />
+              <Text size="small" type="warning">
+                若账号触发短信/微信安全验证，请先在官方网页登录并填写 Web Access Token。
+              </Text>
+            </div>
+          </div>
+        )}
+
+        {renderPan123VerifyCard(p123VerifyResult)}
+
+        <Card
+          style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+          bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
+          <div style={TWO_COL_STYLE}>
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>根目录 ID（可选，默认 0）</label>
+              <Input
+                style={{ fontFamily: MONO_FONT }}
+                value={state.p123RootFolderId}
+                onChange={(val) => onChange({ p123RootFolderId: val })}
+                placeholder="0（纯数字目录 ID，留空为根目录）"
+              />
+            </div>
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>分片上传并发数（1~8）</label>
+              <InputNumber
+                style={{ width: '100%' }}
+                min={1}
+                max={8}
+                step={1}
+                value={state.p123UploadConcurrency}
+                onChange={(val) =>
+                  onChange({ p123UploadConcurrency: Math.min(8, Math.max(1, Number(val) || 3)) })
+                }
+              />
+            </div>
+          </div>
+
+          {state.p123Protocol === 'open_api' && (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Switch
+                  checked={state.p123UseDirectLink}
+                  onChange={(checked) => onChange({ p123UseDirectLink: checked })}
+                  size="small"
+                />
+                <Text size="small">启用直链空间下载（适合已开通直链流量的开放平台账号）</Text>
+              </div>
+              {state.p123UseDirectLink && (
+                <div style={TWO_COL_STYLE}>
+                  <div style={FIELD_STYLE}>
+                    <div style={FIELD_HEADER_STYLE}>
+                      <label style={LABEL_STYLE}>
+                        直链鉴权密钥{isEdit ? '（留空不变）' : ''}
+                      </label>
+                      {isEdit && state.p123HasDirectLinkKey && (
+                        <Tag size="small" color="grey" type="light">
+                          已配置
+                        </Tag>
+                      )}
+                    </div>
+                    <Input
+                      mode="password"
+                      value={state.p123DirectLinkKey}
+                      onChange={(val) => onChange({ p123DirectLinkKey: val })}
+                      placeholder={isEdit ? '留空保持原有密钥' : '可选，未开启鉴权可留空'}
+                    />
+                  </div>
+                  <div style={FIELD_STYLE}>
+                    <label style={LABEL_STYLE}>直链有效期（分钟）</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={1}
+                      max={1440}
+                      step={5}
+                      value={state.p123DirectLinkTtl}
+                      onChange={(val) =>
+                        onChange({ p123DirectLinkTtl: Math.max(1, Number(val) || 30) })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </Card>
+      </div>
+    );
+  }
+
+  if (driver === 'onedrive') {
+    const odStepCurrent = odAuthorized ? 2 : odAuthSession ? 2 : state.odClientId.trim() ? 1 : 0;
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>OneDrive 服务区域</label>
+          <RadioGroup
+            type="button"
+            value={state.odRegion}
+            onChange={(e) => {
+              onChange({ odRegion: e.target.value as 'global' | 'cn' });
+              resetOneDriveTransient();
+            }}
+          >
+            <Radio value="global">国际版 (Global / Microsoft 365)</Radio>
+            <Radio value="cn">中国版 (21Vianet 世纪互联)</Radio>
+          </RadioGroup>
+        </div>
+
+        <Tabs
+          activeKey={state.odTab}
+          onChange={(k) => {
+            const nextTab = k as 'auth_code' | 'device_code' | 'rclone_token';
+            onChange({ odTab: nextTab });
+            setOdSession(null);
+            setOdPollStatus(null);
+            setOdPollMessage('');
+          }}
+          type="card"
+        >
+          <TabPane tab="OAuth 授权码（推荐）" itemKey="auth_code">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Steps type="basic" size="small" current={odStepCurrent}>
+                <Steps.Step title="填入 Azure 凭证" description="Client ID 与密钥" />
+                <Steps.Step title="打开微软授权页" description="登录并同意访问" />
+                <Steps.Step title="换取 Token" description="自动填充 Token" />
+              </Steps>
+
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>Azure Client ID *</label>
+                  <Input
+                    value={state.odClientId}
+                    onChange={(val) => {
+                      onChange({ odClientId: val });
+                      if (odAuthSession) resetOneDriveTransient();
+                    }}
+                    placeholder="应用程序(客户端) ID，如 xxxxxxxx-xxxx-..."
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <div style={FIELD_HEADER_STYLE}>
+                    <label style={LABEL_STYLE}>
+                      客户端密钥 (Client Secret){isEdit ? '（留空不变）' : ''}
+                    </label>
+                    {isEdit && state.odHasClientSecret && (
+                      <Tag size="small" color="grey" type="light">
+                        已配置
+                      </Tag>
+                    )}
+                  </div>
+                  <Input
+                    mode="password"
+                    value={state.odClientSecret}
+                    onChange={(val) => {
+                      onChange({ odClientSecret: val });
+                      if (odAuthSession) resetOneDriveTransient();
+                    }}
+                    placeholder={
+                      isEdit
+                        ? '留空保留原有密钥；如需在线重新授权请填写'
+                        : '填写「证书和密码」中的「值 (Value)」'
+                    }
+                  />
+                </div>
+              </div>
+              <span style={HINT_STYLE}>
+                Azure Web 应用须填写客户端密码的 <strong>值 (Value)</strong>（不是 Secret ID）；移动/桌面公共客户端可留空。
+              </span>
+
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>Tenant ID（可选）</label>
+                  <Input
+                    value={state.odTenantId}
+                    onChange={(val) => {
+                      onChange({ odTenantId: val });
+                      if (odAuthSession) resetOneDriveTransient();
+                    }}
+                    placeholder="默认 common（单租户商业版填目录租户 ID）"
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <div style={FIELD_HEADER_STYLE}>
+                    <label style={LABEL_STYLE}>回调地址 (Redirect URI)</label>
+                    <Text
+                      link
+                      size="small"
+                      onClick={() =>
+                        void handleCopy(state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI, '回调地址')
+                      }
+                    >
+                      复制
+                    </Text>
+                  </div>
+                  <Input
+                    style={{ fontFamily: MONO_FONT }}
+                    value={state.odRedirectUri}
+                    onChange={(val) => {
+                      onChange({ odRedirectUri: val });
+                      if (odAuthSession) resetOneDriveTransient();
+                    }}
+                    placeholder={ONEDRIVE_REDIRECT_URI}
+                  />
+                </div>
+              </div>
+
+              <Space wrap spacing={8}>
+                <Button
+                  size="small"
+                  type="primary"
+                  theme="solid"
+                  icon={<IconLink />}
+                  loading={odAuthStarting}
+                  disabled={!state.odClientId.trim()}
+                  onClick={() => void handleStartOneDriveAuth()}
+                >
+                  生成微软授权链接
+                </Button>
+                {odAuthSession?.auth_url && (
+                  <>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      theme="light"
+                      icon={<IconExternalOpen />}
+                      onClick={() => void openExternalUrl(odAuthSession.auth_url)}
+                    >
+                      重新打开授权页
+                    </Button>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      theme="light"
+                      icon={<IconCopy />}
+                      onClick={() => void handleCopy(odAuthSession.auth_url, 'OneDrive 授权链接')}
+                    >
+                      复制链接
+                    </Button>
+                  </>
+                )}
+              </Space>
+
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>粘贴回调 URL（或授权码）并换取 Token</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Input
+                    style={{ flex: 1 }}
+                    value={odCallbackInput}
+                    onChange={setOdCallbackInput}
+                    placeholder="http://localhost:53682/?code=M.C5...&state=..."
+                  />
+                  <Button
+                    type="primary"
+                    theme="solid"
+                    loading={odExchanging}
+                    disabled={!odAuthSession?.session_id || !odCallbackInput.trim()}
+                    onClick={() => void handleExchangeOneDriveCode()}
+                  >
+                    换取 Token
+                  </Button>
+                </div>
+                <Space wrap spacing={6}>
+                  {parsedOdCode && !odAuthorized && (
+                    <Tag size="small" color="blue" type="light">
+                      已识别授权码：{parsedOdCode.slice(0, 14)}…（点击右侧换取 Token）
+                    </Tag>
+                  )}
+                  {odAuthorized && (
+                    <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                      Token 已换取并自动填入{odTokenExpiry ? ` · 有效期至 ${odTokenExpiry}` : ''}
+                    </Tag>
+                  )}
+                </Space>
+              </div>
+            </div>
+          </TabPane>
+
+          <TabPane tab="在线设备码（无需密钥）" itemKey="device_code">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Banner
+                fullMode={false}
+                type="warning"
+                bordered
+                closeIcon={null}
+                description="设备码属于公共客户端流（不使用客户端密钥）：须先在 Azure 门户「身份验证 → 高级设置」开启「允许公共客户端流（Allow public client flows）」。"
+              />
+
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>Azure Client ID *</label>
+                  <Input
+                    value={state.odClientId}
+                    onChange={(val) => onChange({ odClientId: val })}
+                    placeholder="填写已开启公共客户端流的 Azure Client ID"
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>Tenant ID（可选）</label>
+                  <Input
+                    value={state.odTenantId}
+                    onChange={(val) => onChange({ odTenantId: val })}
+                    placeholder="默认 common"
+                  />
+                </div>
+              </div>
+
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                <div style={FIELD_HEADER_STYLE}>
+                  <Space spacing={6}>
+                    <IconKey />
+                    <Text strong>在线设备码授权（Device Code）</Text>
+                  </Space>
+                  <Space spacing={6}>
+                    {odAuthorized && (
+                      <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                        已授权
+                      </Tag>
+                    )}
+                    <Button
+                      size="small"
+                      type="primary"
+                      theme="solid"
+                      icon={<IconKey />}
+                      loading={odStarting}
+                      onClick={() => void handleStartOneDriveDevice()}
+                    >
+                      {odSession ? '重新获取设备码' : '获取设备码'}
+                    </Button>
+                  </Space>
+                </div>
+
+                {!odSession ? (
+                  <Text size="small" type="secondary">
+                    点击「获取设备码」向微软申请一次性授权码，无需配置重定向 URI 与客户端密钥。
+                  </Text>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        padding: '10px 14px',
+                        borderRadius: 6,
+                        border: '1px dashed var(--semi-color-primary)',
+                        backgroundColor: 'var(--semi-color-primary-light-default)',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div>
+                        <Text size="small" type="secondary" style={{ display: 'block' }}>
+                          设备验证码（User Code）
+                        </Text>
+                        <span
+                          style={{
+                            fontFamily: MONO_FONT,
+                            fontSize: 20,
+                            fontWeight: 700,
+                            letterSpacing: 3,
+                            color: 'var(--semi-color-primary)',
+                            userSelect: 'all',
+                          }}
+                        >
+                          {odSession.user_code}
+                        </span>
+                      </div>
+                      <Space spacing={6}>
+                        <Button
+                          size="small"
+                          type="primary"
+                          theme="light"
+                          icon={<IconCopy />}
+                          onClick={() => void handleCopy(odSession.user_code, '设备码')}
+                        >
+                          复制设备码
+                        </Button>
+                        <Button
+                          size="small"
+                          type="tertiary"
+                          theme="light"
+                          icon={<IconExternalOpen />}
+                          onClick={() => void openExternalUrl(odSession.verification_uri)}
+                        >
+                          打开微软登录页
+                        </Button>
+                      </Space>
+                    </div>
+
+                    <div style={FIELD_HEADER_STYLE}>
+                      <Space spacing={6}>
+                        {(odPollStatus === 'pending' || odPollStatus === 'slow_down') && (
+                          <>
+                            <Spin size="small" />
+                            <Tag size="small" color="blue" type="light">
+                              等待授权（每 {odPollIntervalSec}s 轮询）
+                            </Tag>
+                          </>
+                        )}
+                        {odPollStatus === 'authorized' && (
+                          <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                            授权成功，Token JSON 已自动填入
+                          </Tag>
+                        )}
+                        {(odPollStatus === 'expired' || odPollStatus === 'denied') && (
+                          <Tag size="small" color="red" type="light">
+                            {odPollStatus === 'denied' ? '授权已拒绝' : '设备码已过期'}
+                          </Tag>
+                        )}
+                      </Space>
+                      {(odPollStatus === 'pending' || odPollStatus === 'slow_down') && (
+                        <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                          剩余 {formatCountdown(odRemainingSec)}
+                        </Tag>
+                      )}
+                    </div>
+                    {odPollMessage && (
+                      <Text type="tertiary" size="small">
+                        {odPollMessage}
+                      </Text>
+                    )}
+                  </div>
+                )}
+              </Card>
+            </div>
+          </TabPane>
+
+          <TabPane tab="导入 rclone Token" itemKey="rclone_token">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Space wrap spacing={8}>
+                <Text size="small">在任意电脑终端执行：</Text>
+                <span style={CODE_PILL_STYLE}>rclone authorize &quot;onedrive&quot;</span>
+                <Button
+                  size="small"
+                  type="tertiary"
+                  theme="light"
+                  icon={<IconCopy />}
+                  onClick={() => void handleCopy('rclone authorize "onedrive"', 'rclone 命令')}
+                >
+                  复制命令
+                </Button>
+              </Space>
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>自定义 Client ID（可选）</label>
+                  <Input
+                    value={state.odClientId}
+                    onChange={(val) => onChange({ odClientId: val })}
+                    placeholder="仅在使用自有 Azure App 时填写"
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>自定义 Client Secret（可选）</label>
+                  <Input
+                    mode="password"
+                    value={state.odClientSecret}
+                    onChange={(val) => onChange({ odClientSecret: val })}
+                    placeholder="仅在使用自有 Azure 客户端密钥时填写"
+                  />
+                </div>
+              </div>
+              <span style={HINT_STYLE}>
+                将终端输出的完整 Token JSON（支持直接粘贴带 ---&gt; 标记的整段输出）填入下方输入框。
+              </span>
+            </div>
+          </TabPane>
+        </Tabs>
+
+        {(state.odDriveId || odDriveMeta) && (
+          <Card
+            style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+            bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}
+          >
+            <div style={FIELD_HEADER_STYLE}>
+              <Space spacing={6}>
+                <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+                <Text strong>
+                  {odDriveMeta?.owner_name
+                    ? `已识别账号：${odDriveMeta.owner_name}`
+                    : odDriveMeta?.drive_name || '已识别 OneDrive 驱动器'}
+                </Text>
+                {state.odDriveType && (
+                  <Tag size="small" color="grey" type="light">
+                    {state.odDriveType}
+                  </Tag>
+                )}
+              </Space>
+              {typeof odDriveMeta?.total_bytes === 'number' && odDriveMeta.total_bytes > 0 && (
+                <Text type="secondary" size="small" style={{ fontFamily: MONO_FONT }}>
+                  {formatBytes(odDriveMeta.used_bytes ?? 0)} / {formatBytes(odDriveMeta.total_bytes)}
+                </Text>
+              )}
+            </div>
+            {state.odDriveId && (
+              <Text type="tertiary" size="small" style={{ fontFamily: MONO_FONT }}>
+                Drive ID: {state.odDriveId}
+              </Text>
+            )}
+          </Card>
+        )}
+
+        <div style={FIELD_STYLE}>
+          <div style={FIELD_HEADER_STYLE}>
+            <label style={LABEL_STYLE}>
+              Token JSON{isEdit ? '（留空保持原有 Token 不变）' : ' *（授权后自动填充，也可手动粘贴）'}
+            </label>
+            {(odAuthorized || (isEdit && state.odHasToken)) && (
+              <Tag size="small" color="grey" type="light">
+                {odAuthorized ? '已自动填充新 Token' : '已配置 Token'}
+              </Tag>
+            )}
+          </div>
+          <TextArea
+            rows={2}
+            style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+            value={state.odTokenJson}
+            onChange={(val) => onChange({ odTokenJson: val })}
+            placeholder={
+              isEdit
+                ? '留空保留原 Token；完成上方重新授权或手动粘贴新 Token JSON 将自动覆盖'
+                : '{"access_token":"...","refresh_token":"...","expiry":"..."}'
+            }
+          />
+        </div>
+
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>Drive ID（可选，自动探测）</label>
+            <Input
+              style={{ fontFamily: MONO_FONT }}
+              value={state.odDriveId}
+              onChange={(val) => onChange({ odDriveId: val })}
+              placeholder="留空自动探测主驱动器（SharePoint 可手填）"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>Drive Type（可选）</label>
+            <Select
+              style={{ width: '100%' }}
+              value={state.odDriveType}
+              onChange={(val) => onChange({ odDriveType: String(val ?? '') })}
+              optionList={[
+                { value: '', label: '自动探测（推荐）' },
+                { value: 'personal', label: 'personal（个人 OneDrive）' },
+                { value: 'business', label: 'business（商业版 OneDrive）' },
+                { value: 'documentLibrary', label: 'documentLibrary（SharePoint 文档库）' },
+              ]}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (driver === 'gdrive') {
+    const gdStepCurrent = state.gdExchangedToken
+      ? 2
+      : gdSession
+        ? 2
+        : state.gdClientId && state.gdClientSecret
+          ? 1
+          : 0;
+    return (
+      <div style={SECTION_STYLE}>
+        <Tabs
+          activeKey={state.gdTab}
+          onChange={(k) => onChange({ gdTab: k as 'byoc' | 'token' })}
+          type="card"
+        >
+          <TabPane tab="BYOC 桌面应用 OAuth（推荐）" itemKey="byoc">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Steps type="basic" size="small" current={gdStepCurrent}>
+                <Steps.Step title="填入桌面端凭证" description="GCP Desktop App" />
+                <Steps.Step title="生成 PKCE 授权" description="登录 Google 同意" />
+                <Steps.Step title="换取 Token" description="粘贴回调 URL" />
+              </Steps>
+
+              <Banner
+                fullMode={false}
+                type="warning"
+                bordered
+                closeIcon={null}
+                description="在 GCP「OAuth 同意屏幕」务必点击「发布应用（In Production）」，否则测试模式 Token 将在 7 天后失效。"
+              />
+
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>Client ID{isEdit ? '' : ' *'}</label>
+                  <Input
+                    value={state.gdClientId}
+                    onChange={(val) => {
+                      onChange({ gdClientId: val, gdExchangedToken: '', gdCallbackInput: '' });
+                      if (gdSession) resetGDriveTransient();
+                    }}
+                    placeholder="xxxx.apps.googleusercontent.com"
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <div style={FIELD_HEADER_STYLE}>
+                    <label style={LABEL_STYLE}>
+                      Client Secret{isEdit ? '（留空不变）' : ' *'}
+                    </label>
+                    {isEdit && state.gdHasClientSecret && (
+                      <Tag size="small" color="grey" type="light">
+                        已配置
+                      </Tag>
+                    )}
+                  </div>
+                  <Input
+                    mode="password"
+                    value={state.gdClientSecret}
+                    onChange={(val) => {
+                      onChange({ gdClientSecret: val, gdExchangedToken: '', gdCallbackInput: '' });
+                      if (gdSession) resetGDriveTransient();
+                    }}
+                    placeholder={isEdit ? '留空保留原 Secret；重新授权请填写' : 'GOCSPX-...'}
+                  />
+                </div>
+              </div>
+
+              <Space wrap spacing={8}>
+                <Button
+                  size="small"
+                  type="primary"
+                  theme="solid"
+                  icon={<IconLink />}
+                  loading={gdAuthStarting}
+                  disabled={!state.gdClientId.trim() || !state.gdClientSecret.trim()}
+                  onClick={() => void handleStartGDriveAuth()}
+                >
+                  生成 PKCE 授权链接
+                </Button>
+                {gdSession?.auth_url && (
+                  <>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      theme="light"
+                      icon={<IconExternalOpen />}
+                      onClick={() => void openExternalUrl(gdSession.auth_url)}
+                    >
+                      重新打开授权页
+                    </Button>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      theme="light"
+                      icon={<IconCopy />}
+                      onClick={() => void handleCopy(gdSession.auth_url, 'PKCE 授权链接')}
+                    >
+                      复制链接
+                    </Button>
+                  </>
+                )}
+              </Space>
+
+              <span style={HINT_STYLE}>
+                回调地址：<code style={CODE_PILL_STYLE}>{gdSession?.redirect_uri || GDRIVE_REDIRECT_URI}</code>
+                （跳转后提示无法访问属正常现象，复制地址栏完整 URL 粘贴到下方即可）
+              </span>
+
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>粘贴回调 URL（或授权码）并换取 Token</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Input
+                    style={{ flex: 1 }}
+                    value={state.gdCallbackInput}
+                    onChange={(val) => onChange({ gdCallbackInput: val })}
+                    placeholder="http://127.0.0.1:53682/?code=4/0A...&state=..."
+                  />
+                  <Button
+                    type="primary"
+                    theme="solid"
+                    loading={gdExchanging}
+                    disabled={!gdSession?.session_id || !state.gdCallbackInput.trim()}
+                    onClick={() => void handleExchangeGDriveCode()}
+                  >
+                    换取 Token
+                  </Button>
+                </div>
+                <Space wrap spacing={6}>
+                  {parsedGdCode && !state.gdExchangedToken && (
+                    <Tag size="small" color="blue" type="light">
+                      已识别授权码：{parsedGdCode.slice(0, 14)}…（点击右侧换取 Token）
+                    </Tag>
+                  )}
+                  {state.gdExchangedToken && (
+                    <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                      Token 已换取并自动填入{gdTokenExpiry ? ` · 有效期至 ${gdTokenExpiry}` : ''}
+                    </Tag>
+                  )}
+                  {isEdit && state.gdHasToken && !state.gdExchangedToken && (
+                    <Tag size="small" color="grey" type="light">
+                      当前已配置 Token（留空保持不变）
+                    </Tag>
+                  )}
+                </Space>
+              </div>
+            </div>
+          </TabPane>
+
+          <TabPane tab='导入 rclone Token' itemKey="token">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Space wrap spacing={8}>
+                <Text size="small">在任意电脑终端执行：</Text>
+                <span style={CODE_PILL_STYLE}>rclone authorize &quot;drive&quot;</span>
+                <Button
+                  size="small"
+                  type="tertiary"
+                  theme="light"
+                  icon={<IconCopy />}
+                  onClick={() => void handleCopy('rclone authorize "drive"', 'rclone 命令')}
+                >
+                  复制命令
+                </Button>
+              </Space>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label style={LABEL_STYLE}>
+                    粘贴 rclone 输出的 Token JSON{isEdit ? '（留空保持不变）' : ' *'}
+                  </label>
+                  {isEdit && state.gdHasToken && (
+                    <Tag size="small" color="grey" type="light">
+                      已配置 Token
+                    </Tag>
+                  )}
+                </div>
+                <TextArea
+                  rows={4}
+                  style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                  value={state.gdRcloneToken}
+                  onChange={(val) => onChange({ gdRcloneToken: val })}
+                  placeholder={
+                    isEdit
+                      ? '仅在重新授权时粘贴新 Token JSON；留空保持原 Token 不变'
+                      : '{"access_token":"ya29...","token_type":"Bearer","refresh_token":"1//...","expiry":"..."}'
+                  }
+                />
+              </div>
+            </div>
+          </TabPane>
+        </Tabs>
+      </div>
+    );
+  }
+
+  if (driver === 'sftp') {
+    const showPass = state.sftpAuthMode === 'password' || state.sftpAuthMode === 'both';
+    const showKey = state.sftpAuthMode === 'key' || state.sftpAuthMode === 'both';
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>主机地址 (Host) *</label>
+            <Input
+              value={state.sftpHost}
+              onChange={(val) => {
+                onChange({ sftpHost: val });
+                if (sftpHostKeyInfo) setSftpHostKeyInfo(null);
+              }}
+              placeholder="例如：192.168.1.50 或 sftp.example.com"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>端口 (Port)</label>
+            <Input
+              style={{ fontFamily: MONO_FONT }}
+              value={state.sftpPort}
+              onChange={(val) => {
+                onChange({ sftpPort: val });
+                if (sftpHostKeyInfo) setSftpHostKeyInfo(null);
+              }}
+              placeholder="22"
+            />
+          </div>
+        </div>
+
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>用户名 (User) *</label>
+            <Input
+              value={state.sftpUser}
+              onChange={(val) => onChange({ sftpUser: val })}
+              placeholder="SSH 登录账号，如 root / backup"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>认证方式</label>
+            <RadioGroup
+              type="button"
+              value={state.sftpAuthMode}
+              onChange={(e) =>
+                onChange({ sftpAuthMode: e.target.value as 'password' | 'key' | 'both' })
+              }
+            >
+              <Radio value="password">SSH 密码</Radio>
+              <Radio value="key">PEM 私钥</Radio>
+              <Radio value="both">密码 + 私钥</Radio>
+            </RadioGroup>
+          </div>
+        </div>
+
+        {showPass && (
+          <div style={FIELD_STYLE}>
+            <div style={FIELD_HEADER_STYLE}>
+              <label style={LABEL_STYLE}>
+                SSH 密码{isEdit ? '（留空保持不变）' : state.sftpAuthMode === 'password' ? ' *' : ''}
+              </label>
+              {isEdit && state.sftpHasPass && (
+                <Tag size="small" color="grey" type="light">
+                  已配置密码
+                </Tag>
+              )}
+            </div>
+            <Input
+              mode="password"
+              value={state.sftpPass}
+              onChange={(val) => onChange({ sftpPass: val })}
+              placeholder={isEdit ? '留空则保留原已加密密码' : '将加密保存'}
+            />
+          </div>
+        )}
+
+        {showKey && (
+          <div style={SECTION_STYLE}>
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>
+                  PEM 私钥 (key_pem){isEdit ? '（留空保持不变）' : state.sftpAuthMode === 'key' ? ' *' : ''}
+                </label>
+                {isEdit && state.sftpHasKeyPem && (
+                  <Tag size="small" color="grey" type="light">
+                    已配置私钥
+                  </Tag>
+                )}
+              </div>
+              <TextArea
+                rows={4}
+                style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                value={state.sftpKeyPem}
+                onChange={(val) => onChange({ sftpKeyPem: val })}
+                placeholder={
+                  isEdit
+                    ? '仅在更换密钥时粘贴新私钥；留空保留原私钥不变'
+                    : '-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----'
+                }
+              />
+            </div>
+
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>
+                  私钥口令 (key_file_pass，可选){isEdit ? '（留空不变）' : ''}
+                </label>
+                {isEdit && state.sftpHasKeyFilePass && (
+                  <Tag size="small" color="grey" type="light">
+                    已配置口令
+                  </Tag>
+                )}
+              </div>
+              <Input
+                mode="password"
+                value={state.sftpKeyFilePass}
+                onChange={(val) => onChange({ sftpKeyFilePass: val })}
+                placeholder={isEdit ? '留空保持原有私钥口令' : '若私钥未设口令请留空'}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* TOFU Host Key Pinning */}
+        <div style={FIELD_STYLE}>
+          <div style={FIELD_HEADER_STYLE}>
+            <label style={LABEL_STYLE}>
+              主机公钥固定 (host_keys · TOFU)
+              {state.sftpHostKeys.trim() && (
+                <Tag size="small" color="grey" type="light" prefixIcon={<IconShield size="small" />}>
+                  已固定
+                </Tag>
+              )}
+            </label>
+            <Button
+              size="small"
+              type="primary"
+              theme="light"
+              icon={<IconKey />}
+              loading={sftpHostKeyLoading}
+              disabled={!state.sftpHost.trim()}
+              onClick={() => void handleFetchSFTPHostKey()}
+            >
+              获取主机公钥
+            </Button>
+          </div>
+          <TextArea
+            rows={2}
+            style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+            value={state.sftpHostKeys}
+            onChange={(val) => {
+              onChange({ sftpHostKeys: val });
+              if (!val.trim() && sftpHostKeyInfo) setSftpHostKeyInfo(null);
+            }}
+            placeholder="点击右上角「获取主机公钥」自动捕获，或粘贴 ssh-ed25519 AAAA... / known_hosts 行"
+          />
+          {sftpHostKeyInfo ? (
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 6,
+                border: '1px solid var(--semi-color-border)',
+                backgroundColor: 'var(--semi-color-fill-0)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              <div style={FIELD_HEADER_STYLE}>
+                <Space spacing={6}>
+                  <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+                  <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                    {sftpHostKeyInfo.key_type}
+                  </Tag>
+                  <Text size="small" type="secondary" style={{ fontFamily: MONO_FONT }}>
+                    {sftpHostKeyInfo.addr}
+                  </Text>
+                </Space>
+                <Button
+                  size="small"
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<IconCopy />}
+                  onClick={() => void handleCopy(sftpHostKeyInfo.fingerprint_sha256, '主机公钥指纹')}
+                >
+                  复制指纹
+                </Button>
+              </div>
+              <Text size="small" style={{ fontFamily: MONO_FONT, wordBreak: 'break-all' }}>
+                SHA256 指纹：{sftpHostKeyInfo.fingerprint_sha256}
+              </Text>
+            </div>
+          ) : (
+            <span style={HINT_STYLE}>
+              推荐点击「获取主机公钥」通过 TOFU 捕获并核对服务端 SHA256 指纹，防范中间人攻击。
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (driver === 'smb') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>服务器地址 / IP (Host) *</label>
+            <Input
+              value={state.smbHost}
+              onChange={(val) => onChange({ smbHost: val })}
+              placeholder="例如：192.168.1.100 或 nas.local"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>端口 (Port)</label>
+            <Input
+              style={{ fontFamily: MONO_FONT }}
+              value={state.smbPort}
+              onChange={(val) => onChange({ smbPort: val })}
+              placeholder="445"
+            />
+          </div>
+        </div>
+
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>用户名 (User)</label>
+            <Input
+              value={state.smbUser}
+              onChange={(val) => onChange({ smbUser: val })}
+              placeholder="SMB 登录账号（匿名共享可留空）"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <div style={FIELD_HEADER_STYLE}>
+              <label style={LABEL_STYLE}>密码{isEdit ? '（留空保持不变）' : ''}</label>
+              {isEdit && state.smbHasPass && (
+                <Tag size="small" color="grey" type="light">
+                  已配置密码
+                </Tag>
+              )}
+            </div>
+            <Input
+              mode="password"
+              value={state.smbPass}
+              onChange={(val) => onChange({ smbPass: val })}
+              placeholder={isEdit ? '留空保留原已加密密码' : '将加密保存'}
+            />
+          </div>
+        </div>
+
+        <div style={TWO_COL_STYLE}>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>工作组 / 域 (Domain)</label>
+            <Input
+              value={state.smbDomain}
+              onChange={(val) => onChange({ smbDomain: val })}
+              placeholder="WORKGROUP"
+            />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>SPN（可选，集群 / Kerberos）</label>
+            <Input
+              style={{ fontFamily: MONO_FONT }}
+              value={state.smbSpn}
+              onChange={(val) => onChange({ smbSpn: val })}
+              placeholder="可选，如 cifs/nas.corp.local"
+            />
+          </div>
+        </div>
+
+        <Card
+          style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+          bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Switch
+              checked={state.smbHideSpecialShare}
+              onChange={(checked) => onChange({ smbHideSpecialShare: checked })}
+              size="small"
+            />
+            <Text size="small">隐藏系统特殊共享（如 IPC$、print$，默认开启）</Text>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Switch
+              checked={state.smbCaseInsensitive}
+              onChange={(checked) => onChange({ smbCaseInsensitive: checked })}
+              size="small"
+            />
+            <Text size="small">文件名不区分大小写（Windows / Samba 默认开启）</Text>
+          </div>
+        </Card>
+
+        <span style={HINT_STYLE}>
+          提示：配置同步任务时，远端路径的第一级目录对应 SMB 共享名称，例如{' '}
+          <code style={CODE_PILL_STYLE}>/ShareName/Backup</code>。
+        </span>
+      </div>
+    );
+  }
+
+  // S3 Object Storage
+  const s3Hint = S3_PROVIDER_HINTS[state.s3Provider] ?? S3_PROVIDER_HINTS.Other;
+  const endpointRequired = state.s3Provider !== 'AWS';
+  const clearS3Verify = () => {
+    if (s3VerifyResult) setS3VerifyResult(null);
+  };
+
+  return (
+    <div style={SECTION_STYLE}>
+      <div style={FIELD_STYLE}>
+        <div style={FIELD_HEADER_STYLE}>
+          <label style={LABEL_STYLE}>厂商预设 (Provider)</label>
+          <Button
+            size="small"
+            type="primary"
+            theme="light"
+            icon={<IconCheckCircleStroked />}
+            loading={s3Verifying}
+            onClick={() => void handleVerifyS3()}
+          >
+            验证存储桶连通性
+          </Button>
+        </div>
+        <Select
+          style={{ width: '100%' }}
+          value={state.s3Provider}
+          onChange={(val) => {
+            const nextProvider = String(val ?? 'AWS');
+            const patch: Partial<DriverAuthState> = { s3Provider: nextProvider };
+            if (!isEdit) {
+              if (
+                nextProvider === 'Cloudflare' &&
+                (!state.s3Region.trim() || state.s3Region.trim() === 'us-east-1')
+              ) {
+                patch.s3Region = 'auto';
+              } else if (nextProvider !== 'Cloudflare' && state.s3Region.trim() === 'auto') {
+                patch.s3Region = 'us-east-1';
+              }
+            }
+            onChange(patch);
+            clearS3Verify();
+          }}
+          optionList={S3_PROVIDER_OPTIONS}
+        />
+      </div>
+
+      <div style={TWO_COL_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>Endpoint URL{endpointRequired ? ' *' : '（AWS 可留空）'}</label>
+          <Input
+            style={{ fontFamily: MONO_FONT }}
+            value={state.s3Endpoint}
+            onChange={(val) => {
+              onChange({ s3Endpoint: val });
+              clearS3Verify();
+            }}
+            placeholder={s3Hint.endpointPlaceholder}
+          />
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>Region（区域）</label>
+          <Input
+            style={{ fontFamily: MONO_FONT }}
+            value={state.s3Region}
+            onChange={(val) => {
+              onChange({ s3Region: val });
+              clearS3Verify();
+            }}
+            placeholder={s3Hint.regionPlaceholder}
+          />
+        </div>
+      </div>
+
+      <div style={TWO_COL_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>存储桶名称 (Bucket) *</label>
+          <Input
+            style={{ fontFamily: MONO_FONT }}
+            value={state.s3Bucket}
+            onChange={(val) => {
+              onChange({ s3Bucket: val });
+              clearS3Verify();
+            }}
+            placeholder="例如：my-nas-backup"
+          />
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>Access Key ID *</label>
+          <Input
+            style={{ fontFamily: MONO_FONT }}
+            value={state.s3AccessKeyId}
+            onChange={(val) => {
+              onChange({ s3AccessKeyId: val });
+              clearS3Verify();
+            }}
+            placeholder="AKIA... / 访问密钥 ID"
+          />
+        </div>
+      </div>
+
+      <div style={TWO_COL_STYLE}>
+        <div style={FIELD_STYLE}>
+          <div style={FIELD_HEADER_STYLE}>
+            <label style={LABEL_STYLE}>
+              Secret Access Key{isEdit ? '（留空不变）' : ' *'}
+            </label>
+            {isEdit && state.s3HasSecret && (
+              <Tag size="small" color="grey" type="light">
+                已配置密钥
+              </Tag>
+            )}
+          </div>
+          <Input
+            mode="password"
+            style={{ fontFamily: MONO_FONT }}
+            value={state.s3SecretAccessKey}
+            onChange={(val) => {
+              onChange({ s3SecretAccessKey: val });
+              clearS3Verify();
+            }}
+            placeholder={isEdit ? '留空保留原有 Secret Access Key' : '将加密保存'}
+          />
+        </div>
+        <div style={FIELD_STYLE}>
+          <div style={FIELD_HEADER_STYLE}>
+            <label style={LABEL_STYLE}>
+              临时 Session Token（可选）{isEdit ? '（留空不变）' : ''}
+            </label>
+            {isEdit && state.s3HasSessionToken && (
+              <Tag size="small" color="grey" type="light">
+                已配置
+              </Tag>
+            )}
+          </div>
+          <Input
+            mode="password"
+            style={{ fontFamily: MONO_FONT }}
+            value={state.s3SessionToken}
+            onChange={(val) => {
+              onChange({ s3SessionToken: val });
+              clearS3Verify();
+            }}
+            placeholder="仅 STS 临时凭证需要填写"
+          />
+        </div>
+      </div>
+
+      {s3VerifyResult && s3VerifyResult.valid && (
+        <Card
+          style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+          bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}
+        >
+          <div style={FIELD_HEADER_STYLE}>
+            <Space spacing={6}>
+              <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+              <Text strong>存储桶连通正常：{s3VerifyResult.bucket}</Text>
+              {s3VerifyResult.region && (
+                <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                  {s3VerifyResult.region}
+                </Tag>
+              )}
+            </Space>
+            <Tag size="small" color="grey" type="light">
+              已验证
+            </Tag>
+          </div>
+          {s3VerifyResult.endpoint && (
+            <Text type="tertiary" size="small" style={{ fontFamily: MONO_FONT, wordBreak: 'break-all' }}>
+              Endpoint: {s3VerifyResult.endpoint}
+            </Text>
+          )}
+        </Card>
+      )}
+
+      <Collapse>
+        <Collapse.Panel header="S3 高级传输选项（寻址风格 / 分片大小 / 存储类型）" itemKey="s3-adv">
+          <div style={SECTION_STYLE}>
+            <div style={TWO_COL_STYLE}>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>寻址风格 (force_path_style)</label>
+                <Select
+                  style={{ width: '100%' }}
+                  value={state.s3ForcePathStyle}
+                  onChange={(val) => {
+                    onChange({ s3ForcePathStyle: String(val ?? '') });
+                    clearS3Verify();
+                  }}
+                  optionList={[
+                    { value: '', label: '自动（推荐）' },
+                    { value: 'true', label: 'Path-Style（路径风格，如 MinIO）' },
+                    { value: 'false', label: 'Virtual-Host（虚拟主机风格）' },
+                  ]}
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>分片上传大小 (chunk_size)</label>
+                <Input
+                  style={{ fontFamily: MONO_FONT }}
+                  value={state.s3ChunkSize}
+                  onChange={(val) => onChange({ s3ChunkSize: val })}
+                  placeholder="默认 8M（最小 5M）"
+                />
+              </div>
+            </div>
+            <div style={TWO_COL_STYLE}>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>存储类型 (storage_class，可选)</label>
+                <Input
+                  style={{ fontFamily: MONO_FONT }}
+                  value={state.s3StorageClass}
+                  onChange={(val) => onChange({ s3StorageClass: val })}
+                  placeholder="如 STANDARD / STANDARD_IA / GLACIER"
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>服务端加密 (SSE，可选)</label>
+                <Input
+                  style={{ fontFamily: MONO_FONT }}
+                  value={state.s3Sse}
+                  onChange={(val) => onChange({ s3Sse: val })}
+                  placeholder="如 AES256 / aws:kms"
+                />
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Switch
+                checked={state.s3Insecure}
+                onChange={(checked) => {
+                  onChange({ s3Insecure: checked });
+                  clearS3Verify();
+                }}
+                size="small"
+              />
+              <Text size="small">允许自签名 HTTPS 证书（方便局域网自建 MinIO / Ceph）</Text>
+            </div>
+          </div>
+        </Collapse.Panel>
+      </Collapse>
+    </div>
+  );
+}
+
+/* =====================================================================
+   Provider Picker Wall (Used in Wizard Step 0 & App 0-Connection Empty State)
+   ===================================================================== */
+
+export interface ProviderPickerWallProps {
+  onSelectDriver: (driver: DriverKey) => void;
+  selectedDriver?: DriverKey | null;
+  title?: string;
+  subtitle?: string;
+  compact?: boolean;
+}
+
+export function ProviderPickerWall({
+  onSelectDriver,
+  selectedDriver,
+  title,
+  subtitle,
+  compact = false,
+}: ProviderPickerWallProps) {
+  const [cat, setCat] = useState<'all' | 'cloud' | 'protocol'>('all');
+  const [search, setSearch] = useState('');
+
+  const filteredDrivers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return DRIVER_ORDER.filter((drv) => {
+      if (cat !== 'all' && PROVIDER_CATEGORIES[drv] !== cat) return false;
+      if (!q) return true;
+      const meta = DRIVER_META[drv];
+      return (
+        drv.toLowerCase().includes(q) ||
+        meta.label.toLowerCase().includes(q) ||
+        meta.shortLabel.toLowerCase().includes(q) ||
+        meta.subtitle.toLowerCase().includes(q)
+      );
+    });
+  }, [cat, search]);
+
+  const cloudDrivers = useMemo(
+    () => filteredDrivers.filter((d) => PROVIDER_CATEGORIES[d] === 'cloud'),
+    [filteredDrivers],
+  );
+  const protocolDrivers = useMemo(
+    () => filteredDrivers.filter((d) => PROVIDER_CATEGORIES[d] === 'protocol'),
+    [filteredDrivers],
+  );
+
+  const renderGrid = (drivers: DriverKey[]) => (
+    <div
+      className="cs-provider-grid"
+      style={{
+        display: 'grid',
+        gridTemplateColumns: compact
+          ? 'repeat(3, minmax(0, 1fr))'
+          : 'repeat(auto-fill, minmax(210px, 1fr))',
+        gap: compact ? 8 : 10,
+      }}
+    >
+      {drivers.map((drv) => {
+        const meta = DRIVER_META[drv];
+        const isSelected = selectedDriver === drv;
+        return (
+          <div
+            key={drv}
+            role="button"
+            tabIndex={0}
+            className={isSelected ? 'cs-provider-card cs-provider-card-active' : 'cs-provider-card'}
+            onClick={() => onSelectDriver(drv)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onSelectDriver(drv);
+              }
+            }}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: compact ? 10 : 12,
+              padding: compact ? '10px 12px' : '12px 14px',
+              borderRadius: 8,
+              border: `1px solid ${isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-border)'}`,
+              backgroundColor: isSelected
+                ? 'var(--semi-color-primary-light-default)'
+                : 'var(--semi-color-bg-1)',
+              cursor: 'pointer',
+              transition: 'border-color 0.15s ease, background-color 0.15s ease',
+              userSelect: 'none',
+              minWidth: 0,
+            }}
+          >
+            <ProviderIcon driver={drv} size="md" framed />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 600,
+                  color: isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-text-0)',
+                  lineHeight: 1.35,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {meta.label}
+              </div>
+              <Text
+                size="small"
+                type="tertiary"
+                ellipsis={{ showTooltip: true }}
+                style={{ display: 'block', marginTop: 2 }}
+              >
+                {meta.subtitle}
+              </Text>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 12 : 16 }}>
+      {(title || subtitle) && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {title && (
+            <Text strong style={{ fontSize: compact ? 15 : 18 }}>
+              {title}
+            </Text>
+          )}
+          {subtitle && (
+            <Text size="small" type="secondary">
+              {subtitle}
+            </Text>
+          )}
+        </div>
+      )}
+
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          flexWrap: 'wrap',
+        }}
+      >
+        <RadioGroup
+          type="button"
+          buttonSize="small"
+          value={cat}
+          onChange={(e) => setCat(e.target.value as 'all' | 'cloud' | 'protocol')}
+        >
+          <Radio value="all">全部 ({DRIVER_ORDER.length})</Radio>
+          <Radio value="cloud">公有云盘</Radio>
+          <Radio value="protocol">通用协议</Radio>
+        </RadioGroup>
+        <Input
+          size="small"
+          prefix={<IconSearch />}
+          placeholder="搜索云提供商或协议..."
+          value={search}
+          onChange={setSearch}
+          showClear
+          style={{ width: 220 }}
+        />
+      </div>
+
+      {filteredDrivers.length === 0 ? (
+        <Empty title="未找到匹配的云提供商" description="请尝试其他关键词或切换全部分类。" />
+      ) : cat === 'all' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 12 : 16 }}>
+          {cloudDrivers.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <Text size="small" type="tertiary" strong>
+                公有云盘
+              </Text>
+              {renderGrid(cloudDrivers)}
+            </div>
+          )}
+          {protocolDrivers.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <Text size="small" type="tertiary" strong>
+                通用协议与对象存储
+              </Text>
+              {renderGrid(protocolDrivers)}
+            </div>
+          )}
+        </div>
+      ) : (
+        renderGrid(filteredDrivers)
+      )}
+    </div>
+  );
+}
+
+/* =====================================================================
+   4-Step Synology Cloud Sync Connection Creation Wizard
+   ===================================================================== */
+
+export interface CreateConnectionWizardProps {
+  visible: boolean;
+  initialDriver?: DriverKey | null;
+  existingRemoteCount: number;
+  enableBetaBidiSync: boolean;
+  onCancel: () => void;
+  onCreated: (result: { remote: RemoteItem; task?: SyncTaskItem }) => void;
+}
+
+export default function CreateConnectionWizard({
+  visible,
+  initialDriver,
+  existingRemoteCount,
+  enableBetaBidiSync,
+  onCancel,
+  onCreated,
+}: CreateConnectionWizardProps) {
+  const queryClient = useQueryClient();
+
+  const [step, setStep] = useState(0);
+  const [driver, setDriver] = useState<DriverKey>('onedrive');
+  const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
+
+  // Step 1 connection & network state
+  const [connName, setConnName] = useState('');
+  const [proxyMode, setProxyMode] = useState<'global' | 'direct' | 'custom'>('global');
+  const [customProxyUrl, setCustomProxyUrl] = useState('');
+  const [rateLimitQps, setRateLimitQps] = useState<number>(0);
+  const [verifiedSummary, setVerifiedSummary] = useState('');
+
+  // Draft remote created at Step 1 -> Step 2 so Step 2 can browse real remote directories
+  const [draftRemote, setDraftRemote] = useState<RemoteItem | null>(null);
+  const draftRemoteRef = useRef<RemoteItem | null>(null);
+  const completedRef = useRef(false);
+  const [stepSubmitting, setStepSubmitting] = useState(false);
+
+  // Step 2 task settings
+  const [taskName, setTaskName] = useState('');
+  const [localPath, setLocalPath] = useState('');
+  const [remotePath, setRemotePath] = useState('/fn-cloudsync');
+  const [syncMode, setSyncMode] = useState<SyncModeKey>('bidirectional');
+  const [deletePolicy, setDeletePolicy] = useState('trash_local');
+  const [conflictPolicy, setConflictPolicy] = useState('keep_both_rename_local');
+
+  // Step 2 encryption (rclone crypt)
+  const [cryptEnabled, setCryptEnabled] = useState(false);
+  const [cryptPassword, setCryptPassword] = useState('');
+  const [cryptPassword2, setCryptPassword2] = useState('');
+  const [cryptFilenameEnc, setCryptFilenameEnc] = useState('standard');
+  const [cryptDirNameEnc, setCryptDirNameEnc] = useState(true);
+  const [cryptAck, setCryptAck] = useState(false);
+
+  // Step 2 bottom-left Advanced Settings sub-modal
+  const [advOpen, setAdvOpen] = useState(false);
+  const [maxFileSizeMB, setMaxFileSizeMB] = useState(0);
+  const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp']);
+  const [customExtensions, setCustomExtensions] = useState<string[]>([]);
+  const [rawIgnoreText, setRawIgnoreText] = useState('');
+  const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
+  const [pollingIntervalSec, setPollingIntervalSec] = useState(120);
+  const [bwUpKbps, setBwUpKbps] = useState(0);
+  const [bwDownKbps, setBwDownKbps] = useState(0);
+
+  // Step 3 option
+  const [startSyncNow, setStartSyncNow] = useState(true);
+
+  // Folder picker sub-modal
+  const [pickerMode, setPickerMode] = useState<'local' | 'remote' | null>(null);
+
+  const cleanupOrphanDraft = useCallback(() => {
+    const orphan = draftRemoteRef.current;
+    if (orphan && !completedRef.current) {
+      draftRemoteRef.current = null;
+      setDraftRemote(null);
+      void api.deleteRemote(orphan.id, true).catch(() => {});
+    }
+  }, []);
+
+  const applyDriverDefaults = useCallback(
+    (nextDrv: DriverKey, resetName = true) => {
+      const defProxy = getDefaultProxyForDriver(nextDrv);
+      setProxyMode(defProxy === 'direct' ? 'direct' : 'global');
+      setCustomProxyUrl('');
+      setRateLimitQps(getDefaultQpsForDriver(nextDrv));
+      setVerifiedSummary('');
+      if (resetName) {
+        const suffix = existingRemoteCount > 0 ? ` ${existingRemoteCount + 1}` : '';
+        setConnName(`${DRIVER_META[nextDrv].label}${suffix}`);
+      }
+    },
+    [existingRemoteCount],
+  );
+
+  // Initialize wizard whenever opened
+  useEffect(() => {
+    if (!visible) {
+      cleanupOrphanDraft();
+      return;
+    }
+    completedRef.current = false;
+    draftRemoteRef.current = null;
+    setDraftRemote(null);
+    setStepSubmitting(false);
+
+    const startDriver = initialDriver || 'onedrive';
+    setDriver(startDriver);
+    setStep(initialDriver ? 1 : 0);
+    setAuthState(createDefaultDriverAuthState());
+    applyDriverDefaults(startDriver, true);
+
+    setTaskName('');
+    setLocalPath('');
+    setRemotePath('/fn-cloudsync');
+    const defaultMode: SyncModeKey = enableBetaBidiSync ? 'bidirectional' : 'upload_only';
+    setSyncMode(defaultMode);
+    setDeletePolicy(defaultMode === 'upload_only' ? 'ignore_delete' : 'trash_local');
+    setConflictPolicy('keep_both_rename_local');
+
+    setCryptEnabled(false);
+    setCryptPassword('');
+    setCryptPassword2('');
+    setCryptFilenameEnc('standard');
+    setCryptDirNameEnc(true);
+    setCryptAck(false);
+
+    setAdvOpen(false);
+    setMaxFileSizeMB(0);
+    setExcludedTypes(['temp']);
+    setCustomExtensions([]);
+    setRawIgnoreText('');
+    setMassDeleteThresholdPct(50);
+    setPollingIntervalSec(120);
+    setBwUpKbps(0);
+    setBwDownKbps(0);
+
+    setStartSyncNow(true);
+    setPickerMode(null);
+  }, [visible, initialDriver, enableBetaBidiSync, applyDriverDefaults, cleanupOrphanDraft]);
+
+  // Cleanup orphan draft remote on unmount
+  useEffect(() => {
+    return () => {
+      cleanupOrphanDraft();
+    };
+  }, [cleanupOrphanDraft]);
+
+  const effectiveProxyUrl = useMemo(() => {
+    if (proxyMode === 'direct') return 'direct';
+    if (proxyMode === 'custom') return customProxyUrl.trim();
+    return '';
+  }, [proxyMode, customProxyUrl]);
+
+  const composedIgnoreRules = useMemo(() => {
+    const rawLines = rawIgnoreText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return composeIgnoreRules({
+      excludedFolders: [],
+      excludedTypes,
+      customIgnores: [...customExtensions, ...rawLines],
+    });
+  }, [excludedTypes, customExtensions, rawIgnoreText]);
+
+  const handleSelectDriver = (nextDrv: DriverKey) => {
+    if (nextDrv !== driver) {
+      setDriver(nextDrv);
+      applyDriverDefaults(nextDrv, true);
+    }
+  };
+
+  const handleWizardCancel = () => {
+    cleanupOrphanDraft();
+    onCancel();
+  };
+
+  const handleNext = async () => {
+    if (step === 0) {
+      setStep(1);
+      return;
+    }
+
+    if (step === 1) {
+      const trimmedConnName = connName.trim() || DRIVER_META[driver].label;
+      if (proxyMode === 'custom' && !customProxyUrl.trim()) {
+        notify.warning('已选择自定义代理，请填写代理地址（如 http://127.0.0.1:7890）');
+        return;
+      }
+      const built = validateAndBuildDriverConfig({
+        driver,
+        mode: 'create',
+        state: authState,
+      });
+      if ('error' in built) {
+        notify.warning(built.error);
+        return;
+      }
+
+      const defaultQps = getDefaultQpsForDriver(driver);
+      const effectiveQps =
+        defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
+
+      setStepSubmitting(true);
+      try {
+        let activeDraft = draftRemoteRef.current;
+        if (activeDraft && activeDraft.driver !== driver) {
+          const oldId = activeDraft.id;
+          draftRemoteRef.current = null;
+          setDraftRemote(null);
+          await api.deleteRemote(oldId, true).catch(() => {});
+          activeDraft = null;
+        }
+
+        if (activeDraft) {
+          const updated = await api.updateRemote(activeDraft.id, {
+            name: trimmedConnName,
+            config: built.config,
+            proxy_url: effectiveProxyUrl,
+            rate_limit_qps: effectiveQps,
+          });
+          draftRemoteRef.current = updated;
+          setDraftRemote(updated);
+        } else {
+          const created = await api.createRemote({
+            name: trimmedConnName,
+            driver,
+            config: built.config,
+            proxy_url: effectiveProxyUrl,
+            rate_limit_qps: effectiveQps,
+            crypt_enabled: false,
+          });
+          draftRemoteRef.current = created;
+          setDraftRemote(created);
+        }
+        setConnName(trimmedConnName);
+        setStep(2);
+      } catch (err) {
+        notify.error(err instanceof Error ? err.message : '保存云端连接凭据失败');
+      } finally {
+        setStepSubmitting(false);
+      }
+      return;
+    }
+
+    if (step === 2) {
+      if (!connName.trim()) {
+        notify.warning('请填写连接名称');
+        return;
+      }
+      if (!localPath.trim()) {
+        notify.warning('请选择本地 NAS 授权目录');
+        return;
+      }
+      if (!remotePath.trim()) {
+        notify.warning('请填写或选择云端远程路径');
+        return;
+      }
+      if (syncMode === 'bidirectional' && !enableBetaBidiSync) {
+        notify.warning('当前已在系统设置中关闭创建双向同步任务，请选择单向同步或前往系统设置开启');
+        return;
+      }
+      if (cryptEnabled) {
+        if (!cryptPassword) {
+          notify.warning('启用数据加密时必须设置加密密码');
+          return;
+        }
+        if (!cryptAck) {
+          notify.warning('请勾选确认「我已妥善备份加密密码与盐值，了解遗失后数据将无法解密」');
+          return;
+        }
+      }
+      setStep(3);
+    }
+  };
+
+  const handleFinish = async () => {
+    const activeDraft = draftRemoteRef.current;
+    if (!activeDraft) {
+      notify.error('未找到待完成的云端连接，请返回上一步重新认证');
+      return;
+    }
+
+    const finalConnName = connName.trim() || DRIVER_META[driver].label;
+    const finalTaskName = taskName.trim() || deriveTaskNameFromPath(localPath, finalConnName);
+    const normalizedRemote = normalizeRemotePathInput(remotePath);
+    const effectiveDirEnc = cryptFilenameEnc === 'off' ? 'false' : cryptDirNameEnc ? 'true' : 'false';
+
+    setStepSubmitting(true);
+    try {
+      const updatedRemote = await api.updateRemote(activeDraft.id, {
+        name: finalConnName,
+        polling_interval_sec: Math.max(30, pollingIntervalSec),
+        bandwidth_up_kbps: Math.max(0, bwUpKbps),
+        bandwidth_down_kbps: Math.max(0, bwDownKbps),
+        crypt_enabled: cryptEnabled,
+        ...(cryptEnabled
+          ? {
+              crypt_config: {
+                filename_encryption: cryptFilenameEnc,
+                directory_name_encryption: effectiveDirEnc,
+                password: cryptPassword,
+                ...(cryptPassword2 ? { password2: cryptPassword2 } : {}),
+              },
+            }
+          : {}),
+      });
+
+      const createdTask = await api.createTask({
+        name: finalTaskName,
+        remote_id: updatedRemote.id,
+        local_path: localPath.trim(),
+        remote_path: normalizedRemote,
+        mode: syncMode,
+        conflict_policy: conflictPolicy,
+        delete_policy: deletePolicy,
+        ignore_rules: composedIgnoreRules,
+        watch_enabled: true,
+        concurrency: 3,
+        scan_interval_sec: 1800,
+        delta_interval_sec: Math.max(30, pollingIntervalSec),
+        bandwidth_up_kbps: Math.max(0, bwUpKbps),
+        bandwidth_down_kbps: Math.max(0, bwDownKbps),
+        max_file_size_mb: Math.max(0, maxFileSizeMB),
+        mass_delete_threshold: Math.min(1, Math.max(0.1, massDeleteThresholdPct / 100)),
+      });
+
+      // Mark completed before any further calls so modal close never deletes the remote
+      completedRef.current = true;
+      draftRemoteRef.current = null;
+      setDraftRemote(null);
+
+      if (startSyncNow) {
+        try {
+          await api.runTask(createdTask.id);
+        } catch (err) {
+          notify.warning(
+            `连接和任务已创建，但立即触发同步未启动：${err instanceof Error ? err.message : '请稍后手动同步'}`,
+          );
+        }
+      }
+
+      queryClient.invalidateQueries({ queryKey: ['remotes'] });
+      queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      queryClient.invalidateQueries({ queryKey: ['system-info'] });
+      notify.success('云端连接与同步任务创建成功');
+      onCreated({ remote: updatedRemote, task: createdTask });
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '完成创建失败，请检查配置后重试');
+    } finally {
+      setStepSubmitting(false);
+    }
+  };
+
+  const advancedCustomizedCount = useMemo(() => {
+    let n = 0;
+    if (maxFileSizeMB > 0) n += 1;
+    if (excludedTypes.length > 0) n += 1;
+    if (customExtensions.length > 0 || rawIgnoreText.trim()) n += 1;
+    if (massDeleteThresholdPct !== 50) n += 1;
+    if (pollingIntervalSec !== 120) n += 1;
+    if (bwUpKbps > 0 || bwDownKbps > 0) n += 1;
+    return n;
+  }, [
+    maxFileSizeMB,
+    excludedTypes,
+    customExtensions,
+    rawIgnoreText,
+    massDeleteThresholdPct,
+    pollingIntervalSec,
+    bwUpKbps,
+    bwDownKbps,
+  ]);
+
+  const effectiveTaskNamePreview = taskName.trim() || deriveTaskNameFromPath(localPath, connName);
+
+  return (
+    <>
+      <Modal
+        visible={visible}
+        title="Cloud Sync — 创建云端连接"
+        width="min(780px, 94vw)"
+        centered
+        maskClosable={false}
+        onCancel={handleWizardCancel}
+        bodyStyle={{ padding: 0 }}
+        footer={
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div>
+              {step === 2 && (
+                <Button
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconSetting />}
+                  onClick={() => setAdvOpen(true)}
+                >
+                  高级设置{advancedCustomizedCount > 0 ? ` (${advancedCustomizedCount})` : ''}
+                </Button>
+              )}
+            </div>
+            <Space spacing={8}>
+              <Button theme="borderless" type="tertiary" onClick={handleWizardCancel} disabled={stepSubmitting}>
+                取消
+              </Button>
+              {step > 0 && (
+                <Button
+                  theme="light"
+                  type="tertiary"
+                  disabled={stepSubmitting}
+                  onClick={() => setStep((s) => Math.max(0, s - 1))}
+                >
+                  上一步
+                </Button>
+              )}
+              {step < 3 ? (
+                <Button
+                  theme="solid"
+                  type="primary"
+                  loading={stepSubmitting}
+                  onClick={() => void handleNext()}
+                >
+                  下一步
+                </Button>
+              ) : (
+                <Button
+                  theme="solid"
+                  type="primary"
+                  loading={stepSubmitting}
+                  onClick={() => void handleFinish()}
+                >
+                  完成
+                </Button>
+              )}
+            </Space>
+          </div>
+        }
+      >
+        {/* Top Synology-style 4-Step Progress Bar */}
+        <div
+          style={{
+            padding: '14px 20px',
+            borderBottom: '1px solid var(--semi-color-border)',
+            backgroundColor: 'var(--semi-color-fill-0)',
+          }}
+        >
+          <Steps current={step} size="small" type="basic">
+            <Steps.Step title="选择云提供商" />
+            <Steps.Step title="账号认证" />
+            <Steps.Step title="任务设置" />
+            <Steps.Step title="确认摘要" />
+          </Steps>
+        </div>
+
+        {/* Scrollable Step Body */}
+        <div
+          style={{
+            padding: '18px 20px',
+            minHeight: 380,
+            maxHeight: '64vh',
+            overflowY: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
+          {/* Step 0: Provider Selection */}
+          {step === 0 && (
+            <ProviderPickerWall
+              compact
+              selectedDriver={driver}
+              onSelectDriver={handleSelectDriver}
+            />
+          )}
+
+          {/* Step 1: Account Authentication */}
+          {step === 1 && (
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  paddingBottom: 12,
+                  borderBottom: '1px solid var(--semi-color-border)',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <Space spacing={10}>
+                  <ProviderIcon driver={driver} size="md" framed />
+                  <div>
+                    <Text strong style={{ display: 'block', fontSize: 14 }}>
+                      连接至 {DRIVER_META[driver].label}
+                    </Text>
+                    <Text size="small" type="tertiary">
+                      {DRIVER_META[driver].subtitle}
+                    </Text>
+                  </div>
+                </Space>
+                <Space spacing={6}>
+                  {verifiedSummary && (
+                    <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                      已验证：{verifiedSummary}
+                    </Tag>
+                  )}
+                  {draftRemote && draftRemote.driver === driver && (
+                    <Tag size="small" color="grey" type="light">
+                      草稿连接已就绪
+                    </Tag>
+                  )}
+                </Space>
+              </div>
+
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>连接名称 *</label>
+                <Input
+                  value={connName}
+                  onChange={setConnName}
+                  placeholder={`例如：家庭 ${DRIVER_META[driver].label}`}
+                  maxLength={48}
+                />
+              </div>
+
+              <DriverAuthPanel
+                driver={driver}
+                mode="create"
+                active={visible && step === 1}
+                state={authState}
+                proxyUrl={effectiveProxyUrl}
+                onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
+                onSuggestedName={(suggested) =>
+                  setConnName((prev) => {
+                    const defaultPrefix = DRIVER_META[driver].label;
+                    if (!prev.trim() || prev.trim().startsWith(defaultPrefix)) {
+                      return suggested;
+                    }
+                    return prev;
+                  })
+                }
+                onVerifiedSummary={setVerifiedSummary}
+              />
+
+              <Collapse>
+                <Collapse.Panel header="网络与高级选项（代理策略与 API 限频）" itemKey="net">
+                  <div style={SECTION_STYLE}>
+                    <div style={FIELD_STYLE}>
+                      <label style={LABEL_STYLE}>代理模式</label>
+                      <RadioGroup
+                        type="button"
+                        buttonSize="small"
+                        value={proxyMode}
+                        onChange={(e) =>
+                          setProxyMode(e.target.value as 'global' | 'direct' | 'custom')
+                        }
+                      >
+                        <Radio value="global">继承全局代理</Radio>
+                        <Radio value="direct">强制直连 (direct)</Radio>
+                        <Radio value="custom">自定义代理</Radio>
+                      </RadioGroup>
+                      {proxyMode === 'custom' && (
+                        <Input
+                          value={customProxyUrl}
+                          onChange={setCustomProxyUrl}
+                          placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
+                          style={{ marginTop: 6, fontFamily: MONO_FONT }}
+                        />
+                      )}
+                    </div>
+
+                    <div style={FIELD_STYLE}>
+                      <label style={LABEL_STYLE}>API 请求限频（QPS）</label>
+                      <InputNumber
+                        style={{ width: 220 }}
+                        min={0}
+                        max={100}
+                        step={0.5}
+                        value={rateLimitQps}
+                        onChange={(val) => setRateLimitQps(Number(val) || 0)}
+                      />
+                      <span style={HINT_STYLE}>{getQpsHintForDriver(driver)}</span>
+                    </div>
+                  </div>
+                </Collapse.Panel>
+              </Collapse>
+            </>
+          )}
+
+          {/* Step 2: Task Settings */}
+          {step === 2 && (
+            <>
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>连接名称 *</label>
+                  <Input value={connName} onChange={setConnName} maxLength={48} />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>首个任务名称（留空自动命名）</label>
+                  <Input
+                    value={taskName}
+                    onChange={setTaskName}
+                    placeholder={deriveTaskNameFromPath(localPath, connName)}
+                    maxLength={64}
+                  />
+                </div>
+              </div>
+
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>本地路径（NAS 已授权目录）*</label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <Input
+                      value={localPath}
+                      onChange={setLocalPath}
+                      prefix={<IconFolder />}
+                      placeholder="点击右侧「浏览」选择目录"
+                      style={{ flex: 1, fontFamily: MONO_FONT }}
+                    />
+                    <Button theme="light" type="tertiary" onClick={() => setPickerMode('local')}>
+                      浏览
+                    </Button>
+                  </div>
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>远程路径（云端目录）*</label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <Input
+                      value={remotePath}
+                      onChange={setRemotePath}
+                      prefix={<IconCloud />}
+                      placeholder="/fn-cloudsync"
+                      style={{ flex: 1, fontFamily: MONO_FONT }}
+                    />
+                    <Button theme="light" type="tertiary" onClick={() => setPickerMode('remote')}>
+                      浏览
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Sync Direction */}
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>同步方向 *</label>
+                <RadioGroup
+                  type="pureCard"
+                  direction="horizontal"
+                  value={syncMode}
+                  onChange={(e) => {
+                    const next = e.target.value as SyncModeKey;
+                    setSyncMode(next);
+                    setDeletePolicy(next === 'upload_only' ? 'ignore_delete' : 'trash_local');
+                  }}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                    gap: 8,
+                    width: '100%',
+                  }}
+                >
+                  {(['bidirectional', 'download_only', 'upload_only'] as SyncModeKey[]).map((k) => {
+                    const bidiBlocked = k === 'bidirectional' && !enableBetaBidiSync;
+                    return (
+                      <Radio
+                        key={k}
+                        value={k}
+                        disabled={bidiBlocked}
+                        extra={
+                          bidiBlocked
+                            ? '已在全局设置中关闭新建双向同步'
+                            : SYNOLOGY_MODE_LABELS[k].desc
+                        }
+                        style={{ width: '100%' }}
+                      >
+                        <Space spacing={6}>
+                          <span>{SYNOLOGY_MODE_LABELS[k].label}</span>
+                          {bidiBlocked && (
+                            <Tag size="small" color="grey" type="light">
+                              未开启
+                            </Tag>
+                          )}
+                        </Space>
+                      </Radio>
+                    );
+                  })}
+                </RadioGroup>
+              </div>
+
+              {/* Delete & Conflict Policies */}
+              <div style={TWO_COL_STYLE}>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>删除策略</label>
+                  <Select
+                    value={deletePolicy}
+                    onChange={(v) => setDeletePolicy(String(v ?? 'trash_local'))}
+                    style={{ width: '100%' }}
+                    optionList={[
+                      { value: 'trash_local', label: '移入本地回收站 (.fncloudsync_trash)（推荐）' },
+                      { value: 'ignore_delete', label: '忽略删除操作（仅保留，不传播删除）' },
+                      { value: 'propagate', label: '同步传播删除（保持两端完全一致）' },
+                    ]}
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>冲突处理策略</label>
+                  <Select
+                    value={conflictPolicy}
+                    onChange={(v) => setConflictPolicy(String(v ?? 'keep_both_rename_local'))}
+                    style={{ width: '100%' }}
+                    optionList={Object.entries(CONFLICT_POLICY_LABELS).map(([k, label]) => ({
+                      value: k,
+                      label,
+                    }))}
+                  />
+                </div>
+              </div>
+
+              {/* Client-side Data Encryption (rclone crypt) */}
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                <div style={FIELD_HEADER_STYLE}>
+                  <Checkbox
+                    checked={cryptEnabled}
+                    onChange={(e) => setCryptEnabled(Boolean(e.target.checked))}
+                  >
+                    <Space spacing={6}>
+                      <IconLock size="small" />
+                      <Text strong>数据加密（rclone crypt 客户端端到端加密）</Text>
+                    </Space>
+                  </Checkbox>
+                  <Text size="small" type="tertiary">
+                    兼容开源 rclone 独立解密
+                  </Text>
+                </div>
+
+                {cryptEnabled && (
+                  <>
+                    <Banner
+                      fullMode={false}
+                      type="warning"
+                      bordered
+                      closeIcon={null}
+                      description="一旦启用数据加密，此连接创建后将无法停用加密或更改密码，系统亦无法找回明文密码。遗失密码与盐值将导致云端密文永久无法解密，请务必妥善离线备份。"
+                    />
+
+                    <div style={TWO_COL_STYLE}>
+                      <div style={FIELD_STYLE}>
+                        <label style={LABEL_STYLE}>加密密码 (password) *</label>
+                        <Input
+                          mode="password"
+                          value={cryptPassword}
+                          onChange={setCryptPassword}
+                          placeholder="强口令，用于加密文件数据"
+                        />
+                      </div>
+                      <div style={FIELD_STYLE}>
+                        <label style={LABEL_STYLE}>盐值密码 (password2，推荐)</label>
+                        <Input
+                          mode="password"
+                          value={cryptPassword2}
+                          onChange={setCryptPassword2}
+                          placeholder="可选盐值，增强加密安全性"
+                        />
+                      </div>
+                    </div>
+
+                    <div style={TWO_COL_STYLE}>
+                      <div style={FIELD_STYLE}>
+                        <label style={LABEL_STYLE}>文件名加密模式</label>
+                        <Select
+                          style={{ width: '100%' }}
+                          value={cryptFilenameEnc}
+                          onChange={(val) => {
+                            const next = String(val ?? 'standard');
+                            setCryptFilenameEnc(next);
+                            if (next === 'off') {
+                              setCryptDirNameEnc(false);
+                            }
+                          }}
+                          optionList={[
+                            { value: 'standard', label: 'standard（标准文件名加密，推荐）' },
+                            { value: 'obfuscate', label: 'obfuscate（轻度混淆，避免长路径超限）' },
+                            { value: 'off', label: 'off（仅加密文件内容，保留原文件名）' },
+                          ]}
+                        />
+                      </div>
+                      <div style={FIELD_STYLE}>
+                        <label style={LABEL_STYLE}>目录名加密 (directory_name_encryption)</label>
+                        <div style={{ height: 32, display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <Switch
+                            size="small"
+                            disabled={cryptFilenameEnc === 'off'}
+                            checked={cryptFilenameEnc !== 'off' && cryptDirNameEnc}
+                            onChange={setCryptDirNameEnc}
+                          />
+                          <Text size="small" type="secondary">
+                            {cryptFilenameEnc === 'off'
+                              ? '保留原文件名时目录名不加密'
+                              : cryptDirNameEnc
+                                ? '加密目录名称'
+                                : '保留目录明文名称'}
+                          </Text>
+                        </div>
+                      </div>
+                    </div>
+
+                    <Checkbox
+                      checked={cryptAck}
+                      onChange={(e) => setCryptAck(Boolean(e.target.checked))}
+                    >
+                      <Text strong type="danger" size="small">
+                        我已妥善备份加密密码与盐值，了解遗失后数据将无法解密
+                      </Text>
+                    </Checkbox>
+                  </>
+                )}
+              </Card>
+            </>
+          )}
+
+          {/* Step 3: Summary & Confirmation */}
+          {step === 3 && (
+            <>
+              <Banner
+                fullMode={false}
+                type="info"
+                bordered
+                closeIcon={null}
+                description="请核对以下连接与同步任务摘要，点击「完成」后将保存配置并生效。"
+              />
+              <Card bodyStyle={{ padding: '12px 16px' }}>
+                <Descriptions
+                  row={false}
+                  align="left"
+                  size="small"
+                  data={[
+                    {
+                      key: '云提供商',
+                      value: (
+                        <Space spacing={6}>
+                          <ProviderIcon driver={driver} size="xs" />
+                          <span>
+                            {DRIVER_META[driver].label}
+                            {verifiedSummary ? `（${verifiedSummary}）` : ''}
+                          </span>
+                        </Space>
+                      ),
+                    },
+                    { key: '连接名称', value: connName.trim() || DRIVER_META[driver].label },
+                    { key: '任务名称', value: effectiveTaskNamePreview },
+                    {
+                      key: '本地路径',
+                      value: <span style={{ fontFamily: MONO_FONT }}>{localPath}</span>,
+                    },
+                    {
+                      key: '远程路径',
+                      value: (
+                        <span style={{ fontFamily: MONO_FONT }}>
+                          {normalizeRemotePathInput(remotePath)}
+                        </span>
+                      ),
+                    },
+                    { key: '同步方向', value: SYNOLOGY_MODE_LABELS[syncMode].label },
+                    { key: '删除策略', value: DELETE_POLICY_LABELS[deletePolicy] || deletePolicy },
+                    {
+                      key: '冲突处理',
+                      value: CONFLICT_POLICY_LABELS[conflictPolicy] || conflictPolicy,
+                    },
+                    {
+                      key: '数据加密',
+                      value: cryptEnabled
+                        ? `已启用 (rclone crypt · ${cryptFilenameEnc}${cryptFilenameEnc !== 'off' && cryptDirNameEnc ? ' · 含目录名加密' : ''}${cryptPassword2 ? ' · 含盐值' : ''})`
+                        : '未启用（明文传输）',
+                    },
+                    {
+                      key: '文件过滤',
+                      value: `排除 ${excludedTypes.length} 类文件 · 共 ${composedIgnoreRules.length} 条忽略规则 · 最大文件 ${maxFileSizeMB > 0 ? `${maxFileSizeMB} MB` : '无限制'}`,
+                    },
+                    {
+                      key: '保护与限速',
+                      value: `熔断阈值 ${massDeleteThresholdPct}% · 轮询 ${pollingIntervalSec}s · 上传 ${formatSpeedLimitHint(bwUpKbps)} / 下载 ${formatSpeedLimitHint(bwDownKbps)}`,
+                    },
+                  ]}
+                />
+              </Card>
+
+              <Checkbox
+                checked={startSyncNow}
+                onChange={(e) => setStartSyncNow(Boolean(e.target.checked))}
+              >
+                完成后立即开始首次同步
+              </Checkbox>
+            </>
+          )}
+        </div>
+      </Modal>
+
+      {/* Bottom-left Advanced Settings Sub-Modal (Synology Cloud Sync style) */}
+      <Modal
+        visible={advOpen}
+        title="高级设置（文件过滤、安全阈值与连接限速）"
+        width="min(580px, 94vw)"
+        centered
+        zIndex={1055}
+        onCancel={() => setAdvOpen(false)}
+        onOk={() => setAdvOpen(false)}
+        okText="确定"
+        cancelText="关闭"
+        bodyStyle={{ maxHeight: '70vh', overflowY: 'auto' }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {/* Max File Size */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <Checkbox
+              checked={maxFileSizeMB > 0}
+              onChange={(e) => setMaxFileSizeMB(e.target.checked ? 1024 : 0)}
+            >
+              不同步大于以下大小的文件
+            </Checkbox>
+            <InputNumber
+              size="small"
+              min={0}
+              disabled={maxFileSizeMB <= 0}
+              value={maxFileSizeMB}
+              onChange={(v) => setMaxFileSizeMB(Math.max(0, Number(v) || 0))}
+              style={{ width: 120 }}
+            />
+            <Text size="small" type="tertiary">
+              MB（0 表示不限制）
+            </Text>
+          </div>
+
+          {/* File Type Filter Groups */}
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>按文件类型排除</label>
+            <CheckboxGroup
+              value={excludedTypes}
+              onChange={(vals) => setExcludedTypes(vals as string[])}
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                gap: 8,
+              }}
+            >
+              {FILE_TYPE_GROUPS.map((g) => (
+                <Checkbox
+                  key={g.id}
+                  value={g.id}
+                  extra={<span style={{ fontFamily: MONO_FONT, fontSize: 11 }}>{g.hint}</span>}
+                >
+                  {g.label}
+                </Checkbox>
+              ))}
+            </CheckboxGroup>
+          </div>
+
+          {/* Custom Extension Exclusions */}
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>自定义扩展名或文件名排除（回车添加）</label>
+            <TagInput
+              value={customExtensions}
+              onChange={setCustomExtensions}
+              placeholder="例如：*.log、*.bak、cache/"
+              addOnBlur
+              showClear
+            />
+          </div>
+
+          {/* Raw Ignore Patterns */}
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>自定义忽略规则（gitignore 语法，每行一条）</label>
+            <TextArea
+              rows={2}
+              style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+              value={rawIgnoreText}
+              onChange={setRawIgnoreText}
+              placeholder={'*.part\n/temp_cache/\n!important.tmp'}
+            />
+          </div>
+
+          <Divider margin={2} />
+
+          {/* Safety & Polling */}
+          <div style={TWO_COL_STYLE}>
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>大量删除熔断阈值</label>
+                <Text size="small" style={{ fontFamily: MONO_FONT }}>
+                  {massDeleteThresholdPct}%
+                </Text>
+              </div>
+              <Slider
+                min={10}
+                max={100}
+                step={5}
+                value={massDeleteThresholdPct}
+                onChange={(v) => setMassDeleteThresholdPct(Number(v) || 50)}
+              />
+              <span style={HINT_STYLE}>单次计划删除比例超过阈值时自动暂停等待人工确认</span>
+            </div>
+
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>轮询间隔（秒）</label>
+              <InputNumber
+                style={{ width: '100%' }}
+                min={30}
+                max={86400}
+                step={30}
+                value={pollingIntervalSec}
+                onChange={(v) => setPollingIntervalSec(Math.max(30, Number(v) || 120))}
+              />
+              <span style={HINT_STYLE}>每 {pollingIntervalSec} 秒检查远端增量变更</span>
+            </div>
+          </div>
+
+          {/* Connection Bandwidth Limits */}
+          <div style={TWO_COL_STYLE}>
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>连接上传限速（KB/s）</label>
+                <Text size="small" type="tertiary" style={{ fontFamily: MONO_FONT }}>
+                  {formatSpeedLimitHint(bwUpKbps)}
+                </Text>
+              </div>
+              <InputNumber
+                style={{ width: '100%' }}
+                min={0}
+                step={256}
+                value={bwUpKbps}
+                onChange={(v) => setBwUpKbps(Math.max(0, Number(v) || 0))}
+              />
+            </div>
+
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>连接下载限速（KB/s）</label>
+                <Text size="small" type="tertiary" style={{ fontFamily: MONO_FONT }}>
+                  {formatSpeedLimitHint(bwDownKbps)}
+                </Text>
+              </div>
+              <InputNumber
+                style={{ width: '100%' }}
+                min={0}
+                step={256}
+                value={bwDownKbps}
+                onChange={(v) => setBwDownKbps(Math.max(0, Number(v) || 0))}
+              />
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Local / Remote Folder Picker Sub-Modal */}
+      <FolderPickerModal
+        visible={pickerMode !== null}
+        mode={pickerMode === 'remote' ? 'remote' : 'local'}
+        remoteId={draftRemote?.id}
+        remoteName={connName}
+        initialPath={pickerMode === 'remote' ? remotePath : localPath}
+        onCancel={() => setPickerMode(null)}
+        onSelect={(picked) => {
+          if (pickerMode === 'remote') {
+            setRemotePath(picked);
+          } else {
+            setLocalPath(picked);
+          }
+          setPickerMode(null);
+        }}
+      />
+    </>
+  );
+}

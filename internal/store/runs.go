@@ -114,6 +114,11 @@ func (s *Store) UpdateSyncRun(ctx context.Context, run SyncRun) error {
 
 // ListSyncRuns returns recent sync runs optionally filtered by taskID.
 func (s *Store) ListSyncRuns(ctx context.Context, taskID string, limit int) ([]SyncRun, error) {
+	return s.ListSyncRunsByFilter(ctx, taskID, "", limit)
+}
+
+// ListSyncRunsByFilter returns recent sync runs optionally filtered by taskID and/or remoteID.
+func (s *Store) ListSyncRunsByFilter(ctx context.Context, taskID, remoteID string, limit int) ([]SyncRun, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -123,10 +128,14 @@ func (s *Store) ListSyncRuns(ctx context.Context, taskID string, limit int) ([]S
 		       bytes_up, bytes_down, error_summary, started_at, finished_at
 		FROM sync_runs WHERE 1=1
 	`
-	args := make([]any, 0, 2)
+	args := make([]any, 0, 3)
 	if taskID != "" {
 		query += " AND task_id = ?"
 		args = append(args, taskID)
+	}
+	if remoteID != "" {
+		query += " AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)"
+		args = append(args, remoteID)
 	}
 	query += " ORDER BY started_at DESC, rowid DESC LIMIT ?;"
 	args = append(args, limit)

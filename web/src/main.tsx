@@ -1,7 +1,8 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { HashRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { LocaleProvider } from '@douyinfe/semi-ui';
+import zh_CN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
 import '@douyinfe/semi-ui/dist/css/semi.min.css';
 import './styles.css';
 import App from './App';
@@ -42,7 +43,13 @@ class RootErrorBoundary extends React.Component<
   render() {
     if (this.state.error) {
       return (
-        <div style={{ fontFamily: 'system-ui, sans-serif', padding: 24, color: '#c0392b' }}>
+        <div
+          style={{
+            fontFamily: 'system-ui, sans-serif',
+            padding: 24,
+            color: 'var(--semi-color-danger)',
+          }}
+        >
           <h3>界面渲染异常</h3>
           <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
             {this.state.error.message}
@@ -69,11 +76,11 @@ const queryClient = new QueryClient({
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <HashRouter>
+      <LocaleProvider locale={zh_CN}>
+        <QueryClientProvider client={queryClient}>
           <App />
-        </HashRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </LocaleProvider>
     </RootErrorBoundary>
   </React.StrictMode>,
 );
