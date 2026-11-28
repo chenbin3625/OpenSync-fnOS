@@ -2,12 +2,17 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>云盘同步 - fn-cloudsync</title>
   </head>
   <body>
     <div id="root">
-      <div style="font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#555;font-size:14px;">
+      <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Roboto,'Helvetica Neue',Helvetica,Arial,sans-serif;padding:24px;color:#555;font-size:13px;line-height:1.5;">
         正在加载云盘同步界面...
       </div>
     </div>
@@ -15,11 +20,17 @@
       function showBootError(msg) {
         var el = document.getElementById('root');
         if (el && el.innerText.indexOf('正在加载') !== -1) {
-          el.innerHTML =
-            '<div style="font-family:system-ui,sans-serif;padding:24px;color:#c0392b;">' +
-            '<h3>前端资源加载失败</h3><pre style="white-space:pre-wrap;font-size:12px;">' +
-            msg +
-            '\nURL: ' + window.location.href + '</pre></div>';
+          var box = document.createElement('div');
+          box.style.cssText = 'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",Roboto,"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:13px;line-height:1.5;padding:24px;color:#c0392b;';
+          var title = document.createElement('h3');
+          title.style.cssText = 'font-size:16px;font-weight:600;margin:0 0 8px;';
+          title.textContent = '前端资源加载失败';
+          var detail = document.createElement('pre');
+          detail.style.cssText = 'white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.5;';
+          detail.textContent = String(msg) + '\nURL: ' + window.location.href;
+          box.appendChild(title);
+          box.appendChild(detail);
+          el.replaceChildren(box);
         }
       }
       window.addEventListener('error', function (e) {

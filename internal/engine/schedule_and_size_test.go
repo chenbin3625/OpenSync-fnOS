@@ -167,7 +167,6 @@ func TestSchedulerScheduleEnforcementAndMidRunCancel(t *testing.T) {
 
 	spec := TaskSpec{
 		ID:              "task-sched",
-		Name:            "Scheduled Task",
 		RemoteID:        "rem-1",
 		LocalPath:       localDir,
 		RemotePath:      "/sync",
@@ -365,10 +364,9 @@ func (s *schedTestStore) UpdateTaskStatus(_ context.Context, _, status, _ string
 	s.status = status
 	return nil
 }
-func (s *schedTestStore) UpdateTaskCursor(context.Context, string, string) error          { return nil }
-func (s *schedTestStore) UpdateTaskSyncTimes(context.Context, string, int64, int64) error { return nil }
-func (s *schedTestStore) ResetTaskSyncState(context.Context, string) error                { return nil }
-func (s *schedTestStore) MarkRemoteAuthExpired(context.Context, string, string) error     { return nil }
+func (s *schedTestStore) UpdateTaskCursor(context.Context, string, string) error      { return nil }
+func (s *schedTestStore) ResetTaskSyncState(context.Context, string) error            { return nil }
+func (s *schedTestStore) MarkRemoteAuthExpired(context.Context, string, string) error { return nil }
 func (s *schedTestStore) LoadBaseline(context.Context, string) (map[string]BaselineEntry, error) {
 	return map[string]BaselineEntry{}, nil
 }
@@ -384,8 +382,10 @@ func (s *schedTestStore) LoadRemoteTree(context.Context, string) (map[string]Rem
 func (s *schedTestStore) ReplaceRemoteTree(context.Context, string, map[string]RemoteEntry) error {
 	return nil
 }
-func (s *schedTestStore) CreateRun(context.Context, RunRecord) error  { return nil }
-func (s *schedTestStore) UpdateRun(context.Context, RunRecord) error  { return nil }
+func (s *schedTestStore) CreateRun(context.Context, RunRecord) error { return nil }
+func (s *schedTestStore) FinalizeRun(ctx context.Context, run RunRecord, status, lastError string, _ int64) (bool, error) {
+	return true, s.UpdateTaskStatus(ctx, run.TaskID, status, lastError)
+}
 func (s *schedTestStore) RecordConflict(context.Context, string, string, Conflict) error {
 	return nil
 }

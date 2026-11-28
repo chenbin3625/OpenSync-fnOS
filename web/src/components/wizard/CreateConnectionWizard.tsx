@@ -1,21 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
   Button,
   Card,
   Checkbox,
   CheckboxGroup,
+  Col,
   Collapse,
   Descriptions,
   Divider,
-  Empty,
   Input,
+  InputGroup,
   InputNumber,
   Modal,
   Progress,
   Radio,
   RadioGroup,
+  Row,
   Select,
   Slider,
   Space,
@@ -68,6 +70,8 @@ import {
   PROVIDER_CATEGORIES,
   SYNOLOGY_MODE_LABELS,
   composeIgnoreRules,
+  findLocalPathConflict,
+  formatLocalPathConflictMessage,
   formatSpeedLimitHint,
 } from '../../lib/cloudsync';
 import { openExternalUrl } from '../../lib/fnosSdk';
@@ -80,13 +84,13 @@ import {
   type SyncModeKey,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
 import ProviderIcon from '../ProviderIcon';
+import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
 
 const { Text } = Typography;
 
-const MONO_FONT =
-  "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 const GDRIVE_REDIRECT_URI = 'http://127.0.0.1:53682/';
 const ONEDRIVE_REDIRECT_URI = 'http://localhost:53682/';
 
@@ -131,11 +135,7 @@ const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPla
   },
 };
 
-const TWO_COL_STYLE: React.CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-  gap: 12,
-};
+const WIZARD_STEP_TITLES = ['选择云提供商', '账号认证', '任务设置', '确认摘要'] as const;
 
 const SECTION_STYLE: React.CSSProperties = {
   display: 'flex',
@@ -159,7 +159,7 @@ const FIELD_HEADER_STYLE: React.CSSProperties = {
 };
 
 const LABEL_STYLE: React.CSSProperties = {
-  fontSize: 13,
+  fontSize: 'var(--fn-font-base)',
   fontWeight: 500,
   color: 'var(--semi-color-text-0)',
   display: 'inline-flex',
@@ -168,19 +168,9 @@ const LABEL_STYLE: React.CSSProperties = {
 };
 
 const HINT_STYLE: React.CSSProperties = {
-  fontSize: 12,
+  fontSize: 'var(--fn-font-xs)',
   color: 'var(--semi-color-text-2)',
   lineHeight: 1.5,
-};
-
-const CODE_PILL_STYLE: React.CSSProperties = {
-  fontFamily: MONO_FONT,
-  fontSize: 12,
-  backgroundColor: 'var(--semi-color-fill-0)',
-  border: '1px solid var(--semi-color-border)',
-  borderRadius: 4,
-  padding: '2px 7px',
-  wordBreak: 'break-all',
 };
 
 function isValidPortString(raw: string): boolean {
@@ -255,15 +245,6 @@ function formatCountdown(sec: number): string {
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function deriveTaskNameFromPath(localPath: string, connName: string): string {
-  const cleaned = localPath.trim().replace(/\/+$/, '');
-  if (cleaned) {
-    const seg = cleaned.split('/').filter(Boolean).pop();
-    if (seg) return `${seg} 同步`;
-  }
-  return `${connName.trim() || '默认'} 同步任务`;
 }
 
 function normalizeRemotePathInput(raw: string): string {
@@ -1027,6 +1008,7 @@ export function DriverAuthPanel({
   onSuggestedName,
   onVerifiedSummary,
 }: DriverAuthPanelProps) {
+  const { isMobile } = useViewport();
   const isEdit = mode === 'edit';
 
   // Transient verification & OAuth session states
@@ -1072,9 +1054,14 @@ export function DriverAuthPanel({
   const onChangeRef = useRef(onChange);
   const onSuggestedNameRef = useRef(onSuggestedName);
   const onVerifiedSummaryRef = useRef(onVerifiedSummary);
+  const requestGenerationRef = useRef(0);
   onChangeRef.current = onChange;
   onSuggestedNameRef.current = onSuggestedName;
   onVerifiedSummaryRef.current = onVerifiedSummary;
+
+  useEffect(() => {
+    requestGenerationRef.current += 1;
+  }, [active, driver]);
 
   const resetOneDriveTransient = useCallback(() => {
     setOdAuthSession(null);
@@ -1214,10 +1201,11 @@ export function DriverAuthPanel({
     const sessionId = odSession.session_id;
     const intervalMs = Math.max(2000, odPollIntervalSec * 1000);
     let disposed = false;
+    let inFlight = false;
 
     const pollOnce = async () => {
-      if (disposed || odPollInFlightRef.current) return;
-      odPollInFlightRef.current = true;
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const res = await api.pollOneDriveDevice(sessionId);
         if (disposed) return;
@@ -1262,7 +1250,7 @@ export function DriverAuthPanel({
           );
         }
       } finally {
-        odPollInFlightRef.current = false;
+        inFlight = false;
       }
     };
 
@@ -1273,7 +1261,6 @@ export function DriverAuthPanel({
     return () => {
       disposed = true;
       window.clearInterval(intervalId);
-      odPollInFlightRef.current = false;
     };
   }, [isOdPolling, odSession, odPollIntervalSec]);
 
@@ -1290,6 +1277,7 @@ export function DriverAuthPanel({
   };
 
   const handleVerifyQuarkOrUC = async (provider: 'quark' | 'uc') => {
+    const requestGeneration = requestGenerationRef.current;
     const isUC = provider === 'uc';
     const providerName = isUC ? 'UC 网盘' : '夸克网盘';
     const loginHost = isUC ? 'drive.uc.cn' : 'pan.quark.cn';
@@ -1309,6 +1297,7 @@ export function DriverAuthPanel({
         root_folder_id: rawRoot || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
+      if (requestGeneration !== requestGenerationRef.current) return;
       setResult(res);
       if (res.valid) {
         if (res.refreshed_cookie?.trim()) {
@@ -1334,11 +1323,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : `校验${providerName} Cookie 失败`);
     } finally {
-      setVerifying(false);
+      if (requestGeneration === requestGenerationRef.current) setVerifying(false);
     }
   };
 
   const handleVerifyPan123 = async () => {
+    const requestGeneration = requestGenerationRef.current;
     const rootFolderId = state.p123RootFolderId.trim();
     if (rootFolderId && !/^\d+$/.test(rootFolderId)) {
       notify.warning('123 云盘根目录 ID 必须为非负数字（默认 0）');
@@ -1387,6 +1377,7 @@ export function DriverAuthPanel({
     setP123Verifying(true);
     try {
       const res = await api.verifyPan123(payload);
+      if (requestGeneration !== requestGenerationRef.current) return;
       setP123VerifyResult(res);
       if (res.valid) {
         const patch: Partial<DriverAuthState> = {};
@@ -1405,11 +1396,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '校验 123 云盘凭证失败');
     } finally {
-      setP123Verifying(false);
+      if (requestGeneration === requestGenerationRef.current) setP123Verifying(false);
     }
   };
 
   const handleStartOneDriveDevice = async () => {
+    const requestGeneration = requestGenerationRef.current;
     if (!state.odClientId.trim()) {
       notify.warning('请先填写已启用公共客户端流的 Azure Client ID');
       return;
@@ -1423,6 +1415,7 @@ export function DriverAuthPanel({
         client_id: state.odClientId.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
+      if (requestGeneration !== requestGenerationRef.current) return;
       setOdSession(res);
       setOdPollStatus('pending');
       setOdPollIntervalSec(Math.max(2, res.interval || 5));
@@ -1432,11 +1425,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '获取 OneDrive 设备码失败');
     } finally {
-      setOdStarting(false);
+      if (requestGeneration === requestGenerationRef.current) setOdStarting(false);
     }
   };
 
   const handleStartOneDriveAuth = async () => {
+    const requestGeneration = requestGenerationRef.current;
     if (!state.odClientId.trim()) {
       notify.warning('请先填写 Azure 应用 Client ID');
       return;
@@ -1454,6 +1448,7 @@ export function DriverAuthPanel({
         redirect_uri: state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI,
         proxy_url: proxyUrl.trim() || undefined,
       });
+      if (requestGeneration !== requestGenerationRef.current) return;
       setOdAuthSession(res);
       onChange({ odRedirectUri: res.redirect_uri });
       notify.success('已生成微软授权链接，正在打开登录页…');
@@ -1461,11 +1456,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '生成 OneDrive 授权链接失败');
     } finally {
-      setOdAuthStarting(false);
+      if (requestGeneration === requestGenerationRef.current) setOdAuthStarting(false);
     }
   };
 
   const handleExchangeOneDriveCode = async () => {
+    const requestGeneration = requestGenerationRef.current;
     if (!odAuthSession?.session_id) {
       notify.warning('请先点击「生成微软授权链接」创建授权会话');
       return;
@@ -1481,6 +1477,7 @@ export function DriverAuthPanel({
         callback_input: odCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
+      if (requestGeneration !== requestGenerationRef.current) return;
       const patch: Partial<DriverAuthState> = { odTokenJson: res.token_json };
       if (res.drive_id) patch.odDriveId = res.drive_id;
       if (res.drive_type) patch.odDriveType = res.drive_type;
@@ -1504,11 +1501,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '换取 OneDrive Token 失败');
     } finally {
-      setOdExchanging(false);
+      if (requestGeneration === requestGenerationRef.current) setOdExchanging(false);
     }
   };
 
   const handleStartGDriveAuth = async () => {
+    const requestGeneration = requestGenerationRef.current;
     if (!state.gdClientId.trim() || !state.gdClientSecret.trim()) {
       notify.warning('请先填写 Google Cloud Desktop App 的 Client ID 和 Client Secret');
       return;
@@ -1522,6 +1520,7 @@ export function DriverAuthPanel({
         client_secret: state.gdClientSecret.trim(),
         redirect_uri: GDRIVE_REDIRECT_URI,
       });
+      if (requestGeneration !== requestGenerationRef.current) return;
       setGdSession(res);
       onChange({ gdRedirectUri: res.redirect_uri });
       notify.success('已生成 PKCE 授权链接，正在打开 Google 授权页…');
@@ -1529,11 +1528,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '生成 Google 授权链接失败');
     } finally {
-      setGdAuthStarting(false);
+      if (requestGeneration === requestGenerationRef.current) setGdAuthStarting(false);
     }
   };
 
   const handleExchangeGDriveCode = async () => {
+    const requestGeneration = requestGenerationRef.current;
     if (!gdSession?.session_id) {
       notify.warning('请先点击「生成 PKCE 授权链接」创建授权会话');
       return;
@@ -1549,6 +1549,7 @@ export function DriverAuthPanel({
         callback_input: state.gdCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
+      if (requestGeneration !== requestGenerationRef.current) return;
       onChange({ gdExchangedToken: res.token_json });
       setGdTokenExpiry(res.expiry || '');
       onVerifiedSummary?.('Google Drive 已授权');
@@ -1556,11 +1557,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '换取 Google Drive Token 失败');
     } finally {
-      setGdExchanging(false);
+      if (requestGeneration === requestGenerationRef.current) setGdExchanging(false);
     }
   };
 
   const handleFetchSFTPHostKey = async () => {
+    const requestGeneration = requestGenerationRef.current;
     const host = state.sftpHost.trim();
     const port = state.sftpPort.trim() || '22';
     if (!host) {
@@ -1574,6 +1576,7 @@ export function DriverAuthPanel({
     setSftpHostKeyLoading(true);
     try {
       const res = await api.fetchSFTPHostKey({ host, port });
+      if (requestGeneration !== requestGenerationRef.current) return;
       onChange({ sftpHostKeys: res.known_host_line || res.host_key });
       setSftpHostKeyInfo(res);
       onVerifiedSummary?.(`${host}:${port}`);
@@ -1581,11 +1584,12 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '获取 SFTP 主机公钥失败');
     } finally {
-      setSftpHostKeyLoading(false);
+      if (requestGeneration === requestGenerationRef.current) setSftpHostKeyLoading(false);
     }
   };
 
   const handleVerifyS3 = async () => {
+    const requestGeneration = requestGenerationRef.current;
     const endpoint = state.s3Endpoint.trim();
     const bucket = state.s3Bucket.trim();
     const accessKeyId = state.s3AccessKeyId.trim();
@@ -1626,6 +1630,7 @@ export function DriverAuthPanel({
     setS3Verifying(true);
     try {
       const res = await api.verifyS3(payload);
+      if (requestGeneration !== requestGenerationRef.current) return;
       setS3VerifyResult(res);
       if (res.valid) {
         onVerifiedSummary?.(`${state.s3Provider} / ${res.bucket}`);
@@ -1636,7 +1641,7 @@ export function DriverAuthPanel({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '验证 S3 存储桶连通性失败');
     } finally {
-      setS3Verifying(false);
+      if (requestGeneration === requestGenerationRef.current) setS3Verifying(false);
     }
   };
 
@@ -1660,7 +1665,7 @@ export function DriverAuthPanel({
               </Tag>
             )}
           </Space>
-          <Text type="secondary" size="small" style={{ fontFamily: MONO_FONT }}>
+          <Text type="secondary" size="small" className="cs-mono">
             {formatBytes(res.use_capacity)} / {formatBytes(res.total_capacity)} ({percent}%)
           </Text>
         </div>
@@ -1693,12 +1698,12 @@ export function DriverAuthPanel({
             <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
             <Text strong>{res.nickname || '123 云盘账号'}</Text>
             {res.uid > 0 && (
-              <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+              <Tag size="small" color="grey" type="light" className="cs-mono">
                 UID: {res.uid}
               </Tag>
             )}
           </Space>
-          <Text type="secondary" size="small" style={{ fontFamily: MONO_FONT }}>
+          <Text type="secondary" size="small" className="cs-mono">
             {formatBytes(res.used_bytes)} / {formatBytes(res.total_bytes)} ({percent}%)
           </Text>
         </div>
@@ -1709,7 +1714,7 @@ export function DriverAuthPanel({
           aria-label="123 云盘容量使用率"
         />
         <div style={FIELD_HEADER_STYLE}>
-          <Text type="tertiary" size="small" style={{ fontFamily: MONO_FONT }}>
+          <Text type="tertiary" size="small" className="cs-mono">
             剩余空间：{formatBytes(res.free_bytes)}
           </Text>
           {res.access_token && (
@@ -1725,7 +1730,7 @@ export function DriverAuthPanel({
   if (driver === 'webdav') {
     return (
       <div style={SECTION_STYLE}>
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>WebDAV 服务地址 (URL) *</label>
             <Input
@@ -1750,7 +1755,7 @@ export function DriverAuthPanel({
           </div>
         </div>
 
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>用户名</label>
             <Input
@@ -1827,45 +1832,41 @@ export function DriverAuthPanel({
                         已获取 Cookie
                       </Tag>
                     )}
-                    <Button
-                      size="small"
-                      type={
-                        quarkQr.status === 'idle' ||
-                        quarkQr.status === 'expired' ||
-                        quarkQr.status === 'error'
-                          ? 'primary'
-                          : 'tertiary'
-                      }
-                      theme={
-                        quarkQr.status === 'idle' ||
-                        quarkQr.status === 'expired' ||
-                        quarkQr.status === 'error'
-                          ? 'solid'
-                          : 'light'
-                      }
-                      icon={
-                        quarkQr.session || quarkQr.status === 'expired' || quarkQr.status === 'error' ? (
-                          <IconRefresh />
-                        ) : (
-                          <IconQrCode />
-                        )
-                      }
-                      loading={quarkQr.starting}
-                      onClick={() => void quarkQr.start()}
-                    >
-                      {quarkQr.status === 'idle'
-                        ? '获取登录二维码'
-                        : quarkQr.status === 'confirmed'
-                          ? '重新扫码'
-                          : '刷新二维码'}
-                    </Button>
+                    {quarkQr.status !== 'expired' && (
+                      <Button
+                        size="small"
+                        type={
+                          quarkQr.status === 'idle' || quarkQr.status === 'error'
+                            ? 'primary'
+                            : 'tertiary'
+                        }
+                        theme={
+                          quarkQr.status === 'idle' || quarkQr.status === 'error'
+                            ? 'solid'
+                            : 'light'
+                        }
+                        icon={
+                          quarkQr.session || quarkQr.status === 'error' ? (
+                            <IconRefresh />
+                          ) : (
+                            <IconQrCode />
+                          )
+                        }
+                        loading={quarkQr.starting}
+                        onClick={() => void quarkQr.start()}
+                      >
+                        {quarkQr.status === 'idle'
+                          ? '获取登录二维码'
+                          : quarkQr.status === 'confirmed'
+                            ? '重新扫码'
+                            : '刷新二维码'}
+                      </Button>
+                    )}
                   </Space>
                 </div>
 
                 {quarkQr.starting ? (
-                  <div style={{ padding: '20px 0', textAlign: 'center' }}>
-                    <Spin size="small" tip="正在获取夸克登录二维码..." />
-                  </div>
+                  <QrCodeSkeleton />
                 ) : quarkQr.status === 'confirmed' ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <div style={FIELD_HEADER_STYLE}>
@@ -1952,8 +1953,8 @@ export function DriverAuthPanel({
                     </div>
                     <div
                       style={{
-                        flex: 1,
-                        minWidth: 200,
+                        flex: '1 1 180px',
+                        minWidth: 0,
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 8,
@@ -1970,7 +1971,7 @@ export function DriverAuthPanel({
                               size="small"
                               color="grey"
                               type="light"
-                              style={{ fontFamily: MONO_FONT }}
+                              className="cs-mono"
                             >
                               剩余 {formatCountdown(quarkQr.remainingSec)}
                             </Tag>
@@ -1999,11 +2000,17 @@ export function DriverAuthPanel({
                     description={`获取二维码失败：${quarkQr.message || '请检查网络连接或代理配置后重试'}`}
                   />
                 ) : (
-                  <Text size="small" type="secondary">
-                    {isEdit
-                      ? '点击「获取登录二维码」扫码即可快速续期；如仅修改名称或根目录，留空保存将保留原 Cookie。'
-                      : '点击「获取登录二维码」，使用手机夸克 App 扫码确认即可自动填入 Cookie，无需手动抓包。'}
-                  </Text>
+                  <EmptyState
+                    variant="idle"
+                    layout="horizontal"
+                    compact
+                    title="尚未生成登录二维码"
+                    description={
+                      isEdit
+                        ? '点击右上角「获取登录二维码」扫码续期；如仅修改名称或根目录，留空保存将保留原 Cookie'
+                        : '点击右上角「获取登录二维码」，使用手机夸克 App 扫码确认即可自动填入 Cookie'
+                    }
+                  />
                 )}
               </Card>
               {renderQuarkVerifyCard(quarkVerifyResult, 'quark')}
@@ -2031,7 +2038,7 @@ export function DriverAuthPanel({
                 </div>
                 <TextArea
                   rows={4}
-                  style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                  className="cs-mono"
                   value={state.quarkCookie}
                   onChange={(val) => {
                     onChange({ quarkCookie: val });
@@ -2044,8 +2051,8 @@ export function DriverAuthPanel({
                   }
                 />
                 <span style={HINT_STYLE}>
-                  获取方式：登录 <code style={CODE_PILL_STYLE}>pan.quark.cn</code> → 按 F12 打开开发者工具 → 切至 Network
-                  面板 → 任选一条发往 <code style={CODE_PILL_STYLE}>drive-pc.quark.cn</code> 的请求并复制完整 Cookie。
+                  获取方式：登录 <Text code size="small">pan.quark.cn</Text> → 按 F12 打开开发者工具 → 切至 Network
+                  面板 → 任选一条发往 <Text code size="small">drive-pc.quark.cn</Text> 的请求并复制完整 Cookie。
                 </span>
               </div>
               {renderQuarkVerifyCard(quarkVerifyResult, 'quark')}
@@ -2056,7 +2063,7 @@ export function DriverAuthPanel({
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>根目录 FID（可选，默认 0 为网盘根目录）</label>
           <Input
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.quarkRootFolderId}
             onChange={(val) => onChange({ quarkRootFolderId: val })}
             placeholder="0（留空表示整个网盘根目录，也可填特定文件夹 FID 隔离同步范围）"
@@ -2101,7 +2108,7 @@ export function DriverAuthPanel({
           </div>
           <TextArea
             rows={4}
-            style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+            className="cs-mono"
             value={state.ucCookie}
             onChange={(val) => {
               onChange({ ucCookie: val });
@@ -2114,8 +2121,8 @@ export function DriverAuthPanel({
             }
           />
           <span style={HINT_STYLE}>
-            获取方式：登录 <code style={CODE_PILL_STYLE}>drive.uc.cn</code> → 按 F12 打开开发者工具 → 切至 Network
-            面板 → 任选一条发往 <code style={CODE_PILL_STYLE}>pc-api.uc.cn</code> 的请求并复制完整 Cookie。
+            获取方式：登录 <Text code size="small">drive.uc.cn</Text> → 按 F12 打开开发者工具 → 切至 Network
+            面板 → 任选一条发往 <Text code size="small">pc-api.uc.cn</Text> 的请求并复制完整 Cookie。
           </span>
         </div>
 
@@ -2124,7 +2131,7 @@ export function DriverAuthPanel({
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>根目录 FID（可选，默认 0 为网盘根目录）</label>
           <Input
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.ucRootFolderId}
             onChange={(val) => onChange({ ucRootFolderId: val })}
             placeholder="0（留空表示整个网盘根目录）"
@@ -2184,7 +2191,7 @@ export function DriverAuthPanel({
 
         {state.p123Protocol === 'open_api' ? (
           <div style={SECTION_STYLE}>
-            <div style={TWO_COL_STYLE}>
+            <div className="cs-grid-2">
               <div style={FIELD_STYLE}>
                 <label style={LABEL_STYLE}>Client ID</label>
                 <Input
@@ -2221,14 +2228,14 @@ export function DriverAuthPanel({
               <div style={FIELD_HEADER_STYLE}>
                 <label style={LABEL_STYLE}>Access Token（可选，填写 Client ID/Secret 时可留空）</label>
                 {state.p123TokenExpiresAt && (
-                  <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                  <Tag size="small" color="grey" type="light" className="cs-mono">
                     有效期至 {state.p123TokenExpiresAt}
                   </Tag>
                 )}
               </div>
               <Input
                 mode="password"
-                style={{ fontFamily: MONO_FONT }}
+                className="cs-mono"
                 value={state.p123AccessToken}
                 onChange={(val) => {
                   onChange({ p123AccessToken: val, p123TokenExpiresAt: '' });
@@ -2247,7 +2254,7 @@ export function DriverAuthPanel({
           </div>
         ) : (
           <div style={SECTION_STYLE}>
-            <div style={TWO_COL_STYLE}>
+            <div className="cs-grid-2">
               <div style={FIELD_STYLE}>
                 <label style={LABEL_STYLE}>手机号或邮箱 (web_user)</label>
                 <Input
@@ -2284,14 +2291,14 @@ export function DriverAuthPanel({
               <div style={FIELD_HEADER_STYLE}>
                 <label style={LABEL_STYLE}>Web Access Token（可选，可替代账号密码）</label>
                 {state.p123TokenExpiresAt && (
-                  <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                  <Tag size="small" color="grey" type="light" className="cs-mono">
                     有效期至 {state.p123TokenExpiresAt}
                   </Tag>
                 )}
               </div>
               <Input
                 mode="password"
-                style={{ fontFamily: MONO_FONT }}
+                className="cs-mono"
                 value={state.p123AccessToken}
                 onChange={(val) => {
                   onChange({ p123AccessToken: val, p123TokenExpiresAt: '' });
@@ -2314,11 +2321,11 @@ export function DriverAuthPanel({
           style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
           bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}
         >
-          <div style={TWO_COL_STYLE}>
+          <div className="cs-grid-2">
             <div style={FIELD_STYLE}>
               <label style={LABEL_STYLE}>根目录 ID（可选，默认 0）</label>
               <Input
-                style={{ fontFamily: MONO_FONT }}
+                className="cs-mono"
                 value={state.p123RootFolderId}
                 onChange={(val) => onChange({ p123RootFolderId: val })}
                 placeholder="0（纯数字目录 ID，留空为根目录）"
@@ -2350,7 +2357,7 @@ export function DriverAuthPanel({
                 <Text size="small">启用直链空间下载（适合已开通直链流量的开放平台账号）</Text>
               </div>
               {state.p123UseDirectLink && (
-                <div style={TWO_COL_STYLE}>
+                <div className="cs-grid-2">
                   <div style={FIELD_STYLE}>
                     <div style={FIELD_HEADER_STYLE}>
                       <label style={LABEL_STYLE}>
@@ -2423,13 +2430,13 @@ export function DriverAuthPanel({
         >
           <TabPane tab="OAuth 授权码（推荐）" itemKey="auth_code">
             <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
-              <Steps type="basic" size="small" current={odStepCurrent}>
+              <Steps type="basic" size="small" direction={isMobile ? 'vertical' : 'horizontal'} current={odStepCurrent}>
                 <Steps.Step title="填入 Azure 凭证" description="Client ID 与密钥" />
                 <Steps.Step title="打开微软授权页" description="登录并同意访问" />
                 <Steps.Step title="换取 Token" description="自动填充 Token" />
               </Steps>
 
-              <div style={TWO_COL_STYLE}>
+              <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>Azure Client ID *</label>
                   <Input
@@ -2471,7 +2478,7 @@ export function DriverAuthPanel({
                 Azure Web 应用须填写客户端密码的 <strong>值 (Value)</strong>（不是 Secret ID）；移动/桌面公共客户端可留空。
               </span>
 
-              <div style={TWO_COL_STYLE}>
+              <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>Tenant ID（可选）</label>
                   <Input
@@ -2497,7 +2504,7 @@ export function DriverAuthPanel({
                     </Text>
                   </div>
                   <Input
-                    style={{ fontFamily: MONO_FONT }}
+                    className="cs-mono"
                     value={state.odRedirectUri}
                     onChange={(val) => {
                       onChange({ odRedirectUri: val });
@@ -2511,25 +2518,25 @@ export function DriverAuthPanel({
               <Space wrap spacing={8}>
                 <Button
                   size="small"
-                  type="primary"
-                  theme="solid"
+                  type={odAuthSession?.auth_url ? 'tertiary' : 'primary'}
+                  theme={odAuthSession?.auth_url ? 'light' : 'solid'}
                   icon={<IconLink />}
                   loading={odAuthStarting}
                   disabled={!state.odClientId.trim()}
                   onClick={() => void handleStartOneDriveAuth()}
                 >
-                  生成微软授权链接
+                  {odAuthSession?.auth_url ? '重新生成链接' : '生成微软授权链接'}
                 </Button>
                 {odAuthSession?.auth_url && (
                   <>
                     <Button
                       size="small"
-                      type="tertiary"
-                      theme="light"
+                      type="primary"
+                      theme="solid"
                       icon={<IconExternalOpen />}
                       onClick={() => void openExternalUrl(odAuthSession.auth_url)}
                     >
-                      重新打开授权页
+                      打开微软授权页
                     </Button>
                     <Button
                       size="small"
@@ -2589,7 +2596,7 @@ export function DriverAuthPanel({
                 description="设备码属于公共客户端流（不使用客户端密钥）：须先在 Azure 门户「身份验证 → 高级设置」开启「允许公共客户端流（Allow public client flows）」。"
               />
 
-              <div style={TWO_COL_STYLE}>
+              <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>Azure Client ID *</label>
                   <Input
@@ -2636,10 +2643,16 @@ export function DriverAuthPanel({
                   </Space>
                 </div>
 
-                {!odSession ? (
-                  <Text size="small" type="secondary">
-                    点击「获取设备码」向微软申请一次性授权码，无需配置重定向 URI 与客户端密钥。
-                  </Text>
+                {odStarting ? (
+                  <ListSkeleton rows={2} compact />
+                ) : !odSession ? (
+                  <EmptyState
+                    variant="idle"
+                    layout="horizontal"
+                    compact
+                    title="尚未获取设备码"
+                    description="点击右上角「获取设备码」向微软申请一次性授权码，无需配置重定向 URI 与客户端密钥"
+                  />
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div
@@ -2660,9 +2673,9 @@ export function DriverAuthPanel({
                           设备验证码（User Code）
                         </Text>
                         <span
+                          className="cs-mono"
                           style={{
-                            fontFamily: MONO_FONT,
-                            fontSize: 20,
+                            fontSize: 'var(--fn-font-xl)',
                             fontWeight: 700,
                             letterSpacing: 3,
                             color: 'var(--semi-color-primary)',
@@ -2716,7 +2729,7 @@ export function DriverAuthPanel({
                         )}
                       </Space>
                       {(odPollStatus === 'pending' || odPollStatus === 'slow_down') && (
-                        <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                        <Tag size="small" color="grey" type="light" className="cs-mono">
                           剩余 {formatCountdown(odRemainingSec)}
                         </Tag>
                       )}
@@ -2736,18 +2749,18 @@ export function DriverAuthPanel({
             <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
               <Space wrap spacing={8}>
                 <Text size="small">在任意电脑终端执行：</Text>
-                <span style={CODE_PILL_STYLE}>rclone authorize &quot;onedrive&quot;</span>
-                <Button
+                <Text
+                  code
                   size="small"
-                  type="tertiary"
-                  theme="light"
-                  icon={<IconCopy />}
-                  onClick={() => void handleCopy('rclone authorize "onedrive"', 'rclone 命令')}
+                  copyable={{
+                    content: 'rclone authorize "onedrive"',
+                    onCopy: () => notify.success('已复制 rclone 命令'),
+                  }}
                 >
-                  复制命令
-                </Button>
+                  rclone authorize &quot;onedrive&quot;
+                </Text>
               </Space>
-              <div style={TWO_COL_STYLE}>
+              <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>自定义 Client ID（可选）</label>
                   <Input
@@ -2793,13 +2806,13 @@ export function DriverAuthPanel({
                 )}
               </Space>
               {typeof odDriveMeta?.total_bytes === 'number' && odDriveMeta.total_bytes > 0 && (
-                <Text type="secondary" size="small" style={{ fontFamily: MONO_FONT }}>
+                <Text type="secondary" size="small" className="cs-mono">
                   {formatBytes(odDriveMeta.used_bytes ?? 0)} / {formatBytes(odDriveMeta.total_bytes)}
                 </Text>
               )}
             </div>
             {state.odDriveId && (
-              <Text type="tertiary" size="small" style={{ fontFamily: MONO_FONT }}>
+              <Text type="tertiary" size="small" className="cs-mono">
                 Drive ID: {state.odDriveId}
               </Text>
             )}
@@ -2819,7 +2832,7 @@ export function DriverAuthPanel({
           </div>
           <TextArea
             rows={2}
-            style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+            className="cs-mono"
             value={state.odTokenJson}
             onChange={(val) => onChange({ odTokenJson: val })}
             placeholder={
@@ -2830,11 +2843,11 @@ export function DriverAuthPanel({
           />
         </div>
 
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>Drive ID（可选，自动探测）</label>
             <Input
-              style={{ fontFamily: MONO_FONT }}
+              className="cs-mono"
               value={state.odDriveId}
               onChange={(val) => onChange({ odDriveId: val })}
               placeholder="留空自动探测主驱动器（SharePoint 可手填）"
@@ -2876,7 +2889,7 @@ export function DriverAuthPanel({
         >
           <TabPane tab="BYOC 桌面应用 OAuth（推荐）" itemKey="byoc">
             <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
-              <Steps type="basic" size="small" current={gdStepCurrent}>
+              <Steps type="basic" size="small" direction={isMobile ? 'vertical' : 'horizontal'} current={gdStepCurrent}>
                 <Steps.Step title="填入桌面端凭证" description="GCP Desktop App" />
                 <Steps.Step title="生成 PKCE 授权" description="登录 Google 同意" />
                 <Steps.Step title="换取 Token" description="粘贴回调 URL" />
@@ -2890,7 +2903,7 @@ export function DriverAuthPanel({
                 description="在 GCP「OAuth 同意屏幕」务必点击「发布应用（In Production）」，否则测试模式 Token 将在 7 天后失效。"
               />
 
-              <div style={TWO_COL_STYLE}>
+              <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>Client ID{isEdit ? '' : ' *'}</label>
                   <Input
@@ -2928,25 +2941,25 @@ export function DriverAuthPanel({
               <Space wrap spacing={8}>
                 <Button
                   size="small"
-                  type="primary"
-                  theme="solid"
+                  type={gdSession?.auth_url ? 'tertiary' : 'primary'}
+                  theme={gdSession?.auth_url ? 'light' : 'solid'}
                   icon={<IconLink />}
                   loading={gdAuthStarting}
                   disabled={!state.gdClientId.trim() || !state.gdClientSecret.trim()}
                   onClick={() => void handleStartGDriveAuth()}
                 >
-                  生成 PKCE 授权链接
+                  {gdSession?.auth_url ? '重新生成链接' : '生成 PKCE 授权链接'}
                 </Button>
                 {gdSession?.auth_url && (
                   <>
                     <Button
                       size="small"
-                      type="tertiary"
-                      theme="light"
+                      type="primary"
+                      theme="solid"
                       icon={<IconExternalOpen />}
                       onClick={() => void openExternalUrl(gdSession.auth_url)}
                     >
-                      重新打开授权页
+                      打开 Google 授权页
                     </Button>
                     <Button
                       size="small"
@@ -2962,7 +2975,7 @@ export function DriverAuthPanel({
               </Space>
 
               <span style={HINT_STYLE}>
-                回调地址：<code style={CODE_PILL_STYLE}>{gdSession?.redirect_uri || GDRIVE_REDIRECT_URI}</code>
+                回调地址：<Text code size="small">{gdSession?.redirect_uri || GDRIVE_REDIRECT_URI}</Text>
                 （跳转后提示无法访问属正常现象，复制地址栏完整 URL 粘贴到下方即可）
               </span>
 
@@ -3010,16 +3023,16 @@ export function DriverAuthPanel({
             <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
               <Space wrap spacing={8}>
                 <Text size="small">在任意电脑终端执行：</Text>
-                <span style={CODE_PILL_STYLE}>rclone authorize &quot;drive&quot;</span>
-                <Button
+                <Text
+                  code
                   size="small"
-                  type="tertiary"
-                  theme="light"
-                  icon={<IconCopy />}
-                  onClick={() => void handleCopy('rclone authorize "drive"', 'rclone 命令')}
+                  copyable={{
+                    content: 'rclone authorize "drive"',
+                    onCopy: () => notify.success('已复制 rclone 命令'),
+                  }}
                 >
-                  复制命令
-                </Button>
+                  rclone authorize &quot;drive&quot;
+                </Text>
               </Space>
               <div style={FIELD_STYLE}>
                 <div style={FIELD_HEADER_STYLE}>
@@ -3034,7 +3047,7 @@ export function DriverAuthPanel({
                 </div>
                 <TextArea
                   rows={4}
-                  style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                  className="cs-mono"
                   value={state.gdRcloneToken}
                   onChange={(val) => onChange({ gdRcloneToken: val })}
                   placeholder={
@@ -3056,7 +3069,7 @@ export function DriverAuthPanel({
     const showKey = state.sftpAuthMode === 'key' || state.sftpAuthMode === 'both';
     return (
       <div style={SECTION_STYLE}>
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>主机地址 (Host) *</label>
             <Input
@@ -3071,7 +3084,7 @@ export function DriverAuthPanel({
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>端口 (Port)</label>
             <Input
-              style={{ fontFamily: MONO_FONT }}
+              className="cs-mono"
               value={state.sftpPort}
               onChange={(val) => {
                 onChange({ sftpPort: val });
@@ -3082,7 +3095,7 @@ export function DriverAuthPanel({
           </div>
         </div>
 
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>用户名 (User) *</label>
             <Input
@@ -3143,7 +3156,7 @@ export function DriverAuthPanel({
               </div>
               <TextArea
                 rows={4}
-                style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                className="cs-mono"
                 value={state.sftpKeyPem}
                 onChange={(val) => onChange({ sftpKeyPem: val })}
                 placeholder={
@@ -3200,7 +3213,7 @@ export function DriverAuthPanel({
           </div>
           <TextArea
             rows={2}
-            style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+            className="cs-mono"
             value={state.sftpHostKeys}
             onChange={(val) => {
               onChange({ sftpHostKeys: val });
@@ -3209,41 +3222,31 @@ export function DriverAuthPanel({
             placeholder="点击右上角「获取主机公钥」自动捕获，或粘贴 ssh-ed25519 AAAA... / known_hosts 行"
           />
           {sftpHostKeyInfo ? (
-            <div
-              style={{
-                padding: '8px 10px',
-                borderRadius: 6,
-                border: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-fill-0)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 4,
-              }}
+            <Card
+              style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+              bodyStyle={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 4 }}
             >
-              <div style={FIELD_HEADER_STYLE}>
-                <Space spacing={6}>
-                  <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
-                  <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
-                    {sftpHostKeyInfo.key_type}
-                  </Tag>
-                  <Text size="small" type="secondary" style={{ fontFamily: MONO_FONT }}>
-                    {sftpHostKeyInfo.addr}
-                  </Text>
-                </Space>
-                <Button
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<IconCopy />}
-                  onClick={() => void handleCopy(sftpHostKeyInfo.fingerprint_sha256, '主机公钥指纹')}
-                >
-                  复制指纹
-                </Button>
-              </div>
-              <Text size="small" style={{ fontFamily: MONO_FONT, wordBreak: 'break-all' }}>
+              <Space spacing={6} wrap>
+                <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
+                <Tag size="small" color="grey" type="light" className="cs-mono">
+                  {sftpHostKeyInfo.key_type}
+                </Tag>
+                <Text size="small" type="secondary" className="cs-mono">
+                  {sftpHostKeyInfo.addr}
+                </Text>
+              </Space>
+              <Text
+                size="small"
+                code
+                copyable={{
+                  content: sftpHostKeyInfo.fingerprint_sha256,
+                  onCopy: () => notify.success('已复制主机公钥指纹'),
+                }}
+                style={{ wordBreak: 'break-all' }}
+              >
                 SHA256 指纹：{sftpHostKeyInfo.fingerprint_sha256}
               </Text>
-            </div>
+            </Card>
           ) : (
             <span style={HINT_STYLE}>
               推荐点击「获取主机公钥」通过 TOFU 捕获并核对服务端 SHA256 指纹，防范中间人攻击。
@@ -3257,7 +3260,7 @@ export function DriverAuthPanel({
   if (driver === 'smb') {
     return (
       <div style={SECTION_STYLE}>
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>服务器地址 / IP (Host) *</label>
             <Input
@@ -3269,7 +3272,7 @@ export function DriverAuthPanel({
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>端口 (Port)</label>
             <Input
-              style={{ fontFamily: MONO_FONT }}
+              className="cs-mono"
               value={state.smbPort}
               onChange={(val) => onChange({ smbPort: val })}
               placeholder="445"
@@ -3277,7 +3280,7 @@ export function DriverAuthPanel({
           </div>
         </div>
 
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>用户名 (User)</label>
             <Input
@@ -3304,7 +3307,7 @@ export function DriverAuthPanel({
           </div>
         </div>
 
-        <div style={TWO_COL_STYLE}>
+        <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>工作组 / 域 (Domain)</label>
             <Input
@@ -3316,7 +3319,7 @@ export function DriverAuthPanel({
           <div style={FIELD_STYLE}>
             <label style={LABEL_STYLE}>SPN（可选，集群 / Kerberos）</label>
             <Input
-              style={{ fontFamily: MONO_FONT }}
+              className="cs-mono"
               value={state.smbSpn}
               onChange={(val) => onChange({ smbSpn: val })}
               placeholder="可选，如 cifs/nas.corp.local"
@@ -3348,7 +3351,7 @@ export function DriverAuthPanel({
 
         <span style={HINT_STYLE}>
           提示：配置同步任务时，远端路径的第一级目录对应 SMB 共享名称，例如{' '}
-          <code style={CODE_PILL_STYLE}>/ShareName/Backup</code>。
+          <Text code size="small">/ShareName/Backup</Text>。
         </span>
       </div>
     );
@@ -3400,11 +3403,11 @@ export function DriverAuthPanel({
         />
       </div>
 
-      <div style={TWO_COL_STYLE}>
+      <div className="cs-grid-2">
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>Endpoint URL{endpointRequired ? ' *' : '（AWS 可留空）'}</label>
           <Input
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.s3Endpoint}
             onChange={(val) => {
               onChange({ s3Endpoint: val });
@@ -3416,7 +3419,7 @@ export function DriverAuthPanel({
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>Region（区域）</label>
           <Input
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.s3Region}
             onChange={(val) => {
               onChange({ s3Region: val });
@@ -3427,11 +3430,11 @@ export function DriverAuthPanel({
         </div>
       </div>
 
-      <div style={TWO_COL_STYLE}>
+      <div className="cs-grid-2">
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>存储桶名称 (Bucket) *</label>
           <Input
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.s3Bucket}
             onChange={(val) => {
               onChange({ s3Bucket: val });
@@ -3443,7 +3446,7 @@ export function DriverAuthPanel({
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>Access Key ID *</label>
           <Input
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.s3AccessKeyId}
             onChange={(val) => {
               onChange({ s3AccessKeyId: val });
@@ -3454,7 +3457,7 @@ export function DriverAuthPanel({
         </div>
       </div>
 
-      <div style={TWO_COL_STYLE}>
+      <div className="cs-grid-2">
         <div style={FIELD_STYLE}>
           <div style={FIELD_HEADER_STYLE}>
             <label style={LABEL_STYLE}>
@@ -3468,7 +3471,7 @@ export function DriverAuthPanel({
           </div>
           <Input
             mode="password"
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.s3SecretAccessKey}
             onChange={(val) => {
               onChange({ s3SecretAccessKey: val });
@@ -3490,7 +3493,7 @@ export function DriverAuthPanel({
           </div>
           <Input
             mode="password"
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             value={state.s3SessionToken}
             onChange={(val) => {
               onChange({ s3SessionToken: val });
@@ -3511,7 +3514,7 @@ export function DriverAuthPanel({
               <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
               <Text strong>存储桶连通正常：{s3VerifyResult.bucket}</Text>
               {s3VerifyResult.region && (
-                <Tag size="small" color="grey" type="light" style={{ fontFamily: MONO_FONT }}>
+                <Tag size="small" color="grey" type="light" className="cs-mono">
                   {s3VerifyResult.region}
                 </Tag>
               )}
@@ -3521,7 +3524,7 @@ export function DriverAuthPanel({
             </Tag>
           </div>
           {s3VerifyResult.endpoint && (
-            <Text type="tertiary" size="small" style={{ fontFamily: MONO_FONT, wordBreak: 'break-all' }}>
+            <Text type="tertiary" size="small" className="cs-mono" style={{ wordBreak: 'break-all' }}>
               Endpoint: {s3VerifyResult.endpoint}
             </Text>
           )}
@@ -3531,7 +3534,7 @@ export function DriverAuthPanel({
       <Collapse>
         <Collapse.Panel header="S3 高级传输选项（寻址风格 / 分片大小 / 存储类型）" itemKey="s3-adv">
           <div style={SECTION_STYLE}>
-            <div style={TWO_COL_STYLE}>
+            <div className="cs-grid-2">
               <div style={FIELD_STYLE}>
                 <label style={LABEL_STYLE}>寻址风格 (force_path_style)</label>
                 <Select
@@ -3551,18 +3554,18 @@ export function DriverAuthPanel({
               <div style={FIELD_STYLE}>
                 <label style={LABEL_STYLE}>分片上传大小 (chunk_size)</label>
                 <Input
-                  style={{ fontFamily: MONO_FONT }}
+                  className="cs-mono"
                   value={state.s3ChunkSize}
                   onChange={(val) => onChange({ s3ChunkSize: val })}
                   placeholder="默认 8M（最小 5M）"
                 />
               </div>
             </div>
-            <div style={TWO_COL_STYLE}>
+            <div className="cs-grid-2">
               <div style={FIELD_STYLE}>
                 <label style={LABEL_STYLE}>存储类型 (storage_class，可选)</label>
                 <Input
-                  style={{ fontFamily: MONO_FONT }}
+                  className="cs-mono"
                   value={state.s3StorageClass}
                   onChange={(val) => onChange({ s3StorageClass: val })}
                   placeholder="如 STANDARD / STANDARD_IA / GLACIER"
@@ -3571,7 +3574,7 @@ export function DriverAuthPanel({
               <div style={FIELD_STYLE}>
                 <label style={LABEL_STYLE}>服务端加密 (SSE，可选)</label>
                 <Input
-                  style={{ fontFamily: MONO_FONT }}
+                  className="cs-mono"
                   value={state.s3Sse}
                   onChange={(val) => onChange({ s3Sse: val })}
                   placeholder="如 AES256 / aws:kms"
@@ -3643,76 +3646,60 @@ export function ProviderPickerWall({
   );
 
   const renderGrid = (drivers: DriverKey[]) => (
-    <div
-      className="cs-provider-grid"
-      style={{
-        display: 'grid',
-        gridTemplateColumns: compact
-          ? 'repeat(3, minmax(0, 1fr))'
-          : 'repeat(auto-fill, minmax(210px, 1fr))',
-        gap: compact ? 8 : 10,
-      }}
-    >
+    <Row gutter={[compact ? 8 : 10, compact ? 8 : 10]}>
       {drivers.map((drv) => {
         const meta = DRIVER_META[drv];
         const isSelected = selectedDriver === drv;
         return (
-          <div
-            key={drv}
-            role="button"
-            tabIndex={0}
-            className={isSelected ? 'cs-provider-card cs-provider-card-active' : 'cs-provider-card'}
-            onClick={() => onSelectDriver(drv)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onSelectDriver(drv);
-              }
-            }}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: compact ? 10 : 12,
-              padding: compact ? '10px 12px' : '12px 14px',
-              borderRadius: 8,
-              border: `1px solid ${isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-border)'}`,
-              backgroundColor: isSelected
-                ? 'var(--semi-color-primary-light-default)'
-                : 'var(--semi-color-bg-1)',
-              cursor: 'pointer',
-              transition: 'border-color 0.15s ease, background-color 0.15s ease',
-              userSelect: 'none',
-              minWidth: 0,
-            }}
-          >
-            <ProviderIcon driver={drv} size="md" framed />
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div
+          <Col key={drv} xs={24} sm={12} md={8}>
+            <div
+              role="button"
+              tabIndex={0}
+              style={{ cursor: 'pointer' }}
+              onClick={() => onSelectDriver(drv)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectDriver(drv);
+                }
+              }}
+            >
+              <Card
+                shadows="hover"
+                bodyStyle={{ padding: compact ? '10px 12px' : '12px 14px' }}
                 style={{
-                  fontSize: 13,
-                  fontWeight: 600,
-                  color: isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-text-0)',
-                  lineHeight: 1.35,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
+                  borderColor: isSelected ? 'var(--semi-color-primary)' : undefined,
+                  backgroundColor: isSelected
+                    ? 'var(--semi-color-primary-light-default)'
+                    : 'var(--semi-color-bg-1)',
                 }}
               >
-                {meta.label}
-              </div>
-              <Text
-                size="small"
-                type="tertiary"
-                ellipsis={{ showTooltip: true }}
-                style={{ display: 'block', marginTop: 2 }}
-              >
-                {meta.subtitle}
-              </Text>
+                <Card.Meta
+                  avatar={<ProviderIcon driver={drv} size="md" framed />}
+                  title={
+                    <Text
+                      strong
+                      ellipsis={{ showTooltip: true }}
+                      style={{
+                        display: 'block',
+                        color: isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-text-0)',
+                      }}
+                    >
+                      {meta.label}
+                    </Text>
+                  }
+                  description={
+                    <Text size="small" type="tertiary" ellipsis={{ showTooltip: true }}>
+                      {meta.subtitle}
+                    </Text>
+                  }
+                />
+              </Card>
             </div>
-          </div>
+          </Col>
         );
       })}
-    </div>
+    </Row>
   );
 
   return (
@@ -3720,7 +3707,7 @@ export function ProviderPickerWall({
       {(title || subtitle) && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           {title && (
-            <Text strong style={{ fontSize: compact ? 15 : 18 }}>
+            <Text strong className={compact ? 'cs-section-title' : 'cs-page-title'}>
               {title}
             </Text>
           )}
@@ -3753,17 +3740,22 @@ export function ProviderPickerWall({
         </RadioGroup>
         <Input
           size="small"
+          className="cs-search-input"
           prefix={<IconSearch />}
           placeholder="搜索云提供商或协议..."
           value={search}
           onChange={setSearch}
           showClear
-          style={{ width: 220 }}
         />
       </div>
 
       {filteredDrivers.length === 0 ? (
-        <Empty title="未找到匹配的云提供商" description="请尝试其他关键词或切换全部分类。" />
+        <EmptyState
+          variant="noResult"
+          compact
+          title="未找到匹配的云提供商"
+          description="请尝试其他关键词或切换全部分类"
+        />
       ) : cat === 'all' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 12 : 16 }}>
           {cloudDrivers.length > 0 && (
@@ -3798,7 +3790,7 @@ export interface CreateConnectionWizardProps {
   visible: boolean;
   initialDriver?: DriverKey | null;
   existingRemoteCount: number;
-  enableBetaBidiSync: boolean;
+  existingTasks?: SyncTaskItem[];
   onCancel: () => void;
   onCreated: (result: { remote: RemoteItem; task?: SyncTaskItem }) => void;
 }
@@ -3807,11 +3799,12 @@ export default function CreateConnectionWizard({
   visible,
   initialDriver,
   existingRemoteCount,
-  enableBetaBidiSync,
+  existingTasks,
   onCancel,
   onCreated,
 }: CreateConnectionWizardProps) {
   const queryClient = useQueryClient();
+  const { isMobile } = useViewport();
 
   const [step, setStep] = useState(0);
   const [driver, setDriver] = useState<DriverKey>('onedrive');
@@ -3827,13 +3820,15 @@ export default function CreateConnectionWizard({
   // Draft remote created at Step 1 -> Step 2 so Step 2 can browse real remote directories
   const [draftRemote, setDraftRemote] = useState<RemoteItem | null>(null);
   const draftRemoteRef = useRef<RemoteItem | null>(null);
+  const existingRemoteCountRef = useRef(existingRemoteCount);
+  existingRemoteCountRef.current = existingRemoteCount;
   const completedRef = useRef(false);
   const [stepSubmitting, setStepSubmitting] = useState(false);
 
   // Step 2 task settings
-  const [taskName, setTaskName] = useState('');
   const [localPath, setLocalPath] = useState('');
-  const [remotePath, setRemotePath] = useState('/fn-cloudsync');
+  const localPathEditedRef = useRef(false);
+  const [remotePath, setRemotePath] = useState('/');
   const [syncMode, setSyncMode] = useState<SyncModeKey>('bidirectional');
   const [deletePolicy, setDeletePolicy] = useState('trash_local');
   const [conflictPolicy, setConflictPolicy] = useState('keep_both_rename_local');
@@ -3849,7 +3844,7 @@ export default function CreateConnectionWizard({
   // Step 2 bottom-left Advanced Settings sub-modal
   const [advOpen, setAdvOpen] = useState(false);
   const [maxFileSizeMB, setMaxFileSizeMB] = useState(0);
-  const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp']);
+  const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp', 'code']);
   const [customExtensions, setCustomExtensions] = useState<string[]>([]);
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
@@ -3862,14 +3857,28 @@ export default function CreateConnectionWizard({
 
   // Folder picker sub-modal
   const [pickerMode, setPickerMode] = useState<'local' | 'remote' | null>(null);
+  const pendingDraftCleanupRef = useRef<RemoteItem | null>(null);
+  const cleanupInFlightRef = useRef(false);
 
   const cleanupOrphanDraft = useCallback(() => {
-    const orphan = draftRemoteRef.current;
-    if (orphan && !completedRef.current) {
-      draftRemoteRef.current = null;
-      setDraftRemote(null);
-      void api.deleteRemote(orphan.id, true).catch(() => {});
-    }
+    const orphan = pendingDraftCleanupRef.current ?? draftRemoteRef.current;
+    if (!orphan || completedRef.current || cleanupInFlightRef.current) return;
+    pendingDraftCleanupRef.current = orphan;
+    cleanupInFlightRef.current = true;
+    void api.deleteRemote(orphan.id, true)
+      .then(() => {
+        if (pendingDraftCleanupRef.current?.id === orphan.id) {
+          pendingDraftCleanupRef.current = null;
+          if (draftRemoteRef.current?.id === orphan.id) {
+            draftRemoteRef.current = null;
+            setDraftRemote(null);
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        cleanupInFlightRef.current = false;
+      });
   }, []);
 
   const applyDriverDefaults = useCallback(
@@ -3880,12 +3889,27 @@ export default function CreateConnectionWizard({
       setRateLimitQps(getDefaultQpsForDriver(nextDrv));
       setVerifiedSummary('');
       if (resetName) {
-        const suffix = existingRemoteCount > 0 ? ` ${existingRemoteCount + 1}` : '';
+        const count = existingRemoteCountRef.current;
+        const suffix = count > 0 ? ` ${count + 1}` : '';
         setConnName(`${DRIVER_META[nextDrv].label}${suffix}`);
       }
     },
-    [existingRemoteCount],
+    [],
   );
+
+  const { data: localRootsResp } = useQuery({
+    queryKey: ['folders', ''],
+    queryFn: () => api.listFolders(''),
+    enabled: visible,
+    staleTime: 30_000,
+  });
+
+  const defaultLocalRoot = useMemo(() => {
+    if (!localRootsResp) return '';
+    const entries = localRootsResp.entries ?? [];
+    const available = entries.find((entry) => !findLocalPathConflict(entry.path, existingTasks));
+    return available?.path ?? entries[0]?.path ?? '/';
+  }, [localRootsResp, existingTasks]);
 
   // Initialize wizard whenever opened
   useEffect(() => {
@@ -3893,6 +3917,7 @@ export default function CreateConnectionWizard({
       cleanupOrphanDraft();
       return;
     }
+    if (pendingDraftCleanupRef.current) cleanupOrphanDraft();
     completedRef.current = false;
     draftRemoteRef.current = null;
     setDraftRemote(null);
@@ -3904,12 +3929,11 @@ export default function CreateConnectionWizard({
     setAuthState(createDefaultDriverAuthState());
     applyDriverDefaults(startDriver, true);
 
-    setTaskName('');
+    localPathEditedRef.current = false;
     setLocalPath('');
-    setRemotePath('/fn-cloudsync');
-    const defaultMode: SyncModeKey = enableBetaBidiSync ? 'bidirectional' : 'upload_only';
-    setSyncMode(defaultMode);
-    setDeletePolicy(defaultMode === 'upload_only' ? 'ignore_delete' : 'trash_local');
+    setRemotePath('/');
+    setSyncMode('bidirectional');
+    setDeletePolicy('trash_local');
     setConflictPolicy('keep_both_rename_local');
 
     setCryptEnabled(false);
@@ -3921,7 +3945,7 @@ export default function CreateConnectionWizard({
 
     setAdvOpen(false);
     setMaxFileSizeMB(0);
-    setExcludedTypes(['temp']);
+    setExcludedTypes(['temp', 'code']);
     setCustomExtensions([]);
     setRawIgnoreText('');
     setMassDeleteThresholdPct(50);
@@ -3931,7 +3955,12 @@ export default function CreateConnectionWizard({
 
     setStartSyncNow(true);
     setPickerMode(null);
-  }, [visible, initialDriver, enableBetaBidiSync, applyDriverDefaults, cleanupOrphanDraft]);
+  }, [visible, initialDriver, applyDriverDefaults, cleanupOrphanDraft]);
+
+  useEffect(() => {
+    if (!visible || localPathEditedRef.current || !defaultLocalRoot || localPath) return;
+    setLocalPath(defaultLocalRoot);
+  }, [visible, defaultLocalRoot, localPath]);
 
   // Cleanup orphan draft remote on unmount
   useEffect(() => {
@@ -3966,6 +3995,7 @@ export default function CreateConnectionWizard({
   };
 
   const handleWizardCancel = () => {
+    if (stepSubmitting) return;
     cleanupOrphanDraft();
     onCancel();
   };
@@ -4003,7 +4033,14 @@ export default function CreateConnectionWizard({
           const oldId = activeDraft.id;
           draftRemoteRef.current = null;
           setDraftRemote(null);
-          await api.deleteRemote(oldId, true).catch(() => {});
+          try {
+            await api.deleteRemote(oldId, true);
+          } catch (err) {
+            notify.error(err instanceof Error ? err.message : '无法清理旧云端连接，请稍后重试');
+            draftRemoteRef.current = activeDraft;
+            setDraftRemote(activeDraft);
+            return;
+          }
           activeDraft = null;
         }
 
@@ -4047,12 +4084,13 @@ export default function CreateConnectionWizard({
         notify.warning('请选择本地 NAS 授权目录');
         return;
       }
-      if (!remotePath.trim()) {
-        notify.warning('请填写或选择云端远程路径');
+      const pathConflict = findLocalPathConflict(localPath, existingTasks);
+      if (pathConflict) {
+        notify.warning(formatLocalPathConflictMessage(pathConflict, localPath));
         return;
       }
-      if (syncMode === 'bidirectional' && !enableBetaBidiSync) {
-        notify.warning('当前已在系统设置中关闭创建双向同步任务，请选择单向同步或前往系统设置开启');
+      if (!remotePath.trim()) {
+        notify.warning('请填写或选择云端远程路径');
         return;
       }
       if (cryptEnabled) {
@@ -4077,7 +4115,6 @@ export default function CreateConnectionWizard({
     }
 
     const finalConnName = connName.trim() || DRIVER_META[driver].label;
-    const finalTaskName = taskName.trim() || deriveTaskNameFromPath(localPath, finalConnName);
     const normalizedRemote = normalizeRemotePathInput(remotePath);
     const effectiveDirEnc = cryptFilenameEnc === 'off' ? 'false' : cryptDirNameEnc ? 'true' : 'false';
 
@@ -4102,7 +4139,6 @@ export default function CreateConnectionWizard({
       });
 
       const createdTask = await api.createTask({
-        name: finalTaskName,
         remote_id: updatedRemote.id,
         local_path: localPath.trim(),
         remote_path: normalizedRemote,
@@ -4167,7 +4203,10 @@ export default function CreateConnectionWizard({
     bwDownKbps,
   ]);
 
-  const effectiveTaskNamePreview = taskName.trim() || deriveTaskNameFromPath(localPath, connName);
+  const localPathConflict = useMemo(
+    () => findLocalPathConflict(localPath, existingTasks),
+    [localPath, existingTasks],
+  );
 
   return (
     <>
@@ -4177,18 +4216,10 @@ export default function CreateConnectionWizard({
         width="min(780px, 94vw)"
         centered
         maskClosable={false}
-        onCancel={handleWizardCancel}
+        onCancel={stepSubmitting ? undefined : handleWizardCancel}
         bodyStyle={{ padding: 0 }}
         footer={
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              flexWrap: 'wrap',
-            }}
-          >
+          <div className="cs-modal-footer">
             <div>
               {step === 2 && (
                 <Button
@@ -4201,7 +4232,7 @@ export default function CreateConnectionWizard({
                 </Button>
               )}
             </div>
-            <Space spacing={8}>
+            <Space spacing={8} wrap>
               <Button theme="borderless" type="tertiary" onClick={handleWizardCancel} disabled={stepSubmitting}>
                 取消
               </Button>
@@ -4239,33 +4270,36 @@ export default function CreateConnectionWizard({
         }
       >
         {/* Top Synology-style 4-Step Progress Bar */}
-        <div
-          style={{
-            padding: '14px 20px',
-            borderBottom: '1px solid var(--semi-color-border)',
-            backgroundColor: 'var(--semi-color-fill-0)',
-          }}
-        >
-          <Steps current={step} size="small" type="basic">
-            <Steps.Step title="选择云提供商" />
-            <Steps.Step title="账号认证" />
-            <Steps.Step title="任务设置" />
-            <Steps.Step title="确认摘要" />
-          </Steps>
+        <div className="cs-wizard-steps">
+          {isMobile ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <Text strong>
+                  {WIZARD_STEP_TITLES[step]}
+                </Text>
+                <Text size="small" type="tertiary" className="cs-mono">
+                  步骤 {step + 1} / {WIZARD_STEP_TITLES.length}
+                </Text>
+              </div>
+              <Progress
+                percent={Math.round(((step + 1) / WIZARD_STEP_TITLES.length) * 100)}
+                size="small"
+                aria-label={`创建步骤 ${step + 1} / ${WIZARD_STEP_TITLES.length}`}
+              />
+            </div>
+          ) : (
+            <Steps current={step} size="small" type="basic">
+              <Steps.Step title="选择云提供商" />
+              <Steps.Step title="账号认证" />
+              <Steps.Step title="任务设置" />
+              <Steps.Step title="确认摘要" />
+            </Steps>
+          )}
         </div>
 
         {/* Scrollable Step Body */}
-        <div
-          style={{
-            padding: '18px 20px',
-            minHeight: 380,
-            maxHeight: '64vh',
-            overflowY: 'auto',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-          }}
-        >
+        <Spin spinning={stepSubmitting} tip="正在保存配置…">
+          <div className="cs-wizard-body">
           {/* Step 0: Provider Selection */}
           {step === 0 && (
             <ProviderPickerWall
@@ -4292,7 +4326,7 @@ export default function CreateConnectionWizard({
                 <Space spacing={10}>
                   <ProviderIcon driver={driver} size="md" framed />
                   <div>
-                    <Text strong style={{ display: 'block', fontSize: 14 }}>
+                    <Text strong className="cs-section-title" style={{ display: 'block' }}>
                       连接至 {DRIVER_META[driver].label}
                     </Text>
                     <Text size="small" type="tertiary">
@@ -4365,7 +4399,7 @@ export default function CreateConnectionWizard({
                           value={customProxyUrl}
                           onChange={setCustomProxyUrl}
                           placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
-                          style={{ marginTop: 6, fontFamily: MONO_FONT }}
+                          className="cs-mono" style={{ marginTop: 6 }}
                         />
                       )}
                     </div>
@@ -4373,7 +4407,7 @@ export default function CreateConnectionWizard({
                     <div style={FIELD_STYLE}>
                       <label style={LABEL_STYLE}>API 请求限频（QPS）</label>
                       <InputNumber
-                        style={{ width: 220 }}
+                        style={{ width: '100%', maxWidth: 220 }}
                         min={0}
                         max={100}
                         step={0.5}
@@ -4391,54 +4425,60 @@ export default function CreateConnectionWizard({
           {/* Step 2: Task Settings */}
           {step === 2 && (
             <>
-              <div style={TWO_COL_STYLE}>
-                <div style={FIELD_STYLE}>
-                  <label style={LABEL_STYLE}>连接名称 *</label>
-                  <Input value={connName} onChange={setConnName} maxLength={48} />
-                </div>
-                <div style={FIELD_STYLE}>
-                  <label style={LABEL_STYLE}>首个任务名称（留空自动命名）</label>
-                  <Input
-                    value={taskName}
-                    onChange={setTaskName}
-                    placeholder={deriveTaskNameFromPath(localPath, connName)}
-                    maxLength={64}
-                  />
-                </div>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>连接名称 *</label>
+                <Input value={connName} onChange={setConnName} maxLength={48} />
               </div>
 
-              <div style={TWO_COL_STYLE}>
-                <div style={FIELD_STYLE}>
-                  <label style={LABEL_STYLE}>本地路径（NAS 已授权目录）*</label>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <Input
-                      value={localPath}
-                      onChange={setLocalPath}
-                      prefix={<IconFolder />}
-                      placeholder="点击右侧「浏览」选择目录"
-                      style={{ flex: 1, fontFamily: MONO_FONT }}
-                    />
-                    <Button theme="light" type="tertiary" onClick={() => setPickerMode('local')}>
-                      浏览
-                    </Button>
+              <Row gutter={[12, 12]}>
+                <Col xs={24} sm={12}>
+                  <div style={FIELD_STYLE}>
+                    <label style={LABEL_STYLE}>源目录（NAS 已授权目录）*</label>
+                    <InputGroup style={{ display: 'flex', width: '100%' }}>
+                      <Input
+                        value={localPath}
+                        onChange={(val) => {
+                          localPathEditedRef.current = true;
+                          setLocalPath(val);
+                        }}
+                        prefix={<IconFolder />}
+                        placeholder="/"
+                        className="cs-mono" style={{ flex: 1 }}
+                      />
+                      <Button theme="light" type="tertiary" onClick={() => setPickerMode('local')}>
+                        浏览
+                      </Button>
+                    </InputGroup>
                   </div>
-                </div>
-                <div style={FIELD_STYLE}>
-                  <label style={LABEL_STYLE}>远程路径（云端目录）*</label>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <Input
-                      value={remotePath}
-                      onChange={setRemotePath}
-                      prefix={<IconCloud />}
-                      placeholder="/fn-cloudsync"
-                      style={{ flex: 1, fontFamily: MONO_FONT }}
-                    />
-                    <Button theme="light" type="tertiary" onClick={() => setPickerMode('remote')}>
-                      浏览
-                    </Button>
+                </Col>
+                <Col xs={24} sm={12}>
+                  <div style={FIELD_STYLE}>
+                    <label style={LABEL_STYLE}>远程路径（云端目录）*</label>
+                    <InputGroup style={{ display: 'flex', width: '100%' }}>
+                      <Input
+                        value={remotePath}
+                        onChange={setRemotePath}
+                        prefix={<IconCloud />}
+                        placeholder="/"
+                        className="cs-mono" style={{ flex: 1 }}
+                      />
+                      <Button theme="light" type="tertiary" onClick={() => setPickerMode('remote')}>
+                        浏览
+                      </Button>
+                    </InputGroup>
                   </div>
-                </div>
-              </div>
+                </Col>
+              </Row>
+
+              {localPathConflict && (
+                <Banner
+                  fullMode={false}
+                  type="warning"
+                  bordered
+                  closeIcon={null}
+                  description={formatLocalPathConflictMessage(localPathConflict, localPath)}
+                />
+              )}
 
               {/* Sync Direction */}
               <div style={FIELD_STYLE}>
@@ -4452,43 +4492,23 @@ export default function CreateConnectionWizard({
                     setSyncMode(next);
                     setDeletePolicy(next === 'upload_only' ? 'ignore_delete' : 'trash_local');
                   }}
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                    gap: 8,
-                    width: '100%',
-                  }}
+                  className="cs-grid-3"
                 >
-                  {(['bidirectional', 'download_only', 'upload_only'] as SyncModeKey[]).map((k) => {
-                    const bidiBlocked = k === 'bidirectional' && !enableBetaBidiSync;
-                    return (
-                      <Radio
-                        key={k}
-                        value={k}
-                        disabled={bidiBlocked}
-                        extra={
-                          bidiBlocked
-                            ? '已在全局设置中关闭新建双向同步'
-                            : SYNOLOGY_MODE_LABELS[k].desc
-                        }
-                        style={{ width: '100%' }}
-                      >
-                        <Space spacing={6}>
-                          <span>{SYNOLOGY_MODE_LABELS[k].label}</span>
-                          {bidiBlocked && (
-                            <Tag size="small" color="grey" type="light">
-                              未开启
-                            </Tag>
-                          )}
-                        </Space>
-                      </Radio>
-                    );
-                  })}
+                  {(['bidirectional', 'download_only', 'upload_only'] as SyncModeKey[]).map((k) => (
+                    <Radio
+                      key={k}
+                      value={k}
+                      extra={SYNOLOGY_MODE_LABELS[k].desc}
+                      style={{ width: '100%' }}
+                    >
+                      {SYNOLOGY_MODE_LABELS[k].label}
+                    </Radio>
+                  ))}
                 </RadioGroup>
               </div>
 
               {/* Delete & Conflict Policies */}
-              <div style={TWO_COL_STYLE}>
+              <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>删除策略</label>
                   <Select
@@ -4546,7 +4566,7 @@ export default function CreateConnectionWizard({
                       description="一旦启用数据加密，此连接创建后将无法停用加密或更改密码，系统亦无法找回明文密码。遗失密码与盐值将导致云端密文永久无法解密，请务必妥善离线备份。"
                     />
 
-                    <div style={TWO_COL_STYLE}>
+                    <div className="cs-grid-2">
                       <div style={FIELD_STYLE}>
                         <label style={LABEL_STYLE}>加密密码 (password) *</label>
                         <Input
@@ -4567,7 +4587,7 @@ export default function CreateConnectionWizard({
                       </div>
                     </div>
 
-                    <div style={TWO_COL_STYLE}>
+                    <div className="cs-grid-2">
                       <div style={FIELD_STYLE}>
                         <label style={LABEL_STYLE}>文件名加密模式</label>
                         <Select
@@ -4650,15 +4670,14 @@ export default function CreateConnectionWizard({
                       ),
                     },
                     { key: '连接名称', value: connName.trim() || DRIVER_META[driver].label },
-                    { key: '任务名称', value: effectiveTaskNamePreview },
                     {
-                      key: '本地路径',
-                      value: <span style={{ fontFamily: MONO_FONT }}>{localPath}</span>,
+                      key: '源目录',
+                      value: <span className="cs-mono">{localPath}</span>,
                     },
                     {
                       key: '远程路径',
                       value: (
-                        <span style={{ fontFamily: MONO_FONT }}>
+                        <span className="cs-mono">
                           {normalizeRemotePathInput(remotePath)}
                         </span>
                       ),
@@ -4695,7 +4714,8 @@ export default function CreateConnectionWizard({
               </Checkbox>
             </>
           )}
-        </div>
+          </div>
+        </Spin>
       </Modal>
 
       {/* Bottom-left Advanced Settings Sub-Modal (Synology Cloud Sync style) */}
@@ -4709,7 +4729,7 @@ export default function CreateConnectionWizard({
         onOk={() => setAdvOpen(false)}
         okText="确定"
         cancelText="关闭"
-        bodyStyle={{ maxHeight: '70vh', overflowY: 'auto' }}
+        bodyStyle={isMobile ? undefined : { maxHeight: '70vh', overflowY: 'auto' }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {/* Max File Size */}
@@ -4739,17 +4759,13 @@ export default function CreateConnectionWizard({
             <CheckboxGroup
               value={excludedTypes}
               onChange={(vals) => setExcludedTypes(vals as string[])}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                gap: 8,
-              }}
+              className="cs-grid-2"
             >
               {FILE_TYPE_GROUPS.map((g) => (
                 <Checkbox
                   key={g.id}
                   value={g.id}
-                  extra={<span style={{ fontFamily: MONO_FONT, fontSize: 11 }}>{g.hint}</span>}
+                  extra={<span className="cs-mono">{g.hint}</span>}
                 >
                   {g.label}
                 </Checkbox>
@@ -4774,7 +4790,7 @@ export default function CreateConnectionWizard({
             <label style={LABEL_STYLE}>自定义忽略规则（gitignore 语法，每行一条）</label>
             <TextArea
               rows={2}
-              style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+              className="cs-mono"
               value={rawIgnoreText}
               onChange={setRawIgnoreText}
               placeholder={'*.part\n/temp_cache/\n!important.tmp'}
@@ -4784,11 +4800,11 @@ export default function CreateConnectionWizard({
           <Divider margin={2} />
 
           {/* Safety & Polling */}
-          <div style={TWO_COL_STYLE}>
+          <div className="cs-grid-2">
             <div style={FIELD_STYLE}>
               <div style={FIELD_HEADER_STYLE}>
                 <label style={LABEL_STYLE}>大量删除熔断阈值</label>
-                <Text size="small" style={{ fontFamily: MONO_FONT }}>
+                <Text size="small" className="cs-mono">
                   {massDeleteThresholdPct}%
                 </Text>
               </div>
@@ -4817,11 +4833,11 @@ export default function CreateConnectionWizard({
           </div>
 
           {/* Connection Bandwidth Limits */}
-          <div style={TWO_COL_STYLE}>
+          <div className="cs-grid-2">
             <div style={FIELD_STYLE}>
               <div style={FIELD_HEADER_STYLE}>
                 <label style={LABEL_STYLE}>连接上传限速（KB/s）</label>
-                <Text size="small" type="tertiary" style={{ fontFamily: MONO_FONT }}>
+                <Text size="small" type="tertiary" className="cs-mono">
                   {formatSpeedLimitHint(bwUpKbps)}
                 </Text>
               </div>
@@ -4837,7 +4853,7 @@ export default function CreateConnectionWizard({
             <div style={FIELD_STYLE}>
               <div style={FIELD_HEADER_STYLE}>
                 <label style={LABEL_STYLE}>连接下载限速（KB/s）</label>
-                <Text size="small" type="tertiary" style={{ fontFamily: MONO_FONT }}>
+                <Text size="small" type="tertiary" className="cs-mono">
                   {formatSpeedLimitHint(bwDownKbps)}
                 </Text>
               </div>
@@ -4860,11 +4876,13 @@ export default function CreateConnectionWizard({
         remoteId={draftRemote?.id}
         remoteName={connName}
         initialPath={pickerMode === 'remote' ? remotePath : localPath}
+        existingTasks={existingTasks}
         onCancel={() => setPickerMode(null)}
         onSelect={(picked) => {
           if (pickerMode === 'remote') {
             setRemotePath(picked);
           } else {
+            localPathEditedRef.current = true;
             setLocalPath(picked);
           }
           setPickerMode(null);

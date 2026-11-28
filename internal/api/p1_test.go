@@ -215,7 +215,6 @@ func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 
 	// Create bidirectional task with keep_both_rename_local
 	createTaskBody, _ := json.Marshal(map[string]any{
-		"name":            "Conflict Resolution Task",
 		"remote_id":       remoteID,
 		"local_path":      localSyncDir,
 		"remote_path":     "/sync",
@@ -406,7 +405,7 @@ func TestConflictDeleteKeepsLocalWhenRemoteUnavailable(t *testing.T) {
 	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{ID: "remote", Name: "WebDAV", Driver: "webdav"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.store.CreateTask(ctx, store.SyncTask{ID: "task", Name: "Task", RemoteID: "remote", LocalPath: allowed, RemotePath: "/", Mode: "bidirectional"}); err != nil {
+	if err := srv.store.CreateTask(ctx, store.SyncTask{ID: "task", RemoteID: "remote", LocalPath: allowed, RemotePath: "/", Mode: "bidirectional"}); err != nil {
 		t.Fatal(err)
 	}
 	copyPath := filepath.Join(allowed, "copy.txt")
@@ -494,7 +493,6 @@ func TestTaskActionsAPIPersistence(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &remResp)
 
 	createTaskBody, _ := json.Marshal(map[string]any{
-		"name":          "Actions Persistence Task",
 		"remote_id":     remResp.Data.ID,
 		"local_path":    localSyncDir,
 		"remote_path":   "/sync",

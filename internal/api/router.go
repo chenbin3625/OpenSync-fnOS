@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"net/url"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -142,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 	// Conflicts, logs & live transfer snapshots
 	protected.HandleFunc("GET /api/v1/conflicts", s.handleListConflicts)
 	protected.HandleFunc("GET /api/v1/conflicts/search", s.handleSearchConflicts)
+	protected.HandleFunc("POST /api/v1/conflicts/acknowledge-all", s.handleAcknowledgeAllConflicts)
 	protected.HandleFunc("POST /api/v1/conflicts/{id}/resolve", s.handleResolveConflict)
 	protected.HandleFunc("GET /api/v1/logs", s.handleListLogs)
 	protected.HandleFunc("GET /api/v1/transfers/active", s.handleActiveTransfers)
@@ -170,17 +173,17 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusOK, map[string]any{
-		"version":         config.Version,
-		"commit":          config.Commit,
-		"build_time":      config.BuildTime,
-		"go_version":      runtime.Version(),
-		"os":              runtime.GOOS,
-		"arch":            runtime.GOARCH,
-		"dev_mode":        s.devMode,
-		"uptime_sec":      int64(time.Since(s.startedAt).Seconds()),
-		"ws_clients":      s.wsHub.ClientCount(),
-		"gateway":         ExtractGatewayIdentity(r),
-		"fnos":            s.fnosMgr.Snapshot(),
+		"version":           config.Version,
+		"commit":            config.Commit,
+		"build_time":        config.BuildTime,
+		"go_version":        runtime.Version(),
+		"os":                runtime.GOOS,
+		"arch":              runtime.GOARCH,
+		"dev_mode":          s.devMode,
+		"uptime_sec":        int64(time.Since(s.startedAt).Seconds()),
+		"ws_clients":        s.wsHub.ClientCount(),
+		"gateway":           ExtractGatewayIdentity(r),
+		"fnos":              s.fnosMgr.Snapshot(),
 		"db":                dbStats,
 		"supported_drivers": []string{"webdav", "quark", "uc", "pan123", "onedrive", "gdrive", "sftp", "smb", "s3"},
 	})
@@ -221,6 +224,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_READ_FAILED", err.Error())
 		return
 	}
+	settings.EnableBetaBidiSync = true
 	writeData(w, http.StatusOK, settings)
 }
 
@@ -230,11 +234,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	if settings.ProxyURL != "" {
-		if _, err := url.ParseRequestURI(settings.ProxyURL); err != nil {
-			writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "代理地址格式不正确，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891")
-			return
-		}
+	settings.ProxyURL = strings.TrimSpace(settings.ProxyURL)
+	if strings.EqualFold(settings.ProxyURL, "direct") {
+		settings.ProxyURL = "direct"
+	}
+	if err := provider.ValidateProxySetting(settings.ProxyURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct")
+		return
 	}
 	if settings.BandwidthSchedule != nil {
 		if settings.BandwidthSchedule.StartHour < 0 || settings.BandwidthSchedule.StartHour > 23 ||
@@ -255,6 +261,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
 	}
+	settings.EnableBetaBidiSync = true
 	if err := s.store.SaveSettings(r.Context(), settings); err != nil {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
 		return
@@ -262,77 +269,198 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, settings)
 }
 
+func remoteTargetSummary(rem store.Remote) string {
+	switch rem.Driver {
+	case string(provider.DriverWebDAV):
+		if u := strings.TrimSpace(rem.Config["url"]); u != "" {
+			return redactURLCredentials(u)
+		}
+		return "WebDAV"
+	case string(provider.DriverS3):
+		endpoint := redactURLCredentials(strings.TrimSpace(rem.Config["endpoint"]))
+		bucket := strings.TrimSpace(rem.Config["bucket"])
+		region := strings.TrimSpace(rem.Config["region"])
+		switch {
+		case endpoint != "" && bucket != "":
+			return strings.TrimRight(endpoint, "/") + "/" + bucket
+		case endpoint != "":
+			return endpoint
+		case bucket != "" && region != "":
+			return fmt.Sprintf("s3://%s (%s)", bucket, region)
+		case bucket != "":
+			return "s3://" + bucket
+		default:
+			return "S3"
+		}
+	case string(provider.DriverSFTP):
+		host := strings.TrimSpace(rem.Config["host"])
+		port := strings.TrimSpace(rem.Config["port"])
+		if host != "" {
+			if port == "" {
+				port = "22"
+			}
+			return fmt.Sprintf("sftp://%s:%s", host, port)
+		}
+		return "SFTP"
+	case string(provider.DriverSMB):
+		host := strings.TrimSpace(rem.Config["host"])
+		port := strings.TrimSpace(rem.Config["port"])
+		if host != "" {
+			if port != "" && port != "445" {
+				return fmt.Sprintf("smb://%s:%s", host, port)
+			}
+			return fmt.Sprintf("smb://%s", host)
+		}
+		return "SMB"
+	case "ftp":
+		host := strings.TrimSpace(rem.Config["host"])
+		port := strings.TrimSpace(rem.Config["port"])
+		if host != "" {
+			if port != "" {
+				return fmt.Sprintf("ftp://%s:%s", host, port)
+			}
+			return fmt.Sprintf("ftp://%s", host)
+		}
+		return "FTP"
+	case string(provider.DriverQuark):
+		if base := strings.TrimSpace(rem.Config["base_url"]); base != "" {
+			return redactURLCredentials(base)
+		}
+		return "https://drive-pc.quark.cn"
+	case string(provider.DriverUC):
+		if base := strings.TrimSpace(rem.Config["base_url"]); base != "" {
+			return redactURLCredentials(base)
+		}
+		return "https://pc-api.uc.cn"
+	case string(provider.DriverPan123):
+		if pan123.NormalizeProtocol(rem.Config["protocol"]) == pan123.ProtocolWeb {
+			if webAPI := strings.TrimSpace(rem.Config["web_api_url"]); webAPI != "" {
+				return redactURLCredentials(webAPI)
+			}
+			return "123 云盘 (Web)"
+		}
+		if openAPI := strings.TrimSpace(rem.Config["open_api_base_url"]); openAPI != "" {
+			return redactURLCredentials(openAPI)
+		}
+		return "123 云盘 (Open API)"
+	case string(provider.DriverOneDrive):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
+			return "Microsoft Graph (21Vianet CN)"
+		}
+		return "Microsoft Graph (Global)"
+	case string(provider.DriverGDrive):
+		return "Google Drive API"
+	default:
+		return rem.Driver
+	}
+}
+
 func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ProxyURL string `json:"proxy_url"`
+		ProxyURL *string `json:"proxy_url"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	proxyURL := strings.TrimSpace(req.ProxyURL)
-	if proxyURL == "" {
-		if settings, err := s.store.GetSettings(r.Context()); err == nil {
-			proxyURL = settings.ProxyURL
-		}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
 	}
 
-	transport := &http.Transport{
-		TLSHandshakeTimeout: 6 * time.Second,
-	}
-	if proxyURL != "" && proxyURL != "direct" {
-		parsed, err := url.Parse(proxyURL)
+	var proxyURL string
+	if req.ProxyURL != nil {
+		proxyURL = strings.TrimSpace(*req.ProxyURL)
+	} else {
+		settings, err := s.store.GetSettings(r.Context())
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+			writeError(w, http.StatusInternalServerError, "SETTINGS_READ_FAILED", err.Error())
 			return
 		}
-		transport.Proxy = http.ProxyURL(parsed)
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   8 * time.Second,
+		proxyURL = strings.TrimSpace(settings.ProxyURL)
 	}
 
-	targets := []struct {
-		Name string
-		URL  string
-	}{
-		{Name: "OneDrive (Microsoft Graph)", URL: "https://graph.microsoft.com/v1.0/$metadata"},
-		{Name: "Google Drive (Google APIs)", URL: "https://www.googleapis.com/discovery/v1/apis/drive/v3/rest"},
-		{Name: "Quark Pan", URL: "https://drive-pc.quark.cn/"},
+	if strings.EqualFold(proxyURL, "direct") {
+		proxyURL = "direct"
+	}
+	if err := provider.ValidateProxySetting(proxyURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct")
+		return
+	}
+
+	remotes, err := s.store.ListRemotes(r.Context(), s.cipher)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTES_LIST_FAILED", err.Error())
+		return
 	}
 
 	type targetResult struct {
-		Name       string `json:"name"`
-		URL        string `json:"url"`
-		Reachable  bool   `json:"reachable"`
-		StatusCode int    `json:"status_code,omitempty"`
-		LatencyMs  int64  `json:"latency_ms"`
-		Error      string `json:"error,omitempty"`
+		RemoteID       string `json:"remote_id,omitempty"`
+		Name           string `json:"name"`
+		Driver         string `json:"driver,omitempty"`
+		URL            string `json:"url"`
+		ProxySource    string `json:"proxy_source,omitempty"`
+		EffectiveProxy string `json:"effective_proxy,omitempty"`
+		Reachable      bool   `json:"reachable"`
+		StatusCode     int    `json:"status_code,omitempty"`
+		LatencyMs      int64  `json:"latency_ms"`
+		Error          string `json:"error,omitempty"`
 	}
 
-	results := make([]targetResult, 0, len(targets))
-	for _, t := range targets {
-		start := time.Now()
-		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-		httpReq, _ := http.NewRequestWithContext(ctx, http.MethodHead, t.URL, nil)
-		resp, err := client.Do(httpReq)
-		cancel()
-		tr := targetResult{
-			Name:      t.Name,
-			URL:       t.URL,
-			LatencyMs: time.Since(start).Milliseconds(),
+	results := make([]targetResult, len(remotes))
+	if len(remotes) > 0 {
+		const maxConcurrentProbes = 4
+		sem := make(chan struct{}, maxConcurrentProbes)
+		var wg sync.WaitGroup
+		for i, rem := range remotes {
+			if r.Context().Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(idx int, rem store.Remote) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-r.Context().Done():
+					return
+				}
+
+				effectiveProxy := proxyURL
+				proxySource := "global"
+				if override := strings.TrimSpace(rem.ProxyURL); override != "" {
+					effectiveProxy = override
+					if strings.EqualFold(override, "direct") {
+						proxySource = "direct"
+					} else {
+						proxySource = "remote_override"
+					}
+				}
+
+				probeCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+				_, latencyMs, testErr := s.probeRemoteConnection(probeCtx, rem, effectiveProxy, false)
+				cancel()
+
+				tr := targetResult{
+					RemoteID:       rem.ID,
+					Name:           rem.Name,
+					Driver:         rem.Driver,
+					URL:            remoteTargetSummary(rem),
+					ProxySource:    proxySource,
+					EffectiveProxy: redactURLCredentials(effectiveProxy),
+					Reachable:      testErr == nil,
+					LatencyMs:      latencyMs,
+				}
+				if testErr != nil {
+					tr.Error = testErr.Error()
+				}
+				results[idx] = tr
+			}(i, rem)
 		}
-		if err != nil {
-			tr.Error = err.Error()
-		} else {
-			tr.Reachable = true
-			tr.StatusCode = resp.StatusCode
-			_ = resp.Body.Close()
-		}
-		results = append(results, tr)
+		wg.Wait()
+	}
+	if r.Context().Err() != nil {
+		return
 	}
 
 	writeData(w, http.StatusOK, map[string]any{
-		"proxy_url": proxyURL,
+		"proxy_url": redactURLCredentials(proxyURL),
 		"results":   results,
 	})
 }
@@ -461,23 +589,52 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "REMOTE_CREATE_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusCreated, store.MaskRemoteSecrets(req))
+	created, err := s.store.GetRemote(r.Context(), s.cipher, req.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusCreated, store.MaskRemoteSecrets(created))
 }
 
 func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	cascadeRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("cascade")))
 	if cascadeRaw == "true" || cascadeRaw == "1" {
+		remove := func() error { return s.store.DeleteRemoteCascade(r.Context(), id) }
+		var err error
 		if s.scheduler != nil {
+			var taskIDs []string
 			if tasks, terr := s.store.ListTasks(r.Context()); terr == nil {
 				for _, t := range tasks {
 					if t.RemoteID == id {
-						_ = s.scheduler.Pause(t.ID)
+						taskIDs = append(taskIDs, t.ID)
 					}
 				}
+			} else {
+				writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", terr.Error())
+				return
 			}
+			if err := s.scheduler.CancelRunsForRemoval(taskIDs...); err != nil {
+				writeError(w, http.StatusConflict, "REMOTE_TASKS_STILL_RUNNING", "关联同步任务正在处理文件冲突，请稍后重试")
+				return
+			}
+			waitCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			defer cancel()
+			for _, taskID := range taskIDs {
+				if werr := s.scheduler.WaitTaskIdle(waitCtx, taskID); werr != nil {
+					writeError(w, http.StatusConflict, "REMOTE_TASKS_STILL_RUNNING", "关联同步任务尚未停止，请稍后重试")
+					return
+				}
+			}
+			err = s.scheduler.UpdateRemoteSettings(id, remove)
+		} else {
+			err = remove()
 		}
-		err := s.store.DeleteRemoteCascade(r.Context(), id)
+		if errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			writeError(w, http.StatusConflict, "REMOTE_TASKS_STILL_RUNNING", "关联同步任务尚未停止，请稍后重试")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
 			return
@@ -529,16 +686,74 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, response)
 }
 
+func resolveCanonicalPathForCompare(p string) string {
+	clean := store.NormalizeLocalPath(p)
+	if clean == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func (s *Server) validateTaskLocalPathConflict(ctx context.Context, validLocal, excludeTaskID string) error {
+	tasks, err := s.store.ListTasks(ctx)
+	if err != nil {
+		return err
+	}
+	candCanon := resolveCanonicalPathForCompare(validLocal)
+	for _, existing := range tasks {
+		if excludeTaskID != "" && existing.ID == excludeTaskID {
+			continue
+		}
+		existingClean := store.NormalizeLocalPath(existing.LocalPath)
+		existingCanon := resolveCanonicalPathForCompare(existing.LocalPath)
+		if kind := store.CheckLocalPathConflict(candCanon, existingCanon); kind != store.PathConflictNone {
+			return &store.LocalPathConflictError{
+				Kind:           kind,
+				CandidatePath:  validLocal,
+				ExistingTaskID: existing.ID,
+				ExistingPath:   existingClean,
+			}
+		}
+		if existingCanon != existingClean {
+			if kind := store.CheckLocalPathConflict(validLocal, existingClean); kind != store.PathConflictNone {
+				return &store.LocalPathConflictError{
+					Kind:           kind,
+					CandidatePath:  validLocal,
+					ExistingTaskID: existing.ID,
+					ExistingPath:   existingClean,
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func writeTaskPathConflictError(w http.ResponseWriter, err error) bool {
+	var pathErr *store.LocalPathConflictError
+	if !errors.As(err, &pathErr) {
+		return false
+	}
+	code := "LOCAL_PATH_NESTED"
+	if pathErr.Kind == store.PathConflictDuplicate {
+		code = "LOCAL_PATH_DUPLICATE"
+	}
+	writeError(w, http.StatusConflict, code, pathErr.Error())
+	return true
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req store.SyncTask
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
 	req.RemoteID = strings.TrimSpace(req.RemoteID)
-	if req.Name == "" || req.RemoteID == "" || req.RemotePath == "" {
-		writeError(w, http.StatusBadRequest, "INVALID_TASK", "任务名称、关联网盘和远端路径均为必填项")
+	req.LocalPath = strings.TrimSpace(req.LocalPath)
+	if req.RemoteID == "" || req.LocalPath == "" || req.RemotePath == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_TASK", "关联网盘、源目录和远端路径均为必填项")
 		return
 	}
 	if !provider.ValidTaskRoot(req.RemotePath) {
@@ -560,6 +775,13 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, "INVALID_LOCAL_PATH", err.Error())
 		return
 	}
+	if err := s.validateTaskLocalPathConflict(r.Context(), validLocal, ""); err != nil {
+		if writeTaskPathConflictError(w, err) {
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return
+	}
 	if req.MaxFileSizeMB < 0 {
 		req.MaxFileSizeMB = 0
 	}
@@ -567,6 +789,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	req.ID = ulid.Make().String()
 	req.Enabled = true
 	if err := s.store.CreateTask(r.Context(), req); err != nil {
+		if writeTaskPathConflictError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "TASK_CREATE_FAILED", err.Error())
 		return
 	}
@@ -574,15 +799,37 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
 	s.wsHub.Broadcast("task.state", map[string]any{"task_id": req.ID, "status": "idle"})
-	writeData(w, http.StatusCreated, req)
+	created, err := s.store.GetTask(r.Context(), req.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusCreated, created)
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	remove := func() error { return s.store.DeleteTask(r.Context(), id) }
+	var err error
 	if s.scheduler != nil {
-		_ = s.scheduler.Pause(id)
+		if err := s.scheduler.CancelRunsForRemoval(id); err != nil {
+			writeError(w, http.StatusConflict, "TASK_STILL_RUNNING", "同步任务正在处理文件冲突，请稍后重试")
+			return
+		}
+		waitCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		if err := s.scheduler.WaitTaskIdle(waitCtx, id); err != nil {
+			writeError(w, http.StatusConflict, "TASK_STILL_RUNNING", "同步任务尚未停止，请稍后重试")
+			return
+		}
+		err = s.scheduler.UpdateTaskConfig(id, remove)
+	} else {
+		err = remove()
 	}
-	err := s.store.DeleteTask(r.Context(), id)
+	if errors.Is(err, engine.ErrTaskAlreadyRunning) {
+		writeError(w, http.StatusConflict, "TASK_STILL_RUNNING", "同步任务尚未停止，请稍后重试")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "同步任务不存在")
 		return

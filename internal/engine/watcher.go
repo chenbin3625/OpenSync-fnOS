@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 )
+
+var errWatchQuota = errors.New("inotify watch quota reached")
 
 const (
 	defaultDebounceWindow  = 3 * time.Second
@@ -31,15 +34,15 @@ type WatcherConfig struct {
 }
 
 type watchedTask struct {
-	taskID       string
-	rootDir      string
-	evalRoot     string
-	ignore       *IgnoreMatcher
-	dirs         map[string]struct{}
-	timer        *time.Timer
-	dirtyPaths   map[string]struct{}
-	gen          uint64
-	retryCount   int
+	taskID     string
+	rootDir    string
+	evalRoot   string
+	ignore     *IgnoreMatcher
+	dirs       map[string]struct{}
+	timer      *time.Timer
+	dirtyPaths map[string]struct{}
+	gen        uint64
+	retryCount int
 }
 
 type fileStatSnap struct {
@@ -59,16 +62,16 @@ type LocalWatcher struct {
 	maxWatchRatio   float64
 	maxUserWatches  int
 
-	mu            sync.Mutex
-	tasks         map[string]*watchedTask
-	dirRefCount   map[string]int
-	suppressed    map[string]time.Time
-	quotaAlerted  bool
-	started       bool
-	closed        bool
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	mu           sync.Mutex
+	tasks        map[string]*watchedTask
+	dirRefCount  map[string]int
+	suppressed   map[string]time.Time
+	quotaAlerted bool
+	started      bool
+	closed       bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
 }
 
 // NewLocalWatcher constructs a LocalWatcher. Call Start(ctx) to begin processing events
@@ -273,7 +276,22 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 	w.tasks[taskID] = wt
 	w.mu.Unlock()
 
-	return w.watchSubtree(taskID, cleanRoot)
+	if err := w.watchSubtree(taskID, cleanRoot); err != nil {
+		w.RemoveTask(taskID)
+		return err
+	}
+	w.mu.Lock()
+	wt, exists := w.tasks[taskID]
+	rootWatched := false
+	if exists && wt != nil {
+		_, rootWatched = wt.dirs[cleanRoot]
+	}
+	w.mu.Unlock()
+	if !rootWatched {
+		w.RemoveTask(taskID)
+		return fmt.Errorf("watch root %q could not be registered", cleanRoot)
+	}
+	return nil
 }
 
 // WatchDir adds recursive watches for a newly created directory belonging to taskID.
@@ -353,28 +371,34 @@ func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
 			}
 		}
 
-		if ok := w.addDirWatch(taskID, filepath.Clean(absPath)); !ok {
-			// Quota reached; stop walking deeper gracefully.
+		ok, watchErr := w.addDirWatch(taskID, filepath.Clean(absPath))
+		if watchErr != nil {
+			if errors.Is(watchErr, errWatchQuota) {
+				return fs.SkipAll
+			}
+			return watchErr
+		}
+		if !ok {
 			return fs.SkipAll
 		}
 		return nil
 	})
 }
 
-func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) bool {
+func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) (bool, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return false
+		return false, nil
 	}
 	wt, ok := w.tasks[taskID]
 	if !ok {
 		w.mu.Unlock()
-		return false
+		return false, nil
 	}
 	if _, already := wt.dirs[cleanDir]; already {
 		w.mu.Unlock()
-		return true
+		return true, nil
 	}
 
 	needOSWatch := w.dirRefCount[cleanDir] == 0
@@ -399,15 +423,14 @@ func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) bool {
 					"limit":   limit,
 				})
 			}
-			return false
+			return false, errWatchQuota
 		}
 	}
 	w.mu.Unlock()
 
 	if needOSWatch {
 		if err := w.fsw.Add(cleanDir); err != nil {
-			// Best-effort: directory may have vanished concurrently or lack permission.
-			return true
+			return false, err
 		}
 	}
 
@@ -420,10 +443,10 @@ func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) bool {
 	} else if needOSWatch {
 		w.mu.Unlock()
 		_ = w.fsw.Remove(cleanDir)
-		return false
+		return false, nil
 	}
 	w.mu.Unlock()
-	return true
+	return true, nil
 }
 
 func (w *LocalWatcher) eventLoop() {

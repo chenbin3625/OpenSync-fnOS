@@ -1,5 +1,5 @@
 import type { DriverKey, SyncModeKey } from './format';
-import type { RemoteItem } from './api';
+import type { RemoteItem, SyncTaskItem } from './api';
 
 export const DRIVER_ORDER: DriverKey[] = [
   'onedrive',
@@ -229,7 +229,7 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
   const cfg = rm.config ?? {};
   switch (rm.driver) {
     case 'webdav': {
-      const u = (cfg.url || '').trim();
+      const u = safeEndpointSummary(cfg.url);
       const user = (cfg.user || '').trim();
       return u ? `${u}${user ? ` (${user})` : ''}` : 'WebDAV 服务';
     }
@@ -261,11 +261,34 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
     case 's3': {
       const prov = (cfg.provider || 'S3').trim();
       const bucket = (cfg.bucket || '').trim();
-      const endpoint = (cfg.endpoint || '').trim();
+      const endpoint = safeEndpointSummary(cfg.endpoint);
       return `${prov}${bucket ? ` / ${bucket}` : ''}${endpoint ? ` · ${endpoint}` : ''}`;
     }
     default:
       return rm.driver;
+  }
+}
+
+function safeEndpointSummary(raw?: string): string {
+  const value = (raw || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    const withoutQuery = value.split(/[?#]/, 1)[0];
+    const schemeEnd = withoutQuery.indexOf('://');
+    if (schemeEnd >= 0) {
+      const authorityStart = schemeEnd + 3;
+      const slash = withoutQuery.indexOf('/', authorityStart);
+      const authorityEnd = slash >= 0 ? slash : withoutQuery.length;
+      const authority = withoutQuery.slice(authorityStart, authorityEnd);
+      const at = authority.lastIndexOf('@');
+      if (at >= 0) {
+        return `${withoutQuery.slice(0, authorityStart)}${authority.slice(at + 1)}${slash >= 0 ? withoutQuery.slice(slash) : ''}`;
+      }
+    }
+    return withoutQuery;
   }
 }
 
@@ -280,4 +303,96 @@ export function formatDriverStatusText(status: string): string {
     default:
       return status || '未知';
   }
+}
+
+export function normalizeLocalPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const isAbs = trimmed.startsWith('/');
+  const parts = trimmed.split('/');
+  const stack: string[] = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push('..');
+      }
+      continue;
+    }
+    stack.push(seg);
+  }
+  if (isAbs) {
+    return stack.length === 0 ? '/' : `/${stack.join('/')}`;
+  }
+  return stack.join('/') || '.';
+}
+
+export type LocalPathConflictKind =
+  | 'duplicate'
+  | 'subdir_of_synced_parent'
+  | 'parent_of_synced_subdir';
+
+export interface LocalPathConflict {
+  kind: LocalPathConflictKind;
+  existingTask: SyncTaskItem;
+}
+
+function isStrictSubPath(child: string, parent: string): boolean {
+  if (!child || !parent || child === parent) return false;
+  if (parent === '/') {
+    return child.startsWith('/') && child.length > 1;
+  }
+  return child.startsWith(`${parent}/`);
+}
+
+export function findLocalPathConflict(
+  candidatePath: string,
+  tasks: SyncTaskItem[] | undefined,
+  excludeTaskId?: string,
+): LocalPathConflict | null {
+  const cand = normalizeLocalPath(candidatePath);
+  if (!cand || !tasks || tasks.length === 0) return null;
+  for (const task of tasks) {
+    if (excludeTaskId && task.id === excludeTaskId) continue;
+    const existing = normalizeLocalPath(task.local_path);
+    if (!existing) continue;
+    if (cand === existing) {
+      return { kind: 'duplicate', existingTask: task };
+    }
+    if (isStrictSubPath(cand, existing)) {
+      return { kind: 'subdir_of_synced_parent', existingTask: task };
+    }
+    if (isStrictSubPath(existing, cand)) {
+      return { kind: 'parent_of_synced_subdir', existingTask: task };
+    }
+  }
+  return null;
+}
+
+export function formatLocalPathConflictMessage(
+  conflict: LocalPathConflict,
+  candidatePath?: string,
+): string {
+  const existing = conflict.existingTask.local_path;
+  const cand = candidatePath ? normalizeLocalPath(candidatePath) : '';
+  switch (conflict.kind) {
+    case 'duplicate':
+      return `源目录「${existing}」已存在同步任务，不能重复创建`;
+    case 'subdir_of_synced_parent':
+      return cand
+        ? `父目录「${existing}」已被同步，子目录「${cand}」禁止嵌套同步`
+        : `父目录「${existing}」已被同步，子目录禁止嵌套同步`;
+    case 'parent_of_synced_subdir':
+      return cand
+        ? `子目录「${existing}」已被同步，父目录「${cand}」禁止嵌套同步，请先删除子目录同步任务`
+        : `子目录「${existing}」已被同步，父目录禁止嵌套同步，请先删除子目录同步任务`;
+  }
+}
+
+export function getSyncDirectionArrow(mode: SyncTaskItem['mode'] | string): string {
+  if (mode === 'upload_only') return '→';
+  if (mode === 'download_only') return '←';
+  return '↔';
 }

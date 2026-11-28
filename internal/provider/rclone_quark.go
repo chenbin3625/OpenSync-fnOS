@@ -58,24 +58,6 @@ func GetQuarkOpener() QuarkOpener {
 	return fn
 }
 
-type quarkOpenerCtxKey struct{}
-
-func withQuarkOpener(ctx context.Context, opener QuarkOpener) context.Context {
-	if opener == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, quarkOpenerCtxKey{}, opener)
-}
-
-func resolveQuarkOpener(ctx context.Context) QuarkOpener {
-	if ctx != nil {
-		if fn, ok := ctx.Value(quarkOpenerCtxKey{}).(QuarkOpener); ok && fn != nil {
-			return fn
-		}
-	}
-	return GetQuarkOpener()
-}
-
 func init() {
 	registerQuarkFamilyFs(
 		string(DriverQuark),
@@ -167,7 +149,10 @@ var (
 
 func newQuarkFsFor(defaultProvider string) func(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
 	return func(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-		opener := resolveQuarkOpener(ctx)
+		opener := globalStorageRouter.openersFor(name).quark
+		if opener == nil {
+			opener = GetQuarkOpener()
+		}
 		if opener == nil {
 			return nil, errors.New("quark backend opener is not registered: call provider.RegisterQuarkOpener first")
 		}

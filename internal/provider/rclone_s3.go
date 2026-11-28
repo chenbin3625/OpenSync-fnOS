@@ -69,24 +69,6 @@ func GetS3Opener() S3Opener {
 	return fn
 }
 
-type s3OpenerCtxKey struct{}
-
-func withS3Opener(ctx context.Context, opener S3Opener) context.Context {
-	if opener == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, s3OpenerCtxKey{}, opener)
-}
-
-func getS3OpenerForContext(ctx context.Context) S3Opener {
-	if ctx != nil {
-		if fn, ok := ctx.Value(s3OpenerCtxKey{}).(S3Opener); ok && fn != nil {
-			return fn
-		}
-	}
-	return GetS3Opener()
-}
-
 func init() {
 	fs.Register(&fs.RegInfo{
 		Name:        "s3",
@@ -202,7 +184,10 @@ var (
 )
 
 func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := getS3OpenerForContext(ctx)
+	opener := globalStorageRouter.openersFor(name).s3
+	if opener == nil {
+		opener = GetS3Opener()
+	}
 	if opener == nil {
 		return nil, errors.New("s3 backend opener is not registered: call provider.RegisterS3Opener first")
 	}
@@ -485,6 +470,16 @@ func (f *s3Fs) Rmdir(ctx context.Context, dir string) error {
 	target := f.fullPath(dir)
 	if target == "" {
 		return nil
+	}
+	entry, err := f.backend.Stat(ctx, target)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return fs.ErrorDirNotFound
+		}
+		return err
+	}
+	if !entry.IsDir {
+		return fs.ErrorIsFile
 	}
 	entries, err := f.backend.List(ctx, target)
 	if err != nil {

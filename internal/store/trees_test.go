@@ -52,9 +52,8 @@ func seedRemoteAndTask(t *testing.T, st *Store, cipher *config.Cipher, remoteID,
 
 	task := SyncTask{
 		ID:          taskID,
-		Name:        "Task-" + taskID,
 		RemoteID:    remoteID,
-		LocalPath:   "/vol1/1000/Sync",
+		LocalPath:   filepath.Join("/vol1/1000", taskID),
 		RemotePath:  "/Sync",
 		Mode:        "bidirectional",
 		IgnoreRules: []string{".DS_Store", "*.tmp"},
@@ -856,5 +855,70 @@ func TestRecordConflictDeduplicationAndAutoResolveSkipped(t *testing.T) {
 	gotResolved, err := st.GetConflict(ctx, "dup-old-2")
 	if err != nil || gotResolved.Status != "resolved" || gotResolved.ResolvedAt == 0 {
 		t.Fatalf("expected dup-old-2 resolved, got %+v err=%v", gotResolved, err)
+	}
+}
+
+func TestRecordConflictsBatchAndAcknowledgeAll(t *testing.T) {
+	ctx := context.Background()
+	st, cipher := openTestStore(t)
+	_, task1 := seedRemoteAndTask(t, st, cipher, "rem-batch-1", "task-batch-1")
+	_, task2 := seedRemoteAndTask(t, st, cipher, "rem-batch-2", "task-batch-2")
+
+	// Seed an existing open skipped conflict on task1 for a.jpg.
+	if err := st.InsertConflict(ctx, ConflictRecord{
+		ID: "existing-a", TaskID: task1.ID, RunID: "run-0", RelPath: "a.jpg",
+		ConflictType: "create_create", ResolutionApplied: "skipped", Status: "open", CreatedAt: 1000,
+	}); err != nil {
+		t.Fatalf("seed existing-a: %v", err)
+	}
+
+	// Batch record: a.jpg (duplicate of existing), b.jpg (new), b.jpg (in-batch dup), c.jpg (new on task2).
+	inserted, firstIdx, err := st.RecordConflicts(ctx, []ConflictRecord{
+		{ID: "new-a", TaskID: task1.ID, RunID: "run-1", RelPath: "a.jpg", ConflictType: "create_create", ResolutionApplied: "skipped", CreatedAt: 2000},
+		{ID: "new-b1", TaskID: task1.ID, RunID: "run-1", RelPath: "b.jpg", ConflictType: "create_create", ResolutionApplied: "skipped", CreatedAt: 2001},
+		{ID: "new-b2", TaskID: task1.ID, RunID: "run-1", RelPath: "b.jpg", ConflictType: "create_create", ResolutionApplied: "skipped", CreatedAt: 2002},
+		{ID: "new-c", TaskID: task2.ID, RunID: "run-2", RelPath: "c.jpg", ConflictType: "modify_modify", ResolutionApplied: "keep_both_rename_local", ConflictCopyPath: "c.conflict.jpg", CreatedAt: 2003},
+	})
+	if err != nil {
+		t.Fatalf("RecordConflicts: %v", err)
+	}
+	if inserted != 2 || firstIdx != 1 {
+		t.Fatalf("RecordConflicts returned inserted=%d firstIdx=%d, want 2 and 1", inserted, firstIdx)
+	}
+
+	// Repeat batch with same skipped conflicts on task1 must report 0 newly inserted.
+	inserted2, firstIdx2, err := st.RecordConflicts(ctx, []ConflictRecord{
+		{ID: "rep-a", TaskID: task1.ID, RunID: "run-3", RelPath: "a.jpg", ConflictType: "create_create", ResolutionApplied: "skipped", CreatedAt: 3000},
+		{ID: "rep-b", TaskID: task1.ID, RunID: "run-3", RelPath: "b.jpg", ConflictType: "create_create", ResolutionApplied: "skipped", CreatedAt: 3001},
+	})
+	if err != nil {
+		t.Fatalf("RecordConflicts repeat: %v", err)
+	}
+	if inserted2 != 0 || firstIdx2 != -1 {
+		t.Fatalf("repeat RecordConflicts returned inserted=%d firstIdx=%d, want 0 and -1", inserted2, firstIdx2)
+	}
+
+	byRemote, err := st.OpenConflictsByRemote(ctx)
+	if err != nil {
+		t.Fatalf("OpenConflictsByRemote: %v", err)
+	}
+	if byRemote["rem-batch-1"] != 2 || byRemote["rem-batch-2"] != 1 {
+		t.Fatalf("unexpected OpenConflictsByRemote: %+v", byRemote)
+	}
+
+	// Acknowledge only rem-batch-1.
+	acked, err := st.AcknowledgeAllConflicts(ctx, "rem-batch-1", "")
+	if err != nil {
+		t.Fatalf("AcknowledgeAllConflicts(rem-batch-1): %v", err)
+	}
+	if acked != 2 {
+		t.Fatalf("acked = %d, want 2", acked)
+	}
+	byRemoteAfter, err := st.OpenConflictsByRemote(ctx)
+	if err != nil {
+		t.Fatalf("OpenConflictsByRemote after ack: %v", err)
+	}
+	if byRemoteAfter["rem-batch-1"] != 0 || byRemoteAfter["rem-batch-2"] != 1 {
+		t.Fatalf("unexpected OpenConflictsByRemote after ack: %+v", byRemoteAfter)
 	}
 }

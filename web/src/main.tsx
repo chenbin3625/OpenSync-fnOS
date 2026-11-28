@@ -1,7 +1,8 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { LocaleProvider } from '@douyinfe/semi-ui';
+import { Button, Card, Empty, LocaleProvider, Typography } from '@douyinfe/semi-ui';
+import { IllustrationFailure, IllustrationFailureDark } from '@douyinfe/semi-illustrations';
 import zh_CN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
 import '@douyinfe/semi-ui/dist/css/semi.min.css';
 import './styles.css';
@@ -45,17 +46,38 @@ class RootErrorBoundary extends React.Component<
       return (
         <div
           style={{
-            fontFamily: 'system-ui, sans-serif',
+            height: '100vh',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
             padding: 24,
-            color: 'var(--semi-color-danger)',
+            backgroundColor: 'var(--semi-color-bg-0)',
           }}
         >
-          <h3>界面渲染异常</h3>
-          <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
-            {this.state.error.message}
-            {'\n'}
-            {this.state.error.stack}
-          </pre>
+          <Card style={{ width: '100%', maxWidth: 640 }}>
+            <Empty
+              image={<IllustrationFailure style={{ width: 136, height: 136 }} />}
+              darkModeImage={<IllustrationFailureDark style={{ width: 136, height: 136 }} />}
+              title="界面渲染异常"
+              description={this.state.error.message || '发生了未预期的渲染错误'}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center', width: '100%' }}>
+                <Button theme="solid" type="primary" onClick={() => window.location.reload()}>
+                  重新加载页面
+                </Button>
+                {this.state.error.stack && (
+                  <Typography.Paragraph
+                    type="tertiary"
+                    size="small"
+                    className="cs-code"
+                    style={{ width: '100%', maxHeight: 200, overflowY: 'auto', textAlign: 'left' }}
+                  >
+                    {this.state.error.stack}
+                  </Typography.Paragraph>
+                )}
+              </div>
+            </Empty>
+          </Card>
         </div>
       );
     }

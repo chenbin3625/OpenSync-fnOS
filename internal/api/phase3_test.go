@@ -95,7 +95,6 @@ func TestPhase3UpdateTask(t *testing.T) {
 	}
 	if err := st.CreateTask(ctx, store.SyncTask{
 		ID:          "task-upd",
-		Name:        "Original Task",
 		RemoteID:    "rem-upd",
 		LocalPath:   subA,
 		RemotePath:  "/orig",
@@ -134,7 +133,6 @@ func TestPhase3UpdateTask(t *testing.T) {
 
 	// 1. Valid full update
 	payload, _ := json.Marshal(map[string]any{
-		"name":                  "Updated Task",
 		"local_path":            subB,
 		"remote_path":           "/updated",
 		"mode":                  "bidirectional",
@@ -162,7 +160,8 @@ func TestPhase3UpdateTask(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
 	}
-	if resp.Data.Name != "Updated Task" ||
+	wantSubB, _ := filepath.EvalSymlinks(subB)
+	if resp.Data.LocalPath != wantSubB ||
 		resp.Data.RemotePath != "/updated" ||
 		resp.Data.Mode != "bidirectional" ||
 		resp.Data.ConflictPolicy != "remote_wins" ||
@@ -183,7 +182,7 @@ func TestPhase3UpdateTask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if stored.Name != "Updated Task" || stored.Mode != "bidirectional" || stored.Enabled {
+	if stored.LocalPath != wantSubB || stored.Mode != "bidirectional" || stored.Enabled {
 		t.Fatalf("persisted task mismatch: %+v", stored)
 	}
 	if baseline, err := st.LoadBaseline(ctx, stored.ID); err != nil || len(baseline) != 0 {
@@ -223,7 +222,7 @@ func TestPhase3UpdateTask(t *testing.T) {
 
 	// 5. Reject nonexistent task -> 404
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/missing-id", strings.NewReader(`{"name":"Ghost"}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/missing-id", strings.NewReader(`{"mode":"upload_only"}`)))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown task, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -235,7 +234,7 @@ func TestSearchConflictsFindsOlderRowsAndPaginatesSameSecond(t *testing.T) {
 	if err := st.CreateRemote(ctx, cipher, store.Remote{ID: "remote", Name: "WebDAV", Driver: "webdav"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateTask(ctx, store.SyncTask{ID: "task", Name: "Task", RemoteID: "remote", LocalPath: allowed, RemotePath: "/", Mode: "bidirectional"}); err != nil {
+	if err := st.CreateTask(ctx, store.SyncTask{ID: "task", RemoteID: "remote", LocalPath: allowed, RemotePath: "/", Mode: "bidirectional"}); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 130 {
@@ -501,7 +500,6 @@ func TestPhase3DiagnosticsExportStrictRedaction(t *testing.T) {
 
 	if err := st.CreateTask(ctx, store.SyncTask{
 		ID:         "task-diag",
-		Name:       "Diag Task",
 		RemoteID:   "rem-secret",
 		LocalPath:  allowed,
 		RemotePath: "/diag",
@@ -650,7 +648,6 @@ func TestPhase3MaintenanceCleanup(t *testing.T) {
 	}
 	if err := st.CreateTask(ctx, store.SyncTask{
 		ID:         "task-clean",
-		Name:       "Cleanup Task",
 		RemoteID:   "rem-clean",
 		LocalPath:  taskDir,
 		RemotePath: "/clean",

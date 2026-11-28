@@ -9,6 +9,7 @@ export interface WSEventFrame {
 
 export interface WSAlert {
   id: number;
+  key?: string;
   type: string;
   message: string;
   timestamp: number;
@@ -27,7 +28,9 @@ interface WSState {
   transferUpdatedAt: number | null;
   speedHistory: SpeedSample[];
   lastAlert: WSAlert | null;
+  alertQueue: WSAlert[];
   taskStateRevision: number;
+  conflictRevision: number;
   connect: () => void;
   setTransferSnapshot: (snapshot: TransferSnapshot) => void;
   clearAlert: () => void;
@@ -40,6 +43,7 @@ const EMPTY_SNAPSHOT: TransferSnapshot = {
 };
 
 const MAX_SPEED_SAMPLES = 60;
+const MAX_ALERT_QUEUE = 100;
 const INITIAL_SEED_SAMPLES = 20;
 
 let reconnectTimer: number | null = null;
@@ -105,9 +109,11 @@ function buildAlertMessage(type: string, payload: Record<string, unknown> | unde
     const prefix =
       typeof p.remote_name === 'string' && p.remote_name.trim()
         ? `[${p.remote_name.trim()}] `
-        : typeof p.task_name === 'string' && p.task_name.trim()
-          ? `[${p.task_name.trim()}] `
-          : '';
+        : typeof p.local_path === 'string' && p.local_path.trim()
+          ? `[${p.local_path.trim()}] `
+          : typeof p.task_name === 'string' && p.task_name.trim()
+            ? `[${p.task_name.trim()}] `
+            : '';
     return `${prefix}${direct.trim()}`;
   }
   if (type === 'conflict.new') {
@@ -121,6 +127,17 @@ function buildAlertMessage(type: string, payload: Record<string, unknown> | unde
   return '收到同步告警事件';
 }
 
+function buildAlertKey(type: string, payload: Record<string, unknown> | undefined): string {
+  const p = payload ?? {};
+  if (type === 'remote.alert') {
+    const remoteId = typeof p.remote_id === 'string' ? p.remote_id.trim() : '';
+    return `ws-remote-alert:${remoteId || 'default'}`;
+  }
+  const code = typeof p.code === 'string' ? p.code.trim() : '';
+  const taskId = typeof p.task_id === 'string' ? p.task_id.trim() : '';
+  return `ws-system-alert:${code || type}:${taskId || 'global'}`;
+}
+
 export const useWSStore = create<WSState>((set, get) => ({
   status: 'disconnected',
   socket: null,
@@ -128,7 +145,9 @@ export const useWSStore = create<WSState>((set, get) => ({
   transferUpdatedAt: null,
   speedHistory: createInitialSpeedHistory(),
   lastAlert: null,
+  alertQueue: [],
   taskStateRevision: 0,
+  conflictRevision: 0,
 
   connect: () => {
     const existing = get().socket;
@@ -185,15 +204,28 @@ export const useWSStore = create<WSState>((set, get) => ({
           return;
         }
 
-        if (frame.type === 'remote.alert' || frame.type === 'system.alert' || frame.type === 'conflict.new') {
+        if (frame.type === 'conflict.new') {
+          set((state) => ({
+            conflictRevision: state.conflictRevision + 1,
+          }));
+          return;
+        }
+
+        if (frame.type === 'remote.alert' || frame.type === 'system.alert') {
           alertSeq += 1;
-          set({
-            lastAlert: {
+          const alert = {
               id: alertSeq,
+              key: buildAlertKey(frame.type, frame.payload),
               type: frame.type,
               message: buildAlertMessage(frame.type, frame.payload),
               timestamp: frameTs,
-            },
+          };
+          set((state) => {
+            const queue = [...state.alertQueue, alert].slice(-MAX_ALERT_QUEUE);
+            const current = state.lastAlert && queue.some((item) => item.id === state.lastAlert?.id)
+              ? state.lastAlert
+              : queue[0] ?? null;
+            return { alertQueue: queue, lastAlert: current };
           });
         }
       } catch {
@@ -202,7 +234,12 @@ export const useWSStore = create<WSState>((set, get) => ({
     };
 
     ws.onclose = () => {
-      set({ status: 'disconnected', socket: null });
+      set({
+        status: 'disconnected',
+        socket: null,
+        transferSnapshot: EMPTY_SNAPSHOT,
+        transferUpdatedAt: null,
+      });
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
@@ -230,6 +267,9 @@ export const useWSStore = create<WSState>((set, get) => ({
   },
 
   clearAlert: () => {
-    set({ lastAlert: null });
+    set((state) => {
+      const [, ...rest] = state.alertQueue;
+      return { alertQueue: rest, lastAlert: rest[0] ?? null };
+    });
   },
 }));

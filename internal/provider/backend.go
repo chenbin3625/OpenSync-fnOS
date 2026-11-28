@@ -301,12 +301,42 @@ type Backend interface {
 	Close() error
 }
 
+// ValidateProxySetting checks whether a setting can be used by provider transports.
+func ValidateProxySetting(raw string) error {
+	_, err := parseProxySetting(strings.TrimSpace(raw))
+	return err
+}
+
+func parseProxySetting(raw string) (*url.URL, error) {
+	if raw == "" || strings.EqualFold(raw, "direct") {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL %q: %w", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q: must be http, https, socks5, socks5h, or direct", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q: missing host", raw)
+	}
+	return u, nil
+}
+
 // NewHTTPClient creates an isolated *http.Client with optional proxy and TLS settings.
 // proxyURL accepts:
 //   - "" (empty): inherits system environment proxy settings (http.ProxyFromEnvironment)
 //   - "direct": disables all proxies including environment variables
 //   - "http://...", "https://...", "socks5://...", "socks5h://...": routes through the specified proxy
 func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Duration) (*http.Client, error) {
+	raw := strings.TrimSpace(proxyURL)
+	proxy, err := parseProxySetting(raw)
+	if err != nil {
+		return nil, err
+	}
 	baseTransport, ok := http.DefaultTransport.(*http.Transport)
 	var transport *http.Transport
 	if ok && baseTransport != nil {
@@ -320,27 +350,13 @@ func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Durati
 		}
 	}
 
-	raw := strings.TrimSpace(proxyURL)
 	switch {
 	case raw == "":
 		transport.Proxy = http.ProxyFromEnvironment
-	case strings.EqualFold(raw, "direct"):
+	case proxy == nil:
 		transport.Proxy = nil
 	default:
-		u, err := url.Parse(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL %q: %w", raw, err)
-		}
-		scheme := strings.ToLower(u.Scheme)
-		switch scheme {
-		case "http", "https", "socks5", "socks5h":
-		default:
-			return nil, fmt.Errorf("unsupported proxy scheme %q: must be http, https, socks5, or direct", u.Scheme)
-		}
-		if u.Host == "" {
-			return nil, fmt.Errorf("invalid proxy URL %q: missing host", raw)
-		}
-		transport.Proxy = http.ProxyURL(u)
+		transport.Proxy = http.ProxyURL(proxy)
 	}
 
 	if insecureSkipVerify {

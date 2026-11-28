@@ -122,7 +122,6 @@ func TestBidirectionalSyncWithRealRcloneCryptAndWebDAV(t *testing.T) {
 
 	// 3. Create bidirectional sync task pointing localSyncDir <-> /sync.
 	createTaskBody, err := json.Marshal(map[string]any{
-		"name":            "Encrypted Bidi NAS Sync",
 		"remote_id":       remoteID,
 		"local_path":      localSyncDir,
 		"remote_path":     "/sync",

@@ -120,13 +120,7 @@ func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
 // with per-remote HTTP proxy and TLS verification settings for rclone's fshttp client factory.
 func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool) context.Context {
 	rctx, ci := fs.AddConfig(ctx)
-	p := strings.TrimSpace(proxyURL)
-	switch {
-	case p == "", strings.EqualFold(p, "direct"):
-		ci.HTTPProxy = ""
-	default:
-		ci.HTTPProxy = p
-	}
+	ci.HTTPProxy = strings.TrimSpace(proxyURL)
 	ci.InsecureSkipVerify = insecureSkipVerify
 	return rctx
 }

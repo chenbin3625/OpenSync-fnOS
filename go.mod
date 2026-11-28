@@ -98,3 +98,7 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 	moul.io/http2curl/v2 v2.3.0 // indirect
 )
+
+// Keep the connection-specific HTTP proxy mode in native rclone backends.
+// Regenerate this pinned module subset with scripts/regenerate-rclone.sh.
+replace github.com/rclone/rclone v1.76.0 => ./third_party/rclone

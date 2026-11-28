@@ -1,19 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Badge,
   Button,
   Card,
   Checkbox,
-  Empty,
   Input,
+  List,
+  Popconfirm,
   Popover,
   Radio,
   RadioGroup,
   Select,
   Space,
+  Spin,
   Table,
   Tag,
-  Toast,
   Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
@@ -46,20 +47,25 @@ import {
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
+import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
+import { EmptyState, ListSkeleton, StatusBadge, TableSkeleton, type StatusTone } from '../SemiFeedback';
 
 const { Text } = Typography;
+
+export type HistorySubView = 'logs' | 'conflicts' | 'runs';
 
 export interface ConnectionHistoryTabProps {
   remote: RemoteItem;
   tasks: SyncTaskItem[];
+  initialSubView?: HistorySubView;
   onInspectConflict: (conflict: ConflictItem) => void;
   onConflictsChanged: () => void;
 }
 
-type HistorySubView = 'logs' | 'conflicts' | 'runs';
-
 function csvEscape(val: string | number): string {
-  const str = String(val ?? '');
+  let str = String(val ?? '');
+  if (/^[=+\-@]/.test(str)) str = `'${str}`;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -77,10 +83,16 @@ function computeRunDurationSec(run: SyncRunItem): number {
 export default function ConnectionHistoryTab({
   remote,
   tasks,
+  initialSubView = 'logs',
   onInspectConflict,
   onConflictsChanged,
 }: ConnectionHistoryTabProps) {
-  const [subView, setSubView] = useState<HistorySubView>('logs');
+  const { isMobile } = useViewport();
+  const [subView, setSubView] = useState<HistorySubView>(initialSubView);
+
+  useEffect(() => {
+    setSubView(initialSubView);
+  }, [initialSubView]);
 
   // Logs state
   const [logTaskFilter, setLogTaskFilter] = useState<string>('all');
@@ -92,19 +104,22 @@ export default function ConnectionHistoryTab({
   const [totalLogs, setTotalLogs] = useState<number>(0);
   const [hasMoreLogs, setHasMoreLogs] = useState<boolean>(false);
   const [nextBeforeId, setNextBeforeId] = useState<number>(0);
-  const [logsLoading, setLogsLoading] = useState<boolean>(false);
+  const [logsLoading, setLogsLoading] = useState<boolean>(true);
   const [logsLoadingMore, setLogsLoadingMore] = useState<boolean>(false);
+  const logsRequestSeq = useRef(0);
+  const conflictsRequestSeq = useRef(0);
+  const runsRequestSeq = useRef(0);
 
   // Conflicts state
   const [onlyOpenConflicts, setOnlyOpenConflicts] = useState<boolean>(false);
   const [conflicts, setConflicts] = useState<ConflictItem[]>([]);
-  const [conflictsLoading, setConflictsLoading] = useState<boolean>(false);
+  const [conflictsLoading, setConflictsLoading] = useState<boolean>(true);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
 
   // Runs state
   const [runTaskFilter, setRunTaskFilter] = useState<string>('all');
   const [runs, setRuns] = useState<SyncRunItem[]>([]);
-  const [runsLoading, setRunsLoading] = useState<boolean>(false);
+  const [runsLoading, setRunsLoading] = useState<boolean>(true);
 
   // Reset filters when switching remote
   useEffect(() => {
@@ -124,16 +139,16 @@ export default function ConnectionHistoryTab({
     return () => window.clearTimeout(timer);
   }, [logQuery]);
 
-  const taskNameMap = useMemo(() => {
+  const taskPathMap = useMemo(() => {
     const map = new Map<string, string>();
-    tasks.forEach((t) => map.set(t.id, t.name));
+    tasks.forEach((t) => map.set(t.id, t.local_path));
     return map;
   }, [tasks]);
 
   const taskOptions = useMemo(
     () => [
       { value: 'all', label: '此连接全部任务' },
-      ...tasks.map((t) => ({ value: t.id, label: t.name })),
+      ...tasks.map((t) => ({ value: t.id, label: t.local_path })),
     ],
     [tasks],
   );
@@ -148,38 +163,44 @@ export default function ConnectionHistoryTab({
 
   // Fetch logs (first page)
   const fetchLogsFirstPage = useCallback(async () => {
+    const requestSeq = ++logsRequestSeq.current;
     setLogsLoading(true);
     try {
       const res = await api.searchLogs({
         remote_id: remote.id,
         task_id: logTaskFilter,
+        action_type: logActionFilter,
         status: logStatusFilter,
         q: debouncedQuery || undefined,
         limit: 50,
       });
+      if (requestSeq !== logsRequestSeq.current) return;
       setLogs(res.items ?? []);
       setTotalLogs(res.total ?? 0);
       setHasMoreLogs(Boolean(res.has_more));
       setNextBeforeId(res.next_before_id ?? 0);
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '加载文件操作历史失败');
+      notify.error(err instanceof Error ? err.message : '加载文件操作历史失败');
     } finally {
-      setLogsLoading(false);
+      if (requestSeq === logsRequestSeq.current) setLogsLoading(false);
     }
-  }, [remote.id, logTaskFilter, logStatusFilter, debouncedQuery]);
+  }, [remote.id, logTaskFilter, logActionFilter, logStatusFilter, debouncedQuery]);
 
   const fetchMoreLogs = async () => {
     if (!hasMoreLogs || nextBeforeId <= 0 || logsLoadingMore) return;
+    const requestSeq = logsRequestSeq.current;
     setLogsLoadingMore(true);
     try {
       const res = await api.searchLogs({
         remote_id: remote.id,
         task_id: logTaskFilter,
+        action_type: logActionFilter,
         status: logStatusFilter,
         q: debouncedQuery || undefined,
         before_id: nextBeforeId,
         limit: 50,
       });
+      if (requestSeq !== logsRequestSeq.current) return;
       setLogs((prev) => {
         const seen = new Set(prev.map((item) => item.id));
         const merged = [...prev];
@@ -195,30 +216,32 @@ export default function ConnectionHistoryTab({
       setHasMoreLogs(Boolean(res.has_more));
       setNextBeforeId(res.next_before_id ?? 0);
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '加载更多记录失败');
+      notify.error(err instanceof Error ? err.message : '加载更多记录失败');
     } finally {
-      setLogsLoadingMore(false);
+      if (requestSeq === logsRequestSeq.current) setLogsLoadingMore(false);
     }
   };
 
   // Fetch conflicts
   const fetchConflicts = useCallback(async () => {
+    const requestSeq = ++conflictsRequestSeq.current;
     setConflictsLoading(true);
     try {
       const items = await api.listConflicts({
         remote_id: remote.id,
         status: onlyOpenConflicts ? 'open' : undefined,
       });
-      setConflicts(Array.isArray(items) ? items : []);
+      if (requestSeq === conflictsRequestSeq.current) setConflicts(Array.isArray(items) ? items : []);
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '加载同步冲突失败');
+      notify.error(err instanceof Error ? err.message : '加载同步冲突失败');
     } finally {
-      setConflictsLoading(false);
+      if (requestSeq === conflictsRequestSeq.current) setConflictsLoading(false);
     }
   }, [remote.id, onlyOpenConflicts]);
 
   // Fetch runs
   const fetchRuns = useCallback(async () => {
+    const requestSeq = ++runsRequestSeq.current;
     setRunsLoading(true);
     try {
       const items = await api.listRuns({
@@ -226,11 +249,11 @@ export default function ConnectionHistoryTab({
         task_id: runTaskFilter !== 'all' ? runTaskFilter : undefined,
         limit: 50,
       });
-      setRuns(Array.isArray(items) ? items : []);
+      if (requestSeq === runsRequestSeq.current) setRuns(Array.isArray(items) ? items : []);
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '加载执行批次失败');
+      notify.error(err instanceof Error ? err.message : '加载执行批次失败');
     } finally {
-      setRunsLoading(false);
+      if (requestSeq === runsRequestSeq.current) setRunsLoading(false);
     }
   }, [remote.id, runTaskFilter]);
 
@@ -249,9 +272,14 @@ export default function ConnectionHistoryTab({
   }, [subView, fetchRuns]);
 
   const visibleLogs = useMemo(() => {
-    if (logActionFilter === 'all') return logs;
-    return logs.filter((l) => l.action_type === logActionFilter);
-  }, [logs, logActionFilter]);
+    return logs;
+  }, [logs]);
+
+  const hasLogFilter =
+    logTaskFilter !== 'all' ||
+    logActionFilter !== 'all' ||
+    logStatusFilter !== 'all' ||
+    Boolean(debouncedQuery);
 
   const openConflictsCount = useMemo(
     () => conflicts.filter((c) => c.status === 'open').length,
@@ -261,21 +289,21 @@ export default function ConnectionHistoryTab({
   const handleCopyError = async (text: string) => {
     const ok = await copyText(text);
     if (ok) {
-      Toast.success('已复制错误信息');
+      notify.success('已复制错误信息');
     } else {
-      Toast.warning('复制失败，请手动选中复制');
+      notify.warning('复制失败，请手动选中复制');
     }
   };
 
   const handleExportCsv = () => {
     if (visibleLogs.length === 0) {
-      Toast.warning('当前没有可导出的日志记录');
+      notify.warning('当前没有可导出的日志记录');
       return;
     }
-    const headers = ['时间', '任务', '动作', '文件路径', '大小(Bytes)', '耗时(ms)', '状态', '错误信息'];
+    const headers = ['时间', '源目录', '动作', '文件路径', '大小(Bytes)', '耗时(ms)', '状态', '错误信息'];
     const rows = visibleLogs.map((item) => [
       formatTimestamp(item.created_at),
-      taskNameMap.get(item.task_id) ?? item.task_id,
+      taskPathMap.get(item.task_id) ?? item.task_id,
       ACTION_TYPE_TEXT[item.action_type] ?? item.action_type,
       item.rel_path,
       item.bytes,
@@ -294,20 +322,40 @@ export default function ConnectionHistoryTab({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    Toast.success(`已导出 ${visibleLogs.length} 条历史记录 CSV`);
+    notify.success(`已导出 ${visibleLogs.length} 条历史记录 CSV`);
   };
+
+  const [ackingAll, setAckingAll] = useState(false);
 
   const handleQuickAckConflict = async (conflict: ConflictItem) => {
     setResolvingId(conflict.id);
     try {
       await api.resolveConflict(conflict.id, 'acknowledge');
-      Toast.success('已将该冲突标记为确认已知');
+      notify.success('已将该冲突标记为确认已知');
       await fetchConflicts();
       onConflictsChanged();
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '操作失败');
+      notify.error(err instanceof Error ? err.message : '操作失败');
     } finally {
       setResolvingId((prev) => (prev === conflict.id ? null : prev));
+    }
+  };
+
+  const handleAckAllConflicts = async () => {
+    setAckingAll(true);
+    try {
+      const res = await api.acknowledgeAllConflicts({ remote_id: remote.id });
+      notify.success(
+        res.acknowledged > 0
+          ? `已批量确认「${remote.name}」的 ${res.acknowledged} 条待处理冲突`
+          : '当前无待处理冲突',
+      );
+      await fetchConflicts();
+      onConflictsChanged();
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '批量确认失败');
+    } finally {
+      setAckingAll(false);
     }
   };
 
@@ -318,7 +366,7 @@ export default function ConnectionHistoryTab({
       content={
         <div
           style={{
-            maxWidth: 460,
+            maxWidth: 'min(460px, calc(100vw - 32px))',
             padding: '10px 12px',
             display: 'flex',
             flexDirection: 'column',
@@ -356,19 +404,34 @@ export default function ConnectionHistoryTab({
     >
       <span
         style={{
-          display: 'inline-flex',
+          display: 'flex',
           alignItems: 'center',
           gap: 6,
           cursor: 'pointer',
-          maxWidth: '100%',
+          minWidth: 0,
+          width: '100%',
         }}
       >
-        <Tooltip content="点击查看完整错误信息">
+        <Tooltip
+          content={
+            <div style={{ maxWidth: 420, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+              {msg}
+            </div>
+          }
+        >
           <Text
             type="danger"
             size="small"
             ellipsis={{ showTooltip: false }}
-            style={{ maxWidth: 320, textDecoration: 'underline', textDecorationStyle: 'dotted' }}
+            style={{
+              minWidth: 0,
+              flex: '0 1 auto',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              textDecoration: 'underline',
+              textDecorationStyle: 'dotted',
+            }}
           >
             {msg}
           </Text>
@@ -384,25 +447,30 @@ export default function ConnectionHistoryTab({
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 152,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 168,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
-      title: '任务',
+      title: '源目录',
       dataIndex: 'task_id',
-      width: 132,
+      width: 180,
+      ellipsis: { showTitle: false },
       render: (id: string) => (
-        <Text size="small" ellipsis={{ showTooltip: true }} style={{ maxWidth: 120 }}>
-          {taskNameMap.get(id) ?? id.slice(0, 8)}
+        <Text className="cs-mono" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
+          {taskPathMap.get(id) ?? id.slice(0, 8)}
         </Text>
       ),
     },
     {
       title: '动作',
       dataIndex: 'action_type',
-      width: 96,
+      width: 92,
       render: (act: string) => (
-        <Tag size="small" color="grey" type="light">
+        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
           {ACTION_TYPE_TEXT[act] ?? act}
         </Tag>
       ),
@@ -410,11 +478,12 @@ export default function ConnectionHistoryTab({
     {
       title: '文件路径',
       dataIndex: 'rel_path',
+      ellipsis: { showTitle: false },
       render: (path: string, record) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-          <span className="cs-mono" style={{ wordBreak: 'break-all' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, width: '100%' }}>
+          <Text className="cs-mono" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
             {path}
-          </span>
+          </Text>
           {record.error_msg && renderErrorPopover('传输错误详情', record.error_msg)}
         </div>
       ),
@@ -422,9 +491,9 @@ export default function ConnectionHistoryTab({
     {
       title: '大小 / 耗时',
       dataIndex: 'bytes',
-      width: 124,
+      width: 132,
       render: (bytes: number, record) => (
-        <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)' }}>
+        <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
           {formatBytes(bytes)} · {record.duration_ms}ms
         </span>
       ),
@@ -432,24 +501,24 @@ export default function ConnectionHistoryTab({
     {
       title: '状态',
       dataIndex: 'status',
-      width: 78,
+      width: 82,
       render: (status: string) => {
         if (status === 'ok' || status === 'success') {
           return (
-            <Text size="small" type="secondary">
+            <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>
               成功
             </Text>
           );
         }
         if (status === 'failed' || status === 'error') {
           return (
-            <Tag size="small" color="red" type="light">
+            <Tag size="small" color="red" type="light" style={{ whiteSpace: 'nowrap' }}>
               失败
             </Tag>
           );
         }
         return (
-          <Tag size="small" color="grey" type="light">
+          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
             {getStatusTagMeta(status).label}
           </Tag>
         );
@@ -461,34 +530,47 @@ export default function ConnectionHistoryTab({
     {
       title: '冲突文件路径',
       dataIndex: 'rel_path',
+      ellipsis: { showTitle: false },
       render: (path: string, record) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <span className="cs-mono" style={{ fontWeight: 500, wordBreak: 'break-all' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
+          <Text
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%', fontWeight: 500 }}
+          >
             {path}
-          </span>
+          </Text>
           {record.conflict_copy_path && (
-            <span
+            <Text
+              size="small"
+              type="secondary"
               className="cs-mono"
-              style={{ color: 'var(--semi-color-text-2)', wordBreak: 'break-all' }}
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
             >
               副本：{record.conflict_copy_path}
-            </span>
+            </Text>
           )}
         </div>
       ),
     },
     {
-      title: '所属任务',
+      title: '源目录',
       dataIndex: 'task_id',
-      width: 132,
-      render: (id: string) => taskNameMap.get(id) ?? <span className="cs-mono">{id.slice(0, 8)}</span>,
+      width: 180,
+      ellipsis: { showTitle: false },
+      render: (id: string) => (
+        <Text className="cs-mono" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
+          {taskPathMap.get(id) ?? id.slice(0, 8)}
+        </Text>
+      ),
     },
     {
       title: '冲突类型',
       dataIndex: 'conflict_type',
-      width: 126,
+      width: 128,
       render: (type: string) => (
-        <Tag size="small" color="grey" type="light">
+        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
           {CONFLICT_TYPE_TEXT[type] ?? type}
         </Tag>
       ),
@@ -496,15 +578,19 @@ export default function ConnectionHistoryTab({
     {
       title: '发现时间',
       dataIndex: 'created_at',
-      width: 150,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 164,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
       title: '状态',
       dataIndex: 'status',
-      width: 82,
+      width: 84,
       render: (status: string) => (
-        <Tag size="small" color={status === 'open' ? 'amber' : 'grey'} type="light">
+        <Tag size="small" color={status === 'open' ? 'amber' : 'grey'} type="light" style={{ whiteSpace: 'nowrap' }}>
           {status === 'open' ? '待处理' : getStatusTagMeta(status).label}
         </Tag>
       ),
@@ -546,21 +632,30 @@ export default function ConnectionHistoryTab({
     {
       title: '开始时间',
       dataIndex: 'started_at',
-      width: 152,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 158,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
-      title: '任务名称',
+      title: '源目录',
       dataIndex: 'task_id',
-      width: 136,
-      render: (id: string) => taskNameMap.get(id) ?? <span className="cs-mono">{id.slice(0, 8)}</span>,
+      width: 132,
+      ellipsis: { showTitle: false },
+      render: (id: string) => (
+        <Text className="cs-mono" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
+          {taskPathMap.get(id) ?? id.slice(0, 8)}
+        </Text>
+      ),
     },
     {
       title: '触发方式',
       dataIndex: 'trigger_type',
-      width: 96,
+      width: 86,
       render: (trigger: string) => (
-        <Tag size="small" color="grey" type="light">
+        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
           {TRIGGER_TYPE_TEXT[trigger] ?? trigger}
         </Tag>
       ),
@@ -568,53 +663,67 @@ export default function ConnectionHistoryTab({
     {
       title: '状态',
       dataIndex: 'status',
-      width: 96,
+      width: 76,
       render: (status: string) => {
         const isErr = status === 'failed' || status === 'error' || status === 'circuit_open';
         const isRun = status === 'running';
         const isWarn = status === 'partial';
-        const dotClass = isErr ? 'error' : isRun ? 'syncing' : isWarn ? 'warn' : 'normal';
+        const tone: StatusTone = isErr ? 'error' : isRun ? 'syncing' : isWarn ? 'warn' : 'normal';
         return (
-          <Space spacing={5}>
-            <span className={`cs-dot ${dotClass}`} />
-            <Text size="small" type={isErr ? 'danger' : 'secondary'}>
-              {getStatusTagMeta(status).label}
-            </Text>
-          </Space>
+          <span style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center' }}>
+            <StatusBadge
+              tone={tone}
+              label={getStatusTagMeta(status).label}
+              textType={isErr ? 'danger' : 'secondary'}
+            />
+          </span>
         );
       },
     },
     {
       title: '耗时',
       dataIndex: 'finished_at',
-      width: 84,
+      width: 62,
       render: (_val, record) => {
         const sec = computeRunDurationSec(record);
         return (
-          <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)' }}>
+          <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
             {sec >= 0 ? formatDuration(sec) : '进行中'}
           </span>
         );
       },
     },
     {
-      title: '变更统计',
+      title: <span style={{ whiteSpace: 'nowrap' }}>变更统计</span>,
       dataIndex: 'uploaded_cnt',
+      width: 154,
+      ellipsis: { showTitle: false },
       render: (_val, r) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <Text size="small" className="cs-mono" type="secondary">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
+          <Text
+            className="cs-mono"
+            type="secondary"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%', whiteSpace: 'nowrap' }}
+          >
             ↑ {r.uploaded_cnt} · ↓ {r.downloaded_cnt} · 删 {r.deleted_cnt}
             {r.moved_cnt > 0 ? ` · 移 ${r.moved_cnt}` : ''}
             {r.conflict_cnt > 0 ? ` · 冲突 ${r.conflict_cnt}` : ''}
             {r.failed_cnt > 0 ? (
-              <Text size="small" type="danger" className="cs-mono">
+              <Text type="danger" className="cs-mono">
                 {' '}
                 · 错误 {r.failed_cnt}
               </Text>
             ) : null}
           </Text>
           {(r.bytes_up > 0 || r.bytes_down > 0) && (
-            <Text size="small" type="tertiary" className="cs-mono">
+            <Text
+              size="small"
+              type="tertiary"
+              className="cs-mono"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%', whiteSpace: 'nowrap' }}
+            >
               流量 ↑ {formatBytes(r.bytes_up)} / ↓ {formatBytes(r.bytes_down)}
             </Text>
           )}
@@ -624,7 +733,7 @@ export default function ConnectionHistoryTab({
     {
       title: '异常信息',
       dataIndex: 'error_summary',
-      width: 210,
+      ellipsis: { showTitle: false },
       render: (msg: string) =>
         msg ? (
           renderErrorPopover('批次异常摘要', msg)
@@ -636,92 +745,85 @@ export default function ConnectionHistoryTab({
     },
   ];
 
+  const cardHeader = (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 10,
+        flexWrap: 'wrap',
+      }}
+    >
+      <RadioGroup
+        type="button"
+        buttonSize="small"
+        value={subView}
+        onChange={(e) => setSubView(e.target.value as HistorySubView)}
+      >
+        <Radio value="logs">文件操作历史</Radio>
+        <Radio value="conflicts">
+          <Space spacing={5}>
+            <span>同步冲突</span>
+            {openConflictsCount > 0 && <Badge count={openConflictsCount} type="danger" />}
+          </Space>
+        </Radio>
+        <Radio value="runs">执行批次</Radio>
+      </RadioGroup>
+
+      <Button
+        size="small"
+        theme="borderless"
+        type="tertiary"
+        icon={<IconRefresh />}
+        loading={
+          subView === 'logs'
+            ? logsLoading
+            : subView === 'conflicts'
+              ? conflictsLoading
+              : runsLoading
+        }
+        onClick={() => {
+          if (subView === 'logs') void fetchLogsFirstPage();
+          else if (subView === 'conflicts') void fetchConflicts();
+          else void fetchRuns();
+        }}
+      >
+        刷新
+      </Button>
+    </div>
+  );
+
   return (
     <div className="cs-stack">
-      <Card bodyStyle={{ padding: 0 }}>
-        {/* Sub-view Switcher Header */}
-        <div
-          style={{
-            padding: '10px 14px',
-            borderBottom: '1px solid var(--semi-color-border)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexWrap: 'wrap',
-          }}
-        >
-          <RadioGroup
-            type="button"
-            buttonSize="small"
-            value={subView}
-            onChange={(e) => setSubView(e.target.value as HistorySubView)}
-          >
-            <Radio value="logs">文件操作历史</Radio>
-            <Radio value="conflicts">
-              <Space spacing={5}>
-                <span>同步冲突</span>
-                {openConflictsCount > 0 && <Badge count={openConflictsCount} type="danger" />}
-              </Space>
-            </Radio>
-            <Radio value="runs">执行批次</Radio>
-          </RadioGroup>
-
-          <Button
-            size="small"
-            theme="borderless"
-            type="tertiary"
-            icon={<IconRefresh />}
-            loading={
-              subView === 'logs'
-                ? logsLoading
-                : subView === 'conflicts'
-                  ? conflictsLoading
-                  : runsLoading
-            }
-            onClick={() => {
-              if (subView === 'logs') void fetchLogsFirstPage();
-              else if (subView === 'conflicts') void fetchConflicts();
-              else void fetchRuns();
-            }}
-          >
-            刷新
-          </Button>
-        </div>
-
+      <Card
+        header={cardHeader}
+        headerLine
+        headerStyle={{ padding: '10px 14px' }}
+        bodyStyle={{ padding: 0 }}
+      >
         {/* Sub-view 1: File Action History */}
         {subView === 'logs' && (
           <>
-            <div
-              style={{
-                padding: '8px 14px',
-                borderBottom: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-fill-0)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
-              <Space wrap spacing={8}>
+            <div className="cs-filter-toolbar">
+              <div className="cs-filter-controls">
                 <Select
                   size="small"
-                  style={{ width: 164 }}
+                  className="cs-filter-select"
                   value={logTaskFilter}
                   onChange={(v) => setLogTaskFilter(String(v ?? 'all'))}
                   optionList={taskOptions}
                 />
                 <Select
                   size="small"
-                  style={{ width: 118 }}
+                  className="cs-filter-select-sm"
                   value={logActionFilter}
                   onChange={(v) => setLogActionFilter(String(v ?? 'all'))}
                   optionList={actionOptions}
                 />
                 <Select
                   size="small"
-                  style={{ width: 110 }}
+                  className="cs-filter-select-sm"
                   value={logStatusFilter}
                   onChange={(v) => setLogStatusFilter(String(v ?? 'all'))}
                   optionList={[
@@ -733,16 +835,16 @@ export default function ConnectionHistoryTab({
                 />
                 <Input
                   size="small"
+                  className="cs-filter-search"
                   prefix={<IconSearch />}
                   placeholder="搜索路径或错误信息..."
                   value={logQuery}
                   onChange={setLogQuery}
                   showClear
-                  style={{ width: 220 }}
                 />
-              </Space>
+              </div>
 
-              <Space spacing={8}>
+              <Space spacing={8} style={isMobile ? { width: '100%', justifyContent: 'space-between' } : undefined}>
                 <Text size="small" type="tertiary" className="cs-mono">
                   {logActionFilter === 'all'
                     ? `已加载 ${logs.length} / ${totalLogs}`
@@ -753,6 +855,7 @@ export default function ConnectionHistoryTab({
                   theme="light"
                   type="tertiary"
                   icon={<IconDownload />}
+                  disabled={visibleLogs.length === 0}
                   onClick={handleExportCsv}
                 >
                   导出 CSV
@@ -760,15 +863,104 @@ export default function ConnectionHistoryTab({
               </Space>
             </div>
 
-            <Table
-              size="small"
-              rowKey="id"
-              loading={logsLoading}
-              pagination={false}
-              columns={logColumns}
-              dataSource={visibleLogs}
-              empty={<Empty style={{ padding: '30px 0' }} description="无符合条件的文件操作记录" />}
-            />
+            {logsLoading && visibleLogs.length === 0 ? (
+              isMobile ? (
+                <ListSkeleton rows={5} />
+              ) : (
+                <TableSkeleton rows={5} />
+              )
+            ) : isMobile ? (
+              visibleLogs.length === 0 ? (
+                <EmptyState
+                  variant={hasLogFilter ? 'noResult' : 'noContent'}
+                  title={hasLogFilter ? '无符合条件的文件操作记录' : '暂无文件操作历史'}
+                  description={
+                    hasLogFilter
+                      ? '请尝试调整筛选条件或清空搜索关键词'
+                      : '同步任务执行后，每个文件的上传、下载与变更记录将展示于此'
+                  }
+                />
+              ) : (
+                <Spin spinning={logsLoading}>
+                  <List
+                    size="small"
+                    split
+                    dataSource={visibleLogs}
+                    renderItem={(record) => {
+                      const isFailed = record.status === 'failed' || record.status === 'error';
+                      const isOk = record.status === 'ok' || record.status === 'success';
+                      return (
+                        <List.Item
+                          key={record.id}
+                          className="cs-mobile-card-item"
+                          main={
+                            <div className="cs-mobile-card-body">
+                              <div className="cs-mobile-card-row">
+                                <Space spacing={6}>
+                                  <Tag size="small" color="grey" type="light">
+                                    {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
+                                  </Tag>
+                                  {isFailed ? (
+                                    <Tag size="small" color="red" type="light">
+                                      失败
+                                    </Tag>
+                                  ) : isOk ? (
+                                    <Text size="small" type="secondary">
+                                      成功
+                                    </Text>
+                                  ) : (
+                                    <Tag size="small" color="grey" type="light">
+                                      {getStatusTagMeta(record.status).label}
+                                    </Tag>
+                                  )}
+                                </Space>
+                                <Text size="small" type="tertiary" className="cs-mono">
+                                  {formatTimestamp(record.created_at)}
+                                </Text>
+                              </div>
+
+                              <div className="cs-mobile-card-path">{record.rel_path}</div>
+
+                              {record.error_msg && renderErrorPopover('传输错误详情', record.error_msg)}
+
+                              <div className="cs-mobile-card-row">
+                                <Text size="small" type="tertiary" className="cs-mono" ellipsis>
+                                  {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+                                </Text>
+                                <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                                  {formatBytes(record.bytes)} · {record.duration_ms}ms
+                                </Text>
+                              </div>
+                            </div>
+                          }
+                        />
+                      );
+                    }}
+                  />
+                </Spin>
+              )
+            ) : (
+              <Table
+                size="small"
+                rowKey="id"
+                loading={logsLoading}
+                pagination={false}
+                scroll={{ x: 'max(100%, 780px)' }}
+                columns={logColumns}
+                dataSource={visibleLogs}
+                empty={
+                  <EmptyState
+                    variant={hasLogFilter ? 'noResult' : 'noContent'}
+                    title={hasLogFilter ? '无符合条件的文件操作记录' : '暂无文件操作历史'}
+                    description={
+                      hasLogFilter
+                        ? '请尝试调整筛选条件或清空搜索关键词'
+                        : '同步任务执行后，每个文件的上传、下载与变更记录将展示于此'
+                    }
+                  />
+                }
+              />
+            )}
 
             {hasMoreLogs && (
               <div
@@ -800,65 +992,156 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 2: Conflicts */}
         {subView === 'conflicts' && (
           <>
-            <div
-              style={{
-                padding: '8px 14px',
-                borderBottom: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-fill-0)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
+            <div className="cs-filter-toolbar">
               <Checkbox
                 checked={onlyOpenConflicts}
                 onChange={(e) => setOnlyOpenConflicts(Boolean(e.target.checked))}
               >
-                <Text size="small">仅显示待处理冲突</Text>
+                仅显示待处理冲突
               </Checkbox>
-              <Text size="small" type="tertiary" className="cs-mono">
-                共 {conflicts.length} 条记录（待处理 {openConflictsCount} 条）
-              </Text>
+              <Space spacing={10} wrap>
+                <Text size="small" type="tertiary" className="cs-mono">
+                  共 {conflicts.length} 条记录（待处理 {openConflictsCount} 条）
+                </Text>
+                {openConflictsCount > 0 && (
+                  <Popconfirm
+                    title={`确认「${remote.name}」下的全部待处理冲突？`}
+                    content="仅将待处理冲突记录标记为已确认已知，不会修改或删除任何本地或云端文件。"
+                    okText="全部确认已知"
+                    cancelText="取消"
+                    onConfirm={() => void handleAckAllConflicts()}
+                  >
+                    <Button
+                      size="small"
+                      theme="light"
+                      type="tertiary"
+                      icon={<IconTick />}
+                      loading={ackingAll}
+                    >
+                      全部确认已知
+                    </Button>
+                  </Popconfirm>
+                )}
+              </Space>
             </div>
 
-            <Table
-              size="small"
-              rowKey="id"
-              loading={conflictsLoading}
-              pagination={false}
-              columns={conflictColumns}
-              dataSource={conflicts}
-              empty={
-                <Empty
-                  style={{ padding: '36px 0' }}
+            {conflictsLoading && conflicts.length === 0 ? (
+              isMobile ? (
+                <ListSkeleton rows={4} />
+              ) : (
+                <TableSkeleton rows={4} />
+              )
+            ) : isMobile ? (
+              conflicts.length === 0 ? (
+                <EmptyState
+                  variant="success"
                   title="此连接无同步冲突"
                   description={`本地目录与「${remote.name}」双端文件保持一致`}
                 />
-              }
-            />
+              ) : (
+                <Spin spinning={conflictsLoading}>
+                  <List
+                    size="small"
+                    split
+                    dataSource={conflicts}
+                    renderItem={(record) => (
+                      <List.Item
+                        key={record.id}
+                        className="cs-mobile-card-item"
+                        main={
+                          <div className="cs-mobile-card-body">
+                            <div className="cs-mobile-card-row">
+                              <Space spacing={6} wrap>
+                                <Tag size="small" color="grey" type="light">
+                                  {CONFLICT_TYPE_TEXT[record.conflict_type] ?? record.conflict_type}
+                                </Tag>
+                                <Tag
+                                  size="small"
+                                  color={record.status === 'open' ? 'amber' : 'grey'}
+                                  type="light"
+                                >
+                                  {record.status === 'open'
+                                    ? '待处理'
+                                    : getStatusTagMeta(record.status).label}
+                                </Tag>
+                              </Space>
+                              <Text size="small" type="tertiary" className="cs-mono">
+                                {formatTimestamp(record.created_at)}
+                              </Text>
+                            </div>
+
+                            <div className="cs-mobile-card-path" style={{ fontWeight: 500 }}>
+                              {record.rel_path}
+                            </div>
+
+                            {record.conflict_copy_path && (
+                              <Text size="small" type="secondary" className="cs-mono" style={{ wordBreak: 'break-all' }}>
+                                副本：{record.conflict_copy_path}
+                              </Text>
+                            )}
+
+                            <Text size="small" type="tertiary" className="cs-mono">
+                              源目录：{taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+                            </Text>
+
+                            <div className="cs-mobile-card-actions">
+                              <Button
+                                size="small"
+                                theme="light"
+                                type="tertiary"
+                                icon={<IconEyeOpened />}
+                                onClick={() => onInspectConflict(record)}
+                              >
+                                比对详情
+                              </Button>
+                              {record.status === 'open' && (
+                                <Button
+                                  size="small"
+                                  theme="light"
+                                  type="primary"
+                                  icon={<IconTick />}
+                                  loading={resolvingId === record.id}
+                                  onClick={() => void handleQuickAckConflict(record)}
+                                >
+                                  确认已知
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        }
+                      />
+                    )}
+                  />
+                </Spin>
+              )
+            ) : (
+              <Table
+                size="small"
+                rowKey="id"
+                loading={conflictsLoading}
+                pagination={false}
+                scroll={{ x: 'max(100%, 820px)' }}
+                columns={conflictColumns}
+                dataSource={conflicts}
+                empty={
+                  <EmptyState
+                    variant="success"
+                    title="此连接无同步冲突"
+                    description={`本地目录与「${remote.name}」双端文件保持一致`}
+                  />
+                }
+              />
+            )}
           </>
         )}
 
         {/* Sub-view 3: Sync Runs */}
         {subView === 'runs' && (
           <>
-            <div
-              style={{
-                padding: '8px 14px',
-                borderBottom: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-fill-0)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
+            <div className="cs-filter-toolbar">
               <Select
                 size="small"
-                style={{ width: 170 }}
+                className="cs-filter-select"
                 value={runTaskFilter}
                 onChange={(v) => setRunTaskFilter(String(v ?? 'all'))}
                 optionList={taskOptions}
@@ -868,15 +1151,118 @@ export default function ConnectionHistoryTab({
               </Text>
             </div>
 
-            <Table
-              size="small"
-              rowKey="id"
-              loading={runsLoading}
-              pagination={false}
-              columns={runColumns}
-              dataSource={runs}
-              empty={<Empty style={{ padding: '36px 0' }} description="此连接尚无执行批次记录" />}
-            />
+            {runsLoading && runs.length === 0 ? (
+              isMobile ? (
+                <ListSkeleton rows={4} />
+              ) : (
+                <TableSkeleton rows={4} />
+              )
+            ) : isMobile ? (
+              runs.length === 0 ? (
+                <EmptyState
+                  variant="noContent"
+                  title="暂无执行批次记录"
+                  description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录于此"
+                />
+              ) : (
+                <Spin spinning={runsLoading}>
+                  <List
+                    size="small"
+                    split
+                    dataSource={runs}
+                    renderItem={(record) => {
+                      const isErr =
+                        record.status === 'failed' ||
+                        record.status === 'error' ||
+                        record.status === 'circuit_open';
+                      const isRun = record.status === 'running';
+                      const isWarn = record.status === 'partial';
+                      const tone: StatusTone = isErr
+                        ? 'error'
+                        : isRun
+                          ? 'syncing'
+                          : isWarn
+                            ? 'warn'
+                            : 'normal';
+                      const sec = computeRunDurationSec(record);
+
+                      return (
+                        <List.Item
+                          key={record.id}
+                          className="cs-mobile-card-item"
+                          main={
+                            <div className="cs-mobile-card-body">
+                              <div className="cs-mobile-card-row">
+                                <Space spacing={6} wrap>
+                                  <StatusBadge
+                                    tone={tone}
+                                    label={getStatusTagMeta(record.status).label}
+                                    textType={isErr ? 'danger' : 'secondary'}
+                                  />
+                                  <Tag size="small" color="grey" type="light">
+                                    {TRIGGER_TYPE_TEXT[record.trigger_type] ?? record.trigger_type}
+                                  </Tag>
+                                </Space>
+                                <Text size="small" type="tertiary" className="cs-mono">
+                                  {sec >= 0 ? formatDuration(sec) : '进行中'}
+                                </Text>
+                              </div>
+
+                              <div className="cs-mobile-card-row">
+                                <Text strong size="small" className="cs-mono" ellipsis>
+                                  {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+                                </Text>
+                                <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                                  {formatTimestamp(record.started_at)}
+                                </Text>
+                              </div>
+
+                              <Text size="small" className="cs-mono" type="secondary">
+                                ↑ {record.uploaded_cnt} · ↓ {record.downloaded_cnt} · 删 {record.deleted_cnt}
+                                {record.moved_cnt > 0 ? ` · 移 ${record.moved_cnt}` : ''}
+                                {record.conflict_cnt > 0 ? ` · 冲突 ${record.conflict_cnt}` : ''}
+                                {record.failed_cnt > 0 ? (
+                                  <Text size="small" type="danger" className="cs-mono">
+                                    {' '}
+                                    · 错误 {record.failed_cnt}
+                                  </Text>
+                                ) : null}
+                              </Text>
+
+                              {(record.bytes_up > 0 || record.bytes_down > 0) && (
+                                <Text size="small" type="tertiary" className="cs-mono">
+                                  流量 ↑ {formatBytes(record.bytes_up)} / ↓ {formatBytes(record.bytes_down)}
+                                </Text>
+                              )}
+
+                              {record.error_summary &&
+                                renderErrorPopover('批次异常摘要', record.error_summary)}
+                            </div>
+                          }
+                        />
+                      );
+                    }}
+                  />
+                </Spin>
+              )
+            ) : (
+              <Table
+                size="small"
+                rowKey="id"
+                loading={runsLoading}
+                pagination={false}
+                scroll={{ x: 'max(100%, 820px)' }}
+                columns={runColumns}
+                dataSource={runs}
+                empty={
+                  <EmptyState
+                    variant="noContent"
+                    title="暂无执行批次记录"
+                    description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录于此"
+                  />
+                }
+              />
+            )}
           </>
         )}
       </Card>

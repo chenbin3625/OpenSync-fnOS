@@ -4,12 +4,15 @@ import {
   Banner,
   Breadcrumb,
   Button,
-  Empty,
+  Card,
   Input,
+  InputGroup,
+  List,
   Modal,
   Space,
   Spin,
   Tag,
+  Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
 import {
@@ -24,7 +27,8 @@ import {
   IconRefresh,
   IconSetting,
 } from '@douyinfe/semi-icons';
-import { api, type FolderEntry } from '../lib/api';
+import { api, type FolderEntry, type SyncTaskItem } from '../lib/api';
+import { findLocalPathConflict, formatLocalPathConflictMessage } from '../lib/cloudsync';
 import { formatBytes } from '../lib/format';
 import {
   hasPickSharedFileSupport,
@@ -33,11 +37,9 @@ import {
   openFnOSAppSettings,
 } from '../lib/fnosSdk';
 import { notify } from '../lib/notify';
+import { EmptyState, ListSkeleton } from './SemiFeedback';
 
 const { Text } = Typography;
-
-const MONO_FONT =
-  "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 
 export interface FolderPickerModalProps {
   visible: boolean;
@@ -46,6 +48,8 @@ export interface FolderPickerModalProps {
   remoteName?: string;
   initialPath?: string;
   title?: string;
+  existingTasks?: SyncTaskItem[];
+  excludeTaskId?: string;
   onCancel: () => void;
   onSelect: (path: string) => void;
 }
@@ -143,6 +147,8 @@ export default function FolderPickerModal({
   remoteName,
   initialPath,
   title,
+  existingTasks,
+  excludeTaskId,
   onCancel,
   onSelect,
 }: FolderPickerModalProps) {
@@ -210,7 +216,8 @@ export default function FolderPickerModal({
     });
   }, [remoteBrowseResp]);
 
-  const isAtRoot = mode === 'local' ? browsePath === '' : browsePath.replace(/^\/+|\/+$/g, '') === '';
+  const isAtRoot =
+    mode === 'local' ? browsePath === '' : browsePath.replace(/^\/+|\/+$/g, '') === '';
 
   const localBreadcrumbs = useMemo(() => {
     if (mode !== 'local' || !browsePath) return [];
@@ -250,6 +257,11 @@ export default function FolderPickerModal({
     if (mode !== 'local' || !selectedPath) return null;
     return resolveFriendlyLocalPath(selectedPath, localRoots, localEntries);
   }, [mode, selectedPath, localRoots, localEntries]);
+
+  const selectedLocalConflict = useMemo(() => {
+    if (mode !== 'local' || !selectedPath.trim()) return null;
+    return findLocalPathConflict(selectedPath, existingTasks, excludeTaskId);
+  }, [mode, selectedPath, existingTasks, excludeTaskId]);
 
   const handlePickWithSdk = async () => {
     try {
@@ -300,6 +312,11 @@ export default function FolderPickerModal({
         notify.warning('请先选择一个本地授权目录');
         return;
       }
+      const conflict = findLocalPathConflict(trimmed, existingTasks, excludeTaskId);
+      if (conflict) {
+        notify.warning(formatLocalPathConflictMessage(conflict, trimmed));
+        return;
+      }
       onSelect(trimmed);
       return;
     }
@@ -316,7 +333,101 @@ export default function FolderPickerModal({
   const loading = mode === 'local' ? localLoading : remoteLoading;
   const fetching = mode === 'local' ? localFetching : remoteFetching;
   const error = mode === 'local' ? localError : remoteError;
-  const isRemoteAuthErr = mode === 'remote' && Boolean(remoteError) && isAuthExpiredMessage(remoteError);
+  const isRemoteAuthErr =
+    mode === 'remote' && Boolean(remoteError) && isAuthExpiredMessage(remoteError);
+  const showEmptyLocalNoRoots =
+    mode === 'local' && !loading && !error && localEntries.length === 0 && isAtRoot;
+
+  const browserHeader = (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+        flexWrap: 'wrap',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+        <Button
+          size="small"
+          theme="borderless"
+          type="tertiary"
+          disabled={isAtRoot}
+          icon={<IconChevronLeft />}
+          onClick={() => {
+            if (mode === 'local') {
+              const parent = getParentLocalDir(browsePath, localRoots);
+              setBrowsePath(parent);
+              if (parent) setSelectedPath(parent);
+            } else {
+              const parent = getParentRemoteRel(browsePath);
+              setBrowsePath(parent);
+              setSelectedPath(normalizeRemotePath(parent));
+            }
+          }}
+        >
+          上级
+        </Button>
+
+        <Breadcrumb compact={false} style={{ minWidth: 0, overflow: 'hidden' }}>
+          <Breadcrumb.Item
+            icon={<IconHome size="small" />}
+            onClick={() => {
+              setBrowsePath('');
+              if (mode === 'remote') {
+                setSelectedPath('/');
+              }
+            }}
+          >
+            {mode === 'local' ? '已授权根目录' : '根目录'}
+          </Breadcrumb.Item>
+          {(mode === 'local' ? localBreadcrumbs : remoteBreadcrumbs).map((crumb) => (
+            <Breadcrumb.Item
+              key={crumb.path}
+              onClick={() => {
+                setBrowsePath(crumb.path);
+                setSelectedPath(mode === 'remote' ? normalizeRemotePath(crumb.path) : crumb.path);
+              }}
+            >
+              {crumb.label}
+            </Breadcrumb.Item>
+          ))}
+        </Breadcrumb>
+      </div>
+
+      <Space spacing={4} style={{ flexShrink: 0 }}>
+        <Button
+          size="small"
+          theme="borderless"
+          type="tertiary"
+          icon={<IconRefresh />}
+          loading={fetching}
+          onClick={() => {
+            if (mode === 'local') {
+              void refetchLocalRoots();
+              void refetchLocal();
+            } else {
+              void refetchRemote();
+            }
+          }}
+          aria-label="刷新目录"
+        />
+        {(mode === 'remote' || Boolean(browsePath)) && (
+          <Button
+            size="small"
+            theme="light"
+            type="primary"
+            onClick={() =>
+              setSelectedPath(mode === 'remote' ? normalizeRemotePath(browsePath) : browsePath)
+            }
+          >
+            选定当前
+          </Button>
+        )}
+      </Space>
+    </div>
+  );
 
   return (
     <Modal
@@ -327,18 +438,19 @@ export default function FolderPickerModal({
       zIndex={1060}
       onCancel={onCancel}
       onOk={handleConfirm}
+      okButtonProps={{ disabled: mode === 'local' && Boolean(selectedLocalConflict) }}
       okText="选择此目录"
       cancelText="取消"
       bodyStyle={{ paddingTop: 10 }}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {/* Manual Path Input */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <Text size="small" strong>
+        <div className="cs-field">
+          <div className="cs-field-header">
+            <label className="cs-field-label">
               {mode === 'local' ? '已选本地路径' : '目标远端路径（支持手动输入新目录）'}
-            </Text>
-            {mode === 'local' && sdkSupported && (
+            </label>
+            {mode === 'local' && sdkSupported && !showEmptyLocalNoRoots && (
               <Button
                 size="small"
                 theme="light"
@@ -371,7 +483,7 @@ export default function FolderPickerModal({
                 ? '从下方目录列表中点选，或输入已授权根目录下的子路径'
                 : '例如：/Backups/NAS（不存在的目录将在首次同步时自动创建）'
             }
-            style={{ fontFamily: MONO_FONT }}
+            className="cs-mono"
             showClear
           />
 
@@ -381,169 +493,70 @@ export default function FolderPickerModal({
             </Text>
           )}
 
+          {mode === 'local' && selectedLocalConflict && (
+            <Banner
+              fullMode={false}
+              type="warning"
+              bordered
+              closeIcon={null}
+              description={formatLocalPathConflictMessage(selectedLocalConflict, selectedPath)}
+            />
+          )}
+
           {mode === 'remote' && creatingSub && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '8px 10px',
-                borderRadius: 6,
-                border: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-fill-0)',
-              }}
+            <Card
+              style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+              bodyStyle={{ padding: '8px 10px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
             >
               <Text size="small" type="secondary" style={{ whiteSpace: 'nowrap' }}>
-                在 <span style={{ fontFamily: MONO_FONT }}>{normalizeRemotePath(browsePath)}</span> 下：
+                在 <Text code size="small">{normalizeRemotePath(browsePath)}</Text> 下：
               </Text>
-              <Input
-                size="small"
-                value={newSubName}
-                onChange={setNewSubName}
-                onEnterPress={handleApplyNewSubfolder}
-                placeholder="输入新文件夹名称，如 NAS_Backup"
-                style={{ flex: 1 }}
-              />
-              <Button size="small" theme="solid" type="primary" onClick={handleApplyNewSubfolder}>
-                应用
-              </Button>
-            </div>
+              <InputGroup style={{ display: 'flex', flex: '1 1 180px', minWidth: 0 }}>
+                <Input
+                  size="small"
+                  value={newSubName}
+                  onChange={setNewSubName}
+                  onEnterPress={handleApplyNewSubfolder}
+                  placeholder="输入新文件夹名称，如 NAS_Backup"
+                  style={{ flex: 1 }}
+                />
+                <Button size="small" theme="solid" type="primary" onClick={handleApplyNewSubfolder}>
+                  应用
+                </Button>
+              </InputGroup>
+            </Card>
           )}
         </div>
 
-        {/* Directory Browser Box */}
-        <div
-          style={{
-            border: '1px solid var(--semi-color-border)',
-            borderRadius: 6,
-            backgroundColor: 'var(--semi-color-bg-1)',
-            overflow: 'hidden',
-          }}
+        {/* Directory Browser Box (Semi Card + List) */}
+        <Card
+          header={browserHeader}
+          headerLine
+          headerStyle={{ padding: '7px 10px', backgroundColor: 'var(--semi-color-fill-0)' }}
+          bodyStyle={{ padding: 0 }}
         >
-          {/* Toolbar + Breadcrumbs */}
-          <div
-            style={{
-              padding: '7px 10px',
-              borderBottom: '1px solid var(--semi-color-border)',
-              backgroundColor: 'var(--semi-color-fill-0)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                disabled={isAtRoot}
-                icon={<IconChevronLeft />}
-                onClick={() => {
-                  if (mode === 'local') {
-                    const parent = getParentLocalDir(browsePath, localRoots);
-                    setBrowsePath(parent);
-                    if (parent) setSelectedPath(parent);
-                  } else {
-                    const parent = getParentRemoteRel(browsePath);
-                    setBrowsePath(parent);
-                    setSelectedPath(normalizeRemotePath(parent));
-                  }
-                }}
-              >
-                上级
-              </Button>
-
-              <Breadcrumb compact={false} style={{ minWidth: 0, overflow: 'hidden' }}>
-                <Breadcrumb.Item
-                  icon={<IconHome size="small" />}
-                  onClick={() => {
-                    setBrowsePath('');
-                    if (mode === 'remote') {
-                      setSelectedPath('/');
-                    }
-                  }}
-                >
-                  {mode === 'local' ? '已授权根目录' : '根目录'}
-                </Breadcrumb.Item>
-                {(mode === 'local' ? localBreadcrumbs : remoteBreadcrumbs).map((crumb) => (
-                  <Breadcrumb.Item
-                    key={crumb.path}
-                    onClick={() => {
-                      setBrowsePath(crumb.path);
-                      setSelectedPath(mode === 'remote' ? normalizeRemotePath(crumb.path) : crumb.path);
-                    }}
-                  >
-                    {crumb.label}
-                  </Breadcrumb.Item>
-                ))}
-              </Breadcrumb>
-            </div>
-
-            <Space spacing={4} style={{ flexShrink: 0 }}>
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                icon={<IconRefresh />}
-                loading={fetching}
-                onClick={() => {
-                  if (mode === 'local') {
-                    void refetchLocalRoots();
-                    void refetchLocal();
-                  } else {
-                    void refetchRemote();
-                  }
-                }}
-                aria-label="刷新目录"
-              />
-              {(mode === 'remote' || Boolean(browsePath)) && (
-                <Button
-                  size="small"
-                  theme="light"
-                  type="primary"
-                  onClick={() =>
-                    setSelectedPath(mode === 'remote' ? normalizeRemotePath(browsePath) : browsePath)
-                  }
-                >
-                  选定当前
-                </Button>
-              )}
-            </Space>
-          </div>
-
-          {/* Listing Content */}
-          <div style={{ maxHeight: 280, minHeight: 160, overflowY: 'auto' }}>
+          <div style={{ maxHeight: 280, minHeight: 168, overflowY: 'auto' }}>
             {mode === 'remote' && !remoteId ? (
-              <div style={{ padding: 24 }}>
-                <Empty
-                  title="尚未建立云端连接"
-                  description="请先完成账号认证，再浏览云端目录；也可直接在上方输入目标路径。"
-                />
-              </div>
+              <EmptyState
+                variant="noAccess"
+                compact
+                title="尚未建立云端连接"
+                description="请先完成账号认证再浏览云端目录，也可直接在上方输入目标路径"
+              />
             ) : loading ? (
-              <div style={{ padding: 36, textAlign: 'center' }}>
-                <Spin
-                  size="small"
-                  tip={mode === 'local' ? '正在读取本地目录...' : '正在读取云端目录...'}
-                />
-              </div>
+              <ListSkeleton rows={5} withAvatar compact />
             ) : error ? (
-              <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <Banner
-                  fullMode={false}
-                  type="danger"
-                  bordered
-                  closeIcon={null}
-                  title={isRemoteAuthErr ? '云端凭据无效或已过期' : '目录读取失败'}
-                  description={
-                    error instanceof Error
-                      ? error.message
-                      : '请检查网络、代理设置或云端连接凭据后重试。'
-                  }
-                />
-                <Space>
+              <EmptyState
+                variant="failure"
+                compact
+                title={isRemoteAuthErr ? '云端凭据无效或已过期' : '目录读取失败'}
+                description={
+                  error instanceof Error
+                    ? error.message
+                    : '请检查网络、代理设置或云端连接凭据后重试'
+                }
+              >
+                <Space spacing={8}>
                   <Button
                     size="small"
                     theme="light"
@@ -567,21 +580,18 @@ export default function FolderPickerModal({
                     </Button>
                   )}
                 </Space>
-              </div>
+              </EmptyState>
             ) : mode === 'local' ? (
               localEntries.length === 0 ? (
-                <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {isAtRoot ? (
-                    <>
-                      <Banner
-                        fullMode={false}
-                        type="warning"
-                        bordered
-                        closeIcon={null}
-                        title="暂无已授权的本地共享目录"
-                        description="请通过飞牛系统选择器授权共享目录，或前往「应用中心 → 云盘同步 → 应用设置」配置可访问文件夹。"
-                      />
-                      <Space style={{ justifyContent: 'center' }}>
+                isAtRoot ? (
+                  <EmptyState
+                    variant="noAccess"
+                    compact
+                    title="暂无已授权的本地共享目录"
+                    description="请通过飞牛系统选择器授权共享目录，或前往「应用中心 → 云盘同步 → 应用设置」配置可访问文件夹"
+                  >
+                    {(sdkSupported || inIframe) && (
+                      <Space spacing={8}>
                         {sdkSupported && (
                           <Button
                             size="small"
@@ -605,224 +615,263 @@ export default function FolderPickerModal({
                           </Button>
                         )}
                       </Space>
-                    </>
-                  ) : (
-                    <Empty
-                      title="当前目录下无子文件夹"
-                      description="可以直接点击右上角「选定当前」或确认选择当前路径。"
-                    />
-                  )}
-                </div>
+                    )}
+                  </EmptyState>
+                ) : (
+                  <EmptyState
+                    variant="noContent"
+                    compact
+                    title="当前目录下无子文件夹"
+                    description="可以直接点击右上角「选定当前」或确认选择当前路径"
+                  />
+                )
               ) : (
-                localEntries.map((entry) => {
-                  const isSelected = selectedPath === entry.path;
-                  const friendly = getDistinctDisplayPath(entry);
-                  const primaryLabel = friendly || (entry.is_root ? entry.path : entry.name);
-                  return (
-                    <div
-                      key={entry.path}
-                      onClick={() => setSelectedPath(entry.path)}
-                      onDoubleClick={() => {
-                        setBrowsePath(entry.path);
-                        setSelectedPath(entry.path);
-                      }}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '8px 12px',
-                        borderBottom: '1px solid var(--semi-color-border)',
-                        cursor: 'pointer',
-                        backgroundColor: isSelected
-                          ? 'var(--semi-color-primary-light-default)'
-                          : 'transparent',
-                        transition: 'background-color 0.12s ease',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                        <IconFolder
-                          style={{
-                            color: isSelected
-                              ? 'var(--semi-color-primary)'
-                              : 'var(--semi-color-text-2)',
-                            flexShrink: 0,
+                <Spin spinning={fetching} size="small">
+                  <List
+                    size="small"
+                    split
+                    dataSource={localEntries}
+                    renderItem={(entry) => {
+                      const isSelected = selectedPath === entry.path;
+                      const friendly = getDistinctDisplayPath(entry);
+                      const primaryLabel = friendly || (entry.is_root ? entry.path : entry.name);
+                      const entryConflict = findLocalPathConflict(
+                        entry.path,
+                        existingTasks,
+                        excludeTaskId,
+                      );
+                      const blocksSubtree =
+                        entryConflict?.kind === 'duplicate' ||
+                        entryConflict?.kind === 'subdir_of_synced_parent';
+                      const conflictTagLabel =
+                        entryConflict?.kind === 'duplicate'
+                          ? '已同步'
+                          : entryConflict?.kind === 'subdir_of_synced_parent'
+                            ? '父目录已同步'
+                            : entryConflict?.kind === 'parent_of_synced_subdir'
+                              ? '含已同步子目录'
+                              : null;
+                      return (
+                        <List.Item
+                          key={entry.path}
+                          className="cs-folder-item"
+                          onClick={(e) => {
+                            if (e.detail >= 2) {
+                              if (blocksSubtree) {
+                                notify.warning(
+                                  formatLocalPathConflictMessage(entryConflict!, entry.path),
+                                );
+                                return;
+                              }
+                              setBrowsePath(entry.path);
+                              setSelectedPath(entry.path);
+                            } else {
+                              setSelectedPath(entry.path);
+                            }
                           }}
-                        />
-                        <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
-                          <span
-                            title={primaryLabel}
-                            style={{
-                              fontSize: 13,
-                              fontWeight: isSelected ? 600 : 500,
-                              color: isSelected
-                                ? 'var(--semi-color-primary)'
-                                : 'var(--semi-color-text-0)',
-                              fontFamily: friendly ? undefined : MONO_FONT,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {primaryLabel}
-                          </span>
-                          {friendly && (
-                            <span
-                              title={entry.path}
+                          style={{
+                            padding: '8px 12px',
+                            cursor: blocksSubtree ? 'not-allowed' : 'pointer',
+                            opacity: blocksSubtree ? 0.62 : 1,
+                            backgroundColor: isSelected
+                              ? 'var(--semi-color-primary-light-default)'
+                              : undefined,
+                          }}
+                          header={
+                            <IconFolder
                               style={{
-                                fontFamily: MONO_FONT,
-                                fontSize: 11,
-                                color: 'var(--semi-color-text-2)',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
+                                color: isSelected
+                                  ? 'var(--semi-color-primary)'
+                                  : 'var(--semi-color-text-2)',
+                              }}
+                            />
+                          }
+                          main={
+                            <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, width: '100%' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                <Text
+                                  strong={isSelected}
+                                  className={friendly ? undefined : 'cs-mono'}
+                                  ellipsis={{ showTooltip: true }}
+                                  style={{
+                                    minWidth: 0,
+                                    flex: 1,
+                                    color: isSelected ? 'var(--semi-color-primary)' : undefined,
+                                  }}
+                                >
+                                  {primaryLabel}
+                                </Text>
+                                {conflictTagLabel && (
+                                  <Tooltip
+                                    content={formatLocalPathConflictMessage(
+                                      entryConflict!,
+                                      entry.path,
+                                    )}
+                                  >
+                                    <Tag
+                                      size="small"
+                                      color={blocksSubtree ? 'amber' : 'grey'}
+                                      type="light"
+                                      style={{ flexShrink: 0 }}
+                                    >
+                                      {conflictTagLabel}
+                                    </Tag>
+                                  </Tooltip>
+                                )}
+                                {!entry.readable && (
+                                  <Tag size="small" color="red" type="light" style={{ flexShrink: 0 }}>
+                                    不可读
+                                  </Tag>
+                                )}
+                              </div>
+                              {friendly && (
+                                <Text
+                                  size="small"
+                                  type="tertiary"
+                                  className="cs-mono"
+                                  ellipsis={{ showTooltip: true }}
+                                  style={{ maxWidth: '100%' }}
+                                >
+                                  {entry.path}
+                                </Text>
+                              )}
+                            </div>
+                          }
+                          extra={
+                            <Button
+                              size="small"
+                              theme="borderless"
+                              type="tertiary"
+                              disabled={blocksSubtree}
+                              icon={<IconChevronRight />}
+                              iconPosition="right"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (blocksSubtree) return;
+                                setBrowsePath(entry.path);
+                                setSelectedPath(entry.path);
                               }}
                             >
-                              {entry.path}
-                            </span>
-                          )}
-                        </div>
-                        {!entry.readable && (
-                          <Tag size="small" color="red" type="light">
-                            不可读
-                          </Tag>
-                        )}
-                      </div>
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconChevronRight />}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setBrowsePath(entry.path);
-                          setSelectedPath(entry.path);
-                        }}
-                      >
-                        进入
-                      </Button>
-                    </div>
-                  );
-                })
+                              进入
+                            </Button>
+                          }
+                        />
+                      );
+                    }}
+                  />
+                </Spin>
               )
             ) : remoteEntries.length === 0 ? (
-              <div style={{ padding: 24 }}>
-                <Empty
-                  title="当前云端目录为空"
-                  description="可以选择当前目录，或在上方手动输入新子目录路径（首次同步时自动创建）。"
-                />
-              </div>
+              <EmptyState
+                variant="noContent"
+                compact
+                title="当前云端目录为空"
+                description="可以选择当前目录，或在上方手动输入新子目录路径（首次同步时自动创建）"
+              />
             ) : (
-              remoteEntries.map((entry) => {
-                const normalized = normalizeRemotePath(entry.rel_path || entry.name);
-                const isSelected =
-                  entry.is_dir && normalizeRemotePath(selectedPath) === normalized;
-                if (entry.is_dir) {
-                  return (
-                    <div
-                      key={entry.rel_path || entry.name}
-                      onClick={() => setSelectedPath(normalized)}
-                      onDoubleClick={() => {
-                        const rel = (entry.rel_path || entry.name).replace(/^\/+/, '');
-                        setBrowsePath(rel);
-                        setSelectedPath(normalized);
-                      }}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '8px 12px',
-                        borderBottom: '1px solid var(--semi-color-border)',
-                        cursor: 'pointer',
-                        backgroundColor: isSelected
-                          ? 'var(--semi-color-primary-light-default)'
-                          : 'transparent',
-                        transition: 'background-color 0.12s ease',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                        <IconFolder
-                          style={{
-                            color: isSelected
-                              ? 'var(--semi-color-primary)'
-                              : 'var(--semi-color-text-2)',
-                            flexShrink: 0,
+              <Spin spinning={fetching} size="small">
+                <List
+                  size="small"
+                  split
+                  dataSource={remoteEntries}
+                  renderItem={(entry) => {
+                    const normalized = normalizeRemotePath(entry.rel_path || entry.name);
+                    const isSelected =
+                      entry.is_dir && normalizeRemotePath(selectedPath) === normalized;
+                    if (entry.is_dir) {
+                      return (
+                        <List.Item
+                          key={entry.rel_path || entry.name}
+                          className="cs-folder-item"
+                          onClick={(e) => {
+                            if (e.detail >= 2) {
+                              const rel = (entry.rel_path || entry.name).replace(/^\/+/, '');
+                              setBrowsePath(rel);
+                              setSelectedPath(normalized);
+                            } else {
+                              setSelectedPath(normalized);
+                            }
                           }}
+                          style={{
+                            padding: '8px 12px',
+                            cursor: 'pointer',
+                            backgroundColor: isSelected
+                              ? 'var(--semi-color-primary-light-default)'
+                              : undefined,
+                          }}
+                          header={
+                            <IconFolder
+                              style={{
+                                color: isSelected
+                                  ? 'var(--semi-color-primary)'
+                                  : 'var(--semi-color-text-2)',
+                              }}
+                            />
+                          }
+                          main={
+                            <Text
+                              strong={isSelected}
+                              className="cs-mono"
+                              ellipsis={{ showTooltip: true }}
+                              style={{
+                                display: 'block',
+                                maxWidth: '100%',
+                                color: isSelected ? 'var(--semi-color-primary)' : undefined,
+                              }}
+                            >
+                              {entry.name}
+                            </Text>
+                          }
+                          extra={
+                            <Button
+                              size="small"
+                              theme="borderless"
+                              type="tertiary"
+                              icon={<IconChevronRight />}
+                              iconPosition="right"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rel = (entry.rel_path || entry.name).replace(/^\/+/, '');
+                                setBrowsePath(rel);
+                                setSelectedPath(normalized);
+                              }}
+                            >
+                              进入
+                            </Button>
+                          }
                         />
-                        <span
-                          title={entry.name}
-                          style={{
-                            fontFamily: MONO_FONT,
-                            fontSize: 13,
-                            fontWeight: isSelected ? 600 : 400,
-                            color: isSelected
-                              ? 'var(--semi-color-primary)'
-                              : 'var(--semi-color-text-0)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {entry.name}
-                        </span>
-                      </div>
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconChevronRight />}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const rel = (entry.rel_path || entry.name).replace(/^\/+/, '');
-                          setBrowsePath(rel);
-                          setSelectedPath(normalized);
-                        }}
-                      >
-                        进入
-                      </Button>
-                    </div>
-                  );
-                }
+                      );
+                    }
 
-                return (
-                  <div
-                    key={entry.rel_path || entry.name}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '7px 12px',
-                      borderBottom: '1px solid var(--semi-color-border)',
-                      opacity: 0.62,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                      <IconFile style={{ color: 'var(--semi-color-text-3)', flexShrink: 0 }} />
-                      <span
-                        title={entry.name}
-                        style={{
-                          fontFamily: MONO_FONT,
-                          fontSize: 12,
-                          color: 'var(--semi-color-text-2)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {entry.name}
-                      </span>
-                    </div>
-                    <Text size="small" type="tertiary" style={{ fontFamily: MONO_FONT, flexShrink: 0 }}>
-                      {formatBytes(entry.size)}
-                    </Text>
-                  </div>
-                );
-              })
+                    return (
+                      <List.Item
+                        key={entry.rel_path || entry.name}
+                        className="cs-folder-item"
+                        style={{ padding: '7px 12px', opacity: 0.62 }}
+                        header={<IconFile style={{ color: 'var(--semi-color-text-3)' }} />}
+                        main={
+                          <Text
+                            type="secondary"
+                            className="cs-mono"
+                            ellipsis={{ showTooltip: true }}
+                            style={{ display: 'block', maxWidth: '100%' }}
+                          >
+                            {entry.name}
+                          </Text>
+                        }
+                        extra={
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            {formatBytes(entry.size)}
+                          </Text>
+                        }
+                      />
+                    );
+                  }}
+                />
+              </Spin>
             )}
           </div>
-        </div>
+        </Card>
 
         <Text size="small" type="tertiary">
           {mode === 'local'

@@ -3,16 +3,17 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   Button,
   Card,
+  Col,
+  Descriptions,
   Modal,
   Popconfirm,
+  Row,
   Space,
   Tag,
-  Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
 import {
   IconCloud,
-  IconCopy,
   IconDelete,
   IconServer,
   IconTick,
@@ -24,14 +25,15 @@ import {
   type SyncTaskItem,
 } from '../../lib/api';
 import { CONFLICT_TYPE_TEXT } from '../../lib/cloudsync';
-import { copyText } from '../../lib/clipboard';
 import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
 import {
   CONFLICT_POLICY_LABELS,
   formatBytes,
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
+import { EmptyState } from '../SemiFeedback';
 
 const { Text } = Typography;
 
@@ -115,12 +117,13 @@ export default function ConflictDiffModal({
   onResolved,
 }: ConflictDiffModalProps) {
   const queryClient = useQueryClient();
+  const { isMobile } = useViewport();
   const [pendingAction, setPendingAction] = useState<ConflictResolveAction | null>(null);
 
   const cachedTasks = queryClient.getQueryData<SyncTaskItem[]>(['tasks']);
-  const taskName = useMemo(() => {
+  const taskPath = useMemo(() => {
     if (!conflict) return '';
-    return cachedTasks?.find((t) => t.id === conflict.task_id)?.name ?? conflict.task_id;
+    return cachedTasks?.find((t) => t.id === conflict.task_id)?.local_path ?? conflict.task_id;
   }, [cachedTasks, conflict]);
 
   const parsedDiff = useMemo(() => {
@@ -157,15 +160,6 @@ export default function ConflictDiffModal({
       },
     };
   }, [conflict]);
-
-  const handleCopy = async (text: string, label: string) => {
-    const ok = await copyText(text);
-    if (ok) {
-      notify.success(`已复制${label}`);
-    } else {
-      notify.warning('复制失败，请手动选中复制');
-    }
-  };
 
   const handleResolve = async (action: ConflictResolveAction): Promise<void> => {
     if (!conflict) return;
@@ -205,6 +199,25 @@ export default function ConflictDiffModal({
     return null;
   };
 
+  const renderCopyableCode = (value: string, label: string, maxWidth = 172) => (
+    <Text
+      code
+      size="small"
+      ellipsis={{ showTooltip: true }}
+      copyable={{
+        content: value,
+        onCopy: () => notify.success(`已复制${label}`),
+      }}
+      style={{
+        maxWidth: isMobile ? 'min(260px, 72vw)' : `min(${maxWidth}px, 46vw)`,
+        display: 'inline-block',
+        verticalAlign: 'middle',
+      }}
+    >
+      {value}
+    </Text>
+  );
+
   const renderSnapshotCard = (
     side: 'local' | 'remote',
     parsed: { data: ConflictEntrySnapshot | null; parseError: boolean },
@@ -223,29 +236,18 @@ export default function ConflictDiffModal({
 
     return (
       <Card
-        bodyStyle={{ padding: '12px 14px' }}
-        style={{ backgroundColor: 'var(--semi-color-bg-1)' }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            marginBottom: 10,
-            paddingBottom: 8,
-            borderBottom: '1px solid var(--semi-color-border)',
-          }}
-        >
+        title={
           <Space spacing={6}>
             {isLocal ? (
               <IconServer style={{ color: 'var(--semi-color-primary)' }} />
             ) : (
               <IconCloud style={{ color: 'var(--semi-color-text-1)' }} />
             )}
-            <Text strong>{isLocal ? '本地 NAS 版本' : '远端云盘版本'}</Text>
+            <span>{isLocal ? '本地 NAS 版本' : '远端云盘版本'}</span>
           </Space>
-          {snap ? (
+        }
+        headerExtraContent={
+          snap ? (
             <Tag size="small" color={snap.present ? 'grey' : 'red'} type="light">
               {snap.present ? '存在' : '不存在 / 已删除'}
             </Tag>
@@ -253,200 +255,147 @@ export default function ConflictDiffModal({
             <Tag size="small" color="grey" type="light">
               无快照
             </Tag>
-          )}
-        </div>
-
+          )
+        }
+        headerLine
+        headerStyle={{ padding: '10px 14px' }}
+        bodyStyle={{ padding: '10px 14px' }}
+        style={{ backgroundColor: 'var(--semi-color-bg-1)', height: '100%' }}
+      >
         {parsed.parseError ? (
-          <Text type="danger" size="small">
-            快照元数据解析失败
-          </Text>
+          <EmptyState
+            variant="failure"
+            compact
+            title="快照元数据解析失败"
+            description="无法解析此侧保存的 JSON 快照内容"
+          />
         ) : !snap ? (
-          <Text type="tertiary" size="small">
-            该冲突记录未保存{isLocal ? '本地' : '远端'}文件元数据快照。
-          </Text>
+          <EmptyState
+            variant="noContent"
+            compact
+            title="无文件快照"
+            description={`该冲突记录未保存${isLocal ? '本地' : '远端'}文件元数据快照`}
+          />
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column' }}>
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  存在状态
-                </Text>
-                {renderCompareTag(states.present)}
-              </Space>
-              <Text strong size="small" type={snap.present ? 'primary' : 'danger'}>
-                {snap.present ? '文件存在' : '不存在 / 已删除'}
-              </Text>
-            </div>
-
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  条目类型
-                </Text>
-                {renderCompareTag(states.entryType)}
-              </Space>
-              <span className="cs-mono">
-                {snap.present ? formatEntryType(snap.entry_type) : '—'}
-              </span>
-            </div>
-
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  文件大小
-                </Text>
-                {renderCompareTag(states.size)}
-              </Space>
-              <span className="cs-mono" style={{ textAlign: 'right' }}>
-                {snap.present && typeof snap.size === 'number' ? (
-                  <>
-                    <strong>{formatBytes(snap.size)}</strong>
-                    {snap.size > 0 && (
-                      <Text type="tertiary" size="small" style={{ marginLeft: 4 }}>
-                        ({snap.size.toLocaleString()} B)
-                      </Text>
+          <Descriptions
+            className="cs-conflict-desc"
+            align={isMobile ? 'left' : 'justify'}
+            size="small"
+            data={[
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>存在状态</span>
+                    {renderCompareTag(states.present)}
+                  </Space>
+                ),
+                value: (
+                  <Text strong type={snap.present ? 'primary' : 'danger'}>
+                    {snap.present ? '文件存在' : '不存在 / 已删除'}
+                  </Text>
+                ),
+              },
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>条目类型</span>
+                    {renderCompareTag(states.entryType)}
+                  </Space>
+                ),
+                value: (
+                  <span className="cs-mono">
+                    {snap.present ? formatEntryType(snap.entry_type) : '—'}
+                  </span>
+                ),
+              },
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>文件大小</span>
+                    {renderCompareTag(states.size)}
+                  </Space>
+                ),
+                value:
+                  snap.present && typeof snap.size === 'number' ? (
+                    <span className="cs-mono">
+                      <strong>{formatBytes(snap.size)}</strong>
+                      {snap.size > 0 && (
+                        <Text type="tertiary" size="small" style={{ marginLeft: 4 }}>
+                          ({snap.size.toLocaleString()} B)
+                        </Text>
+                      )}
+                    </span>
+                  ) : (
+                    '—'
+                  ),
+              },
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>修改时间</span>
+                    {renderCompareTag(states.mtime)}
+                  </Space>
+                ),
+                value: (
+                  <span className="cs-mono">
+                    {snap.present ? formatNanoTimestamp(snap.mtime_ns) : '—'}
+                  </span>
+                ),
+              },
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>内容校验</span>
+                    {renderCompareTag(states.hash)}
+                  </Space>
+                ),
+                value: snap.hash ? (
+                  <Space spacing={4} align="center" wrap>
+                    {snap.hash_algo && (
+                      <Tag size="small" color="grey" type="light">
+                        {snap.hash_algo.toUpperCase()}
+                      </Tag>
                     )}
-                  </>
+                    {renderCopyableCode(snap.hash, `${isLocal ? '本地' : '远端'}哈希值`, 144)}
+                  </Space>
                 ) : (
-                  '—'
-                )}
-              </span>
-            </div>
-
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  修改时间
-                </Text>
-                {renderCompareTag(states.mtime)}
-              </Space>
-              <span className="cs-mono">
-                {snap.present ? formatNanoTimestamp(snap.mtime_ns) : '—'}
-              </span>
-            </div>
-
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  内容校验
-                </Text>
-                {renderCompareTag(states.hash)}
-              </Space>
-              {snap.hash ? (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                  {snap.hash_algo && (
-                    <Tag size="small" color="grey" type="light">
-                      {snap.hash_algo.toUpperCase()}
-                    </Tag>
-                  )}
-                  <Tooltip content={snap.hash}>
-                    <span
-                      className="cs-code-pill"
-                      style={{
-                        maxWidth: 148,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {snap.hash}
-                    </span>
-                  </Tooltip>
-                  <Tooltip content="复制哈希值">
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconCopy />}
-                      onClick={() => void handleCopy(snap.hash!, `${isLocal ? '本地' : '远端'}哈希值`)}
-                    />
-                  </Tooltip>
-                </div>
-              ) : (
-                <Text type="tertiary" size="small">
-                  {snap.hash_algo ? `${snap.hash_algo.toUpperCase()} (未计算)` : '—'}
-                </Text>
-              )}
-            </div>
-
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  Remote ID
-                </Text>
-                {renderCompareTag(states.remoteId)}
-              </Space>
-              {snap.remote_id ? (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                  <Tooltip content={snap.remote_id}>
-                    <span
-                      className="cs-code-pill"
-                      style={{
-                        maxWidth: 168,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {snap.remote_id}
-                    </span>
-                  </Tooltip>
-                  <Tooltip content="复制 Remote ID">
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconCopy />}
-                      onClick={() => void handleCopy(snap.remote_id!, 'Remote ID')}
-                    />
-                  </Tooltip>
-                </div>
-              ) : (
-                <Text type="tertiary" size="small">
-                  —
-                </Text>
-              )}
-            </div>
-
-            <div className="cs-kv-row">
-              <Space spacing={6}>
-                <Text type="secondary" size="small">
-                  ETag
-                </Text>
-                {renderCompareTag(states.etag)}
-              </Space>
-              {snap.etag ? (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                  <Tooltip content={snap.etag}>
-                    <span
-                      className="cs-code-pill"
-                      style={{
-                        maxWidth: 168,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {snap.etag}
-                    </span>
-                  </Tooltip>
-                  <Tooltip content="复制 ETag">
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconCopy />}
-                      onClick={() => void handleCopy(snap.etag!, 'ETag')}
-                    />
-                  </Tooltip>
-                </div>
-              ) : (
-                <Text type="tertiary" size="small">
-                  —
-                </Text>
-              )}
-            </div>
-          </div>
+                  <Text type="tertiary">
+                    {snap.hash_algo ? `${snap.hash_algo.toUpperCase()} (未计算)` : '—'}
+                  </Text>
+                ),
+              },
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>Remote ID</span>
+                    {renderCompareTag(states.remoteId)}
+                  </Space>
+                ),
+                value: snap.remote_id ? (
+                  renderCopyableCode(snap.remote_id, 'Remote ID')
+                ) : (
+                  <Text type="tertiary">
+                    —
+                  </Text>
+                ),
+              },
+              {
+                key: (
+                  <Space spacing={6}>
+                    <span>ETag</span>
+                    {renderCompareTag(states.etag)}
+                  </Space>
+                ),
+                value: snap.etag ? (
+                  renderCopyableCode(snap.etag, 'ETag')
+                ) : (
+                  <Text type="tertiary">
+                    —
+                  </Text>
+                ),
+              },
+            ]}
+          />
         )}
       </Card>
     );
@@ -577,16 +526,9 @@ export default function ConflictDiffModal({
     >
       {conflict && parsedDiff && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div
-            style={{
-              padding: '10px 12px',
-              borderRadius: 6,
-              border: '1px solid var(--semi-color-border)',
-              backgroundColor: 'var(--semi-color-fill-0)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-            }}
+          <Card
+            style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+            bodyStyle={{ padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}
           >
             <div
               style={{
@@ -610,8 +552,8 @@ export default function ConflictDiffModal({
                     {statusMeta.label}
                   </Tag>
                 )}
-                <Text type="secondary" size="small">
-                  任务：{taskName}
+                <Text type="secondary" size="small" className="cs-mono" style={{ wordBreak: 'break-all' }}>
+                  源目录：{taskPath}
                 </Text>
               </Space>
               <Text type="tertiary" size="small" className="cs-mono">
@@ -619,50 +561,62 @@ export default function ConflictDiffModal({
               </Text>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <Text type="secondary" size="small" style={{ flexShrink: 0 }}>
-                冲突路径：
-              </Text>
-              <span className="cs-code-pill">{conflict.rel_path}</span>
-              <Tooltip content="复制相对路径">
-                <Button
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<IconCopy />}
-                  onClick={() => void handleCopy(conflict.rel_path, '冲突路径')}
-                />
-              </Tooltip>
-            </div>
+            <Descriptions
+              size="small"
+              align="left"
+              data={[
+                {
+                  key: '冲突路径',
+                  value: (
+                    <Text
+                      code
+                      size="small"
+                      copyable={{
+                        content: conflict.rel_path,
+                        onCopy: () => notify.success('已复制冲突路径'),
+                      }}
+                    >
+                      {conflict.rel_path}
+                    </Text>
+                  ),
+                },
+                ...(conflict.conflict_copy_path
+                  ? [
+                      {
+                        key: '冲突副本',
+                        value: (
+                          <Text
+                            code
+                            size="small"
+                            copyable={{
+                              content: conflict.conflict_copy_path,
+                              onCopy: () => notify.success('已复制冲突副本路径'),
+                            }}
+                          >
+                            {conflict.conflict_copy_path}
+                          </Text>
+                        ),
+                      },
+                    ]
+                  : []),
+                {
+                  key: '已应用策略',
+                  value:
+                    CONFLICT_POLICY_LABELS[conflict.resolution_applied] ??
+                    conflict.resolution_applied,
+                },
+              ]}
+            />
+          </Card>
 
-            {conflict.conflict_copy_path && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <Text type="secondary" size="small" style={{ flexShrink: 0 }}>
-                  冲突副本：
-                </Text>
-                <span className="cs-code-pill">{conflict.conflict_copy_path}</span>
-                <Tooltip content="复制副本路径">
-                  <Button
-                    size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    icon={<IconCopy />}
-                    onClick={() => void handleCopy(conflict.conflict_copy_path, '冲突副本路径')}
-                  />
-                </Tooltip>
-              </div>
-            )}
-
-            <Text type="tertiary" size="small">
-              已应用策略：
-              {CONFLICT_POLICY_LABELS[conflict.resolution_applied] ?? conflict.resolution_applied}
-            </Text>
-          </div>
-
-          <div className="cs-two-col">
-            {renderSnapshotCard('local', parsedDiff.local, parsedDiff.states)}
-            {renderSnapshotCard('remote', parsedDiff.remote, parsedDiff.states)}
-          </div>
+          <Row gutter={[12, 12]}>
+            <Col xs={24} md={12}>
+              {renderSnapshotCard('local', parsedDiff.local, parsedDiff.states)}
+            </Col>
+            <Col xs={24} md={12}>
+              {renderSnapshotCard('remote', parsedDiff.remote, parsedDiff.states)}
+            </Col>
+          </Row>
         </div>
       )}
     </Modal>

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,6 +22,8 @@ const (
 	defaultScanIntervalSec  = 1800
 	defaultDeltaIntervalSec = 120
 )
+
+var ErrTaskResolvingConflict = errors.New("sync task is resolving a conflict")
 
 // SchedulerOption configures optional Scheduler runtime parameters.
 type SchedulerOption func(*schedulerOptions)
@@ -70,20 +73,33 @@ func WithUploadResumeDir(dir string) SchedulerOption {
 }
 
 type taskRuntime struct {
-	spec          TaskSpec
-	running       bool
-	triggerType   string
-	paused        bool
-	circuitOpen   bool
-	deletePlan    *deletePlan
-	authExpired   bool
-	pendingWatch  bool
-	cancel        context.CancelFunc
-	doneCh        chan struct{}
-	lastFullAt    time.Time
-	lastDeltaAt   time.Time
-	supportsDelta bool
-	watchedRoot   string
+	// Serialize task status writes and their events, including pause and finalization.
+	statusMu            sync.Mutex
+	spec                TaskSpec
+	running             bool
+	resolvingConflict   bool
+	conflictScanPending bool
+	finalization        *runFinalization
+	triggerType         string
+	paused              bool
+	circuitOpen         bool
+	deletePlan          *deletePlan
+	authExpired         bool
+	pendingWatch        bool
+	cancel              context.CancelFunc
+	idleCh              chan struct{}
+	lastFullAt          time.Time
+	lastDeltaAt         time.Time
+	supportsDelta       bool
+	watchedRoot         string
+}
+
+type runFinalization struct {
+	run        RunRecord
+	taskStatus string
+	taskError  string
+	finishedAt time.Time
+	nextSyncAt int64
 }
 
 // IsScheduleAllowed reports whether automatic sync is permitted at time now
@@ -180,6 +196,13 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 	watcher, err := NewLocalWatcher(s.handleWatchDirty, s.events, s.opts.watcherCfg)
 	if err != nil {
+		s.mu.Lock()
+		s.started = false
+		cancel := s.cancel
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		return fmt.Errorf("init local watcher: %w", err)
 	}
 	watcher.Start(s.ctx)
@@ -190,6 +213,15 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	if err := s.ReloadTasks(s.ctx); err != nil {
+		_ = watcher.Close()
+		s.mu.Lock()
+		s.watcher = nil
+		s.started = false
+		cancel := s.cancel
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		return err
 	}
 
@@ -217,6 +249,10 @@ func (s *Scheduler) sweepStartupTempFiles() {
 		}
 		localRoot, err := openLocalRoot(root)
 		if err != nil {
+			continue
+		}
+		if err := s.checkLocalPath(root); err != nil {
+			_ = localRoot.Close()
 			continue
 		}
 		_ = fs.WalkDir(localRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
@@ -345,7 +381,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 					taskID: id,
 				})
 			}
-			if !tr.running {
+			if !tr.running && tr.finalization == nil && !tr.resolvingConflict {
 				delete(s.tasks, id)
 			} else {
 				tr.spec.Enabled = false
@@ -366,7 +402,18 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				s.mu.Unlock()
 				continue
 			}
-			_ = watcher.AddTask(wa.taskID, wa.root, wa.ignore)
+			if err := watcher.AddTask(wa.taskID, wa.root, wa.ignore); err != nil {
+				s.mu.Lock()
+				if tr := s.tasks[wa.taskID]; tr != nil && tr.watchedRoot == wa.root {
+					tr.watchedRoot = ""
+				}
+				s.mu.Unlock()
+				if s.events != nil {
+					s.events.Broadcast("system.alert", map[string]any{
+						"level": "warning", "code": "INOTIFY_WATCH_FAILED", "task_id": wa.taskID, "error": err.Error(),
+					})
+				}
+			}
 		} else {
 			watcher.RemoveTask(wa.taskID)
 		}
@@ -379,7 +426,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 func (s *Scheduler) UpdateTaskConfig(taskID string, update func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if tr := s.tasks[taskID]; tr != nil && tr.running {
+	if tr := s.tasks[taskID]; tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict) {
 		return ErrTaskAlreadyRunning
 	}
 	return update()
@@ -390,7 +437,7 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, task := range s.tasks {
-		if task.spec.RemoteID == remoteID && task.running {
+		if task.spec.RemoteID == remoteID && (task.running || task.finalization != nil || task.resolvingConflict) {
 			return ErrTaskAlreadyRunning
 		}
 	}
@@ -415,53 +462,40 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 }
 
 // RunNow launches an asynchronous sync pass for taskID. Returns ErrTaskAlreadyRunning
-// if taskID already has an active run in flight.
+// if a previous run or a conflict resolution still holds the task.
 func (s *Scheduler) RunNow(ctx context.Context, taskID, triggerType string) error {
 	return s.runNow(ctx, taskID, triggerType, "")
 }
 
 func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runNowLocked(ctx, taskID, triggerType, planID)
+}
+
+func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planID string) error {
 	if triggerType == "" {
 		triggerType = TriggerManual
 	}
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
+	if s.stopped || s.ctx.Err() != nil {
 		return context.Canceled
 	}
-	spec, err := s.store.GetTaskSpec(ctx, taskID)
+	tr, err := s.loadTaskLocked(ctx, taskID)
 	if err != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("load task %q: %w", taskID, err)
+		return err
 	}
-	tr, ok := s.tasks[taskID]
-	if !ok {
-		now := time.Now()
-		tr = &taskRuntime{
-			spec:        spec,
-			paused:      spec.Status == StatusPaused,
-			circuitOpen: spec.Status == StatusCircuitOpen,
-			authExpired: spec.Status == StatusAuthExpired,
-			lastFullAt:  now,
-			lastDeltaAt: now,
-		}
-		s.tasks[taskID] = tr
-	} else {
-		tr.spec = spec
-	}
+	spec := tr.spec
 
-	if tr.running {
+	if tr.running || tr.finalization != nil || tr.resolvingConflict {
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
-		s.mu.Unlock()
 		return ErrTaskAlreadyRunning
 	}
 
 	var approved *deletePlan
 	if planID != "" {
 		if !tr.circuitOpen || tr.deletePlan == nil || tr.deletePlan.id != planID || tr.paused {
-			s.mu.Unlock()
 			return ErrDeletePlanChanged
 		}
 		approved = tr.deletePlan
@@ -471,13 +505,10 @@ func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID stri
 		tr.paused = false
 		tr.authExpired = false
 	} else if tr.paused {
-		s.mu.Unlock()
 		return ErrTaskPaused
 	} else if !spec.Enabled || tr.circuitOpen || tr.authExpired {
-		s.mu.Unlock()
 		return nil
 	} else if !IsScheduleAllowed(spec.ScheduleEnabled, spec.ScheduleGrid, time.Now()) {
-		s.mu.Unlock()
 		return nil
 	}
 
@@ -486,33 +517,132 @@ func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID stri
 		baseCtx = context.Background()
 	}
 	runCtx, runCancel := context.WithCancel(baseCtx)
-	doneCh := make(chan struct{})
 	tr.running = true
 	tr.triggerType = triggerType
 	tr.pendingWatch = false
+	forceFullScan := tr.conflictScanPending
+	tr.conflictScanPending = false
 	tr.cancel = runCancel
-	tr.doneCh = doneCh
+	tr.idleCh = make(chan struct{})
 
 	executor := s.executor
 	s.wg.Add(1)
-	s.mu.Unlock()
 
 	go func() {
 		defer s.wg.Done()
-		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, executor, doneCh)
+		defer runCancel()
+		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, executor)
 	}()
 
 	return nil
 }
 
-// Pause cancels any active run for taskID and marks the task paused.
-func (s *Scheduler) Pause(taskID string) error {
-	s.mu.Lock()
-	tr, ok := s.tasks[taskID]
-	if !ok {
-		tr = &taskRuntime{}
+// loadTaskLocked refreshes the task snapshot while s.mu prevents configuration edits.
+func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRuntime, error) {
+	spec, err := s.store.GetTaskSpec(ctx, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("load task %q: %w", taskID, err)
+	}
+	tr := s.tasks[taskID]
+	if tr == nil {
+		now := time.Now()
+		tr = &taskRuntime{
+			paused:      spec.Status == StatusPaused,
+			circuitOpen: spec.Status == StatusCircuitOpen,
+			authExpired: spec.Status == StatusAuthExpired,
+			lastFullAt:  now,
+			lastDeltaAt: now,
+		}
 		s.tasks[taskID] = tr
 	}
+	tr.spec = spec
+	return tr, nil
+}
+
+// AcquireTaskForConflict reserves the task, cancels an active run, and waits for its
+// finalization. The caller releases the reservation after all conflict writes and
+// indicates whether a resolved directory needs a full scan.
+func (s *Scheduler) AcquireTaskForConflict(ctx context.Context, taskID string, waitTimeout time.Duration) (context.Context, func(bool), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	if s.stopped || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return nil, nil, context.Canceled
+	}
+	tr, err := s.loadTaskLocked(ctx, taskID)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, nil, err
+	}
+	if tr.resolvingConflict {
+		s.mu.Unlock()
+		return nil, nil, ErrTaskResolvingConflict
+	}
+	tr.resolvingConflict = true
+	stopRun := tr.cancel
+	schedulerCtx := s.ctx
+	opCtx, cancelOp := context.WithCancel(ctx)
+	stopOnShutdown := context.AfterFunc(schedulerCtx, cancelOp)
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	release := func(fullScan bool) {
+		stopOnShutdown()
+		cancelOp()
+		s.mu.Lock()
+		tr.resolvingConflict = false
+		if fullScan {
+			tr.conflictScanPending = true
+			_ = s.runNowLocked(schedulerCtx, taskID, TriggerSchedule, "")
+		}
+		s.mu.Unlock()
+		s.wg.Done()
+	}
+	if stopRun != nil {
+		stopRun()
+	}
+	waitCtx, cancelWait := context.WithTimeout(opCtx, waitTimeout)
+	err = s.WaitTaskIdle(waitCtx, taskID)
+	cancelWait()
+	if err == nil {
+		err = opCtx.Err()
+	}
+	if err == nil {
+		err = schedulerCtx.Err()
+	}
+	if err != nil {
+		release(false)
+		return nil, nil, err
+	}
+	return opCtx, release, nil
+}
+
+// CancelRunsForRemoval stops runs without changing the user's persisted pause state.
+func (s *Scheduler) CancelRunsForRemoval(taskIDs ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range taskIDs {
+		if tr := s.tasks[id]; tr != nil && tr.resolvingConflict {
+			return ErrTaskResolvingConflict
+		}
+	}
+	for _, id := range taskIDs {
+		if tr := s.tasks[id]; tr != nil && tr.cancel != nil {
+			tr.cancel()
+		}
+	}
+	return nil
+}
+
+// Pause cancels any active run for taskID and marks the task paused.
+func (s *Scheduler) Pause(taskID string) error {
+	tr := s.taskForControl(taskID)
+	tr.statusMu.Lock()
+	defer tr.statusMu.Unlock()
+
+	s.mu.Lock()
 	tr.paused = true
 	tr.pendingWatch = false
 	cancel := tr.cancel
@@ -533,31 +663,54 @@ func (s *Scheduler) Pause(taskID string) error {
 
 // Resume unpauses taskID, resets its status to idle, and triggers an immediate sync run.
 func (s *Scheduler) Resume(ctx context.Context, taskID string) error {
-	s.mu.Lock()
-	tr, ok := s.tasks[taskID]
-	var waitCh chan struct{}
-	if ok {
-		tr.paused = false
-		if tr.running && tr.doneCh != nil {
-			waitCh = tr.doneCh
-		}
-	}
-	s.mu.Unlock()
-
-	// Wait briefly if a just-paused run is still unwinding before launching resumed run.
-	if waitCh != nil {
-		select {
-		case <-waitCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
-	if err := s.store.UpdateTaskStatus(ctx, taskID, StatusIdle, ""); err != nil {
+	if err := s.WaitTaskIdle(ctx, taskID); err != nil {
 		return err
 	}
+	return s.unpause(ctx, taskID, true)
+}
+
+// Unpause clears a task's paused flag without launching a new run.
+func (s *Scheduler) Unpause(ctx context.Context, taskID string) error {
+	return s.unpause(ctx, taskID, false)
+}
+
+func (s *Scheduler) taskForControl(taskID string) *taskRuntime {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tr := s.tasks[taskID]
+	if tr == nil {
+		tr = &taskRuntime{}
+		s.tasks[taskID] = tr
+	}
+	return tr
+}
+
+func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) error {
+	tr := s.taskForControl(taskID)
+	tr.statusMu.Lock()
+	defer tr.statusMu.Unlock()
+
+	s.mu.Lock()
+	if current := s.tasks[taskID]; current != nil && current.resolvingConflict {
+		s.mu.Unlock()
+		return ErrTaskResolvingConflict
+	}
+	if tr.running || tr.finalization != nil || s.tasks[taskID] != tr {
+		s.mu.Unlock()
+		return ErrTaskAlreadyRunning
+	}
+	if err := s.store.UpdateTaskStatus(ctx, taskID, StatusIdle, ""); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	tr.paused = false
+	var err error
+	if runNow {
+		err = s.runNowLocked(ctx, taskID, TriggerManual, "")
+	}
+	s.mu.Unlock()
 	s.broadcastTaskState(taskID, StatusIdle, "", nil)
-	return s.RunNow(ctx, taskID, TriggerManual)
+	return err
 }
 
 // Rescan clears persisted sync state (baseline/cursor/cached trees) via StateStore
@@ -592,24 +745,26 @@ func (s *Scheduler) WatchStats() (watched int, limit int) {
 	return w.WatchStats()
 }
 
-// WaitTaskIdle blocks until taskID has no active run in flight or ctx expires.
+// WaitTaskIdle waits for both execution and finalization to complete.
 func (s *Scheduler) WaitTaskIdle(ctx context.Context, taskID string) error {
 	for {
 		s.mu.Lock()
-		tr, ok := s.tasks[taskID]
-		var ch chan struct{}
-		if ok && tr.running {
-			ch = tr.doneCh
+		var idleCh chan struct{}
+		if tr := s.tasks[taskID]; tr != nil {
+			idleCh = tr.idleCh
 		}
+		schedulerCtx := s.ctx
 		s.mu.Unlock()
 
-		if ch == nil {
+		if idleCh == nil {
 			return nil
 		}
 		select {
-		case <-ch:
+		case <-idleCh:
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-schedulerCtx.Done():
+			return schedulerCtx.Err()
 		}
 	}
 }
@@ -629,7 +784,7 @@ func (s *Scheduler) handleWatchDirty(taskID string) {
 		s.mu.Unlock()
 		return
 	}
-	if ok && tr.running {
+	if ok && (tr.running || tr.finalization != nil || tr.resolvingConflict) {
 		tr.pendingWatch = true
 		s.mu.Unlock()
 		return
@@ -662,6 +817,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	}
 	var jobs []dueJob
 	var toCancel []context.CancelFunc
+	var toFinalize []*taskRuntime
 
 	s.mu.Lock()
 	for id, tr := range s.tasks {
@@ -671,10 +827,22 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			}
 			continue
 		}
-		if !tr.spec.Enabled || tr.paused || tr.circuitOpen || tr.authExpired {
+		if tr.finalization != nil {
+			toFinalize = append(toFinalize, tr)
+			continue
+		}
+		if !tr.spec.Enabled || tr.paused || tr.circuitOpen || tr.authExpired || tr.resolvingConflict {
 			continue
 		}
 		if !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) {
+			continue
+		}
+		if tr.conflictScanPending {
+			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule})
+			continue
+		}
+		if tr.pendingWatch {
+			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerWatch})
 			continue
 		}
 		scanSec := tr.spec.ScanIntervalSec
@@ -702,6 +870,16 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	for _, job := range jobs {
 		_ = s.RunNow(ctx, job.taskID, job.trigger)
 	}
+	if len(toFinalize) != 0 {
+		commitCtx, cancel := context.WithTimeout(ctx, baselineCommitTimeout)
+		defer cancel()
+		for _, tr := range toFinalize {
+			if commitCtx.Err() != nil {
+				break
+			}
+			_ = s.persistRunFinalization(commitCtx, tr)
+		}
+	}
 }
 
 func (s *Scheduler) executeTaskRun(
@@ -711,8 +889,8 @@ func (s *Scheduler) executeTaskRun(
 	triggerType string,
 	approved *deletePlan,
 	checkingCircuit bool,
+	forceFullScan bool,
 	executor *Executor,
-	doneCh chan struct{},
 ) {
 	var rerunWatch bool
 
@@ -721,22 +899,22 @@ func (s *Scheduler) executeTaskRun(
 		tr.running = false
 		tr.triggerType = ""
 		tr.cancel = nil
-		tr.doneCh = nil
-		if tr.pendingWatch && !tr.paused && !tr.circuitOpen && !tr.authExpired && !s.stopped && tr.spec.Enabled &&
+		if tr.finalization == nil {
+			close(tr.idleCh)
+			tr.idleCh = nil
+		}
+		if tr.pendingWatch && tr.finalization == nil && !tr.paused && !tr.circuitOpen && !tr.authExpired && !tr.resolvingConflict && !s.stopped && tr.spec.Enabled &&
 			IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, time.Now()) {
 			tr.pendingWatch = false
 			rerunWatch = true
 		}
 		s.mu.Unlock()
 
-		close(doneCh)
-
 		if rerunWatch {
 			_ = s.RunNow(s.ctx, spec.ID, TriggerWatch)
 		}
 	}()
 
-	bgCtx := context.Background()
 	now := time.Now()
 	run := RunRecord{
 		ID:          ulid.Make().String(),
@@ -745,47 +923,74 @@ func (s *Scheduler) executeTaskRun(
 		Status:      RunStatusRunning,
 		StartedAt:   now.Unix(),
 	}
-	_ = s.store.CreateRun(bgCtx, run)
-
-	setStatus := func(status, lastErr string) {
-		if checkingCircuit && (status == StatusScanning || status == StatusDiffing) {
+	if err := s.store.CreateRun(runCtx, run); err != nil {
+		if runCtx.Err() != nil {
 			return
 		}
-		_ = s.store.UpdateTaskStatus(bgCtx, spec.ID, status, lastErr)
-		s.broadcastTaskState(spec.ID, status, lastErr, &run)
+		msg := fmt.Sprintf("create sync run: %v", err)
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), baselineCommitTimeout)
+		defer cancel()
+		if err := s.persistActiveStatus(statusCtx, tr, spec.ID, StatusError, msg, nil); err != nil {
+			slog.Warn("could not record sync run start failure", "task_id", spec.ID, "error", err)
+		}
+		return
+	}
+
+	setStatus := func(status string) error {
+		if checkingCircuit && (status == StatusScanning || status == StatusDiffing) {
+			return nil
+		}
+		statusCtx, cancel := context.WithTimeout(runCtx, baselineCommitTimeout)
+		defer cancel()
+		return s.persistActiveStatus(statusCtx, tr, spec.ID, status, "", &run)
 	}
 
 	finishRun := func(runStatus, taskStatus, errMsg string) {
-		if checkingCircuit && (taskStatus == StatusError || taskStatus == StatusIdle) {
-			s.mu.Lock()
-			if tr.circuitOpen {
-				taskStatus = StatusCircuitOpen
-			}
-			s.mu.Unlock()
-		}
 		finished := time.Now()
 		run.Status = runStatus
 		if errMsg != "" && run.ErrorSummary == "" {
 			run.ErrorSummary = errMsg
 		}
 		run.FinishedAt = finished.Unix()
-		_ = s.store.UpdateRun(bgCtx, run)
-
 		scanSec := spec.ScanIntervalSec
 		if scanSec <= 0 {
 			scanSec = defaultScanIntervalSec
 		}
-		nextSync := finished.Unix() + int64(scanSec)
-		_ = s.store.UpdateTaskSyncTimes(bgCtx, spec.ID, finished.Unix(), nextSync)
-
 		s.mu.Lock()
-		if triggerType != TriggerDelta {
-			tr.lastFullAt = finished
+		tr.finalization = &runFinalization{
+			run: run, taskStatus: taskStatus, taskError: errMsg,
+			finishedAt: finished, nextSyncAt: finished.Unix() + int64(scanSec),
 		}
-		tr.lastDeltaAt = finished
 		s.mu.Unlock()
 
-		setStatus(taskStatus, errMsg)
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), baselineCommitTimeout)
+		defer cancel()
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+				select {
+				case <-commitCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+			if commitCtx.Err() != nil {
+				err = commitCtx.Err()
+				break
+			}
+			err = s.persistRunFinalization(commitCtx, tr)
+			if err == nil {
+				return
+			}
+		}
+		slog.Warn("sync run finalization deferred", "task_id", spec.ID, "run_id", run.ID, "error", err)
+		if s.events != nil {
+			s.events.Broadcast("system.alert", map[string]any{
+				"level": "warning", "code": "SYNC_RUN_FINALIZATION_DEFERRED", "task_id": spec.ID,
+				"run_id": run.ID, "message": "同步批次的结果尚未写入，调度器将自动重试",
+			})
+		}
 	}
 
 	finishIfCanceled := func() bool {
@@ -801,7 +1006,12 @@ func (s *Scheduler) executeTaskRun(
 	}
 
 	// Stage 1: Scanning
-	setStatus(StatusScanning, "")
+	if err := setStatus(StatusScanning); err != nil {
+		if !finishIfCanceled() {
+			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("record scanning status: %v", err))
+		}
+		return
+	}
 
 	if err := s.checkLocalPath(spec.LocalPath); err != nil {
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("validate local path: %v", err))
@@ -813,11 +1023,15 @@ func (s *Scheduler) executeTaskRun(
 		return
 	}
 	defer localRoot.Close()
+	if err := s.checkLocalPath(spec.LocalPath); err != nil {
+		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("validate local path after open: %v", err))
+		return
+	}
 
 	backend, cryptEnabled, err := s.opener.OpenBackend(runCtx, spec.RemoteID, spec.RemotePath)
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
-			s.markAuthExpired(bgCtx, tr, spec, err)
+			s.markAuthExpired(runCtx, tr, spec, err)
 			finishRun(RunStatusFailed, StatusAuthExpired, err.Error())
 			return
 		}
@@ -854,10 +1068,26 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("load remote tree: %v", err))
 		return
 	}
+	if maxFileSizeBytes := int64(spec.MaxFileSizeMB) * 1024 * 1024; maxFileSizeBytes > 0 && len(baseline) > 0 {
+		for path, base := range baseline {
+			if base.EntryType != EntryFile {
+				continue
+			}
+			if _, exists := existingRemote[path]; exists {
+				continue
+			}
+			existingRemote[path] = RemoteEntry{
+				RelPath: path, EntryType: EntryFile, RemoteID: base.RemoteID,
+				Size: base.RemoteSize, ModTimeNs: base.RemoteModTimeNs,
+				HashAlgo: base.RemoteHashAlgo, Hash: base.RemoteHash, ETag: base.RemoteETag,
+				Skipped: true,
+			}
+		}
+	}
 
 	// Scheduled full verification runs clear the cursor to force a full BFS cross-check.
 	cursor := spec.RemoteCursor
-	if triggerType == TriggerSchedule || checkingCircuit {
+	if triggerType == TriggerSchedule || checkingCircuit || forceFullScan {
 		cursor = ""
 	}
 
@@ -888,7 +1118,7 @@ func (s *Scheduler) executeTaskRun(
 	scanWG.Wait()
 
 	if remoteErr != nil && errors.Is(remoteErr, provider.ErrAuthExpired) {
-		s.markAuthExpired(bgCtx, tr, spec, remoteErr)
+		s.markAuthExpired(runCtx, tr, spec, remoteErr)
 		finishRun(RunStatusFailed, StatusAuthExpired, remoteErr.Error())
 		return
 	}
@@ -925,7 +1155,12 @@ func (s *Scheduler) executeTaskRun(
 		}
 	}
 
-	setStatus(StatusDiffing, "")
+	if err := setStatus(StatusDiffing); err != nil {
+		if !finishIfCanceled() {
+			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("record diffing status: %v", err))
+		}
+		return
+	}
 	diffOpts := DiffOptions{
 		Mode: spec.Mode, ConflictPolicy: spec.ConflictPolicy, DeletePolicy: spec.DeletePolicy,
 		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: 50,
@@ -984,7 +1219,7 @@ func (s *Scheduler) executeTaskRun(
 				"level":               "error",
 				"code":                "MASS_DELETE_CIRCUIT_OPEN",
 				"task_id":             spec.ID,
-				"task_name":           spec.Name,
+				"local_path":          spec.LocalPath,
 				"reason":              diffRes.CircuitReason,
 				"local_delete_count":  diffRes.LocalDeleteCount,
 				"remote_delete_count": diffRes.RemoteDeleteCount,
@@ -1017,12 +1252,17 @@ func (s *Scheduler) executeTaskRun(
 	}
 
 	// Stage 3: Executing 5-phase actions
+	if err := setStatus(StatusRunning); err != nil {
+		if !finishIfCanceled() {
+			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("record running status: %v", err))
+		}
+		return
+	}
 	s.mu.Lock()
 	tr.circuitOpen = false
 	tr.deletePlan = nil
 	s.mu.Unlock()
 	diffRes.CircuitOpen = false
-	setStatus(StatusRunning, "")
 
 	authExpired, execErr := executor.execute(runCtx, spec, localRoot, &run, backend, diffRes, localSnap, remoteSnap, baseline)
 	if authExpired {
@@ -1062,6 +1302,58 @@ func (s *Scheduler) executeTaskRun(
 	finishRun(RunStatusSuccess, StatusIdle, "")
 }
 
+func (s *Scheduler) persistActiveStatus(ctx context.Context, tr *taskRuntime, taskID, status, lastErr string, run *RunRecord) error {
+	tr.statusMu.Lock()
+	defer tr.statusMu.Unlock()
+	if s.isTaskPaused(tr) {
+		return context.Canceled
+	}
+	if err := s.store.UpdateTaskStatus(ctx, taskID, status, lastErr); err != nil {
+		return err
+	}
+	s.broadcastTaskState(taskID, status, lastErr, run)
+	return nil
+}
+
+func (s *Scheduler) persistRunFinalization(ctx context.Context, tr *taskRuntime) error {
+	tr.statusMu.Lock()
+	defer tr.statusMu.Unlock()
+
+	s.mu.Lock()
+	pending := tr.finalization
+	if pending == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	status, lastErr := pending.taskStatus, pending.taskError
+	if tr.paused {
+		status, lastErr = StatusPaused, ""
+	} else if tr.circuitOpen && (status == StatusIdle || status == StatusError) {
+		status = StatusCircuitOpen
+	}
+	s.mu.Unlock()
+
+	updated, err := s.store.FinalizeRun(ctx, pending.run, status, lastErr, pending.nextSyncAt)
+	if err != nil {
+		return err
+	}
+	if updated {
+		s.broadcastTaskState(pending.run.TaskID, status, lastErr, &pending.run)
+	}
+	s.mu.Lock()
+	if pending.run.TriggerType != TriggerDelta {
+		tr.lastFullAt = pending.finishedAt
+	}
+	tr.lastDeltaAt = pending.finishedAt
+	tr.finalization = nil
+	if !tr.running {
+		close(tr.idleCh)
+		tr.idleCh = nil
+	}
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *Scheduler) isTaskPaused(tr *taskRuntime) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1073,7 +1365,11 @@ func (s *Scheduler) markAuthExpired(ctx context.Context, tr *taskRuntime, spec T
 	tr.authExpired = true
 	s.mu.Unlock()
 
-	_ = s.store.MarkRemoteAuthExpired(ctx, spec.RemoteID, err.Error())
+	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), baselineCommitTimeout)
+	defer cancel()
+	if writeErr := s.store.MarkRemoteAuthExpired(statusCtx, spec.RemoteID, err.Error()); writeErr != nil {
+		slog.Warn("could not save remote auth status", "remote_id", spec.RemoteID, "error", writeErr)
+	}
 	if s.events != nil {
 		s.events.Broadcast("remote.alert", map[string]any{
 			"remote_id": spec.RemoteID,

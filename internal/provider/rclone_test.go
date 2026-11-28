@@ -114,6 +114,11 @@ func newS3Opener() provider.S3Opener {
 func TestSQLiteConfigStoragePersistenceAndCrypt(t *testing.T) {
 	storage := provider.NewSQLiteConfigStorage()
 	storage.Install()
+	t.Cleanup(func() {
+		for _, section := range storage.GetSectionList() {
+			storage.DeleteSection(section)
+		}
+	})
 
 	var (
 		mu             sync.Mutex
@@ -122,7 +127,7 @@ func TestSQLiteConfigStoragePersistenceAndCrypt(t *testing.T) {
 	)
 
 	// SetSection seeds config without firing onPersist.
-	storage.SetSection("od_remote_1", map[string]string{
+	if err := storage.SetSection("od_remote_1", map[string]string{
 		"type":  "onedrive",
 		"token": `{"access_token":"old-access","refresh_token":"ref-1"}`,
 	}, func(remoteID string, updated map[string]string) error {
@@ -135,7 +140,9 @@ func TestSQLiteConfigStoragePersistenceAndCrypt(t *testing.T) {
 		persistedState = append(persistedState, cp)
 		mu.Unlock()
 		return nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	if !storage.HasSection("od_remote_1") {
 		t.Fatalf("expected section od_remote_1 to exist")
@@ -210,6 +217,9 @@ func TestSQLiteConfigStoragePersistenceAndCrypt(t *testing.T) {
 	}
 
 	// Concurrent reads/writes under -race.
+	if err := storage.SetSection("race_sec", nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		i := i
@@ -223,6 +233,9 @@ func TestSQLiteConfigStoragePersistenceAndCrypt(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	if keys := storage.GetKeyList("race_sec"); len(keys) != 8 {
+		t.Fatalf("expected 8 concurrent writes, got %d", len(keys))
+	}
 
 	storage.DeleteSection("crypt_2")
 	if storage.HasSection("crypt_2") {
@@ -612,7 +625,7 @@ func TestRcloneCryptBackendsUseIndependentScopes(t *testing.T) {
 	factory := provider.NewFactory(storage, nil, nil)
 	spec := provider.RemoteSpec{
 		ID: "shared", Driver: provider.DriverWebDAV, CryptEnabled: true, ProxyURL: "direct",
-		Config: map[string]string{"url": dav.URL(), "user": "fixture", "pass": "password"},
+		Config:      map[string]string{"url": dav.URL(), "user": "fixture", "pass": "password"},
 		CryptConfig: map[string]string{"password": "fixture-crypt-password"},
 	}
 	spec.RemoteRoot = "/First"
@@ -956,11 +969,11 @@ func TestOneDriveDeltaClient(t *testing.T) {
 						"parentReference":      map[string]any{"id": "root-id", "path": "/drive/root:"},
 					},
 					{
-						"id":                   "file-outside",
-						"name":                 "ignore.txt",
-						"size":                 12,
-						"file":                 map[string]any{"mimeType": "text/plain"},
-						"parentReference":      map[string]any{"id": "root-id", "path": "/drive/root:"},
+						"id":              "file-outside",
+						"name":            "ignore.txt",
+						"size":            12,
+						"file":            map[string]any{"mimeType": "text/plain"},
+						"parentReference": map[string]any{"id": "root-id", "path": "/drive/root:"},
 					},
 					{
 						"id":                   "file-1",
@@ -1648,8 +1661,8 @@ func TestQuarkBackendDirectAndRcloneCrypt(t *testing.T) {
 	defer mock.Close()
 
 	var (
-		persistMu   sync.Mutex
-		persisted   = make(map[string][]map[string]string)
+		persistMu sync.Mutex
+		persisted = make(map[string][]map[string]string)
 	)
 	storage := provider.NewSQLiteConfigStorage()
 	factory := provider.NewFactory(storage, nil, func(remoteID string, _ int64, _, updated map[string]string) error {
@@ -2402,6 +2415,13 @@ func TestPan123BackendDirectAndRcloneCrypt(t *testing.T) {
 	})
 
 	t.Run("Pan123WrappedWithRealRcloneCrypt", func(t *testing.T) {
+		openerCalls := 0
+		opener := newPan123Opener()
+		factory.SetPan123Opener(func(ctx context.Context, opts provider.Pan123Options) (provider.Backend, error) {
+			openerCalls++
+			return opener(ctx, opts)
+		})
+		t.Cleanup(func() { factory.SetPan123Opener(nil) })
 		be, err := factory.Open(ctx, provider.RemoteSpec{
 			ID:           "pan123-crypt",
 			Driver:       provider.DriverPan123,
@@ -2423,6 +2443,9 @@ func TestPan123BackendDirectAndRcloneCrypt(t *testing.T) {
 			t.Fatalf("Factory.Open crypt pan123 failed: %v", err)
 		}
 		defer be.Close()
+		if openerCalls != 1 {
+			t.Errorf("local 123Pan opener called %d times, want 1", openerCalls)
+		}
 
 		caps := be.Capabilities()
 		if caps.PreferredHash != provider.HashNone || !caps.HasFileID || !caps.SupportsServerMove || caps.SupportsDelta {
@@ -2591,7 +2614,7 @@ func newMockRcloneS3Server(bucket, accessKey string) *mockRcloneS3Server {
 	return m
 }
 
-func (m *mockRcloneS3Server) Close() { m.srv.Close() }
+func (m *mockRcloneS3Server) Close()      { m.srv.Close() }
 func (m *mockRcloneS3Server) URL() string { return m.srv.URL }
 
 func (m *mockRcloneS3Server) snapshotObjects() map[string][]byte {
@@ -2814,7 +2837,12 @@ func TestS3BackendDirectAndRcloneCrypt(t *testing.T) {
 
 	storage := provider.NewSQLiteConfigStorage()
 	factory := provider.NewFactory(storage, nil, nil)
-	factory.SetS3Opener(newS3Opener())
+	openerCalls := 0
+	opener := newS3Opener()
+	factory.SetS3Opener(func(ctx context.Context, opts provider.S3Options) (provider.Backend, error) {
+		openerCalls++
+		return opener(ctx, opts)
+	})
 
 	t.Run("S3WrappedWithRealRcloneCrypt", func(t *testing.T) {
 		be, err := factory.Open(ctx, provider.RemoteSpec{
@@ -2843,6 +2871,9 @@ func TestS3BackendDirectAndRcloneCrypt(t *testing.T) {
 			t.Fatalf("Factory.Open crypt s3 failed: %v", err)
 		}
 		defer be.Close()
+		if openerCalls != 1 {
+			t.Errorf("local S3 opener called %d times, want 1", openerCalls)
+		}
 
 		caps := be.Capabilities()
 		if caps.PreferredHash != provider.HashNone || !caps.SupportsServerMove || caps.SupportsDelta || caps.HasFileID {

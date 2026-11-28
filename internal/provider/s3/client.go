@@ -398,6 +398,7 @@ func (c *Client) listObjectsV2Page(
 func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
 	token := ""
+	seen := make(map[string]struct{})
 	for {
 		page, err := c.listObjectsV2Page(ctx, prefix, "", token, defaultListMaxKeys)
 		if err != nil {
@@ -408,9 +409,16 @@ func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, erro
 				keys = append(keys, obj.Key)
 			}
 		}
-		if !page.IsTruncated || page.NextContinuationToken == "" {
+		if !page.IsTruncated {
 			break
 		}
+		if page.NextContinuationToken == "" {
+			return nil, errors.New("s3: ListObjectsV2 truncated response missing continuation token")
+		}
+		if _, exists := seen[page.NextContinuationToken]; exists {
+			return nil, errors.New("s3: ListObjectsV2 returned a repeated continuation token")
+		}
+		seen[page.NextContinuationToken] = struct{}{}
 		token = page.NextContinuationToken
 	}
 	return keys, nil

@@ -1,0 +1,116 @@
+/* =========================================================
+   SpeedChart Interactive Hover Overlay & Detail Tooltip
+   ========================================================= */
+
+.fn-speed-chart .fn-speed-chart-canvas {
+  position: relative;
+  overflow: visible;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+
+.fn-speed-chart .fn-speed-chart-svg {
+  overflow: hidden;
+  user-select: none;
+}
+
+.fn-speed-chart-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.fn-speed-chart-crosshair {
+  position: absolute;
+  top: 8px;
+  bottom: 6px;
+  width: 0;
+  border-left: 1px dashed var(--semi-color-text-3);
+  transform: translateX(-0.5px);
+  pointer-events: none;
+}
+
+.fn-speed-chart-point {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--semi-color-bg-0);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.fn-speed-chart-point.download {
+  background-color: var(--semi-color-success);
+  box-shadow: 0 0 0 2px var(--semi-color-success-light-default);
+}
+
+.fn-speed-chart-point.upload {
+  background-color: var(--semi-color-primary);
+  box-shadow: 0 0 0 2px var(--semi-color-primary-light-default);
+  z-index: 6;
+}
+
+.fn-speed-chart-tooltip {
+  position: absolute;
+  top: 50%;
+  z-index: 20;
+  min-width: 146px;
+  padding: 7px 10px;
+  border-radius: var(--fn-radius-sm, 6px);
+  background-color: var(--semi-color-bg-3);
+  border: 1px solid var(--semi-color-border);
+  box-shadow: var(--semi-shadow-elevated);
+  color: var(--semi-color-text-0);
+  font-size: var(--fn-font-xs, 12px);
+  line-height: 1.35;
+  pointer-events: none;
+  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fn-speed-chart-tooltip.is-right {
+  transform: translate(10px, -50%);
+}
+
+.fn-speed-chart-tooltip.is-left {
+  transform: translate(calc(-100% - 10px), -50%);
+}
+
+.fn-speed-chart-tooltip-time {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--semi-color-text-2);
+  padding-bottom: 3px;
+  margin-bottom: 1px;
+  border-bottom: 1px solid var(--semi-color-border);
+}
+
+.fn-speed-chart-tooltip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.fn-speed-chart-tooltip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--semi-color-text-2);
+}
+
+.fn-speed-chart-tooltip-row strong {
+  font-weight: 600;
+  color: var(--semi-color-text-0);
+}
+
+.fn-speed-chart-tooltip-total {
+  margin-top: 2px;
+  padding-top: 3px;
+  border-top: 1px dashed var(--semi-color-border);
+}

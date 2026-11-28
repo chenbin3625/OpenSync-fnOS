@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"sync"
@@ -31,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 3 {
-		t.Fatalf("expected schema_version 3, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 4 {
+		t.Fatalf("expected schema_version 4, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -146,7 +147,6 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	// Create task referencing remote -> deleting remote must fail with ErrConflict
 	task := SyncTask{
 		ID:          "task-1",
-		Name:        "Photos Backup",
 		RemoteID:    rem.ID,
 		LocalPath:   "/vol1/1000/Photos",
 		RemotePath:  "/Photos",
@@ -186,5 +186,193 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	}
 	if err := st.DeleteRemote(ctx, rem.ID); err != nil {
 		t.Fatalf("DeleteRemote after task delete: %v", err)
+	}
+}
+
+func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	cipher, err := config.LoadOrCreateCipher(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	st, err := Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	for _, rm := range []Remote{
+		{ID: "rem-a", Name: "Remote A", Driver: "webdav", Config: map[string]string{}},
+		{ID: "rem-b", Name: "Remote B", Driver: "webdav", Config: map[string]string{}},
+	} {
+		if err := st.CreateRemote(ctx, cipher, rm); err != nil {
+			t.Fatalf("CreateRemote %s: %v", rm.ID, err)
+		}
+	}
+
+	// 1. Create parent task (trailing slash should be cleaned).
+	if err := st.CreateTask(ctx, SyncTask{
+		ID:         "task-photos",
+		RemoteID:   "rem-a",
+		LocalPath:  "/vol1/1000/Photos/",
+		RemotePath: "/Photos",
+		Mode:       "upload_only",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("CreateTask parent: %v", err)
+	}
+	got, err := st.GetTask(ctx, "task-photos")
+	if err != nil || got.LocalPath != "/vol1/1000/Photos" {
+		t.Fatalf("expected cleaned LocalPath /vol1/1000/Photos, got %+v err=%v", got, err)
+	}
+
+	// 2. Reject exact duplicate (even across remotes or with trailing slash).
+	for _, dupPath := range []string{"/vol1/1000/Photos", "/vol1/1000/Photos/", "/vol1/1000//Photos/."} {
+		err := st.CreateTask(ctx, SyncTask{
+			ID:         "task-dup",
+			RemoteID:   "rem-b",
+			LocalPath:  dupPath,
+			RemotePath: "/Other",
+			Mode:       "upload_only",
+		})
+		var pathErr *LocalPathConflictError
+		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictDuplicate {
+			t.Fatalf("CreateTask(%q) expected PathConflictDuplicate, got %v", dupPath, err)
+		}
+	}
+
+	// 3. Reject subdirectory of synced parent (both direct child and deeply nested, same or different remote).
+	for _, subPath := range []string{"/vol1/1000/Photos/2026", "/vol1/1000/Photos/2026/Jan"} {
+		err := st.CreateTask(ctx, SyncTask{
+			ID:         "task-sub",
+			RemoteID:   "rem-b",
+			LocalPath:  subPath,
+			RemotePath: "/Sub",
+			Mode:       "upload_only",
+		})
+		var pathErr *LocalPathConflictError
+		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictSubdir {
+			t.Fatalf("CreateTask(%q) expected PathConflictSubdir, got %v", subPath, err)
+		}
+	}
+
+	// 4. Reject parent directory of synced subdirectory.
+	for _, parentPath := range []string{"/vol1/1000", "/vol1", "/"} {
+		err := st.CreateTask(ctx, SyncTask{
+			ID:         "task-parent",
+			RemoteID:   "rem-a",
+			LocalPath:  parentPath,
+			RemotePath: "/All",
+			Mode:       "upload_only",
+		})
+		var pathErr *LocalPathConflictError
+		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictParent {
+			t.Fatalf("CreateTask(%q) expected PathConflictParent, got %v", parentPath, err)
+		}
+	}
+
+	// 5. Allow sibling and prefix-similar directories (/vol1/1000/Photos2, /vol1/1000/Docs/Work).
+	for _, okTask := range []SyncTask{
+		{ID: "task-photos2", RemoteID: "rem-a", LocalPath: "/vol1/1000/Photos2", RemotePath: "/Photos2", Mode: "upload_only", Enabled: true},
+		{ID: "task-docs-work", RemoteID: "rem-b", LocalPath: "/vol1/1000/Docs/Work", RemotePath: "/Work", Mode: "upload_only", Enabled: true},
+	} {
+		if err := st.CreateTask(ctx, okTask); err != nil {
+			t.Fatalf("CreateTask(%q) should succeed: %v", okTask.LocalPath, err)
+		}
+	}
+
+	// 6. Updating own task with same LocalPath must succeed.
+	got.RemotePath = "/PhotosRenamed"
+	if err := st.UpdateTask(ctx, got); err != nil {
+		t.Fatalf("UpdateTask same LocalPath: %v", err)
+	}
+
+	// 7. Updating task LocalPath to conflict (duplicate / child / parent) with another task must fail.
+	cases := []struct {
+		target   string
+		wantKind LocalPathConflictKind
+	}{
+		{"/vol1/1000/Photos2", PathConflictDuplicate},
+		{"/vol1/1000/Docs/Work/Sub", PathConflictSubdir},
+		{"/vol1/1000/Docs", PathConflictParent},
+	}
+	for _, tc := range cases {
+		attempt := got
+		attempt.LocalPath = tc.target
+		err := st.UpdateTask(ctx, attempt)
+		var pathErr *LocalPathConflictError
+		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != tc.wantKind {
+			t.Fatalf("UpdateTask(%q) expected %s, got %v", tc.target, tc.wantKind, err)
+		}
+	}
+
+	// 8. Deleting parent task frees up subdirectories for syncing.
+	if err := st.DeleteTask(ctx, "task-photos"); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	if err := st.CreateTask(ctx, SyncTask{
+		ID:         "task-photos-2026",
+		RemoteID:   "rem-a",
+		LocalPath:  "/vol1/1000/Photos/2026",
+		RemotePath: "/Photos2026",
+		Mode:       "upload_only",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("CreateTask child after deleting parent should succeed: %v", err)
+	}
+}
+
+func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v3.db")
+
+	// Seed a genuine v3 database using migrations 1..3.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version > 3 {
+			continue
+		}
+		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
+			t.Fatalf("apply v%d: %v", m.version, err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, 1);`, m.version, m.name); err != nil {
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO remotes(id, name, driver, config_enc, created_at, updated_at) VALUES ('r1', 'Legacy', 'webdav', X'00', 1, 1);`); err != nil {
+		t.Fatalf("insert remote: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_tasks(id, name, remote_id, local_path, remote_path, mode, created_at, updated_at) VALUES ('t1', 'Old Name', 'r1', '/vol1/1000/Photos/', '/Photos', 'upload_only', 1, 1);`); err != nil {
+		t.Fatalf("insert legacy task: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	// Open with Store -> automatically runs migration v4.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgraded DB: %v", err)
+	}
+	defer st.Close()
+
+	stats, err := st.Stats(ctx)
+	if err != nil || stats.SchemaVersion != 4 {
+		t.Fatalf("expected schema_version 4 after upgrade, got %+v err=%v", stats, err)
+	}
+	task, err := st.GetTask(ctx, "t1")
+	if err != nil {
+		t.Fatalf("GetTask after v4 migration: %v", err)
+	}
+	if task.LocalPath != "/vol1/1000/Photos" {
+		t.Fatalf("expected normalized local_path /vol1/1000/Photos, got %q", task.LocalPath)
 	}
 }

@@ -1,6 +1,7 @@
-import { useId, useMemo } from 'react';
+import { useCallback, useId, useMemo, useState, type MouseEvent, type TouchEvent } from 'react';
 import type { SpeedSample } from '../lib/ws';
 import { formatSpeed } from '../lib/format';
+import './SpeedChart.css';
 
 export interface SpeedChartProps {
   samples: SpeedSample[];
@@ -85,6 +86,7 @@ export default function SpeedChart({ samples, height = 104 }: SpeedChartProps) {
   const uid = useId().replace(/:/g, '');
   const uploadGradId = `fn-up-grad-${uid}`;
   const downloadGradId = `fn-down-grad-${uid}`;
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
 
   const viewHeight = Math.max(76, height);
   const baselineY = viewHeight - PAD_BOTTOM;
@@ -98,6 +100,9 @@ export default function SpeedChart({ samples, height = 104 }: SpeedChartProps) {
     downloadPath,
     startTs,
     endTs,
+    safeSamples,
+    upPoints,
+    downPoints,
   } = useMemo(() => {
     const safeSamples: SpeedSample[] =
       samples.length >= 2
@@ -136,8 +141,71 @@ export default function SpeedChart({ samples, height = 104 }: SpeedChartProps) {
       downloadPath: buildSmoothPaths(downPoints, baselineY),
       startTs: safeSamples[0]?.ts ?? 0,
       endTs: safeSamples[safeSamples.length - 1]?.ts ?? 0,
+      safeSamples,
+      upPoints,
+      downPoints,
     };
   }, [samples, baselineY, plotHeight]);
+
+  const updateHoverByClientX = useCallback(
+    (clientX: number, el: HTMLDivElement) => {
+      if (safeSamples.length === 0) {
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) {
+        return;
+      }
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const idx = Math.min(
+        safeSamples.length - 1,
+        Math.max(0, Math.round(ratio * (safeSamples.length - 1))),
+      );
+      setHoverIndex((prev) => (prev === idx ? prev : idx));
+    },
+    [safeSamples.length],
+  );
+
+  const handleMouseMove = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      updateHoverByClientX(e.clientX, e.currentTarget);
+    },
+    [updateHoverByClientX],
+  );
+
+  const handleMouseLeave = useCallback(() => {
+    setHoverIndex(null);
+  }, []);
+
+  const handleTouch = useCallback(
+    (e: TouchEvent<HTMLDivElement>) => {
+      const touch = e.touches[0];
+      if (!touch) {
+        return;
+      }
+      updateHoverByClientX(touch.clientX, e.currentTarget);
+    },
+    [updateHoverByClientX],
+  );
+
+  const hovered = useMemo(() => {
+    if (hoverIndex === null || safeSamples.length === 0) {
+      return null;
+    }
+    const idx = Math.min(safeSamples.length - 1, Math.max(0, hoverIndex));
+    const sample = safeSamples[idx];
+    const upPt = upPoints[idx];
+    const downPt = downPoints[idx];
+    if (!sample || !upPt || !downPt) {
+      return null;
+    }
+    return {
+      sample,
+      xPct: (upPt.x / VIEW_WIDTH) * 100,
+      upYPct: (upPt.y / viewHeight) * 100,
+      downYPct: (downPt.y / viewHeight) * 100,
+    };
+  }, [hoverIndex, safeSamples, upPoints, downPoints, viewHeight]);
 
   const midY = PAD_TOP + plotHeight / 2;
 
@@ -169,7 +237,16 @@ export default function SpeedChart({ samples, height = 104 }: SpeedChartProps) {
           <span>0 B/s</span>
         </div>
 
-        <div className="fn-speed-chart-canvas">
+        <div
+          className="fn-speed-chart-canvas"
+          onMouseEnter={handleMouseMove}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={handleMouseLeave}
+          onTouchStart={handleTouch}
+          onTouchMove={handleTouch}
+          onTouchEnd={handleMouseLeave}
+          onTouchCancel={handleMouseLeave}
+        >
           <svg
             className="fn-speed-chart-svg"
             style={{ height: `${viewHeight}px` }}
@@ -252,6 +329,57 @@ export default function SpeedChart({ samples, height = 104 }: SpeedChartProps) {
               />
             )}
           </svg>
+
+          {hovered && (
+            <div className="fn-speed-chart-overlay" aria-hidden="true">
+              <div
+                className="fn-speed-chart-crosshair"
+                style={{ left: `${hovered.xPct}%` }}
+              />
+              <span
+                className="fn-speed-chart-point download"
+                style={{
+                  left: `${hovered.xPct}%`,
+                  top: `${hovered.downYPct}%`,
+                }}
+              />
+              <span
+                className="fn-speed-chart-point upload"
+                style={{
+                  left: `${hovered.xPct}%`,
+                  top: `${hovered.upYPct}%`,
+                }}
+              />
+              <div
+                className={`fn-speed-chart-tooltip ${hovered.xPct > 55 ? 'is-left' : 'is-right'}`}
+                style={{ left: `${hovered.xPct}%` }}
+              >
+                <div className="fn-speed-chart-tooltip-time fn-mono">
+                  {formatShortTime(hovered.sample.ts)}
+                </div>
+                <div className="fn-speed-chart-tooltip-row">
+                  <span className="fn-speed-chart-tooltip-label">
+                    <span className="fn-speed-chart-dot upload" />
+                    <span>上传</span>
+                  </span>
+                  <strong className="fn-mono">{formatSpeed(hovered.sample.upBps)}</strong>
+                </div>
+                <div className="fn-speed-chart-tooltip-row">
+                  <span className="fn-speed-chart-tooltip-label">
+                    <span className="fn-speed-chart-dot download" />
+                    <span>下载</span>
+                  </span>
+                  <strong className="fn-mono">{formatSpeed(hovered.sample.downBps)}</strong>
+                </div>
+                <div className="fn-speed-chart-tooltip-row fn-speed-chart-tooltip-total">
+                  <span className="fn-speed-chart-tooltip-label">合计</span>
+                  <strong className="fn-mono">
+                    {formatSpeed(hovered.sample.upBps + hovered.sample.downBps)}
+                  </strong>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

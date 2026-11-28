@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const masterKeySize = 32
@@ -30,11 +31,51 @@ func LoadOrCreateCipher(keyPath string) (*Cipher, error) {
 		if _, rerr := io.ReadFull(rand.Reader, key); rerr != nil {
 			return nil, fmt.Errorf("generate master key: %w", rerr)
 		}
-		if werr := writeFileAtomic(keyPath, key, 0o600); werr != nil {
+		f, werr := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(werr, os.ErrExist) {
+			for attempt := 0; attempt < 20; attempt++ {
+				key, err = os.ReadFile(keyPath)
+				if err == nil && len(key) == masterKeySize {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("read concurrently created master key: %w", err)
+			}
+		} else if werr != nil {
 			return nil, fmt.Errorf("persist master key: %w", werr)
+		} else {
+			if _, werr = f.Write(key); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(keyPath)
+				return nil, fmt.Errorf("write master key: %w", werr)
+			}
+			if werr = f.Sync(); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(keyPath)
+				return nil, fmt.Errorf("sync master key: %w", werr)
+			}
+			if werr = f.Close(); werr != nil {
+				_ = os.Remove(keyPath)
+				return nil, fmt.Errorf("close master key: %w", werr)
+			}
 		}
 	} else if err != nil {
 		return nil, fmt.Errorf("read master key: %w", err)
+	}
+
+	info, statErr := os.Lstat(keyPath)
+	if statErr != nil {
+		return nil, fmt.Errorf("stat master key: %w", statErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("master key must be a regular file")
+	}
+	if info.Mode().Perm() != 0o600 {
+		if chmodErr := os.Chmod(keyPath, 0o600); chmodErr != nil {
+			return nil, fmt.Errorf("restrict master key permissions: %w", chmodErr)
+		}
 	}
 
 	if len(key) != masterKeySize {

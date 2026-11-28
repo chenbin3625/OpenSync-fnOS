@@ -3,12 +3,13 @@ import {
   Banner,
   Button,
   Card,
-  Empty,
+  Descriptions,
+  List,
   Progress,
+  Skeleton,
   Space,
   Table,
   Tag,
-  Toast,
   Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
@@ -19,8 +20,6 @@ import {
   IconEdit,
   IconKey,
   IconLock,
-  IconPause,
-  IconPlay,
   IconPlus,
   IconRefresh,
   IconSync,
@@ -38,34 +37,46 @@ import type { SpeedSample } from '../../lib/ws';
 import {
   ACTION_TYPE_TEXT,
   SYNOLOGY_MODE_LABELS,
-  formatDriverStatusText,
   formatSpeedLimitHint,
-  getRemoteAccountSummary,
+  getSyncDirectionArrow,
 } from '../../lib/cloudsync';
 import {
-  DRIVER_META,
   formatBytes,
   formatDuration,
   formatSpeed,
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
-import ProviderIcon from '../ProviderIcon';
+import { notify } from '../../lib/notify';
+import { useConnectivityTest } from '../../lib/useConnectivityTest';
+import { useViewport } from '../../lib/useViewport';
+import {
+  EmptyState,
+  ListSkeleton,
+  StatusBadge,
+  TableSkeleton,
+  type StatusTone,
+} from '../SemiFeedback';
 import SpeedChart from '../SpeedChart';
 
 const { Text, Title } = Typography;
+const LOG_TABLE_SCROLL = { x: 'max(100%, 760px)' };
 
 export interface OverviewTabProps {
   remote: RemoteItem;
   tasks: SyncTaskItem[];
+  tasksLoading?: boolean;
   stats: SystemStats | null;
+  statsLoading?: boolean;
   speedHistory: SpeedSample[];
   activeTransfers: ActiveTransfer[];
   conflictCount: number;
   onRefreshAll: () => void;
   onOpenReauth: (remote: RemoteItem) => void;
-  onOpenCryptGuide: (remote: RemoteItem) => void;
-  onSwitchTab: (tab: 'overview' | 'tasks' | 'schedule' | 'settings' | 'history') => void;
+  onSwitchTab: (
+    tab: 'overview' | 'tasks' | 'schedule' | 'settings' | 'history',
+    subView?: 'logs' | 'conflicts' | 'runs',
+  ) => void;
   onCreateTask: () => void;
   onEditTask: (task: SyncTaskItem) => void;
 }
@@ -73,26 +84,25 @@ export interface OverviewTabProps {
 export default function OverviewTab({
   remote,
   tasks,
+  tasksLoading = false,
   stats,
+  statsLoading = false,
   speedHistory,
   activeTransfers,
   conflictCount,
   onRefreshAll,
   onOpenReauth,
-  onOpenCryptGuide,
   onSwitchTab,
   onCreateTask,
   onEditTask,
 }: OverviewTabProps) {
-  const [busyAction, setBusyAction] = useState<'run' | 'pause' | 'resume' | 'test' | null>(null);
+  const { isMobile, isCompact } = useViewport();
+  const { result: testResult, testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
+    JSON.stringify([remote.id, remote.proxy_url]),
+  );
   const [triggeringTaskId, setTriggeringTaskId] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<RemoteTestResult | null>(null);
   const [recentLogs, setRecentLogs] = useState<TransferLogItem[]>([]);
-  const [logsLoading, setLogsLoading] = useState<boolean>(false);
-
-  useEffect(() => {
-    setTestResult(null);
-  }, [remote.id]);
+  const [logsLoading, setLogsLoading] = useState<boolean>(true);
 
   const loadRecentLogs = useCallback(async () => {
     setLogsLoading(true);
@@ -125,13 +135,10 @@ export default function OverviewTab({
     };
   }, [remote.id, tasks.length]);
 
-  const driverMeta = DRIVER_META[remote.driver];
-  const accountSummary = useMemo(() => getRemoteAccountSummary(remote), [remote]);
-
   const taskIdSet = useMemo(() => new Set(tasks.map((t) => t.id)), [tasks]);
-  const taskNameMap = useMemo(() => {
+  const taskPathMap = useMemo(() => {
     const map = new Map<string, string>();
-    tasks.forEach((t) => map.set(t.id, t.name));
+    tasks.forEach((t) => map.set(t.id, t.local_path));
     return map;
   }, [tasks]);
 
@@ -153,7 +160,6 @@ export default function OverviewTab({
     () => tasks.filter((t) => t.status === 'paused' || !t.enabled),
     [tasks],
   );
-  const allPaused = tasks.length > 0 && pausedTasks.length === tasks.length;
 
   const todayRemote = stats?.today_by_remote?.[remote.id];
   const todayFiles = (todayRemote?.uploaded_cnt ?? 0) + (todayRemote?.downloaded_cnt ?? 0);
@@ -162,85 +168,30 @@ export default function OverviewTab({
     [remoteTransfers],
   );
 
-  const statusDotClass = useMemo(() => {
-    if (remote.status === 'auth_expired' || remote.status === 'error' || circuitTasks.length > 0) {
-      return 'error';
-    }
-    if (runningTasks.length > 0) return 'syncing';
-    if (allPaused) return 'paused';
-    return 'normal';
-  }, [remote.status, circuitTasks.length, runningTasks.length, allPaused]);
-
-  const statusSummaryText = useMemo(() => {
-    if (remote.status !== 'ready') return formatDriverStatusText(remote.status);
-    if (circuitTasks.length > 0) return '熔断拦截';
-    if (runningTasks.length > 0) return '正在同步';
-    if (allPaused) return '已暂停';
-    return formatDriverStatusText(remote.status);
-  }, [remote.status, circuitTasks.length, runningTasks.length, allPaused]);
-
-  const handleRunRemote = async () => {
-    setBusyAction('run');
-    try {
-      const res = await api.runRemote(remote.id);
-      Toast.success(`已触发「${remote.name}」下 ${res.triggered} 个任务立即同步`);
-      onRefreshAll();
-      void loadRecentLogs();
-    } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '触发同步失败');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleTogglePauseRemote = async () => {
-    const action = allPaused ? 'resume' : 'pause';
-    setBusyAction(action);
-    try {
-      if (allPaused) {
-        const res = await api.resumeRemote(remote.id);
-        Toast.success(`已恢复「${remote.name}」（影响 ${res.affected} 个任务）`);
-      } else {
-        const res = await api.pauseRemote(remote.id);
-        Toast.info(`已暂停「${remote.name}」（影响 ${res.affected} 个任务）`);
-      }
-      onRefreshAll();
-    } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '操作失败');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleTestRemote = async () => {
-    setBusyAction('test');
-    try {
-      const res = await api.testRemote(remote.id);
-      setTestResult(res);
+  const handleTestRemote = () => runTest(
+    (signal) => api.testRemote(remote.id, signal),
+    (res) => {
       if (res.ok) {
         const quotaPart =
           res.account?.total_bytes && res.account.total_bytes > 0
             ? ` · 已用 ${formatBytes(res.account.used_bytes ?? 0)} / ${formatBytes(res.account.total_bytes)}`
             : '';
-        Toast.success(`连接「${remote.name}」正常（延迟 ${res.latency_ms} ms${quotaPart}）`);
+        notify.success(`连接「${remote.name}」正常（延迟 ${res.latency_ms} ms${quotaPart}）`);
       } else {
-        Toast.error(res.message || '连接测试未通过');
+        notify.error(res.message || '连接测试未通过');
       }
-    } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '测试连接失败');
-    } finally {
-      setBusyAction(null);
-    }
-  };
+    },
+    (err) => notify.error(err instanceof Error ? err.message : '测试连接失败'),
+  );
 
   const handleQuickRunTask = async (task: SyncTaskItem) => {
     setTriggeringTaskId(task.id);
     try {
       await api.runTask(task.id);
-      Toast.success(`已触发任务「${task.name}」立即同步`);
+      notify.success(`已触发任务「${task.local_path}」立即同步`);
       onRefreshAll();
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '触发同步失败');
+      notify.error(err instanceof Error ? err.message : '触发同步失败');
     } finally {
       setTriggeringTaskId((prev) => (prev === task.id ? null : prev));
     }
@@ -250,29 +201,49 @@ export default function OverviewTab({
   const quotaUsed = testResult?.account?.used_bytes ?? 0;
   const quotaPercent = quotaTotal > 0 ? Math.min(100, Math.round((quotaUsed / quotaTotal) * 100)) : 0;
 
-  const logColumns: ColumnProps<TransferLogItem>[] = [
+  const kpiPlaceholder = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+      <Skeleton.Title style={{ width: '58%', height: 22 }} />
+      <Skeleton.Paragraph rows={1} style={{ width: '82%' }} />
+    </div>
+  );
+
+  const logColumns = useMemo<ColumnProps<TransferLogItem>[]>(() => [
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 152,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 164,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
-      title: '任务',
+      title: '源目录',
       dataIndex: 'task_id',
-      width: 132,
+      width: 180,
       render: (taskId: string) => (
-        <Text size="small" ellipsis={{ showTooltip: true }} style={{ maxWidth: 120 }}>
-          {taskNameMap.get(taskId) ?? taskId.slice(0, 8)}
+        <Text
+          className="cs-mono"
+          ellipsis={{ showTooltip: true }}
+          style={{ display: 'block', maxWidth: '100%' }}
+        >
+          {taskPathMap.get(taskId) ?? taskId.slice(0, 8)}
         </Text>
       ),
     },
     {
       title: '动作',
       dataIndex: 'action_type',
-      width: 96,
+      width: 88,
       render: (action: string, record) => (
-        <Tag size="small" color={record.status === 'failed' ? 'red' : 'grey'} type="light">
+        <Tag
+          size="small"
+          color={record.status === 'failed' ? 'red' : 'grey'}
+          type="light"
+          style={{ whiteSpace: 'nowrap' }}
+        >
           {ACTION_TYPE_TEXT[action] ?? action}
         </Tag>
       ),
@@ -281,12 +252,21 @@ export default function OverviewTab({
       title: '文件路径',
       dataIndex: 'rel_path',
       render: (path: string, record) => (
-        <div style={{ minWidth: 0 }}>
-          <div className="cs-mono" style={{ wordBreak: 'break-all' }}>
+        <div style={{ minWidth: 0, width: '100%' }}>
+          <Text
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%' }}
+          >
             {path}
-          </div>
+          </Text>
           {record.error_msg && (
-            <Text size="small" type="danger" ellipsis={{ showTooltip: true }} style={{ maxWidth: 360 }}>
+            <Text
+              size="small"
+              type="danger"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
+            >
               {record.error_msg}
             </Text>
           )}
@@ -296,9 +276,9 @@ export default function OverviewTab({
     {
       title: '大小',
       dataIndex: 'bytes',
-      width: 96,
+      width: 100,
       render: (bytes: number) => (
-        <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)' }}>
+        <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
           {formatBytes(bytes)}
         </span>
       ),
@@ -306,30 +286,44 @@ export default function OverviewTab({
     {
       title: '状态',
       dataIndex: 'status',
-      width: 76,
+      width: 80,
       render: (status: string) => {
         if (status === 'ok' || status === 'success') {
           return (
-            <Text size="small" type="secondary">
+            <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>
               成功
             </Text>
           );
         }
         if (status === 'failed' || status === 'error') {
           return (
-            <Tag size="small" color="red" type="light">
+            <Tag size="small" color="red" type="light" style={{ whiteSpace: 'nowrap' }}>
               失败
             </Tag>
           );
         }
         return (
-          <Tag size="small" color="grey" type="light">
+          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
             {getStatusTagMeta(status).label}
           </Tag>
         );
       },
     },
-  ];
+  ], [taskPathMap]);
+
+  const kpiCardStyle = {
+    height: '100%',
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column' as const,
+  };
+  const kpiCardBodyStyle = {
+    padding: isMobile ? '10px 12px' : '14px 16px',
+    flex: 1,
+    display: 'flex',
+    flexDirection: 'column' as const,
+    justifyContent: 'space-between',
+  };
 
   return (
     <div className="cs-stack">
@@ -387,7 +381,7 @@ export default function OverviewTab({
               <span>
                 <strong>防误删熔断触发：</strong>
                 {circuitTasks.length} 个同步任务（
-                {circuitTasks.map((t) => t.name).join('、')}
+                {circuitTasks.map((t) => t.local_path).join('、')}
                 ）检测到大规模删除计划，待人工核实后放行。
               </span>
               <Button
@@ -426,7 +420,7 @@ export default function OverviewTab({
                 size="small"
                 theme="light"
                 type="warning"
-                onClick={() => onSwitchTab('history')}
+                onClick={() => onSwitchTab('history', 'conflicts')}
               >
                 查看冲突
               </Button>
@@ -435,110 +429,12 @@ export default function OverviewTab({
         />
       )}
 
-      {/* Neutral Connection Status Hero Card */}
-      <Card bodyStyle={{ padding: '16px 20px' }}>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 16,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
-            <ProviderIcon driver={remote.driver} size="md" framed />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <Title heading={5} style={{ margin: 0 }}>
-                  {remote.name}
-                </Title>
-                <Tag size="small" color="grey" type="light">
-                  {driverMeta?.label ?? remote.driver}
-                </Tag>
-                <Space spacing={5}>
-                  <span className={`cs-dot ${statusDotClass}`} />
-                  <Text
-                    size="small"
-                    type={statusDotClass === 'error' ? 'danger' : 'secondary'}
-                  >
-                    {statusSummaryText}
-                  </Text>
-                </Space>
-              </div>
-              <Text
-                size="small"
-                type="tertiary"
-                style={{ display: 'block', marginTop: 4 }}
-              >
-                <span className="cs-mono">{accountSummary}</span>
-                {' · '}轮询 {remote.polling_interval_sec || 120}s
-                {' · '}限速 ↑ {formatSpeedLimitHint(remote.bandwidth_up_kbps || 0)} / ↓{' '}
-                {formatSpeedLimitHint(remote.bandwidth_down_kbps || 0)}
-                {' · '}
-                {remote.crypt_enabled ? 'rclone crypt 加密' : '明文传输'}
-                {' · '}
-                {remote.schedule_enabled ? '7×24 计划已启用' : '全天候运行'}
-              </Text>
-            </div>
-          </div>
-
-          <Space wrap spacing={8}>
-            {remote.status === 'auth_expired' ? (
-              <Button
-                size="small"
-                theme="solid"
-                type="danger"
-                icon={<IconKey />}
-                onClick={() => onOpenReauth(remote)}
-              >
-                重新认证
-              </Button>
-            ) : (
-              <>
-                <Button
-                  size="small"
-                  theme="solid"
-                  type="primary"
-                  icon={<IconSync />}
-                  disabled={tasks.length === 0}
-                  loading={busyAction === 'run'}
-                  onClick={() => void handleRunRemote()}
-                >
-                  立即同步
-                </Button>
-                <Button
-                  size="small"
-                  theme="light"
-                  type="tertiary"
-                  icon={allPaused ? <IconPlay /> : <IconPause />}
-                  disabled={tasks.length === 0}
-                  loading={busyAction === 'pause' || busyAction === 'resume'}
-                  onClick={() => void handleTogglePauseRemote()}
-                >
-                  {allPaused ? '恢复' : '暂停'}
-                </Button>
-              </>
-            )}
-            <Button
-              size="small"
-              theme="light"
-              type="tertiary"
-              loading={busyAction === 'test'}
-              onClick={() => void handleTestRemote()}
-            >
-              测试连接
-            </Button>
-          </Space>
-        </div>
-      </Card>
-
-      {/* 4-Column Neutral KPI Strip */}
+      {/* 4-Column Responsive Equal-Height KPI Grid */}
       <div className="cs-kpi-grid">
         <div
           role="button"
           tabIndex={0}
-          style={{ cursor: 'pointer' }}
+          style={{ cursor: 'pointer', height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
           onClick={() => onSwitchTab('tasks')}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
@@ -547,216 +443,331 @@ export default function OverviewTab({
             }
           }}
         >
-          <Card bodyStyle={{ padding: '14px 16px' }}>
-            <Text size="small" type="tertiary">
+          <Card shadows="hover" style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
+            <Text size="small" type="tertiary" style={{ display: 'block', lineHeight: '20px' }}>
               同步任务
             </Text>
-            <Title heading={4} style={{ margin: '4px 0 2px' }}>
-              {enabledTasks.length}{' '}
-              <Text size="small" type="tertiary">
-                / {tasks.length} 个启用
+            <Skeleton active loading={tasksLoading} placeholder={kpiPlaceholder}>
+              <Title heading={4} className="cs-kpi-value" style={{ margin: '4px 0 2px' }}>
+                {enabledTasks.length}{' '}
+                <Text size="small" type="tertiary">
+                  / {tasks.length} 个启用
+                </Text>
+              </Title>
+              <Text
+                size="small"
+                type="tertiary"
+                ellipsis={{ showTooltip: true }}
+                style={{ display: 'block', maxWidth: '100%' }}
+              >
+                {circuitTasks.length > 0
+                  ? `熔断 ${circuitTasks.length} · 暂停 ${pausedTasks.length}`
+                  : `运行中 ${runningTasks.length} · 暂停 ${pausedTasks.length}`}
               </Text>
-            </Title>
-            <Text size="small" type="tertiary">
-              {circuitTasks.length > 0
-                ? `熔断 ${circuitTasks.length} · 暂停 ${pausedTasks.length}`
-                : `运行中 ${runningTasks.length} · 暂停 ${pausedTasks.length}`}
-            </Text>
+            </Skeleton>
           </Card>
         </div>
 
         <div
           role="button"
           tabIndex={0}
-          style={{ cursor: 'pointer' }}
-          onClick={() => onSwitchTab('history')}
+          style={{ cursor: 'pointer', height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+          onClick={() => onSwitchTab('history', 'logs')}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              onSwitchTab('history');
+              onSwitchTab('history', 'logs');
             }
           }}
         >
-          <Card bodyStyle={{ padding: '14px 16px' }}>
-            <Text size="small" type="tertiary">
+          <Card shadows="hover" style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
+            <Text size="small" type="tertiary" style={{ display: 'block', lineHeight: '20px' }}>
               今日同步
             </Text>
-            <Title heading={4} style={{ margin: '4px 0 2px' }}>
-              {todayFiles}{' '}
-              <Text size="small" type="tertiary">
-                文件
+            <Skeleton active loading={statsLoading && !stats} placeholder={kpiPlaceholder}>
+              <Title heading={4} className="cs-kpi-value" style={{ margin: '4px 0 2px' }}>
+                {todayFiles}{' '}
+                <Text size="small" type="tertiary">
+                  文件
+                </Text>
+              </Title>
+              <Text
+                size="small"
+                type="tertiary"
+                className="cs-mono"
+                ellipsis={{ showTooltip: true }}
+                style={{ display: 'block', maxWidth: '100%' }}
+              >
+                ↑ {formatBytes(todayRemote?.bytes_up ?? 0)} · ↓{' '}
+                {formatBytes(todayRemote?.bytes_down ?? 0)}
               </Text>
-            </Title>
-            <Text size="small" type="tertiary" className="cs-mono">
-              ↑ {formatBytes(todayRemote?.bytes_up ?? 0)} · ↓{' '}
-              {formatBytes(todayRemote?.bytes_down ?? 0)}
-            </Text>
+            </Skeleton>
           </Card>
         </div>
 
-        <Card bodyStyle={{ padding: '14px 16px' }}>
-          <Text size="small" type="tertiary">
+        <Card style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
+          <Text size="small" type="tertiary" style={{ display: 'block', lineHeight: '20px' }}>
             实时传输
           </Text>
-          <Title heading={4} style={{ margin: '4px 0 2px' }}>
+          <Title heading={4} className="cs-kpi-value" style={{ margin: '4px 0 2px' }}>
             {remoteTransfers.length}{' '}
             <Text size="small" type="tertiary">
               项活跃
             </Text>
           </Title>
-          <Text size="small" type="tertiary" className="cs-mono">
+          <Text
+            size="small"
+            type="tertiary"
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%' }}
+          >
             {remoteTransfers.length > 0 ? formatSpeed(combinedSpeedBps) : '当前无传输队列'}
           </Text>
         </Card>
 
-        <Card bodyStyle={{ padding: '14px 16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <Text size="small" type="tertiary">
+        <Card style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 4,
+              minHeight: 20,
+              height: 20,
+            }}
+          >
+            <Text size="small" type="tertiary" style={{ lineHeight: '20px' }}>
               云端状态
             </Text>
-            {quotaTotal > 0 ? (
-              <Text size="small" type="tertiary" className="cs-mono">
-                {quotaPercent}%
-              </Text>
-            ) : (
-              remote.crypt_enabled && (
-                <Button
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<IconLock size="small" />}
-                  style={{ padding: '0 4px', height: 20 }}
-                  onClick={() => onOpenCryptGuide(remote)}
-                >
-                  解密指南
-                </Button>
-              )
-            )}
+            <Button
+              size="small"
+              theme="borderless"
+              type="primary"
+              loading={testing}
+              style={{ padding: '0 4px', height: 20, lineHeight: '20px', flexShrink: 0 }}
+              onClick={() => void handleTestRemote()}
+            >
+              {isCompact ? '测试' : '测试连接'}
+            </Button>
           </div>
 
           {quotaTotal > 0 ? (
-            <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <Text strong className="cs-mono" style={{ fontSize: 14 }}>
-                {formatBytes(quotaUsed)} / {formatBytes(quotaTotal)}
-              </Text>
-              <Progress percent={quotaPercent} size="small" />
-            </div>
-          ) : (
-            <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'baseline',
+                  gap: 6,
+                  flexWrap: 'nowrap',
+                  minWidth: 0,
+                  minHeight: 25,
+                  margin: '4px 0 2px',
+                }}
+              >
                 <Text
                   strong
+                  className="cs-mono cs-section-title"
+                  ellipsis={{ showTooltip: true }}
+                  style={{ minWidth: 0 }}
+                >
+                  {formatBytes(quotaUsed)} / {formatBytes(quotaTotal)}
+                </Text>
+                <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                  {quotaPercent}%
+                </Text>
+              </div>
+              <div style={{ minHeight: 17, display: 'flex', alignItems: 'center' }}>
+                <Progress percent={quotaPercent} size="small" style={{ width: '100%' }} />
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexWrap: 'nowrap',
+                  minWidth: 0,
+                  minHeight: 25,
+                  margin: '4px 0 2px',
+                }}
+              >
+                <Text
+                  strong
+                  className="cs-section-title"
+                  ellipsis={{ showTooltip: true }}
                   style={{
-                    fontSize: 15,
+                    minWidth: 0,
                     color: conflictCount > 0 ? 'var(--semi-color-warning)' : undefined,
                   }}
                 >
-                  {conflictCount > 0 ? `${conflictCount} 条待处理冲突` : '双端一致'}
+                  {conflictCount > 0 ? `${conflictCount} 条冲突` : '双端一致'}
                 </Text>
                 <Tag
                   size="small"
                   color="grey"
                   type="light"
+                  style={{ flexShrink: 0 }}
                   prefixIcon={remote.crypt_enabled ? <IconLock size="small" /> : undefined}
                 >
                   {remote.crypt_enabled ? 'rclone crypt' : '明文同步'}
                 </Tag>
               </div>
-              <Text size="small" type="tertiary">
+              <Text
+                size="small"
+                type="tertiary"
+                ellipsis={{ showTooltip: true }}
+                style={{ display: 'block', maxWidth: '100%' }}
+              >
                 {testResult?.ok
-                  ? `延迟 ${testResult.latency_ms} ms · 服务端未上报容量`
-                  : '点击「测试连接」检查连通与空间配额'}
+                  ? `延迟 ${testResult.latency_ms} ms`
+                  : isCompact
+                    ? '点右上角测速与配额'
+                    : '点右上角测试连通与配额'}
               </Text>
-            </div>
+            </>
           )}
         </Card>
       </div>
 
+      {/* Compact Connection Parameters Strip (Semi Descriptions) */}
+      <Card bodyStyle={{ padding: '10px 16px' }}>
+        <Descriptions
+          row
+          size="small"
+          data={[
+            {
+              key: '轮询周期',
+              value: <span className="cs-mono">{remote.polling_interval_sec || 120}s</span>,
+            },
+            {
+              key: '连接限速',
+              value: (
+                <span className="cs-mono">
+                  ↑ {formatSpeedLimitHint(remote.bandwidth_up_kbps || 0)} / ↓{' '}
+                  {formatSpeedLimitHint(remote.bandwidth_down_kbps || 0)}
+                </span>
+              ),
+            },
+            {
+              key: '数据加密',
+              value: remote.crypt_enabled ? 'rclone crypt 端到端加密' : '明文传输',
+            },
+            {
+              key: '计划策略',
+              value: remote.schedule_enabled ? '7×24 计划已启用' : '全天候运行',
+            },
+          ]}
+        />
+      </Card>
+
       {/* 2-Column Content Grid */}
-      <div className="cs-overview-grid">
+      <div className="cs-overview-split">
         <Card
           title="实时传输速率"
           headerExtraContent={
-            <Text size="small" type="tertiary" className="cs-mono">
+            <Text
+              size="small"
+              type="tertiary"
+              className="cs-mono"
+              style={{ display: 'inline-flex', alignItems: 'center', height: 24 }}
+            >
               {remoteTransfers.length > 0
                 ? `${remoteTransfers.length} 项 · ${formatSpeed(combinedSpeedBps)}`
                 : '空闲'}
             </Text>
           }
           headerStyle={{ padding: '11px 16px' }}
-          bodyStyle={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 10 }}
+          bodyStyle={{
+            padding: '12px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            flex: 1,
+            minHeight: 0,
+          }}
+          style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
           <SpeedChart samples={speedHistory} height={104} />
 
           {remoteTransfers.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {remoteTransfers.map((tr) => {
+            <List
+              size="small"
+              bordered
+              style={{ maxHeight: 220, overflowY: 'auto' }}
+              dataSource={remoteTransfers}
+              renderItem={(tr) => {
                 const pct =
                   tr.bytes_total > 0
                     ? Math.min(100, Math.round((tr.bytes_done / tr.bytes_total) * 100))
                     : 0;
                 return (
-                  <div
+                  <List.Item
                     key={`${tr.task_id}-${tr.rel_path}-${tr.direction}`}
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: 6,
-                      border: '1px solid var(--semi-color-border)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                      }}
-                    >
-                      <Space spacing={6} style={{ minWidth: 0 }}>
-                        {tr.direction === 'upload' ? (
-                          <IconArrowUp size="small" style={{ color: 'var(--semi-color-primary)' }} />
-                        ) : (
-                          <IconArrowDown size="small" style={{ color: 'var(--semi-color-text-2)' }} />
-                        )}
-                        <Text
-                          size="small"
-                          className="cs-mono"
-                          ellipsis={{ showTooltip: true }}
-                          style={{ maxWidth: 260 }}
+                    style={{ padding: '8px 10px' }}
+                    main={
+                      <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            minWidth: 0,
+                          }}
                         >
-                          {tr.rel_path}
-                        </Text>
-                      </Space>
-                      <Text size="small" className="cs-mono" strong>
-                        {formatSpeed(tr.speed_bps)}
-                      </Text>
-                    </div>
-                    <Progress percent={pct} size="small" />
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                      }}
-                    >
-                      <Text size="small" type="tertiary" className="cs-mono">
-                        {formatBytes(tr.bytes_done)} / {formatBytes(tr.bytes_total)}
-                      </Text>
-                      <Text size="small" type="tertiary" className="cs-mono">
-                        剩余 {tr.eta_sec > 0 ? formatDuration(tr.eta_sec) : '—'}
-                      </Text>
-                    </div>
-                  </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                            {tr.direction === 'upload' ? (
+                              <IconArrowUp size="small" style={{ color: 'var(--semi-color-primary)', flexShrink: 0 }} />
+                            ) : (
+                              <IconArrowDown size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
+                            )}
+                            <Text
+                              className="cs-mono"
+                              ellipsis={{ showTooltip: true }}
+                              style={{ minWidth: 0, flex: 1 }}
+                            >
+                              {tr.rel_path}
+                            </Text>
+                          </div>
+                          <Text className="cs-mono" strong style={{ flexShrink: 0 }}>
+                            {formatSpeed(tr.speed_bps)}
+                          </Text>
+                        </div>
+                        <Progress percent={pct} size="small" />
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                          }}
+                        >
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            {formatBytes(tr.bytes_done)} / {formatBytes(tr.bytes_total)}
+                          </Text>
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            剩余 {tr.eta_sec > 0 ? formatDuration(tr.eta_sec) : '—'}
+                          </Text>
+                        </div>
+                      </div>
+                    }
+                  />
                 );
-              })}
-            </div>
+              }}
+            />
           ) : (
-            <Text size="small" type="tertiary">
-              当前无此连接的活跃传输队列；本地变更或轮询触发后将实时展示进度。
-            </Text>
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <EmptyState
+                variant="idle"
+                layout="horizontal"
+                compact
+                title="当前无活跃传输队列"
+                description="本地变更或轮询触发后将实时展示传输进度"
+              />
+            </div>
           )}
         </Card>
 
@@ -764,15 +775,17 @@ export default function OverviewTab({
           title={`同步任务概览（${tasks.length}）`}
           headerExtraContent={
             <Space spacing={4}>
-              <Button
-                size="small"
-                theme="borderless"
-                type="primary"
-                icon={<IconPlus />}
-                onClick={onCreateTask}
-              >
-                新建任务
-              </Button>
+              {tasks.length > 0 && (
+                <Button
+                  size="small"
+                  theme="borderless"
+                  type="primary"
+                  icon={<IconPlus />}
+                  onClick={onCreateTask}
+                >
+                  新建任务
+                </Button>
+              )}
               <Button
                 size="small"
                 theme="borderless"
@@ -784,102 +797,129 @@ export default function OverviewTab({
             </Space>
           }
           headerStyle={{ padding: '11px 16px' }}
-          bodyStyle={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 8 }}
+          bodyStyle={{
+            padding: '12px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            flex: 1,
+            minHeight: 0,
+          }}
+          style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
-          {tasks.length === 0 ? (
-            <Empty
-              style={{ padding: '20px 0' }}
-              title="暂无同步任务"
-              description="绑定本地 NAS 目录与云端路径即可开始自动同步"
-            >
-              <Button
-                size="small"
-                theme="solid"
-                type="primary"
-                icon={<IconPlus />}
-                onClick={onCreateTask}
+          {tasksLoading && tasks.length === 0 ? (
+            <ListSkeleton rows={3} />
+          ) : tasks.length === 0 ? (
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <EmptyState
+                variant="noContent"
+                compact
+                title="暂无同步任务"
+                description="绑定本地 NAS 目录与云端路径即可开始自动同步"
               >
-                新建任务
-              </Button>
-            </Empty>
-          ) : (
-            tasks.slice(0, 6).map((task) => {
-              const modeLabel = SYNOLOGY_MODE_LABELS[task.mode]?.short ?? task.mode;
-              const isRun = ['running', 'scanning', 'diffing'].includes(task.status);
-              const isErr =
-                task.status === 'circuit_open' ||
-                task.status === 'error' ||
-                task.status === 'auth_expired';
-              const isPaused = task.status === 'paused' || !task.enabled;
-              const dotClass = isErr ? 'error' : isRun ? 'syncing' : isPaused ? 'paused' : 'normal';
-
-              return (
-                <div
-                  key={task.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    padding: '9px 11px',
-                    borderRadius: 6,
-                    border: '1px solid var(--semi-color-border)',
-                  }}
+                <Button
+                  size="small"
+                  theme="solid"
+                  type="primary"
+                  icon={<IconPlus />}
+                  onClick={onCreateTask}
                 >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <Text strong ellipsis={{ showTooltip: true }} style={{ maxWidth: 180 }}>
-                        {task.name}
-                      </Text>
-                      <Tag size="small" color="grey" type="light">
-                        {modeLabel}
-                      </Tag>
-                    </div>
-                    <Text
-                      size="small"
-                      type="tertiary"
-                      className="cs-mono"
-                      ellipsis={{ showTooltip: true }}
-                      style={{ display: 'block', marginTop: 2 }}
-                    >
-                      {task.local_path} ↔ {task.remote_path}
-                    </Text>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 3 }}>
-                      <span className={`cs-dot ${dotClass}`} />
-                      <Text size="small" type={isErr ? 'danger' : 'tertiary'}>
-                        {getStatusTagMeta(task.status).label}
-                      </Text>
-                      <Text size="small" type="tertiary" className="cs-mono">
-                        · {task.last_sync_at ? formatTimestamp(task.last_sync_at) : '尚未同步'}
-                      </Text>
-                    </div>
-                  </div>
+                  新建任务
+                </Button>
+              </EmptyState>
+            </div>
+          ) : (
+            <List
+              size="small"
+              bordered
+              style={{ maxHeight: 268, overflowY: 'auto' }}
+              dataSource={tasks.slice(0, 6)}
+              renderItem={(task) => {
+                const modeLabel = SYNOLOGY_MODE_LABELS[task.mode]?.short ?? task.mode;
+                const isRun = ['running', 'scanning', 'diffing'].includes(task.status);
+                const isErr =
+                  task.status === 'circuit_open' ||
+                  task.status === 'error' ||
+                  task.status === 'auth_expired';
+                const isPaused = task.status === 'paused' || !task.enabled;
+                const tone: StatusTone = isErr
+                  ? 'error'
+                  : isRun
+                    ? 'syncing'
+                    : isPaused
+                      ? 'paused'
+                      : 'normal';
 
-                  <Space spacing={2} style={{ flexShrink: 0 }}>
-                    <Tooltip content="立即同步">
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconSync />}
-                        disabled={isRun}
-                        loading={triggeringTaskId === task.id}
-                        onClick={() => void handleQuickRunTask(task)}
-                      />
-                    </Tooltip>
-                    <Tooltip content="编辑任务">
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconEdit />}
-                        onClick={() => onEditTask(task)}
-                      />
-                    </Tooltip>
-                  </Space>
-                </div>
-              );
-            })
+                return (
+                  <List.Item
+                    key={task.id}
+                    style={{ padding: '9px 12px' }}
+                    main={
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <Space spacing={6} wrap>
+                          <Text
+                            strong
+                            className="cs-mono"
+                            ellipsis={{ showTooltip: true }}
+                            style={{ maxWidth: isMobile ? '100%' : 240 }}
+                          >
+                            {task.local_path}
+                          </Text>
+                          <Tag size="small" color="grey" type="light">
+                            {modeLabel}
+                          </Tag>
+                        </Space>
+                        <Text
+                          size="small"
+                          type="tertiary"
+                          className="cs-mono"
+                          ellipsis={{ showTooltip: true }}
+                          style={{ display: 'block', marginTop: 2 }}
+                        >
+                          {getSyncDirectionArrow(task.mode)} {task.remote_path}
+                        </Text>
+                        <Space spacing={6} style={{ marginTop: 3 }}>
+                          <StatusBadge
+                            tone={tone}
+                            label={getStatusTagMeta(task.status).label}
+                            textType={isErr ? 'danger' : 'tertiary'}
+                          />
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            · {task.last_sync_at ? formatTimestamp(task.last_sync_at) : '尚未同步'}
+                          </Text>
+                        </Space>
+                      </div>
+                    }
+                    extra={
+                      <Space spacing={2} style={{ flexShrink: 0 }}>
+                        <Tooltip content="立即同步">
+                          <Button
+                            size="small"
+                            theme="borderless"
+                            type="tertiary"
+                            icon={<IconSync />}
+                            disabled={isRun}
+                            loading={triggeringTaskId === task.id}
+                            onClick={() => void handleQuickRunTask(task)}
+                            aria-label="立即同步任务"
+                          />
+                        </Tooltip>
+                        <Tooltip content="编辑任务">
+                          <Button
+                            size="small"
+                            theme="borderless"
+                            type="tertiary"
+                            icon={<IconEdit />}
+                            onClick={() => onEditTask(task)}
+                            aria-label="编辑任务"
+                          />
+                        </Tooltip>
+                      </Space>
+                    }
+                  />
+                );
+              }}
+            />
           )}
         </Card>
       </div>
@@ -903,7 +943,7 @@ export default function OverviewTab({
               size="small"
               theme="borderless"
               type="primary"
-              onClick={() => onSwitchTab('history')}
+              onClick={() => onSwitchTab('history', 'logs')}
             >
               查看完整历史
             </Button>
@@ -912,15 +952,100 @@ export default function OverviewTab({
         headerStyle={{ padding: '11px 16px' }}
         bodyStyle={{ padding: 0 }}
       >
-        <Table
-          size="small"
-          rowKey="id"
-          loading={logsLoading}
-          pagination={false}
-          columns={logColumns}
-          dataSource={recentLogs}
-          empty={<Empty style={{ padding: '24px 0' }} description="此连接暂无最近同步文件记录" />}
-        />
+        {logsLoading && recentLogs.length === 0 ? (
+          isMobile ? (
+            <ListSkeleton rows={4} />
+          ) : (
+            <TableSkeleton rows={4} />
+          )
+        ) : isMobile ? (
+          recentLogs.length === 0 ? (
+            <EmptyState
+              variant="noContent"
+              compact
+              title="暂无最近同步记录"
+              description="此连接完成文件同步后，近期明细将展示于此"
+            />
+          ) : (
+            <List
+              size="small"
+              split
+              dataSource={recentLogs}
+              renderItem={(record) => {
+                const isFailed = record.status === 'failed' || record.status === 'error';
+                const isOk = record.status === 'ok' || record.status === 'success';
+                return (
+                  <List.Item
+                    key={record.id}
+                    className="cs-mobile-card-item"
+                    main={
+                      <div className="cs-mobile-card-body">
+                        <div className="cs-mobile-card-row">
+                          <Space spacing={6}>
+                            <Tag size="small" color={isFailed ? 'red' : 'grey'} type="light">
+                              {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
+                            </Tag>
+                            {isFailed ? (
+                              <Tag size="small" color="red" type="light">
+                                失败
+                              </Tag>
+                            ) : isOk ? (
+                              <Text size="small" type="secondary">
+                                成功
+                              </Text>
+                            ) : (
+                              <Tag size="small" color="grey" type="light">
+                                {getStatusTagMeta(record.status).label}
+                              </Tag>
+                            )}
+                          </Space>
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            {formatTimestamp(record.created_at)}
+                          </Text>
+                        </div>
+
+                        <div className="cs-mobile-card-path">{record.rel_path}</div>
+
+                        {record.error_msg && (
+                          <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
+                            {record.error_msg}
+                          </Text>
+                        )}
+
+                        <div className="cs-mobile-card-row">
+                          <Text size="small" type="tertiary" className="cs-mono" ellipsis>
+                            {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+                          </Text>
+                          <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                            {formatBytes(record.bytes)}
+                          </Text>
+                        </div>
+                      </div>
+                    }
+                  />
+                );
+              }}
+            />
+          )
+        ) : (
+          <Table
+            size="small"
+            rowKey="id"
+            loading={logsLoading}
+            pagination={false}
+            scroll={LOG_TABLE_SCROLL}
+            columns={logColumns}
+            dataSource={recentLogs}
+            empty={
+              <EmptyState
+                variant="noContent"
+                compact
+                title="暂无最近同步记录"
+                description="此连接完成文件同步后，近期明细将展示于此"
+              />
+            }
+          />
+        )}
       </Card>
     </div>
   );

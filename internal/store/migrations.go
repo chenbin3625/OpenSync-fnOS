@@ -2,7 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -10,6 +14,7 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	fn      func(ctx context.Context, tx *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -234,6 +239,76 @@ ALTER TABLE remotes ADD COLUMN schedule_grid_json TEXT NOT NULL DEFAULT '';
 ALTER TABLE sync_tasks ADD COLUMN max_file_size_mb INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 4,
+		name:    "drop_task_name_and_unique_local_path",
+		sql:     `ALTER TABLE sync_tasks DROP COLUMN name;`,
+		fn:      migrateTaskLocalPathsUniqueTx,
+	},
+}
+
+func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, local_path FROM sync_tasks;`)
+	if err != nil {
+		return fmt.Errorf("query existing task local_paths: %w", err)
+	}
+	type taskPath struct {
+		id   string
+		path string
+	}
+	var all []taskPath
+	for rows.Next() {
+		var tp taskPath
+		if err := rows.Scan(&tp.id, &tp.path); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan task local_path: %w", err)
+		}
+		all = append(all, tp)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	seen := make(map[string]int, len(all))
+	updates := make([]taskPath, 0)
+	for _, tp := range all {
+		clean := strings.TrimSpace(tp.path)
+		if clean != "" {
+			clean = filepath.Clean(clean)
+		}
+		seen[clean]++
+		if clean != tp.path {
+			updates = append(updates, taskPath{id: tp.id, path: clean})
+		}
+	}
+
+	hasDupes := false
+	for _, cnt := range seen {
+		if cnt > 1 {
+			hasDupes = true
+			break
+		}
+	}
+
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET local_path = ? WHERE id = ?;`, u.path, u.id); err != nil {
+			return fmt.Errorf("normalize local_path for task %s: %w", u.id, err)
+		}
+	}
+
+	if hasDupes {
+		slog.Warn("legacy database contains duplicate sync_tasks.local_path rows; skipping unique index creation until duplicates are removed")
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_tasks_local_path ON sync_tasks(local_path);`); err != nil {
+		return fmt.Errorf("create unique index on sync_tasks.local_path: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -260,9 +335,17 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("begin migration %d: %w", m.version, err)
 		}
-		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
+		if strings.TrimSpace(m.sql) != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
+			}
+		}
+		if m.fn != nil {
+			if err := m.fn(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("run migration hook %d (%s): %w", m.version, m.name, err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx,
 			"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?);",

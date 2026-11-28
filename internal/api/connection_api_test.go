@@ -103,7 +103,6 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 
 	// 5. Create task with negative max_file_size_mb -> clamped to 0, then update to 50.
 	taskBody, _ := json.Marshal(map[string]any{
-		"name":             "Folder Sync",
 		"remote_id":        created.Data.ID,
 		"local_path":       allowed,
 		"remote_path":      "/sync",
@@ -206,9 +205,9 @@ func TestConnectionRedesignPauseResumeRunCascadeAndFilters(t *testing.T) {
 
 	// Seed 3 tasks: t1 (rem1, enabled), t2 (rem1, disabled), t3 (rem2, enabled)
 	for _, tk := range []store.SyncTask{
-		{ID: "t1", Name: "T1", RemoteID: "rem1", LocalPath: dir1, RemotePath: "/1", Mode: "bidirectional", Enabled: true},
-		{ID: "t2", Name: "T2", RemoteID: "rem1", LocalPath: dir2, RemotePath: "/2", Mode: "upload_only", Enabled: false},
-		{ID: "t3", Name: "T3", RemoteID: "rem2", LocalPath: dir3, RemotePath: "/3", Mode: "download_only", Enabled: true},
+		{ID: "t1", RemoteID: "rem1", LocalPath: dir1, RemotePath: "/1", Mode: "bidirectional", Enabled: true},
+		{ID: "t2", RemoteID: "rem1", LocalPath: dir2, RemotePath: "/2", Mode: "upload_only", Enabled: false},
+		{ID: "t3", RemoteID: "rem2", LocalPath: dir3, RemotePath: "/3", Mode: "download_only", Enabled: true},
 	} {
 		if err := srv.store.CreateTask(ctx, tk); err != nil {
 			t.Fatalf("create task %s: %v", tk.ID, err)
@@ -366,7 +365,7 @@ func TestConnectionRedesignPauseResumeRunCascadeAndFilters(t *testing.T) {
 		t.Fatalf("unexpected /api/v1/conflicts/search?remote_id=rem1: %+v", confSearchResp.Data)
 	}
 
-	// GET /api/v1/system/stats includes today_by_remote
+	// GET /api/v1/system/stats includes today_by_remote and open_conflicts_by_remote
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/stats", nil))
 	if rec.Code != http.StatusOK {
@@ -374,13 +373,38 @@ func TestConnectionRedesignPauseResumeRunCascadeAndFilters(t *testing.T) {
 	}
 	var statsResp struct {
 		Data struct {
-			Today         store.DailyStats            `json:"today"`
-			TodayByRemote map[string]store.TodayStats `json:"today_by_remote"`
+			Today                 store.DailyStats            `json:"today"`
+			TodayByRemote         map[string]store.TodayStats `json:"today_by_remote"`
+			OpenConflictsByRemote map[string]int              `json:"open_conflicts_by_remote"`
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &statsResp)
 	if statsResp.Data.TodayByRemote["rem1"].BytesUp != 1234 || statsResp.Data.TodayByRemote["rem2"].BytesDown != 5678 {
 		t.Fatalf("unexpected today_by_remote: %+v", statsResp.Data.TodayByRemote)
+	}
+	if statsResp.Data.OpenConflictsByRemote["rem1"] != 1 || statsResp.Data.OpenConflictsByRemote["rem2"] != 1 {
+		t.Fatalf("unexpected open_conflicts_by_remote: %+v", statsResp.Data.OpenConflictsByRemote)
+	}
+
+	// POST /api/v1/conflicts/acknowledge-all scoped to rem2
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/conflicts/acknowledge-all", bytes.NewBufferString(`{"remote_id":"rem2"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/conflicts/acknowledge-all failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ackAllResp struct {
+		Data struct {
+			Acknowledged int64 `json:"acknowledged"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ackAllResp)
+	if ackAllResp.Data.Acknowledged != 1 {
+		t.Fatalf("expected acknowledged=1 for rem2, got %d", ackAllResp.Data.Acknowledged)
+	}
+	remainingRem2, _ := srv.store.ListConflicts(ctx, "open", "", 10, "rem2")
+	remainingRem1, _ := srv.store.ListConflicts(ctx, "open", "", 10, "rem1")
+	if len(remainingRem2) != 0 || len(remainingRem1) != 1 {
+		t.Fatalf("unexpected remaining open conflicts after ack-all(rem2): rem1=%d rem2=%d", len(remainingRem1), len(remainingRem2))
 	}
 
 	// DELETE /api/v1/remotes/rem1 without cascade -> 409 REMOTE_IN_USE
@@ -399,5 +423,129 @@ func TestConnectionRedesignPauseResumeRunCascadeAndFilters(t *testing.T) {
 	tasksAfter, _ := srv.store.ListTasks(ctx)
 	if len(tasksAfter) != 1 || tasksAfter[0].ID != "t3" {
 		t.Fatalf("expected only t3 after cascade delete of rem1, got %+v", tasksAfter)
+	}
+}
+
+func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
+	srv, allowed := setupTestServer(t, true)
+	ctx := context.Background()
+	handler := srv.Handler()
+
+	photos := filepath.Join(allowed, "Photos")
+	photos2026 := filepath.Join(photos, "2026")
+	photos2026Jan := filepath.Join(photos2026, "Jan")
+	photos2 := filepath.Join(allowed, "Photos2")
+	docs := filepath.Join(allowed, "Docs")
+	docsWork := filepath.Join(docs, "Work")
+	for _, d := range []string{photos2026Jan, photos2, docsWork} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	// Symlink inside allowed pointing to a subdirectory of Photos.
+	subLink := filepath.Join(allowed, "link-to-photos-2026")
+	if err := os.Symlink(photos2026, subLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	for _, rm := range []store.Remote{
+		{ID: "r1", Name: "Conn 1", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:1"}},
+		{ID: "r2", Name: "Conn 2", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:2"}},
+	} {
+		if err := srv.store.CreateRemote(ctx, srv.cipher, rm); err != nil {
+			t.Fatalf("CreateRemote %s: %v", rm.ID, err)
+		}
+	}
+
+	postTask := func(remoteID, localPath, remotePath string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"remote_id":   remoteID,
+			"local_path":  localPath,
+			"remote_path": remotePath,
+			"mode":        "upload_only",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader(body)))
+		return rec
+	}
+
+	// 1. Create task without name -> 201 and response contains no "name" field.
+	rec := postTask("r1", photos, "/Photos")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST parent task expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"name"`) {
+		t.Fatalf("task response must not contain name field, got %s", rec.Body.String())
+	}
+	var parentResp struct {
+		Data store.SyncTask `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parentResp); err != nil {
+		t.Fatalf("decode parent task: %v", err)
+	}
+
+	// 2. Duplicate local_path (same or different remote) -> 409 LOCAL_PATH_DUPLICATE.
+	for _, rid := range []string{"r1", "r2"} {
+		rec = postTask(rid, photos, "/PhotosDup")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_DUPLICATE"`) {
+			t.Fatalf("POST duplicate (%s) expected 409 LOCAL_PATH_DUPLICATE, got %d: %s", rid, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Nested subdirectory of synced parent (direct, deep, and via symlink) -> 409 LOCAL_PATH_NESTED.
+	for _, nested := range []string{photos2026, photos2026Jan, subLink} {
+		rec = postTask("r2", nested, "/Nested")
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_NESTED"`) {
+			t.Fatalf("POST nested subdir %q expected 409 LOCAL_PATH_NESTED, got %d: %s", nested, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Parent of synced directory -> 409 LOCAL_PATH_NESTED.
+	rec = postTask("r1", allowed, "/Root")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_NESTED"`) {
+		t.Fatalf("POST parent of synced dir expected 409 LOCAL_PATH_NESTED, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Prefix-similar sibling Photos2 and disjoint Docs/Work -> 201 Created.
+	rec = postTask("r1", photos2, "/Photos2")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST Photos2 expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var photos2Resp struct {
+		Data store.SyncTask `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &photos2Resp)
+
+	rec = postTask("r2", docsWork, "/DocsWork")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST Docs/Work expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Updating Photos2 task to conflict with Photos (duplicate), Photos/2026 (subdir), or Docs (parent of Docs/Work) -> 409.
+	for _, tc := range []struct {
+		path string
+		code string
+	}{
+		{photos, "LOCAL_PATH_DUPLICATE"},
+		{photos2026, "LOCAL_PATH_NESTED"},
+		{docs, "LOCAL_PATH_NESTED"},
+	} {
+		updBody, _ := json.Marshal(map[string]any{"local_path": tc.path})
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+photos2Resp.Data.ID, bytes.NewReader(updBody)))
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("PUT %q expected 409 %s, got %d: %s", tc.path, tc.code, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 7. Deleting Photos parent task allows creating Photos/2026 task.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/tasks/"+parentResp.Data.ID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE parent task failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = postTask("r1", photos2026, "/Photos2026")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST Photos/2026 after parent deletion expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

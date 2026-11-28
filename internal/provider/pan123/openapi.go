@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -368,13 +369,13 @@ func (b *openAPIBackend) About(ctx context.Context) (Quota, AccountInfo, error) 
 		free = 0
 	}
 	return Quota{
-			Total: total,
-			Used:  data.SpaceUsed,
-			Free:  free,
-		}, AccountInfo{
-			UID:      data.UID,
-			Nickname: strings.TrimSpace(data.Nickname),
-		}, nil
+		Total: total,
+		Used:  data.SpaceUsed,
+		Free:  free,
+	}, AccountInfo{
+		UID:      data.UID,
+		Nickname: strings.TrimSpace(data.Nickname),
+	}, nil
 }
 
 func (b *openAPIBackend) listDirPage(ctx context.Context, parentID, lastFileID int64) ([]Entry, int64, error) {
@@ -615,9 +616,8 @@ func (b *openAPIBackend) uploadDomains(ctx context.Context) ([]string, error) {
 	}
 	cleaned := make([]string, 0, len(domains))
 	for _, d := range domains {
-		d = strings.TrimRight(strings.TrimSpace(d), "/")
-		if d != "" {
-			cleaned = append(cleaned, d)
+		if normalized, err := validateUploadURL(d); err == nil {
+			cleaned = append(cleaned, normalized)
 		}
 	}
 	if len(cleaned) == 0 {
@@ -628,6 +628,34 @@ func (b *openAPIBackend) uploadDomains(ctx context.Context) ([]string, error) {
 	b.domainsExpireAt = time.Now().Add(10 * time.Minute)
 	b.domainMu.Unlock()
 	return append([]string(nil), cleaned...), nil
+}
+
+func validateUploadURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid upload URL %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" {
+		host := strings.ToLower(u.Hostname())
+		ip := net.ParseIP(host)
+		if scheme != "http" || (host != "localhost" && (ip == nil || !ip.IsLoopback())) {
+			return "", fmt.Errorf("upload URL must use HTTPS: %q", raw)
+		}
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "localhost" {
+		trusted := host == "123pan.com" || strings.HasSuffix(host, ".123pan.com") ||
+			host == "123pan.cn" || strings.HasSuffix(host, ".123pan.cn") ||
+			host == "aliyuncs.com" || strings.HasSuffix(host, ".aliyuncs.com")
+		if !trusted {
+			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+				return "", fmt.Errorf("upload URL host is not trusted: %q", raw)
+			}
+		}
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 type openAPIResumeState struct {
@@ -684,11 +712,22 @@ func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name st
 			len(saved.Servers) > 0 {
 			preuploadID = saved.PreuploadID
 			sliceSize = saved.SliceSize
-			servers = saved.Servers
+			for _, server := range saved.Servers {
+				if normalized, err := validateUploadURL(server); err == nil {
+					servers = append(servers, normalized)
+				} else {
+					servers = nil
+					break
+				}
+			}
+			if len(servers) == 0 {
+				removeResumeJSON(opt.ResumeStatePath)
+				preuploadID = ""
+			}
 			for _, no := range saved.DoneSlices {
 				doneSet[no] = true
 			}
-			resumed = true
+			resumed = preuploadID != "" && len(servers) > 0
 		}
 	}
 
@@ -738,9 +777,10 @@ func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name st
 			}, nil
 		}
 		for _, s := range created.Servers {
-			s = strings.TrimRight(strings.TrimSpace(s), "/")
-			if s != "" {
-				servers = append(servers, s)
+			if normalized, validationErr := validateUploadURL(s); validationErr == nil {
+				servers = append(servers, normalized)
+			} else {
+				return nil, validationErr
 			}
 		}
 		if created.PreuploadID == "" {
@@ -1003,6 +1043,11 @@ func (b *openAPIBackend) uploadSliceWithRetry(
 }
 
 func (b *openAPIBackend) postMultipart(ctx context.Context, fullURL string, fields map[string]string, fileField, fileName string, fileReader io.Reader, out any) error {
+	validatedURL, err := validateUploadURL(fullURL)
+	if err != nil {
+		return err
+	}
+	fullURL = validatedURL
 	tok, err := b.getToken(ctx, false, "")
 	if err != nil {
 		return err

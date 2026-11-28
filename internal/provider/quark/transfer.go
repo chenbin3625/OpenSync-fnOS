@@ -925,6 +925,12 @@ func (c *Client) uploadStreamingLarge(
 		remaining -= int64(n)
 		partNum++
 	}
+	var extra [1]byte
+	if n, readErr := io.ReadFull(r, extra[:]); n > 0 {
+		return nil, errors.New("quark streaming upload source exceeds declared size")
+	} else if readErr != io.EOF {
+		return nil, fmt.Errorf("verify streaming upload length: %w", readErr)
+	}
 
 	if err := c.upCommit(ctx, sess, parts); err != nil {
 		return nil, err
@@ -1330,11 +1336,18 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			return nil, err
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.DownloadURL, nil)
+		downloadURL, sameOrigin, validationErr := c.validateDownloadURL(link.DownloadURL)
+		if validationErr != nil {
+			return nil, validationErr
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("build quark download request: %w", err)
 		}
 		c.applyHeaders(req)
+		if !sameOrigin {
+			req.Header.Del("Cookie")
+		}
 		if offset > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		}

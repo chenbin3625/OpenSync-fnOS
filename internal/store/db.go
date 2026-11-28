@@ -94,10 +94,20 @@ func (s *Store) Stats(ctx context.Context) (DBStats, error) {
 	if fi, err := os.Stat(s.dbPath); err == nil {
 		st.FileSizeBytes = fi.Size()
 	}
-	_ = s.readDB.QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&st.JournalMode)
-	_ = s.readDB.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;").Scan(&st.SchemaVersion)
-	_ = s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM remotes;").Scan(&st.RemotesCount)
-	_ = s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sync_tasks;").Scan(&st.TasksCount)
-	_ = s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM conflicts WHERE status = 'open';").Scan(&st.OpenConflicts)
+	if err := s.readDB.QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&st.JournalMode); err != nil {
+		return DBStats{}, fmt.Errorf("read journal mode: %w", err)
+	}
+	if err := s.readDB.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;").Scan(&st.SchemaVersion); err != nil {
+		return DBStats{}, fmt.Errorf("read schema version: %w", err)
+	}
+	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM remotes;").Scan(&st.RemotesCount); err != nil {
+		return DBStats{}, fmt.Errorf("count remotes: %w", err)
+	}
+	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sync_tasks;").Scan(&st.TasksCount); err != nil {
+		return DBStats{}, fmt.Errorf("count sync tasks: %w", err)
+	}
+	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM conflicts WHERE status = 'open';").Scan(&st.OpenConflicts); err != nil {
+		return DBStats{}, fmt.Errorf("count open conflicts: %w", err)
+	}
 	return st, nil
 }

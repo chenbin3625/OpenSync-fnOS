@@ -124,10 +124,11 @@ type StoreEngineAdapter struct {
 }
 
 var (
-	_ engine.StateStore       = (*StoreEngineAdapter)(nil)
-	_ engine.ActionQueueStore = (*StoreEngineAdapter)(nil)
-	_ engine.LocalTreeLoader  = (*StoreEngineAdapter)(nil)
-	_ engine.BackendOpener    = (*StoreEngineAdapter)(nil)
+	_ engine.StateStore         = (*StoreEngineAdapter)(nil)
+	_ engine.ActionQueueStore   = (*StoreEngineAdapter)(nil)
+	_ engine.LocalTreeLoader    = (*StoreEngineAdapter)(nil)
+	_ engine.ConflictBatchStore = (*StoreEngineAdapter)(nil)
+	_ engine.BackendOpener      = (*StoreEngineAdapter)(nil)
 )
 
 // NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
@@ -177,7 +178,7 @@ func (a *StoreEngineAdapter) ListEnabledTasks(ctx context.Context) ([]engine.Tas
 		}
 		spec, err := a.GetTaskSpec(ctx, t.ID)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("load enabled task %s: %w", t.ID, err)
 		}
 		out = append(out, spec)
 	}
@@ -198,7 +199,11 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		bwUp            = t.BandwidthUpKBps
 		bwDown          = t.BandwidthDownKBps
 	)
-	if rem, rerr := a.store.GetRemote(ctx, a.cipher, t.RemoteID); rerr == nil {
+	rem, rerr := a.store.GetRemote(ctx, a.cipher, t.RemoteID)
+	if rerr != nil {
+		return engine.TaskSpec{}, fmt.Errorf("load remote %s for task %s: %w", t.RemoteID, taskID, rerr)
+	}
+	if rem.ID != "" {
 		cryptEnabled = rem.CryptEnabled
 		remoteRevision = rem.Revision
 		scheduleEnabled = rem.ScheduleEnabled
@@ -212,7 +217,6 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 	}
 	return engine.TaskSpec{
 		ID:                  t.ID,
-		Name:                t.Name,
 		RemoteID:            t.RemoteID,
 		RemoteRevision:      remoteRevision,
 		LocalPath:           t.LocalPath,
@@ -244,10 +248,6 @@ func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, statu
 
 func (a *StoreEngineAdapter) UpdateTaskCursor(ctx context.Context, taskID, cursor string) error {
 	return a.store.UpdateTaskCursor(ctx, taskID, cursor)
-}
-
-func (a *StoreEngineAdapter) UpdateTaskSyncTimes(ctx context.Context, taskID string, lastSyncAt, nextSyncAt int64) error {
-	return a.store.UpdateTaskSyncTimes(ctx, taskID, lastSyncAt, nextSyncAt)
 }
 
 func (a *StoreEngineAdapter) ResetTaskSyncState(ctx context.Context, taskID string) error {
@@ -398,8 +398,8 @@ func (a *StoreEngineAdapter) CreateRun(ctx context.Context, run engine.RunRecord
 	return a.store.CreateSyncRun(ctx, toStoreRun(run))
 }
 
-func (a *StoreEngineAdapter) UpdateRun(ctx context.Context, run engine.RunRecord) error {
-	return a.store.UpdateSyncRun(ctx, toStoreRun(run))
+func (a *StoreEngineAdapter) FinalizeRun(ctx context.Context, run engine.RunRecord, taskStatus, taskError string, nextSyncAt int64) (bool, error) {
+	return a.store.FinalizeSyncRun(ctx, toStoreRun(run), taskStatus, taskError, nextSyncAt)
 }
 
 func (a *StoreEngineAdapter) RecordConflict(ctx context.Context, taskID, runID string, c engine.Conflict) error {
@@ -421,6 +421,32 @@ func (a *StoreEngineAdapter) RecordConflict(ctx context.Context, taskID, runID s
 	return err
 }
 
+func (a *StoreEngineAdapter) RecordConflicts(ctx context.Context, taskID, runID string, conflicts []engine.Conflict) (int, int, error) {
+	if len(conflicts) == 0 {
+		return 0, -1, nil
+	}
+	now := time.Now().Unix()
+	records := make([]store.ConflictRecord, len(conflicts))
+	for i, c := range conflicts {
+		localJSON, _ := json.Marshal(c.LocalMeta)
+		remoteJSON, _ := json.Marshal(c.RemoteMeta)
+		records[i] = store.ConflictRecord{
+			ID:                ulid.Make().String(),
+			TaskID:            taskID,
+			RunID:             runID,
+			RelPath:           c.RelPath,
+			ConflictType:      string(c.ConflictType),
+			ResolutionApplied: c.ResolutionApplied,
+			ConflictCopyPath:  c.ConflictCopyPath,
+			LocalMetaJSON:     string(localJSON),
+			RemoteMetaJSON:    string(remoteJSON),
+			Status:            "open",
+			CreatedAt:         now,
+		}
+	}
+	return a.store.RecordConflicts(ctx, records)
+}
+
 func (a *StoreEngineAdapter) CommitFileBaseline(ctx context.Context, taskID string, upsert *engine.BaselineEntry, deletePath string, log engine.TransferLogEntry) error {
 	var upserts []store.TreeBaselineRow
 	if upsert != nil {
@@ -430,29 +456,26 @@ func (a *StoreEngineAdapter) CommitFileBaseline(ctx context.Context, taskID stri
 	if deletePath != "" {
 		deletes = []string{deletePath}
 	}
-	if len(upserts) > 0 || len(deletes) > 0 {
-		if err := a.store.BatchUpdateBaseline(ctx, taskID, upserts, deletes); err != nil {
-			return fmt.Errorf("commit baseline: %w", err)
-		}
-		if upsert != nil {
-			_, _ = a.store.ResolveOpenSkippedConflicts(ctx, taskID, []string{upsert.RelPath})
-		}
+	storeLog := store.TransferLog{
+		TaskID: log.TaskID, RunID: log.RunID, ActionType: log.ActionType,
+		RelPath: log.RelPath, TargetPath: log.TargetPath, Bytes: log.Bytes,
+		DurationMs: log.DurationMs, Status: log.Status, ErrorMsg: log.ErrorMsg, CreatedAt: log.CreatedAt,
 	}
-	if log.ActionType != "" {
-		if err := a.store.InsertTransferLog(ctx, store.TransferLog{
-			TaskID:     log.TaskID,
-			RunID:      log.RunID,
-			ActionType: log.ActionType,
-			RelPath:    log.RelPath,
-			TargetPath: log.TargetPath,
-			Bytes:      log.Bytes,
-			DurationMs: log.DurationMs,
-			Status:     log.Status,
-			ErrorMsg:   log.ErrorMsg,
-			CreatedAt:  log.CreatedAt,
-		}); err != nil {
-			return fmt.Errorf("insert transfer log: %w", err)
+	if err := a.store.CommitFileBaselineAndLog(ctx, taskID, func() *store.TreeBaselineRow {
+		if len(upserts) == 0 {
+			return nil
 		}
+		return &upserts[0]
+	}(), func() string {
+		if len(deletes) == 0 {
+			return ""
+		}
+		return deletes[0]
+	}(), storeLog); err != nil {
+		return fmt.Errorf("commit baseline and transfer log: %w", err)
+	}
+	if upsert != nil {
+		_, _ = a.store.ResolveOpenSkippedConflicts(ctx, taskID, []string{upsert.RelPath})
 	}
 	return nil
 }

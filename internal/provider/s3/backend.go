@@ -39,9 +39,10 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 	}
 
 	var (
-		entries  []provider.RemoteEntry
-		seenDirs = make(map[string]struct{})
-		token    string
+		entries    []provider.RemoteEntry
+		seenDirs   = make(map[string]struct{})
+		seenTokens = make(map[string]struct{})
+		token      string
 	)
 
 	for {
@@ -52,6 +53,9 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 
 		for _, cp := range page.CommonPrefixes {
 			dirPath := strings.TrimSuffix(strings.TrimPrefix(cp.Prefix, "/"), "/")
+			if dirPath != "" && !provider.ValidRelativePath(dirPath) {
+				return nil, fmt.Errorf("s3: invalid common prefix %q", cp.Prefix)
+			}
 			if dirPath == "" || dirPath == clean {
 				continue
 			}
@@ -74,6 +78,9 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 			}
 			if strings.HasSuffix(objKey, "/") {
 				dirPath := strings.TrimSuffix(objKey, "/")
+				if !provider.ValidRelativePath(dirPath) {
+					return nil, fmt.Errorf("s3: invalid directory key %q", obj.Key)
+				}
 				if dirPath == "" || dirPath == clean {
 					continue
 				}
@@ -89,6 +96,9 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 				})
 				continue
 			}
+			if !provider.ValidRelativePath(objKey) {
+				return nil, fmt.Errorf("s3: invalid object key %q", obj.Key)
+			}
 
 			etag, hashAlgo, hashVal := parseETag(obj.ETag)
 			entries = append(entries, provider.RemoteEntry{
@@ -103,9 +113,16 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 			})
 		}
 
-		if !page.IsTruncated || page.NextContinuationToken == "" {
+		if !page.IsTruncated {
 			break
 		}
+		if page.NextContinuationToken == "" {
+			return nil, errors.New("s3: ListObjectsV2 truncated response missing continuation token")
+		}
+		if _, exists := seenTokens[page.NextContinuationToken]; exists {
+			return nil, errors.New("s3: ListObjectsV2 returned a repeated continuation token")
+		}
+		seenTokens[page.NextContinuationToken] = struct{}{}
 		token = page.NextContinuationToken
 	}
 
@@ -252,7 +269,9 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 		return errors.New("s3: cannot delete bucket root")
 	}
 
-	if err := c.deleteObject(ctx, clean); err != nil && !errors.Is(err, provider.ErrNotFound) {
+	if err := c.deleteObject(ctx, clean); err == nil {
+		return nil
+	} else if !errors.Is(err, provider.ErrNotFound) {
 		return err
 	}
 
@@ -281,6 +300,9 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	}
 	if srcClean == dstClean {
 		return nil
+	}
+	if strings.HasPrefix(dstClean, srcClean+"/") {
+		return fmt.Errorf("s3: cannot move directory %q into its own descendant %q", srcClean, dstClean)
 	}
 
 	// Single file move fast path.

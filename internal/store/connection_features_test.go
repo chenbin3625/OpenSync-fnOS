@@ -132,7 +132,6 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 	// 5. Task max_file_size_mb create, read, list, update.
 	if err := st.CreateTask(ctx, SyncTask{
 		ID:            "task-size",
-		Name:          "Size Limited Task",
 		RemoteID:      "rem-sched",
 		LocalPath:     "/vol1/docs",
 		RemotePath:    "/docs",
@@ -188,9 +187,9 @@ func TestConnectionLevelQueriesAndCascadeDelete(t *testing.T) {
 		}
 	}
 	for _, tk := range []SyncTask{
-		{ID: "tA1", Name: "A1", RemoteID: "remA", LocalPath: "/a1", RemotePath: "/a1", Mode: "bidirectional", Enabled: true},
-		{ID: "tA2", Name: "A2", RemoteID: "remA", LocalPath: "/a2", RemotePath: "/a2", Mode: "upload_only", Enabled: true},
-		{ID: "tB1", Name: "B1", RemoteID: "remB", LocalPath: "/b1", RemotePath: "/b1", Mode: "download_only", Enabled: true},
+		{ID: "tA1", RemoteID: "remA", LocalPath: "/a1", RemotePath: "/a1", Mode: "bidirectional", Enabled: true},
+		{ID: "tA2", RemoteID: "remA", LocalPath: "/a2", RemotePath: "/a2", Mode: "upload_only", Enabled: true},
+		{ID: "tB1", RemoteID: "remB", LocalPath: "/b1", RemotePath: "/b1", Mode: "download_only", Enabled: true},
 	} {
 		if err := st.CreateTask(ctx, tk); err != nil {
 			t.Fatalf("CreateTask %s: %v", tk.ID, err)

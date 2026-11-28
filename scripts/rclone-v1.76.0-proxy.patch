@@ -1,0 +1,48 @@
+--- a/fs/fshttp/http.go
++++ b/fs/fshttp/http.go
+@@ -26,7 +26,6 @@
+ 	"github.com/rclone/rclone/fs/accounting"
+ 	"github.com/rclone/rclone/fs/config/obscure"
+ 	"github.com/rclone/rclone/lib/rest"
+-	"github.com/rclone/rclone/lib/structs"
+ 	"github.com/youmark/pkcs8"
+ 	"golang.org/x/net/publicsuffix"
+ 	"moul.io/http2curl/v2"
+@@ -216,11 +215,12 @@
+ // customize any defaults in the Transport.
+ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *Transport {
+ 	ci := fs.GetConfig(ctx)
+-	// Start with a sensible set of defaults then override.
+-	// This also means we get new stuff when it gets added to go
+-	t := new(http.Transport)
+-	structs.SetDefaults(t, http.DefaultTransport.(*http.Transport))
+-	if ci.HTTPProxy != "" {
++	// Clone synchronizes the default transport's lazy HTTP/2 initialization.
++	t := http.DefaultTransport.(*http.Transport).Clone()
++	switch {
++	case strings.EqualFold(ci.HTTPProxy, "direct"):
++		t.Proxy = nil
++	case ci.HTTPProxy != "":
+ 		proxyURL, err := url.Parse(ci.HTTPProxy)
+ 		if err != nil {
+ 			t.Proxy = func(*http.Request) (*url.URL, error) {
+@@ -229,7 +229,7 @@
+ 		} else {
+ 			t.Proxy = http.ProxyURL(proxyURL)
+ 		}
+-	} else {
++	default:
+ 		t.Proxy = http.ProxyFromEnvironment
+ 	}
+ 	t.MaxIdleConnsPerHost = 2 * (ci.Checkers + ci.Transfers + 1)
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -1320,7 +1320,7 @@
+ 		}
+ 	} else if opt.EnvAuth {
+ 		scopes := driveScopes(opt.Scope)
+-		oAuthClient, err = google.DefaultClient(ctx, scopes...)
++		oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, getClient(ctx, opt)), scopes...)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to create client from environment: %w", err)
+ 		}

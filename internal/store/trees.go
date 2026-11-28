@@ -343,6 +343,14 @@ func appendRemoteTreeUpsertArgs(dst []any, taskID string, scanGen int64, row *Tr
 
 // GetRemote loads a single remote by ID and decrypts its config and crypt config.
 func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string) (Remote, error) {
+	return readRemote(ctx, s.readDB, cipher, id)
+}
+
+type remoteQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readRemote(ctx context.Context, db remoteQuerier, cipher *config.Cipher, id string) (Remote, error) {
 	if cipher == nil {
 		return Remote{}, errors.New("cipher is required")
 	}
@@ -350,7 +358,7 @@ func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string)
 	var cfgEnc, cryptEnc []byte
 	var cryptFlag, schedFlag int
 	var schedGridJSON string
-	err := s.readDB.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc,
 		       rate_limit_qps, polling_interval_sec, bandwidth_up_kbps, bandwidth_down_kbps,
 		       schedule_enabled, schedule_grid_json,
@@ -370,8 +378,13 @@ func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string)
 	}
 	r.CryptEnabled = cryptFlag == 1
 	r.ScheduleEnabled = schedFlag == 1
-	if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr == nil {
+	if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr != nil {
+		return Remote{}, fmt.Errorf("decode remote %s schedule grid: %w", r.ID, gerr)
+	} else {
 		r.ScheduleGrid = grid
+	}
+	if r.ScheduleEnabled && r.ScheduleGrid == nil {
+		return Remote{}, fmt.Errorf("remote %s has enabled schedule without a valid grid", r.ID)
 	}
 	if len(cfgEnc) > 0 {
 		plain, err := cipher.Decrypt(cfgEnc)
@@ -397,8 +410,38 @@ func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string)
 // UpdateRemote re-encrypts config & crypt_config, updates remote fields and updated_at.
 // Returns ErrNotFound if no matching remote exists.
 func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remote) error {
+	_, err := s.EditRemote(ctx, cipher, r.ID, func(current *Remote) error {
+		if current.Revision != r.Revision {
+			return ErrConflict
+		}
+		*current = r
+		return nil
+	})
+	return err
+}
+
+// EditRemote applies a partial update to the current connection inside the write transaction.
+func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string, edit func(*Remote) error) (Remote, error) {
 	if cipher == nil {
-		return errors.New("cipher is required")
+		return Remote{}, errors.New("cipher is required")
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return Remote{}, err
+	}
+	defer tx.Rollback()
+	previous, err := readRemote(ctx, tx, cipher, id)
+	if err != nil {
+		return Remote{}, err
+	}
+	r := previous
+	r.Config = maps.Clone(previous.Config)
+	r.CryptConfig = maps.Clone(previous.CryptConfig)
+	if err := edit(&r); err != nil {
+		return Remote{}, err
+	}
+	if r.Status == "" {
+		r.Status = previous.Status
 	}
 	if r.PollingIntervalSec <= 0 {
 		r.PollingIntervalSec = 120
@@ -411,59 +454,31 @@ func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 	}
 	schedGridJSON, err := encodeScheduleGrid(r.ScheduleGrid)
 	if err != nil {
-		return err
+		return Remote{}, err
 	}
 	cfgBytes, err := json.Marshal(r.Config)
 	if err != nil {
-		return fmt.Errorf("marshal remote config: %w", err)
+		return Remote{}, fmt.Errorf("marshal remote config: %w", err)
 	}
 	cfgEnc, err := cipher.Encrypt(cfgBytes)
 	if err != nil {
-		return fmt.Errorf("encrypt remote config: %w", err)
+		return Remote{}, fmt.Errorf("encrypt remote config: %w", err)
 	}
 
 	var cryptEnc []byte
 	if r.CryptEnabled && len(r.CryptConfig) > 0 {
 		cb, err := json.Marshal(r.CryptConfig)
 		if err != nil {
-			return fmt.Errorf("marshal crypt config: %w", err)
+			return Remote{}, fmt.Errorf("marshal crypt config: %w", err)
 		}
 		cryptEnc, err = cipher.Encrypt(cb)
 		if err != nil {
-			return fmt.Errorf("encrypt crypt config: %w", err)
+			return Remote{}, fmt.Errorf("encrypt crypt config: %w", err)
 		}
 	}
 
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var prevDriver string
-	var prevEnc, prevCryptEnc []byte
-	var prevCryptFlag int
-	var revision int64
-	err = tx.QueryRowContext(ctx, `SELECT driver, config_enc, crypt_enabled, crypt_config_enc, config_revision FROM remotes WHERE id = ?`, r.ID).
-		Scan(&prevDriver, &prevEnc, &prevCryptFlag, &prevCryptEnc, &revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if revision != r.Revision {
-		return ErrConflict
-	}
-	prevConfig, err := decodeRemoteConfig(cipher, prevEnc)
-	if err != nil {
-		return err
-	}
-	prevCrypt, err := decodeRemoteConfig(cipher, prevCryptEnc)
-	if err != nil {
-		return err
-	}
-	changed := prevDriver != r.Driver || !maps.Equal(prevConfig, r.Config) || (prevCryptFlag == 1) != r.CryptEnabled ||
-		(r.CryptEnabled && !maps.Equal(prevCrypt, r.CryptConfig))
+	changed := previous.Driver != r.Driver || !maps.Equal(previous.Config, r.Config) || previous.CryptEnabled != r.CryptEnabled ||
+		(r.CryptEnabled && !maps.Equal(previous.CryptConfig, r.CryptConfig))
 	now := time.Now().Unix()
 	_, err = tx.ExecContext(ctx, `
 		UPDATE remotes
@@ -479,7 +494,7 @@ func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 		    bandwidth_down_kbps = ?,
 		    schedule_enabled = ?,
 		    schedule_grid_json = ?,
-		    status = CASE WHEN ? = '' THEN status ELSE ? END,
+		    status = ?,
 		    last_error = ?,
 		    config_revision = config_revision + ?,
 		    updated_at = ?
@@ -487,28 +502,33 @@ func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 	`, r.Name, r.Driver, cfgEnc, r.ProxyURL, boolToInt(r.CryptEnabled), cryptEnc,
 		r.RateLimitQPS, r.PollingIntervalSec, r.BandwidthUpKBps, r.BandwidthDownKBps,
 		boolToInt(r.ScheduleEnabled), schedGridJSON,
-		r.Status, r.Status, r.LastError, boolToInt(changed), now, r.ID)
+		r.Status, r.LastError, boolToInt(changed), now, id)
 	if err != nil {
-		return fmt.Errorf("update remote %s: %w", r.ID, err)
+		return Remote{}, fmt.Errorf("update remote %s: %w", id, err)
 	}
 	if changed {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0, local_scan_gen = 0, remote_scan_gen = 0,
 				status = CASE WHEN status = 'auth_expired' THEN 'idle' ELSE status END,
 				last_error = CASE WHEN status = 'auth_expired' THEN '' ELSE last_error END
-			WHERE remote_id = ?`, r.ID); err != nil {
-			return err
+			WHERE remote_id = ?`, id); err != nil {
+			return Remote{}, err
 		}
 		for _, table := range []string{"tree_local", "tree_remote", "tree_baseline"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, r.ID); err != nil {
-				return err
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
+				return Remote{}, err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status = 'open' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, r.ID); err != nil {
-			return err
+		if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status = 'open' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
+			return Remote{}, err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return Remote{}, err
+	}
+	r.Revision = previous.Revision + int64(boolToInt(changed))
+	r.UpdatedAt = now
+	return r, nil
 }
 
 // UpdateRemoteConfig applies a credential rotation only to the exact configuration that produced it.
@@ -603,6 +623,29 @@ func (s *Store) UpdateRemoteStatus(ctx context.Context, id, status, lastError st
 	return nil
 }
 
+// UpdateRemoteStatusIfCurrent records health only while the configuration used by the operation is current.
+// inheritedProxy is nil for a connection with its own proxy setting.
+func (s *Store) UpdateRemoteStatusIfCurrent(ctx context.Context, remote Remote, inheritedProxy *string, status, lastError string) error {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE remotes SET status = ?, last_error = ?, updated_at = ?
+		WHERE id = ? AND config_revision = ? AND proxy_url = ?
+		  AND (? IS NULL OR COALESCE((
+			SELECT json_extract(value_json, '$.proxy_url') FROM app_settings WHERE key = ?
+		  ), '') = ?);
+	`, status, lastError, time.Now().Unix(), remote.ID, remote.Revision, remote.ProxyURL, inheritedProxy, appSettingsKey, inheritedProxy)
+	if err != nil {
+		return fmt.Errorf("update current remote %s status: %w", remote.ID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
 // GetTask loads a single sync task by ID.
 func (s *Store) GetTask(ctx context.Context, id string) (SyncTask, error) {
 	rt, err := s.GetTaskRuntime(ctx, id)
@@ -618,7 +661,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	var rulesRaw string
 	var watchFlag, enabledFlag int
 	err := s.readDB.QueryRowContext(ctx, `
-		SELECT id, name, remote_id, local_path, remote_path, mode,
+		SELECT id, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
@@ -627,7 +670,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		       last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks WHERE id = ?;
 	`, id).Scan(
-		&rt.Task.ID, &rt.Task.Name, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Mode,
+		&rt.Task.ID, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Mode,
 		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &watchFlag,
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MaxFileSizeMB, &rt.Task.MassDeleteThreshold,
@@ -950,38 +993,12 @@ func (s *Store) batchUpdateBaselineTx(ctx context.Context, taskID string, upsert
 	return nil
 }
 
-// BatchUpdateBaseline applies baseline deletes and upserts for taskID.
-// Batches up to 5,000 operations execute in a single atomic transaction; larger batches
-// are chunked into 5,000-row transactions so concurrent readers and WAL size remain bounded.
+// BatchUpdateBaseline applies baseline deletes and upserts for taskID atomically.
 func (s *Store) BatchUpdateBaseline(ctx context.Context, taskID string, upserts []TreeBaselineRow, deletes []string) error {
 	if len(upserts) == 0 && len(deletes) == 0 {
 		return nil
 	}
-	now := time.Now().Unix()
-
-	if len(upserts)+len(deletes) <= treeWriteChunkSize {
-		return s.batchUpdateBaselineTx(ctx, taskID, upserts, deletes, now)
-	}
-
-	for start := 0; start < len(deletes); start += treeWriteChunkSize {
-		end := start + treeWriteChunkSize
-		if end > len(deletes) {
-			end = len(deletes)
-		}
-		if err := s.batchUpdateBaselineTx(ctx, taskID, nil, deletes[start:end], now); err != nil {
-			return err
-		}
-	}
-	for start := 0; start < len(upserts); start += treeWriteChunkSize {
-		end := start + treeWriteChunkSize
-		if end > len(upserts) {
-			end = len(upserts)
-		}
-		if err := s.batchUpdateBaselineTx(ctx, taskID, upserts[start:end], nil, now); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.batchUpdateBaselineTx(ctx, taskID, upserts, deletes, time.Now().Unix())
 }
 
 // LoadLocalTree loads all local tree entries for taskID keyed by rel_path.

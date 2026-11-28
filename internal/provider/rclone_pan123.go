@@ -79,24 +79,6 @@ func GetPan123Opener() Pan123Opener {
 	return fn
 }
 
-type pan123OpenerCtxKey struct{}
-
-func withPan123Opener(ctx context.Context, opener Pan123Opener) context.Context {
-	if opener == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, pan123OpenerCtxKey{}, opener)
-}
-
-func resolvePan123Opener(ctx context.Context) Pan123Opener {
-	if ctx != nil {
-		if fn, ok := ctx.Value(pan123OpenerCtxKey{}).(Pan123Opener); ok && fn != nil {
-			return fn
-		}
-	}
-	return GetPan123Opener()
-}
-
 func init() {
 	fs.Register(&fs.RegInfo{
 		Name:        "pan123",
@@ -239,7 +221,10 @@ var (
 )
 
 func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := resolvePan123Opener(ctx)
+	opener := globalStorageRouter.openersFor(name).pan123
+	if opener == nil {
+		opener = GetPan123Opener()
+	}
 	if opener == nil {
 		return nil, errors.New("pan123 backend opener is not registered: call provider.RegisterPan123Opener first")
 	}

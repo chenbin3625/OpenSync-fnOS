@@ -21,6 +21,7 @@ import (
 	"github.com/oklog/ulid/v2"
 
 	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
+	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
 	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
 )
@@ -422,137 +423,150 @@ func renderGDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string) {
 </html>`, html.EscapeString(tokenJSON), string(tokenJS))
 }
 
-// resolveConflictFiles executes real local and remote filesystem actions for conflict resolution.
-// Supported actions: delete_copy, keep_remote, keep_local.
-func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecord, action string) error {
+// resolveConflictFiles reports whether the restored directory needs a follow-up scan.
+func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecord, action string) (bool, error) {
 	task, err := s.store.GetTask(ctx, c.TaskID)
 	if err != nil {
-		return fmt.Errorf("load task %s: %w", c.TaskID, err)
+		return false, fmt.Errorf("load task %s: %w", c.TaskID, err)
 	}
 	current, err := s.store.GetConflict(ctx, c.ID)
 	if err != nil {
-		return fmt.Errorf("reload conflict %s: %w", c.ID, err)
+		return false, fmt.Errorf("reload conflict %s: %w", c.ID, err)
 	}
-	if current.Status != "open" {
-		return fmt.Errorf("此冲突记录已关闭或已失效: %w", errInvalidConflictPath)
+	if current.TaskID != c.TaskID || current.Status != "resolving" {
+		return false, fmt.Errorf("此冲突记录已关闭或已失效: %w", errInvalidConflictPath)
 	}
 
 	validRoot, err := s.fnosMgr.ValidatePath(task.LocalPath)
 	if err != nil {
-		return fmt.Errorf("validate task local path: %w", err)
+		return false, fmt.Errorf("validate task local path: %w", err)
 	}
 	localRoot, err := os.OpenRoot(validRoot)
 	if err != nil {
-		return fmt.Errorf("open task local root: %w", err)
+		return false, fmt.Errorf("open task local root: %w", err)
 	}
 	defer localRoot.Close()
-
-	relClean, relAbs, err := resolveSafePathWithinRoot(validRoot, c.RelPath)
-	if err != nil {
-		return fmt.Errorf("rel_path %q: %w", c.RelPath, err)
+	revalidatedRoot, err := s.fnosMgr.ValidatePath(validRoot)
+	if err != nil || filepath.Clean(revalidatedRoot) != filepath.Clean(validRoot) {
+		if err == nil {
+			err = fnos.ErrPathNotAuthorized
+		}
+		return false, fmt.Errorf("revalidate task local root: %w", err)
 	}
-	copyClean, copyAbs, err := resolveSafePathWithinRoot(validRoot, c.ConflictCopyPath)
+
+	relClean, _, err := resolveSafePathWithinRoot(validRoot, current.RelPath)
 	if err != nil {
-		return fmt.Errorf("conflict_copy_path %q: %w", c.ConflictCopyPath, err)
+		return false, fmt.Errorf("rel_path %q: %w", current.RelPath, err)
+	}
+	copyClean, _, err := resolveSafePathWithinRoot(validRoot, current.ConflictCopyPath)
+	if err != nil {
+		return false, fmt.Errorf("conflict_copy_path %q: %w", current.ConflictCopyPath, err)
 	}
 
 	opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	commitBaseline := func(upserts []store.TreeBaselineRow, deletes []string) error {
+		commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelCommit()
+		return s.store.BatchUpdateBaseline(commitCtx, task.ID, upserts, deletes)
+	}
 
 	switch action {
 	case "delete_copy", "keep_remote":
 		if copyClean == "" {
-			return nil
+			return false, nil
 		}
 		rem, err := s.store.GetRemote(opCtx, s.cipher, task.RemoteID)
 		if err != nil {
-			return fmt.Errorf("load remote %s: %w", task.RemoteID, err)
+			return false, fmt.Errorf("load remote %s: %w", task.RemoteID, err)
 		}
 		backend, err := s.openRemoteBackend(opCtx, rem, task.RemotePath)
 		if err != nil {
-			return fmt.Errorf("open remote backend: %w", err)
+			return false, fmt.Errorf("open remote backend: %w", err)
 		}
 		defer backend.Close()
 
 		if err := backend.Delete(opCtx, copyClean); err != nil && !errors.Is(err, provider.ErrNotFound) {
-			return fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
+			return false, fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
 		}
 		if err := localRoot.RemoveAll(filepath.FromSlash(copyClean)); err != nil {
-			return fmt.Errorf("remove local conflict copy %q: %w", copyClean, err)
+			return false, fmt.Errorf("remove local conflict copy %q: %w", copyClean, err)
 		}
-		if err := s.store.BatchUpdateBaseline(ctx, task.ID, nil, []string{copyClean}); err != nil {
-			return fmt.Errorf("update baseline after deleting conflict copy: %w", err)
+		if err := commitBaseline(nil, []string{copyClean}); err != nil {
+			return false, fmt.Errorf("update baseline after deleting conflict copy: %w", err)
 		}
-		return nil
+		return false, nil
 
 	case "keep_local":
 		if relClean == "" {
-			return fmt.Errorf("rel_path is empty: %w", errInvalidConflictPath)
+			return false, fmt.Errorf("rel_path is empty: %w", errInvalidConflictPath)
+		}
+		if err := opCtx.Err(); err != nil {
+			return false, err
 		}
 
 		// 1. If local conflict copy exists, atomically replace local rel_path with it.
 		if copyClean != "" {
-			if _, statErr := os.Lstat(copyAbs); statErr == nil {
-				if err := replacePathAtomically(copyAbs, relAbs); err != nil {
-					return fmt.Errorf("restore local conflict copy %q -> %q: %w", copyClean, relClean, err)
+			if _, statErr := localRoot.Lstat(filepath.FromSlash(copyClean)); statErr == nil {
+				if err := replacePathAtomically(localRoot, copyClean, relClean); err != nil {
+					return false, fmt.Errorf("restore local conflict copy %q -> %q: %w", copyClean, relClean, err)
 				}
 			} else if !errors.Is(statErr, os.ErrNotExist) {
-				return fmt.Errorf("stat local conflict copy %q: %w", copyClean, statErr)
+				return false, fmt.Errorf("stat local conflict copy %q: %w", copyClean, statErr)
 			}
 		}
 
 		// 2. Open remote backend and delete remote conflict copy (ignoring ErrNotFound).
 		rem, err := s.store.GetRemote(opCtx, s.cipher, task.RemoteID)
 		if err != nil {
-			return fmt.Errorf("load remote %s: %w", task.RemoteID, err)
+			return false, fmt.Errorf("load remote %s: %w", task.RemoteID, err)
 		}
 		backend, err := s.openRemoteBackend(opCtx, rem, task.RemotePath)
 		if err != nil {
-			return fmt.Errorf("open remote backend: %w", err)
+			return false, fmt.Errorf("open remote backend: %w", err)
 		}
 		defer backend.Close()
 
 		var baselineDeletes []string
 		if copyClean != "" {
 			if err := backend.Delete(opCtx, copyClean); err != nil && !errors.Is(err, provider.ErrNotFound) {
-				return fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
+				return false, fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
 			}
 			baselineDeletes = append(baselineDeletes, copyClean)
 		}
 
 		// 3. Upload restored local rel_path to remote and update tree_baseline cleanly.
-		fi, err := os.Lstat(relAbs)
+		fi, err := localRoot.Lstat(filepath.FromSlash(relClean))
 		if err != nil {
-			return fmt.Errorf("stat restored local path %q: %w", relClean, err)
+			return false, fmt.Errorf("stat restored local path %q: %w", relClean, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("restored local path %q is a symlink: %w", relClean, errInvalidConflictPath)
+			return false, fmt.Errorf("restored local path %q is a symlink: %w", relClean, errInvalidConflictPath)
 		}
 
 		if fi.IsDir() {
 			if _, err := backend.Mkdir(opCtx, relClean); err != nil {
-				return fmt.Errorf("mkdir remote %q: %w", relClean, err)
+				return false, fmt.Errorf("mkdir remote %q: %w", relClean, err)
 			}
 			if len(baselineDeletes) > 0 {
-				_ = s.store.BatchUpdateBaseline(ctx, task.ID, nil, baselineDeletes)
+				if err := commitBaseline(nil, baselineDeletes); err != nil {
+					return false, fmt.Errorf("commit baseline after keep_local directory: %w", err)
+				}
 			}
-			if s.scheduler != nil {
-				_ = s.scheduler.RunNow(context.Background(), task.ID, engine.TriggerManual)
-			}
-			return nil
+			return true, nil
 		}
 
-		baseRow, err := uploadLocalConflictWinner(opCtx, backend, rem.CryptEnabled, task.ID, relClean, relAbs, fi)
+		baseRow, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, relClean, fi)
 		if err != nil {
-			return fmt.Errorf("upload restored local %q: %w", relClean, err)
+			return false, fmt.Errorf("upload restored local %q: %w", relClean, err)
 		}
-		if err := s.store.BatchUpdateBaseline(ctx, task.ID, []store.TreeBaselineRow{baseRow}, baselineDeletes); err != nil {
-			return fmt.Errorf("commit baseline after keep_local: %w", err)
+		if err := commitBaseline([]store.TreeBaselineRow{baseRow}, baselineDeletes); err != nil {
+			return false, fmt.Errorf("commit baseline after keep_local: %w", err)
 		}
-		return nil
+		return false, nil
 
 	default:
-		return fmt.Errorf("unsupported conflict resolution action: %s", action)
+		return false, fmt.Errorf("unsupported conflict resolution action: %s", action)
 	}
 }
 
@@ -594,46 +608,48 @@ func resolveSafePathWithinRoot(validRoot, rawRel string) (string, string, error)
 	return cleanRel, absPath, nil
 }
 
-func replacePathAtomically(src, dst string) error {
-	srcInfo, err := os.Lstat(src)
+func replacePathAtomically(root *os.Root, src, dst string) error {
+	srcName := filepath.FromSlash(src)
+	dstName := filepath.FromSlash(dst)
+	srcInfo, err := root.Lstat(srcName)
 	if err != nil {
 		return err
 	}
 	if srcInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("refuse to replace using symlink: %w", errInvalidConflictPath)
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(dstName), 0o755); err != nil {
 		return err
 	}
-	if dstInfo, dstErr := os.Lstat(dst); dstErr == nil {
+	if dstInfo, dstErr := root.Lstat(dstName); dstErr == nil {
 		if dstInfo.IsDir() {
-			if err := os.RemoveAll(dst); err != nil {
+			if err := root.RemoveAll(dstName); err != nil {
 				return err
 			}
 		}
 	}
-	if err := os.Rename(src, dst); err == nil {
+	if err := root.Rename(srcName, dstName); err == nil {
 		return nil
 	} else if srcInfo.IsDir() {
 		return err
 	}
 
 	// Cross-device fallback: atomic copy to temp file in dst directory + rename + remove src.
-	in, err := os.Open(src)
+	in, err := root.Open(srcName)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	tmpPath := filepath.Join(filepath.Dir(dst), engine.TempPrefix+ulid.Make().String())
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, srcInfo.Mode().Perm())
+	tmpName := filepath.Join(filepath.Dir(dstName), engine.TempPrefix+ulid.Make().String())
+	out, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, srcInfo.Mode().Perm())
 	if err != nil {
 		return err
 	}
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
 
@@ -644,22 +660,23 @@ func replacePathAtomically(src, dst string) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	_ = os.Chtimes(tmpPath, srcInfo.ModTime(), srcInfo.ModTime())
-	if err := os.Rename(tmpPath, dst); err != nil {
+	_ = root.Chtimes(tmpName, srcInfo.ModTime(), srcInfo.ModTime())
+	if err := root.Rename(tmpName, dstName); err != nil {
 		return err
 	}
 	cleanupTmp = false
-	return os.Remove(src)
+	return root.Remove(srcName)
 }
 
 func uploadLocalConflictWinner(
 	ctx context.Context,
+	root *os.Root,
 	backend provider.Backend,
 	cryptEnabled bool,
-	taskID, relPath, absPath string,
+	taskID, relPath string,
 	fi os.FileInfo,
 ) (store.TreeBaselineRow, error) {
-	f, err := os.Open(absPath)
+	f, err := root.Open(filepath.FromSlash(relPath))
 	if err != nil {
 		return store.TreeBaselineRow{}, err
 	}

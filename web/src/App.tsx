@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Avatar,
   Badge,
   Button,
   Card,
   Dropdown,
+  Layout,
+  List,
   Popconfirm,
+  SideSheet,
   Space,
-  Spin,
   TabPane,
   Tabs,
   Tag,
@@ -17,10 +20,12 @@ import {
 import {
   IconAlertTriangle,
   IconChevronDown,
+  IconClose,
   IconCloud,
   IconHistory,
   IconKey,
   IconLock,
+  IconMenu,
   IconMoon,
   IconPause,
   IconPlay,
@@ -37,17 +42,19 @@ import {
   type RemoteItem,
   type SyncTaskItem,
 } from './lib/api';
-import {
-  formatDriverStatusText,
-  getRemoteAccountSummary,
-} from './lib/cloudsync';
-import { DRIVER_META, type DriverKey } from './lib/format';
+import type { DriverKey } from './lib/format';
 import { isInFnOSIframe, openFnOSAppSettings } from './lib/fnosSdk';
 import { notify } from './lib/notify';
+import { useViewport } from './lib/useViewport';
 import { useWSStore } from './lib/ws';
 import ActivityPopover from './components/ActivityPopover';
 import ProviderIcon from './components/ProviderIcon';
 import ScheduleGrid7x24 from './components/ScheduleGrid7x24';
+import {
+  AppShellSkeleton,
+  getBadgeTypeForStatus,
+  type StatusTone,
+} from './components/SemiFeedback';
 import CryptGuideModal from './components/modals/CryptGuideModal';
 import ConflictDiffModal from './components/modals/ConflictDiffModal';
 import GlobalHistoryModal from './components/modals/GlobalHistoryModal';
@@ -71,7 +78,7 @@ type ConnectionTabKey = 'overview' | 'tasks' | 'schedule' | 'settings' | 'histor
 type GlobalHistoryTabKey = 'logs' | 'conflicts' | 'runs';
 
 interface RemoteHealthSummary {
-  dotClass: 'normal' | 'syncing' | 'warn' | 'error' | 'paused';
+  tone: StatusTone;
   label: string;
   hasActiveRun: boolean;
   allPaused: boolean;
@@ -93,20 +100,20 @@ function summarizeRemoteHealth(
     remoteTasks.every((t) => !t.enabled || t.status === 'paused');
 
   if (remote.status === 'auth_expired') {
-    return { dotClass: 'error', label: '凭据已过期', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'error', label: '凭据已过期', hasActiveRun, allPaused, hasCircuitOpen };
   }
   if (remote.status === 'error') {
-    return { dotClass: 'error', label: '连接异常', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'error', label: '连接异常', hasActiveRun, allPaused, hasCircuitOpen };
   }
   if (hasCircuitOpen) {
-    return { dotClass: 'warn', label: '熔断待确认', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'warn', label: '熔断待确认', hasActiveRun, allPaused, hasCircuitOpen };
   }
   if (hasActiveRun) {
-    return { dotClass: 'syncing', label: '正在同步', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'syncing', label: '正在同步', hasActiveRun, allPaused, hasCircuitOpen };
   }
   if (conflictCount > 0) {
     return {
-      dotClass: 'warn',
+      tone: 'warn',
       label: `${conflictCount} 项冲突`,
       hasActiveRun,
       allPaused,
@@ -114,20 +121,22 @@ function summarizeRemoteHealth(
     };
   }
   if (remoteTasks.length === 0) {
-    return { dotClass: 'paused', label: '暂无任务', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'paused', label: '暂无任务', hasActiveRun, allPaused, hasCircuitOpen };
   }
   if (allPaused) {
-    return { dotClass: 'paused', label: '已暂停', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'paused', label: '已暂停', hasActiveRun, allPaused, hasCircuitOpen };
   }
-  return { dotClass: 'normal', label: '已同步', hasActiveRun, allPaused, hasCircuitOpen };
+  return { tone: 'normal', label: '已同步', hasActiveRun, allPaused, hasCircuitOpen };
 }
 
 export default function App() {
   const queryClient = useQueryClient();
+  const { isMobile, isCompact } = useViewport();
 
   const [darkMode, setDarkMode] = useState<boolean>(
     () => document.body.getAttribute('theme-mode') === 'dark',
   );
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [selectedRemoteId, setSelectedRemoteId] = useState<string | null>(() => {
     try {
       return window.sessionStorage.getItem(SELECTED_REMOTE_KEY);
@@ -136,6 +145,7 @@ export default function App() {
     }
   });
   const [activeTab, setActiveTab] = useState<ConnectionTabKey>('overview');
+  const [historySubView, setHistorySubView] = useState<GlobalHistoryTabKey>('logs');
 
   // Modals state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -159,11 +169,13 @@ export default function App() {
   const speedHistory = useWSStore((s) => s.speedHistory);
   const lastAlert = useWSStore((s) => s.lastAlert);
   const taskStateRevision = useWSStore((s) => s.taskStateRevision);
+  const conflictRevision = useWSStore((s) => s.conflictRevision);
   const clearAlert = useWSStore((s) => s.clearAlert);
 
   const hasConnectedOnceRef = useRef(false);
   const prevWsStatusRef = useRef(wsStatus);
   const warnedNoRootsRef = useRef(false);
+  const conflictRefreshTimerRef = useRef<number | null>(null);
 
   // Core queries
   const {
@@ -176,13 +188,17 @@ export default function App() {
     refetchInterval: 15_000,
   });
 
-  const { data: tasks = [] } = useQuery({
+  const {
+    data: tasks = [],
+    isLoading: tasksLoading,
+    isFetching: tasksFetching,
+  } = useQuery({
     queryKey: ['tasks'],
     queryFn: api.listTasks,
     refetchInterval: 10_000,
   });
 
-  const { data: stats = null } = useQuery({
+  const { data: stats = null, isLoading: statsLoading } = useQuery({
     queryKey: ['system-stats'],
     queryFn: api.getSystemStats,
     refetchInterval: 8_000,
@@ -192,12 +208,6 @@ export default function App() {
     queryKey: ['system-info'],
     queryFn: api.getSystemInfo,
     refetchInterval: 30_000,
-  });
-
-  const { data: settings } = useQuery({
-    queryKey: ['app-settings'],
-    queryFn: api.getSettings,
-    staleTime: 30_000,
   });
 
   const { data: openConflicts = [] } = useQuery({
@@ -225,10 +235,27 @@ export default function App() {
     setWizardOpen(true);
   }, []);
 
+  const handleSwitchTab = useCallback(
+    (tab: ConnectionTabKey, subView?: GlobalHistoryTabKey) => {
+      if (tab === 'history' && subView) {
+        setHistorySubView(subView);
+      }
+      setActiveTab(tab);
+    },
+    [],
+  );
+
   // Connect WebSocket once on mount
   useEffect(() => {
     useWSStore.getState().connect();
   }, []);
+
+  // Close mobile navigation drawer when switching back to desktop layout
+  useEffect(() => {
+    if (!isMobile && mobileDrawerOpen) {
+      setMobileDrawerOpen(false);
+    }
+  }, [isMobile, mobileDrawerOpen]);
 
   // Refresh task/remote state on live WS task.state frames
   useEffect(() => {
@@ -280,27 +307,34 @@ export default function App() {
     }
   }, [wsStatus]);
 
-  // Global Toast notifications for live WebSocket alerts
+  // Silently refresh conflict counters/lists when live conflict events arrive (no foreground toast spam)
+  useEffect(() => {
+    if (conflictRevision === 0) return;
+    if (conflictRefreshTimerRef.current !== null) return;
+    conflictRefreshTimerRef.current = window.setTimeout(() => {
+      conflictRefreshTimerRef.current = null;
+      void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+      void queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
+      void queryClient.invalidateQueries({ queryKey: ['system-info'] });
+      void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
+    }, 800);
+  }, [conflictRevision, queryClient]);
+
+  useEffect(() => {
+    return () => {
+      if (conflictRefreshTimerRef.current !== null) {
+        window.clearTimeout(conflictRefreshTimerRef.current);
+        conflictRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Global Toast notifications for live WebSocket critical alerts (auth/circuit errors only)
   useEffect(() => {
     if (!lastAlert) return;
 
     const alert = lastAlert;
     clearAlert();
-
-    if (alert.type === 'conflict.new') {
-      void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
-      void queryClient.invalidateQueries({ queryKey: ['system-info'] });
-      notify.warning(
-        <span>
-          {alert.message}{' '}
-          <Text link size="small" onClick={() => openGlobalHistory('conflicts')}>
-            查看冲突
-          </Text>
-        </span>,
-        { duration: 5 },
-      );
-      return;
-    }
 
     if (alert.type === 'remote.alert') {
       void queryClient.invalidateQueries({ queryKey: ['remotes'] });
@@ -312,13 +346,13 @@ export default function App() {
             前往检查
           </Text>
         </span>,
-        { duration: 6 },
+        { id: alert.key, duration: 6 },
       );
       return;
     }
 
-    notify.error(alert.message, { duration: 5 });
-  }, [lastAlert, clearAlert, openGlobalHistory, queryClient]);
+    notify.error(alert.message, { id: alert.key, duration: 5 });
+  }, [lastAlert, clearAlert, queryClient]);
 
   // One-time Toast reminder when no shared folders are authorized in fnOS
   useEffect(() => {
@@ -397,6 +431,14 @@ export default function App() {
 
   const conflictCountByRemote = useMemo(() => {
     const counts = new Map<string, number>();
+    if (stats?.open_conflicts_by_remote) {
+      for (const [rid, count] of Object.entries(stats.open_conflicts_by_remote)) {
+        if (count > 0) {
+          counts.set(rid, count);
+        }
+      }
+      return counts;
+    }
     for (const c of openConflicts) {
       if (c.status !== 'open') continue;
       const rid = taskRemoteMap.get(c.task_id);
@@ -405,7 +447,7 @@ export default function App() {
       }
     }
     return counts;
-  }, [openConflicts, taskRemoteMap]);
+  }, [stats?.open_conflicts_by_remote, openConflicts, taskRemoteMap]);
 
   const totalOpenConflicts = useMemo(() => {
     const fromList = openConflicts.filter((c) => c.status === 'open').length;
@@ -445,7 +487,15 @@ export default function App() {
     );
   }, [selectedRemote, selectedTasks, activeTaskIds, selectedConflictCount]);
 
-  const enableBetaBidiSync = Boolean(settings?.enable_beta_bidi_sync);
+  const otherRemoteHasAlert = useMemo(() => {
+    return remotes.some((remote) => {
+      if (remote.id === selectedRemote?.id) return false;
+      const rTasks = tasksByRemote.get(remote.id) ?? [];
+      const rConflicts = conflictCountByRemote.get(remote.id) ?? 0;
+      const health = summarizeRemoteHealth(remote, rTasks, activeTaskIds, rConflicts);
+      return health.tone === 'error' || health.tone === 'warn';
+    });
+  }, [remotes, selectedRemote?.id, tasksByRemote, conflictCountByRemote, activeTaskIds]);
 
   // Connection-level actions
   const handleUnlinkSelected = async () => {
@@ -534,49 +584,331 @@ export default function App() {
     }
   };
 
-  const wsMeta = useMemo(() => {
-    if (wsStatus === 'connected') {
-      return { dotClass: 'cs-status-dot-ok', label: '在线', tip: '实时推送已连接' };
-    }
-    if (wsStatus === 'connecting') {
-      return { dotClass: 'cs-status-dot-warn', label: '连接中', tip: '正在连接实时事件通道…' };
-    }
-    return { dotClass: 'cs-status-dot-error', label: '已断开', tip: '实时推送已断开，正在重连' };
-  }, [wsStatus]);
+  const renderSidebarContent = (inDrawer: boolean) => (
+    <>
+      <div className="cs-sidebar-head">
+        <Space spacing={6}>
+          <Text strong>
+            云端连接
+          </Text>
+          <Tag size="small" color="grey" type="light">
+            {remotes.length}
+          </Tag>
+        </Space>
+        <Space spacing={2}>
+          <Tooltip content="刷新连接与任务状态" position="right">
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconRefresh />}
+              loading={remotesFetching || tasksFetching}
+              onClick={refreshAll}
+              aria-label="刷新"
+            />
+          </Tooltip>
+          {inDrawer && (
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconClose />}
+              onClick={() => setMobileDrawerOpen(false)}
+              aria-label="关闭连接抽屉"
+            />
+          )}
+        </Space>
+      </div>
+
+      {/* Top-Left Primary Connection Actions (Synology Cloud Sync Layout) */}
+      <div className="cs-sidebar-top-actions">
+        <div className="cs-sidebar-primary-actions">
+          <Tooltip content="创建新云端连接" position="bottomLeft">
+            <span className="cs-sidebar-action-wrap">
+              <Button
+                block
+                size="default"
+                theme="solid"
+                type="primary"
+                className="cs-sidebar-btn-add"
+                icon={<IconPlus />}
+                onClick={() => {
+                  if (inDrawer) setMobileDrawerOpen(false);
+                  openWizard(null);
+                }}
+                aria-label="创建新连接"
+              >
+                添加
+              </Button>
+            </span>
+          </Tooltip>
+
+          <Popconfirm
+            title={`取消链接「${selectedRemote?.name ?? ''}」？`}
+            content="将移除此云端连接及其全部同步任务（不会删除 NAS 本地或云端已有文件）。"
+            okText="确认取消链接"
+            okType="danger"
+            cancelText="保留"
+            disabled={!selectedRemote || unlinking}
+            onConfirm={async () => {
+              await handleUnlinkSelected();
+              if (inDrawer) setMobileDrawerOpen(false);
+            }}
+          >
+            <span className="cs-sidebar-action-wrap">
+              <Tooltip content="取消链接选中网盘" position="bottom">
+                <span className="cs-sidebar-action-wrap">
+                  <Button
+                    block
+                    size="default"
+                    theme="light"
+                    type="danger"
+                    className="cs-sidebar-btn-unlink"
+                    icon={<IconUnlink />}
+                    disabled={!selectedRemote}
+                    loading={unlinking}
+                    aria-label="取消链接"
+                  >
+                    断开
+                  </Button>
+                </span>
+              </Tooltip>
+            </span>
+          </Popconfirm>
+        </div>
+      </div>
+
+      <div className="cs-sidebar-list" role="listbox" aria-label="云端连接列表">
+        <List
+          size="small"
+          split={false}
+          dataSource={remotes}
+          renderItem={(remote) => {
+            const rTasks = tasksByRemote.get(remote.id) ?? [];
+            const rConflicts = conflictCountByRemote.get(remote.id) ?? 0;
+            const health = summarizeRemoteHealth(remote, rTasks, activeTaskIds, rConflicts);
+            const isActive = selectedRemote?.id === remote.id;
+            const alertCount = rConflicts + (health.hasCircuitOpen ? 1 : 0);
+
+            return (
+              <List.Item
+                key={remote.id}
+                className={`cs-conn-item ${isActive ? 'cs-conn-item-active' : ''}`}
+                onClick={() => {
+                  setSelectedRemoteId(remote.id);
+                  if (inDrawer) setMobileDrawerOpen(false);
+                }}
+                header={<ProviderIcon driver={remote.driver} size="sm" framed />}
+                main={
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                      }}
+                    >
+                      <Text
+                        strong={isActive}
+                        ellipsis={{ showTooltip: false }}
+                        style={{ color: 'var(--semi-color-text-0)' }}
+                      >
+                        {remote.name}
+                      </Text>
+                      <Space spacing={4} style={{ flexShrink: 0 }}>
+                        {remote.crypt_enabled && (
+                          <Tooltip content="已启用 rclone crypt 数据加密" position="top">
+                            <IconLock
+                              size="extra-small"
+                              style={{ color: 'var(--semi-color-text-2)' }}
+                            />
+                          </Tooltip>
+                        )}
+                        {alertCount > 0 && <Badge count={alertCount} type="danger" />}
+                      </Space>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        marginTop: 2,
+                        fontSize: 'var(--fn-font-xs)',
+                        color: 'var(--semi-color-text-2)',
+                      }}
+                    >
+                      <Badge dot type={getBadgeTypeForStatus(health.tone)} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {health.label}
+                      </span>
+                      <span style={{ color: 'var(--semi-color-text-3)' }}>·</span>
+                      <span style={{ color: 'var(--semi-color-text-3)', flexShrink: 0 }}>
+                        {rTasks.length} 任务
+                      </span>
+                    </div>
+                  </div>
+                }
+              />
+            );
+          }}
+        />
+      </div>
+
+      {/* Bottom-Left Compact Connection Utility Footer */}
+      <div className="cs-sidebar-footer">
+        <Dropdown
+          trigger="click"
+          position="topLeft"
+          render={
+            <Dropdown.Menu>
+              <Dropdown.Item
+                icon={<IconPause />}
+                disabled={remotes.length === 0 || bulkActionLoading}
+                onClick={() => {
+                  if (inDrawer) setMobileDrawerOpen(false);
+                  void handlePauseAllRemotes();
+                }}
+              >
+                暂停全部连接
+              </Dropdown.Item>
+              <Dropdown.Item
+                icon={<IconPlay />}
+                disabled={remotes.length === 0 || bulkActionLoading}
+                onClick={() => {
+                  if (inDrawer) setMobileDrawerOpen(false);
+                  void handleResumeAllRemotes();
+                }}
+              >
+                恢复全部连接
+              </Dropdown.Item>
+              <Dropdown.Divider />
+              <Dropdown.Item
+                icon={<IconKey />}
+                disabled={!selectedRemote}
+                onClick={() => {
+                  if (inDrawer) setMobileDrawerOpen(false);
+                  if (selectedRemote) setReauthRemote(selectedRemote);
+                }}
+              >
+                更新凭据 / 重新认证
+              </Dropdown.Item>
+              {selectedRemote?.crypt_enabled && (
+                <Dropdown.Item
+                  icon={<IconLock />}
+                  onClick={() => {
+                    if (inDrawer) setMobileDrawerOpen(false);
+                    if (selectedRemote) setCryptGuideRemote(selectedRemote);
+                  }}
+                >
+                  查看 rclone 解密指南
+                </Dropdown.Item>
+              )}
+            </Dropdown.Menu>
+          }
+        >
+          <span>
+            <Tooltip content="批量管理与凭据维护" position="top">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={<IconChevronDown />}
+                iconPosition="right"
+                loading={bulkActionLoading}
+                aria-label="管理连接"
+              >
+                管理
+              </Button>
+            </Tooltip>
+          </span>
+        </Dropdown>
+
+        <Space spacing={2}>
+          <Tooltip content="全局历史记录与同步冲突" position="top">
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconHistory />}
+              onClick={() => {
+                if (inDrawer) setMobileDrawerOpen(false);
+                openGlobalHistory('logs');
+              }}
+              aria-label="全局历史记录"
+            />
+          </Tooltip>
+
+          <Tooltip content="全局设置" position="topRight">
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconSetting />}
+              onClick={() => {
+                if (inDrawer) setMobileDrawerOpen(false);
+                setGlobalSettingsOpen(true);
+              }}
+              aria-label="全局设置"
+            />
+          </Tooltip>
+        </Space>
+      </div>
+    </>
+  );
 
   return (
-    <div className="cs-shell">
+    <Layout className="cs-shell">
       {/* Top Global Header Bar */}
-      <header className="cs-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-          <div
-            aria-hidden="true"
+      <Layout.Header className="cs-header">
+        <Space spacing={isMobile ? 6 : 10} align="center" style={{ minWidth: 0 }}>
+          {isMobile && !remotesLoading && remotes.length > 0 && (
+            <span className="cs-mobile-menu-trigger">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={<IconMenu />}
+                onClick={() => setMobileDrawerOpen(true)}
+                aria-label="打开云端连接列表"
+              />
+              {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
+            </span>
+          )}
+          <Avatar
+            shape="square"
+            size="extra-small"
             style={{
-              width: 28,
-              height: 28,
+              width: isCompact ? 26 : 28,
+              height: isCompact ? 26 : 28,
               borderRadius: 6,
               border: '1px solid var(--semi-color-border)',
               backgroundColor: 'var(--semi-color-fill-0)',
               color: 'var(--semi-color-primary)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
               flexShrink: 0,
             }}
           >
             <IconCloud size="default" />
-          </div>
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }}>
-            <Text strong style={{ fontSize: 15, letterSpacing: '-0.01em' }}>
+          </Avatar>
+          <Space spacing={8} align="baseline" style={{ minWidth: 0 }}>
+            <Text
+              strong
+              className="cs-section-title"
+              ellipsis={{ showTooltip: false }}
+              style={{ letterSpacing: '-0.01em' }}
+            >
               Cloud Sync
             </Text>
-            <Text size="small" type="tertiary" className="cs-mono">
-              v{sysInfo?.version ?? '0.6.0'}
-            </Text>
-          </div>
-        </div>
+            {!isCompact && (
+              <Text size="small" type="tertiary" className="cs-mono">
+                v{sysInfo?.version ?? '0.8.0'}
+              </Text>
+            )}
+          </Space>
+        </Space>
 
-        <Space spacing={6}>
+        <Space spacing={isCompact ? 4 : 6} align="center" style={{ flexShrink: 0 }}>
           <ActivityPopover
             stats={stats}
             speedHistory={speedHistory}
@@ -594,30 +926,11 @@ export default function App() {
               type="warning"
               icon={<IconAlertTriangle />}
               onClick={() => openGlobalHistory('conflicts')}
+              aria-label={`查看 ${totalOpenConflicts} 项同步冲突`}
             >
-              冲突 ({totalOpenConflicts})
+              {isCompact ? totalOpenConflicts : `冲突 (${totalOpenConflicts})`}
             </Button>
           )}
-
-          <Tooltip content={wsMeta.tip} position="bottomRight">
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '3px 8px',
-                borderRadius: 6,
-                border: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-bg-0)',
-                fontSize: 12,
-                color: 'var(--semi-color-text-2)',
-                cursor: 'default',
-              }}
-            >
-              <span className={`cs-status-dot ${wsMeta.dotClass}`} />
-              <span>{wsMeta.label}</span>
-            </span>
-          </Tooltip>
 
           <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="bottomRight">
             <Button
@@ -630,600 +943,246 @@ export default function App() {
             />
           </Tooltip>
         </Space>
-      </header>
+      </Layout.Header>
 
       {/* Main Workspace Area */}
-      <div className="cs-body">
-        {remotesLoading ? (
-          <div
-            style={{
-              flex: 1,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 10,
-            }}
-          >
-            <Spin size="middle" />
-            <Text type="tertiary" size="small">
-              正在加载云端连接…
-            </Text>
-          </div>
-        ) : remotes.length === 0 ? (
-          /* 0-Connection Cold Start: Provider Picker Wall */
-          <div
-            style={{
-              flex: 1,
-              overflowY: 'auto',
-              padding: '28px 24px 36px',
-              display: 'flex',
-              justifyContent: 'center',
-              alignItems: 'flex-start',
-            }}
-          >
-            <div style={{ width: '100%', maxWidth: 920, display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <Card
-                bodyStyle={{ padding: '24px 28px' }}
-                style={{ borderColor: 'var(--semi-color-border)' }}
-              >
-                <ProviderPickerWall
-                  title="选择云提供商以创建第一个同步连接"
-                  subtitle="支持 9 种主流云盘与通用协议。点选任意提供商即可启动 4 步向导，完成账号认证、目录映射与加密配置。"
-                  onSelectDriver={(driver) => openWizard(driver)}
-                />
-              </Card>
+      {remotesLoading ? (
+        <AppShellSkeleton />
+      ) : remotes.length === 0 ? (
+        /* 0-Connection Cold Start: Provider Picker Wall */
+        <Layout.Content className="cs-cold-start">
+          <div style={{ width: '100%', maxWidth: 920, display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <Card
+              className="cs-cold-start-card"
+              style={{ borderColor: 'var(--semi-color-border)' }}
+            >
+              <ProviderPickerWall
+                title="选择云提供商以创建第一个同步连接"
+                subtitle="支持 9 种主流云盘与通用协议。点选任意提供商即可启动 4 步向导，完成账号认证、目录映射与加密配置。"
+                onSelectDriver={(driver) => openWizard(driver)}
+              />
+            </Card>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Text size="small" type="tertiary">
-                  本地 NAS 共享目录与网络代理可在全局设置中预先配置
-                </Text>
-                <Space spacing={8}>
-                  <Button
-                    size="small"
-                    theme="light"
-                    type="tertiary"
-                    icon={<IconHistory />}
-                    onClick={() => openGlobalHistory('logs')}
-                  >
-                    全局历史记录
-                  </Button>
-                  <Button
-                    size="small"
-                    theme="light"
-                    type="tertiary"
-                    icon={<IconSetting />}
-                    onClick={() => setGlobalSettingsOpen(true)}
-                  >
-                    全局设置
-                  </Button>
-                </Space>
-              </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <Text size="small" type="tertiary">
+                本地 NAS 共享目录与网络代理可在全局设置中预先配置
+              </Text>
+              <Space spacing={8} wrap>
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconHistory />}
+                  onClick={() => openGlobalHistory('logs')}
+                >
+                  全局历史记录
+                </Button>
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconSetting />}
+                  onClick={() => setGlobalSettingsOpen(true)}
+                >
+                  全局设置
+                </Button>
+              </Space>
             </div>
           </div>
-        ) : (
-          <>
-            {/* Left Connection Sidebar (Synology Master List) */}
-            <aside className="cs-sidebar">
-              <div className="cs-sidebar-head">
-                <Space spacing={6}>
-                  <Text strong size="small">
-                    云端连接
-                  </Text>
-                  <Tag size="small" color="grey" type="light">
-                    {remotes.length}
-                  </Tag>
-                </Space>
-                <Tooltip content="刷新连接与任务状态" position="right">
-                  <Button
-                    size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    icon={<IconRefresh />}
-                    loading={remotesFetching}
-                    onClick={refreshAll}
-                    aria-label="刷新"
-                  />
-                </Tooltip>
+        </Layout.Content>
+      ) : (
+        <Layout hasSider={!isMobile} className="cs-body">
+          {/* Desktop Left Connection Sidebar (Synology Master List) */}
+          {!isMobile && (
+            <Layout.Sider className="cs-sidebar" style={{ width: 'var(--cs-sidebar-width)' }}>
+              {renderSidebarContent(false)}
+            </Layout.Sider>
+          )}
+
+          {/* Mobile Slide-Over Connection Drawer */}
+          {isMobile && (
+            <SideSheet
+              placement="left"
+              visible={mobileDrawerOpen}
+              onCancel={() => setMobileDrawerOpen(false)}
+              width="min(300px, 86vw)"
+              headerStyle={{ display: 'none' }}
+              className="cs-mobile-drawer"
+              zIndex={1040}
+            >
+              <div className="cs-mobile-drawer-inner">
+                {renderSidebarContent(true)}
               </div>
+            </SideSheet>
+          )}
 
-              <div className="cs-sidebar-list" role="listbox" aria-label="云端连接列表">
-                {remotes.map((remote) => {
-                  const rTasks = tasksByRemote.get(remote.id) ?? [];
-                  const rConflicts = conflictCountByRemote.get(remote.id) ?? 0;
-                  const health = summarizeRemoteHealth(remote, rTasks, activeTaskIds, rConflicts);
-                  const isActive = selectedRemote?.id === remote.id;
-                  const alertCount = rConflicts + (health.hasCircuitOpen ? 1 : 0);
-
-                  return (
-                    <div
-                      key={remote.id}
-                      role="option"
-                      aria-selected={isActive}
-                      tabIndex={0}
-                      className={`cs-conn-item ${isActive ? 'cs-conn-item-active' : ''}`}
-                      onClick={() => setSelectedRemoteId(remote.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedRemoteId(remote.id);
+          {/* Right Connection Detail Pane */}
+          {selectedRemote && selectedHealth && (
+            <Layout.Content className="cs-main">
+              {/* 5 Connection-Level Synology Tabs */}
+              <div className="cs-tabs-wrap">
+                <Tabs
+                  type="line"
+                  activeKey={activeTab}
+                  onChange={(k) => setActiveTab(k as ConnectionTabKey)}
+                  keepDOM={false}
+                  tabBarExtraContent={
+                    <div className="cs-tab-bar-actions">
+                      <Button
+                        size="small"
+                        theme="solid"
+                        type="primary"
+                        icon={<IconSync />}
+                        loading={bulkActionLoading}
+                        disabled={
+                          selectedTasks.length === 0 || selectedRemote.status === 'auth_expired'
                         }
-                      }}
-                    >
-                      <ProviderIcon driver={remote.driver} size="sm" framed />
-
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 6,
-                          }}
-                        >
-                          <Text
-                            strong={isActive}
-                            size="small"
-                            ellipsis={{ showTooltip: false }}
-                            style={{ color: 'var(--semi-color-text-0)' }}
-                          >
-                            {remote.name}
-                          </Text>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                            {remote.crypt_enabled && (
-                              <Tooltip content="已启用 rclone crypt 数据加密" position="top">
-                                <IconLock
-                                  size="extra-small"
-                                  style={{ color: 'var(--semi-color-text-2)' }}
-                                />
-                              </Tooltip>
-                            )}
-                            {alertCount > 0 && (
-                              <Badge count={alertCount} type="danger" />
-                            )}
-                          </div>
-                        </div>
-
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            marginTop: 2,
-                            fontSize: 12,
-                            color: 'var(--semi-color-text-2)',
-                          }}
-                        >
-                          <span className={`cs-dot ${health.dotClass}`} />
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {health.label}
-                          </span>
-                          <span style={{ color: 'var(--semi-color-text-3)' }}>·</span>
-                          <span style={{ color: 'var(--semi-color-text-3)', flexShrink: 0 }}>
-                            {rTasks.length} 任务
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Bottom-Left Synology 5-Button Action Footer */}
-              <div className="cs-sidebar-footer">
-                <Space spacing={2}>
-                  <Tooltip content="创建新云端连接" position="topLeft">
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconPlus />}
-                      onClick={() => openWizard(null)}
-                      aria-label="创建新连接"
-                    />
-                  </Tooltip>
-
-                  <Popconfirm
-                    title={`取消链接「${selectedRemote?.name ?? ''}」？`}
-                    content="将移除此云端连接及其全部同步任务（不会删除 NAS 本地或云端已有文件）。"
-                    okText="确认取消链接"
-                    okType="danger"
-                    cancelText="保留"
-                    disabled={!selectedRemote || unlinking}
-                    onConfirm={async () => {
-                      await handleUnlinkSelected();
-                    }}
-                  >
-                    <span>
-                      <Tooltip content="取消链接选中网盘" position="top">
+                        onClick={() => void handleRunRemote(selectedRemote)}
+                      >
+                        立即同步
+                      </Button>
+                      {selectedHealth.allPaused ? (
                         <Button
                           size="small"
-                          theme="borderless"
+                          theme="light"
                           type="tertiary"
-                          icon={<IconUnlink />}
-                          disabled={!selectedRemote}
-                          loading={unlinking}
-                          aria-label="取消链接"
-                        />
-                      </Tooltip>
-                    </span>
-                  </Popconfirm>
-
-                  <Dropdown
-                    trigger="click"
-                    position="topLeft"
-                    render={
-                      <Dropdown.Menu>
-                        <Dropdown.Item
-                          icon={<IconSync />}
-                          disabled={!selectedRemote || bulkActionLoading}
-                          onClick={() => {
-                            if (selectedRemote) void handleRunRemote(selectedRemote);
-                          }}
-                        >
-                          立即同步此连接
-                        </Dropdown.Item>
-                        <Dropdown.Item
-                          icon={<IconPause />}
-                          disabled={!selectedRemote || bulkActionLoading}
-                          onClick={() => {
-                            if (selectedRemote) void handlePauseRemote(selectedRemote);
-                          }}
-                        >
-                          暂停此连接
-                        </Dropdown.Item>
-                        <Dropdown.Item
                           icon={<IconPlay />}
-                          disabled={!selectedRemote || bulkActionLoading}
-                          onClick={() => {
-                            if (selectedRemote) void handleResumeRemote(selectedRemote);
-                          }}
-                        >
-                          恢复此连接
-                        </Dropdown.Item>
-                        <Dropdown.Divider />
-                        <Dropdown.Item
-                          icon={<IconPause />}
-                          disabled={remotes.length === 0 || bulkActionLoading}
-                          onClick={() => {
-                            void handlePauseAllRemotes();
-                          }}
-                        >
-                          暂停全部连接
-                        </Dropdown.Item>
-                        <Dropdown.Item
-                          icon={<IconPlay />}
-                          disabled={remotes.length === 0 || bulkActionLoading}
-                          onClick={() => {
-                            void handleResumeAllRemotes();
-                          }}
-                        >
-                          恢复全部连接
-                        </Dropdown.Item>
-                        <Dropdown.Divider />
-                        <Dropdown.Item
-                          icon={<IconKey />}
-                          disabled={!selectedRemote}
-                          onClick={() => {
-                            if (selectedRemote) setReauthRemote(selectedRemote);
-                          }}
-                        >
-                          更新凭据 / 重新认证
-                        </Dropdown.Item>
-                        {selectedRemote?.crypt_enabled && (
-                          <Dropdown.Item
-                            icon={<IconLock />}
-                            onClick={() => {
-                              if (selectedRemote) setCryptGuideRemote(selectedRemote);
-                            }}
-                          >
-                            查看 rclone 解密指南
-                          </Dropdown.Item>
-                        )}
-                      </Dropdown.Menu>
-                    }
-                  >
-                    <span>
-                      <Tooltip content="管理当前或全部连接" position="top">
-                        <Button
-                          size="small"
-                          theme="borderless"
-                          type="tertiary"
-                          icon={<IconChevronDown />}
                           loading={bulkActionLoading}
-                          aria-label="管理连接"
+                          onClick={() => void handleResumeRemote(selectedRemote)}
                         >
-                          管理
+                          恢复连接
                         </Button>
-                      </Tooltip>
-                    </span>
-                  </Dropdown>
-                </Space>
-
-                <Space spacing={2}>
-                  <Tooltip content="全局历史记录与同步冲突" position="top">
-                    <Badge
-                      count={totalOpenConflicts > 0 ? totalOpenConflicts : undefined}
-                      type="danger"
-                      overflowCount={99}
-                    >
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconHistory />}
-                        onClick={() => openGlobalHistory('logs')}
-                        aria-label="全局历史记录"
-                      />
-                    </Badge>
-                  </Tooltip>
-
-                  <Tooltip content="全局设置" position="topRight">
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconSetting />}
-                      onClick={() => setGlobalSettingsOpen(true)}
-                      aria-label="全局设置"
-                    />
-                  </Tooltip>
-                </Space>
-              </div>
-            </aside>
-
-            {/* Right Connection Detail Pane */}
-            {selectedRemote && selectedHealth && (
-              <main className="cs-main">
-                {/* Connection Header Strip */}
-                <div className="cs-conn-header">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
-                    <ProviderIcon driver={selectedRemote.driver} size="md" framed />
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <Text strong style={{ fontSize: 15 }}>
-                          {selectedRemote.name}
-                        </Text>
-                        <Tag size="small" color="grey" type="light">
-                          {DRIVER_META[selectedRemote.driver]?.label ?? selectedRemote.driver}
-                        </Tag>
-                        {selectedRemote.crypt_enabled && (
-                          <Tag
-                            size="small"
-                            color="grey"
-                            type="light"
-                            prefixIcon={<IconLock size="extra-small" />}
-                            style={{ cursor: 'pointer' }}
-                            onClick={() => setCryptGuideRemote(selectedRemote)}
-                          >
-                            已加密
-                          </Tag>
-                        )}
-                        {selectedRemote.schedule_enabled && (
-                          <Tag size="small" color="grey" type="light">
-                            计划同步已启用
-                          </Tag>
-                        )}
-                      </div>
-
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          marginTop: 2,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <Space spacing={5}>
-                          <span className={`cs-dot ${selectedHealth.dotClass}`} />
-                          <Text
-                            size="small"
-                            type={
-                              selectedHealth.dotClass === 'error'
-                                ? 'danger'
-                                : selectedHealth.dotClass === 'warn'
-                                  ? 'warning'
-                                  : 'secondary'
-                            }
-                          >
-                            {selectedHealth.label}
-                          </Text>
-                        </Space>
-                        <Text size="small" type="tertiary">
-                          ·
-                        </Text>
-                        <Text
+                      ) : (
+                        <Button
                           size="small"
+                          theme="light"
                           type="tertiary"
-                          className="cs-mono"
-                          ellipsis={{ showTooltip: true }}
-                          style={{ maxWidth: 420 }}
+                          icon={<IconPause />}
+                          loading={bulkActionLoading}
+                          disabled={selectedTasks.length === 0}
+                          onClick={() => void handlePauseRemote(selectedRemote)}
                         >
-                          {getRemoteAccountSummary(selectedRemote)}
-                        </Text>
-                        {selectedRemote.status !== 'ready' && (
-                          <>
-                            <Text size="small" type="tertiary">
-                              ·
-                            </Text>
-                            <Text size="small" type="danger">
-                              {formatDriverStatusText(selectedRemote.status)}
-                            </Text>
-                          </>
-                        )}
-                      </div>
+                          暂停连接
+                        </Button>
+                      )}
                     </div>
-                  </div>
+                  }
+                >
+                  <TabPane tab="总览" itemKey="overview">
+                    <div className="cs-tab-pane">
+                      <OverviewTab
+                        remote={selectedRemote}
+                        tasks={selectedTasks}
+                        tasksLoading={tasksLoading}
+                        stats={stats}
+                        statsLoading={statsLoading}
+                        speedHistory={speedHistory}
+                        activeTransfers={transferSnapshot.transfers}
+                        conflictCount={selectedConflictCount}
+                        onRefreshAll={refreshAll}
+                        onOpenReauth={(r) => setReauthRemote(r)}
+                        onSwitchTab={handleSwitchTab}
+                        onCreateTask={() => {
+                          setEditingTask(null);
+                          setTaskModalOpen(true);
+                        }}
+                        onEditTask={(task) => {
+                          setEditingTask(task);
+                          setTaskModalOpen(true);
+                        }}
+                      />
+                    </div>
+                  </TabPane>
 
-                  <Space spacing={8} wrap>
-                    <Button
-                      size="small"
-                      theme="light"
-                      type="tertiary"
-                      icon={<IconSync />}
-                      loading={bulkActionLoading}
-                      onClick={() => void handleRunRemote(selectedRemote)}
-                    >
-                      立即同步
-                    </Button>
-                    {selectedHealth.allPaused ? (
-                      <Button
-                        size="small"
-                        theme="light"
-                        type="tertiary"
-                        icon={<IconPlay />}
-                        loading={bulkActionLoading}
-                        onClick={() => void handleResumeRemote(selectedRemote)}
-                      >
-                        恢复连接
-                      </Button>
-                    ) : (
-                      <Button
-                        size="small"
-                        theme="light"
-                        type="tertiary"
-                        icon={<IconPause />}
-                        loading={bulkActionLoading}
-                        disabled={selectedTasks.length === 0}
-                        onClick={() => void handlePauseRemote(selectedRemote)}
-                      >
-                        暂停连接
-                      </Button>
-                    )}
-                    <Button
-                      size="small"
-                      theme="solid"
-                      type="primary"
-                      icon={<IconPlus />}
-                      onClick={() => {
-                        setEditingTask(null);
-                        setTaskModalOpen(true);
-                      }}
-                    >
-                      创建任务
-                    </Button>
-                  </Space>
-                </div>
-
-                {/* 5 Connection-Level Synology Tabs */}
-                <div className="cs-tabs-wrap">
-                  <Tabs
-                    type="line"
-                    activeKey={activeTab}
-                    onChange={(k) => setActiveTab(k as ConnectionTabKey)}
-                    keepDOM={false}
+                  <TabPane
+                    tab={
+                      <Space spacing={6} align="center">
+                        <span>任务列表</span>
+                        <Tag size="small" color="grey" type="light">
+                          {selectedTasks.length}
+                        </Tag>
+                        {selectedHealth.hasCircuitOpen && (
+                          <Tooltip content="存在待确认熔断任务">
+                            <Badge dot type="warning" />
+                          </Tooltip>
+                        )}
+                      </Space>
+                    }
+                    itemKey="tasks"
                   >
-                    <TabPane tab="总览" itemKey="overview">
-                      <div className="cs-tab-pane">
-                        <OverviewTab
-                          remote={selectedRemote}
-                          tasks={selectedTasks}
-                          stats={stats}
-                          speedHistory={speedHistory}
-                          activeTransfers={transferSnapshot.transfers}
-                          conflictCount={selectedConflictCount}
-                          onRefreshAll={refreshAll}
-                          onOpenReauth={(r) => setReauthRemote(r)}
-                          onOpenCryptGuide={(r) => setCryptGuideRemote(r)}
-                          onSwitchTab={(tab) => setActiveTab(tab)}
-                          onCreateTask={() => {
-                            setEditingTask(null);
-                            setTaskModalOpen(true);
-                          }}
-                          onEditTask={(task) => {
-                            setEditingTask(task);
-                            setTaskModalOpen(true);
-                          }}
-                        />
-                      </div>
-                    </TabPane>
+                    <div className="cs-tab-pane">
+                      <TaskListTab
+                        remote={selectedRemote}
+                        tasks={selectedTasks}
+                        loading={tasksLoading}
+                        fetching={tasksFetching}
+                        onRefresh={refreshAll}
+                        onCreateTask={() => {
+                          setEditingTask(null);
+                          setTaskModalOpen(true);
+                        }}
+                        onEditTask={(task) => {
+                          setEditingTask(task);
+                          setTaskModalOpen(true);
+                        }}
+                      />
+                    </div>
+                  </TabPane>
 
-                    <TabPane
-                      tab={
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          任务列表
-                          <Tag size="small" color="grey" type="light">
-                            {selectedTasks.length}
-                          </Tag>
-                          {selectedHealth.hasCircuitOpen && (
-                            <span className="cs-dot warn" title="存在待确认熔断任务" />
-                          )}
-                        </span>
-                      }
-                      itemKey="tasks"
-                    >
-                      <div className="cs-tab-pane">
-                        <TaskListTab
-                          remote={selectedRemote}
-                          tasks={selectedTasks}
-                          enableBetaBidiSync={enableBetaBidiSync}
-                          onRefresh={refreshAll}
-                          onCreateTask={() => {
-                            setEditingTask(null);
-                            setTaskModalOpen(true);
-                          }}
-                          onEditTask={(task) => {
-                            setEditingTask(task);
-                            setTaskModalOpen(true);
-                          }}
-                        />
-                      </div>
-                    </TabPane>
+                  <TabPane tab="计划" itemKey="schedule">
+                    <div className="cs-tab-pane">
+                      <ScheduleGrid7x24
+                        remote={selectedRemote}
+                        onSaved={refreshAll}
+                      />
+                    </div>
+                  </TabPane>
 
-                    <TabPane tab="计划" itemKey="schedule">
-                      <div className="cs-tab-pane">
-                        <ScheduleGrid7x24
-                          remote={selectedRemote}
-                          onSaved={refreshAll}
-                        />
-                      </div>
-                    </TabPane>
+                  <TabPane tab="设置" itemKey="settings">
+                    <div className="cs-tab-pane">
+                      <ConnectionSettingsTab
+                        remote={selectedRemote}
+                        onSaved={refreshAll}
+                        onOpenReauth={(r) => setReauthRemote(r)}
+                        onOpenCryptGuide={(r) => setCryptGuideRemote(r)}
+                      />
+                    </div>
+                  </TabPane>
 
-                    <TabPane tab="设置" itemKey="settings">
-                      <div className="cs-tab-pane">
-                        <ConnectionSettingsTab
-                          remote={selectedRemote}
-                          onSaved={refreshAll}
-                          onOpenReauth={(r) => setReauthRemote(r)}
-                          onOpenCryptGuide={(r) => setCryptGuideRemote(r)}
-                        />
-                      </div>
-                    </TabPane>
-
-                    <TabPane
-                      tab={
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          历史记录
-                          {selectedConflictCount > 0 && (
-                            <Badge count={selectedConflictCount} type="danger" />
-                          )}
-                        </span>
-                      }
-                      itemKey="history"
-                    >
-                      <div className="cs-tab-pane">
-                        <ConnectionHistoryTab
-                          remote={selectedRemote}
-                          tasks={selectedTasks}
-                          onInspectConflict={(c) => setInspectingConflict(c)}
-                          onConflictsChanged={refreshAll}
-                        />
-                      </div>
-                    </TabPane>
-                  </Tabs>
-                </div>
-              </main>
-            )}
-          </>
-        )}
-      </div>
+                  <TabPane
+                    tab={
+                      <Space spacing={6} align="center">
+                        <span>历史记录</span>
+                        {selectedConflictCount > 0 && (
+                          <Badge count={selectedConflictCount} type="danger" />
+                        )}
+                      </Space>
+                    }
+                    itemKey="history"
+                  >
+                    <div className="cs-tab-pane">
+                      <ConnectionHistoryTab
+                        remote={selectedRemote}
+                        tasks={selectedTasks}
+                        initialSubView={historySubView}
+                        onInspectConflict={(c) => setInspectingConflict(c)}
+                        onConflictsChanged={refreshAll}
+                      />
+                    </div>
+                  </TabPane>
+                </Tabs>
+              </div>
+            </Layout.Content>
+          )}
+        </Layout>
+      )}
 
       {/* Modals Mounted at Root */}
       <CreateConnectionWizard
         visible={wizardOpen}
         initialDriver={wizardDriver}
         existingRemoteCount={remotes.length}
-        enableBetaBidiSync={enableBetaBidiSync}
+        existingTasks={tasks}
         onCancel={() => {
           setWizardOpen(false);
           setWizardDriver(null);
@@ -1241,7 +1200,7 @@ export default function App() {
         visible={taskModalOpen}
         remote={selectedRemote}
         task={editingTask}
-        enableBetaBidiSync={enableBetaBidiSync}
+        allTasks={tasks}
         onCancel={() => {
           setTaskModalOpen(false);
           setEditingTask(null);
@@ -1299,6 +1258,6 @@ export default function App() {
           refreshAll();
         }}
       />
-    </div>
+    </Layout>
   );
 }

@@ -3,6 +3,7 @@ import {
   Banner,
   Button,
   Card,
+  List,
   Modal,
   Space,
   Tag,
@@ -18,12 +19,10 @@ import type { RemoteItem } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import { DRIVER_META } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
 import ProviderIcon from '../ProviderIcon';
 
 const { Text } = Typography;
-
-const MONO_FONT =
-  "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 
 export interface CryptGuideModalProps {
   visible: boolean;
@@ -216,6 +215,7 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
 }
 
 export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuideModalProps) {
+  const { isMobile } = useViewport();
   const guide = useMemo(() => (remote ? buildRcloneCryptGuide(remote) : null), [remote]);
 
   const handleCopy = async (value: string, label: string) => {
@@ -232,7 +232,7 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
       visible={visible && Boolean(remote)}
       title={
         remote ? (
-          <Space spacing={8}>
+          <Space spacing={8} wrap>
             <ProviderIcon driver={remote.driver} size="xs" />
             <span>rclone crypt 独立解密指南 — {remote.name}</span>
           </Space>
@@ -243,17 +243,9 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
       width="min(700px, 94vw)"
       centered
       onCancel={onCancel}
-      bodyStyle={{ maxHeight: '74vh', overflowY: 'auto', paddingTop: 10 }}
+      bodyStyle={isMobile ? { paddingTop: 8 } : { maxHeight: '74vh', overflowY: 'auto', paddingTop: 10 }}
       footer={
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexWrap: 'wrap',
-          }}
-        >
+        <div className="cs-modal-footer">
           <Text type="tertiary" size="small">
             出于安全考量，界面不回显明文加密密码，请使用个人备份口令
           </Text>
@@ -290,22 +282,13 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
 
           {/* Standard rclone.conf template */}
           <Card
-            style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
-            bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
+            title={
               <Space spacing={6}>
                 <IconShield style={{ color: 'var(--semi-color-primary)' }} />
-                <Text strong>rclone.conf 配置模板</Text>
+                <span>rclone.conf 配置模板</span>
               </Space>
+            }
+            headerExtraContent={
               <Button
                 size="small"
                 type="tertiary"
@@ -315,51 +298,30 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
               >
                 复制模板
               </Button>
-            </div>
-            <pre
-              className="cs-mono"
-              style={{
-                fontFamily: MONO_FONT,
-                fontSize: 12,
-                lineHeight: 1.55,
-                margin: 0,
-                padding: '10px 12px',
-                borderRadius: 6,
-                border: '1px solid var(--semi-color-border)',
-                backgroundColor: 'var(--semi-color-bg-1)',
-                overflowX: 'auto',
-                whiteSpace: 'pre',
-                userSelect: 'all',
-              }}
-            >
+            }
+            headerLine
+            headerStyle={{ padding: '10px 14px' }}
+            bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}
+          >
+            <pre className="cs-code" style={{ userSelect: 'all' }}>
               {guide.rcloneConf}
             </pre>
             <Text size="small" type="tertiary">
-              写入 <span style={{ fontFamily: MONO_FONT }}>~/.config/rclone/rclone.conf</span>，并将{' '}
-              <span style={{ fontFamily: MONO_FONT }}>password</span> /{' '}
-              <span style={{ fontFamily: MONO_FONT }}>password2</span> 替换为{' '}
-              <span style={{ fontFamily: MONO_FONT }}>rclone obscure</span> 生成的密文。
+              写入 <Text code size="small">~/.config/rclone/rclone.conf</Text>，并将{' '}
+              <Text code size="small">password</Text> / <Text code size="small">password2</Text>{' '}
+              替换为 <Text code size="small">rclone obscure</Text> 生成的密文。
             </Text>
           </Card>
 
           {/* Step-by-step CLI commands */}
           <Card
-            style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
-            bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
+            title={
               <Space spacing={6}>
                 <IconTerminal style={{ color: 'var(--semi-color-text-1)' }} />
-                <Text strong>独立解密与挂载命令</Text>
+                <span>独立解密与挂载命令</span>
               </Space>
+            }
+            headerExtraContent={
               <Button
                 size="small"
                 type="tertiary"
@@ -374,67 +336,45 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
               >
                 复制全部
               </Button>
-            </div>
-
-            {guide.commands.map((item) => (
-              <div
-                key={item.step}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                  padding: '9px 11px',
-                  borderRadius: 6,
-                  border: '1px solid var(--semi-color-border)',
-                  backgroundColor: 'var(--semi-color-bg-1)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Tag size="small" color="grey" type="light">
-                    {item.step}
-                  </Tag>
-                  <Text size="small" type="secondary">
-                    {item.desc}
-                  </Text>
-                </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span
-                    className="cs-mono"
-                    style={{
-                      flex: 1,
-                      minWidth: 200,
-                      fontFamily: MONO_FONT,
-                      fontSize: 12,
-                      padding: '4px 8px',
-                      borderRadius: 4,
-                      border: '1px solid var(--semi-color-border)',
-                      backgroundColor: 'var(--semi-color-fill-0)',
-                      wordBreak: 'break-all',
-                      userSelect: 'all',
-                    }}
-                  >
-                    {item.cmd}
-                  </span>
-                  <Button
-                    size="small"
-                    type="tertiary"
-                    theme="light"
-                    icon={<IconCopy />}
-                    onClick={() => void handleCopy(item.cmd, `${item.step} 命令`)}
-                  >
-                    复制
-                  </Button>
-                </div>
-              </div>
-            ))}
+            }
+            headerLine
+            headerStyle={{ padding: '10px 14px' }}
+            bodyStyle={{ padding: 0 }}
+          >
+            <List
+              size="small"
+              split
+              dataSource={guide.commands}
+              renderItem={(item) => (
+                <List.Item
+                  key={item.step}
+                  style={{ padding: '10px 14px' }}
+                  main={
+                    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <Space spacing={8} wrap>
+                        <Tag size="small" color="grey" type="light">
+                          {item.step}
+                        </Tag>
+                        <Text type="secondary">
+                          {item.desc}
+                        </Text>
+                      </Space>
+                      <Text
+                        code
+                        size="small"
+                        copyable={{
+                          content: item.cmd,
+                          onCopy: () => notify.success(`已复制 ${item.step} 命令`),
+                        }}
+                        style={{ wordBreak: 'break-all' }}
+                      >
+                        {item.cmd}
+                      </Text>
+                    </div>
+                  }
+                />
+              )}
+            />
           </Card>
         </div>
       )}

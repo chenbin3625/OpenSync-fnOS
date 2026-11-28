@@ -106,6 +106,14 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 		// Skip symlinks, sockets, pipes, and device nodes to prevent escaping authorized roots.
 		modeType := d.Type()
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
+			if baseEntry, ok := baseline[relPath]; ok {
+				entries[relPath] = LocalEntry{
+					RelPath: relPath, EntryType: baseEntry.EntryType, Size: baseEntry.Size,
+					ModTimeNs: baseEntry.LocalModTimeNs, Dev: baseEntry.LocalDev, Ino: baseEntry.LocalIno,
+					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
+					Skipped: true,
+				}
+			}
 			return nil
 		}
 
@@ -140,6 +148,16 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 			entry.EntryType = EntryFile
 			entry.Size = info.Size()
 			if maxFileSizeBytes > 0 && entry.Size > maxFileSizeBytes {
+				if baseEntry, ok := baseline[relPath]; ok && baseEntry.EntryType == EntryFile {
+					entry.Size = baseEntry.Size
+					entry.ModTimeNs = baseEntry.LocalModTimeNs
+					entry.Dev = baseEntry.LocalDev
+					entry.Ino = baseEntry.LocalIno
+					entry.HashAlgo = baseEntry.LocalHashAlgo
+					entry.Hash = baseEntry.LocalHash
+					entry.Skipped = true
+					entries[relPath] = entry
+				}
 				return nil
 			}
 

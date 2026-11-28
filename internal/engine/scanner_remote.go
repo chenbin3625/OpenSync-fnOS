@@ -70,7 +70,7 @@ func ScanRemote(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, maxBytes)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, existing, allowMissingRoot, maxBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -102,14 +102,16 @@ func applyDeltaChanges(
 		if ParentPath(p) == "" && e.RemoteParentID != "" {
 			rootParentIDs[e.RemoteParentID] = true
 		}
-		if isReservedRemotePath(p) || (ignore != nil && ignore.Match(p, e.EntryType == EntryDir)) ||
-			(e.EntryType != EntryDir && maxFileSizeBytes > 0 && e.Size > maxFileSizeBytes) {
+		if isReservedRemotePath(p) || (ignore != nil && ignore.Match(p, e.EntryType == EntryDir)) {
 			if e.RemoteID != "" {
 				ignoredIDToPath[e.RemoteID] = p
 			}
 			continue
 		}
 		e.RelPath = p
+		if e.EntryType != EntryDir && maxFileSizeBytes > 0 && e.Size > maxFileSizeBytes {
+			e.Skipped = true
+		}
 		out[p] = e
 		if e.RemoteID != "" {
 			idToPath[e.RemoteID] = p
@@ -302,6 +304,14 @@ func applyDeltaChanges(
 
 			if isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, etype == EntryDir)) ||
 				(etype != EntryDir && maxFileSizeBytes > 0 && ch.Size > maxFileSizeBytes) {
+				if etype == EntryFile && maxFileSizeBytes > 0 && ch.Size > maxFileSizeBytes {
+					if previous, ok := out[rel]; ok && previous.EntryType == EntryFile {
+						previous.Skipped = true
+						out[rel] = previous
+						applied[i] = true
+						continue
+					}
+				}
 				delete(out, rel)
 				if ch.RemoteID != "" {
 					delete(idToPath, ch.RemoteID)
@@ -350,11 +360,26 @@ func applyDeltaChanges(
 		}
 	}
 
-	// Only fall back to full BFS if a non-deleted change still could not resolve its path.
+	// Unknown deletions outside the tracked tree can be ignored safely. A deletion
+	// that references a known item or parent must trigger a full rescan instead.
 	for i, ch := range changes {
-		if !applied[i] && !ch.Deleted {
-			return nil, true
+		if applied[i] {
+			continue
 		}
+		if ch.Deleted {
+			_, knownID := idToPath[ch.RemoteID]
+			if !knownID {
+				_, knownID = ignoredIDToPath[ch.RemoteID]
+			}
+			_, knownParent := idToPath[ch.ParentID]
+			if !knownParent {
+				knownParent = rootParentIDs[ch.ParentID]
+			}
+			if !knownID && !knownParent && ch.RelPath == "" {
+				continue
+			}
+		}
+		return nil, true
 	}
 
 	return out, false
@@ -365,6 +390,7 @@ func scanRemoteFullBFS(
 	backend provider.Backend,
 	caps provider.Capabilities,
 	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
 	allowMissingRoot bool,
 	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, error) {
@@ -426,6 +452,10 @@ func scanRemoteFullBFS(
 				continue
 			}
 			if !it.IsDir && maxFileSizeBytes > 0 && it.Size > maxFileSizeBytes {
+				if previous, ok := existing[rel]; ok && previous.EntryType == EntryFile {
+					previous.Skipped = true
+					out[rel] = previous
+				}
 				continue
 			}
 

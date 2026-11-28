@@ -12,12 +12,13 @@ import (
 
 // LogFilter defines server-side filtering and cursor pagination options for transfer logs.
 type LogFilter struct {
-	TaskID   string `json:"task_id,omitempty"`
-	RemoteID string `json:"remote_id,omitempty"`
-	Status   string `json:"status,omitempty"`
-	Query    string `json:"query,omitempty"`
-	BeforeID int64  `json:"before_id,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	RemoteID   string `json:"remote_id,omitempty"`
+	ActionType string `json:"action_type,omitempty"`
+	Status     string `json:"status,omitempty"`
+	Query      string `json:"query,omitempty"`
+	BeforeID   int64  `json:"before_id,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
 }
 
 // LogSearchPage is a cursor-paginated transfer log search result.
@@ -49,8 +50,13 @@ type RemotesSummary struct {
 }
 
 // UpdateTask updates editable configuration columns of an existing sync task by ID.
-// Returns ErrNotFound if no task with t.ID exists.
+// Returns ErrNotFound if no task with t.ID exists, or LocalPathConflictError if LocalPath
+// duplicates or nests with another task.
 func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
+	t.LocalPath = NormalizeLocalPath(t.LocalPath)
+	if t.LocalPath == "" {
+		return errors.New("源目录不能为空")
+	}
 	if t.ConflictPolicy == "" {
 		t.ConflictPolicy = "keep_both_rename_local"
 	}
@@ -102,11 +108,14 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 
+	if err := ValidateTaskLocalPathTx(ctx, tx, t.LocalPath, t.ID); err != nil {
+		return err
+	}
+
 	now := time.Now().Unix()
 	_, err = tx.ExecContext(ctx, `
 		UPDATE sync_tasks
-		SET name = ?,
-		    local_path = ?,
+		SET local_path = ?,
 		    remote_path = ?,
 		    mode = ?,
 		    conflict_policy = ?,
@@ -124,7 +133,6 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    updated_at = ?
 		WHERE id = ?;
 	`,
-		t.Name,
 		t.LocalPath,
 		t.RemotePath,
 		t.Mode,
@@ -188,6 +196,10 @@ func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchP
 	if st := strings.TrimSpace(f.Status); st != "" {
 		whereBuilder.WriteString(" AND status = ?")
 		baseArgs = append(baseArgs, st)
+	}
+	if at := strings.TrimSpace(f.ActionType); at != "" {
+		whereBuilder.WriteString(" AND action_type = ?")
+		baseArgs = append(baseArgs, at)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		pattern := "%" + escapeLikePattern(strings.ToLower(q)) + "%"

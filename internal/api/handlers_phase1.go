@@ -74,6 +74,19 @@ type oauthSessionStore struct {
 	quarkQR      map[string]quarkQRSessionEntry
 }
 
+func closeQuarkQRSession(entry quarkQRSessionEntry) {
+	if entry.Session == nil {
+		return
+	}
+	if entry.mu != nil {
+		entry.mu.Lock()
+		_ = entry.Session.Close()
+		entry.mu.Unlock()
+		return
+	}
+	_ = entry.Session.Close()
+}
+
 func newOAuthSessionStore() *oauthSessionStore {
 	return &oauthSessionStore{
 		onedrive:     make(map[string]oneDriveDeviceSession),
@@ -101,9 +114,7 @@ func (o *oauthSessionStore) pruneLocked(now time.Time) {
 	}
 	for k, v := range o.quarkQR {
 		if now.After(v.ExpiresAt) {
-			if v.Session != nil {
-				_ = v.Session.Close()
-			}
+			closeQuarkQRSession(v)
 			delete(o.quarkQR, k)
 		}
 	}
@@ -126,9 +137,7 @@ func (o *oauthSessionStore) putQuarkQR(sid string, sess *quark.QRAuthSession, tt
 		if oldestKey == "" {
 			break
 		}
-		if old := o.quarkQR[oldestKey]; old.Session != nil {
-			_ = old.Session.Close()
-		}
+		closeQuarkQRSession(o.quarkQR[oldestKey])
 		delete(o.quarkQR, oldestKey)
 	}
 	o.quarkQR[sid] = quarkQRSessionEntry{
@@ -145,14 +154,8 @@ func (o *oauthSessionStore) deleteQuarkQR(sid string) {
 		delete(o.quarkQR, sid)
 	}
 	o.mu.Unlock()
-	if ok && entry.Session != nil {
-		if entry.mu != nil {
-			entry.mu.Lock()
-			_ = entry.Session.Close()
-			entry.mu.Unlock()
-		} else {
-			_ = entry.Session.Close()
-		}
+	if ok {
+		closeQuarkQRSession(entry)
 	}
 }
 
@@ -169,15 +172,7 @@ func (o *oauthSessionStore) Close() {
 	o.mu.Unlock()
 
 	for _, entry := range sessions {
-		if entry.Session != nil {
-			if entry.mu != nil {
-				entry.mu.Lock()
-				_ = entry.Session.Close()
-				entry.mu.Unlock()
-			} else {
-				_ = entry.Session.Close()
-			}
-		}
+		closeQuarkQRSession(entry)
 	}
 }
 
@@ -192,7 +187,26 @@ func (s *Server) resolveProxy(ctx context.Context, override string) string {
 	return ""
 }
 
+func (s *Server) remoteProxySnapshot(ctx context.Context, rem store.Remote) (resolved string, inherited *string, err error) {
+	if proxyURL := strings.TrimSpace(rem.ProxyURL); proxyURL != "" {
+		return proxyURL, nil, nil
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	return strings.TrimSpace(settings.ProxyURL), &settings.ProxyURL, nil
+}
+
 func (s *Server) openRemoteBackend(ctx context.Context, rem store.Remote, remotePath string) (provider.Backend, error) {
+	return s.openRemoteBackendWithProxy(ctx, rem, remotePath, nil)
+}
+
+func (s *Server) openRemoteBackendWithProxy(ctx context.Context, rem store.Remote, remotePath string, resolvedProxyURL *string) (provider.Backend, error) {
+	return s.openRemoteBackendWithProxyOptions(ctx, rem, remotePath, resolvedProxyURL, true)
+}
+
+func (s *Server) openRemoteBackendWithProxyOptions(ctx context.Context, rem store.Remote, remotePath string, resolvedProxyURL *string, persistCredentialRefresh bool) (provider.Backend, error) {
 	if s.factory == nil {
 		return nil, errors.New("storage provider factory is not initialized")
 	}
@@ -200,31 +214,26 @@ func (s *Server) openRemoteBackend(ctx context.Context, rem store.Remote, remote
 	if err != nil {
 		return nil, err
 	}
-	return s.factory.Open(ctx, provider.RemoteSpec{
-		ID:           rem.ID,
-		Revision:     rem.Revision,
-		Driver:       driver,
-		Config:       rem.Config,
-		ProxyURL:     rem.ProxyURL,
-		CryptEnabled: rem.CryptEnabled,
-		CryptConfig:  rem.CryptConfig,
-		RateLimitQPS: rem.RateLimitQPS,
-		RemoteRoot:   remotePath,
+	factory := s.factory
+	if !persistCredentialRefresh && (driver == provider.DriverOneDrive || driver == provider.DriverGDrive) {
+		factory = provider.NewFactory(s.factory.Storage(), nil, nil)
+	}
+	return factory.Open(ctx, provider.RemoteSpec{
+		ID:               rem.ID,
+		Revision:         rem.Revision,
+		Driver:           driver,
+		Config:           rem.Config,
+		ProxyURL:         rem.ProxyURL,
+		ResolvedProxyURL: resolvedProxyURL,
+		CryptEnabled:     rem.CryptEnabled,
+		CryptConfig:      rem.CryptConfig,
+		RateLimitQPS:     rem.RateLimitQPS,
+		RemoteRoot:       remotePath,
 	})
 }
 
 func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	existing, err := s.store.GetRemote(r.Context(), s.cipher, id)
-	if isNotFound(err) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
-		return
-	}
-
 	var req struct {
 		Name               *string           `json:"name"`
 		Config             map[string]string `json:"config"`
@@ -242,48 +251,22 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		existing.Name = strings.TrimSpace(*req.Name)
+	if req.PollingIntervalSec != nil && *req.PollingIntervalSec < 30 {
+		writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "轮询间隔不能小于 30 秒")
+		return
 	}
-	if req.ProxyURL != nil {
-		existing.ProxyURL = strings.TrimSpace(*req.ProxyURL)
+	if req.BandwidthUpKBps != nil && *req.BandwidthUpKBps < 0 {
+		writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "上传限速不能为负数")
+		return
 	}
-	if req.RateLimitQPS != nil {
-		existing.RateLimitQPS = *req.RateLimitQPS
+	if req.BandwidthDownKBps != nil && *req.BandwidthDownKBps < 0 {
+		writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "下载限速不能为负数")
+		return
 	}
-	if req.CryptEnabled != nil {
-		existing.CryptEnabled = *req.CryptEnabled
-	}
-	if req.PollingIntervalSec != nil {
-		if *req.PollingIntervalSec < 30 {
-			writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "轮询间隔不能小于 30 秒")
-			return
-		}
-		existing.PollingIntervalSec = *req.PollingIntervalSec
-	}
-	if req.BandwidthUpKBps != nil {
-		if *req.BandwidthUpKBps < 0 {
-			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "上传限速不能为负数")
-			return
-		}
-		existing.BandwidthUpKBps = *req.BandwidthUpKBps
-	}
-	if req.BandwidthDownKBps != nil {
-		if *req.BandwidthDownKBps < 0 {
-			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH", "下载限速不能为负数")
-			return
-		}
-		existing.BandwidthDownKBps = *req.BandwidthDownKBps
-	}
-	if req.ScheduleEnabled != nil {
-		existing.ScheduleEnabled = *req.ScheduleEnabled
-	}
+	var scheduleGrid *[][]bool
 	if trimmedGrid := bytes.TrimSpace(req.ScheduleGrid); len(trimmedGrid) > 0 {
-		if string(trimmedGrid) == "null" {
-			existing.ScheduleGrid = nil
-		} else {
-			var grid [][]bool
+		var grid [][]bool
+		if string(trimmedGrid) != "null" {
 			if err := json.Unmarshal(trimmedGrid, &grid); err != nil {
 				writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE_GRID", "排程网格格式不正确")
 				return
@@ -292,54 +275,122 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "INVALID_SCHEDULE_GRID", err.Error())
 				return
 			}
-			existing.ScheduleGrid = grid
 		}
+		scheduleGrid = &grid
 	}
 
-	credentialsChanged := false
-	if req.Config != nil {
-		if existing.Config == nil {
-			existing.Config = map[string]string{}
+	edit := func(existing *store.Remote) error {
+		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+			existing.Name = strings.TrimSpace(*req.Name)
 		}
-		for k, v := range req.Config {
-			// Preserve existing stored secrets if the UI sent a mask placeholder or empty secret.
-			if v == "********" {
-				continue
+		if req.ProxyURL != nil {
+			existing.ProxyURL = strings.TrimSpace(*req.ProxyURL)
+		}
+		if req.RateLimitQPS != nil {
+			existing.RateLimitQPS = *req.RateLimitQPS
+		}
+		if req.CryptEnabled != nil {
+			existing.CryptEnabled = *req.CryptEnabled
+		}
+		if req.PollingIntervalSec != nil {
+			existing.PollingIntervalSec = *req.PollingIntervalSec
+		}
+		if req.BandwidthUpKBps != nil {
+			existing.BandwidthUpKBps = *req.BandwidthUpKBps
+		}
+		if req.BandwidthDownKBps != nil {
+			existing.BandwidthDownKBps = *req.BandwidthDownKBps
+		}
+		if req.ScheduleEnabled != nil {
+			existing.ScheduleEnabled = *req.ScheduleEnabled
+		}
+		if scheduleGrid != nil {
+			existing.ScheduleGrid = *scheduleGrid
+		}
+
+		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
+		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
+		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		credentialsChanged := false
+		if req.Config != nil {
+			if existing.Config == nil {
+				existing.Config = map[string]string{}
 			}
-			if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
-				k == "access_token" || k == "web_password" || k == "direct_link_key" ||
-				k == "refresh_token" || k == "bearer_token" ||
-				k == "secret_access_key" || k == "session_token" ||
-				k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
-				continue
+			for k, v := range req.Config {
+				// Preserve existing stored secrets if the UI sent a mask placeholder or empty secret.
+				if v == "********" {
+					continue
+				}
+				if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
+					k == "access_token" || k == "web_password" || k == "direct_link_key" ||
+					k == "refresh_token" || k == "bearer_token" ||
+					k == "secret_access_key" || k == "session_token" ||
+					k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
+					continue
+				}
+				if existing.Config[k] != v {
+					credentialsChanged = true
+				}
+				existing.Config[k] = v
 			}
-			if existing.Config[k] != v {
+		}
+		newProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
+		newAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
+		newAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		clearCredential := func(key string) {
+			if _, ok := existing.Config[key]; ok {
+				delete(existing.Config, key)
 				credentialsChanged = true
 			}
-			existing.Config[k] = v
 		}
-	}
-	if req.CryptConfig != nil {
-		if existing.CryptConfig == nil {
-			existing.CryptConfig = map[string]string{}
-		}
-		for k, v := range req.CryptConfig {
-			if v == "********" || ((k == "password" || k == "password2") && strings.TrimSpace(v) == "") {
-				continue
+		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
+			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
+				clearCredential(key)
 			}
-			existing.CryptConfig[k] = v
 		}
-	}
-	if credentialsChanged {
-		existing.Status = "ready"
-		existing.LastError = ""
+		if oldAuthFlow != "" && newAuthFlow != "" && oldAuthFlow != newAuthFlow {
+			for _, key := range []string{"token", "refresh_token"} {
+				clearCredential(key)
+			}
+		}
+		if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
+			for _, key := range []string{"token", "refresh_token"} {
+				clearCredential(key)
+			}
+		}
+		if req.CryptConfig != nil {
+			if existing.CryptConfig == nil {
+				existing.CryptConfig = map[string]string{}
+			}
+			for k, v := range req.CryptConfig {
+				if v == "********" || ((k == "password" || k == "password2") && strings.TrimSpace(v) == "") {
+					continue
+				}
+				existing.CryptConfig[k] = v
+			}
+		}
+		if credentialsChanged {
+			existing.Status = "ready"
+			existing.LastError = ""
+		}
+		return nil
 	}
 
-	update := func() error { return s.store.UpdateRemote(r.Context(), s.cipher, existing) }
+	var saved store.Remote
+	update := func() error {
+		var err error
+		saved, err = s.store.EditRemote(r.Context(), s.cipher, id, edit)
+		return err
+	}
+	var err error
 	if s.scheduler != nil {
 		err = s.scheduler.UpdateRemoteSettings(id, update)
 	} else {
 		err = update()
+	}
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
 	}
 	if errors.Is(err, engine.ErrTaskAlreadyRunning) || errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "REMOTE_UPDATE_CONFLICT", "有任务正在运行或网盘配置已变化，请刷新后重试")
@@ -352,7 +403,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
-	writeData(w, http.StatusOK, store.MaskRemoteSecrets(existing))
+	writeData(w, http.StatusOK, store.MaskRemoteSecrets(saved))
 }
 
 func (s *Server) handlePauseRemote(w http.ResponseWriter, r *http.Request) {
@@ -418,7 +469,10 @@ func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if s.scheduler != nil {
-			if err := s.scheduler.Resume(context.Background(), t.ID); err == nil || errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			resumeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			err := s.scheduler.Resume(resumeCtx, t.ID)
+			cancel()
+			if err == nil || errors.Is(err, engine.ErrTaskAlreadyRunning) {
 				affected++
 			}
 		} else {
@@ -484,48 +538,43 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, runs)
 }
 
-func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rem, err := s.store.GetRemote(r.Context(), s.cipher, id)
-	if isNotFound(err) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
-		return
-	}
-
+func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, proxyURL string, persistCredentialRefresh bool) (accountInfo map[string]any, latencyMs int64, testErr error) {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
+	defer func() {
+		latencyMs = time.Since(start).Milliseconds()
+	}()
 
-	var accountInfo map[string]any
-	var testErr error
-	updateCredentials := provider.NewCredentialUpdater(provider.RemoteSpec{
-		ID: rem.ID, Revision: rem.Revision, Driver: provider.DriverType(rem.Driver), Config: rem.Config,
-	}, func(id string, revision int64, expected, changes map[string]string) error {
-		return s.store.UpdateRemoteConfig(ctx, s.cipher, id, revision, expected, changes)
-	})
+	var updateCredentials func(map[string]string) error
+	if persistCredentialRefresh {
+		updateCredentials = provider.NewCredentialUpdater(provider.RemoteSpec{
+			ID: rem.ID, Revision: rem.Revision, Driver: provider.DriverType(rem.Driver), Config: rem.Config,
+		}, func(id string, revision int64, expected, changes map[string]string) error {
+			return s.store.UpdateRemoteConfig(ctx, s.cipher, id, revision, expected, changes)
+		})
+	}
 
 	switch rem.Driver {
 	case string(provider.DriverQuark), string(provider.DriverUC):
-		proxyURL := s.resolveProxy(ctx, rem.ProxyURL)
 		httpClient, herr := provider.NewHTTPClient(proxyURL, rem.Config["insecure_skip_verify"] == "true", 20*time.Second)
 		if herr != nil {
 			testErr = herr
 		} else {
-			qc, cerr := quark.NewClient(quark.Config{
-				Provider:     rem.Driver,
-				BaseURL:      rem.Config["base_url"],
-				RootFolderID: strings.TrimSpace(rem.Config["root_folder_id"]),
-				Cookie:       rem.Config["cookie"],
-				UserAgent:    rem.Config["user_agent"],
-				HTTPClient:   httpClient,
-				RateLimitQPS: rem.RateLimitQPS,
-				OnCookieUpdate: func(newCookie string) {
+			defer httpClient.CloseIdleConnections()
+			var onCookieUpdate func(string)
+			if updateCredentials != nil {
+				onCookieUpdate = func(newCookie string) {
 					_ = updateCredentials(map[string]string{"cookie": newCookie})
-				},
+				}
+			}
+			qc, cerr := quark.NewClient(quark.Config{
+				Provider:       rem.Driver,
+				BaseURL:        rem.Config["base_url"],
+				RootFolderID:   strings.TrimSpace(rem.Config["root_folder_id"]),
+				Cookie:         rem.Config["cookie"],
+				UserAgent:      rem.Config["user_agent"],
+				HTTPClient:     httpClient,
+				RateLimitQPS:   rem.RateLimitQPS,
+				OnCookieUpdate: onCookieUpdate,
 			})
 			if cerr != nil {
 				testErr = cerr
@@ -545,16 +594,26 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case string(provider.DriverPan123):
-		proxyURL := s.resolveProxy(ctx, rem.ProxyURL)
 		insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
 		httpClient, herr := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
 		if herr != nil {
 			testErr = herr
 		} else {
+			defer httpClient.CloseIdleConnections()
 			username := firstNonEmptyTrimmed(rem.Config["web_user"], rem.Config["web_username"], rem.Config["username"])
 			password := rem.Config["web_password"]
 			if password == "" {
 				password = rem.Config["password"]
+			}
+			var onTokenUpdate func(string, time.Time)
+			if updateCredentials != nil {
+				onTokenUpdate = func(accessToken string, expiresAt time.Time) {
+					updated := map[string]string{"access_token": accessToken}
+					if !expiresAt.IsZero() {
+						updated["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+					}
+					_ = updateCredentials(updated)
+				}
 			}
 			pc, cerr := pan123.NewClient(pan123.Options{
 				Protocol:           pan123.NormalizeProtocol(rem.Config["protocol"]),
@@ -579,13 +638,7 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 				WebLoginURL:        strings.TrimSpace(rem.Config["web_login_url"]),
 				WebAPIURL:          strings.TrimSpace(rem.Config["web_api_url"]),
 				WebOrigin:          strings.TrimSpace(rem.Config["web_origin"]),
-				OnTokenUpdate: func(accessToken string, expiresAt time.Time) {
-					updated := map[string]string{"access_token": accessToken}
-					if !expiresAt.IsZero() {
-						updated["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
-					}
-					_ = updateCredentials(updated)
-				},
+				OnTokenUpdate:      onTokenUpdate,
 			})
 			if cerr != nil {
 				testErr = cerr
@@ -605,7 +658,7 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case string(provider.DriverS3):
-		backend, oerr := s.openRemoteBackend(ctx, rem, "")
+		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh)
 		if oerr != nil {
 			testErr = oerr
 		} else {
@@ -630,7 +683,7 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
-		backend, oerr := s.openRemoteBackend(ctx, rem, "")
+		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh)
 		if oerr != nil {
 			testErr = oerr
 		} else {
@@ -639,22 +692,62 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	latency := time.Since(start).Milliseconds()
+	return accountInfo, latencyMs, testErr
+}
+
+func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rem, err := s.store.GetRemote(r.Context(), s.cipher, id)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
+		return
+	}
+
+	proxyURL, inheritedProxy, err := s.remoteProxySnapshot(r.Context(), rem)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "SETTINGS_READ_FAILED", err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	accountInfo, latency, testErr := s.probeRemoteConnection(ctx, rem, proxyURL, true)
+
+	if r.Context().Err() != nil {
+		return
+	}
+	status, lastError := "ready", ""
 	if testErr != nil {
-		status := "error"
+		status, lastError = "error", testErr.Error()
 		if errors.Is(testErr, provider.ErrAuthExpired) {
 			status = "auth_expired"
 		}
-		_ = s.store.UpdateRemoteStatus(r.Context(), rem.ID, status, testErr.Error())
+	}
+	if err := s.store.UpdateRemoteStatusIfCurrent(r.Context(), rem, inheritedProxy, status, lastError); err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "REMOTE_TEST_STALE", "测试期间连接配置已变化，请重新测试")
+		} else {
+			writeError(w, http.StatusInternalServerError, "REMOTE_TEST_STATUS_FAILED", err.Error())
+		}
+		return
+	}
+	if testErr != nil {
 		writeData(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latency,
-			"message":    testErr.Error(),
+			"message":    lastError,
 		})
 		return
 	}
 
-	_ = s.store.UpdateRemoteStatus(r.Context(), rem.ID, "ready", "")
 	resp := map[string]any{
 		"ok":         true,
 		"latency_ms": latency,
@@ -683,11 +776,16 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
 		return
 	}
+	proxyURL, inheritedProxy, err := s.remoteProxySnapshot(r.Context(), rem)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "SETTINGS_READ_FAILED", err.Error())
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
-	backend, err := s.openRemoteBackend(ctx, rem, "")
+	backend, err := s.openRemoteBackendWithProxy(ctx, rem, "", &proxyURL)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BACKEND_OPEN_FAILED", err.Error())
 		return
@@ -697,7 +795,10 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 	entries, err := backend.List(ctx, browsePath)
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
-			_ = s.store.UpdateRemoteStatus(r.Context(), rem.ID, "auth_expired", err.Error())
+			if updateErr := s.store.UpdateRemoteStatusIfCurrent(r.Context(), rem, inheritedProxy, "auth_expired", err.Error()); errors.Is(updateErr, store.ErrConflict) {
+				writeError(w, http.StatusConflict, "REMOTE_BROWSE_STALE", "浏览期间连接配置已变化，请重试")
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "AUTH_EXPIRED", err.Error())
 			return
 		}
@@ -804,8 +905,12 @@ func (s *Server) handleOneDrivePollDevice(w http.ResponseWriter, r *http.Request
 	sid := r.PathValue("sid")
 	s.oauthSessions.mu.Lock()
 	sess, ok := s.oauthSessions.onedrive[sid]
+	if ok && time.Now().After(sess.ExpiresAt) {
+		delete(s.oauthSessions.onedrive, sid)
+		ok = false
+	}
 	s.oauthSessions.mu.Unlock()
-	if !ok || time.Now().After(sess.ExpiresAt) {
+	if !ok {
 		writeData(w, http.StatusOK, map[string]any{
 			"status":  string(provider.DevicePollExpired),
 			"message": "设备码会话已过期，请重新获取",
@@ -1248,7 +1353,7 @@ func (s *Server) handleQuarkQRPoll(w http.ResponseWriter, r *http.Request) {
 
 	if expired {
 		if ok && entry.Session != nil {
-			_ = entry.Session.Close()
+			closeQuarkQRSession(entry)
 		}
 		writeData(w, http.StatusOK, map[string]any{
 			"status":  string(quark.QRAuthExpired),
@@ -1628,7 +1733,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.scheduler.RunNow(context.Background(), id, engine.TriggerManual)
 	if errors.Is(err, engine.ErrTaskAlreadyRunning) {
-		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务正在同步中")
+		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务正在同步或处理文件冲突")
 		return
 	}
 	if isNotFound(err) {
@@ -1664,7 +1769,14 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
 		return
 	}
-	if err := s.scheduler.Resume(context.Background(), id); err != nil {
+	resumeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	err := s.scheduler.Resume(resumeCtx, id)
+	cancel()
+	if errors.Is(err, engine.ErrTaskResolvingConflict) {
+		writeError(w, http.StatusConflict, "CONFLICT_TASK_BUSY", "该任务正在处理文件冲突，请稍后重试")
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "TASK_RESUME_FAILED", err.Error())
 		return
 	}
@@ -1677,7 +1789,10 @@ func (s *Server) handleRescanTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "SCHEDULER_UNAVAILABLE", "同步调度器未初始化")
 		return
 	}
-	if err := s.scheduler.Rescan(context.Background(), id); err != nil {
+	if err := s.scheduler.Rescan(context.Background(), id); errors.Is(err, engine.ErrTaskAlreadyRunning) {
+		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务正在同步或处理文件冲突")
+		return
+	} else if err != nil {
 		writeError(w, http.StatusBadRequest, "TASK_RESCAN_FAILED", err.Error())
 		return
 	}
@@ -1731,6 +1846,15 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
+	nextStatus := "resolved"
+	switch req.Action {
+	case "acknowledge":
+		nextStatus = "acknowledged"
+	case "delete_copy", "keep_local", "keep_remote":
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_ACTION", "不支持的冲突处理动作")
+		return
+	}
 	c, err := s.store.GetConflict(r.Context(), id)
 	if isNotFound(err) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "冲突记录不存在")
@@ -1745,12 +1869,49 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nextStatus := "resolved"
-	switch req.Action {
-	case "acknowledge":
-		nextStatus = "acknowledged"
-	case "delete_copy", "keep_local", "keep_remote":
-		if err := s.resolveConflictFiles(r.Context(), c, req.Action); err != nil {
+	ctx := r.Context()
+	var reconcileAfterRelease bool
+	if nextStatus == "resolved" && s.scheduler != nil {
+		var release func(bool)
+		ctx, release, err = s.scheduler.AcquireTaskForConflict(ctx, c.TaskID, 30*time.Second)
+		if err != nil {
+			switch {
+			case errors.Is(err, engine.ErrTaskResolvingConflict):
+				writeError(w, http.StatusConflict, "CONFLICT_TASK_BUSY", "同一同步任务正在处理另一项文件冲突")
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+				writeError(w, http.StatusConflict, "TASK_STILL_RUNNING", "本次冲突处理未能开始，请重试")
+			case isNotFound(err):
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "同步任务不存在")
+			default:
+				writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
+			}
+			return
+		}
+		defer func() { release(reconcileAfterRelease) }()
+	}
+
+	if err := s.store.ClaimConflict(ctx, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "冲突记录不存在")
+		} else {
+			writeError(w, http.StatusConflict, "CONFLICT_BUSY", "此冲突记录正在由其他请求处理")
+		}
+		return
+	}
+	claimed := true
+	defer func() {
+		if claimed {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = s.store.ReleaseConflict(releaseCtx, id)
+		}
+	}()
+
+	var reconcileDirectory bool
+	commitCtx := ctx
+	if nextStatus == "resolved" {
+		reconcileDirectory, err = s.resolveConflictFiles(ctx, c, req.Action)
+		if err != nil {
 			code := http.StatusInternalServerError
 			errCode := "CONFLICT_FILES_FAILED"
 			if errors.Is(err, errInvalidConflictPath) {
@@ -1763,18 +1924,41 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 			writeError(w, code, errCode, fmt.Sprintf("执行冲突文件处理失败: %v", err))
 			return
 		}
-		nextStatus = "resolved"
-	default:
-		writeError(w, http.StatusBadRequest, "INVALID_ACTION", "不支持的冲突处理动作")
-		return
+		// File writes already succeeded. Persist their outcome even if the client disconnects.
+		var cancel context.CancelFunc
+		commitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
 	}
 
-	if err := s.store.ResolveConflict(r.Context(), id, nextStatus); err != nil {
+	if err := s.store.ResolveConflict(commitCtx, id, nextStatus); err != nil {
 		writeError(w, http.StatusInternalServerError, "CONFLICT_RESOLVE_FAILED", err.Error())
 		return
 	}
+	claimed = false
+	reconcileAfterRelease = reconcileDirectory
 	writeData(w, http.StatusOK, map[string]string{
 		"id":     id,
 		"status": nextStatus,
+	})
+}
+
+func (s *Server) handleAcknowledgeAllConflicts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RemoteID string `json:"remote_id"`
+		TaskID   string `json:"task_id"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+			return
+		}
+	}
+	acknowledged, err := s.store.AcknowledgeAllConflicts(r.Context(), req.RemoteID, req.TaskID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "CONFLICTS_ACK_ALL_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]int64{
+		"acknowledged": acknowledged,
 	})
 }

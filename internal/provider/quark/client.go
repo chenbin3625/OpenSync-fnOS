@@ -135,21 +135,21 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	return &Client{
-		profile:          profile,
-		baseURL:          baseURL,
-		accountURL:       accountURL,
-		qrAuthURL:        qrAuthURL,
-		rootFID:          rootFID,
-		userAgent:        ua,
-		httpClient:       httpClient,
-		cookies:          NewCookieStore(cfg.Cookie, cfg.OnCookieUpdate),
-		limiter:          NewRateLimiter(cfg.RateLimitQPS, cfg.RateLimitBurst),
-		backoff:          backoff,
-		pageSize:         pageSize,
-		partSizeOverride: cfg.PartSize,
-		streamRapidLimit: defaultStreamInMemoryRapidLimit,
-		fidCache:         newPathFIDCacheWithRoot(cfg.CacheCapacity, rootFID),
-		dirCache:         newDirListCache(cacheTTL),
+		profile:           profile,
+		baseURL:           baseURL,
+		accountURL:        accountURL,
+		qrAuthURL:         qrAuthURL,
+		rootFID:           rootFID,
+		userAgent:         ua,
+		httpClient:        httpClient,
+		cookies:           NewCookieStore(cfg.Cookie, cfg.OnCookieUpdate),
+		limiter:           NewRateLimiter(cfg.RateLimitQPS, cfg.RateLimitBurst),
+		backoff:           backoff,
+		pageSize:          pageSize,
+		partSizeOverride:  cfg.PartSize,
+		streamRapidLimit:  defaultStreamInMemoryRapidLimit,
+		fidCache:          newPathFIDCacheWithRoot(cfg.CacheCapacity, rootFID),
+		dirCache:          newDirListCache(cacheTTL),
 		taskPollInterval:  pollInterval,
 		taskMaxPolls:      maxPolls,
 		lastKeepalive:     time.Now(),
@@ -254,6 +254,23 @@ func (c *Client) applyHeaders(req *http.Request) {
 	if cookie := c.cookies.Header(); cookie != "" {
 		req.Header.Set("Cookie", cookie)
 	}
+}
+
+func (c *Client) validateDownloadURL(raw string) (string, bool, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false, errors.New("invalid quark download URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false, errors.New("quark download URL must use HTTP or HTTPS")
+	}
+	base, baseErr := url.Parse(c.baseURL)
+	sameOrigin := baseErr == nil && strings.EqualFold(base.Scheme, u.Scheme) && strings.EqualFold(base.Host, u.Host)
+	if !sameOrigin && scheme != "https" {
+		return "", false, errors.New("cross-origin quark download URL must use HTTPS")
+	}
+	return u.String(), sameOrigin, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.Values, payload any) (*apiEnvelope, error) {

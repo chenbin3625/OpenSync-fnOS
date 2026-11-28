@@ -8,12 +8,15 @@ import {
 import {
   Badge,
   Button,
-  Empty,
+  Card,
   Input,
+  List,
   Modal,
+  Popconfirm,
   Popover,
   Select,
   Space,
+  Spin,
   Switch,
   TabPane,
   Tabs,
@@ -24,15 +27,12 @@ import {
 } from '@douyinfe/semi-ui';
 import type { ColumnProps } from '@douyinfe/semi-ui/lib/es/table';
 import {
-  IconAlertTriangle,
   IconCopy,
   IconDownload,
   IconEyeOpened,
-  IconHistory,
   IconRefresh,
   IconSearch,
   IconTick,
-  IconTickCircle,
 } from '@douyinfe/semi-icons';
 import {
   api,
@@ -49,12 +49,14 @@ import {
 } from '../../lib/cloudsync';
 import { copyText } from '../../lib/clipboard';
 import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
 import {
   formatBytes,
   formatDuration,
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
+import { EmptyState, ListSkeleton, StatusBadge, TableSkeleton, type StatusTone } from '../SemiFeedback';
 
 const { Text } = Typography;
 
@@ -70,7 +72,8 @@ export interface GlobalHistoryModalProps {
 }
 
 function escapeCsvCell(value: unknown): string {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  if (/^[=+\-@]/.test(str)) str = `'${str}`;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -85,28 +88,28 @@ function getRunDurationSeconds(run: SyncRunItem): number | null {
   return diff >= 0 ? diff : 0;
 }
 
-function getRunStatusMeta(status: string): { dot: string; label: string; isError?: boolean } {
+function getRunStatusMeta(status: string): { tone: StatusTone; label: string; isError?: boolean } {
   switch (status) {
     case 'ok':
     case 'completed':
     case 'success':
-      return { dot: 'cs-status-dot-ok', label: '完成' };
+      return { tone: 'normal', label: '完成' };
     case 'running':
     case 'scanning':
     case 'diffing':
-      return { dot: 'cs-status-dot-syncing', label: '运行中' };
+      return { tone: 'syncing', label: '运行中' };
     case 'partial':
-      return { dot: 'cs-status-dot-warn', label: '部分完成' };
+      return { tone: 'warn', label: '部分完成' };
     case 'circuit_open':
-      return { dot: 'cs-status-dot-error', label: '熔断拦截', isError: true };
+      return { tone: 'error', label: '熔断拦截', isError: true };
     case 'failed':
     case 'error':
-      return { dot: 'cs-status-dot-error', label: '失败', isError: true };
+      return { tone: 'error', label: '失败', isError: true };
     case 'cancelled':
     case 'canceled':
-      return { dot: 'cs-status-dot-paused', label: '已取消' };
+      return { tone: 'paused', label: '已取消' };
     default:
-      return { dot: 'cs-status-dot-paused', label: status || '未知' };
+      return { tone: 'paused', label: status || '未知' };
   }
 }
 
@@ -121,6 +124,7 @@ export default function GlobalHistoryModal({
   onConflictsChanged,
 }: GlobalHistoryModalProps) {
   const queryClient = useQueryClient();
+  const { isMobile, isCompact } = useViewport();
   const [activeTab, setActiveTab] = useState<'logs' | 'conflicts' | 'runs'>(initialTab);
 
   // Logs tab filters
@@ -193,7 +197,7 @@ export default function GlobalHistoryModal({
   const taskOptions = useMemo(
     () => [
       { value: 'all', label: '全部任务' },
-      ...filteredTasksForLogs.map((t) => ({ value: t.id, label: t.name })),
+      ...filteredTasksForLogs.map((t) => ({ value: t.id, label: t.local_path })),
     ],
     [filteredTasksForLogs],
   );
@@ -220,6 +224,7 @@ export default function GlobalHistoryModal({
       'global-logs-search',
       logRemoteFilter,
       logTaskFilter,
+      logActionFilter,
       logStatusFilter,
       debouncedLogKeyword,
     ],
@@ -229,6 +234,7 @@ export default function GlobalHistoryModal({
       api.searchLogs({
         remote_id: logRemoteFilter,
         task_id: logTaskFilter,
+        action_type: logActionFilter,
         status: logStatusFilter,
         q: debouncedLogKeyword,
         limit: 50,
@@ -252,10 +258,14 @@ export default function GlobalHistoryModal({
     return out;
   }, [logsPages]);
 
-  const visibleLogs = useMemo(() => {
-    if (logActionFilter === 'all') return allLoadedLogs;
-    return allLoadedLogs.filter((item) => item.action_type === logActionFilter);
-  }, [allLoadedLogs, logActionFilter]);
+  const visibleLogs = allLoadedLogs;
+
+  const hasLogFilters =
+    logRemoteFilter !== 'all' ||
+    logTaskFilter !== 'all' ||
+    logActionFilter !== 'all' ||
+    logStatusFilter !== 'all' ||
+    Boolean(debouncedLogKeyword);
 
   const totalMatchedLogs = logsPages?.pages?.[0]?.total ?? 0;
 
@@ -310,10 +320,33 @@ export default function GlobalHistoryModal({
       queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
       queryClient.invalidateQueries({ queryKey: ['conflicts'] });
       queryClient.invalidateQueries({ queryKey: ['system-info'] });
+      queryClient.invalidateQueries({ queryKey: ['system-stats'] });
       onConflictsChanged();
     },
     onError: (err) => {
       notify.error(err instanceof Error ? err.message : '操作失败');
+    },
+  });
+
+  const ackAllMutation = useMutation({
+    mutationFn: () =>
+      api.acknowledgeAllConflicts({
+        remote_id: conflictRemoteFilter !== 'all' ? conflictRemoteFilter : undefined,
+      }),
+    onSuccess: (res) => {
+      notify.success(
+        res.acknowledged > 0
+          ? `已批量确认 ${res.acknowledged} 条待处理冲突`
+          : '当前无待处理冲突',
+      );
+      queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
+      queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+      queryClient.invalidateQueries({ queryKey: ['system-info'] });
+      queryClient.invalidateQueries({ queryKey: ['system-stats'] });
+      onConflictsChanged();
+    },
+    onError: (err) => {
+      notify.error(err instanceof Error ? err.message : '批量确认失败');
     },
   });
 
@@ -338,12 +371,12 @@ export default function GlobalHistoryModal({
     }
   };
 
-  const resolveOwner = (taskId: string): { remoteName: string; taskName: string } => {
+  const resolveOwner = (taskId: string): { remoteName: string; taskPath: string } => {
     const task = taskMap.get(taskId);
     const remote = task ? remoteMap.get(task.remote_id) : undefined;
     return {
       remoteName: remote?.name ?? '—',
-      taskName: task?.name ?? taskId.slice(0, 8),
+      taskPath: task?.local_path ?? taskId.slice(0, 8),
     };
   };
 
@@ -355,7 +388,7 @@ export default function GlobalHistoryModal({
     const header = [
       '时间',
       '云端连接',
-      '同步任务',
+      '源目录',
       '动作',
       '相对路径',
       '大小(B)',
@@ -370,7 +403,7 @@ export default function GlobalHistoryModal({
         return [
           formatTimestamp(row.created_at),
           owner.remoteName,
-          owner.taskName,
+          owner.taskPath,
           ACTION_TYPE_TEXT[row.action_type] ?? row.action_type,
           row.rel_path,
           row.bytes,
@@ -404,7 +437,7 @@ export default function GlobalHistoryModal({
       trigger="click"
       position="bottomLeft"
       content={
-        <div style={{ maxWidth: 460, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ maxWidth: 'min(460px, calc(100vw - 32px))', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <Text strong type="danger" size="small">
               {title}
@@ -420,18 +453,13 @@ export default function GlobalHistoryModal({
             </Button>
           </div>
           <div
-            className="cs-mono"
+            className="cs-code"
             style={{
               maxHeight: 220,
               overflowY: 'auto',
               whiteSpace: 'pre-wrap',
               wordBreak: 'break-all',
-              backgroundColor: 'var(--semi-color-fill-0)',
-              border: '1px solid var(--semi-color-border)',
-              borderRadius: 6,
-              padding: '8px 10px',
               color: 'var(--semi-color-danger)',
-              lineHeight: 1.5,
             }}
           >
             {errorText}
@@ -441,20 +469,31 @@ export default function GlobalHistoryModal({
     >
       <span
         style={{
-          display: 'inline-flex',
+          display: 'flex',
           alignItems: 'center',
           gap: 6,
           cursor: 'pointer',
-          maxWidth: '100%',
+          minWidth: 0,
+          width: '100%',
         }}
       >
-        <Tooltip content="点击展开完整错误信息">
+        <Tooltip
+          content={
+            <div style={{ maxWidth: 420, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+              {errorText}
+            </div>
+          }
+        >
           <Text
             type="danger"
             size="small"
             ellipsis={{ showTooltip: false }}
             style={{
-              maxWidth: 320,
+              minWidth: 0,
+              flex: '0 1 auto',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
               textDecoration: 'underline',
               textDecorationStyle: 'dotted',
             }}
@@ -473,22 +512,33 @@ export default function GlobalHistoryModal({
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 152,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 166,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
-      title: '连接 / 任务',
+      title: '连接 / 源目录',
       dataIndex: 'task_id',
-      width: 164,
+      width: 184,
+      ellipsis: { showTitle: false },
       render: (id: string) => {
         const owner = resolveOwner(id);
         return (
           <div style={{ minWidth: 0 }}>
-            <Text size="small" strong ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: 148 }}>
+            <Text strong ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
               {owner.remoteName}
             </Text>
-            <Text size="small" type="tertiary" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: 148 }}>
-              {owner.taskName}
+            <Text
+              size="small"
+              type="tertiary"
+              className="cs-mono"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {owner.taskPath}
             </Text>
           </div>
         );
@@ -497,9 +547,9 @@ export default function GlobalHistoryModal({
     {
       title: '动作',
       dataIndex: 'action_type',
-      width: 96,
+      width: 92,
       render: (act: string) => (
-        <Tag size="small" color="grey" type="light">
+        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
           {ACTION_TYPE_TEXT[act] ?? act}
         </Tag>
       ),
@@ -507,11 +557,12 @@ export default function GlobalHistoryModal({
     {
       title: '相对路径',
       dataIndex: 'rel_path',
+      ellipsis: { showTitle: false },
       render: (path: string, record) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-          <span className="cs-mono" style={{ wordBreak: 'break-all' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, width: '100%' }}>
+          <Text className="cs-mono" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
             {path}
-          </span>
+          </Text>
           {record.error_msg && renderErrorPopover(record.error_msg, '传输错误详情')}
         </div>
       ),
@@ -519,28 +570,30 @@ export default function GlobalHistoryModal({
     {
       title: '大小 / 耗时',
       dataIndex: 'bytes',
-      width: 120,
+      width: 112,
       render: (bytes: number, record) => (
-        <div className="cs-mono" style={{ color: 'var(--semi-color-text-2)' }}>
+        <div className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
           <div>{formatBytes(bytes)}</div>
-          <div style={{ color: 'var(--semi-color-text-3)' }}>{record.duration_ms} ms</div>
+          <div style={{ color: 'var(--semi-color-text-3)', fontSize: 'var(--fn-font-xs)' }}>
+            {record.duration_ms} ms
+          </div>
         </div>
       ),
     },
     {
       title: '状态',
       dataIndex: 'status',
-      width: 74,
+      width: 78,
       render: (status: string) => {
         if (status === 'failed' || status === 'error') {
           return (
-            <Tag size="small" color="red" type="light">
+            <Tag size="small" color="red" type="light" style={{ whiteSpace: 'nowrap' }}>
               失败
             </Tag>
           );
         }
         return (
-          <Text size="small" type="secondary">
+          <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>
             {getStatusTagMeta(status).label}
           </Text>
         );
@@ -552,38 +605,53 @@ export default function GlobalHistoryModal({
     {
       title: '冲突文件路径',
       dataIndex: 'rel_path',
+      ellipsis: { showTitle: false },
       render: (val: string, record) => (
         <div
-          style={{ display: 'flex', flexDirection: 'column', gap: 2, cursor: 'pointer' }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 2, cursor: 'pointer', minWidth: 0, width: '100%' }}
           onClick={() => onInspectConflict(record)}
         >
-          <span className="cs-mono" style={{ fontWeight: 500, wordBreak: 'break-all' }}>
+          <Text
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%', fontWeight: 500 }}
+          >
             {val}
-          </span>
+          </Text>
           {record.conflict_copy_path && (
-            <span
+            <Text
+              size="small"
+              type="secondary"
               className="cs-mono"
-              style={{ color: 'var(--semi-color-text-2)', wordBreak: 'break-all' }}
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
             >
               副本：{record.conflict_copy_path}
-            </span>
+            </Text>
           )}
         </div>
       ),
     },
     {
-      title: '连接 / 任务',
+      title: '连接 / 源目录',
       dataIndex: 'task_id',
-      width: 156,
+      width: 176,
+      ellipsis: { showTitle: false },
       render: (id: string) => {
         const owner = resolveOwner(id);
         return (
-          <div>
-            <Text size="small" strong ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: 140 }}>
+          <div style={{ minWidth: 0 }}>
+            <Text strong ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
               {owner.remoteName}
             </Text>
-            <Text size="small" type="tertiary" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: 140 }}>
-              {owner.taskName}
+            <Text
+              size="small"
+              type="tertiary"
+              className="cs-mono"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {owner.taskPath}
             </Text>
           </div>
         );
@@ -594,7 +662,7 @@ export default function GlobalHistoryModal({
       dataIndex: 'conflict_type',
       width: 118,
       render: (val: string) => (
-        <Tag size="small" color="grey" type="light">
+        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
           {CONFLICT_TYPE_TEXT[val] ?? val}
         </Tag>
       ),
@@ -602,9 +670,9 @@ export default function GlobalHistoryModal({
     {
       title: '状态',
       dataIndex: 'status',
-      width: 78,
+      width: 80,
       render: (status: string) => (
-        <Tag size="small" color={status === 'open' ? 'amber' : 'grey'} type="light">
+        <Tag size="small" color={status === 'open' ? 'amber' : 'grey'} type="light" style={{ whiteSpace: 'nowrap' }}>
           {getStatusTagMeta(status).label}
         </Tag>
       ),
@@ -612,13 +680,17 @@ export default function GlobalHistoryModal({
     {
       title: '发现时间',
       dataIndex: 'created_at',
-      width: 148,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 166,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
       title: '操作',
       dataIndex: 'id',
-      width: 186,
+      width: 204,
       align: 'right',
       render: (id: string, record) => {
         const ackLoading = quickAckMutation.isPending && quickAckMutation.variables === id;
@@ -655,22 +727,33 @@ export default function GlobalHistoryModal({
     {
       title: '开始时间',
       dataIndex: 'started_at',
-      width: 152,
-      render: (ts: number) => <span className="cs-mono">{formatTimestamp(ts)}</span>,
+      width: 166,
+      render: (ts: number) => (
+        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+          {formatTimestamp(ts)}
+        </span>
+      ),
     },
     {
-      title: '连接 / 任务',
+      title: '连接 / 源目录',
       dataIndex: 'task_id',
-      width: 160,
+      width: 184,
+      ellipsis: { showTitle: false },
       render: (id: string) => {
         const owner = resolveOwner(id);
         return (
-          <div>
-            <Text size="small" strong ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: 144 }}>
+          <div style={{ minWidth: 0 }}>
+            <Text strong ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
               {owner.remoteName}
             </Text>
-            <Text size="small" type="tertiary" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: 144 }}>
-              {owner.taskName}
+            <Text
+              size="small"
+              type="tertiary"
+              className="cs-mono"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {owner.taskPath}
             </Text>
           </div>
         );
@@ -679,9 +762,9 @@ export default function GlobalHistoryModal({
     {
       title: '触发',
       dataIndex: 'trigger_type',
-      width: 92,
+      width: 96,
       render: (val: string) => (
-        <Tag size="small" color="grey" type="light">
+        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
           {TRIGGER_TYPE_TEXT[val] ?? val}
         </Tag>
       ),
@@ -693,11 +776,12 @@ export default function GlobalHistoryModal({
       render: (status: string) => {
         const meta = getRunStatusMeta(status);
         return (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span className={`cs-status-dot ${meta.dot}`} />
-            <Text size="small" type={meta.isError ? 'danger' : 'secondary'}>
-              {meta.label}
-            </Text>
+          <span style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center' }}>
+            <StatusBadge
+              tone={meta.tone}
+              label={meta.label}
+              textType={meta.isError ? 'danger' : 'secondary'}
+            />
           </span>
         );
       },
@@ -705,22 +789,27 @@ export default function GlobalHistoryModal({
     {
       title: '耗时',
       dataIndex: 'finished_at',
-      width: 78,
+      width: 80,
       render: (_val, record) => {
         const sec = getRunDurationSeconds(record);
         return (
-          <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)' }}>
+          <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
             {sec === null ? '进行中' : formatDuration(sec)}
           </span>
         );
       },
     },
     {
-      title: '变更统计',
+      title: <span style={{ whiteSpace: 'nowrap' }}>变更统计</span>,
       dataIndex: 'files_scanned',
+      ellipsis: { showTitle: false },
       render: (_val, r) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <span className="cs-mono" style={{ color: 'var(--semi-color-text-1)' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
+          <Text
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%', whiteSpace: 'nowrap', color: 'var(--semi-color-text-1)' }}
+          >
             ↑ {r.uploaded_cnt} · ↓ {r.downloaded_cnt} · 删 {r.deleted_cnt}
             {r.moved_cnt > 0 ? ` · 移 ${r.moved_cnt}` : ''}
             {r.conflict_cnt > 0 && (
@@ -733,10 +822,16 @@ export default function GlobalHistoryModal({
                 失败 {r.failed_cnt}
               </span>
             )}
-          </span>
-          <span className="cs-mono" style={{ color: 'var(--semi-color-text-3)' }}>
+          </Text>
+          <Text
+            size="small"
+            type="tertiary"
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%', whiteSpace: 'nowrap' }}
+          >
             扫描 {r.files_scanned} · ↑ {formatBytes(r.bytes_up)} · ↓ {formatBytes(r.bytes_down)}
-          </span>
+          </Text>
           {r.error_summary && renderErrorPopover(r.error_summary, '执行批次错误详情')}
         </div>
       ),
@@ -791,20 +886,13 @@ export default function GlobalHistoryModal({
             icon={<IconRefresh />}
             loading={activeTabFetching}
             onClick={handleRefreshActiveTab}
+            aria-label="刷新"
           >
-            刷新
+            {isCompact ? null : '刷新'}
           </Button>
         }
       >
-        <TabPane
-          itemKey="logs"
-          tab={
-            <Space spacing={6}>
-              <IconHistory size="small" />
-              <span>全部历史记录</span>
-            </Space>
-          }
-        >
+        <TabPane itemKey="logs" tab={isCompact ? '历史' : '全部历史记录'}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12 }}>
             <div
               style={{
@@ -815,31 +903,31 @@ export default function GlobalHistoryModal({
                 flexWrap: 'wrap',
               }}
             >
-              <Space wrap spacing={8}>
+              <div className="cs-filter-controls">
                 <Select
                   size="small"
-                  style={{ width: 156 }}
+                  className="cs-filter-select"
                   value={logRemoteFilter}
                   onChange={(v) => setLogRemoteFilter(String(v ?? 'all'))}
                   optionList={remoteOptions}
                 />
                 <Select
                   size="small"
-                  style={{ width: 146 }}
+                  className="cs-filter-select"
                   value={logTaskFilter}
                   onChange={(v) => setLogTaskFilter(String(v ?? 'all'))}
                   optionList={taskOptions}
                 />
                 <Select
                   size="small"
-                  style={{ width: 112 }}
+                  className="cs-filter-select-sm"
                   value={logActionFilter}
                   onChange={(v) => setLogActionFilter(String(v ?? 'all'))}
                   optionList={actionOptions}
                 />
                 <Select
                   size="small"
-                  style={{ width: 104 }}
+                  className="cs-filter-select-sm"
                   value={logStatusFilter}
                   onChange={(v) => setLogStatusFilter(String(v ?? 'all'))}
                   optionList={[
@@ -851,14 +939,14 @@ export default function GlobalHistoryModal({
                 />
                 <Input
                   size="small"
-                  style={{ width: 210 }}
+                  className="cs-filter-search"
                   prefix={<IconSearch />}
                   showClear
                   value={logKeyword}
                   onChange={setLogKeyword}
                   placeholder="搜索路径或错误关键词..."
                 />
-              </Space>
+              </div>
 
               <Button
                 size="small"
@@ -867,28 +955,100 @@ export default function GlobalHistoryModal({
                 icon={<IconDownload />}
                 disabled={visibleLogs.length === 0}
                 onClick={handleExportCsv}
+                style={isMobile ? { width: '100%' } : undefined}
               >
                 导出 CSV
               </Button>
             </div>
 
-            <Table
-              size="small"
-              rowKey="id"
-              loading={logsLoading}
-              columns={logColumns}
-              dataSource={visibleLogs}
-              pagination={false}
-              scroll={{ y: 360 }}
-              empty={
-                <Empty
-                  className="cs-empty"
-                  image={<IconHistory className="cs-empty-icon" />}
-                  title="暂无匹配的历史记录"
-                  description="调整筛选条件或触发同步任务后，单文件传输明细将显示在此。"
+            {logsLoading && visibleLogs.length === 0 ? (
+              isMobile ? (
+                <ListSkeleton rows={5} />
+              ) : (
+                <TableSkeleton rows={5} />
+              )
+            ) : isMobile ? (
+              visibleLogs.length === 0 ? (
+                <EmptyState
+                  variant={hasLogFilters ? 'noResult' : 'noContent'}
+                  title={hasLogFilters ? '暂无匹配的历史记录' : '暂无历史记录'}
+                  description="调整筛选条件或触发同步任务后，单文件传输明细将显示在此"
                 />
-              }
-            />
+              ) : (
+                <Card bodyStyle={{ padding: 0 }}>
+                  <Spin spinning={logsFetching && !logsFetchingMore}>
+                    <List
+                      size="small"
+                      split
+                      dataSource={visibleLogs}
+                      renderItem={(record) => {
+                        const owner = resolveOwner(record.task_id);
+                        const isFailed = record.status === 'failed' || record.status === 'error';
+                        return (
+                          <List.Item
+                            key={record.id}
+                            className="cs-mobile-card-item"
+                            main={
+                              <div className="cs-mobile-card-body">
+                                <div className="cs-mobile-card-row">
+                                  <Space spacing={6}>
+                                    <Tag size="small" color="grey" type="light">
+                                      {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
+                                    </Tag>
+                                    {isFailed ? (
+                                      <Tag size="small" color="red" type="light">
+                                        失败
+                                      </Tag>
+                                    ) : (
+                                      <Text size="small" type="secondary">
+                                        {getStatusTagMeta(record.status).label}
+                                      </Text>
+                                    )}
+                                  </Space>
+                                  <Text size="small" type="tertiary" className="cs-mono">
+                                    {formatTimestamp(record.created_at)}
+                                  </Text>
+                                </div>
+
+                                <div className="cs-mobile-card-path">{record.rel_path}</div>
+
+                                {record.error_msg && renderErrorPopover(record.error_msg, '传输错误详情')}
+
+                                <div className="cs-mobile-card-row">
+                                  <Text size="small" type="tertiary" ellipsis>
+                                    {owner.remoteName} · {owner.taskPath}
+                                  </Text>
+                                  <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                                    {formatBytes(record.bytes)} · {record.duration_ms}ms
+                                  </Text>
+                                </div>
+                              </div>
+                            }
+                          />
+                        );
+                      }}
+                    />
+                  </Spin>
+                </Card>
+              )
+            ) : (
+              <Table
+                size="small"
+                rowKey="id"
+                loading={logsFetching && !logsFetchingMore}
+                columns={logColumns}
+                dataSource={visibleLogs}
+                pagination={false}
+                scroll={{ x: 'max(100%, 860px)', y: 360 }}
+                empty={
+                  <EmptyState
+                    variant={hasLogFilters ? 'noResult' : 'noContent'}
+                    title={hasLogFilters ? '暂无匹配的历史记录' : '暂无历史记录'}
+                    description="调整筛选条件或触发同步任务后，单文件传输明细将显示在此"
+                  />
+                }
+              />
+            )}
 
             <div
               style={{
@@ -896,6 +1056,7 @@ export default function GlobalHistoryModal({
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 8,
+                flexWrap: 'wrap',
                 paddingTop: 6,
                 borderTop: '1px solid var(--semi-color-border)',
               }}
@@ -926,11 +1087,16 @@ export default function GlobalHistoryModal({
         <TabPane
           itemKey="conflicts"
           tab={
-            <Space spacing={6}>
-              <IconAlertTriangle size="small" />
-              <span>同步冲突</span>
-              {conflictCount > 0 && <Badge count={conflictCount} type="danger" />}
-            </Space>
+            conflictCount > 0 ? (
+              <Space spacing={6}>
+                <span>{isCompact ? '冲突' : '同步冲突'}</span>
+                <Badge count={conflictCount} type="danger" />
+              </Space>
+            ) : isCompact ? (
+              '冲突'
+            ) : (
+              '同步冲突'
+            )
           }
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12 }}>
@@ -943,55 +1109,186 @@ export default function GlobalHistoryModal({
                 flexWrap: 'wrap',
               }}
             >
-              <Space wrap spacing={8}>
+              <div className="cs-filter-controls">
                 <Select
                   size="small"
-                  style={{ width: 170 }}
+                  className="cs-filter-select"
                   value={conflictRemoteFilter}
                   onChange={(v) => setConflictRemoteFilter(String(v ?? 'all'))}
                   optionList={remoteOptions}
                 />
                 <Input
                   size="small"
-                  style={{ width: 220 }}
+                  className="cs-filter-search"
                   prefix={<IconSearch />}
                   showClear
                   value={conflictKeyword}
                   onChange={setConflictKeyword}
                   placeholder="按文件路径或副本名搜索..."
                 />
-              </Space>
+              </div>
 
-              <Space spacing={8}>
-                <Switch size="small" checked={unresolvedOnly} onChange={setUnresolvedOnly} />
-                <Text size="small" type="secondary">
-                  仅显示待处理冲突
-                </Text>
+              <Space spacing={10} wrap>
+                <Space spacing={6}>
+                  <Switch size="small" checked={unresolvedOnly} onChange={setUnresolvedOnly} />
+                  <Text type="secondary">
+                    仅显示待处理冲突
+                  </Text>
+                </Space>
+                {(conflictCount > 0 || conflicts.some((c) => c.status === 'open')) && (
+                  <Popconfirm
+                    title={
+                      conflictRemoteFilter !== 'all'
+                        ? '确认该连接下的全部待处理冲突？'
+                        : '确认全部待处理冲突？'
+                    }
+                    content="仅将待处理冲突记录标记为已确认已知，不会修改或删除任何本地或云端文件。"
+                    okText="全部确认已知"
+                    cancelText="取消"
+                    onConfirm={() => ackAllMutation.mutate()}
+                  >
+                    <Button
+                      size="small"
+                      theme="light"
+                      type="tertiary"
+                      icon={<IconTick />}
+                      loading={ackAllMutation.isPending}
+                    >
+                      全部确认已知
+                    </Button>
+                  </Popconfirm>
+                )}
               </Space>
             </div>
 
-            <Table
-              size="small"
-              rowKey="id"
-              loading={conflictsLoading}
-              columns={conflictColumns}
-              dataSource={conflicts}
-              pagination={false}
-              scroll={{ y: 360 }}
-              empty={
-                <Empty
-                  className="cs-empty"
-                  image={
-                    <IconTickCircle
-                      className="cs-empty-icon"
-                      style={{ color: 'var(--semi-color-success)' }}
-                    />
+            {conflictsLoading && conflicts.length === 0 ? (
+              isMobile ? (
+                <ListSkeleton rows={5} />
+              ) : (
+                <TableSkeleton rows={5} />
+              )
+            ) : isMobile ? (
+              conflicts.length === 0 ? (
+                <EmptyState
+                  variant={debouncedConflictKeyword ? 'noResult' : 'success'}
+                  title={
+                    debouncedConflictKeyword
+                      ? '未找到匹配的冲突记录'
+                      : unresolvedOnly
+                        ? '无待处理同步冲突'
+                        : '暂无同步冲突记录'
                   }
-                  title={unresolvedOnly ? '无待处理同步冲突' : '暂无同步冲突记录'}
-                  description="当本地与云端同时修改同一文件时，冲突副本与双端快照将汇总于此。"
+                  description="当本地与云端同时修改同一文件时，冲突副本与双端快照将汇总于此"
                 />
-              }
-            />
+              ) : (
+                <Card bodyStyle={{ padding: 0 }}>
+                  <Spin spinning={conflictsFetching && !conflictsFetchingMore}>
+                    <List
+                      size="small"
+                      split
+                      dataSource={conflicts}
+                      renderItem={(record) => {
+                        const owner = resolveOwner(record.task_id);
+                        const ackLoading =
+                          quickAckMutation.isPending && quickAckMutation.variables === record.id;
+                        return (
+                          <List.Item
+                            key={record.id}
+                            className="cs-mobile-card-item"
+                            main={
+                              <div className="cs-mobile-card-body">
+                                <div className="cs-mobile-card-row">
+                                  <Space spacing={6} wrap>
+                                    <Tag size="small" color="grey" type="light">
+                                      {CONFLICT_TYPE_TEXT[record.conflict_type] ?? record.conflict_type}
+                                    </Tag>
+                                    <Tag
+                                      size="small"
+                                      color={record.status === 'open' ? 'amber' : 'grey'}
+                                      type="light"
+                                    >
+                                      {getStatusTagMeta(record.status).label}
+                                    </Tag>
+                                  </Space>
+                                  <Text size="small" type="tertiary" className="cs-mono">
+                                    {formatTimestamp(record.created_at)}
+                                  </Text>
+                                </div>
+
+                                <div
+                                  className="cs-mobile-card-path"
+                                  style={{ fontWeight: 500, cursor: 'pointer' }}
+                                  onClick={() => onInspectConflict(record)}
+                                >
+                                  {record.rel_path}
+                                </div>
+
+                                {record.conflict_copy_path && (
+                                  <Text size="small" type="secondary" className="cs-mono" style={{ wordBreak: 'break-all' }}>
+                                    副本：{record.conflict_copy_path}
+                                  </Text>
+                                )}
+
+                                <Text size="small" type="tertiary">
+                                  {owner.remoteName} · {owner.taskPath}
+                                </Text>
+
+                                <div className="cs-mobile-card-actions">
+                                  <Button
+                                    size="small"
+                                    theme="light"
+                                    type="tertiary"
+                                    icon={<IconEyeOpened />}
+                                    onClick={() => onInspectConflict(record)}
+                                  >
+                                    比对详情
+                                  </Button>
+                                  {record.status === 'open' && (
+                                    <Button
+                                      size="small"
+                                      theme="light"
+                                      type="primary"
+                                      icon={<IconTick />}
+                                      loading={ackLoading}
+                                      onClick={() => quickAckMutation.mutate(record.id)}
+                                    >
+                                      确认已知
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                            }
+                          />
+                        );
+                      }}
+                    />
+                  </Spin>
+                </Card>
+              )
+            ) : (
+              <Table
+                size="small"
+                rowKey="id"
+                loading={conflictsFetching && !conflictsFetchingMore}
+                columns={conflictColumns}
+                dataSource={conflicts}
+                pagination={false}
+                scroll={{ x: 'max(100%, 880px)', y: 360 }}
+                empty={
+                  <EmptyState
+                    variant={debouncedConflictKeyword ? 'noResult' : 'success'}
+                    title={
+                      debouncedConflictKeyword
+                        ? '未找到匹配的冲突记录'
+                        : unresolvedOnly
+                          ? '无待处理同步冲突'
+                          : '暂无同步冲突记录'
+                    }
+                    description="当本地与云端同时修改同一文件时，冲突副本与双端快照将汇总于此"
+                  />
+                }
+              />
+            )}
 
             {conflictsHasMore && (
               <div
@@ -1016,12 +1313,12 @@ export default function GlobalHistoryModal({
           </div>
         </TabPane>
 
-        <TabPane itemKey="runs" tab="执行批次">
+        <TabPane itemKey="runs" tab={isCompact ? '批次' : '执行批次'}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
               <Select
                 size="small"
-                style={{ width: 180 }}
+                className="cs-filter-select"
                 value={runRemoteFilter}
                 onChange={(v) => setRunRemoteFilter(String(v ?? 'all'))}
                 optionList={remoteOptions}
@@ -1031,23 +1328,108 @@ export default function GlobalHistoryModal({
               </Text>
             </div>
 
-            <Table
-              size="small"
-              rowKey="id"
-              loading={runsLoading}
-              columns={runColumns}
-              dataSource={runs}
-              pagination={false}
-              scroll={{ y: 380 }}
-              empty={
-                <Empty
-                  className="cs-empty"
-                  image={<IconHistory className="cs-empty-icon" />}
+            {runsLoading && runs.length === 0 ? (
+              isMobile ? (
+                <ListSkeleton rows={5} />
+              ) : (
+                <TableSkeleton rows={5} />
+              )
+            ) : isMobile ? (
+              runs.length === 0 ? (
+                <EmptyState
+                  variant="noContent"
                   title="暂无执行批次记录"
-                  description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录在此。"
+                  description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录在此"
                 />
-              }
-            />
+              ) : (
+                <Card bodyStyle={{ padding: 0 }}>
+                  <Spin spinning={runsFetching}>
+                    <List
+                      size="small"
+                      split
+                      dataSource={runs}
+                      renderItem={(record) => {
+                        const owner = resolveOwner(record.task_id);
+                        const meta = getRunStatusMeta(record.status);
+                        const sec = getRunDurationSeconds(record);
+                        return (
+                          <List.Item
+                            key={record.id}
+                            className="cs-mobile-card-item"
+                            main={
+                              <div className="cs-mobile-card-body">
+                                <div className="cs-mobile-card-row">
+                                  <Space spacing={6} wrap>
+                                    <StatusBadge
+                                      tone={meta.tone}
+                                      label={meta.label}
+                                      textType={meta.isError ? 'danger' : 'secondary'}
+                                    />
+                                    <Tag size="small" color="grey" type="light">
+                                      {TRIGGER_TYPE_TEXT[record.trigger_type] ?? record.trigger_type}
+                                    </Tag>
+                                  </Space>
+                                  <Text size="small" type="tertiary" className="cs-mono">
+                                    {sec === null ? '进行中' : formatDuration(sec)}
+                                  </Text>
+                                </div>
+
+                                <div className="cs-mobile-card-row">
+                                  <Text strong ellipsis>
+                                    {owner.remoteName} · {owner.taskPath}
+                                  </Text>
+                                  <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                                    {formatTimestamp(record.started_at)}
+                                  </Text>
+                                </div>
+
+                                <Text size="small" type="secondary" className="cs-mono">
+                                  ↑ {record.uploaded_cnt} · ↓ {record.downloaded_cnt} · 删 {record.deleted_cnt}
+                                  {record.moved_cnt > 0 ? ` · 移 ${record.moved_cnt}` : ''}
+                                  {record.conflict_cnt > 0 && (
+                                    <span style={{ color: 'var(--semi-color-warning)', marginLeft: 6 }}>
+                                      冲突 {record.conflict_cnt}
+                                    </span>
+                                  )}
+                                  {record.failed_cnt > 0 && (
+                                    <span style={{ color: 'var(--semi-color-danger)', marginLeft: 6 }}>
+                                      失败 {record.failed_cnt}
+                                    </span>
+                                  )}
+                                </Text>
+                                <Text size="small" type="tertiary" className="cs-mono">
+                                  扫描 {record.files_scanned} · ↑ {formatBytes(record.bytes_up)} · ↓{' '}
+                                  {formatBytes(record.bytes_down)}
+                                </Text>
+                                {record.error_summary &&
+                                  renderErrorPopover(record.error_summary, '执行批次错误详情')}
+                              </div>
+                            }
+                          />
+                        );
+                      }}
+                    />
+                  </Spin>
+                </Card>
+              )
+            ) : (
+              <Table
+                size="small"
+                rowKey="id"
+                loading={runsFetching}
+                columns={runColumns}
+                dataSource={runs}
+                pagination={false}
+                scroll={{ x: 'max(100%, 860px)', y: 380 }}
+                empty={
+                  <EmptyState
+                    variant="noContent"
+                    title="暂无执行批次记录"
+                    description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录在此"
+                  />
+                }
+              />
+            )}
           </div>
         </TabPane>
       </Tabs>

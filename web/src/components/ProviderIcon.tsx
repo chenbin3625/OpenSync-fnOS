@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import type { CSSProperties } from 'react';
+import { Avatar } from '@douyinfe/semi-ui';
 import { DRIVER_META, type DriverKey } from '../lib/format';
 
 import gdriveIcon from '../assets/providers/gdrive.svg';
@@ -113,7 +114,7 @@ export default function ProviderIcon({
   const label = DRIVER_META[driver]?.label ?? driver;
   const brandSrc = BRAND_ICON_SRC[driver];
 
-  const containerStyle: CSSProperties = framed
+  const avatarStyle: CSSProperties = framed
     ? {
         width: spec.box,
         height: spec.box,
@@ -122,38 +123,27 @@ export default function ProviderIcon({
         border: '1px solid var(--semi-color-border)',
         boxShadow: '0 1px 2px rgba(0, 0, 0, 0.04)',
         color: 'var(--semi-color-text-1)',
-        display: 'inline-flex',
-        alignItems: 'center',
-        justifyContent: 'center',
         flexShrink: 0,
-        lineHeight: 0,
-        userSelect: 'none',
       }
     : {
         width: spec.box,
         height: spec.box,
+        backgroundColor: 'transparent',
         color: 'var(--semi-color-text-1)',
-        display: 'inline-flex',
-        alignItems: 'center',
-        justifyContent: 'center',
         flexShrink: 0,
-        lineHeight: 0,
-        userSelect: 'none',
       };
 
   return (
-    <span
+    <Avatar
+      shape="square"
+      alt={label}
       className={`fn-provider-icon fn-provider-icon-${size}${framed ? ' fn-provider-icon-framed' : ''}`}
-      style={containerStyle}
-      role="img"
-      aria-label={label}
-      title={label}
+      style={avatarStyle}
     >
       {brandSrc ? (
         <img
           src={brandSrc}
-          alt=""
-          aria-hidden="true"
+          alt={label}
           width={iconPx}
           height={iconPx}
           draggable={false}
@@ -171,6 +161,6 @@ export default function ProviderIcon({
           px={iconPx}
         />
       )}
-    </span>
+    </Avatar>
   );
 }

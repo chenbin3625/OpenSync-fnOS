@@ -64,7 +64,6 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name                *string   `json:"name"`
 		LocalPath           *string   `json:"local_path"`
 		RemotePath          *string   `json:"remote_path"`
 		Mode                *string   `json:"mode"`
@@ -86,14 +85,6 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Name != nil {
-		name := strings.TrimSpace(*req.Name)
-		if name == "" {
-			writeError(w, http.StatusBadRequest, "INVALID_TASK", "任务名称不能为空")
-			return
-		}
-		existing.Name = name
-	}
 	if req.RemotePath != nil {
 		rp := *req.RemotePath
 		if rp == "" || !provider.ValidTaskRoot(rp) {
@@ -148,6 +139,13 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 				code = http.StatusForbidden
 			}
 			writeError(w, code, "INVALID_LOCAL_PATH", verr.Error())
+			return
+		}
+		if cerr := s.validateTaskLocalPathConflict(r.Context(), validLocal, id); cerr != nil {
+			if writeTaskPathConflictError(w, cerr) {
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", cerr.Error())
 			return
 		}
 		existing.LocalPath = validLocal
@@ -236,6 +234,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "同步任务不存在")
 			return
 		}
+		if writeTaskPathConflictError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "TASK_UPDATE_FAILED", err.Error())
 		return
 	}
@@ -264,12 +265,13 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
 
 	page, err := s.store.SearchTransferLogs(r.Context(), store.LogFilter{
-		TaskID:   strings.TrimSpace(q.Get("task_id")),
-		RemoteID: strings.TrimSpace(q.Get("remote_id")),
-		Status:   strings.TrimSpace(q.Get("status")),
-		Query:    strings.TrimSpace(q.Get("q")),
-		BeforeID: beforeID,
-		Limit:    limit,
+		TaskID:     strings.TrimSpace(q.Get("task_id")),
+		RemoteID:   strings.TrimSpace(q.Get("remote_id")),
+		ActionType: strings.TrimSpace(q.Get("action_type")),
+		Status:     strings.TrimSpace(q.Get("status")),
+		Query:      strings.TrimSpace(q.Get("q")),
+		BeforeID:   beforeID,
+		Limit:      limit,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "LOGS_SEARCH_FAILED", err.Error())
@@ -294,14 +296,20 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "REMOTES_SUMMARY_FAILED", err.Error())
 		return
 	}
+	openConflictsByRemote, err := s.store.OpenConflictsByRemote(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "CONFLICTS_BY_REMOTE_FAILED", err.Error())
+		return
+	}
 	watchUsed, watchLimit := s.currentWatchStats()
 
 	writeData(w, http.StatusOK, map[string]any{
-		"today":           today,
-		"today_by_remote": todayByRemote,
-		"watch_used":      watchUsed,
-		"watch_limit":     watchLimit,
-		"remotes_summary": remotesSummary,
+		"today":                    today,
+		"today_by_remote":          todayByRemote,
+		"open_conflicts_by_remote": openConflictsByRemote,
+		"watch_used":               watchUsed,
+		"watch_limit":              watchLimit,
+		"remotes_summary":          remotesSummary,
 	})
 }
 
@@ -622,17 +630,41 @@ func redactURLCredentials(raw string) string {
 		b.WriteString("://***:***@")
 		b.WriteString(u.Host)
 		b.WriteString(u.EscapedPath())
-		if u.RawQuery != "" {
-			b.WriteByte('?')
-			b.WriteString(u.RawQuery)
+		appendRedactedURLParts(&b, u)
+		return b.String()
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
+		if u.User != nil {
+			u.User = url.UserPassword("***", "***")
 		}
-		if u.Fragment != "" {
-			b.WriteByte('#')
-			b.WriteString(u.Fragment)
-		}
+		var b strings.Builder
+		b.WriteString(u.Scheme)
+		b.WriteString("://")
+		b.WriteString(u.Host)
+		b.WriteString(u.EscapedPath())
+		appendRedactedURLParts(&b, u)
 		return b.String()
 	}
 	return reURLCredentials.ReplaceAllString(raw, "${1}***:***@")
+}
+
+func appendRedactedURLParts(b *strings.Builder, u *url.URL) {
+	if u.RawQuery != "" {
+		q := u.Query()
+		for key, values := range q {
+			if isSecretKeyName(key) {
+				for i := range values {
+					values[i] = "[REDACTED]"
+				}
+				q[key] = values
+			}
+		}
+		b.WriteByte('?')
+		b.WriteString(q.Encode())
+	}
+	if u.Fragment != "" {
+		b.WriteString("#[REDACTED]")
+	}
 }
 
 func redactSecretsText(s string) string {

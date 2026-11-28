@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,6 +17,114 @@ var (
 	ErrNotFound = errors.New("record not found")
 	ErrConflict = errors.New("record conflict or in use")
 )
+
+// LocalPathConflictKind identifies how a candidate task local_path conflicts with an existing task.
+type LocalPathConflictKind string
+
+const (
+	PathConflictNone      LocalPathConflictKind = ""
+	PathConflictDuplicate LocalPathConflictKind = "duplicate"
+	PathConflictSubdir    LocalPathConflictKind = "subdir_of_synced_parent"
+	PathConflictParent    LocalPathConflictKind = "parent_of_synced_subdir"
+)
+
+// LocalPathConflictError is returned when a sync task's local_path duplicates or nests
+// with an existing sync task's local_path.
+type LocalPathConflictError struct {
+	Kind           LocalPathConflictKind
+	CandidatePath  string
+	ExistingTaskID string
+	ExistingPath   string
+}
+
+func (e *LocalPathConflictError) Error() string {
+	switch e.Kind {
+	case PathConflictDuplicate:
+		return fmt.Sprintf("源目录「%s」已存在同步任务，不能重复创建", e.ExistingPath)
+	case PathConflictSubdir:
+		return fmt.Sprintf("父目录「%s」已被同步，子目录「%s」禁止嵌套同步", e.ExistingPath, e.CandidatePath)
+	case PathConflictParent:
+		return fmt.Sprintf("子目录「%s」已被同步，父目录「%s」禁止嵌套同步，请先删除子目录同步任务", e.ExistingPath, e.CandidatePath)
+	default:
+		return fmt.Sprintf("源目录「%s」与已有任务「%s」冲突", e.CandidatePath, e.ExistingPath)
+	}
+}
+
+func (e *LocalPathConflictError) Unwrap() error {
+	return ErrConflict
+}
+
+// NormalizeLocalPath returns a canonical cleaned local path string (empty if blank).
+func NormalizeLocalPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
+func isStrictSubPath(child, parent string) bool {
+	if child == "" || parent == "" || child == parent {
+		return false
+	}
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// CheckLocalPathConflict checks whether candidate duplicates or nests with existing.
+func CheckLocalPathConflict(candidate, existing string) LocalPathConflictKind {
+	c := NormalizeLocalPath(candidate)
+	e := NormalizeLocalPath(existing)
+	if c == "" || e == "" {
+		return PathConflictNone
+	}
+	if c == e {
+		return PathConflictDuplicate
+	}
+	if isStrictSubPath(c, e) {
+		return PathConflictSubdir
+	}
+	if isStrictSubPath(e, c) {
+		return PathConflictParent
+	}
+	return PathConflictNone
+}
+
+// ValidateTaskLocalPathTx verifies inside tx that candidatePath does not duplicate or nest
+// with any existing sync task (other than excludeTaskID).
+func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, candidatePath, excludeTaskID string) error {
+	clean := NormalizeLocalPath(candidatePath)
+	if clean == "" {
+		return errors.New("源目录不能为空")
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, local_path FROM sync_tasks;`)
+	if err != nil {
+		return fmt.Errorf("query sync tasks for path validation: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, existingPath string
+		if err := rows.Scan(&id, &existingPath); err != nil {
+			return fmt.Errorf("scan sync task path: %w", err)
+		}
+		if excludeTaskID != "" && id == excludeTaskID {
+			continue
+		}
+		if kind := CheckLocalPathConflict(clean, existingPath); kind != PathConflictNone {
+			return &LocalPathConflictError{
+				Kind:           kind,
+				CandidatePath:  clean,
+				ExistingTaskID: id,
+				ExistingPath:   NormalizeLocalPath(existingPath),
+			}
+		}
+	}
+	return rows.Err()
+}
 
 // Remote represents a configured cloud storage remote.
 type Remote struct {
@@ -40,9 +149,9 @@ type Remote struct {
 }
 
 // SyncTask represents a sync job binding a local NAS path to a remote path.
+// LocalPath is the unique natural identifier of a sync task.
 type SyncTask struct {
 	ID                  string   `json:"id"`
-	Name                string   `json:"name"`
 	RemoteID            string   `json:"remote_id"`
 	LocalPath           string   `json:"local_path"`
 	RemotePath          string   `json:"remote_path"`
@@ -151,25 +260,28 @@ func MaskRemoteSecrets(r Remote) Remote {
 		"secret_access_key": true, "session_token": true,
 		"key_pem": true, "key_file_pass": true,
 	}
+	mask := func(key, value string) string {
+		normalized := strings.ToLower(strings.TrimSpace(key))
+		if secretKeys[normalized] || strings.Contains(normalized, "token") || strings.Contains(normalized, "secret") ||
+			strings.Contains(normalized, "password") || strings.Contains(normalized, "cookie") || strings.Contains(normalized, "api_key") ||
+			strings.Contains(normalized, "private_key") || strings.Contains(normalized, "auth") {
+			if value != "" {
+				return "********"
+			}
+		}
+		return value
+	}
 	if len(r.Config) > 0 {
 		masked := make(map[string]string, len(r.Config))
 		for k, v := range r.Config {
-			if secretKeys[k] && v != "" {
-				masked[k] = "********"
-			} else {
-				masked[k] = v
-			}
+			masked[k] = mask(k, v)
 		}
 		r.Config = masked
 	}
 	if len(r.CryptConfig) > 0 {
 		masked := make(map[string]string, len(r.CryptConfig))
 		for k, v := range r.CryptConfig {
-			if secretKeys[k] && v != "" {
-				masked[k] = "********"
-			} else {
-				masked[k] = v
-			}
+			masked[k] = mask(k, v)
 		}
 		r.CryptConfig = masked
 	}
@@ -306,22 +418,31 @@ func (s *Store) ListRemotes(ctx context.Context, cipher *config.Cipher) ([]Remot
 		}
 		r.CryptEnabled = cryptFlag == 1
 		r.ScheduleEnabled = schedFlag == 1
-		if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr == nil {
+		if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr != nil {
+			return nil, fmt.Errorf("decode remote %s schedule grid: %w", r.ID, gerr)
+		} else {
 			r.ScheduleGrid = grid
+		}
+		if r.ScheduleEnabled && r.ScheduleGrid == nil {
+			return nil, fmt.Errorf("remote %s has enabled schedule without a valid grid", r.ID)
 		}
 		if len(cfgEnc) > 0 {
 			plain, err := cipher.Decrypt(cfgEnc)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt remote %s config: %w", r.ID, err)
 			}
-			_ = json.Unmarshal(plain, &r.Config)
+			if err := json.Unmarshal(plain, &r.Config); err != nil {
+				return nil, fmt.Errorf("decode remote %s config: %w", r.ID, err)
+			}
 		}
 		if len(cryptEnc) > 0 {
 			plain, err := cipher.Decrypt(cryptEnc)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt remote %s crypt config: %w", r.ID, err)
 			}
-			_ = json.Unmarshal(plain, &r.CryptConfig)
+			if err := json.Unmarshal(plain, &r.CryptConfig); err != nil {
+				return nil, fmt.Errorf("decode remote %s crypt config: %w", r.ID, err)
+			}
 		}
 		res = append(res, r)
 	}
@@ -381,8 +502,12 @@ func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
 	return nil
 }
 
-// CreateTask inserts a new sync task.
+// CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting.
 func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
+	t.LocalPath = NormalizeLocalPath(t.LocalPath)
+	if t.LocalPath == "" {
+		return errors.New("源目录不能为空")
+	}
 	now := time.Now().Unix()
 	if t.CreatedAt == 0 {
 		t.CreatedAt = now
@@ -427,28 +552,41 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 		enabledFlag = 1
 	}
 
-	_, err = s.writeDB.ExecContext(ctx, `
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := ValidateTaskLocalPathTx(ctx, tx, t.LocalPath, ""); err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sync_tasks(
-			id, name, remote_id, local_path, remote_path, mode,
+			id, remote_id, local_path, remote_path, mode,
 			conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
-		t.ID, t.Name, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
+		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MaxFileSizeMB, t.MassDeleteThreshold,
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListTasks returns all sync tasks.
 func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, name, remote_id, local_path, remote_path, mode,
+		SELECT id, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
@@ -466,7 +604,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		var rulesRaw string
 		var watchFlag, enabledFlag int
 		if err := rows.Scan(
-			&t.ID, &t.Name, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
+			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MaxFileSizeMB, &t.MassDeleteThreshold,
@@ -476,7 +614,9 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		}
 		t.WatchEnabled = watchFlag == 1
 		t.Enabled = enabledFlag == 1
-		_ = json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules)
+		if err := json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules); err != nil {
+			return nil, fmt.Errorf("decode task %s ignore rules: %w", t.ID, err)
+		}
 		if t.IgnoreRules == nil {
 			t.IgnoreRules = []string{}
 		}

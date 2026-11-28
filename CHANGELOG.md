@@ -4,6 +4,37 @@
 
 ---
 
+## [v0.8.0] - 2026-11-28
+
+### 新增（Added）
+- **实时传输速率图表交互与顶栏速率直显**：
+  - `SpeedChart` 新增鼠标/触控悬停吸附、垂直虚线准星、圆点标记及自适应左右翻转详情浮层（展示采样时间、上传速率、下载速率与合计速率），兼容浅色/暗黑主题与实时活动浮层。
+  - 顶栏活动按钮常驻展示等宽实时上下行速率（`↑ / ↓`），同步中附带活跃传输数量徽标。
+- **已添加存储全局连通性探测**：
+  - 重构 `POST /api/v1/system/proxy/test` 与全局设置「网络与代理」页，点击「测试连通性」并发检测全部已添加云端存储的实际可用性（按候选全局代理或单连接 `direct` / 独立代理出口探测，不篡改已保存连接健康状态与凭据）。
+- **连接级代理隔离与 rclone 存储隔离**：
+  - 引入可复现裁剪补丁（`third_party/rclone`、`scripts/rclone-v1.76.0-proxy.patch`、`scripts/regenerate-rclone.sh`）与隔离配置存储，确保多云盘连接间 HTTP/SOCKS5/direct 代理与凭据完全隔离。
+- **任务自然路径唯一化（SQLite Schema v4）与并发安全加固**：
+  - 新增数据库迁移 v4：移除冗余 `sync_tasks.name` 列，以规范化后的本地源目录 `local_path` 作为唯一自然标识并阻止重复或父子嵌套目录建任务。
+  - 新增数据目录进程互斥锁（`state.db.lock`）防止多实例同时操作同一 SQLite 状态库，并在启动时自动恢复异常中断的同步批次。
+  - 强化冲突文件处置互斥控制与批次终态落库一致性，新增 `conflict_exclusion_test.go`、`connectivity_test.go`、`rclone_proxy_test.go`、`rclone_storage_isolation_test.go`、`scheduler_finalization_test.go`、`runs_finalization_test.go`、`state_lock_test.go` 及前端 `web/tests/connectivity.test.mjs`。
+
+### 变更（Changed）
+- **界面与布局全面精简优化（对齐群晖 Cloud Sync 风格）**：
+  - 移除顶栏「在线」状态标签与主面板顶部连接信息栏，将「立即同步 / 暂停连接 / 恢复连接」操作按钮移至下方连接 Tab 栏右侧。
+  - 左侧栏放大的主题色「+ 添加」与「断开」按钮移至顶部（连接列表上方），底部收束为紧凑单行「管理 / 历史记录 / 全局设置」工具条。
+  - 顶部 4 张 KPI 卡片与「实时传输速率 / 同步任务概览」双栏卡片改用等高 CSS Grid 布局，消除卡片高度不一致。
+  - 移除「任务列表」底部参数明细区、全局历史记录弹窗 Tab 图标与全局设置「允许创建双向同步任务」开关（默认始终开启双向同步）。
+  - 新建连接与新建任务默认将本地源目录与远端路径指向根目录，并默认勾选「代码与缓存目录（`.git, node_modules/, __pycache__/`）」过滤项。
+  - 统一全站 Semi Design 字体排版、响应式移动端布局与骨架屏/空态反馈组件（`SemiFeedback`、`useViewport`、`useConnectivityTest`）。
+
+### 修正（Fixed）
+- 修复「最近同步文件」「任务列表」「文件操作历史」「同步冲突」「执行批次」及全局历史记录弹窗表格未占满可用宽度、列宽挤压竖排换行的问题，并为超长路径与异常信息补齐单行省略及 hover 完整提示。
+- 修复 `OverviewTab` 表格列定义与滚动配置每次渲染重建在高频 WebSocket 更新下触发 Semi `Table` 嵌套更新异常（`Maximum update depth exceeded`）的问题。
+- 修复代理连通性测试空代理覆写、远程凭据并发更新覆写及冲突解决期间任务状态竞态问题。
+
+---
+
 ## [v0.7.0] - 2026-11-27
 
 ### 新增（Added）

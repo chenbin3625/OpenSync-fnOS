@@ -116,6 +116,7 @@ type LocalEntry struct {
 	Ino       uint64    `json:"ino"`
 	HashAlgo  string    `json:"hash_algo,omitempty"`
 	Hash      string    `json:"hash,omitempty"`
+	Skipped   bool      `json:"-"`
 }
 
 // RemoteEntry represents the currently scanned state of a remote path.
@@ -129,6 +130,7 @@ type RemoteEntry struct {
 	HashAlgo       string    `json:"hash_algo,omitempty"`
 	Hash           string    `json:"hash,omitempty"`
 	ETag           string    `json:"etag,omitempty"`
+	Skipped        bool      `json:"-"`
 }
 
 // ProviderCaps describes the storage backend capabilities relevant to diffing.

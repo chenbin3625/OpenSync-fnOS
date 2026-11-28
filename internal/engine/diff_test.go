@@ -1219,4 +1219,64 @@ func TestIdenticalFilesAutoSkip(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("create_create_hashless_no_setmtime_oneway_skips_same_size", func(t *testing.T) {
+		loc := map[string]LocalEntry{
+			"MobileBackup/IMG_001.JPG": {
+				RelPath: "MobileBackup/IMG_001.JPG", EntryType: EntryFile,
+				Size: 3456789, ModTimeNs: 1633421834 * int64(time.Second), Dev: 1, Ino: 101,
+			},
+		}
+		// Like Quark/UC file/sort: no hash returned and remote mtime is upload time.
+		remSameSize := map[string]RemoteEntry{
+			"MobileBackup/IMG_001.JPG": {
+				RelPath: "MobileBackup/IMG_001.JPG", EntryType: EntryFile,
+				RemoteID: "fid-1", Size: 3456789, ModTimeNs: 1795795000 * int64(time.Second),
+			},
+		}
+		for _, mode := range []SyncMode{ModeUploadOnly, ModeDownloadOnly} {
+			opts := defaultTestOpts()
+			opts.Mode = mode
+			opts.ConflictPolicy = ConflictKeepBothRenameLocal
+			opts.Caps = ProviderCaps{
+				HasFileID:          true,
+				SupportsServerMove: true,
+				SupportsSetModTime: false,
+				ModTimeWindowSec:   1,
+			}
+			res := ComputeDiff(nil, loc, remSameSize, opts)
+			if len(res.Actions) != 0 || len(res.Conflicts) != 0 || len(res.BaselineUpdates) != 1 {
+				t.Fatalf("mode=%s: expected hashless no-SetModTime same-size file to skip & converge, got actions=%+v conflicts=%+v updates=%+v",
+					mode, res.Actions, res.Conflicts, res.BaselineUpdates)
+			}
+
+			// Different size MUST still conflict (and skip transfer under non-overwrite policy).
+			remDiffSize := map[string]RemoteEntry{
+				"MobileBackup/IMG_001.JPG": {
+					RelPath: "MobileBackup/IMG_001.JPG", EntryType: EntryFile,
+					RemoteID: "fid-1", Size: 999999, ModTimeNs: 1795795000 * int64(time.Second),
+				},
+			}
+			resDiff := ComputeDiff(nil, loc, remDiffSize, opts)
+			if len(resDiff.Conflicts) != 1 || resDiff.Conflicts[0].ResolutionApplied != "skipped" {
+				t.Fatalf("mode=%s: expected different size to stay skipped conflict, got %+v", mode, resDiff.Conflicts)
+			}
+
+			// Crypt mode MUST NEVER fall back to size-only comparison.
+			optsCrypt := opts
+			optsCrypt.Caps.CryptEnabled = true
+			resCrypt := ComputeDiff(nil, loc, remSameSize, optsCrypt)
+			if len(resCrypt.Conflicts) != 1 || len(resCrypt.BaselineUpdates) != 0 {
+				t.Fatalf("mode=%s crypt: expected no size-only skip, got conflicts=%+v updates=%+v", mode, resCrypt.Conflicts, resCrypt.BaselineUpdates)
+			}
+
+			// Providers with SupportsSetModTime=true still require mtime match when hashless.
+			optsSetMtime := opts
+			optsSetMtime.Caps.SupportsSetModTime = true
+			resMtime := ComputeDiff(nil, loc, remSameSize, optsSetMtime)
+			if len(resMtime.Conflicts) != 1 || len(resMtime.BaselineUpdates) != 0 {
+				t.Fatalf("mode=%s SupportsSetModTime=true: expected mtime mismatch conflict, got conflicts=%+v updates=%+v", mode, resMtime.Conflicts, resMtime.BaselineUpdates)
+			}
+		}
+	})
 }

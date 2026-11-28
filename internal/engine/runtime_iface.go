@@ -47,7 +47,6 @@ var (
 // to execute a sync task without coupling internal/engine to internal/store.
 type TaskSpec struct {
 	ID                  string         `json:"id"`
-	Name                string         `json:"name"`
 	RemoteID            string         `json:"remote_id"`
 	RemoteRevision      int64          `json:"-"`
 	LocalPath           string         `json:"local_path"`
@@ -136,6 +135,12 @@ type LocalTreeLoader interface {
 	LoadLocalTree(ctx context.Context, taskID string) (map[string]LocalEntry, error)
 }
 
+// ConflictBatchStore is an optional extension of StateStore for persisting detected
+// conflicts in chunked transactions and reporting how many rows were newly inserted.
+type ConflictBatchStore interface {
+	RecordConflicts(ctx context.Context, taskID, runID string, conflicts []Conflict) (inserted int, firstInserted int, err error)
+}
+
 // StateStore abstracts SQLite persistence for the sync engine so internal/engine
 // stays free of import cycles with internal/store or internal/api.
 type StateStore interface {
@@ -143,7 +148,6 @@ type StateStore interface {
 	GetTaskSpec(ctx context.Context, taskID string) (TaskSpec, error)
 	UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error
 	UpdateTaskCursor(ctx context.Context, taskID, cursor string) error
-	UpdateTaskSyncTimes(ctx context.Context, taskID string, lastSyncAt, nextSyncAt int64) error
 	ResetTaskSyncState(ctx context.Context, taskID string) error
 	MarkRemoteAuthExpired(ctx context.Context, remoteID, errMsg string) error
 	LoadBaseline(ctx context.Context, taskID string) (map[string]BaselineEntry, error)
@@ -152,7 +156,8 @@ type StateStore interface {
 	LoadRemoteTree(ctx context.Context, taskID string) (map[string]RemoteEntry, error)
 	ReplaceRemoteTree(ctx context.Context, taskID string, entries map[string]RemoteEntry) error
 	CreateRun(ctx context.Context, run RunRecord) error
-	UpdateRun(ctx context.Context, run RunRecord) error
+	// FinalizeRun atomically closes the run and updates the task if it still describes that run.
+	FinalizeRun(ctx context.Context, run RunRecord, taskStatus, taskError string, nextSyncAt int64) (taskUpdated bool, err error)
 	RecordConflict(ctx context.Context, taskID, runID string, c Conflict) error
 	CommitFileBaseline(ctx context.Context, taskID string, upsert *BaselineEntry, deletePath string, log TransferLogEntry) error
 	GlobalBandwidthLimits(ctx context.Context) (upKBps int, downKBps int)

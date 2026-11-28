@@ -82,8 +82,11 @@ func (c *Client) listParts(ctx context.Context, key, uploadID string) (map[int]s
 				parts[p.PartNumber] = strings.TrimSpace(p.ETag)
 			}
 		}
-		if !parsed.IsTruncated || strings.TrimSpace(parsed.NextPartNumberMarker) == "" {
+		if !parsed.IsTruncated {
 			break
+		}
+		if strings.TrimSpace(parsed.NextPartNumberMarker) == "" {
+			return nil, false, errors.New("s3: ListParts truncated response missing part marker")
 		}
 		marker = strings.TrimSpace(parsed.NextPartNumberMarker)
 	}
@@ -597,6 +600,7 @@ func readChunk(ctx context.Context, r io.Reader, maxLen int64) ([]byte, bool, er
 	}
 	buf := make([]byte, maxLen)
 	var total int
+	zeroReads := 0
 	for int64(total) < maxLen {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
@@ -610,8 +614,13 @@ func readChunk(ctx context.Context, r io.Reader, maxLen int64) ([]byte, bool, er
 			return nil, false, err
 		}
 		if n == 0 {
-			return buf[:total], true, nil
+			zeroReads++
+			if zeroReads >= 100 {
+				return nil, false, io.ErrNoProgress
+			}
+			continue
 		}
+		zeroReads = 0
 	}
 	return buf[:total], false, nil
 }

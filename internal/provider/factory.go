@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +29,8 @@ type RemoteSpec struct {
 	CryptConfig  map[string]string
 	RateLimitQPS float64
 	RemoteRoot   string // task-specific remote path prefix, e.g. "/Photos"
+	// ResolvedProxyURL fixes the effective proxy for this operation, including an empty value.
+	ResolvedProxyURL *string
 }
 
 // CredentialPersistFunc updates selected credentials against the version and values that produced them.
@@ -138,8 +139,13 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return nil, errors.New("remote spec ID must not be empty")
 	}
 
-	effectiveProxy := f.resolveProxy(ctx, spec.ProxyURL)
-	if err := validateProxySetting(effectiveProxy); err != nil {
+	var effectiveProxy string
+	if spec.ResolvedProxyURL != nil {
+		effectiveProxy = strings.TrimSpace(*spec.ResolvedProxyURL)
+	} else {
+		effectiveProxy = f.resolveProxy(ctx, spec.ProxyURL)
+	}
+	if err := ValidateProxySetting(effectiveProxy); err != nil {
 		return nil, err
 	}
 	insecureSkipVerify := parseBoolFlag(spec.Config["insecure_skip_verify"])
@@ -172,9 +178,6 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
 	}
 
-	// Ensure our storage is active before invoking fs.NewFs.
-	f.storage.Install()
-
 	// Auto-discover OneDrive drive_id / drive_type when absent so rclone/backend/onedrive
 	// can open immediately without requiring manual `rclone config`.
 	if spec.Driver == DriverOneDrive {
@@ -189,7 +192,18 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	f.storage.SetSection(baseSection, baseValues, persistFn)
+	var openers rcloneOpeners
+	switch spec.Driver {
+	case DriverQuark, DriverUC:
+		openers.quark = f.quarkOpener
+	case DriverPan123:
+		openers.pan123 = f.pan123Opener
+	case DriverS3:
+		openers.s3 = f.s3Opener
+	}
+	if err := f.storage.setSection(baseSection, baseValues, persistFn, openers); err != nil {
+		return nil, fmt.Errorf("configure rclone for remote %q: %w", spec.ID, err)
+	}
 	cryptSection := ""
 	cleanup := func() error {
 		if cryptSection != "" {
@@ -207,24 +221,15 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 
 	fsSpec := formatRemoteSpec(baseSection, remoteRoot)
 	if spec.CryptEnabled {
-		cryptSection = "crypt_" + instanceID
-		if err := f.storage.RegisterCryptSection(cryptSection, fsSpec, spec.CryptConfig); err != nil {
+		name := "crypt_" + instanceID
+		if err := f.storage.RegisterCryptSection(name, fsSpec, spec.CryptConfig); err != nil {
 			return nil, fmt.Errorf("configure crypt for remote %q: %w", spec.ID, err)
 		}
+		cryptSection = name
 		fsSpec = cryptSection + ":"
 	}
 
 	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
-	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && f.quarkOpener != nil {
-		rcloneCtx = withQuarkOpener(rcloneCtx, f.quarkOpener)
-	}
-	if spec.Driver == DriverPan123 && f.pan123Opener != nil {
-		rcloneCtx = withPan123Opener(rcloneCtx, f.pan123Opener)
-	}
-	if spec.Driver == DriverS3 && f.s3Opener != nil {
-		rcloneCtx = withS3Opener(rcloneCtx, f.s3Opener)
-	}
-
 	rfs, err := fs.NewFs(rcloneCtx, fsSpec)
 	if err != nil {
 		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
@@ -439,7 +444,7 @@ func (f *Factory) openDirectS3(
 	proxyURL := effectiveProxy
 	if proxyURL == "" {
 		if cfgProxy := strings.TrimSpace(spec.Config["proxy_url"]); cfgProxy != "" {
-			if err := validateProxySetting(cfgProxy); err != nil {
+			if err := ValidateProxySetting(cfgProxy); err != nil {
 				return nil, err
 			}
 			proxyURL = cfgProxy
@@ -990,26 +995,6 @@ func normalizeWebDAVVendor(raw string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
-}
-
-func validateProxySetting(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.EqualFold(raw, "direct") {
-		return nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("invalid proxy URL %q: %w", raw, err)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return fmt.Errorf("unsupported proxy scheme %q: must be http, https, socks5, or direct", u.Scheme)
-	}
-	if u.Host == "" {
-		return fmt.Errorf("invalid proxy URL %q: missing host", raw)
-	}
-	return nil
 }
 
 func sanitizeSectionName(raw string) string {

@@ -18,26 +18,39 @@ import (
 // ConfigPersistFunc is invoked whenever rclone updates a key in a remote section
 // (for example, OAuth token refresh or Quark __puus cookie rotation), receiving
 // the section/remote identifier and a snapshot of the full updated key-value map.
+// Calls for the same section are serialized. A callback must not modify its section.
 type ConfigPersistFunc func(remoteID string, updated map[string]string) error
 
 // SQLiteConfigStorage implements rclone's config.Storage entirely in memory with
 // per-section persistence callbacks so zero rclone.conf files are ever touched on disk.
 type SQLiteConfigStorage struct {
 	mu             sync.RWMutex
-	sections       map[string]map[string]string
-	callbacks      map[string]ConfigPersistFunc
+	sections       map[string]*rcloneConfigSection
 	defaultPersist ConfigPersistFunc
+}
+
+type rcloneConfigSection struct {
+	storage *SQLiteConfigStorage
+	writeMu sync.Mutex
+	values  map[string]string
+	persist ConfigPersistFunc
+	openers rcloneOpeners
+}
+
+type rcloneOpeners struct {
+	quark  QuarkOpener
+	pan123 Pan123Opener
+	s3     S3Opener
 }
 
 // Compile-time check that *SQLiteConfigStorage satisfies rclone's config.Storage.
 var _ config.Storage = (*SQLiteConfigStorage)(nil)
 
-// storageRouter is installed once globally via config.SetData (using sync.Once)
-// and forwards all config.Storage operations to the currently active *SQLiteConfigStorage
-// without racing on rclone's unsynchronized package-level config variables.
+// storageRouter is installed once globally via config.SetData. Live section
+// names identify the storage that owns each rclone backend's configuration.
 type storageRouter struct {
-	mu     sync.RWMutex
-	active *SQLiteConfigStorage
+	mu       sync.RWMutex
+	sections map[string]*rcloneConfigSection
 }
 
 var _ config.Storage = (*storageRouter)(nil)
@@ -45,41 +58,86 @@ var _ config.Storage = (*storageRouter)(nil)
 var (
 	globalStorageOnce    sync.Once
 	defaultConfigStorage = NewSQLiteConfigStorage()
-	globalStorageRouter  = &storageRouter{active: defaultConfigStorage}
+	globalStorageRouter  = &storageRouter{sections: make(map[string]*rcloneConfigSection)}
 )
 
-func (r *storageRouter) get() *SQLiteConfigStorage {
+func (r *storageRouter) section(name string) *rcloneConfigSection {
 	r.mu.RLock()
-	s := r.active
-	r.mu.RUnlock()
-	return s
+	defer r.mu.RUnlock()
+	return r.sections[name]
 }
 
-func (r *storageRouter) set(s *SQLiteConfigStorage) {
-	if s == nil {
-		return
+func (r *storageRouter) openersFor(name string) rcloneOpeners {
+	// rclone appends a {hash} suffix to backend names when options are overridden.
+	name, _, _ = strings.Cut(name, "{")
+	if section := r.section(name); section != nil {
+		return section.openers
 	}
-	r.mu.Lock()
-	r.active = s
-	r.mu.Unlock()
+	return rcloneOpeners{}
 }
 
-func (r *storageRouter) GetSectionList() []string              { return r.get().GetSectionList() }
-func (r *storageRouter) HasSection(section string) bool        { return r.get().HasSection(section) }
-func (r *storageRouter) DeleteSection(section string)          { r.get().DeleteSection(section) }
-func (r *storageRouter) GetKeyList(section string) []string    { return r.get().GetKeyList(section) }
-func (r *storageRouter) GetValue(sec, key string) (string, bool) { return r.get().GetValue(sec, key) }
-func (r *storageRouter) SetValue(sec, key, val string)         { r.get().SetValue(sec, key, val) }
-func (r *storageRouter) DeleteKey(sec, key string) bool        { return r.get().DeleteKey(sec, key) }
-func (r *storageRouter) Load() error                           { return r.get().Load() }
-func (r *storageRouter) Save() error                           { return r.get().Save() }
-func (r *storageRouter) Serialize() (string, error)            { return r.get().Serialize() }
+func (r *storageRouter) GetSectionList() []string {
+	r.mu.RLock()
+	names := make([]string, 0, len(r.sections))
+	for name := range r.sections {
+		names = append(names, name)
+	}
+	r.mu.RUnlock()
+	sort.Strings(names)
+	return names
+}
+
+func (r *storageRouter) HasSection(name string) bool { return r.section(name) != nil }
+
+func (r *storageRouter) DeleteSection(name string) {
+	if sec := r.section(name); sec != nil {
+		sec.storage.deleteSection(name, sec)
+	}
+}
+
+func (r *storageRouter) GetKeyList(name string) []string {
+	if sec := r.section(name); sec != nil {
+		return sec.storage.GetKeyList(name)
+	}
+	return nil
+}
+
+func (r *storageRouter) GetValue(name, key string) (string, bool) {
+	if sec := r.section(name); sec != nil {
+		return sec.storage.GetValue(name, key)
+	}
+	return "", false
+}
+
+func (r *storageRouter) SetValue(name, key, val string) {
+	if sec := r.section(name); sec != nil {
+		sec.storage.updateValue(name, sec, key, val, false)
+	}
+}
+
+func (r *storageRouter) DeleteKey(name, key string) bool {
+	if sec := r.section(name); sec != nil {
+		return sec.storage.updateValue(name, sec, key, "", true)
+	}
+	return false
+}
+
+func (r *storageRouter) Load() error { return nil }
+func (r *storageRouter) Save() error { return nil }
+
+func (r *storageRouter) Serialize() (string, error) {
+	return serializeConfigSections(r.GetSectionList(), func(name string) (map[string]string, bool) {
+		if sec := r.section(name); sec != nil {
+			return sec.storage.GetSection(name)
+		}
+		return nil, false
+	}), nil
+}
 
 // NewSQLiteConfigStorage constructs a new in-memory, mutex-protected SQLiteConfigStorage.
 func NewSQLiteConfigStorage() *SQLiteConfigStorage {
 	return &SQLiteConfigStorage{
-		sections:  make(map[string]map[string]string),
-		callbacks: make(map[string]ConfigPersistFunc),
+		sections: make(map[string]*rcloneConfigSection),
 	}
 }
 
@@ -90,13 +148,11 @@ func GlobalConfigStorage() *SQLiteConfigStorage {
 	return defaultConfigStorage
 }
 
-// Install registers the global in-memory storage router with rclone once via sync.Once
-// and routes rclone config lookups/updates to s.
+// Install registers the in-memory storage router with rclone once per process.
 func (s *SQLiteConfigStorage) Install() {
 	if s == nil {
 		return
 	}
-	globalStorageRouter.set(s)
 	globalStorageOnce.Do(func() {
 		// rclone's config.SetData returns early if configPath is empty (e.g. RCLONE_CONFIG=/dev/null).
 		// Set a non-empty synthetic path so SetData takes effect; our Load/Save never touch disk.
@@ -107,7 +163,9 @@ func (s *SQLiteConfigStorage) Install() {
 		// Prime dataLoaded = true synchronously inside sync.Once to prevent races on rclone globals.
 		_ = config.LoadedData()
 		// Prime rclone's obscure.cryptBlock synchronously before concurrent goroutines call Obscure/Reveal.
-		_, _ = obscure.Obscure("fn-cloudsync-init")
+		obscureInitOnce.Do(func() {
+			_, _ = obscure.Obscure("fn-cloudsync-init")
+		})
 	})
 }
 
@@ -119,28 +177,44 @@ func (s *SQLiteConfigStorage) SetDefaultPersist(fn ConfigPersistFunc) {
 	s.mu.Unlock()
 }
 
-// SetSection registers or replaces a full remote configuration section in memory without
-// firing onPersist. Subsequent rclone mutations via SetValue/DeleteKey will invoke onPersist.
-func (s *SQLiteConfigStorage) SetSection(section string, values map[string]string, onPersist ConfigPersistFunc) {
+// SetSection registers a full remote configuration section in memory. A section
+// name may belong to only one storage. Subsequent writes invoke onPersist.
+func (s *SQLiteConfigStorage) SetSection(section string, values map[string]string, onPersist ConfigPersistFunc) error {
+	return s.setSection(section, values, onPersist, rcloneOpeners{})
+}
+
+func (s *SQLiteConfigStorage) setSection(section string, values map[string]string, onPersist ConfigPersistFunc, openers rcloneOpeners) error {
 	if section == "" {
-		return
+		return errors.New("rclone section name must not be empty")
 	}
-	copied := make(map[string]string, len(values))
-	for k, v := range values {
-		copied[k] = v
+	entry := &rcloneConfigSection{storage: s, values: cloneStringMap(values), persist: onPersist, openers: openers}
+	for {
+		previous := s.section(section)
+		if previous != nil {
+			previous.writeMu.Lock()
+		}
+		s.mu.Lock()
+		globalStorageRouter.mu.Lock()
+		current := globalStorageRouter.sections[section]
+		registered := current == previous
+		if registered {
+			s.sections[section] = entry
+			globalStorageRouter.sections[section] = entry
+		}
+		globalStorageRouter.mu.Unlock()
+		s.mu.Unlock()
+		if previous != nil {
+			previous.writeMu.Unlock()
+		}
+		if registered {
+			// Eviction can call the backend's Shutdown, so no section lock is held here.
+			cache.ClearConfig(section)
+			return nil
+		}
+		if current != nil && current.storage != s {
+			return fmt.Errorf("rclone section %q belongs to another storage", section)
+		}
 	}
-
-	s.mu.Lock()
-	s.sections[section] = copied
-	if onPersist != nil {
-		s.callbacks[section] = onPersist
-	} else {
-		delete(s.callbacks, section)
-	}
-	s.mu.Unlock()
-
-	// Evict any cached rclone fs.Fs instances bound to the previous config for this section.
-	cache.ClearConfig(section)
 }
 
 // GetSection returns a defensive copy of all key-value pairs stored under section.
@@ -151,7 +225,7 @@ func (s *SQLiteConfigStorage) GetSection(section string) (map[string]string, boo
 	if !ok {
 		return nil, false
 	}
-	return cloneStringMap(sec), true
+	return cloneStringMap(sec.values), true
 }
 
 // RegisterCryptSection configures a virtual rclone crypt section wrapping targetRemoteSpec
@@ -215,8 +289,7 @@ func (s *SQLiteConfigStorage) RegisterCryptSection(cryptSection, targetRemoteSpe
 		}
 	}
 
-	s.SetSection(cryptSection, vals, nil)
-	return nil
+	return s.SetSection(cryptSection, vals, nil)
 }
 
 // GetSectionList implements config.Storage.
@@ -241,11 +314,33 @@ func (s *SQLiteConfigStorage) HasSection(section string) bool {
 
 // DeleteSection implements config.Storage.
 func (s *SQLiteConfigStorage) DeleteSection(section string) {
+	s.deleteSection(section, s.section(section))
+}
+
+func (s *SQLiteConfigStorage) deleteSection(section string, entry *rcloneConfigSection) {
+	if entry == nil {
+		return
+	}
+	entry.writeMu.Lock()
 	s.mu.Lock()
+	if s.sections[section] != entry {
+		s.mu.Unlock()
+		entry.writeMu.Unlock()
+		return
+	}
+	globalStorageRouter.mu.Lock()
 	delete(s.sections, section)
-	delete(s.callbacks, section)
+	delete(globalStorageRouter.sections, section)
+	globalStorageRouter.mu.Unlock()
 	s.mu.Unlock()
+	entry.writeMu.Unlock()
 	cache.ClearConfig(section)
+}
+
+func (s *SQLiteConfigStorage) section(name string) *rcloneConfigSection {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sections[name]
 }
 
 // GetKeyList implements config.Storage.
@@ -256,8 +351,8 @@ func (s *SQLiteConfigStorage) GetKeyList(section string) []string {
 	if !ok {
 		return nil
 	}
-	keys := make([]string, 0, len(sec))
-	for k := range sec {
+	keys := make([]string, 0, len(sec.values))
+	for k := range sec.values {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -272,52 +367,49 @@ func (s *SQLiteConfigStorage) GetValue(section string, key string) (string, bool
 	if !ok {
 		return "", false
 	}
-	val, found := sec[key]
+	val, found := sec.values[key]
 	return val, found
 }
 
-// SetValue implements config.Storage. Whenever rclone modifies a key (e.g. token refresh or
-// rotated cookie), the registered persistence callback is invoked with a copy of the full section.
+// SetValue updates a registered section. Unknown names are ignored so late
+// credential refreshes cannot recreate a closed backend's configuration.
 func (s *SQLiteConfigStorage) SetValue(section string, key string, value string) {
-	if section == "" || key == "" {
-		return
-	}
-	s.mu.Lock()
-	sec, ok := s.sections[section]
-	if !ok {
-		sec = make(map[string]string)
-		s.sections[section] = sec
-	}
-	sec[key] = value
-	snapshot := cloneStringMap(sec)
-	cb := s.callbacks[section]
-	if cb == nil {
-		cb = s.defaultPersist
-	}
-	s.mu.Unlock()
-
-	if cb != nil {
-		_ = cb(section, snapshot)
-	}
+	s.updateValue(section, s.section(section), key, value, false)
 }
 
 // DeleteKey implements config.Storage.
 func (s *SQLiteConfigStorage) DeleteKey(section string, key string) bool {
+	return s.updateValue(section, s.section(section), key, "", true)
+}
+
+func (s *SQLiteConfigStorage) updateValue(section string, entry *rcloneConfigSection, key, value string, remove bool) bool {
+	if entry == nil || key == "" {
+		return false
+	}
+	// Keep updates and their persistence in order without blocking other sections.
+	entry.writeMu.Lock()
+	defer entry.writeMu.Unlock()
 	s.mu.Lock()
-	sec, ok := s.sections[section]
-	if !ok {
+	if s.sections[section] != entry {
 		s.mu.Unlock()
 		return false
 	}
-	if _, exists := sec[key]; !exists {
-		s.mu.Unlock()
-		return false
+	if remove {
+		if _, exists := entry.values[key]; !exists {
+			s.mu.Unlock()
+			return false
+		}
+		delete(entry.values, key)
+	} else {
+		entry.values[key] = value
 	}
-	delete(sec, key)
-	snapshot := cloneStringMap(sec)
-	cb := s.callbacks[section]
+	cb := entry.persist
 	if cb == nil {
 		cb = s.defaultPersist
+	}
+	var snapshot map[string]string
+	if cb != nil {
+		snapshot = cloneStringMap(entry.values)
 	}
 	s.mu.Unlock()
 
@@ -339,25 +431,23 @@ func (s *SQLiteConfigStorage) Save() error {
 
 // Serialize implements config.Storage by rendering sections in deterministic INI format.
 func (s *SQLiteConfigStorage) Serialize() (string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	return serializeConfigSections(s.GetSectionList(), s.GetSection), nil
+}
 
-	sections := make([]string, 0, len(s.sections))
-	for sec := range s.sections {
-		sections = append(sections, sec)
-	}
-	sort.Strings(sections)
-
+func serializeConfigSections(sections []string, getSection func(string) (map[string]string, bool)) string {
 	var b strings.Builder
-	for i, secName := range sections {
-		if i > 0 {
+	for _, secName := range sections {
+		sec, ok := getSection(secName)
+		if !ok {
+			continue
+		}
+		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
 		b.WriteByte('[')
 		b.WriteString(secName)
 		b.WriteString("]\n")
 
-		sec := s.sections[secName]
 		keys := make([]string, 0, len(sec))
 		for k := range sec {
 			keys = append(keys, k)
@@ -370,7 +460,7 @@ func (s *SQLiteConfigStorage) Serialize() (string, error) {
 			b.WriteByte('\n')
 		}
 	}
-	return b.String(), nil
+	return b.String()
 }
 
 var obscureInitOnce sync.Once

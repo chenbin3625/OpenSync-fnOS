@@ -1,25 +1,32 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
+  Banner,
   Button,
+  Card,
   Checkbox,
   CheckboxGroup,
+  Col,
   Collapse,
   Input,
+  InputGroup,
   InputNumber,
   Modal,
+  Progress,
   Radio,
   RadioGroup,
+  Row,
   Select,
   Slider,
   Space,
   Spin,
+  Steps,
   Switch,
   TabPane,
   Tabs,
   Tag,
   TagInput,
   TextArea,
-  Toast,
   Tree,
   Typography,
 } from '@douyinfe/semi-ui';
@@ -31,6 +38,8 @@ import {
   SYNOLOGY_MODE_LABELS,
   composeIgnoreRules,
   decomposeIgnoreRules,
+  findLocalPathConflict,
+  formatLocalPathConflictMessage,
   formatSpeedLimitHint,
 } from '../../lib/cloudsync';
 import {
@@ -38,15 +47,24 @@ import {
   DELETE_POLICY_LABELS,
   type SyncModeKey,
 } from '../../lib/format';
+import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
+import { EmptyState, ListSkeleton } from '../SemiFeedback';
 
 const { Text } = Typography;
+
+const CREATE_STEPS = [
+  { key: 'folder', title: '选择文件夹', hint: '选择本地源目录、远端路径与子目录范围' },
+  { key: 'settings', title: '任务设置', hint: '配置同步方向、冲突策略与保护参数' },
+  { key: 'filter', title: '文件过滤', hint: '按需配置单文件上限、类型排除或自定义规则' },
+] as const;
 
 export interface TaskEditModalProps {
   visible: boolean;
   remote: RemoteItem | null;
   task: SyncTaskItem | null;
-  enableBetaBidiSync: boolean;
+  allTasks: SyncTaskItem[];
   onCancel: () => void;
   onSaved: (task: SyncTaskItem) => void;
 }
@@ -186,32 +204,36 @@ export default function TaskEditModal({
   visible,
   remote,
   task,
-  enableBetaBidiSync,
+  allTasks,
   onCancel,
   onSaved,
 }: TaskEditModalProps) {
   const isEditing = Boolean(task);
+  const { isMobile } = useViewport();
   const [activeTab, setActiveTab] = useState<string>('folder');
+  const [createStep, setCreateStep] = useState<number>(0);
   const [saving, setSaving] = useState<boolean>(false);
   const [pickerMode, setPickerMode] = useState<'local' | 'remote' | null>(null);
+  const wizardBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Tab 1: Folder & selective sync
-  const [name, setName] = useState<string>('');
   const [localPath, setLocalPath] = useState<string>('');
+  const localPathEditedRef = useRef(false);
   const [remotePath, setRemotePath] = useState<string>('/');
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [subdirTree, setSubdirTree] = useState<SubdirNode[]>([]);
   const [treeLoading, setTreeLoading] = useState<boolean>(false);
   const [treeError, setTreeError] = useState<string>('');
+  const treeRequestSeq = useRef(0);
 
   // Tab 2: File filters
   const [maxFileSizeMb, setMaxFileSizeMb] = useState<number>(0);
-  const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp']);
+  const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp', 'code']);
   const [customExts, setCustomExts] = useState<string[]>([]);
   const [advancedPatternsText, setAdvancedPatternsText] = useState<string>('');
 
   // Tab 3: Task settings
-  const [mode, setMode] = useState<SyncModeKey>('upload_only');
+  const [mode, setMode] = useState<SyncModeKey>('bidirectional');
   const [deletePolicy, setDeletePolicy] = useState<string>('trash_local');
   const [conflictPolicy, setConflictPolicy] = useState<string>('keep_both_rename_local');
   const [watchEnabled, setWatchEnabled] = useState<boolean>(true);
@@ -223,13 +245,28 @@ export default function TaskEditModal({
   const [massDeletePct, setMassDeletePct] = useState<number>(50);
   const [enabled, setEnabled] = useState<boolean>(true);
 
+  const { data: localRootsResp } = useQuery({
+    queryKey: ['folders', ''],
+    queryFn: () => api.listFolders(''),
+    enabled: visible && !isEditing,
+    staleTime: 30_000,
+  });
+
+  const defaultLocalRoot = useMemo(() => {
+    if (!localRootsResp) return '';
+    const entries = localRootsResp.entries ?? [];
+    const available = entries.find((entry) => !findLocalPathConflict(entry.path, allTasks));
+    return available?.path ?? entries[0]?.path ?? '/';
+  }, [localRootsResp, allTasks]);
+
   useEffect(() => {
     if (!visible) return;
     setActiveTab('folder');
+    setCreateStep(0);
     setPickerMode(null);
 
     if (task) {
-      setName(task.name);
+      localPathEditedRef.current = true;
       setLocalPath(task.local_path);
       setRemotePath(task.remote_path || '/');
       const parts = decomposeIgnoreRules(task.ignore_rules);
@@ -256,15 +293,15 @@ export default function TaskEditModal({
       setMassDeletePct(parseMassDeletePct(task.mass_delete_threshold));
       setEnabled(task.enabled ?? true);
     } else {
-      setName('');
+      localPathEditedRef.current = false;
       setLocalPath('');
-      setRemotePath('/fn-cloudsync');
+      setRemotePath('/');
       setExcludedFolders([]);
-      setExcludedTypes(['temp']);
+      setExcludedTypes(['temp', 'code']);
       setCustomExts([]);
       setAdvancedPatternsText('');
       setMaxFileSizeMb(0);
-      setMode(enableBetaBidiSync ? 'bidirectional' : 'upload_only');
+      setMode('bidirectional');
       setDeletePolicy('trash_local');
       setConflictPolicy('keep_both_rename_local');
       setWatchEnabled(true);
@@ -276,9 +313,17 @@ export default function TaskEditModal({
       setMassDeletePct(50);
       setEnabled(true);
     }
-  }, [visible, task, enableBetaBidiSync]);
+  }, [visible, task]);
+
+  useEffect(() => {
+    if (!visible || isEditing || localPathEditedRef.current || !defaultLocalRoot || localPath) {
+      return;
+    }
+    setLocalPath(defaultLocalRoot);
+  }, [visible, isEditing, defaultLocalRoot, localPath]);
 
   const loadRootSubdirs = useCallback(async (targetPath: string) => {
+    const requestSeq = ++treeRequestSeq.current;
     const clean = targetPath.trim();
     if (!clean) {
       setSubdirTree([]);
@@ -289,6 +334,7 @@ export default function TaskEditModal({
     setTreeError('');
     try {
       const res = await api.listFolders(clean);
+      if (requestSeq !== treeRequestSeq.current) return;
       const entries = res.entries ?? [];
       const nodes: SubdirNode[] = entries.map((entry) => ({
         relPath: normalizeRelFolder(clean, entry.path, entry.name),
@@ -299,15 +345,17 @@ export default function TaskEditModal({
       }));
       setSubdirTree(nodes);
     } catch (err) {
+      if (requestSeq !== treeRequestSeq.current) return;
       setSubdirTree([]);
       setTreeError(err instanceof Error ? err.message : '读取子目录失败');
     } finally {
-      setTreeLoading(false);
+      if (requestSeq === treeRequestSeq.current) setTreeLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!visible) return;
+    treeRequestSeq.current += 1;
     const clean = localPath.trim();
     if (!clean) {
       setSubdirTree([]);
@@ -323,10 +371,13 @@ export default function TaskEditModal({
   const handleLoadTreeNode = async (treeNode?: TreeNodeData): Promise<void> => {
     if (!treeNode || !treeNode.key) return;
     const relKey = String(treeNode.key);
+    const requestSeq = treeRequestSeq.current;
+    const rootAtRequest = localPath.trim();
     const target = findSubdirNode(subdirTree, relKey);
     if (!target || target.loaded || target.depth >= 1) return;
     try {
       const res = await api.listFolders(target.fullPath);
+      if (requestSeq !== treeRequestSeq.current || rootAtRequest !== localPath.trim()) return;
       const children: SubdirNode[] = (res.entries ?? []).map((entry) => ({
         relPath: normalizeRelFolder(localPath.trim(), entry.path, `${target.relPath}/${entry.name}`),
         fullPath: entry.path,
@@ -336,6 +387,7 @@ export default function TaskEditModal({
       }));
       setSubdirTree((prev) => updateNodeChildren(prev, relKey, children));
     } catch {
+      if (requestSeq !== treeRequestSeq.current || rootAtRequest !== localPath.trim()) return;
       setSubdirTree((prev) => updateNodeChildren(prev, relKey, []));
     }
   };
@@ -386,41 +438,62 @@ export default function TaskEditModal({
     });
   }, [excludedFolders, excludedTypes, customExts, advancedPatternsText]);
 
-  const bidiOptionDisabled = !enableBetaBidiSync && task?.mode !== 'bidirectional';
+  const localPathConflict = useMemo(
+    () => findLocalPathConflict(localPath, allTasks, task?.id),
+    [localPath, allTasks, task?.id],
+  );
+
+  useEffect(() => {
+    if (!visible || isEditing) return;
+    if (wizardBodyRef.current) {
+      wizardBodyRef.current.scrollTop = 0;
+    }
+  }, [visible, isEditing, createStep]);
+
+  const validateFolderStep = (): boolean => {
+    const trimmedLocal = localPath.trim();
+    const trimmedRemote = remotePath.trim();
+    if (!trimmedLocal) {
+      notify.warning('请选择或填写本地源目录');
+      return false;
+    }
+    if (localPathConflict) {
+      notify.warning(formatLocalPathConflictMessage(localPathConflict, trimmedLocal));
+      return false;
+    }
+    if (!trimmedRemote) {
+      notify.warning('请选择或填写远端同步路径');
+      return false;
+    }
+    return true;
+  };
+
+  const handleNextStep = () => {
+    if (createStep === 0) {
+      if (!validateFolderStep()) return;
+      setCreateStep(1);
+      return;
+    }
+    if (createStep === 1) {
+      setCreateStep(2);
+    }
+  };
 
   const handleSave = async () => {
     if (!remote) return;
-    const trimmedName = name.trim();
+    if (!validateFolderStep()) {
+      if (isEditing) setActiveTab('folder');
+      else setCreateStep(0);
+      return;
+    }
+
     const trimmedLocal = localPath.trim();
     const trimmedRemote = remotePath.trim();
-
-    if (!trimmedName) {
-      Toast.warning('请填写任务名称');
-      setActiveTab('folder');
-      return;
-    }
-    if (!trimmedLocal) {
-      Toast.warning('请选择或填写本地同步目录');
-      setActiveTab('folder');
-      return;
-    }
-    if (!trimmedRemote) {
-      Toast.warning('请选择或填写远端同步路径');
-      setActiveTab('folder');
-      return;
-    }
-    if (mode === 'bidirectional' && bidiOptionDisabled) {
-      Toast.warning('全局设置已关闭新建双向同步任务，请先开启或选择单向同步');
-      setActiveTab('settings');
-      return;
-    }
-
     const normalizedRemotePath = trimmedRemote.startsWith('/')
       ? trimmedRemote
       : `/${trimmedRemote}`;
 
     const payload: Partial<SyncTaskItem> = {
-      name: trimmedName,
       local_path: trimmedLocal,
       remote_path: normalizedRemotePath,
       mode,
@@ -443,14 +516,545 @@ export default function TaskEditModal({
       const saved = task
         ? await api.updateTask(task.id, { ...payload, enabled })
         : await api.createTask({ ...payload, remote_id: remote.id });
-      Toast.success(task ? `已保存任务「${saved.name}」` : `已创建同步任务「${saved.name}」`);
+      notify.success(
+        task ? `已保存任务「${saved.local_path}」` : `已创建同步任务「${saved.local_path}」`,
+      );
       onSaved(saved);
     } catch (err) {
-      Toast.error(err instanceof Error ? err.message : '保存同步任务失败');
+      notify.error(err instanceof Error ? err.message : '保存同步任务失败');
     } finally {
       setSaving(false);
     }
   };
+
+  const folderSection = (
+    <>
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">源目录（本地 NAS 授权目录）*</label>
+            <InputGroup style={{ display: 'flex', width: '100%' }}>
+              <Input
+                value={localPath}
+                onChange={(val) => {
+                  localPathEditedRef.current = true;
+                  setLocalPath(val);
+                }}
+                placeholder="/"
+                className="cs-mono"
+                style={{ flex: 1 }}
+              />
+              <Button
+                theme="light"
+                type="tertiary"
+                onClick={() => setPickerMode('local')}
+              >
+                浏览
+              </Button>
+            </InputGroup>
+          </div>
+        </Col>
+
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">远端路径（{remote?.name ?? '云盘'}）*</label>
+            <InputGroup style={{ display: 'flex', width: '100%' }}>
+              <Input
+                value={remotePath}
+                onChange={setRemotePath}
+                placeholder="/"
+                className="cs-mono"
+                style={{ flex: 1 }}
+              />
+              <Button
+                theme="light"
+                type="tertiary"
+                disabled={!remote}
+                onClick={() => setPickerMode('remote')}
+              >
+                浏览
+              </Button>
+            </InputGroup>
+          </div>
+        </Col>
+      </Row>
+
+      {localPathConflict && (
+        <Banner
+          fullMode={false}
+          type="warning"
+          bordered
+          closeIcon={null}
+          description={formatLocalPathConflictMessage(localPathConflict, localPath)}
+        />
+      )}
+
+      {/* Selective Sync Subdirectory Tree */}
+      <div>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: 6,
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          <label className="cs-field-label">
+            选择性同步（勾选需要同步的子目录）
+          </label>
+          <Space spacing={6}>
+            <Tag size="small" color="grey" type="light">
+              已排除 {excludedFolders.length} 个子目录
+            </Tag>
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconRefresh />}
+              disabled={!localPath.trim()}
+              loading={treeLoading}
+              onClick={() => void loadRootSubdirs(localPath)}
+              aria-label="刷新子目录"
+            />
+          </Space>
+        </div>
+
+        <Card
+          bodyStyle={{
+            padding: '8px 10px',
+            minHeight: 120,
+            maxHeight: 200,
+            overflowY: 'auto',
+          }}
+        >
+          {!localPath.trim() ? (
+            <EmptyState
+              variant="idle"
+              layout="horizontal"
+              compact
+              title="请先选择本地目录"
+              description="选择本地目录后将自动读取子目录以配置选择性同步"
+            />
+          ) : treeLoading ? (
+            <ListSkeleton rows={4} compact />
+          ) : treeError ? (
+            <EmptyState
+              variant="failure"
+              layout="horizontal"
+              compact
+              title="读取子目录失败"
+              description={treeError}
+            >
+              <Button
+                size="small"
+                theme="light"
+                type="tertiary"
+                icon={<IconRefresh />}
+                onClick={() => void loadRootSubdirs(localPath)}
+              >
+                重试
+              </Button>
+            </EmptyState>
+          ) : semiTreeData.length === 0 ? (
+            <EmptyState
+              variant="noContent"
+              layout="horizontal"
+              compact
+              title="当前本地目录下无子文件夹"
+              description="将同步该目录内的全部文件"
+            />
+          ) : (
+            <Tree
+              treeData={semiTreeData}
+              multiple
+              directory
+              leafOnly
+              checkRelation="related"
+              value={checkedTreeKeys}
+              loadData={handleLoadTreeNode}
+              onChange={handleTreeChange}
+            />
+          )}
+        </Card>
+
+        <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 4 }}>
+          取消勾选的子目录会自动以 <Text code size="small">/目录名/</Text> 写入忽略规则，同步时跳过该目录及其中文件。
+        </Text>
+
+        {orphanedExcludedFolders.length > 0 && (
+          <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <Text size="small" type="tertiary">
+              已保存的其他排除目录：
+            </Text>
+            {orphanedExcludedFolders.map((folder) => (
+              <Tag
+                key={folder}
+                size="small"
+                color="grey"
+                type="light"
+                closable
+                onClose={() =>
+                  setExcludedFolders((prev) => prev.filter((item) => item !== folder))
+                }
+              >
+                <span className="cs-mono">/{folder}/</span>
+              </Tag>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {remote?.crypt_enabled && (
+        <Banner
+          fullMode={false}
+          type="info"
+          bordered
+          closeIcon={null}
+          icon={<IconLock />}
+          description={
+            <Text type="secondary">
+              此连接已启用 rclone crypt 端到端加密，本任务将自动继承加密配置（文件名模式：
+              <Text code size="small">
+                {remote.crypt_config?.filename_encryption || 'standard'}
+              </Text>
+              ）。
+            </Text>
+          }
+        />
+      )}
+    </>
+  );
+
+  const filterSection = (
+    <>
+      <div className="cs-field">
+        <label className="cs-field-label">单文件最大限制（MB）</label>
+        <Space spacing={10} wrap>
+          <InputNumber
+            min={0}
+            step={64}
+            value={maxFileSizeMb}
+            onChange={(v) => setMaxFileSizeMb(Math.max(0, Number(v) || 0))}
+            style={{ width: 160 }}
+          />
+          <Text size="small" type="tertiary">
+            MB（0 表示不限制，超过此大小的文件将被跳过）
+          </Text>
+        </Space>
+      </div>
+
+      <div className="cs-field">
+        <label className="cs-field-label">按文件类型排除</label>
+        <CheckboxGroup
+          value={excludedTypes}
+          onChange={(vals) => setExcludedTypes(vals as string[])}
+          className="cs-grid-2"
+        >
+          {FILE_TYPE_GROUPS.map((group) => (
+            <Checkbox
+              key={group.id}
+              value={group.id}
+              extra={<span className="cs-mono">{group.hint}</span>}
+            >
+              {group.label}
+            </Checkbox>
+          ))}
+        </CheckboxGroup>
+      </div>
+
+      <div className="cs-field">
+        <label className="cs-field-label">自定义排除扩展名（输入后按回车添加）</label>
+        <TagInput
+          value={customExts}
+          onChange={(vals) =>
+            setCustomExts(
+              Array.from(new Set(vals.map(normalizeExtensionTag).filter(Boolean))),
+            )
+          }
+          placeholder="例如 .iso、.dmg、*.log"
+          addOnBlur
+          showClear
+        />
+      </div>
+
+      <Collapse>
+        <Collapse.Panel
+          header={`高级自定义规则（.gitignore 语法 · 当前共生效 ${compiledIgnoreRules.length} 条规则）`}
+          itemKey="advanced"
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <TextArea
+              rows={4}
+              className="cs-mono"
+              value={advancedPatternsText}
+              onChange={setAdvancedPatternsText}
+              placeholder={'每行一条 gitignore 风格规则，例如：\ncache/\n*.part\n!important.tmp'}
+            />
+            <div>
+              <Text size="small" type="tertiary" style={{ display: 'block', marginBottom: 4 }}>
+                合并后的完整忽略规则预览：
+              </Text>
+              <pre className="cs-code">
+                {compiledIgnoreRules.length > 0 ? compiledIgnoreRules.join('\n') : '(无忽略规则)'}
+              </pre>
+            </div>
+          </div>
+        </Collapse.Panel>
+      </Collapse>
+    </>
+  );
+
+  const settingsSection = (
+    <>
+      <div className="cs-field">
+        <label className="cs-field-label">同步方向</label>
+        <RadioGroup
+          type="pureCard"
+          value={mode}
+          onChange={(e) => setMode(e.target.value as SyncModeKey)}
+          className="cs-grid-3"
+        >
+          {(['download_only', 'upload_only', 'bidirectional'] as SyncModeKey[]).map((key) => (
+            <Radio
+              key={key}
+              value={key}
+              extra={SYNOLOGY_MODE_LABELS[key].desc}
+              style={{ width: '100%' }}
+            >
+              {SYNOLOGY_MODE_LABELS[key].label}
+            </Radio>
+          ))}
+        </RadioGroup>
+      </div>
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">删除策略</label>
+            <Select
+              value={deletePolicy}
+              onChange={(v) => setDeletePolicy(String(v ?? 'trash_local'))}
+              style={{ width: '100%' }}
+              optionList={Object.entries(DELETE_POLICY_LABELS).map(([k, label]) => ({
+                value: k,
+                label,
+              }))}
+            />
+          </div>
+        </Col>
+
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">冲突处理</label>
+            <Select
+              value={conflictPolicy}
+              onChange={(v) => setConflictPolicy(String(v ?? 'keep_both_rename_local'))}
+              style={{ width: '100%' }}
+              optionList={Object.entries(CONFLICT_POLICY_LABELS).map(([k, label]) => ({
+                value: k,
+                label,
+              }))}
+            />
+          </div>
+        </Col>
+      </Row>
+
+      <Card
+        style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+        bodyStyle={{
+          padding: '10px 12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
+      >
+        <Space spacing={10}>
+          <Switch size="small" checked={watchEnabled} onChange={setWatchEnabled} />
+          <div>
+            <Text strong style={{ display: 'block' }}>
+              实时文件监控（fsnotify）
+            </Text>
+            <Text size="small" type="tertiary">
+              本地文件变动时自动触发增量同步（含 3s 防抖）
+            </Text>
+          </div>
+        </Space>
+
+        {isEditing && (
+          <Space spacing={8}>
+            <Text size="small" type="tertiary">
+              启用调度
+            </Text>
+            <Switch size="small" checked={enabled} onChange={setEnabled} />
+          </Space>
+        )}
+      </Card>
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">定期全扫间隔（秒）</label>
+            <InputNumber
+              min={60}
+              max={86400}
+              step={60}
+              value={scanIntervalSec}
+              onChange={(v) => setScanIntervalSec(Math.max(60, Number(v) || 1800))}
+              style={{ width: '100%' }}
+            />
+          </div>
+        </Col>
+
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">增量轮询间隔（秒）</label>
+            <InputNumber
+              min={30}
+              max={86400}
+              step={30}
+              value={deltaIntervalSec}
+              onChange={(v) => setDeltaIntervalSec(Math.max(30, Number(v) || 120))}
+              style={{ width: '100%' }}
+            />
+          </div>
+        </Col>
+
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <label className="cs-field-label">并发传输数（1 ~ 16）</label>
+            <InputNumber
+              min={1}
+              max={16}
+              value={concurrency}
+              onChange={(v) => setConcurrency(Math.max(1, Math.min(16, Number(v) || 3)))}
+              style={{ width: '100%' }}
+            />
+          </div>
+        </Col>
+
+        <Col xs={24} sm={12}>
+          <div className="cs-field">
+            <div className="cs-field-header">
+              <label className="cs-field-label">任务上传 / 下载限速（KB/s）</label>
+              <Text size="small" type="tertiary" className="cs-mono">
+                ↑ {formatSpeedLimitHint(bwUpKbps)} · ↓ {formatSpeedLimitHint(bwDownKbps)}
+              </Text>
+            </div>
+            <Row gutter={6}>
+              <Col span={12}>
+                <InputNumber
+                  min={0}
+                  step={256}
+                  value={bwUpKbps}
+                  onChange={(v) => setBwUpKbps(Math.max(0, Number(v) || 0))}
+                  placeholder="上传 KB/s"
+                  style={{ width: '100%' }}
+                />
+              </Col>
+              <Col span={12}>
+                <InputNumber
+                  min={0}
+                  step={256}
+                  value={bwDownKbps}
+                  onChange={(v) => setBwDownKbps(Math.max(0, Number(v) || 0))}
+                  placeholder="下载 KB/s"
+                  style={{ width: '100%' }}
+                />
+              </Col>
+            </Row>
+          </div>
+        </Col>
+      </Row>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
+          <label className="cs-field-label">防误删熔断阈值（%）</label>
+          <Text size="small" type="tertiary">
+            {massDeletePct === 0
+              ? '0（将使用默认 50% 保护阈值）'
+              : `计划删除超过 ${massDeletePct}% 文件时触发熔断拦截`}
+          </Text>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ flex: 1 }}>
+            <Slider
+              min={0}
+              max={100}
+              step={5}
+              value={massDeletePct}
+              onChange={(v) => setMassDeletePct(Number(v) || 0)}
+            />
+          </div>
+          <InputNumber
+            size="small"
+            min={0}
+            max={100}
+            step={5}
+            value={massDeletePct}
+            onChange={(v) => setMassDeletePct(Math.max(0, Math.min(100, Number(v) || 0)))}
+            style={{ width: 92 }}
+            suffix="%"
+          />
+        </div>
+      </div>
+    </>
+  );
+
+  const currentStepMeta = CREATE_STEPS[createStep] ?? CREATE_STEPS[0];
+
+  const createFooter = (
+    <div className="cs-modal-footer">
+      {!isMobile && (
+        <Text size="small" type="tertiary">
+          步骤 {createStep + 1} / {CREATE_STEPS.length} · {currentStepMeta.hint}
+        </Text>
+      )}
+      <Space spacing={8} wrap>
+        <Button
+          theme="borderless"
+          type="tertiary"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          取消
+        </Button>
+        {createStep > 0 && (
+          <Button
+            theme="light"
+            type="tertiary"
+            disabled={saving}
+            onClick={() => setCreateStep((prev) => Math.max(0, prev - 1))}
+          >
+            上一步
+          </Button>
+        )}
+        {createStep < CREATE_STEPS.length - 1 ? (
+          <Button
+            theme="solid"
+            type="primary"
+            disabled={createStep === 0 && Boolean(localPathConflict)}
+            onClick={handleNextStep}
+          >
+            下一步
+          </Button>
+        ) : (
+          <Button
+            theme="solid"
+            type="primary"
+            loading={saving}
+            disabled={Boolean(localPathConflict)}
+            onClick={() => void handleSave()}
+          >
+            创建任务
+          </Button>
+        )}
+      </Space>
+    </div>
+  );
 
   return (
     <>
@@ -458,528 +1062,82 @@ export default function TaskEditModal({
         visible={visible}
         title={
           isEditing
-            ? `任务设置 — ${task?.name ?? ''}`
+            ? `任务设置 — ${task?.local_path ?? ''}`
             : `新建同步任务${remote ? ` — ${remote.name}` : ''}`
         }
-        width={720}
+        width="min(720px, 94vw)"
+        centered
         maskClosable={false}
-        onCancel={onCancel}
-        onOk={() => void handleSave()}
-        confirmLoading={saving}
-        okText={isEditing ? '保存更改' : '创建任务'}
+        onCancel={saving ? undefined : onCancel}
+        onOk={isEditing ? () => void handleSave() : undefined}
+        confirmLoading={isEditing ? saving : undefined}
+        okButtonProps={isEditing ? { disabled: Boolean(localPathConflict) } : undefined}
+        okText="保存更改"
         cancelText="取消"
-        bodyStyle={{ paddingTop: 4 }}
+        footer={isEditing ? undefined : createFooter}
+        bodyStyle={isEditing ? { paddingTop: 4 } : { padding: 0 }}
       >
-        <Tabs type="line" activeKey={activeTab} onChange={setActiveTab}>
-          {/* Tab 1: Folder & Selective Sync */}
-          <TabPane tab="文件夹" itemKey="folder">
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 14,
-                paddingTop: 12,
-                minHeight: 350,
-              }}
-            >
-              <div>
-                <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                  任务名称 *
-                </Text>
-                <Input
-                  value={name}
-                  onChange={setName}
-                  maxLength={64}
-                  placeholder="例如：家庭相册备份"
-                />
-              </div>
+        {isEditing ? (
+          <Tabs type="line" activeKey={activeTab} onChange={setActiveTab}>
+            {/* Tab 1: Folder & Selective Sync */}
+            <TabPane tab="文件夹" itemKey="folder">
+              <div className="cs-modal-tab-body">{folderSection}</div>
+            </TabPane>
 
-              <div className="cs-two-col">
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    本地路径（NAS 授权目录）*
-                  </Text>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <Input
-                      value={localPath}
-                      onChange={setLocalPath}
-                      placeholder="/vol1/1000/Photos"
-                    />
-                    <Button
-                      theme="light"
-                      type="tertiary"
-                      onClick={() => setPickerMode('local')}
-                    >
-                      浏览
-                    </Button>
+            {/* Tab 2: File Filter */}
+            <TabPane tab="文件过滤" itemKey="filter">
+              <div className="cs-modal-tab-body">{filterSection}</div>
+            </TabPane>
+
+            {/* Tab 3: Task Settings */}
+            <TabPane tab="任务设置" itemKey="settings">
+              <div className="cs-modal-tab-body">{settingsSection}</div>
+            </TabPane>
+          </Tabs>
+        ) : (
+          <>
+            <div className="cs-wizard-steps">
+              {isMobile ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <Text strong>
+                      {currentStepMeta.title}
+                    </Text>
+                    <Text size="small" type="tertiary" className="cs-mono">
+                      步骤 {createStep + 1} / {CREATE_STEPS.length}
+                    </Text>
                   </div>
+                  <Progress
+                    percent={Math.round(((createStep + 1) / CREATE_STEPS.length) * 100)}
+                    size="small"
+                    aria-label={`新建任务步骤 ${createStep + 1} / ${CREATE_STEPS.length}`}
+                  />
                 </div>
-
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    远端路径（{remote?.name ?? '云盘'}）*
-                  </Text>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <Input
-                      value={remotePath}
-                      onChange={setRemotePath}
-                      placeholder="/fn-cloudsync"
-                    />
-                    <Button
-                      theme="light"
-                      type="tertiary"
-                      disabled={!remote}
-                      onClick={() => setPickerMode('remote')}
-                    >
-                      浏览
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Selective Sync Subdirectory Tree */}
-              <div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    marginBottom: 6,
-                    gap: 8,
-                  }}
-                >
-                  <Text size="small" strong>
-                    选择性同步（勾选需要同步的子目录）
-                  </Text>
-                  <Space spacing={6}>
-                    <Tag size="small" color="grey" type="light">
-                      已排除 {excludedFolders.length} 个子目录
-                    </Tag>
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconRefresh />}
-                      disabled={!localPath.trim()}
-                      loading={treeLoading}
-                      onClick={() => void loadRootSubdirs(localPath)}
-                    />
-                  </Space>
-                </div>
-
-                <div
-                  style={{
-                    border: '1px solid var(--semi-color-border)',
-                    borderRadius: 6,
-                    padding: '8px 10px',
-                    minHeight: 120,
-                    maxHeight: 200,
-                    overflowY: 'auto',
-                    backgroundColor: 'var(--semi-color-bg-1)',
-                  }}
-                >
-                  {!localPath.trim() ? (
-                    <Text size="small" type="tertiary">
-                      请先选择本地目录，系统将自动读取其子目录以配置选择性同步。
-                    </Text>
-                  ) : treeLoading ? (
-                    <div style={{ padding: '20px 0', textAlign: 'center' }}>
-                      <Spin size="small" tip="正在读取子目录..." />
-                    </div>
-                  ) : treeError ? (
-                    <Text size="small" type="danger">
-                      {treeError}
-                    </Text>
-                  ) : semiTreeData.length === 0 ? (
-                    <Text size="small" type="tertiary">
-                      当前本地目录下无子文件夹，将同步该目录内的全部文件。
-                    </Text>
-                  ) : (
-                    <Tree
-                      treeData={semiTreeData}
-                      multiple
-                      directory
-                      leafOnly
-                      checkRelation="related"
-                      value={checkedTreeKeys}
-                      loadData={handleLoadTreeNode}
-                      onChange={handleTreeChange}
-                    />
-                  )}
-                </div>
-
-                <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 4 }}>
-                  取消勾选的子目录会自动以 <span className="cs-mono">/目录名/</span> 写入忽略规则，同步时跳过该目录及其中文件。
-                </Text>
-
-                {orphanedExcludedFolders.length > 0 && (
-                  <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <Text size="small" type="tertiary">
-                      已保存的其他排除目录：
-                    </Text>
-                    {orphanedExcludedFolders.map((folder) => (
-                      <Tag
-                        key={folder}
-                        size="small"
-                        color="grey"
-                        type="light"
-                        closable
-                        onClose={() =>
-                          setExcludedFolders((prev) => prev.filter((item) => item !== folder))
-                        }
-                      >
-                        <span className="cs-mono">/{folder}/</span>
-                      </Tag>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {remote?.crypt_enabled && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '9px 12px',
-                    borderRadius: 6,
-                    border: '1px solid var(--semi-color-border)',
-                    backgroundColor: 'var(--semi-color-fill-0)',
-                  }}
-                >
-                  <IconLock size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
-                  <Text size="small" type="secondary">
-                    此连接已启用 rclone crypt 端到端加密，本任务将自动继承加密配置（文件名模式：
-                    <span className="cs-mono">
-                      {remote.crypt_config?.filename_encryption || 'standard'}
-                    </span>
-                    ）。
-                  </Text>
-                </div>
+              ) : (
+                <Steps current={createStep} size="small" type="basic">
+                  {CREATE_STEPS.map((item) => (
+                    <Steps.Step key={item.key} title={item.title} />
+                  ))}
+                </Steps>
               )}
             </div>
-          </TabPane>
 
-          {/* Tab 2: File Filter */}
-          <TabPane tab="文件过滤" itemKey="filter">
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 14,
-                paddingTop: 12,
-                minHeight: 350,
-              }}
-            >
-              <div>
-                <Text size="small" style={{ display: 'block', marginBottom: 6 }}>
-                  单文件最大限制（MB）
-                </Text>
-                <Space spacing={10}>
-                  <InputNumber
-                    min={0}
-                    step={64}
-                    value={maxFileSizeMb}
-                    onChange={(v) => setMaxFileSizeMb(Math.max(0, Number(v) || 0))}
-                    style={{ width: 160 }}
-                  />
-                  <Text size="small" type="tertiary">
-                    MB（0 表示不限制，超过此大小的文件将被跳过）
-                  </Text>
-                </Space>
+            <Spin spinning={saving} tip="正在创建同步任务…">
+              <div ref={wizardBodyRef} className="cs-wizard-body">
+                {createStep === 0 && folderSection}
+                {createStep === 1 && settingsSection}
+                {createStep === 2 && filterSection}
               </div>
-
-              <div>
-                <Text size="small" style={{ display: 'block', marginBottom: 6 }}>
-                  按文件类型排除
-                </Text>
-                <CheckboxGroup
-                  value={excludedTypes}
-                  onChange={(vals) => setExcludedTypes(vals as string[])}
-                  style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}
-                >
-                  {FILE_TYPE_GROUPS.map((group) => (
-                    <Checkbox
-                      key={group.id}
-                      value={group.id}
-                      extra={<span className="cs-mono">{group.hint}</span>}
-                    >
-                      {group.label}
-                    </Checkbox>
-                  ))}
-                </CheckboxGroup>
-              </div>
-
-              <div>
-                <Text size="small" style={{ display: 'block', marginBottom: 6 }}>
-                  自定义排除扩展名（输入后按回车添加）
-                </Text>
-                <TagInput
-                  value={customExts}
-                  onChange={(vals) =>
-                    setCustomExts(
-                      Array.from(new Set(vals.map(normalizeExtensionTag).filter(Boolean))),
-                    )
-                  }
-                  placeholder="例如 .iso、.dmg、*.log"
-                  addOnBlur
-                  showClear
-                />
-              </div>
-
-              <Collapse>
-                <Collapse.Panel
-                  header={`高级自定义规则（.gitignore 语法 · 当前共生效 ${compiledIgnoreRules.length} 条规则）`}
-                  itemKey="advanced"
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    <TextArea
-                      rows={4}
-                      value={advancedPatternsText}
-                      onChange={setAdvancedPatternsText}
-                      placeholder={'每行一条 gitignore 风格规则，例如：\ncache/\n*.part\n!important.tmp'}
-                    />
-                    <div>
-                      <Text size="small" type="tertiary" style={{ display: 'block', marginBottom: 4 }}>
-                        合并后的完整忽略规则预览：
-                      </Text>
-                      <pre className="cs-code">
-                        {compiledIgnoreRules.length > 0 ? compiledIgnoreRules.join('\n') : '(无忽略规则)'}
-                      </pre>
-                    </div>
-                  </div>
-                </Collapse.Panel>
-              </Collapse>
-            </div>
-          </TabPane>
-
-          {/* Tab 3: Task Settings */}
-          <TabPane tab="任务设置" itemKey="settings">
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 14,
-                paddingTop: 12,
-                minHeight: 350,
-              }}
-            >
-              <div>
-                <Text size="small" style={{ display: 'block', marginBottom: 6 }}>
-                  同步方向
-                </Text>
-                <RadioGroup
-                  type="pureCard"
-                  value={mode}
-                  onChange={(e) => setMode(e.target.value as SyncModeKey)}
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                    gap: 8,
-                    width: '100%',
-                  }}
-                >
-                  {(['download_only', 'upload_only', 'bidirectional'] as SyncModeKey[]).map((key) => {
-                    const isBidi = key === 'bidirectional';
-                    const disabled = isBidi && bidiOptionDisabled;
-                    return (
-                      <Radio
-                        key={key}
-                        value={key}
-                        disabled={disabled}
-                        extra={SYNOLOGY_MODE_LABELS[key].desc}
-                        style={{ width: '100%' }}
-                      >
-                        <Space spacing={4}>
-                          <span>{SYNOLOGY_MODE_LABELS[key].label}</span>
-                          {disabled && (
-                            <Tag size="small" color="grey" type="light">
-                              已关闭
-                            </Tag>
-                          )}
-                        </Space>
-                      </Radio>
-                    );
-                  })}
-                </RadioGroup>
-              </div>
-
-              <div className="cs-two-col">
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    删除策略
-                  </Text>
-                  <Select
-                    value={deletePolicy}
-                    onChange={(v) => setDeletePolicy(String(v ?? 'trash_local'))}
-                    style={{ width: '100%' }}
-                    optionList={Object.entries(DELETE_POLICY_LABELS).map(([k, label]) => ({
-                      value: k,
-                      label,
-                    }))}
-                  />
-                </div>
-
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    冲突处理
-                  </Text>
-                  <Select
-                    value={conflictPolicy}
-                    onChange={(v) => setConflictPolicy(String(v ?? 'keep_both_rename_local'))}
-                    style={{ width: '100%' }}
-                    optionList={Object.entries(CONFLICT_POLICY_LABELS).map(([k, label]) => ({
-                      value: k,
-                      label,
-                    }))}
-                  />
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '10px 12px',
-                  borderRadius: 6,
-                  border: '1px solid var(--semi-color-border)',
-                  backgroundColor: 'var(--semi-color-fill-0)',
-                  gap: 12,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <Space spacing={10}>
-                  <Switch size="small" checked={watchEnabled} onChange={setWatchEnabled} />
-                  <div>
-                    <Text size="small" strong style={{ display: 'block' }}>
-                      实时文件监控（fsnotify）
-                    </Text>
-                    <Text size="small" type="tertiary">
-                      本地文件变动时自动触发增量同步（含 3s 防抖）
-                    </Text>
-                  </div>
-                </Space>
-
-                {isEditing && (
-                  <Space spacing={8}>
-                    <Text size="small" type="tertiary">
-                      启用调度
-                    </Text>
-                    <Switch size="small" checked={enabled} onChange={setEnabled} />
-                  </Space>
-                )}
-              </div>
-
-              <div className="cs-two-col">
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    定期全扫间隔（秒）
-                  </Text>
-                  <InputNumber
-                    min={60}
-                    max={86400}
-                    step={60}
-                    value={scanIntervalSec}
-                    onChange={(v) => setScanIntervalSec(Math.max(60, Number(v) || 1800))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    增量轮询间隔（秒）
-                  </Text>
-                  <InputNumber
-                    min={30}
-                    max={86400}
-                    step={30}
-                    value={deltaIntervalSec}
-                    onChange={(v) => setDeltaIntervalSec(Math.max(30, Number(v) || 120))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-
-                <div>
-                  <Text size="small" style={{ display: 'block', marginBottom: 4 }}>
-                    并发传输数（1 ~ 16）
-                  </Text>
-                  <InputNumber
-                    min={1}
-                    max={16}
-                    value={concurrency}
-                    onChange={(v) => setConcurrency(Math.max(1, Math.min(16, Number(v) || 3)))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                    <Text size="small">任务上传 / 下载限速（KB/s）</Text>
-                    <Text size="small" type="tertiary" className="cs-mono">
-                      ↑ {formatSpeedLimitHint(bwUpKbps)} · ↓ {formatSpeedLimitHint(bwDownKbps)}
-                    </Text>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                    <InputNumber
-                      min={0}
-                      step={256}
-                      value={bwUpKbps}
-                      onChange={(v) => setBwUpKbps(Math.max(0, Number(v) || 0))}
-                      placeholder="上传 KB/s"
-                    />
-                    <InputNumber
-                      min={0}
-                      step={256}
-                      value={bwDownKbps}
-                      onChange={(v) => setBwDownKbps(Math.max(0, Number(v) || 0))}
-                      placeholder="下载 KB/s"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    marginBottom: 4,
-                  }}
-                >
-                  <Text size="small">防误删熔断阈值（%）</Text>
-                  <Text size="small" type="tertiary">
-                    {massDeletePct === 0
-                      ? '0（将使用默认 50% 保护阈值）'
-                      : `计划删除超过 ${massDeletePct}% 文件时触发熔断拦截`}
-                  </Text>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                  <div style={{ flex: 1 }}>
-                    <Slider
-                      min={0}
-                      max={100}
-                      step={5}
-                      value={massDeletePct}
-                      onChange={(v) => setMassDeletePct(Number(v) || 0)}
-                    />
-                  </div>
-                  <InputNumber
-                    size="small"
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={massDeletePct}
-                    onChange={(v) => setMassDeletePct(Math.max(0, Math.min(100, Number(v) || 0)))}
-                    style={{ width: 92 }}
-                    suffix="%"
-                  />
-                </div>
-              </div>
-            </div>
-          </TabPane>
-        </Tabs>
+            </Spin>
+          </>
+        )}
       </Modal>
 
       <FolderPickerModal
@@ -989,11 +1147,14 @@ export default function TaskEditModal({
         remoteName={remote?.name}
         initialPath={pickerMode === 'remote' ? remotePath : localPath}
         title={pickerMode === 'remote' ? '选择云端远端目录' : '选择本地 NAS 授权目录'}
+        existingTasks={allTasks}
+        excludeTaskId={task?.id}
         onCancel={() => setPickerMode(null)}
         onSelect={(picked) => {
           if (pickerMode === 'remote') {
             setRemotePath(picked);
           } else {
+            localPathEditedRef.current = true;
             setLocalPath(picked);
           }
           setPickerMode(null);

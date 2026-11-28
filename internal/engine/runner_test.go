@@ -258,6 +258,16 @@ func (s *mockStateStore) UpdateRun(_ context.Context, run RunRecord) error {
 	return nil
 }
 
+func (s *mockStateStore) FinalizeRun(ctx context.Context, run RunRecord, status, lastError string, nextSyncAt int64) (bool, error) {
+	if err := s.UpdateRun(ctx, run); err != nil {
+		return false, err
+	}
+	if err := s.UpdateTaskSyncTimes(ctx, run.TaskID, run.FinishedAt, nextSyncAt); err != nil {
+		return false, err
+	}
+	return true, s.UpdateTaskStatus(ctx, run.TaskID, status, lastError)
+}
+
 func (s *mockStateStore) RecordConflict(_ context.Context, _ string, _ string, c Conflict) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -325,17 +335,17 @@ type memRemoteNode struct {
 }
 
 type mockBackend struct {
-	mu              sync.Mutex
-	caps            provider.Capabilities
-	nodes           map[string]*memRemoteNode
-	nextID          int
-	nextETag        int
-	failAuth        atomic.Bool
-	failAuthOnPut   atomic.Bool
-	putCount        atomic.Int32
-	putDelay        time.Duration
-	extraListItems  map[string][]provider.RemoteEntry // inject duplicates / virtual docs for scanner tests
-	deltaFn         func(ctx context.Context, cursor string) ([]provider.DeltaChange, string, bool, error)
+	mu             sync.Mutex
+	caps           provider.Capabilities
+	nodes          map[string]*memRemoteNode
+	nextID         int
+	nextETag       int
+	failAuth       atomic.Bool
+	failAuthOnPut  atomic.Bool
+	putCount       atomic.Int32
+	putDelay       time.Duration
+	extraListItems map[string][]provider.RemoteEntry // inject duplicates / virtual docs for scanner tests
+	deltaFn        func(ctx context.Context, cursor string) ([]provider.DeltaChange, string, bool, error)
 }
 
 func newMockBackend(caps provider.Capabilities) *mockBackend {
@@ -697,7 +707,6 @@ func TestEndToEndUploadOnly(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-up",
-		Name:                "Upload Backup",
 		RemoteID:            "rem-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/backup",
@@ -782,7 +791,6 @@ func TestEndToEndDownloadOnlyAndTrashLocal(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-dn",
-		Name:                "Download Mirror",
 		RemoteID:            "rem-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/mirror",
@@ -879,7 +887,6 @@ func TestEndToEndBidirectionalConflictAndIdempotency(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-bi",
-		Name:                "Bidirectional Sync",
 		RemoteID:            "rem-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/sync",
@@ -983,7 +990,6 @@ func TestMassDeleteCircuitBreakerAndApprove(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-cb",
-		Name:                "Mass Delete Guard",
 		RemoteID:            "rem-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/cb",
@@ -1098,7 +1104,6 @@ func TestLocalWatcherAutoSyncAndEchoSuppression(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-watch",
-		Name:                "Live Watch Task",
 		RemoteID:            "rem-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/watch",
@@ -1196,7 +1201,6 @@ func TestAuthExpiredHaltsTaskAndMarksRemote(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-auth",
-		Name:                "Auth Expiry Task",
 		RemoteID:            "rem-quark-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/auth",
@@ -1270,7 +1274,6 @@ func TestScanLocalLazyHashAndQuickXor(t *testing.T) {
 	absPath := writeLocalFile(t, localRoot, "doc.txt", "unchanged-content")
 	store.addTask(TaskSpec{
 		ID:                  "task-lazy",
-		Name:                "Lazy Hash",
 		RemoteID:            "rem-od",
 		LocalPath:           localRoot,
 		RemotePath:          "/od",
@@ -1491,7 +1494,6 @@ func TestPauseResumeRescanAndInotifyQuotaAlert(t *testing.T) {
 
 	store.addTask(TaskSpec{
 		ID:                  "task-ctrl",
-		Name:                "Control Lifecycle",
 		RemoteID:            "rem-1",
 		LocalPath:           localRoot,
 		RemotePath:          "/ctrl",
@@ -1625,7 +1627,6 @@ func TestInitialSyncAutoSkipsIdenticalFiles(t *testing.T) {
 
 				store.addTask(TaskSpec{
 					ID:                  "task-skip-" + string(mode),
-					Name:                "temp",
 					RemoteID:            "rem-gdrive",
 					LocalPath:           localRoot,
 					RemotePath:          "/temp",
@@ -1703,7 +1704,6 @@ func TestInitialSyncAutoSkipsIdenticalFiles(t *testing.T) {
 
 		store.addTask(TaskSpec{
 			ID:                  "task-dav-skip",
-			Name:                "WebDAV Existing",
 			RemoteID:            "rem-dav",
 			LocalPath:           localRoot,
 			RemotePath:          "/existing",
@@ -1739,7 +1739,6 @@ func TestInitialSyncAutoSkipsIdenticalFiles(t *testing.T) {
 		writeLocalFile(t, localRoot, "movie.mkv", "video-bytes-unchanged")
 		store.addTask(TaskSpec{
 			ID:                  "task-rescan-skip",
-			Name:                "Rescan Skip",
 			RemoteID:            "rem-quark",
 			LocalPath:           localRoot,
 			RemotePath:          "/movies",
@@ -1775,4 +1774,160 @@ func TestInitialSyncAutoSkipsIdenticalFiles(t *testing.T) {
 			t.Fatalf("expected rescan to auto-skip identical file, got run2=%+v putCount=%d", run2, backend.putCount.Load())
 		}
 	})
+
+	t.Run("hashless_no_setmtime_oneway_auto_skips_existing_files", func(t *testing.T) {
+		oldTime := time.Date(2021, 10, 5, 16, 17, 14, 0, time.UTC)
+		uploadTime := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+		for _, mode := range []SyncMode{ModeUploadOnly, ModeDownloadOnly} {
+			t.Run(string(mode), func(t *testing.T) {
+				localRoot := t.TempDir()
+				store := newMockStateStore()
+				sink := &mockEventSink{}
+				backend := newMockBackend(provider.Capabilities{
+					HasFileID:          true,
+					SupportsServerMove: true,
+					SupportsSetModTime: false,
+					PreferredHash:      provider.HashNone, // like Quark/UC file/sort listing without hashes
+					DefaultConcurrency: 2,
+				})
+
+				for i := 1; i <= 5; i++ {
+					rel := fmt.Sprintf("MobileBackup/2021/10/IMG_%03d.JPG", i)
+					data := []byte(fmt.Sprintf("photo-bytes-payload-%03d", i))
+					abs := writeLocalFile(t, localRoot, rel, string(data))
+					_ = os.Chtimes(abs, oldTime, oldTime)
+					backend.seedFile(rel, data, uploadTime)
+				}
+
+				taskID := "task-quark-existing-" + string(mode)
+				store.addTask(TaskSpec{
+					ID:                  taskID,
+					RemoteID:            "rem-quark",
+					LocalPath:           localRoot,
+					RemotePath:          "/MobileBackup",
+					Mode:                mode,
+					ConflictPolicy:      ConflictKeepBothRenameLocal,
+					DeletePolicy:        DeleteIgnore,
+					Concurrency:         2,
+					MassDeleteThreshold: 0.5,
+					Enabled:             true,
+				})
+
+				sched := NewScheduler(store, backend, sink)
+				defer sched.Stop()
+
+				runAndWait(t, sched, taskID)
+				run1 := store.lastRun()
+				if run1.Status != RunStatusSuccess || run1.UploadedCnt != 0 || run1.DownloadedCnt != 0 || run1.ConflictCnt != 0 {
+					t.Fatalf("expected existing same-size files skipped with 0 conflicts, got %+v", run1)
+				}
+				if sink.countType("conflict.new") != 0 {
+					t.Fatalf("expected 0 conflict.new events, got %d", sink.countType("conflict.new"))
+				}
+				store.mu.Lock()
+				baseLen := len(store.baselines[taskID])
+				store.mu.Unlock()
+				if baseLen < 5 {
+					t.Fatalf("expected all 5 existing files converged into baseline, got %d", baseLen)
+				}
+			})
+		}
+	})
+}
+
+type dedupBatchMockStore struct {
+	*mockStateStore
+	seenSkipped map[string]bool
+}
+
+func (s *dedupBatchMockStore) RecordConflicts(_ context.Context, taskID, _ string, conflicts []Conflict) (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seenSkipped == nil {
+		s.seenSkipped = make(map[string]bool)
+	}
+	inserted := 0
+	firstIdx := -1
+	for i, c := range conflicts {
+		if c.ResolutionApplied == "skipped" && c.ConflictCopyPath == "" {
+			key := taskID + "|" + c.RelPath + "|" + string(c.ConflictType)
+			if s.seenSkipped[key] {
+				continue
+			}
+			s.seenSkipped[key] = true
+		}
+		s.conflicts = append(s.conflicts, c)
+		if firstIdx < 0 {
+			firstIdx = i
+		}
+		inserted++
+	}
+	return inserted, firstIdx, nil
+}
+
+func TestConflictNotificationsCoalescedAndDeduplicated(t *testing.T) {
+	localRoot := t.TempDir()
+	store := &dedupBatchMockStore{mockStateStore: newMockStateStore()}
+	sink := &mockEventSink{}
+	backend := newMockBackend(provider.Capabilities{
+		HasFileID:          true,
+		SupportsServerMove: true,
+		SupportsSetModTime: true,
+		PreferredHash:      provider.HashMD5,
+		DefaultConcurrency: 2,
+	})
+
+	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	for i := 1; i <= 10; i++ {
+		rel := fmt.Sprintf("batch/file_%02d.txt", i)
+		abs := writeLocalFile(t, localRoot, rel, fmt.Sprintf("local-v1-%02d", i))
+		_ = os.Chtimes(abs, now, now)
+		backend.seedFile(rel, []byte(fmt.Sprintf("remote-v2-%02d-different", i)), now)
+	}
+
+	store.addTask(TaskSpec{
+		ID:                  "task-coalesce",
+		RemoteID:            "rem-1",
+		LocalPath:           localRoot,
+		RemotePath:          "/batch",
+		Mode:                ModeUploadOnly,
+		ConflictPolicy:      ConflictSkip,
+		DeletePolicy:        DeleteIgnore,
+		Concurrency:         2,
+		MassDeleteThreshold: 0.5,
+		Enabled:             true,
+	})
+
+	sched := NewScheduler(store, backend, sink)
+	defer sched.Stop()
+
+	// Run 1: 10 genuinely new skipped conflicts must emit at most ONE coalesced conflict.new event.
+	runAndWait(t, sched, "task-coalesce")
+	run1 := store.lastRun()
+	if run1.Status != RunStatusSuccess || run1.ConflictCnt != 10 {
+		t.Fatalf("unexpected run1: %+v", run1)
+	}
+	if got := sink.countType("conflict.new"); got != 1 {
+		t.Fatalf("run1 conflict.new event count = %d, want 1 coalesced event", got)
+	}
+	sink.mu.Lock()
+	var countField any
+	for _, ev := range sink.events {
+		if ev.Type == "conflict.new" {
+			if m, ok := ev.Payload.(map[string]any); ok {
+				countField = m["count"]
+			}
+		}
+	}
+	sink.mu.Unlock()
+	if countField != 10 {
+		t.Fatalf("coalesced conflict.new count = %v, want 10", countField)
+	}
+
+	// Run 2: all 10 skipped conflicts already exist -> MUST emit 0 additional conflict.new events!
+	runAndWait(t, sched, "task-coalesce")
+	if got := sink.countType("conflict.new"); got != 1 {
+		t.Fatalf("run2 must not re-emit conflict.new for already-recorded skipped conflicts, total = %d, want 1", got)
+	}
 }

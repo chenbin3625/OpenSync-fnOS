@@ -1,24 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Banner,
   Button,
   Card,
+  Col,
   Descriptions,
-  Divider,
   Input,
   InputNumber,
+  List,
   Modal,
   Popconfirm,
   Progress,
+  Row,
   Select,
   Space,
-  Spin,
   Switch,
   TabPane,
   Tabs,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
 import type { ColumnProps } from '@douyinfe/semi-ui/lib/es/table';
@@ -44,7 +45,7 @@ import {
   type ProxyTargetResult,
 } from '../../lib/api';
 import { formatSpeedLimitHint } from '../../lib/cloudsync';
-import { formatBytes, formatDuration } from '../../lib/format';
+import { DRIVER_META, formatBytes, formatDuration, type DriverKey } from '../../lib/format';
 import {
   hasPickSharedFileSupport,
   invokePickSharedFile,
@@ -52,6 +53,15 @@ import {
   openFnOSAppSettings,
 } from '../../lib/fnosSdk';
 import { notify } from '../../lib/notify';
+import { useConnectivityTest } from '../../lib/useConnectivityTest';
+import { useViewport } from '../../lib/useViewport';
+import {
+  EmptyState,
+  FormSkeleton,
+  ListSkeleton,
+  StatusBadge,
+  TableSkeleton,
+} from '../SemiFeedback';
 
 const { Text } = Typography;
 
@@ -106,7 +116,7 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
       : { ...DEFAULT_SCHEDULE },
     log_retention_days: raw.log_retention_days ?? 30,
     trash_retention_days: raw.trash_retention_days ?? 14,
-    enable_beta_bidi_sync: raw.enable_beta_bidi_sync ?? true,
+    enable_beta_bidi_sync: true,
   };
 }
 
@@ -116,18 +126,19 @@ export default function GlobalSettingsModal({
   onSaved,
 }: GlobalSettingsModalProps) {
   const queryClient = useQueryClient();
+  const { isMobile } = useViewport();
   const [activeTab, setActiveTab] = useState<'general' | 'network' | 'system'>('general');
   const [form, setForm] = useState<AppSettings>(() => normalizeSettings());
-  const [proxyResults, setProxyResults] = useState<ProxyTargetResult[] | null>(null);
-  const [testedProxyUrl, setTestedProxyUrl] = useState<string>('');
+  const { result: proxyTest, testing: testingProxy, run: runProxyTest } = useConnectivityTest<
+    Awaited<ReturnType<typeof api.testProxy>>
+  >(visible && activeTab === 'network' ? form.proxy_url.trim() : null);
+  const proxyResults = proxyTest?.results ?? null;
+  const testedProxyUrl = proxyTest?.proxy_url ?? '';
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [authorizingRoot, setAuthorizingRoot] = useState(false);
 
-  const {
-    data: savedSettings,
-    isLoading: settingsLoading,
-  } = useQuery({
+  const { data: savedSettings, isLoading: settingsLoading } = useQuery({
     queryKey: ['settings'],
     queryFn: api.getSettings,
     enabled: visible,
@@ -135,6 +146,7 @@ export default function GlobalSettingsModal({
 
   const {
     data: sysInfo,
+    isLoading: sysInfoLoading,
     isFetching: sysInfoFetching,
     refetch: refetchSysInfo,
   } = useQuery({
@@ -145,6 +157,7 @@ export default function GlobalSettingsModal({
 
   const {
     data: sysStats,
+    isLoading: sysStatsLoading,
     isFetching: sysStatsFetching,
     refetch: refetchSysStats,
   } = useQuery({
@@ -158,13 +171,6 @@ export default function GlobalSettingsModal({
       setForm(normalizeSettings(savedSettings));
     }
   }, [visible, savedSettings]);
-
-  useEffect(() => {
-    if (!visible) {
-      setProxyResults(null);
-      setTestedProxyUrl('');
-    }
-  }, [visible]);
 
   const normalizedSaved = useMemo(() => normalizeSettings(savedSettings), [savedSettings]);
   const isDirty = savedSettings
@@ -197,22 +203,22 @@ export default function GlobalSettingsModal({
     },
   });
 
-  const proxyTestMutation = useMutation({
-    mutationFn: (url: string) => api.testProxy(url),
-    onSuccess: (resp) => {
-      setProxyResults(resp.results);
-      setTestedProxyUrl(resp.proxy_url);
+  const handleProxyTest = () => runProxyTest(
+    (signal) => api.testProxy(form.proxy_url.trim(), signal),
+    (resp) => {
+      if (resp.results.length === 0) {
+        notify.info('当前尚未添加任何云端存储，请先添加存储连接后再测试连通性');
+        return;
+      }
       const okCount = resp.results.filter((r) => r.reachable).length;
       if (okCount === resp.results.length) {
-        notify.success(`代理连通性测试完成：全部 ${okCount} 项云端服务可达`);
+        notify.success(`连通性测试完成：全部 ${okCount} 个已添加存储可用`);
       } else {
-        notify.warning(`连通性测试完成：${okCount}/${resp.results.length} 项服务可达`);
+        notify.warning(`连通性测试完成：${okCount}/${resp.results.length} 个已添加存储可用`);
       }
     },
-    onError: (err) => {
-      notify.error(err instanceof Error ? err.message : '代理连通性测试失败');
-    },
-  });
+    (err) => notify.error(err instanceof Error ? err.message : '存储连通性测试失败'),
+  );
 
   const cleanupMutation = useMutation({
     mutationFn: api.triggerCleanup,
@@ -301,48 +307,104 @@ export default function GlobalSettingsModal({
     }
   };
 
+  const renderProxySourceTag = (record: ProxyTargetResult) => {
+    if (record.proxy_source === 'direct') {
+      return (
+        <Tag size="small" color="grey" type="light">
+          直连
+        </Tag>
+      );
+    }
+    if (record.proxy_source === 'remote_override') {
+      const tag = (
+        <Tag size="small" color="violet" type="light">
+          连接独立代理
+        </Tag>
+      );
+      return record.effective_proxy ? (
+        <Tooltip content={record.effective_proxy}>{tag}</Tooltip>
+      ) : (
+        tag
+      );
+    }
+    if (!record.effective_proxy) {
+      return (
+        <Tag size="small" color="grey" type="light">
+          系统环境
+        </Tag>
+      );
+    }
+    const tag = (
+      <Tag size="small" color="blue" type="light">
+        全局代理
+      </Tag>
+    );
+    return <Tooltip content={record.effective_proxy}>{tag}</Tooltip>;
+  };
+
   const proxyColumns: ColumnProps<ProxyTargetResult>[] = [
     {
-      title: '目标云盘服务',
+      title: '已添加存储',
       dataIndex: 'name',
-      width: 220,
-      render: (name: string, record) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <Text strong size="small">
-            {name}
-          </Text>
-          <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)' }}>
-            {record.url}
-          </span>
-        </div>
-      ),
+      width: 190,
+      ellipsis: { showTitle: false },
+      render: (name: string, record) => {
+        const driverLabel = record.driver
+          ? (DRIVER_META[record.driver as DriverKey]?.label ?? record.driver)
+          : '';
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+            <Space spacing={6} wrap>
+              <Text strong>
+                {name}
+              </Text>
+              {driverLabel && (
+                <Tag size="small" color="grey" type="light">
+                  {driverLabel}
+                </Tag>
+              )}
+            </Space>
+            <Text
+              size="small"
+              type="secondary"
+              className="cs-mono"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {record.url}
+            </Text>
+          </div>
+        );
+      },
     },
     {
-      title: '连通状态',
+      title: '出口方式',
+      dataIndex: 'proxy_source',
+      width: 102,
+      render: (_: unknown, record) => renderProxySourceTag(record),
+    },
+    {
+      title: '状态',
       dataIndex: 'reachable',
-      width: 112,
-      render: (reachable: boolean, record) =>
+      width: 82,
+      render: (reachable: boolean) =>
         reachable ? (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span className="cs-status-dot cs-status-dot-ok" />
-            <Text size="small">
-              可达 {record.status_code ? `(${record.status_code})` : ''}
-            </Text>
-          </span>
+          <StatusBadge tone="normal" label="可用" />
         ) : (
           <Tag size="small" color="red" type="light">
-            不可达
+            不可用
           </Tag>
         ),
     },
     {
       title: '延迟',
       dataIndex: 'latency_ms',
-      width: 88,
+      width: 76,
       render: (ms: number, record) => (
         <span
           className="cs-mono"
           style={{
+            whiteSpace: 'nowrap',
             color: !record.reachable
               ? 'var(--semi-color-text-3)'
               : ms >= 1200
@@ -357,14 +419,20 @@ export default function GlobalSettingsModal({
     {
       title: '诊断信息',
       dataIndex: 'error',
+      ellipsis: { showTitle: false },
       render: (err: string | undefined, record) =>
         record.reachable ? (
-          <Text type="tertiary" size="small">
+          <Text type="tertiary">
             连接正常
           </Text>
         ) : (
-          <Text type="danger" size="small" className="cs-mono">
-            {err || '连接超时或被拒绝'}
+          <Text
+            type="danger"
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%' }}
+          >
+            {err || '连接失败'}
           </Text>
         ),
     },
@@ -453,9 +521,7 @@ export default function GlobalSettingsModal({
       }
     >
       {settingsLoading && !savedSettings ? (
-        <div style={{ padding: '64px 0', textAlign: 'center' }}>
-          <Spin size="large" tip="正在读取全局设置..." />
-        </div>
+        <FormSkeleton rows={3} />
       ) : (
         <Tabs
           type="line"
@@ -472,56 +538,60 @@ export default function GlobalSettingsModal({
               </Space>
             }
           >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 12, minHeight: 360 }}>
-              <div className="cs-two-col">
-                <div className="cs-field">
-                  <div className="cs-field-header">
-                    <label className="cs-field-label">全局上传限速（KB/s）</label>
-                    <Text size="small" type="tertiary" className="cs-mono">
-                      {formatSpeedLimitHint(form.bandwidth_up_kbps)}
+            <div className="cs-modal-tab-body">
+              <Row gutter={[16, 12]}>
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <div className="cs-field-header">
+                      <label className="cs-field-label">全局上传限速（KB/s）</label>
+                      <Text size="small" type="tertiary" className="cs-mono">
+                        {formatSpeedLimitHint(form.bandwidth_up_kbps)}
+                      </Text>
+                    </div>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={0}
+                      step={256}
+                      value={form.bandwidth_up_kbps}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          bandwidth_up_kbps: Math.max(0, Number(val) || 0),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      0 表示不限制；作为所有云端连接与任务的全局总上限。
                     </Text>
                   </div>
-                  <InputNumber
-                    style={{ width: '100%' }}
-                    min={0}
-                    step={256}
-                    value={form.bandwidth_up_kbps}
-                    onChange={(val) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        bandwidth_up_kbps: Math.max(0, Number(val) || 0),
-                      }))
-                    }
-                  />
-                  <Text size="small" type="tertiary">
-                    0 表示不限制；作为所有云端连接与任务的全局总上限。
-                  </Text>
-                </div>
+                </Col>
 
-                <div className="cs-field">
-                  <div className="cs-field-header">
-                    <label className="cs-field-label">全局下载限速（KB/s）</label>
-                    <Text size="small" type="tertiary" className="cs-mono">
-                      {formatSpeedLimitHint(form.bandwidth_down_kbps)}
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <div className="cs-field-header">
+                      <label className="cs-field-label">全局下载限速（KB/s）</label>
+                      <Text size="small" type="tertiary" className="cs-mono">
+                        {formatSpeedLimitHint(form.bandwidth_down_kbps)}
+                      </Text>
+                    </div>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={0}
+                      step={256}
+                      value={form.bandwidth_down_kbps}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          bandwidth_down_kbps: Math.max(0, Number(val) || 0),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      0 表示不限制；按需预留局域网影音与日常浏览带宽。
                     </Text>
                   </div>
-                  <InputNumber
-                    style={{ width: '100%' }}
-                    min={0}
-                    step={256}
-                    value={form.bandwidth_down_kbps}
-                    onChange={(val) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        bandwidth_down_kbps: Math.max(0, Number(val) || 0),
-                      }))
-                    }
-                  />
-                  <Text size="small" type="tertiary">
-                    0 表示不限制；按需预留局域网影音与日常浏览带宽。
-                  </Text>
-                </div>
-              </div>
+                </Col>
+              </Row>
 
               {/* Scheduled Bandwidth Window */}
               <Card
@@ -550,8 +620,8 @@ export default function GlobalSettingsModal({
                 </div>
 
                 {schedule.enabled && (
-                  <>
-                    <div className="cs-two-col">
+                  <Row gutter={[16, 12]}>
+                    <Col xs={24} sm={12}>
                       <div className="cs-field">
                         <label className="cs-field-label">开始时间</label>
                         <Select
@@ -561,6 +631,8 @@ export default function GlobalSettingsModal({
                           optionList={HOUR_OPTIONS}
                         />
                       </div>
+                    </Col>
+                    <Col xs={24} sm={12}>
                       <div className="cs-field">
                         <label className="cs-field-label">结束时间</label>
                         <Select
@@ -570,6 +642,8 @@ export default function GlobalSettingsModal({
                           optionList={HOUR_OPTIONS}
                         />
                       </div>
+                    </Col>
+                    <Col xs={24} sm={12}>
                       <div className="cs-field">
                         <div className="cs-field-header">
                           <label className="cs-field-label">时段上传限速（KB/s）</label>
@@ -587,6 +661,8 @@ export default function GlobalSettingsModal({
                           }
                         />
                       </div>
+                    </Col>
+                    <Col xs={24} sm={12}>
                       <div className="cs-field">
                         <div className="cs-field-header">
                           <label className="cs-field-label">时段下载限速（KB/s）</label>
@@ -604,76 +680,54 @@ export default function GlobalSettingsModal({
                           }
                         />
                       </div>
-                    </div>
-                  </>
+                    </Col>
+                  </Row>
                 )}
               </Card>
 
-              <div className="cs-two-col">
-                <div className="cs-field">
-                  <label className="cs-field-label">传输日志保留天数</label>
-                  <InputNumber
-                    style={{ width: '100%' }}
-                    min={1}
-                    max={365}
-                    value={form.log_retention_days}
-                    onChange={(val) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        log_retention_days: Math.max(1, Number(val) || 30),
-                      }))
-                    }
-                  />
-                  <Text size="small" type="tertiary">
-                    超期传输明细与批次记录自动清理，控制本地数据库体积。
-                  </Text>
-                </div>
+              <Row gutter={[16, 12]}>
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">传输日志保留天数</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={1}
+                      max={365}
+                      value={form.log_retention_days}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          log_retention_days: Math.max(1, Number(val) || 30),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      超期传输明细与批次记录自动清理，控制本地数据库体积。
+                    </Text>
+                  </div>
+                </Col>
 
-                <div className="cs-field">
-                  <label className="cs-field-label">本地回收站保留天数</label>
-                  <InputNumber
-                    style={{ width: '100%' }}
-                    min={1}
-                    max={365}
-                    value={form.trash_retention_days}
-                    onChange={(val) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        trash_retention_days: Math.max(1, Number(val) || 14),
-                      }))
-                    }
-                  />
-                  <Text size="small" type="tertiary">
-                    适用于移入 <span className="cs-mono">.fncloudsync_trash/</span> 的本地删除文件。
-                  </Text>
-                </div>
-              </div>
-
-              <Divider margin={2} />
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 16,
-                }}
-              >
-                <div>
-                  <Text strong style={{ display: 'block' }}>
-                    允许创建双向同步任务
-                  </Text>
-                  <Text size="small" type="tertiary">
-                    开启后支持新建双向同步任务（内置冲突保留副本与大量删除熔断保护）；关闭后仅允许新建单向任务，不影响已有双向任务。
-                  </Text>
-                </div>
-                <Switch
-                  checked={form.enable_beta_bidi_sync}
-                  onChange={(checked) =>
-                    setForm((prev) => ({ ...prev, enable_beta_bidi_sync: checked }))
-                  }
-                />
-              </div>
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">本地回收站保留天数</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={1}
+                      max={365}
+                      value={form.trash_retention_days}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          trash_retention_days: Math.max(1, Number(val) || 14),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      适用于移入 <Text code size="small">.fncloudsync_trash/</Text> 的本地删除文件。
+                    </Text>
+                  </div>
+                </Col>
+              </Row>
             </div>
           </TabPane>
 
@@ -687,58 +741,139 @@ export default function GlobalSettingsModal({
               </Space>
             }
           >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 12, minHeight: 360 }}>
+            <div className="cs-modal-tab-body">
               <div className="cs-field">
-                <label className="cs-field-label">全局代理地址（HTTP / HTTPS / SOCKS5）</label>
+                <label className="cs-field-label">全局代理（HTTP / HTTPS / SOCKS5）</label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <Input
-                    style={{ flex: 1, minWidth: 260 }}
+                    className="cs-mono"
+                    style={{ flex: '1 1 200px', minWidth: 0 }}
                     value={form.proxy_url}
                     onChange={(val) => setForm((prev) => ({ ...prev, proxy_url: val }))}
-                    placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891（留空表示直连）"
+                    placeholder="direct 强制直连，留空继承环境代理"
                     showClear
                   />
                   <Button
                     type="primary"
                     theme="light"
                     icon={<IconBolt />}
-                    loading={proxyTestMutation.isPending}
-                    onClick={() => proxyTestMutation.mutate(form.proxy_url.trim())}
+                    loading={testingProxy}
+                    onClick={() => void handleProxyTest()}
                   >
-                    测试代理连通性
+                    测试连通性
                   </Button>
                 </div>
-                <Text size="small" type="tertiary">
-                  未设置单连接覆盖时默认继承此处代理；夸克网盘、UC 网盘与 123 云盘可在连接设置中指定{' '}
-                  <span className="cs-mono">direct</span> 强制直连。
-                </Text>
               </div>
 
-              {proxyResults ? (
+              {testingProxy && !proxyResults ? (
+                <Card bodyStyle={{ padding: 0 }}>
+                  {isMobile ? <ListSkeleton rows={3} /> : <TableSkeleton rows={3} />}
+                </Card>
+              ) : proxyResults ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <Space spacing={8}>
+                  <Space spacing={8} wrap>
                     <Text size="small" type="secondary">
-                      探测出口：
+                      全局候选出口：
                     </Text>
-                    <span className="cs-code-pill">{testedProxyUrl || '直连 (Direct)'}</span>
+                    <Text code size="small">
+                      {testedProxyUrl === 'direct' ? '强制直连' : testedProxyUrl || '继承系统环境代理设置'}
+                    </Text>
                   </Space>
-                  <Table
-                    size="small"
-                    rowKey="name"
-                    columns={proxyColumns}
-                    dataSource={proxyResults}
-                    pagination={false}
-                  />
+                  {proxyResults.length === 0 ? (
+                    <Card
+                      bodyStyle={{ padding: '8px 12px' }}
+                      style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                    >
+                      <EmptyState
+                        variant="noContent"
+                        compact
+                        title="尚未添加云端存储"
+                        description="请先添加一个或多个云端连接，再来测试当前代理配置下的存储可用性"
+                      />
+                    </Card>
+                  ) : isMobile ? (
+                    <Card bodyStyle={{ padding: 0 }}>
+                      <List
+                        size="small"
+                        split
+                        dataSource={proxyResults}
+                        renderItem={(record) => {
+                          const driverLabel = record.driver
+                            ? (DRIVER_META[record.driver as DriverKey]?.label ?? record.driver)
+                            : '';
+                          return (
+                            <List.Item
+                              key={record.remote_id || record.name}
+                              className="cs-mobile-card-item"
+                              main={
+                                <div className="cs-mobile-card-body">
+                                  <div className="cs-mobile-card-row">
+                                    <Space spacing={6} wrap>
+                                      <Text strong>
+                                        {record.name}
+                                      </Text>
+                                      {driverLabel && (
+                                        <Tag size="small" color="grey" type="light">
+                                          {driverLabel}
+                                        </Tag>
+                                      )}
+                                    </Space>
+                                    <Space spacing={6}>
+                                      {record.reachable ? (
+                                        <StatusBadge tone="normal" label="可用" />
+                                      ) : (
+                                        <Tag size="small" color="red" type="light">
+                                          不可用
+                                        </Tag>
+                                      )}
+                                      <Text size="small" type="tertiary" className="cs-mono">
+                                        {record.latency_ms} ms
+                                      </Text>
+                                    </Space>
+                                  </div>
+                                  <div className="cs-mobile-card-row">
+                                    <div className="cs-mobile-card-path">{record.url}</div>
+                                    {renderProxySourceTag(record)}
+                                  </div>
+                                  {record.reachable ? (
+                                    <Text type="tertiary" size="small">
+                                      连接正常
+                                    </Text>
+                                  ) : (
+                                    <Text type="danger" size="small" className="cs-mono" style={{ wordBreak: 'break-word' }}>
+                                      {record.error || '连接失败'}
+                                    </Text>
+                                  )}
+                                </div>
+                              }
+                            />
+                          );
+                        }}
+                      />
+                    </Card>
+                  ) : (
+                    <Table
+                      size="small"
+                      rowKey={(r) => r?.remote_id || r?.name || ''}
+                      loading={testingProxy}
+                      scroll={{ x: 'max(100%, 620px)' }}
+                      columns={proxyColumns}
+                      dataSource={proxyResults}
+                      pagination={false}
+                    />
+                  )}
                 </div>
               ) : (
                 <Card
-                  bodyStyle={{ padding: '14px 16px' }}
+                  bodyStyle={{ padding: '8px 12px' }}
                   style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
                 >
-                  <Text size="small" type="secondary">
-                    点击「测试代理连通性」将同时探测 OneDrive (Microsoft Graph)、Google Drive (Google
-                    APIs) 与夸克网盘三项云端接口的可达性与响应延迟。
-                  </Text>
+                  <EmptyState
+                    variant="idle"
+                    compact
+                    title="尚未执行连通性测试"
+                    description="点击上方「测试连通性」将使用当前填写的代理配置，逐一检测所有已添加云端存储的可用性与响应延迟"
+                  />
                 </Card>
               )}
             </div>
@@ -754,200 +889,231 @@ export default function GlobalSettingsModal({
               </Space>
             }
           >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 12, minHeight: 360 }}>
-              {/* fnOS Authorized Roots */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <Text strong size="small">
-                    fnOS 已授权本地共享目录（{authorizedRoots.length}）
-                  </Text>
-                  <Space spacing={6}>
-                    {canPickFolder && (
+            <div className="cs-modal-tab-body">
+              {(sysInfoLoading || sysStatsLoading) && !sysInfo ? (
+                <ListSkeleton rows={5} />
+              ) : (
+                <>
+                {/* fnOS Authorized Roots */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <Text strong>
+                      fnOS 已授权本地共享目录（{authorizedRoots.length}）
+                    </Text>
+                    <Space spacing={6}>
+                      {canPickFolder && (
+                        <Button
+                          size="small"
+                          theme="light"
+                          type="tertiary"
+                          icon={<IconPlus />}
+                          loading={authorizingRoot}
+                          onClick={() => void handleAuthorizeNewRoot()}
+                        >
+                          授权新目录
+                        </Button>
+                      )}
+                      {inFnOS && (
+                        <Button
+                          size="small"
+                          theme="light"
+                          type="tertiary"
+                          icon={<IconExternalOpen />}
+                          onClick={() => void handleOpenAppSettings()}
+                        >
+                          打开应用设置
+                        </Button>
+                      )}
                       <Button
                         size="small"
-                        theme="light"
+                        theme="borderless"
                         type="tertiary"
-                        icon={<IconPlus />}
-                        loading={authorizingRoot}
-                        onClick={() => void handleAuthorizeNewRoot()}
-                      >
-                        授权新目录
-                      </Button>
-                    )}
-                    {inFnOS && (
-                      <Button
-                        size="small"
-                        theme="light"
-                        type="tertiary"
-                        icon={<IconExternalOpen />}
-                        onClick={() => void handleOpenAppSettings()}
-                      >
-                        打开应用设置
-                      </Button>
-                    )}
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconRefresh />}
-                      loading={sysInfoFetching || sysStatsFetching}
-                      onClick={() => {
-                        void refetchSysInfo();
-                        void refetchSysStats();
-                      }}
-                    />
-                  </Space>
-                </div>
+                        icon={<IconRefresh />}
+                        loading={sysInfoFetching || sysStatsFetching}
+                        onClick={() => {
+                          void refetchSysInfo();
+                          void refetchSysStats();
+                        }}
+                        aria-label="刷新系统状态"
+                      />
+                    </Space>
+                  </div>
 
-                {authorizedRoots.length === 0 ? (
-                  <Banner
-                    fullMode={false}
-                    type="warning"
-                    bordered
-                    closeIcon={null}
-                    description="当前尚未检测到已授权的 fnOS 共享目录，请在 fnOS「应用中心 → 云盘同步 → 应用设置」中授权本地目录。"
-                  />
-                ) : (
-                  <Space wrap spacing={6}>
-                    {authorizedRoots.map((root) => (
-                      <Tag
-                        key={root}
-                        size="small"
-                        color="grey"
-                        type="light"
-                        prefixIcon={<IconFolder size="small" />}
-                      >
-                        <span className="cs-mono">{root}</span>
-                      </Tag>
-                    ))}
-                  </Space>
-                )}
-              </div>
-
-              {/* inotify Watch Quota */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <Text size="small" strong>
-                    实时文件监听配额（inotify watches）
-                  </Text>
-                  <Text size="small" type="secondary" className="cs-mono">
-                    {watchUsed.toLocaleString()} / {watchLimit > 0 ? watchLimit.toLocaleString() : '—'}{' '}
-                    ({watchRatioLabel})
-                  </Text>
-                </div>
-                <Progress
-                  percent={watchPercent}
-                  size="small"
-                  stroke={
-                    watchPercent >= 85
-                      ? 'var(--semi-color-danger)'
-                      : watchPercent >= 65
-                        ? 'var(--semi-color-warning)'
-                        : 'var(--semi-color-primary)'
-                  }
-                  aria-label="inotify watch quota"
-                />
-              </div>
-
-              {/* Runtime Info */}
-              {sysInfo && (
-                <Card bodyStyle={{ padding: '10px 14px' }} style={{ backgroundColor: 'var(--semi-color-fill-0)' }}>
-                  <Descriptions
-                    row
-                    size="small"
-                    data={[
-                      { key: '应用版本', value: <span className="cs-mono">v{sysInfo.version}</span> },
-                      { key: '运行时长', value: <span className="cs-mono">{formatDuration(sysInfo.uptime_sec)}</span> },
-                      {
-                        key: '数据库',
-                        value: (
-                          <span className="cs-mono">
-                            {formatBytes(sysInfo.db.file_size_bytes)} · {sysInfo.db.journal_mode}
-                          </span>
-                        ),
-                      },
-                      {
-                        key: '运行环境',
-                        value: (
-                          <span className="cs-mono">
-                            {sysInfo.os}/{sysInfo.arch} · {sysInfo.go_version}
-                          </span>
-                        ),
-                      },
-                    ]}
-                  />
-                </Card>
-              )}
-
-              <Divider margin={2} />
-
-              {/* Maintenance Actions */}
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ flex: 1, minWidth: 240 }}>
-                  <Text strong style={{ display: 'block' }}>
-                    清理过期日志与残留数据
-                  </Text>
-                  <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
-                    按已保存策略清理超期日志（{savedSettings?.log_retention_days ?? form.log_retention_days}{' '}
-                    天）、执行批次与本地过期回收站（{savedSettings?.trash_retention_days ?? form.trash_retention_days}{' '}
-                    天）。
-                  </Text>
-                  {lastCleanup && (
-                    <div style={{ marginTop: 6 }}>
-                      <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
-                        已清理：{lastCleanup.logs_deleted} 条日志 · {lastCleanup.runs_deleted} 条批次 ·{' '}
-                        {lastCleanup.trash_dirs_deleted} 个回收站目录
-                      </Tag>
-                    </div>
+                  {authorizedRoots.length === 0 ? (
+                    <Card
+                      style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                      bodyStyle={{ padding: '4px 12px' }}
+                    >
+                      <EmptyState
+                        variant="noAccess"
+                        layout="horizontal"
+                        compact
+                        title="暂无已授权的 fnOS 共享目录"
+                        description="请在 fnOS「应用中心 → 云盘同步 → 应用设置」中授权本地共享目录"
+                      />
+                    </Card>
+                  ) : (
+                    <Space wrap spacing={6}>
+                      {authorizedRoots.map((root) => (
+                        <Tag
+                          key={root}
+                          size="small"
+                          color="grey"
+                          type="light"
+                          prefixIcon={<IconFolder size="small" />}
+                          style={{
+                            maxWidth: '100%',
+                            height: 'auto',
+                            whiteSpace: 'normal',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          <span className="cs-mono">{root}</span>
+                        </Tag>
+                      ))}
+                    </Space>
                   )}
                 </div>
 
-                <Popconfirm
-                  title="确认立即清理过期日志与残留数据？"
-                  content="将按已保存的保留天数清理超期传输日志、执行批次及本地过期回收站目录，操作不可撤销。"
-                  okType="warning"
-                  okText="确认清理"
-                  cancelText="取消"
-                  onConfirm={async () => {
-                    try {
-                      await cleanupMutation.mutateAsync();
-                    } catch {
-                      // Error toast handled by cleanupMutation.onError
-                    }
-                  }}
-                >
-                  <Button
+                {/* inotify Watch Quota */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <Text strong>
+                      实时文件监听配额（inotify watches）
+                    </Text>
+                    <Text size="small" type="secondary" className="cs-mono">
+                      {watchUsed.toLocaleString()} / {watchLimit > 0 ? watchLimit.toLocaleString() : '—'}{' '}
+                      ({watchRatioLabel})
+                    </Text>
+                  </div>
+                  <Progress
+                    percent={watchPercent}
                     size="small"
-                    theme="light"
-                    type="warning"
-                    icon={<IconDelete />}
-                    loading={cleanupMutation.isPending}
-                  >
-                    立即清理过期日志与残留数据
-                  </Button>
-                </Popconfirm>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ flex: 1, minWidth: 240 }}>
-                  <Text strong style={{ display: 'block' }}>
-                    导出诊断报告（.zip）
-                  </Text>
-                  <Text size="small" type="tertiary">
-                    导出脱敏诊断包，自动抹除网盘密码、OAuth Token、Cookie 与代理凭据。
-                  </Text>
+                    stroke={
+                      watchPercent >= 85
+                        ? 'var(--semi-color-danger)'
+                        : watchPercent >= 65
+                          ? 'var(--semi-color-warning)'
+                          : 'var(--semi-color-primary)'
+                    }
+                    aria-label="inotify watch quota"
+                  />
                 </div>
-                <Button
-                  size="small"
-                  theme="light"
-                  type="tertiary"
-                  icon={<IconDownload />}
-                  loading={downloadingDiag}
-                  onClick={() => void handleDownloadDiagnostics()}
-                >
-                  导出诊断报告 (.zip)
-                </Button>
-              </div>
+
+                {/* Runtime Info */}
+                {sysInfo && (
+                  <Card bodyStyle={{ padding: '10px 14px' }} style={{ backgroundColor: 'var(--semi-color-fill-0)' }}>
+                    <Descriptions
+                      row
+                      size="small"
+                      data={[
+                        { key: '应用版本', value: <span className="cs-mono">v{sysInfo.version}</span> },
+                        { key: '运行时长', value: <span className="cs-mono">{formatDuration(sysInfo.uptime_sec)}</span> },
+                        {
+                          key: '数据库',
+                          value: (
+                            <span className="cs-mono">
+                              {formatBytes(sysInfo.db.file_size_bytes)} · {sysInfo.db.journal_mode}
+                            </span>
+                          ),
+                        },
+                        {
+                          key: '运行环境',
+                          value: (
+                            <span className="cs-mono">
+                              {sysInfo.os}/{sysInfo.arch} · {sysInfo.go_version}
+                            </span>
+                          ),
+                        },
+                      ]}
+                    />
+                  </Card>
+                )}
+
+                {/* Maintenance Actions (Semi List) */}
+                <Card bodyStyle={{ padding: 0 }}>
+                  <List size="small" split>
+                    <List.Item
+                      className="cs-list-item-responsive"
+                      style={{ padding: '10px 14px' }}
+                      main={
+                        <div style={{ minWidth: 0 }}>
+                          <Text strong style={{ display: 'block' }}>
+                            清理过期日志与残留数据
+                          </Text>
+                          <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
+                            按已保存策略清理超期日志（{savedSettings?.log_retention_days ?? form.log_retention_days}{' '}
+                            天）、执行批次与本地过期回收站（{savedSettings?.trash_retention_days ?? form.trash_retention_days}{' '}
+                            天）。
+                          </Text>
+                          {lastCleanup && (
+                            <div style={{ marginTop: 6 }}>
+                              <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                                已清理：{lastCleanup.logs_deleted} 条日志 · {lastCleanup.runs_deleted} 条批次 ·{' '}
+                                {lastCleanup.trash_dirs_deleted} 个回收站目录
+                              </Tag>
+                            </div>
+                          )}
+                        </div>
+                      }
+                      extra={
+                        <Popconfirm
+                          title="确认立即清理过期日志与残留数据？"
+                          content="将按已保存的保留天数清理超期传输日志、执行批次及本地过期回收站目录，操作不可撤销。"
+                          okType="warning"
+                          okText="确认清理"
+                          cancelText="取消"
+                          onConfirm={async () => {
+                            try {
+                              await cleanupMutation.mutateAsync();
+                            } catch {
+                              // Error toast handled by cleanupMutation.onError
+                            }
+                          }}
+                        >
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="warning"
+                            icon={<IconDelete />}
+                            loading={cleanupMutation.isPending}
+                          >
+                            立即清理
+                          </Button>
+                        </Popconfirm>
+                      }
+                    />
+
+                    <List.Item
+                      className="cs-list-item-responsive"
+                      style={{ padding: '10px 14px' }}
+                      main={
+                        <div style={{ minWidth: 0 }}>
+                          <Text strong style={{ display: 'block' }}>
+                            导出诊断报告（.zip）
+                          </Text>
+                          <Text size="small" type="tertiary">
+                            导出脱敏诊断包，自动抹除网盘密码、OAuth Token、Cookie 与代理凭据。
+                          </Text>
+                        </div>
+                      }
+                      extra={
+                        <Button
+                          size="small"
+                          theme="light"
+                          type="tertiary"
+                          icon={<IconDownload />}
+                          loading={downloadingDiag}
+                          onClick={() => void handleDownloadDiagnostics()}
+                        >
+                          导出报告 (.zip)
+                        </Button>
+                      }
+                    />
+                  </List>
+                </Card>
+                </>
+              )}
             </div>
           </TabPane>
         </Tabs>

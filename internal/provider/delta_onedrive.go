@@ -81,12 +81,12 @@ type graphErrorBody struct {
 }
 
 type graphDriveItem struct {
-	ID                   string `json:"id"`
-	Name                 string `json:"name"`
-	Size                 int64  `json:"size"`
-	ETag                 string `json:"eTag"`
-	CTag                 string `json:"cTag"`
-	LastModifiedDateTime string `json:"lastModifiedDateTime"`
+	ID                   string    `json:"id"`
+	Name                 string    `json:"name"`
+	Size                 int64     `json:"size"`
+	ETag                 string    `json:"eTag"`
+	CTag                 string    `json:"cTag"`
+	LastModifiedDateTime string    `json:"lastModifiedDateTime"`
 	Root                 *struct{} `json:"root,omitempty"`
 	Deleted              *struct {
 		State string `json:"state"`
@@ -132,6 +132,18 @@ func (c *OneDriveDeltaClient) deltaEndpoint() string {
 	return c.baseURL + "/me/drive/root/delta"
 }
 
+func (c *OneDriveDeltaClient) validateGraphURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid OneDrive delta URL")
+	}
+	base, err := url.Parse(c.baseURL)
+	if err != nil || !strings.EqualFold(u.Host, base.Host) || !strings.EqualFold(u.Scheme, base.Scheme) {
+		return "", fmt.Errorf("OneDrive delta URL host is outside configured Graph endpoint")
+	}
+	return u.String(), nil
+}
+
 // DeltaList queries Microsoft Graph /root/delta (or a stored deltaLink cursor) and paginates
 // through all @odata.nextLink pages until @odata.deltaLink is returned.
 // Returns resetRequired=true on HTTP 410 Gone (or Graph resyncRequired), ErrAuthExpired on 401,
@@ -147,7 +159,11 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 	case reqURL == "":
 		reqURL = c.deltaEndpoint()
 	case strings.HasPrefix(reqURL, "http://") || strings.HasPrefix(reqURL, "https://"):
-		// Full deltaLink URL from a previous sync cycle.
+		validated, validationErr := c.validateGraphURL(reqURL)
+		if validationErr != nil {
+			return nil, "", false, validationErr
+		}
+		reqURL = validated
 	default:
 		reqURL = c.deltaEndpoint() + "?token=" + url.QueryEscape(reqURL)
 	}
@@ -206,7 +222,11 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		}
 
 		if payload.NextLink != "" {
-			reqURL = payload.NextLink
+			validated, validationErr := c.validateGraphURL(payload.NextLink)
+			if validationErr != nil {
+				return nil, "", false, validationErr
+			}
+			reqURL = validated
 			continue
 		}
 		return changes, payload.DeltaLink, false, nil

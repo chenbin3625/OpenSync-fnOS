@@ -163,9 +163,8 @@ func TestUnixSocketAndWebSocketAndCRUD(t *testing.T) {
 		t.Fatalf("expected masked password, got %q", createdRemote.Data.Config["pass"])
 	}
 
-	// Create sync task bound to authorized folder
+	// Create sync task bound to authorized folder (no name required; local_path is unique ID)
 	taskBody, _ := json.Marshal(map[string]any{
-		"name":        "Backup Docs",
 		"remote_id":   createdRemote.Data.ID,
 		"local_path":  allowed,
 		"remote_path": "/Docs",

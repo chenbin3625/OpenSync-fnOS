@@ -78,6 +78,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	stateLock, err := lockStateDirectory(dataDir)
+	if err != nil {
+		slog.Error("failed to lock data directory", "err", err)
+		os.Exit(1)
+	}
+	if stateLock != nil {
+		defer stateLock.Close()
+	}
+
 	cipher, err := config.LoadOrCreateCipher(filepath.Join(etcDir, "master.key"))
 	if err != nil {
 		slog.Error("failed to initialize master key", "err", err)
@@ -94,6 +103,16 @@ func main() {
 			slog.Error("failed to close sqlite store", "err", cerr)
 		}
 	}()
+	if stateLock != nil {
+		recovered, err := st.RecoverInterruptedRuns(ctx)
+		if err != nil {
+			slog.Error("failed to recover interrupted runs", "err", err)
+			os.Exit(1)
+		}
+		if recovered != 0 {
+			slog.Info("recovered interrupted sync runs", "count", recovered)
+		}
+	}
 
 	// Register clean-room Quark/UC Pan, dual-protocol 123Pan, and pure-Go S3 openers for direct & rclone-crypt usage.
 	provider.RegisterQuarkOpener(api.NewQuarkOpener())

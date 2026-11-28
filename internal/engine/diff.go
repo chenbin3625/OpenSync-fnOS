@@ -142,6 +142,16 @@ func ComputeDiff(
 		}
 		return false
 	}
+	for p, loc := range localMap {
+		if loc.Skipped || remoteMap[p].Skipped {
+			handled[p] = true
+		}
+	}
+	for p, rem := range remoteMap {
+		if rem.Skipped {
+			handled[p] = true
+		}
+	}
 
 	// Stage 2: File <-> Dir type mismatch handling (shallowest-first).
 	depthPaths := make([]string, len(allPaths))
@@ -812,6 +822,25 @@ func sameFileBySizeAndModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps
 		return false
 	}
 	return mtimeEqual(loc.ModTimeNs, rem.ModTimeNs, caps.ModTimeWindowSec)
+}
+
+// sameFileBySizeWhenNoModTime is an initial create-vs-create convergence check
+// for one-way sync (upload_only / download_only) on non-encrypted backends that
+// neither expose listing content hashes (e.g. Quark/UC file/sort, WebDAV, S3
+// multipart) nor preserve client mtimes (SupportsSetModTime == false). Matching
+// path and byte size skips already-existing files cleanly into tree_baseline
+// instead of creating bulk false conflicts.
+func sameFileBySizeWhenNoModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps) bool {
+	if caps.CryptEnabled || caps.SupportsSetModTime {
+		return false
+	}
+	if loc.EntryType != EntryFile || rem.EntryType != EntryFile {
+		return false
+	}
+	if loc.Hash != "" || rem.Hash != "" {
+		return false
+	}
+	return loc.Size == rem.Size
 }
 
 func mtimeEqual(aNs, bNs, windowSec int64) bool {
@@ -2055,7 +2084,8 @@ func applyUploadOnly(
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
-		if sameFileContent(loc, rem, opts.Caps) || (ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
+		if sameFileContent(loc, rem, opts.Caps) ||
+			(ls == sideCreated && rs == sideCreated && (sameFileBySizeAndModTime(loc, rem, opts.Caps) || sameFileBySizeWhenNoModTime(loc, rem, opts.Caps))) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
@@ -2200,7 +2230,8 @@ func applyDownloadOnly(
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
-		if sameFileContent(loc, rem, opts.Caps) || (ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
+		if sameFileContent(loc, rem, opts.Caps) ||
+			(ls == sideCreated && rs == sideCreated && (sameFileBySizeAndModTime(loc, rem, opts.Caps) || sameFileBySizeWhenNoModTime(loc, rem, opts.Caps))) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}

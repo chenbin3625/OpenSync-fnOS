@@ -243,7 +243,6 @@ func TestPhase1EndToEndWebDAVSyncAndOAuth(t *testing.T) {
 
 	// 5. Create upload_only task and run it via POST /api/v1/tasks/{id}/run
 	createTaskBody, _ := json.Marshal(map[string]any{
-		"name":          "WebDAV Upload Test",
 		"remote_id":     remoteID,
 		"local_path":    localSyncDir,
 		"remote_path":   "/sync",

@@ -50,6 +50,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   const body = (await resp.json().catch(() => ({}))) as ApiEnvelope<T>;
+  init?.signal?.throwIfAborted();
   if (!resp.ok || body.error) {
     const msg = body.error?.message || `HTTP ${resp.status}`;
     throw new Error(msg);
@@ -141,8 +142,12 @@ export interface AppSettings {
 }
 
 export interface ProxyTargetResult {
+  remote_id?: string;
   name: string;
+  driver?: string;
   url: string;
+  proxy_source?: 'global' | 'remote_override' | 'direct' | string;
+  effective_proxy?: string;
   reachable: boolean;
   status_code?: number;
   latency_ms: number;
@@ -326,7 +331,6 @@ export interface S3VerifyResult {
 
 export interface SyncTaskItem {
   id: string;
-  name: string;
   remote_id: string;
   local_path: string;
   remote_path: string;
@@ -413,6 +417,7 @@ export interface TodayStats {
 export interface SystemStats {
   today: TodayStats;
   today_by_remote?: Record<string, TodayStats>;
+  open_conflicts_by_remote?: Record<string, number>;
   watch_used: number;
   watch_limit: number;
   remotes_summary: {
@@ -483,10 +488,11 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(settings),
     }),
-  testProxy: (proxyUrl: string) =>
+  testProxy: (proxyUrl: string, signal?: AbortSignal) =>
     request<{ proxy_url: string; results: ProxyTargetResult[] }>('api/v1/system/proxy/test', {
       method: 'POST',
       body: JSON.stringify({ proxy_url: proxyUrl }),
+      signal,
     }),
 
   // Remotes
@@ -520,9 +526,10 @@ export const api = {
     request<{ remote_id: string; triggered: number }>(`api/v1/remotes/${encodeURIComponent(id)}/run`, {
       method: 'POST',
     }),
-  testRemote: (id: string) =>
+  testRemote: (id: string, signal?: AbortSignal) =>
     request<RemoteTestResult>(`api/v1/remotes/${encodeURIComponent(id)}/test`, {
       method: 'POST',
+      signal,
     }),
   browseRemote: (id: string, path = '') =>
     request<RemoteBrowseResult>(
@@ -686,10 +693,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
+  acknowledgeAllConflicts: (params?: { remote_id?: string; task_id?: string }) =>
+    request<{ acknowledged: number }>('api/v1/conflicts/acknowledge-all', {
+      method: 'POST',
+      body: JSON.stringify(params ?? {}),
+    }),
   listLogs: () => request<TransferLogItem[]>('api/v1/logs'),
   searchLogs: (params: {
     task_id?: string;
     remote_id?: string;
+    action_type?: string;
     status?: string;
     q?: string;
     before_id?: number;
@@ -698,6 +711,7 @@ export const api = {
     const qs = new URLSearchParams();
     if (params.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
     if (params.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
+    if (params.action_type && params.action_type !== 'all') qs.set('action_type', params.action_type);
     if (params.status && params.status !== 'all') qs.set('status', params.status);
     if (params.q && params.q.trim()) qs.set('q', params.q.trim());
     if (params.before_id && params.before_id > 0) qs.set('before_id', String(params.before_id));

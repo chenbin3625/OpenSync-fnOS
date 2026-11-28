@@ -44,6 +44,11 @@ type conflictRetryState struct {
 	copyUploaded bool
 }
 
+type trashRetryState struct {
+	moved    bool
+	trashRel string
+}
+
 // Executor executes DiffResult actions strictly in 5-phase topological order
 // with atomic local writes, per-file baseline commits, bandwidth throttling,
 // echo suppression, and auth-expiry short-circuiting.
@@ -239,24 +244,56 @@ func (e *Executor) execute(
 		st.baseMu.Unlock()
 	}
 
-	// Step 2: Record detected conflicts and emit conflict.new notifications.
-	for _, c := range diff.Conflicts {
-		if err := e.store.RecordConflict(execCtx, task.ID, run.ID, c); err != nil {
-			st.recordFailure(c.RelPath, err)
-			continue
+	// Step 2: Record detected conflicts in batch and emit at most one coalesced
+	// conflict.new notification per run (only when new conflicts were inserted).
+	if len(diff.Conflicts) > 0 {
+		var (
+			insertedCount int
+			firstIdx      = -1
+		)
+		if batchStore, ok := e.store.(ConflictBatchStore); ok {
+			n, idx, err := batchStore.RecordConflicts(execCtx, task.ID, run.ID, diff.Conflicts)
+			if err != nil {
+				errPath := diff.Conflicts[0].RelPath
+				if idx >= 0 && idx < len(diff.Conflicts) {
+					errPath = diff.Conflicts[idx].RelPath
+				}
+				st.recordFailure(errPath, err)
+				return false, fmt.Errorf("record conflicts: %w", err)
+			}
+			insertedCount = n
+			firstIdx = idx
+		} else {
+			for i, c := range diff.Conflicts {
+				if err := e.store.RecordConflict(execCtx, task.ID, run.ID, c); err != nil {
+					st.recordFailure(c.RelPath, err)
+					return false, fmt.Errorf("record conflict %q: %w", c.RelPath, err)
+				}
+				if firstIdx < 0 {
+					firstIdx = i
+				}
+				insertedCount++
+			}
 		}
+
 		st.runMu.Lock()
-		run.ConflictCnt++
+		run.ConflictCnt += len(diff.Conflicts)
 		st.runMu.Unlock()
 
-		if e.events != nil {
+		if e.events != nil && insertedCount > 0 {
+			sampleIdx := firstIdx
+			if sampleIdx < 0 || sampleIdx >= len(diff.Conflicts) {
+				sampleIdx = 0
+			}
+			sample := diff.Conflicts[sampleIdx]
 			e.events.Broadcast("conflict.new", map[string]any{
 				"task_id":            task.ID,
 				"run_id":             run.ID,
-				"rel_path":           c.RelPath,
-				"conflict_type":      c.ConflictType,
-				"resolution_applied": c.ResolutionApplied,
-				"conflict_copy_path": c.ConflictCopyPath,
+				"count":              insertedCount,
+				"rel_path":           sample.RelPath,
+				"conflict_type":      sample.ConflictType,
+				"resolution_applied": sample.ResolutionApplied,
+				"conflict_copy_path": sample.ConflictCopyPath,
 			})
 		}
 	}
@@ -620,16 +657,18 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 	s.setActionState(qa.id, "running", "")
 
 	var conflictState conflictRetryState
+	var trashState trashRetryState
+	var localMoveApplied, remoteMoveApplied, remoteMkdirApplied bool
 	err := s.execWithRetry(func() error {
 		switch a.Type {
 		case ActionMkdirLocal:
 			return s.execMkdirLocal(a, started)
 		case ActionMkdirRemote:
-			return s.execMkdirRemote(a, started)
+			return s.execMkdirRemote(a, started, &remoteMkdirApplied)
 		case ActionMoveLocal:
-			return s.execMoveLocal(a, started, writtenTargets)
+			return s.execMoveLocal(a, started, writtenTargets, &localMoveApplied)
 		case ActionMoveRemote:
-			return s.execMoveRemote(a, started, writtenTargets)
+			return s.execMoveRemote(a, started, writtenTargets, &remoteMoveApplied)
 		case ActionUpload:
 			return s.execUpload(a, started)
 		case ActionDownload:
@@ -643,7 +682,7 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 			if err := s.verifyLocalDeletion(a.RelPath); err != nil {
 				return err
 			}
-			return s.execTrashLocal(a, started)
+			return s.execTrashLocal(a, started, &trashState)
 		case ActionDeleteRemote:
 			return s.execDeleteRemote(a, started)
 		case ActionConflictKeepBoth:
@@ -680,6 +719,9 @@ func (s *execState) verifyLocalDeletion(rel string) error {
 	name := filepath.FromSlash(rel)
 	info, err := s.localRoot.Lstat(name)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return &nonRetryableError{err: fmt.Errorf("verify local deletion target %q: %w", rel, err)}
 	}
 	dev, ino := extractDevIno(info)
@@ -733,13 +775,29 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 	})
 }
 
-func (s *execState) execMkdirRemote(a Action, started time.Time) error {
+func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) error {
 	if err := s.validateOneDrivePath(a.RelPath); err != nil {
 		return err
 	}
-	remEntry, err := s.backend.Mkdir(s.execCtx, a.RelPath)
-	if err != nil {
-		return fmt.Errorf("mkdir remote %q: %w", a.RelPath, err)
+	var remEntry provider.RemoteEntry
+	if applied == nil || !*applied {
+		var err error
+		remEntry, err = s.backend.Mkdir(s.execCtx, a.RelPath)
+		if err != nil {
+			return fmt.Errorf("mkdir remote %q: %w", a.RelPath, err)
+		}
+		if applied != nil {
+			*applied = true
+		}
+	} else {
+		var err error
+		remEntry, err = s.backend.Stat(s.execCtx, a.RelPath)
+		if err != nil || !remEntry.IsDir {
+			if err == nil {
+				err = provider.ErrNotFound
+			}
+			return fmt.Errorf("verify created remote directory %q: %w", a.RelPath, err)
+		}
 	}
 
 	var locMod int64
@@ -771,7 +829,7 @@ func (s *execState) execMkdirRemote(a Action, started time.Time) error {
 	})
 }
 
-func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool) error {
+func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool, applied *bool) error {
 	srcAbs := localAbsPath(s.task.LocalPath, a.RelPath)
 	dstAbs := localAbsPath(s.task.LocalPath, a.TargetPath)
 	srcName := filepath.FromSlash(a.RelPath)
@@ -785,8 +843,14 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 	s.suppress(filepath.Dir(srcAbs))
 	s.suppress(filepath.Dir(dstAbs))
 
-	if err := s.localRoot.Rename(srcName, dstName); err != nil {
-		return fmt.Errorf("move local %q -> %q: %w", a.RelPath, a.TargetPath, err)
+	performed := applied == nil || !*applied
+	if performed {
+		if err := s.localRoot.Rename(srcName, dstName); err != nil {
+			return fmt.Errorf("move local %q -> %q: %w", a.RelPath, a.TargetPath, err)
+		}
+		if applied != nil {
+			*applied = true
+		}
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -797,12 +861,16 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		writtenTargets[a.TargetPath] = true
 	}
 
-	s.runMu.Lock()
-	s.run.MovedCnt++
-	s.runMu.Unlock()
+	if performed {
+		s.runMu.Lock()
+		s.run.MovedCnt++
+		s.runMu.Unlock()
+	}
 
 	if a.EntryType == EntryDir {
-		s.deleteBaselineSubtree(a.RelPath)
+		if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
+			return err
+		}
 		if rem, hasRem := s.remoteSnap[a.TargetPath]; hasRem {
 			fi, _ := s.localRoot.Stat(dstName)
 			dev, ino := extractDevIno(fi)
@@ -905,12 +973,18 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 	})
 }
 
-func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets map[string]bool) error {
+func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets map[string]bool, applied *bool) error {
 	if err := s.validateOneDrivePath(a.TargetPath); err != nil {
 		return err
 	}
-	if err := s.backend.Move(s.execCtx, a.RelPath, a.TargetPath); err != nil {
-		return fmt.Errorf("move remote %q -> %q: %w", a.RelPath, a.TargetPath, err)
+	performed := applied == nil || !*applied
+	if performed {
+		if err := s.backend.Move(s.execCtx, a.RelPath, a.TargetPath); err != nil {
+			return fmt.Errorf("move remote %q -> %q: %w", a.RelPath, a.TargetPath, err)
+		}
+		if applied != nil {
+			*applied = true
+		}
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -921,9 +995,11 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		writtenTargets[a.TargetPath] = true
 	}
 
-	s.runMu.Lock()
-	s.run.MovedCnt++
-	s.runMu.Unlock()
+	if performed {
+		s.runMu.Lock()
+		s.run.MovedCnt++
+		s.runMu.Unlock()
+	}
 
 	logicalSrc := a.RelPath
 	deletePath := a.RelPath
@@ -1425,14 +1501,19 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	return nil
 }
 
-func (s *execState) execTrashLocal(a Action, started time.Time) error {
+func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetryState) error {
 	absPath := localAbsPath(s.task.LocalPath, a.RelPath)
-	stamp := time.Now().UTC().Format("20060102-150405")
-	trashRel := path.Join(TrashDir, stamp, a.RelPath)
+	trashRel := state.trashRel
+	if trashRel == "" {
+		stamp := time.Now().UTC().Format("20060102-150405")
+		trashRel = path.Join(TrashDir, stamp, a.RelPath)
+	}
 
 	// Avoid collisions if an identically named file was already trashed within the same second.
-	if _, err := s.localRoot.Lstat(filepath.FromSlash(trashRel)); err == nil {
-		trashRel = fmt.Sprintf("%s.%s", trashRel, ulid.Make().String())
+	if !state.moved {
+		if _, err := s.localRoot.Lstat(filepath.FromSlash(trashRel)); err == nil {
+			trashRel = fmt.Sprintf("%s.%s", trashRel, ulid.Make().String())
+		}
 	}
 	trashName := filepath.FromSlash(trashRel)
 
@@ -1444,8 +1525,14 @@ func (s *execState) execTrashLocal(a Action, started time.Time) error {
 	s.suppress(filepath.Dir(absPath))
 	s.suppress(localAbsPath(s.task.LocalPath, trashRel))
 
-	if err := moveFileSafe(s.localRoot, filepath.FromSlash(a.RelPath), trashName); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("trash local %q -> %q: %w", a.RelPath, trashRel, err)
+	if !state.moved {
+		if err := moveFileSafe(s.localRoot, filepath.FromSlash(a.RelPath), trashName); err != nil {
+			if _, sourceErr := s.localRoot.Lstat(filepath.FromSlash(a.RelPath)); sourceErr == nil {
+				return fmt.Errorf("trash local %q -> %q: %w", a.RelPath, trashRel, err)
+			}
+		}
+		state.moved = true
+		state.trashRel = trashRel
 	}
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
@@ -1483,15 +1570,20 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	}
 	if expected, ok := s.remoteSnap[a.RelPath]; ok {
 		actual, err := s.backend.Stat(s.execCtx, a.RelPath)
+		found := true
 		if err != nil {
-			return fmt.Errorf("verify remote deletion target %q: %w", a.RelPath, err)
+			if errors.Is(err, provider.ErrNotFound) {
+				found = false
+			} else {
+				return fmt.Errorf("verify remote deletion target %q: %w", a.RelPath, err)
+			}
 		}
-		if actual.IsDir != (expected.EntryType == EntryDir) ||
+		if found && (actual.IsDir != (expected.EntryType == EntryDir) ||
 			(expected.RemoteID != "" && actual.RemoteID != expected.RemoteID) ||
 			(expected.EntryType == EntryFile && (actual.Size != expected.Size ||
 				(expected.ModTimeNs != 0 && timeToUnixNano(actual.ModTime) != expected.ModTimeNs) ||
 				(expected.Hash != "" && (!hashAlgoCompatible(expected.HashAlgo, string(actual.HashAlgo)) || !strings.EqualFold(actual.Hash, expected.Hash))) ||
-				(expected.ETag != "" && actual.ETag != expected.ETag))) {
+				(expected.ETag != "" && actual.ETag != expected.ETag)))) {
 			return &nonRetryableError{err: fmt.Errorf("remote deletion target %q changed after scanning", a.RelPath)}
 		}
 	}
@@ -1545,7 +1637,9 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		}
 		state.renamed = true
 		if a.LocalSideEntryType == EntryDir {
-			s.deleteBaselineSubtree(a.RelPath)
+			if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1639,14 +1733,13 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	return nil
 }
 
-func (s *execState) deleteBaselineSubtree(dir string) {
+func (s *execState) deleteBaselineSubtree(dir string) error {
 	prefix := dir + "/"
 	s.baseMu.Lock()
 	var toDel []string
 	for k := range s.baseline {
 		if k == dir || strings.HasPrefix(k, prefix) {
 			toDel = append(toDel, k)
-			delete(s.baseline, k)
 		}
 	}
 	s.baseMu.Unlock()
@@ -1654,8 +1747,16 @@ func (s *execState) deleteBaselineSubtree(dir string) {
 	if len(toDel) > 0 {
 		cctx, cancel := context.WithTimeout(s.commitCtx, baselineCommitTimeout)
 		defer cancel()
-		_ = s.exec.store.BatchUpdateBaseline(cctx, s.task.ID, nil, toDel)
+		if err := s.exec.store.BatchUpdateBaseline(cctx, s.task.ID, nil, toDel); err != nil {
+			return fmt.Errorf("delete baseline subtree %q: %w", dir, err)
+		}
 	}
+	s.baseMu.Lock()
+	for _, p := range toDel {
+		delete(s.baseline, p)
+	}
+	s.baseMu.Unlock()
+	return nil
 }
 
 func localAbsPath(rootDir, relPath string) string {
