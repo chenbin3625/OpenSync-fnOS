@@ -902,7 +902,7 @@ export default function App() {
             </Text>
             {!isCompact && (
               <Text size="small" type="tertiary" className="cs-mono">
-                v{sysInfo?.version ?? '0.8.0'}
+                v{sysInfo?.version ?? '0.8.1'}
               </Text>
             )}
           </Space>

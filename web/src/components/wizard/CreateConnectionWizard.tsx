@@ -3907,9 +3907,11 @@ export default function CreateConnectionWizard({
   const defaultLocalRoot = useMemo(() => {
     if (!localRootsResp) return '';
     const entries = localRootsResp.entries ?? [];
-    const available = entries.find((entry) => !findLocalPathConflict(entry.path, existingTasks));
+    const available = entries.find(
+      (entry) => !findLocalPathConflict(entry.path, existingTasks, draftRemote?.id),
+    );
     return available?.path ?? entries[0]?.path ?? '/';
-  }, [localRootsResp, existingTasks]);
+  }, [localRootsResp, existingTasks, draftRemote?.id]);
 
   // Initialize wizard whenever opened
   useEffect(() => {
@@ -4084,7 +4086,7 @@ export default function CreateConnectionWizard({
         notify.warning('请选择本地 NAS 授权目录');
         return;
       }
-      const pathConflict = findLocalPathConflict(localPath, existingTasks);
+      const pathConflict = findLocalPathConflict(localPath, existingTasks, draftRemote?.id);
       if (pathConflict) {
         notify.warning(formatLocalPathConflictMessage(pathConflict, localPath));
         return;
@@ -4204,8 +4206,8 @@ export default function CreateConnectionWizard({
   ]);
 
   const localPathConflict = useMemo(
-    () => findLocalPathConflict(localPath, existingTasks),
-    [localPath, existingTasks],
+    () => findLocalPathConflict(localPath, existingTasks, draftRemote?.id),
+    [localPath, existingTasks, draftRemote?.id],
   );
 
   return (

@@ -260,8 +260,8 @@ export default function FolderPickerModal({
 
   const selectedLocalConflict = useMemo(() => {
     if (mode !== 'local' || !selectedPath.trim()) return null;
-    return findLocalPathConflict(selectedPath, existingTasks, excludeTaskId);
-  }, [mode, selectedPath, existingTasks, excludeTaskId]);
+    return findLocalPathConflict(selectedPath, existingTasks, remoteId, excludeTaskId);
+  }, [mode, selectedPath, existingTasks, remoteId, excludeTaskId]);
 
   const handlePickWithSdk = async () => {
     try {
@@ -312,7 +312,7 @@ export default function FolderPickerModal({
         notify.warning('请先选择一个本地授权目录');
         return;
       }
-      const conflict = findLocalPathConflict(trimmed, existingTasks, excludeTaskId);
+      const conflict = findLocalPathConflict(trimmed, existingTasks, remoteId, excludeTaskId);
       if (conflict) {
         notify.warning(formatLocalPathConflictMessage(conflict, trimmed));
         return;
@@ -638,6 +638,7 @@ export default function FolderPickerModal({
                       const entryConflict = findLocalPathConflict(
                         entry.path,
                         existingTasks,
+                        remoteId,
                         excludeTaskId,
                       );
                       const blocksSubtree =
@@ -645,7 +646,7 @@ export default function FolderPickerModal({
                         entryConflict?.kind === 'subdir_of_synced_parent';
                       const conflictTagLabel =
                         entryConflict?.kind === 'duplicate'
-                          ? '已同步'
+                          ? '当前网盘已同步'
                           : entryConflict?.kind === 'subdir_of_synced_parent'
                             ? '父目录已同步'
                             : entryConflict?.kind === 'parent_of_synced_subdir'

@@ -245,6 +245,12 @@ ALTER TABLE sync_tasks ADD COLUMN max_file_size_mb INTEGER NOT NULL DEFAULT 0;
 		sql:     `ALTER TABLE sync_tasks DROP COLUMN name;`,
 		fn:      migrateTaskLocalPathsUniqueTx,
 	},
+	{
+		version: 5,
+		name:    "scope_task_local_path_unique_by_remote",
+		sql:     `DROP INDEX IF EXISTS idx_sync_tasks_local_path;`,
+		fn:      migrateTaskLocalPathsUniqueByRemoteTx,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {
@@ -307,6 +313,72 @@ func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {
 
 	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_tasks_local_path ON sync_tasks(local_path);`); err != nil {
 		return fmt.Errorf("create unique index on sync_tasks.local_path: %w", err)
+	}
+	return nil
+}
+
+func migrateTaskLocalPathsUniqueByRemoteTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, remote_id, local_path FROM sync_tasks;`)
+	if err != nil {
+		return fmt.Errorf("query existing task local_paths by remote: %w", err)
+	}
+	type taskPath struct {
+		id       string
+		remoteID string
+		path     string
+	}
+	var all []taskPath
+	for rows.Next() {
+		var tp taskPath
+		if err := rows.Scan(&tp.id, &tp.remoteID, &tp.path); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan task local_path: %w", err)
+		}
+		all = append(all, tp)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	type remoteLocalKey struct {
+		remoteID  string
+		localPath string
+	}
+	seen := make(map[remoteLocalKey]int, len(all))
+	updates := make([]taskPath, 0)
+	for _, tp := range all {
+		clean := NormalizeLocalPath(tp.path)
+		seen[remoteLocalKey{remoteID: tp.remoteID, localPath: clean}]++
+		if clean != tp.path {
+			updates = append(updates, taskPath{id: tp.id, remoteID: tp.remoteID, path: clean})
+		}
+	}
+
+	hasDupes := false
+	for _, cnt := range seen {
+		if cnt > 1 {
+			hasDupes = true
+			break
+		}
+	}
+
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET local_path = ? WHERE id = ?;`, u.path, u.id); err != nil {
+			return fmt.Errorf("normalize local_path for task %s: %w", u.id, err)
+		}
+	}
+
+	if hasDupes {
+		slog.Warn("legacy database contains duplicate sync_tasks(remote_id, local_path) rows; skipping unique index creation until duplicates are removed")
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_tasks_remote_local_path ON sync_tasks(remote_id, local_path);`); err != nil {
+		return fmt.Errorf("create unique index on sync_tasks(remote_id, local_path): %w", err)
 	}
 	return nil
 }

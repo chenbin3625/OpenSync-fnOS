@@ -29,9 +29,10 @@ const (
 )
 
 // LocalPathConflictError is returned when a sync task's local_path duplicates or nests
-// with an existing sync task's local_path.
+// with an existing sync task's local_path on the same remote.
 type LocalPathConflictError struct {
 	Kind           LocalPathConflictKind
+	RemoteID       string
 	CandidatePath  string
 	ExistingTaskID string
 	ExistingPath   string
@@ -40,13 +41,13 @@ type LocalPathConflictError struct {
 func (e *LocalPathConflictError) Error() string {
 	switch e.Kind {
 	case PathConflictDuplicate:
-		return fmt.Sprintf("源目录「%s」已存在同步任务，不能重复创建", e.ExistingPath)
+		return fmt.Sprintf("当前网盘下源目录「%s」已存在同步任务，不能重复创建", e.ExistingPath)
 	case PathConflictSubdir:
-		return fmt.Sprintf("父目录「%s」已被同步，子目录「%s」禁止嵌套同步", e.ExistingPath, e.CandidatePath)
+		return fmt.Sprintf("当前网盘下父目录「%s」已被同步，子目录「%s」禁止嵌套同步", e.ExistingPath, e.CandidatePath)
 	case PathConflictParent:
-		return fmt.Sprintf("子目录「%s」已被同步，父目录「%s」禁止嵌套同步，请先删除子目录同步任务", e.ExistingPath, e.CandidatePath)
+		return fmt.Sprintf("当前网盘下子目录「%s」已被同步，父目录「%s」禁止嵌套同步，请先删除该子目录同步任务", e.ExistingPath, e.CandidatePath)
 	default:
-		return fmt.Sprintf("源目录「%s」与已有任务「%s」冲突", e.CandidatePath, e.ExistingPath)
+		return fmt.Sprintf("当前网盘下源目录「%s」与已有任务「%s」冲突", e.CandidatePath, e.ExistingPath)
 	}
 }
 
@@ -94,13 +95,17 @@ func CheckLocalPathConflict(candidate, existing string) LocalPathConflictKind {
 }
 
 // ValidateTaskLocalPathTx verifies inside tx that candidatePath does not duplicate or nest
-// with any existing sync task (other than excludeTaskID).
-func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, candidatePath, excludeTaskID string) error {
+// with any existing sync task belonging to the same remoteID (other than excludeTaskID).
+func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, remoteID, candidatePath, excludeTaskID string) error {
+	rid := strings.TrimSpace(remoteID)
+	if rid == "" {
+		return errors.New("关联网盘不能为空")
+	}
 	clean := NormalizeLocalPath(candidatePath)
 	if clean == "" {
 		return errors.New("源目录不能为空")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, local_path FROM sync_tasks;`)
+	rows, err := tx.QueryContext(ctx, `SELECT id, local_path FROM sync_tasks WHERE remote_id = ?;`, rid)
 	if err != nil {
 		return fmt.Errorf("query sync tasks for path validation: %w", err)
 	}
@@ -117,6 +122,7 @@ func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, candidatePath, exc
 		if kind := CheckLocalPathConflict(clean, existingPath); kind != PathConflictNone {
 			return &LocalPathConflictError{
 				Kind:           kind,
+				RemoteID:       rid,
 				CandidatePath:  clean,
 				ExistingTaskID: id,
 				ExistingPath:   NormalizeLocalPath(existingPath),
@@ -502,9 +508,13 @@ func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
 	return nil
 }
 
-// CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting.
+// CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting within the same remote.
 func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
+	t.RemoteID = strings.TrimSpace(t.RemoteID)
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
+	if t.RemoteID == "" {
+		return errors.New("关联网盘不能为空")
+	}
 	if t.LocalPath == "" {
 		return errors.New("源目录不能为空")
 	}
@@ -558,7 +568,7 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := ValidateTaskLocalPathTx(ctx, tx, t.LocalPath, ""); err != nil {
+	if err := ValidateTaskLocalPathTx(ctx, tx, t.RemoteID, t.LocalPath, ""); err != nil {
 		return err
 	}
 

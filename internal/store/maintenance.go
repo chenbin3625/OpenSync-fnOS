@@ -51,7 +51,7 @@ type RemotesSummary struct {
 
 // UpdateTask updates editable configuration columns of an existing sync task by ID.
 // Returns ErrNotFound if no task with t.ID exists, or LocalPathConflictError if LocalPath
-// duplicates or nests with another task.
+// duplicates or nests with another task belonging to the same remote.
 func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
 	if t.LocalPath == "" {
@@ -97,10 +97,10 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 	defer tx.Rollback()
-	var oldLocalPath, oldRemotePath, oldIgnoreRules string
+	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules string
 	var oldMaxFileSizeMB int
-	err = tx.QueryRowContext(ctx, `SELECT local_path, remote_path, ignore_rules_json, max_file_size_mb FROM sync_tasks WHERE id = ?`, t.ID).
-		Scan(&oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMaxFileSizeMB)
+	err = tx.QueryRowContext(ctx, `SELECT remote_id, local_path, remote_path, ignore_rules_json, max_file_size_mb FROM sync_tasks WHERE id = ?`, t.ID).
+		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMaxFileSizeMB)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -108,7 +108,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 
-	if err := ValidateTaskLocalPathTx(ctx, tx, t.LocalPath, t.ID); err != nil {
+	if err := ValidateTaskLocalPathTx(ctx, tx, remoteID, t.LocalPath, t.ID); err != nil {
 		return err
 	}
 

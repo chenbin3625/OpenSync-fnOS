@@ -32,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 4 {
-		t.Fatalf("expected schema_version 4, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 5 {
+		t.Fatalf("expected schema_version 5, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -206,13 +206,14 @@ func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
 	for _, rm := range []Remote{
 		{ID: "rem-a", Name: "Remote A", Driver: "webdav", Config: map[string]string{}},
 		{ID: "rem-b", Name: "Remote B", Driver: "webdav", Config: map[string]string{}},
+		{ID: "rem-c", Name: "Remote C", Driver: "webdav", Config: map[string]string{}},
 	} {
 		if err := st.CreateRemote(ctx, cipher, rm); err != nil {
 			t.Fatalf("CreateRemote %s: %v", rm.ID, err)
 		}
 	}
 
-	// 1. Create parent task (trailing slash should be cleaned).
+	// 1. Create parent task on rem-a (trailing slash should be cleaned).
 	if err := st.CreateTask(ctx, SyncTask{
 		ID:         "task-photos",
 		RemoteID:   "rem-a",
@@ -228,37 +229,59 @@ func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
 		t.Fatalf("expected cleaned LocalPath /vol1/1000/Photos, got %+v err=%v", got, err)
 	}
 
-	// 2. Reject exact duplicate (even across remotes or with trailing slash).
+	// 2. Reject exact duplicate on the SAME remote (including trailing slash / unnormalized path).
 	for _, dupPath := range []string{"/vol1/1000/Photos", "/vol1/1000/Photos/", "/vol1/1000//Photos/."} {
 		err := st.CreateTask(ctx, SyncTask{
 			ID:         "task-dup",
-			RemoteID:   "rem-b",
+			RemoteID:   "rem-a",
 			LocalPath:  dupPath,
 			RemotePath: "/Other",
 			Mode:       "upload_only",
 		})
 		var pathErr *LocalPathConflictError
 		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictDuplicate {
-			t.Fatalf("CreateTask(%q) expected PathConflictDuplicate, got %v", dupPath, err)
+			t.Fatalf("CreateTask(%q) same remote expected PathConflictDuplicate, got %v", dupPath, err)
 		}
 	}
 
-	// 3. Reject subdirectory of synced parent (both direct child and deeply nested, same or different remote).
+	// 2b. Allow exact same local_path and nested paths on DIFFERENT remotes.
+	if err := st.CreateTask(ctx, SyncTask{
+		ID:         "task-photos-rem-b",
+		RemoteID:   "rem-b",
+		LocalPath:  "/vol1/1000/Photos",
+		RemotePath: "/BackupPhotos",
+		Mode:       "upload_only",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("CreateTask same LocalPath on different remote should succeed: %v", err)
+	}
+	if err := st.CreateTask(ctx, SyncTask{
+		ID:         "task-photos-sub-rem-c",
+		RemoteID:   "rem-c",
+		LocalPath:  "/vol1/1000/Photos/2026",
+		RemotePath: "/Photos2026",
+		Mode:       "upload_only",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("CreateTask nested LocalPath on different remote should succeed: %v", err)
+	}
+
+	// 3. Reject subdirectory of synced parent on the SAME remote (direct child and deeply nested).
 	for _, subPath := range []string{"/vol1/1000/Photos/2026", "/vol1/1000/Photos/2026/Jan"} {
 		err := st.CreateTask(ctx, SyncTask{
 			ID:         "task-sub",
-			RemoteID:   "rem-b",
+			RemoteID:   "rem-a",
 			LocalPath:  subPath,
 			RemotePath: "/Sub",
 			Mode:       "upload_only",
 		})
 		var pathErr *LocalPathConflictError
 		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictSubdir {
-			t.Fatalf("CreateTask(%q) expected PathConflictSubdir, got %v", subPath, err)
+			t.Fatalf("CreateTask(%q) same remote expected PathConflictSubdir, got %v", subPath, err)
 		}
 	}
 
-	// 4. Reject parent directory of synced subdirectory.
+	// 4. Reject parent directory of synced subdirectory on the SAME remote.
 	for _, parentPath := range []string{"/vol1/1000", "/vol1", "/"} {
 		err := st.CreateTask(ctx, SyncTask{
 			ID:         "task-parent",
@@ -269,14 +292,14 @@ func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
 		})
 		var pathErr *LocalPathConflictError
 		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictParent {
-			t.Fatalf("CreateTask(%q) expected PathConflictParent, got %v", parentPath, err)
+			t.Fatalf("CreateTask(%q) same remote expected PathConflictParent, got %v", parentPath, err)
 		}
 	}
 
-	// 5. Allow sibling and prefix-similar directories (/vol1/1000/Photos2, /vol1/1000/Docs/Work).
+	// 5. Allow sibling and prefix-similar directories on the same remote (/vol1/1000/Photos2, /vol1/1000/Docs/Work).
 	for _, okTask := range []SyncTask{
 		{ID: "task-photos2", RemoteID: "rem-a", LocalPath: "/vol1/1000/Photos2", RemotePath: "/Photos2", Mode: "upload_only", Enabled: true},
-		{ID: "task-docs-work", RemoteID: "rem-b", LocalPath: "/vol1/1000/Docs/Work", RemotePath: "/Work", Mode: "upload_only", Enabled: true},
+		{ID: "task-docs-work", RemoteID: "rem-a", LocalPath: "/vol1/1000/Docs/Work", RemotePath: "/Work", Mode: "upload_only", Enabled: true},
 	} {
 		if err := st.CreateTask(ctx, okTask); err != nil {
 			t.Fatalf("CreateTask(%q) should succeed: %v", okTask.LocalPath, err)
@@ -289,7 +312,7 @@ func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
 		t.Fatalf("UpdateTask same LocalPath: %v", err)
 	}
 
-	// 7. Updating task LocalPath to conflict (duplicate / child / parent) with another task must fail.
+	// 7. Updating task LocalPath to conflict (duplicate / child / parent) with another task on the SAME remote must fail.
 	cases := []struct {
 		target   string
 		wantKind LocalPathConflictKind
@@ -304,11 +327,21 @@ func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
 		err := st.UpdateTask(ctx, attempt)
 		var pathErr *LocalPathConflictError
 		if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != tc.wantKind {
-			t.Fatalf("UpdateTask(%q) expected %s, got %v", tc.target, tc.wantKind, err)
+			t.Fatalf("UpdateTask(%q) same remote expected %s, got %v", tc.target, tc.wantKind, err)
 		}
 	}
 
-	// 8. Deleting parent task frees up subdirectories for syncing.
+	// 7b. Updating a task on rem-b to a path already synced by rem-a must succeed.
+	remBTask, err := st.GetTask(ctx, "task-photos-rem-b")
+	if err != nil {
+		t.Fatalf("GetTask rem-b: %v", err)
+	}
+	remBTask.LocalPath = "/vol1/1000/Photos2"
+	if err := st.UpdateTask(ctx, remBTask); err != nil {
+		t.Fatalf("UpdateTask on different remote to rem-a path should succeed: %v", err)
+	}
+
+	// 8. Deleting parent task on rem-a frees up subdirectories for syncing on rem-a (even though rem-c syncs /Photos/2026).
 	if err := st.DeleteTask(ctx, "task-photos"); err != nil {
 		t.Fatalf("DeleteTask: %v", err)
 	}
@@ -320,7 +353,7 @@ func TestTaskLocalPathUniquenessAndNesting(t *testing.T) {
 		Mode:       "upload_only",
 		Enabled:    true,
 	}); err != nil {
-		t.Fatalf("CreateTask child after deleting parent should succeed: %v", err)
+		t.Fatalf("CreateTask child after deleting same-remote parent should succeed: %v", err)
 	}
 }
 
@@ -357,7 +390,7 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 		t.Fatalf("close raw db: %v", err)
 	}
 
-	// Open with Store -> automatically runs migration v4.
+	// Open with Store -> automatically runs migrations v4 and v5.
 	st, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open upgraded DB: %v", err)
@@ -365,14 +398,116 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 4 {
-		t.Fatalf("expected schema_version 4 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 5 {
+		t.Fatalf("expected schema_version 5 after upgrade, got %+v err=%v", stats, err)
 	}
 	task, err := st.GetTask(ctx, "t1")
 	if err != nil {
-		t.Fatalf("GetTask after v4 migration: %v", err)
+		t.Fatalf("GetTask after migration: %v", err)
 	}
 	if task.LocalPath != "/vol1/1000/Photos" {
 		t.Fatalf("expected normalized local_path /vol1/1000/Photos, got %q", task.LocalPath)
+	}
+}
+
+func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v4.db")
+
+	// Seed a genuine v4 database using migrations 1..4 (with global unique index idx_sync_tasks_local_path).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, m := range migrations {
+		if m.version > 4 {
+			continue
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin v%d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				t.Fatalf("apply v%d: %v", m.version, err)
+			}
+		}
+		if m.fn != nil {
+			if err := m.fn(ctx, tx); err != nil {
+				t.Fatalf("hook v%d: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, 1);`, m.version, m.name); err != nil {
+			t.Fatalf("record v%d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit v%d: %v", m.version, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO remotes(id, name, driver, config_enc, created_at, updated_at) VALUES ('r1', 'Drive A', 'webdav', X'00', 1, 1), ('r2', 'Drive B', 'webdav', X'00', 1, 1);`); err != nil {
+		t.Fatalf("insert remotes: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_tasks(id, remote_id, local_path, remote_path, mode, created_at, updated_at) VALUES ('t1', 'r1', '/vol1/1000/Photos', '/Photos', 'upload_only', 1, 1);`); err != nil {
+		t.Fatalf("insert v4 task: %v", err)
+	}
+	// Confirm v4 global unique index blocks cross-remote duplicate prior to v5.
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_tasks(id, remote_id, local_path, remote_path, mode, created_at, updated_at) VALUES ('t2', 'r2', '/vol1/1000/Photos', '/Photos', 'upload_only', 1, 1);`); err == nil {
+		t.Fatalf("expected v4 global idx_sync_tasks_local_path to reject cross-remote duplicate before migration")
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	// Open with Store -> automatically runs migration v5.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgraded v4->v5 DB: %v", err)
+	}
+	defer st.Close()
+
+	stats, err := st.Stats(ctx)
+	if err != nil || stats.SchemaVersion != 5 {
+		t.Fatalf("expected schema_version 5 after upgrade, got %+v err=%v", stats, err)
+	}
+
+	// Old global index must be gone, new per-remote index must exist.
+	var oldIdxCnt, newIdxCnt int
+	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sync_tasks_local_path';`).Scan(&oldIdxCnt); err != nil {
+		t.Fatalf("query old index: %v", err)
+	}
+	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sync_tasks_remote_local_path';`).Scan(&newIdxCnt); err != nil {
+		t.Fatalf("query new index: %v", err)
+	}
+	if oldIdxCnt != 0 || newIdxCnt != 1 {
+		t.Fatalf("expected oldIdxCnt=0 newIdxCnt=1, got old=%d new=%d", oldIdxCnt, newIdxCnt)
+	}
+
+	// Same folder on a DIFFERENT remote must now succeed.
+	if err := st.CreateTask(ctx, SyncTask{
+		ID:         "t2",
+		RemoteID:   "r2",
+		LocalPath:  "/vol1/1000/Photos",
+		RemotePath: "/PhotosBackup",
+		Mode:       "upload_only",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("CreateTask same folder on different remote after v5 should succeed: %v", err)
+	}
+
+	// Same folder on the SAME remote must still fail.
+	err = st.CreateTask(ctx, SyncTask{
+		ID:         "t3",
+		RemoteID:   "r1",
+		LocalPath:  "/vol1/1000/Photos",
+		RemotePath: "/PhotosAgain",
+		Mode:       "upload_only",
+		Enabled:    true,
+	})
+	var pathErr *LocalPathConflictError
+	if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictDuplicate {
+		t.Fatalf("CreateTask same folder on same remote expected PathConflictDuplicate, got %v", err)
 	}
 }

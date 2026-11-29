@@ -350,11 +350,14 @@ function isStrictSubPath(child: string, parent: string): boolean {
 export function findLocalPathConflict(
   candidatePath: string,
   tasks: SyncTaskItem[] | undefined,
+  remoteId?: string,
   excludeTaskId?: string,
 ): LocalPathConflict | null {
   const cand = normalizeLocalPath(candidatePath);
-  if (!cand || !tasks || tasks.length === 0) return null;
+  const rid = remoteId?.trim();
+  if (!cand || !rid || !tasks || tasks.length === 0) return null;
   for (const task of tasks) {
+    if (task.remote_id !== rid) continue;
     if (excludeTaskId && task.id === excludeTaskId) continue;
     const existing = normalizeLocalPath(task.local_path);
     if (!existing) continue;
@@ -379,15 +382,15 @@ export function formatLocalPathConflictMessage(
   const cand = candidatePath ? normalizeLocalPath(candidatePath) : '';
   switch (conflict.kind) {
     case 'duplicate':
-      return `源目录「${existing}」已存在同步任务，不能重复创建`;
+      return `当前网盘下源目录「${existing}」已存在同步任务，不能重复创建`;
     case 'subdir_of_synced_parent':
       return cand
-        ? `父目录「${existing}」已被同步，子目录「${cand}」禁止嵌套同步`
-        : `父目录「${existing}」已被同步，子目录禁止嵌套同步`;
+        ? `当前网盘下父目录「${existing}」已被同步，子目录「${cand}」禁止嵌套同步`
+        : `当前网盘下父目录「${existing}」已被同步，子目录禁止嵌套同步`;
     case 'parent_of_synced_subdir':
       return cand
-        ? `子目录「${existing}」已被同步，父目录「${cand}」禁止嵌套同步，请先删除子目录同步任务`
-        : `子目录「${existing}」已被同步，父目录禁止嵌套同步，请先删除子目录同步任务`;
+        ? `当前网盘下子目录「${existing}」已被同步，父目录「${cand}」禁止嵌套同步，请先删除该子目录同步任务`
+        : `当前网盘下子目录「${existing}」已被同步，父目录禁止嵌套同步，请先删除该子目录同步任务`;
   }
 }
 

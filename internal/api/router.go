@@ -697,13 +697,17 @@ func resolveCanonicalPathForCompare(p string) string {
 	return clean
 }
 
-func (s *Server) validateTaskLocalPathConflict(ctx context.Context, validLocal, excludeTaskID string) error {
+func (s *Server) validateTaskLocalPathConflict(ctx context.Context, remoteID, validLocal, excludeTaskID string) error {
 	tasks, err := s.store.ListTasks(ctx)
 	if err != nil {
 		return err
 	}
+	rid := strings.TrimSpace(remoteID)
 	candCanon := resolveCanonicalPathForCompare(validLocal)
 	for _, existing := range tasks {
+		if existing.RemoteID != rid {
+			continue
+		}
 		if excludeTaskID != "" && existing.ID == excludeTaskID {
 			continue
 		}
@@ -712,15 +716,17 @@ func (s *Server) validateTaskLocalPathConflict(ctx context.Context, validLocal, 
 		if kind := store.CheckLocalPathConflict(candCanon, existingCanon); kind != store.PathConflictNone {
 			return &store.LocalPathConflictError{
 				Kind:           kind,
+				RemoteID:       rid,
 				CandidatePath:  validLocal,
 				ExistingTaskID: existing.ID,
 				ExistingPath:   existingClean,
 			}
 		}
-		if existingCanon != existingClean {
+		if existingCanon != existingClean || candCanon != validLocal {
 			if kind := store.CheckLocalPathConflict(validLocal, existingClean); kind != store.PathConflictNone {
 				return &store.LocalPathConflictError{
 					Kind:           kind,
+					RemoteID:       rid,
 					CandidatePath:  validLocal,
 					ExistingTaskID: existing.ID,
 					ExistingPath:   existingClean,
@@ -775,7 +781,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, "INVALID_LOCAL_PATH", err.Error())
 		return
 	}
-	if err := s.validateTaskLocalPathConflict(r.Context(), validLocal, ""); err != nil {
+	if err := s.validateTaskLocalPathConflict(r.Context(), req.RemoteID, validLocal, ""); err != nil {
 		if writeTaskPathConflictError(w, err) {
 			return
 		}

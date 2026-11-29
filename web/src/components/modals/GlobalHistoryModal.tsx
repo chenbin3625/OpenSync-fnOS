@@ -197,9 +197,16 @@ export default function GlobalHistoryModal({
   const taskOptions = useMemo(
     () => [
       { value: 'all', label: '全部任务' },
-      ...filteredTasksForLogs.map((t) => ({ value: t.id, label: t.local_path })),
+      ...filteredTasksForLogs.map((t) => {
+        const remoteName = remoteMap.get(t.remote_id)?.name;
+        const label =
+          logRemoteFilter === 'all' && remoteName
+            ? `${remoteName} · ${t.local_path}`
+            : t.local_path;
+        return { value: t.id, label };
+      }),
     ],
-    [filteredTasksForLogs],
+    [filteredTasksForLogs, logRemoteFilter, remoteMap],
   );
 
   const actionOptions = useMemo(

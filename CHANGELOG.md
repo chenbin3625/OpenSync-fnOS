@@ -4,6 +4,21 @@
 
 ---
 
+## [v0.8.1] - 2026-11-29
+
+### 变更（Changed）
+- **任务本地源目录唯一性与父子嵌套校验改为按网盘连接隔离（SQLite Schema v5）**：
+  - 新增数据库迁移 v5（`scope_task_local_path_unique_by_remote`）：移除全局唯一索引 `idx_sync_tasks_local_path`，改建组合唯一索引 `idx_sync_tasks_remote_local_path(remote_id, local_path)`，允许同一本地目录或父子目录同步至不同云盘连接（实现多云盘多副本备份），同时继续禁止同一云盘连接内重复或父子嵌套同步。
+  - 后端存储层（`ValidateTaskLocalPathTx`、`CreateTask`、`UpdateTask`）与任务创建/更新接口改为按 `remote_id` 作用域执行路径唯一性与父子嵌套校验，并强化符号链接解析后的双向冲突检测。
+  - 前端目录选择器（`FolderPickerModal`）、任务编辑弹窗（`TaskEditModal`）与新建连接向导（`CreateConnectionWizard`）改为仅针对当前网盘连接检测本地目录冲突，并同步更新「当前网盘已同步」状态标签与冲突提示文案。
+- **全局历史记录任务筛选器支持区分跨网盘同路径任务**：
+  - `GlobalHistoryModal` 在选择「全部连接」时，任务下拉列表自动附加所属网盘名称前缀（`<网盘名> · <本地路径>`），避免同一本地目录同步到多个网盘时选项重名混淆。
+
+### 测试（Tests）
+- 新增数据库 v4 → v5 迁移测试 `TestMigrationV4ToV5ScopesLocalPathUniqueByRemote`，扩展 `internal/store/store_test.go` 与 `internal/api/connection_api_test.go` 跨网盘允许及同网盘拦截覆盖，新增前端单元测试 `web/tests/local_path_conflict.test.mjs`。
+
+---
+
 ## [v0.8.0] - 2026-11-28
 
 ### 新增（Added）

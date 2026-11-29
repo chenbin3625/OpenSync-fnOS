@@ -451,6 +451,7 @@ func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
 	for _, rm := range []store.Remote{
 		{ID: "r1", Name: "Conn 1", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:1"}},
 		{ID: "r2", Name: "Conn 2", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:2"}},
+		{ID: "r3", Name: "Conn 3", Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:3"}},
 	} {
 		if err := srv.store.CreateRemote(ctx, srv.cipher, rm); err != nil {
 			t.Fatalf("CreateRemote %s: %v", rm.ID, err)
@@ -484,29 +485,45 @@ func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
 		t.Fatalf("decode parent task: %v", err)
 	}
 
-	// 2. Duplicate local_path (same or different remote) -> 409 LOCAL_PATH_DUPLICATE.
-	for _, rid := range []string{"r1", "r2"} {
-		rec = postTask(rid, photos, "/PhotosDup")
-		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_DUPLICATE"`) {
-			t.Fatalf("POST duplicate (%s) expected 409 LOCAL_PATH_DUPLICATE, got %d: %s", rid, rec.Code, rec.Body.String())
-		}
+	// 2. Duplicate local_path on the SAME remote -> 409 LOCAL_PATH_DUPLICATE.
+	rec = postTask("r1", photos, "/PhotosDup")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_DUPLICATE"`) {
+		t.Fatalf("POST duplicate on same remote expected 409 LOCAL_PATH_DUPLICATE, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Nested subdirectory of synced parent (direct, deep, and via symlink) -> 409 LOCAL_PATH_NESTED.
+	// 2b. Duplicate local_path on a DIFFERENT remote -> 201 Created.
+	rec = postTask("r2", photos, "/PhotosOnR2")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST same local_path on different remote expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var r2PhotosResp struct {
+		Data store.SyncTask `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &r2PhotosResp); err != nil {
+		t.Fatalf("decode r2 task: %v", err)
+	}
+
+	// 3. Nested subdirectory of synced parent on the SAME remote (direct, deep, and via symlink) -> 409 LOCAL_PATH_NESTED.
 	for _, nested := range []string{photos2026, photos2026Jan, subLink} {
-		rec = postTask("r2", nested, "/Nested")
+		rec = postTask("r1", nested, "/Nested")
 		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_NESTED"`) {
-			t.Fatalf("POST nested subdir %q expected 409 LOCAL_PATH_NESTED, got %d: %s", nested, rec.Code, rec.Body.String())
+			t.Fatalf("POST nested subdir %q on same remote expected 409 LOCAL_PATH_NESTED, got %d: %s", nested, rec.Code, rec.Body.String())
 		}
 	}
 
-	// 4. Parent of synced directory -> 409 LOCAL_PATH_NESTED.
+	// 3b. Nested subdirectory on a DIFFERENT remote -> 201 Created.
+	rec = postTask("r3", photos2026, "/Photos2026OnR3")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST nested subdir on different remote expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Parent of synced directory on the SAME remote -> 409 LOCAL_PATH_NESTED.
 	rec = postTask("r1", allowed, "/Root")
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_NESTED"`) {
-		t.Fatalf("POST parent of synced dir expected 409 LOCAL_PATH_NESTED, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("POST parent of synced dir on same remote expected 409 LOCAL_PATH_NESTED, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Prefix-similar sibling Photos2 and disjoint Docs/Work -> 201 Created.
+	// 5. Prefix-similar sibling Photos2 and disjoint Docs/Work on r1 -> 201 Created.
 	rec = postTask("r1", photos2, "/Photos2")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST Photos2 expected 201, got %d: %s", rec.Code, rec.Body.String())
@@ -516,12 +533,12 @@ func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &photos2Resp)
 
-	rec = postTask("r2", docsWork, "/DocsWork")
+	rec = postTask("r1", docsWork, "/DocsWork")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST Docs/Work expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Updating Photos2 task to conflict with Photos (duplicate), Photos/2026 (subdir), or Docs (parent of Docs/Work) -> 409.
+	// 6. Updating r1 Photos2 task to conflict with r1's Photos (duplicate), Photos/2026 (subdir), or Docs (parent of Docs/Work) -> 409.
 	for _, tc := range []struct {
 		path string
 		code string
@@ -534,11 +551,19 @@ func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+photos2Resp.Data.ID, bytes.NewReader(updBody)))
 		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), tc.code) {
-			t.Fatalf("PUT %q expected 409 %s, got %d: %s", tc.path, tc.code, rec.Code, rec.Body.String())
+			t.Fatalf("PUT %q on same remote expected 409 %s, got %d: %s", tc.path, tc.code, rec.Code, rec.Body.String())
 		}
 	}
 
-	// 7. Deleting Photos parent task allows creating Photos/2026 task.
+	// 6b. Updating r2's task to a path synced by r1 (Photos2) -> 200 OK.
+	updBody, _ := json.Marshal(map[string]any{"local_path": photos2})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+r2PhotosResp.Data.ID, bytes.NewReader(updBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT r2 task to r1-synced path expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Deleting r1's Photos parent task allows creating Photos/2026 task on r1 (even while r3 syncs Photos/2026).
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/tasks/"+parentResp.Data.ID, nil))
 	if rec.Code != http.StatusOK {
@@ -546,6 +571,6 @@ func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
 	}
 	rec = postTask("r1", photos2026, "/Photos2026")
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST Photos/2026 after parent deletion expected 201, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("POST Photos/2026 after same-remote parent deletion expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

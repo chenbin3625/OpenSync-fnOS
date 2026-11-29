@@ -209,6 +209,7 @@ export default function TaskEditModal({
   onSaved,
 }: TaskEditModalProps) {
   const isEditing = Boolean(task);
+  const targetRemoteId = task?.remote_id ?? remote?.id;
   const { isMobile } = useViewport();
   const [activeTab, setActiveTab] = useState<string>('folder');
   const [createStep, setCreateStep] = useState<number>(0);
@@ -255,9 +256,11 @@ export default function TaskEditModal({
   const defaultLocalRoot = useMemo(() => {
     if (!localRootsResp) return '';
     const entries = localRootsResp.entries ?? [];
-    const available = entries.find((entry) => !findLocalPathConflict(entry.path, allTasks));
+    const available = entries.find(
+      (entry) => !findLocalPathConflict(entry.path, allTasks, targetRemoteId),
+    );
     return available?.path ?? entries[0]?.path ?? '/';
-  }, [localRootsResp, allTasks]);
+  }, [localRootsResp, allTasks, targetRemoteId]);
 
   useEffect(() => {
     if (!visible) return;
@@ -439,8 +442,8 @@ export default function TaskEditModal({
   }, [excludedFolders, excludedTypes, customExts, advancedPatternsText]);
 
   const localPathConflict = useMemo(
-    () => findLocalPathConflict(localPath, allTasks, task?.id),
-    [localPath, allTasks, task?.id],
+    () => findLocalPathConflict(localPath, allTasks, targetRemoteId, task?.id),
+    [localPath, allTasks, targetRemoteId, task?.id],
   );
 
   useEffect(() => {
@@ -1143,7 +1146,7 @@ export default function TaskEditModal({
       <FolderPickerModal
         visible={pickerMode !== null}
         mode={pickerMode === 'remote' ? 'remote' : 'local'}
-        remoteId={remote?.id}
+        remoteId={targetRemoteId}
         remoteName={remote?.name}
         initialPath={pickerMode === 'remote' ? remotePath : localPath}
         title={pickerMode === 'remote' ? '选择云端远端目录' : '选择本地 NAS 授权目录'}

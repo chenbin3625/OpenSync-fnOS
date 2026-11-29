@@ -141,7 +141,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, code, "INVALID_LOCAL_PATH", verr.Error())
 			return
 		}
-		if cerr := s.validateTaskLocalPathConflict(r.Context(), validLocal, id); cerr != nil {
+		if cerr := s.validateTaskLocalPathConflict(r.Context(), existing.RemoteID, validLocal, id); cerr != nil {
 			if writeTaskPathConflictError(w, cerr) {
 				return
 			}
