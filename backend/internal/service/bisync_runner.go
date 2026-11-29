@@ -218,6 +218,16 @@ func scanBisyncTree(
 		IncludeHash:    wantHash || extra.TrackRenames,
 		ProxyURL:       globalNativeProxyURL(),
 		Controller:     ctrl,
+		SkipDir: func(relPath string) bool {
+			rel := cleanBisyncRel(relPath)
+			if rel == "" {
+				return false
+			}
+			if isBisyncInternalPath(rel, trashDir) {
+				return true
+			}
+			return spec != nil && spec.matchesListed(rel, true)
+		},
 	})
 	if err != nil {
 		return nil, nil, 0, err
@@ -1346,6 +1356,14 @@ func dryRunNativeBisync(ctx context.Context, sess *dryRunSession, cfg native.Con
 	for k, v := range exclB {
 		if v {
 			excluded[k] = true
+		}
+	}
+	for rel, b := range baseMap {
+		if b.State != mapper.BisyncStateSynced {
+			continue
+		}
+		if !bisyncNodeMatchesFilters(rel, b.IsDir, b.ASize, b.AModTime, job, spec, includeM, now) {
+			excluded[rel] = true
 		}
 	}
 

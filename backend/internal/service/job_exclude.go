@@ -477,6 +477,15 @@ func buildJobExcludeMatcher(job map[string]interface{}) *excludeMatcher {
 	return newExcludeMatcher(excludeStr)
 }
 
+func excludeDirSkipper(matcher *excludeMatcher) func(string) bool {
+	if matcher == nil {
+		return nil
+	}
+	return func(relPath string) bool {
+		return matcher.matchesListed(relPath, true)
+	}
+}
+
 // buildJobIncludeMatcher constructs the whitelist matcher when filterMode == 1.
 func buildJobIncludeMatcher(job map[string]interface{}) *includeMatcher {
 	if job == nil || util.ToInt(job["filterMode"]) != 1 {

@@ -720,6 +720,7 @@ func buildNativeFullSyncSnapshot(
 		IncludeHash:    forceHash || util.ToInt(job["compareMode"]) == 2 || extraFlags.TrackRenames,
 		ProxyURL:       globalNativeProxyURL(),
 		Controller:     ctrl,
+		SkipDir:        excludeDirSkipper(spec),
 	}
 	entries, exists, err := cfg.ListTree(ctx, strings.TrimRight(root, "/"), treeOpt)
 	if err != nil {

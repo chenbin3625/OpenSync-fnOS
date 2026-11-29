@@ -193,10 +193,15 @@ func buildTrackedDeletePlanForPair(
 		return plan, nil
 	}
 
+	trashDir := jobTrashDir(job)
+	exclude := buildJobExcludeMatcher(job)
+	include := buildJobIncludeMatcher(job)
+
 	treeOpts := native.TreeOptions{
 		FastList:       util.ToInt(job["fastList"]) == 1,
 		FollowSymlinks: util.ToInt(job["followSymlinks"]) == 1,
 		ProxyURL:       globalNativeProxyURL(),
+		SkipDir:        excludeDirSkipper(exclude),
 	}
 	srcEntries, srcExists, err := cfg.ListTree(ctx, strings.TrimRight(normSrc, "/"), treeOpts)
 	if err != nil {
@@ -206,7 +211,6 @@ func buildTrackedDeletePlanForPair(
 		return plan, fmt.Errorf("源目录 %s 不存在或不可访问，已停止追踪删除", normSrc)
 	}
 
-	trashDir := jobTrashDir(job)
 	srcHas := make(map[string]struct{}, len(srcEntries))
 	srcVisibleCount := 0
 	for _, entry := range srcEntries {
@@ -228,7 +232,15 @@ func buildTrackedDeletePlanForPair(
 		return plan, nil
 	}
 
-	dstEntries, dstExists, err := cfg.ListTree(ctx, strings.TrimRight(normDst, "/"), treeOpts)
+	dstTreeOpts := treeOpts
+	dstTreeOpts.SkipDir = func(relPath string) bool {
+		rel := cleanTrackedRelPath(relPath)
+		if rel != "" && (rel == trashDir || strings.HasPrefix(rel, trashDir+"/")) {
+			return true
+		}
+		return exclude != nil && exclude.matchesListed(relPath, true)
+	}
+	dstEntries, dstExists, err := cfg.ListTree(ctx, strings.TrimRight(normDst, "/"), dstTreeOpts)
 	if err != nil {
 		return plan, fmt.Errorf("扫描目标目录 %s 失败：%w", normDst, err)
 	}
@@ -247,8 +259,6 @@ func buildTrackedDeletePlanForPair(
 		dstFiles[rel] = entry
 	}
 
-	exclude := buildJobExcludeMatcher(job)
-	include := buildJobIncludeMatcher(job)
 	for _, entry := range baseline {
 		rel := cleanTrackedRelPath(entry.RelPath)
 		if rel == "" {

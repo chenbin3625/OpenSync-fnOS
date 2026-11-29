@@ -413,6 +413,7 @@ func (w *jobWatcher) scanSyncRoot(ctx context.Context, cfg native.Config, job ma
 	entries, exists, err := cfg.ListTree(scanCtx, root, native.TreeOptions{
 		FastList: fastList, FollowSymlinks: followSymlinks,
 		IncludeHash: includeHash, ProxyURL: proxyURL,
+		SkipDir: excludeDirSkipper(exclude),
 	})
 	cancel()
 	if ctx.Err() != nil {

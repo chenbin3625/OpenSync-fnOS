@@ -39,6 +39,11 @@ type TreeOptions struct {
 	IncludeHash    bool
 	ProxyURL       string
 	Controller     *RCController
+	// SkipDir, when non-nil, is called for each local subdirectory before
+	// descending into it. Returning true records the directory entry itself
+	// (so callers can still apply destination exclusion/ancestor protection)
+	// without opening or traversing its contents.
+	SkipDir func(relPath string) bool
 }
 
 // DirEntry represents one immediate child of a browsed directory.
@@ -288,6 +293,16 @@ func listLocalTree(ctx context.Context, sub string, opt TreeOptions) ([]TreeEntr
 				ino = sys.Ino
 			}
 			if st.IsDir() {
+				if opt.SkipDir != nil && opt.SkipDir(childRel) {
+					entries = append(entries, TreeEntry{
+						RelPath: childRel,
+						Name:    item.Name(),
+						IsDir:   true,
+						ModTime: st.ModTime().Unix(),
+						Inode:   ino,
+					})
+					continue
+				}
 				if opt.FollowSymlinks {
 					if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 						k := devIno{dev: uint64(sys.Dev), ino: sys.Ino}
