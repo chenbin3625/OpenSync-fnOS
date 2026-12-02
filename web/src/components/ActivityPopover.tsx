@@ -2,9 +2,6 @@ import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Button,
-  Card,
-  Descriptions,
-  Divider,
   List,
   Popover,
   Progress,
@@ -32,7 +29,7 @@ import type { SpeedSample } from '../lib/ws';
 import { ACTION_TYPE_TEXT } from '../lib/cloudsync';
 import { formatBytes, formatDuration, formatSpeed, formatTimestamp } from '../lib/format';
 import { useViewport } from '../lib/useViewport';
-import { EmptyState, ListSkeleton } from './SemiFeedback';
+import { ListSkeleton } from './SemiFeedback';
 import SpeedChart from './SpeedChart';
 
 const { Text } = Typography;
@@ -136,7 +133,7 @@ export default function ActivityPopover({
   const popoverContent = (
     <div className="cs-popover-body">
       <div className="cs-popover-head">
-        <Space spacing={8}>
+        <Space spacing={8} align="center">
           <Text strong className="cs-section-title">实时活动</Text>
           <Tag size="small" color={isSyncing ? 'blue' : 'grey'} type="light">
             {isSyncing ? `同步中 · ${activeTransfers.length}` : '空闲'}
@@ -147,219 +144,207 @@ export default function ActivityPopover({
         </Text>
       </div>
 
-      <SpeedChart samples={speedHistory} height={84} />
+      <div className="cs-popover-scroll">
+        <SpeedChart samples={speedHistory} height={76} />
 
-      <Card
-        bodyStyle={{ padding: '8px 12px' }}
-        style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
-      >
-        <Descriptions
-          row
-          size="small"
-          className="cs-desc-3col"
-          data={[
-            {
-              key: '今日文件',
-              value: (
-                <span className="cs-mono">
-                  {todayFiles.toLocaleString()}
-                </span>
-              ),
-            },
-            {
-              key: '今日流量',
-              value: (
-                <span className="cs-mono">
-                  {formatBytes(todayBytes)}
-                </span>
-              ),
-            },
-            {
-              key: '正常连接',
-              value: (
-                <span className="cs-mono">
-                  {readyRemotes} / {totalRemotes}
-                </span>
-              ),
-            },
-          ]}
-        />
-      </Card>
+        <div className="cs-popover-kpi-grid">
+          <div className="cs-popover-kpi-item">
+            <span className="cs-popover-kpi-label">今日文件</span>
+            <span className="cs-popover-kpi-value cs-mono">
+              {todayFiles.toLocaleString()}
+            </span>
+          </div>
+          <div className="cs-popover-kpi-item">
+            <span className="cs-popover-kpi-label">今日流量</span>
+            <span className="cs-popover-kpi-value cs-mono">
+              {formatBytes(todayBytes)}
+            </span>
+          </div>
+          <div className="cs-popover-kpi-item">
+            <span className="cs-popover-kpi-label">正常连接</span>
+            <span className="cs-popover-kpi-value cs-mono">
+              {readyRemotes} / {totalRemotes}
+            </span>
+          </div>
+        </div>
 
-      <div>
-        <div className="cs-popover-section-head">
-          <Text strong>
-            正在传输（{activeTransfers.length}）
-          </Text>
-          {activeTransfers.length > 4 && (
-            <Text size="small" type="tertiary">
-              仅展示前 4 项
+        <div className="cs-popover-section">
+          <div className="cs-popover-section-head">
+            <Text strong>
+              正在传输（{activeTransfers.length}）
             </Text>
+            {activeTransfers.length > 4 && (
+              <Text size="small" type="tertiary">
+                仅展示前 4 项
+              </Text>
+            )}
+          </div>
+          {visibleTransfers.length > 0 ? (
+            <List
+              size="small"
+              bordered
+              dataSource={visibleTransfers}
+              renderItem={(tr, idx) => {
+                const pct =
+                  tr.bytes_total > 0
+                    ? Math.min(100, Math.round((tr.bytes_done / tr.bytes_total) * 100))
+                    : 0;
+                const isUpload = tr.direction !== 'download';
+                const task = taskMap.get(tr.task_id);
+                const remote = task ? remoteMap.get(task.remote_id) : undefined;
+                const ownerLabel = remote
+                  ? `${remote.name} · ${task?.local_path ?? tr.task_id.slice(0, 8)}`
+                  : (task?.local_path ?? tr.task_id.slice(0, 8));
+
+                return (
+                  <List.Item
+                    key={`${tr.task_id}-${tr.rel_path}-${idx}`}
+                    style={{ padding: '7px 10px' }}
+                    main={
+                      <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                            {isUpload ? (
+                              <IconArrowUp size="small" style={{ color: 'var(--semi-color-primary)', flexShrink: 0 }} />
+                            ) : (
+                              <IconArrowDown size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
+                            )}
+                            <Text
+                              className="cs-mono"
+                              ellipsis={{ showTooltip: true }}
+                              style={{ minWidth: 0, flex: 1 }}
+                            >
+                              {tr.rel_path}
+                            </Text>
+                          </div>
+                          <Text strong className="cs-mono" style={{ flexShrink: 0 }}>
+                            {formatSpeed(tr.speed_bps)}
+                          </Text>
+                        </div>
+                        <Progress
+                          percent={pct}
+                          size="small"
+                          stroke={isUpload ? 'var(--semi-color-primary)' : 'var(--semi-color-success)'}
+                          aria-label={tr.rel_path}
+                        />
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                          <Text size="small" type="tertiary" ellipsis style={{ minWidth: 0, flex: 1 }}>
+                            {ownerLabel}
+                          </Text>
+                          <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                            {formatBytes(tr.bytes_done)} / {formatBytes(tr.bytes_total)} ·{' '}
+                            {tr.eta_sec > 0 ? formatDuration(tr.eta_sec) : '计算中'}
+                          </Text>
+                        </div>
+                      </div>
+                    }
+                  />
+                );
+              }}
+            />
+          ) : (
+            <div className="cs-popover-empty">
+              <span className="cs-popover-empty-icon is-idle" aria-hidden="true">
+                <IconTickCircle size="small" />
+              </span>
+              <div className="cs-popover-empty-text">
+                <Text strong size="small">当前无活跃传输</Text>
+                <Text size="small" type="tertiary">文件变更或轮询触发后将在此实时显示进度</Text>
+              </div>
+            </div>
           )}
         </div>
-        {visibleTransfers.length > 0 ? (
-          <List
-            size="small"
-            bordered
-            dataSource={visibleTransfers}
-            renderItem={(tr, idx) => {
-              const pct =
-                tr.bytes_total > 0
-                  ? Math.min(100, Math.round((tr.bytes_done / tr.bytes_total) * 100))
-                  : 0;
-              const isUpload = tr.direction !== 'download';
-              const task = taskMap.get(tr.task_id);
-              const remote = task ? remoteMap.get(task.remote_id) : undefined;
-              const ownerLabel = remote
-                ? `${remote.name} · ${task?.local_path ?? tr.task_id.slice(0, 8)}`
-                : (task?.local_path ?? tr.task_id.slice(0, 8));
 
-              return (
-                <List.Item
-                  key={`${tr.task_id}-${tr.rel_path}-${idx}`}
-                  style={{ padding: '7px 10px' }}
-                  main={
-                    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-                          {isUpload ? (
-                            <IconArrowUp size="small" style={{ color: 'var(--semi-color-primary)', flexShrink: 0 }} />
-                          ) : (
-                            <IconArrowDown size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
-                          )}
+        <div className="cs-popover-section">
+          <div className="cs-popover-section-head">
+            <Text strong>
+              最近同步记录
+            </Text>
+          </div>
+          {logsLoading && recentLogs.length === 0 ? (
+            <ListSkeleton rows={3} compact />
+          ) : recentLogs.length === 0 ? (
+            <div className="cs-popover-empty">
+              <span className="cs-popover-empty-icon" aria-hidden="true">
+                <IconHistory size="small" />
+              </span>
+              <div className="cs-popover-empty-text">
+                <Text strong size="small">暂无近期同步日志</Text>
+                <Text size="small" type="tertiary">完成同步后的单文件记录将显示于此</Text>
+              </div>
+            </div>
+          ) : (
+            <Spin spinning={logsFetching} size="small">
+              <List
+                size="small"
+                bordered
+                dataSource={recentLogs.slice(0, 5)}
+                renderItem={(log) => (
+                  <List.Item
+                    key={log.id}
+                    style={{ padding: isMobile ? '7px 10px' : '4px 8px' }}
+                    main={
+                      isMobile ? (
+                        <div style={{ width: '100%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                            <Space spacing={5}>
+                              <Tag size="small" color="grey" type="light">
+                                {ACTION_TYPE_TEXT[log.action_type] ?? log.action_type}
+                              </Tag>
+                              {log.status === 'failed' && (
+                                <Tag size="small" color="red" type="light">
+                                  失败
+                                </Tag>
+                              )}
+                            </Space>
+                            <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                              {formatShortLogTime(log.created_at)}
+                            </Text>
+                          </div>
                           <Text
+                            size="small"
+                            className="cs-mono"
+                            ellipsis={{ showTooltip: true }}
+                            style={{ display: 'block', maxWidth: '100%' }}
+                          >
+                            {log.rel_path}
+                          </Text>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1, overflow: 'hidden' }}>
+                          <Tag size="small" color="grey" type="light" style={{ flexShrink: 0 }}>
+                            {ACTION_TYPE_TEXT[log.action_type] ?? log.action_type}
+                          </Tag>
+                          <Text
+                            size="small"
                             className="cs-mono"
                             ellipsis={{ showTooltip: true }}
                             style={{ minWidth: 0, flex: 1 }}
                           >
-                            {tr.rel_path}
+                            {log.rel_path}
                           </Text>
-                        </div>
-                        <Text strong className="cs-mono" style={{ flexShrink: 0 }}>
-                          {formatSpeed(tr.speed_bps)}
-                        </Text>
-                      </div>
-                      <Progress
-                        percent={pct}
-                        size="small"
-                        stroke={isUpload ? 'var(--semi-color-primary)' : 'var(--semi-color-success)'}
-                        aria-label={tr.rel_path}
-                      />
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
-                        <Text size="small" type="tertiary" ellipsis style={{ minWidth: 0, flex: 1 }}>
-                          {ownerLabel}
-                        </Text>
-                        <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                          {formatBytes(tr.bytes_done)} / {formatBytes(tr.bytes_total)} ·{' '}
-                          {tr.eta_sec > 0 ? formatDuration(tr.eta_sec) : '计算中'}
-                        </Text>
-                      </div>
-                    </div>
-                  }
-                />
-              );
-            }}
-          />
-        ) : (
-          <EmptyState
-            variant="idle"
-            layout="horizontal"
-            compact
-            title="当前无活跃传输"
-            description="文件变更或轮询触发后将在此实时显示进度"
-          />
-        )}
-      </div>
-
-      <div>
-        <div className="cs-popover-section-head">
-          <Text strong>
-            最近同步记录
-          </Text>
-        </div>
-        {logsLoading && recentLogs.length === 0 ? (
-          <ListSkeleton rows={3} compact />
-        ) : recentLogs.length === 0 ? (
-          <EmptyState
-            variant="noContent"
-            layout="horizontal"
-            compact
-            title="暂无近期同步日志"
-            description="完成同步后的单文件记录将显示于此"
-          />
-        ) : (
-          <Spin spinning={logsFetching} size="small">
-            <List
-              size="small"
-              bordered
-              dataSource={recentLogs.slice(0, 5)}
-              renderItem={(log) => (
-                <List.Item
-                  key={log.id}
-                  style={{ padding: isMobile ? '7px 10px' : '5px 8px' }}
-                  main={
-                    isMobile ? (
-                      <div style={{ width: '100%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                          <Space spacing={5}>
-                            <Tag size="small" color="grey" type="light">
-                              {ACTION_TYPE_TEXT[log.action_type] ?? log.action_type}
+                          {log.status === 'failed' && (
+                            <Tag size="small" color="red" type="light" style={{ flexShrink: 0 }}>
+                              失败
                             </Tag>
-                            {log.status === 'failed' && (
-                              <Tag size="small" color="red" type="light">
-                                失败
-                              </Tag>
-                            )}
-                          </Space>
-                          <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                            {formatShortLogTime(log.created_at)}
-                          </Text>
+                          )}
                         </div>
-                        <Text
-                          size="small"
-                          className="cs-mono"
-                          ellipsis={{ showTooltip: true }}
-                          style={{ display: 'block', maxWidth: '100%' }}
-                        >
-                          {log.rel_path}
+                      )
+                    }
+                    extra={
+                      isMobile ? undefined : (
+                        <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                          {formatShortLogTime(log.created_at)}
                         </Text>
-                      </div>
-                    ) : (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1, overflow: 'hidden' }}>
-                        <Tag size="small" color="grey" type="light" style={{ flexShrink: 0 }}>
-                          {ACTION_TYPE_TEXT[log.action_type] ?? log.action_type}
-                        </Tag>
-                        <Text
-                          size="small"
-                          className="cs-mono"
-                          ellipsis={{ showTooltip: true }}
-                          style={{ minWidth: 0, flex: 1 }}
-                        >
-                          {log.rel_path}
-                        </Text>
-                        {log.status === 'failed' && (
-                          <Tag size="small" color="red" type="light" style={{ flexShrink: 0 }}>
-                            失败
-                          </Tag>
-                        )}
-                      </div>
-                    )
-                  }
-                  extra={
-                    isMobile ? undefined : (
-                      <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                        {formatShortLogTime(log.created_at)}
-                      </Text>
-                    )
-                  }
-                />
-              )}
-            />
-          </Spin>
-        )}
+                      )
+                    }
+                  />
+                )}
+              />
+            </Spin>
+          )}
+        </div>
       </div>
-
-      <Divider margin={0} />
 
       <div className="cs-popover-footer">
         <Button
@@ -388,7 +373,7 @@ export default function ActivityPopover({
       size="small"
       theme="light"
       type="tertiary"
-      className={`cs-activity-trigger${isCompact ? ' is-compact' : ''}`}
+      className={`cs-activity-trigger${isCompact ? ' is-compact' : ''}${open ? ' is-open' : ''}`}
       onClick={isMobile ? () => setOpen(true) : undefined}
       icon={
         isSyncing ? (
@@ -451,9 +436,13 @@ export default function ActivityPopover({
     <Popover
       trigger="click"
       position="bottomRight"
+      spacing={8}
+      className="cs-activity-popover-wrapper"
+      contentClassName="cs-activity-popover"
       visible={open}
       onVisibleChange={setOpen}
       content={popoverContent}
+      rePosKey={`${visibleTransfers.length}-${recentLogs.length}-${logsLoading ? 1 : 0}`}
       stopPropagation
     >
       {triggerButton}

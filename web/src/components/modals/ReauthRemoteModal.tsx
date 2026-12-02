@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
   Button,
+  Checkbox,
   Collapse,
   Input,
   InputNumber,
@@ -62,6 +63,7 @@ export default function ReauthRemoteModal({
   const [rateLimitQps, setRateLimitQps] = useState<number>(0);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
   const [saving, setSaving] = useState(false);
+  const [preserveSyncHistory, setPreserveSyncHistory] = useState(false);
   const { result: testResult, testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
     visible && remote ? JSON.stringify([remote.id, remote.proxy_url, proxyMode, customProxyUrl]) : null,
   );
@@ -74,6 +76,7 @@ export default function ReauthRemoteModal({
     setCustomProxyUrl(pMode === 'custom' ? (remote.proxy_url || '').trim() : '');
     setRateLimitQps(remote.rate_limit_qps || 0);
     setAuthState(createDriverAuthStateFromRemote(remote));
+    setPreserveSyncHistory(false);
     setSaving(false);
   }, [visible, remote]);
 
@@ -143,6 +146,7 @@ export default function ReauthRemoteModal({
         name: trimmedName,
         proxy_url: effectiveProxyUrl,
         rate_limit_qps: effectiveQps,
+        preserve_sync_history: preserveSyncHistory,
         ...(Object.keys(built.config).length > 0 ? { config: built.config } : {}),
       });
       queryClient.invalidateQueries({ queryKey: ['remotes'] });
@@ -216,6 +220,12 @@ export default function ReauthRemoteModal({
       {remote && (
         <Spin spinning={saving} tip="正在保存连接凭据…">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <Checkbox
+              checked={preserveSyncHistory}
+              onChange={(event) => setPreserveSyncHistory(Boolean(event.target.checked))}
+            >
+              仍使用同一账号，保留同步历史
+            </Checkbox>
             {(isAuthExpired || remote.last_error) && (
               <Banner
                 fullMode={false}

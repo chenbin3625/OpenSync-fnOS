@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -183,8 +184,13 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 		    remote_cursor = '', cursor_updated_at = 0, updated_at = ?
 		WHERE status IN ('scanning', 'diffing', 'running') OR id IN (
 			SELECT task_id FROM sync_runs WHERE status = 'running'
+		) OR id IN (
+			SELECT task_id FROM conflicts WHERE status = 'resolving'
 		)`, reason, now); err != nil {
 		return 0, fmt.Errorf("recover interrupted tasks: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE conflicts SET status = 'open', resolved_at = 0 WHERE status = 'resolving'"); err != nil {
+		return 0, fmt.Errorf("release interrupted conflicts: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE sync_actions SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
@@ -460,6 +466,29 @@ func (s *Store) CommitFileBaselineAndLog(ctx context.Context, taskID string, ups
 	if upsert != nil {
 		if _, err := tx.ExecContext(ctx, upsertBaselineSQL, baselineUpsertArgs(taskID, *upsert, time.Now().Unix())...); err != nil {
 			return fmt.Errorf("upsert tree_baseline %q: %w", upsert.RelPath, err)
+		}
+		if log.RunID != "" && log.TargetPath != "" && log.RelPath == upsert.RelPath {
+			var field, original, copyPath string
+			switch log.ActionType {
+			case "upload":
+				field, original, copyPath = "$.copy", log.TargetPath, log.RelPath
+			case "conflict_keep_both":
+				field, original, copyPath = "$.main", log.RelPath, log.TargetPath
+			}
+			if field != "" {
+				version, err := json.Marshal(upsert)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE conflicts SET file_versions_json = json_set(file_versions_json, ?, json(?))
+					WHERE task_id = ? AND run_id = ? AND rel_path = ? AND conflict_copy_path = ?
+					  AND resolution_applied = 'keep_both_rename_local' AND status = 'open'
+					  AND json_type(file_versions_json, ?) IS NULL`, field, string(version),
+					taskID, log.RunID, original, copyPath, field); err != nil {
+					return fmt.Errorf("record conflict file version: %w", err)
+				}
+			}
 		}
 	}
 	if log.TaskID == "" {
@@ -872,11 +901,11 @@ func (s *Store) GetConflict(ctx context.Context, id string) (ConflictRecord, err
 	var c ConflictRecord
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
+		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at, file_versions_json
 		FROM conflicts WHERE id = ?;
 	`, id).Scan(
 		&c.ID, &c.TaskID, &c.RunID, &c.RelPath, &c.ConflictType, &c.ResolutionApplied,
-		&c.ConflictCopyPath, &c.LocalMetaJSON, &c.RemoteMetaJSON, &c.Status, &c.CreatedAt, &c.ResolvedAt,
+		&c.ConflictCopyPath, &c.LocalMetaJSON, &c.RemoteMetaJSON, &c.Status, &c.CreatedAt, &c.ResolvedAt, &c.FileVersionsJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ConflictRecord{}, ErrNotFound
@@ -885,6 +914,27 @@ func (s *Store) GetConflict(ctx context.Context, id string) (ConflictRecord, err
 		return ConflictRecord{}, fmt.Errorf("query conflict %s: %w", id, err)
 	}
 	return c, nil
+}
+
+// RecordConflictWinner checkpoints the published remote winner before the local
+// copy is moved. A retry can finish publishing and cleaning up the same version.
+func (s *Store) RecordConflictWinner(ctx context.Context, id string, winner TreeBaselineRow) error {
+	version, err := json.Marshal(winner)
+	if err != nil {
+		return err
+	}
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE conflicts SET file_versions_json = json_set(file_versions_json, '$.winner', json(?))
+		WHERE id = ? AND status = 'resolving' AND json_type(file_versions_json, '$.winner') IS NULL
+	`, string(version), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrConflict
+	}
+	return err
 }
 
 // ResolveConflict updates a conflict's status (e.g., acknowledged or resolved) and resolved_at timestamp.

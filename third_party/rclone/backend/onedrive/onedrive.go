@@ -885,6 +885,7 @@ type Object struct {
 	size          int64     // size of the object
 	modTime       time.Time // modification time of the object
 	id            string    // ID of the object
+	etag          string    // Version tag of the object
 	hash          string    // Hash of the content, usually QuickXorHash but set as hash_type
 	mimeType      string    // Content-Type of object from server (may not be as uploaded)
 	meta          *Metadata // metadata properties
@@ -2519,6 +2520,10 @@ func (o *Object) setMetaData(info *api.Item) (err error) {
 		o.modTime = time.Time(info.GetLastModifiedDateTime())
 	}
 	o.id = info.GetID()
+	o.etag = info.ETag
+	if o.etag == "" {
+		o.etag = info.CTag
+	}
 	if o.meta == nil {
 		o.meta = o.fs.newMetadata(o.Remote())
 	}
@@ -3148,6 +3153,11 @@ func (o *Object) MimeType(ctx context.Context) string {
 // ID returns the ID of the Object if known, or "" if not
 func (o *Object) ID() string {
 	return o.id
+}
+
+// ETag returns the Graph version tag for the observed object.
+func (o *Object) ETag() string {
+	return o.etag
 }
 
 /*

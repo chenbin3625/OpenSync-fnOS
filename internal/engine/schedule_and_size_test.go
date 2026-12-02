@@ -93,8 +93,8 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	if _, ok := localEntries["sub"]; !ok {
 		t.Fatalf("expected directory sub to be included")
 	}
-	if _, ok := localEntries["sub/large.bin"]; ok {
-		t.Fatalf("expected sub/large.bin exceeding limit to be skipped")
+	if !localEntries["sub/large.bin"].Skipped {
+		t.Fatal("expected a skipped entry for sub/large.bin")
 	}
 
 	// Without limit (0), all files must be included.
@@ -138,11 +138,11 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	if _, ok := remSnap["sub"]; !ok {
 		t.Fatalf("expected sub dir in remote BFS")
 	}
-	if _, ok := remSnap["huge.bin"]; ok {
-		t.Fatalf("expected huge.bin skipped in remote BFS")
+	if !remSnap["huge.bin"].Skipped {
+		t.Fatal("expected a skipped entry for huge.bin in remote BFS")
 	}
-	if _, ok := remSnap["sub/nested_huge.bin"]; ok {
-		t.Fatalf("expected sub/nested_huge.bin skipped in remote BFS")
+	if !remSnap["sub/nested_huge.bin"].Skipped {
+		t.Fatal("expected a skipped entry for sub/nested_huge.bin in remote BFS")
 	}
 
 	// Delta pass with maxFileSizeBytes=1024
@@ -153,8 +153,8 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	if _, ok := remSnap2["delta_small.bin"]; !ok {
 		t.Fatalf("expected delta_small.bin in delta pass")
 	}
-	if _, ok := remSnap2["delta_huge.bin"]; ok {
-		t.Fatalf("expected delta_huge.bin skipped in delta pass")
+	if !remSnap2["delta_huge.bin"].Skipped {
+		t.Fatal("expected a skipped entry for delta_huge.bin in delta pass")
 	}
 }
 

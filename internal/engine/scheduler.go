@@ -89,9 +89,20 @@ type taskRuntime struct {
 	cancel              context.CancelFunc
 	idleCh              chan struct{}
 	lastFullAt          time.Time
+	lastFullAttemptAt   time.Time
 	lastDeltaAt         time.Time
 	supportsDelta       bool
 	watchedRoot         string
+}
+
+func (tr *taskRuntime) fullScanDue(now time.Time) bool {
+	scanSec := tr.spec.ScanIntervalSec
+	if scanSec <= 0 {
+		scanSec = defaultScanIntervalSec
+	}
+	interval := time.Duration(scanSec) * time.Second
+	return now.Sub(tr.lastFullAt) >= interval &&
+		now.Sub(tr.lastFullAttemptAt) >= min(interval, time.Minute)
 }
 
 type runFinalization struct {
@@ -132,13 +143,14 @@ type Scheduler struct {
 	watcher           *LocalWatcher
 	executor          *Executor
 
-	mu      sync.Mutex
-	tasks   map[string]*taskRuntime
-	started bool
-	stopped bool
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	reloadMu sync.Mutex
+	mu       sync.Mutex
+	tasks    map[string]*taskRuntime
+	started  bool
+	stopped  bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // NewScheduler constructs a Scheduler wired to store, opener, and optional event sink.
@@ -315,6 +327,9 @@ func (s *Scheduler) Stop() {
 
 // ReloadTasks synchronizes enabled task registrations and fsnotify watches with StateStore.
 func (s *Scheduler) ReloadTasks(ctx context.Context) error {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	specs, err := s.store.ListEnabledTasks(ctx)
 	if err != nil {
 		return fmt.Errorf("list enabled tasks: %w", err)
@@ -333,6 +348,12 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 
 	s.mu.Lock()
 	watcher := s.watcher
+	s.mu.Unlock()
+	var activeWatches map[string]bool
+	if watcher != nil {
+		activeWatches = watcher.activeRootWatches()
+	}
+	s.mu.Lock()
 	for _, spec := range specs {
 		activeIDs[spec.ID] = struct{}{}
 		tr, exists := s.tasks[spec.ID]
@@ -354,7 +375,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 
 		if watcher != nil {
 			if spec.Enabled && spec.WatchEnabled {
-				if tr.watchedRoot != spec.LocalPath || ignoreChanged {
+				if tr.watchedRoot != spec.LocalPath || ignoreChanged || !activeWatches[spec.ID] {
 					tr.watchedRoot = spec.LocalPath
 					watchActions = append(watchActions, watchAction{
 						add:    true,
@@ -520,7 +541,11 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 	tr.running = true
 	tr.triggerType = triggerType
 	tr.pendingWatch = false
-	forceFullScan := tr.conflictScanPending
+	now := time.Now()
+	forceFullScan := tr.conflictScanPending || checkingCircuit || triggerType == TriggerSchedule || tr.fullScanDue(now)
+	if forceFullScan || spec.RemoteCursor == "" {
+		tr.lastFullAttemptAt = now
+	}
 	tr.conflictScanPending = false
 	tr.cancel = runCancel
 	tr.idleCh = make(chan struct{})
@@ -806,7 +831,31 @@ func (s *Scheduler) tickLoop() {
 			return
 		case now := <-ticker.C:
 			s.triggerDueTasks(now)
+			s.repairRootWatches()
 		}
+	}
+}
+
+func (s *Scheduler) repairRootWatches() {
+	s.mu.Lock()
+	watcher := s.watcher
+	ctx := s.ctx
+	s.mu.Unlock()
+	if watcher == nil || ctx.Err() != nil {
+		return
+	}
+	active := watcher.activeRootWatches()
+	s.mu.Lock()
+	repair := false
+	for id, tr := range s.tasks {
+		if tr.spec.Enabled && tr.spec.WatchEnabled && !active[id] {
+			repair = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if repair {
+		_ = s.ReloadTasks(ctx)
 	}
 }
 
@@ -837,7 +886,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		if !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) {
 			continue
 		}
-		if tr.conflictScanPending {
+		if tr.conflictScanPending || tr.fullScanDue(now) {
 			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule})
 			continue
 		}
@@ -845,18 +894,12 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerWatch})
 			continue
 		}
-		scanSec := tr.spec.ScanIntervalSec
-		if scanSec <= 0 {
-			scanSec = defaultScanIntervalSec
-		}
 		deltaSec := tr.spec.DeltaIntervalSec
 		if deltaSec <= 0 {
 			deltaSec = defaultDeltaIntervalSec
 		}
 
-		if now.Sub(tr.lastFullAt) >= time.Duration(scanSec)*time.Second {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule})
-		} else if tr.supportsDelta && now.Sub(tr.lastDeltaAt) >= time.Duration(deltaSec)*time.Second {
+		if tr.supportsDelta && now.Sub(tr.lastDeltaAt) >= time.Duration(deltaSec)*time.Second {
 			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerDelta})
 		}
 	}
@@ -1027,6 +1070,16 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("validate local path after open: %v", err))
 		return
 	}
+	rootInfo, err := localRoot.Stat(".")
+	if err != nil {
+		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("stat local sync root: %v", err))
+		return
+	}
+	rootDev, rootIno := extractDevIno(rootInfo)
+	if spec.LocalRootIno != 0 && (spec.LocalRootIno != rootIno || spec.LocalRootDev != rootDev) {
+		finishRun(RunStatusFailed, StatusError, "本地同步根目录已更换，请恢复原目录或修改任务的本地目录")
+		return
+	}
 
 	backend, cryptEnabled, err := s.opener.OpenBackend(runCtx, spec.RemoteID, spec.RemotePath)
 	if err != nil {
@@ -1068,26 +1121,9 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("load remote tree: %v", err))
 		return
 	}
-	if maxFileSizeBytes := int64(spec.MaxFileSizeMB) * 1024 * 1024; maxFileSizeBytes > 0 && len(baseline) > 0 {
-		for path, base := range baseline {
-			if base.EntryType != EntryFile {
-				continue
-			}
-			if _, exists := existingRemote[path]; exists {
-				continue
-			}
-			existingRemote[path] = RemoteEntry{
-				RelPath: path, EntryType: EntryFile, RemoteID: base.RemoteID,
-				Size: base.RemoteSize, ModTimeNs: base.RemoteModTimeNs,
-				HashAlgo: base.RemoteHashAlgo, Hash: base.RemoteHash, ETag: base.RemoteETag,
-				Skipped: true,
-			}
-		}
-	}
-
 	// Scheduled full verification runs clear the cursor to force a full BFS cross-check.
 	cursor := spec.RemoteCursor
-	if triggerType == TriggerSchedule || checkingCircuit || forceFullScan {
+	if forceFullScan {
 		cursor = ""
 	}
 
@@ -1103,6 +1139,7 @@ func (s *Scheduler) executeTaskRun(
 		remoteSnap map[string]RemoteEntry
 		nextCursor string
 		remoteErr  error
+		remoteFull bool
 		scanWG     sync.WaitGroup
 	)
 	scanWG.Add(2)
@@ -1113,7 +1150,7 @@ func (s *Scheduler) executeTaskRun(
 	go func() {
 		defer scanWG.Done()
 		allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-		remoteSnap, nextCursor, remoteErr = ScanRemote(runCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
+		remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
 	}()
 	scanWG.Wait()
 
@@ -1167,8 +1204,8 @@ func (s *Scheduler) executeTaskRun(
 		MassDeleteThreshold: spec.MassDeleteThreshold, Now: time.Now().UTC(),
 	}
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
-	if diffRes.CircuitOpen && cursor != "" {
-		remoteSnap, nextCursor, remoteErr = ScanRemote(runCtx, backend, ignore, existingRemote, "", false, maxFileSizeBytes)
+	if diffRes.CircuitOpen && !remoteFull {
+		remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, "", false, maxFileSizeBytes)
 		if remoteErr != nil {
 			if finishIfCanceled() {
 				return
@@ -1177,6 +1214,10 @@ func (s *Scheduler) executeTaskRun(
 			return
 		}
 		diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
+	}
+	if spec.LocalRootIno == 0 && len(localSnap) == 0 && diffRes.RemoteDeleteCount > 0 {
+		diffRes.CircuitOpen = true
+		diffRes.CircuitReason = "当前本地目录为空，尚未验证它是原同步目录，请确认远端删除计划"
 	}
 	run.FilesScanned = len(localSnap) + len(remoteSnap)
 
@@ -1194,15 +1235,15 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist remote tree: %v", err))
 		return
 	}
+	if remoteFull {
+		s.mu.Lock()
+		tr.lastFullAt = time.Now()
+		tr.lastFullAttemptAt = time.Time{}
+		s.mu.Unlock()
+	}
 	var digest string
 	if diffRes.CircuitOpen || approved != nil {
-		rootInfo, err := localRoot.Stat(".")
-		if err != nil {
-			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("stat local deletion root: %v", err))
-			return
-		}
-		dev, ino := extractDevIno(rootInfo)
-		digest = deletionPlanDigest(spec, dev, ino, diffRes.Actions, localSnap, remoteSnap)
+		digest = deletionPlanDigest(spec, rootDev, rootIno, diffRes.Actions, localSnap, remoteSnap)
 	}
 	if (approved != nil && approved.digest != digest) || (approved == nil && diffRes.CircuitOpen) {
 		plan := &deletePlan{id: ulid.Make().String(), digest: digest}
@@ -1229,6 +1270,18 @@ func (s *Scheduler) executeTaskRun(
 		}
 		finishRun(RunStatusCircuitOpen, StatusCircuitOpen, diffRes.CircuitReason)
 		return
+	}
+	if err := verifyOpenedLocalRoot(localRoot); err != nil {
+		finishRun(RunStatusFailed, StatusError, err.Error())
+		return
+	}
+	if roots, ok := s.store.(LocalRootStore); ok && spec.LocalRootIno == 0 && rootIno != 0 {
+		if err := roots.BindTaskLocalRoot(runCtx, spec.ID, rootDev, rootIno); err != nil {
+			if !finishIfCanceled() {
+				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("bind local sync root: %v", err))
+			}
+			return
+		}
 	}
 	// A scan predates our remote writes. Require a fresh listing on the next run
 	// even if the provider has not yet emitted those writes in its delta feed.
@@ -1341,9 +1394,6 @@ func (s *Scheduler) persistRunFinalization(ctx context.Context, tr *taskRuntime)
 		s.broadcastTaskState(pending.run.TaskID, status, lastErr, &pending.run)
 	}
 	s.mu.Lock()
-	if pending.run.TriggerType != TriggerDelta {
-		tr.lastFullAt = pending.finishedAt
-	}
 	tr.lastDeltaAt = pending.finishedAt
 	tr.finalization = nil
 	if !tr.running {

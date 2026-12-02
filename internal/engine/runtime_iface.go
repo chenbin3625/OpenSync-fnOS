@@ -50,6 +50,8 @@ type TaskSpec struct {
 	RemoteID            string         `json:"remote_id"`
 	RemoteRevision      int64          `json:"-"`
 	LocalPath           string         `json:"local_path"`
+	LocalRootDev        uint64         `json:"-"`
+	LocalRootIno        uint64         `json:"-"`
 	RemotePath          string         `json:"remote_path"`
 	Mode                SyncMode       `json:"mode"`
 	ConflictPolicy      ConflictPolicy `json:"conflict_policy"`
@@ -133,6 +135,10 @@ type ActionQueueStore interface {
 // local hashes for unchanged files without re-reading disk.
 type LocalTreeLoader interface {
 	LoadLocalTree(ctx context.Context, taskID string) (map[string]LocalEntry, error)
+}
+
+type LocalRootStore interface {
+	BindTaskLocalRoot(ctx context.Context, taskID string, dev, ino uint64) error
 }
 
 // ConflictBatchStore is an optional extension of StateStore for persisting detected

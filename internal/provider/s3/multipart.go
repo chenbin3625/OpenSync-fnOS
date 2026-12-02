@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -284,6 +286,7 @@ func (c *Client) uploadSeekableMultipart(
 		uploadID      string
 		partSize      int64
 		existingParts map[int]string
+		resume        s3ResumeRecord
 	)
 
 	if resumePath != "" {
@@ -310,6 +313,7 @@ func (c *Client) uploadSeekableMultipart(
 					uploadID = rec.UploadID
 					partSize = rec.PartSize
 					existingParts = serverParts
+					resume = *rec
 				} else {
 					// Stale upload (NoSuchUpload / 404): clean state and start fresh.
 					_ = os.Remove(resumePath)
@@ -334,7 +338,7 @@ func (c *Client) uploadSeekableMultipart(
 		existingParts = make(map[int]string)
 
 		if resumePath != "" {
-			rec := s3ResumeRecord{
+			resume = s3ResumeRecord{
 				Bucket:    c.bucket,
 				Key:       key,
 				UploadID:  uploadID,
@@ -343,7 +347,7 @@ func (c *Client) uploadSeekableMultipart(
 				HeadHash:  headHash,
 				UpdatedAt: c.now().UTC().Unix(),
 			}
-			if err := saveResumeRecord(resumePath, rec); err != nil {
+			if err := saveResumeRecord(resumePath, resume); err != nil {
 				c.abortMultipartUpload(ctx, key, uploadID)
 				return "", err
 			}
@@ -354,14 +358,28 @@ func (c *Client) uploadSeekableMultipart(
 	partETags := make(map[int]string, numParts)
 	missing := make([]int, 0, numParts)
 	for pn := 1; pn <= numParts; pn++ {
-		if etag, ok := existingParts[pn]; ok && etag != "" {
-			partETags[pn] = etag
-		} else {
-			missing = append(missing, pn)
+		etag := existingParts[pn]
+		if saved, ok := resume.Parts[pn]; ok && etag != "" && saved.ETag == etag {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			length := partByteLen(fileSize, partSize, pn)
+			digest := sha256.New()
+			if _, err := io.CopyN(digest, io.NewSectionReader(ra, int64(pn-1)*partSize, length), length); err != nil {
+				return "", fmt.Errorf("s3: verify resumable part %d: %w", pn, err)
+			}
+			if hex.EncodeToString(digest.Sum(nil)) == saved.SHA256 {
+				partETags[pn] = etag
+				continue
+			}
 		}
+		missing = append(missing, pn)
 	}
 
 	if len(missing) > 0 {
+		if resumePath != "" && resume.Parts == nil {
+			resume.Parts = make(map[int]s3ResumePart)
+		}
 		uploadCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
@@ -408,6 +426,12 @@ func (c *Client) uploadSeekableMultipart(
 					}
 					mu.Lock()
 					partETags[pn] = etag
+					if resumePath != "" {
+						resume.Parts[pn] = s3ResumePart{ETag: etag, SHA256: sha256Hex(buf)}
+						resume.UpdatedAt = c.now().UTC().Unix()
+						// If the checkpoint cannot be written, a retry will upload unverified parts again.
+						_ = saveResumeRecord(resumePath, resume)
+					}
 					mu.Unlock()
 				}
 			}()

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,7 +153,18 @@ func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 	defer cancel()
 
 	dav := newMiniWebDAV()
-	davSrv := httptest.NewServer(dav)
+	var blockWinnerUpload, blockCopyCleanup atomic.Bool
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockWinnerUpload.Load() && r.Method == http.MethodPut && r.URL.Path == "/sync/note.txt" {
+			http.Error(w, "injected winner upload failure", http.StatusBadRequest)
+			return
+		}
+		if blockCopyCleanup.Load() && r.Method == http.MethodDelete && strings.Contains(r.URL.Path, ".conflict-") {
+			http.Error(w, "injected conflict copy cleanup failure", http.StatusBadRequest)
+			return
+		}
+		dav.ServeHTTP(w, r)
+	}))
 	defer davSrv.Close()
 
 	workDir := t.TempDir()
@@ -298,7 +310,44 @@ func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 		t.Fatalf("pre-resolution remote conflict copy ok=%v got=%q, want %q", ok, got, localV2)
 	}
 
-	// Resolve with keep_local!
+	blockWinnerUpload.Store(true)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/conflicts/"+c1.ID+"/resolve", strings.NewReader(`{"action":"keep_local"}`)))
+	blockWinnerUpload.Store(false)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("failed keep_local = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := readLocalTestFile(t, localSyncDir, "note.txt"); !bytes.Equal(got, remoteV2) {
+		t.Fatalf("failed publish changed the local main path to %q", got)
+	}
+	if got := readLocalTestFile(t, localSyncDir, c1.ConflictCopyPath); !bytes.Equal(got, localV2) {
+		t.Fatalf("failed publish changed the local conflict copy to %q", got)
+	}
+	if got, ok := getWebDAVFile("/sync/" + c1.ConflictCopyPath); !ok || !bytes.Equal(got, localV2) {
+		t.Fatalf("failed publish removed the remote conflict copy: %q, %t", got, ok)
+	}
+	if got, ok := getWebDAVFile("/sync/note.txt"); !ok || !bytes.Equal(got, remoteV2) {
+		t.Fatalf("failed publish removed or changed the remote main path: %q, %t", got, ok)
+	}
+
+	// After both main paths are published, a cleanup failure can be retried.
+	blockCopyCleanup.Store(true)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/conflicts/"+c1.ID+"/resolve", strings.NewReader(`{"action":"keep_local"}`)))
+	blockCopyCleanup.Store(false)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("failed copy cleanup = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := readLocalTestFile(t, localSyncDir, "note.txt"); !bytes.Equal(got, localV2) {
+		t.Fatalf("local winner after copy cleanup failure = %q", got)
+	}
+	if got, ok := getWebDAVFile("/sync/note.txt"); !ok || !bytes.Equal(got, localV2) {
+		t.Fatalf("remote winner after copy cleanup failure = %q, %t", got, ok)
+	}
+	if got, ok := getWebDAVFile("/sync/" + c1.ConflictCopyPath); !ok || !bytes.Equal(got, localV2) {
+		t.Fatalf("remote copy after failed cleanup = %q, %t", got, ok)
+	}
+
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/conflicts/"+c1.ID+"/resolve", strings.NewReader(`{"action":"keep_local"}`)))
 	if rec.Code != http.StatusOK {
@@ -344,6 +393,29 @@ func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 		t.Fatalf("expected 1 open conflict for scenario 2, got %d: %+v", len(conflictsResp.Data), conflictsResp.Data)
 	}
 	c2 := conflictsResp.Data[0]
+
+	copyName := filepath.Join(localSyncDir, filepath.FromSlash(c2.ConflictCopyPath))
+	copyInfo, err := os.Stat(copyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateEdit := []byte("a new revision after the conflict was recorded")
+	writeLocalTestFile(t, localSyncDir, c2.ConflictCopyPath, lateEdit)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/conflicts/"+c2.ID+"/resolve", strings.NewReader(`{"action":"keep_remote"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale keep_remote = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := readLocalTestFile(t, localSyncDir, c2.ConflictCopyPath); !bytes.Equal(got, lateEdit) {
+		t.Fatalf("stale conflict removed the late edit: %q", got)
+	}
+	if _, ok := getWebDAVFile("/sync/" + c2.ConflictCopyPath); !ok {
+		t.Fatal("stale local conflict removed the remote copy")
+	}
+	writeLocalTestFile(t, localSyncDir, c2.ConflictCopyPath, localV3)
+	if err := os.Chtimes(copyName, copyInfo.ModTime(), copyInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 
 	// Resolve with keep_remote!
 	rec = httptest.NewRecorder()

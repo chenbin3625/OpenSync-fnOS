@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
 import {
   Banner,
   Button,
@@ -219,7 +218,6 @@ export default function TaskEditModal({
 
   // Tab 1: Folder & selective sync
   const [localPath, setLocalPath] = useState<string>('');
-  const localPathEditedRef = useRef(false);
   const [remotePath, setRemotePath] = useState<string>('/');
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [subdirTree, setSubdirTree] = useState<SubdirNode[]>([]);
@@ -246,22 +244,6 @@ export default function TaskEditModal({
   const [massDeletePct, setMassDeletePct] = useState<number>(50);
   const [enabled, setEnabled] = useState<boolean>(true);
 
-  const { data: localRootsResp } = useQuery({
-    queryKey: ['folders', ''],
-    queryFn: () => api.listFolders(''),
-    enabled: visible && !isEditing,
-    staleTime: 30_000,
-  });
-
-  const defaultLocalRoot = useMemo(() => {
-    if (!localRootsResp) return '';
-    const entries = localRootsResp.entries ?? [];
-    const available = entries.find(
-      (entry) => !findLocalPathConflict(entry.path, allTasks, targetRemoteId),
-    );
-    return available?.path ?? entries[0]?.path ?? '/';
-  }, [localRootsResp, allTasks, targetRemoteId]);
-
   useEffect(() => {
     if (!visible) return;
     setActiveTab('folder');
@@ -269,7 +251,6 @@ export default function TaskEditModal({
     setPickerMode(null);
 
     if (task) {
-      localPathEditedRef.current = true;
       setLocalPath(task.local_path);
       setRemotePath(task.remote_path || '/');
       const parts = decomposeIgnoreRules(task.ignore_rules);
@@ -296,10 +277,12 @@ export default function TaskEditModal({
       setMassDeletePct(parseMassDeletePct(task.mass_delete_threshold));
       setEnabled(task.enabled ?? true);
     } else {
-      localPathEditedRef.current = false;
       setLocalPath('');
       setRemotePath('/');
       setExcludedFolders([]);
+      setSubdirTree([]);
+      setTreeError('');
+      setTreeLoading(false);
       setExcludedTypes(['temp', 'code']);
       setCustomExts([]);
       setAdvancedPatternsText('');
@@ -318,19 +301,13 @@ export default function TaskEditModal({
     }
   }, [visible, task]);
 
-  useEffect(() => {
-    if (!visible || isEditing || localPathEditedRef.current || !defaultLocalRoot || localPath) {
-      return;
-    }
-    setLocalPath(defaultLocalRoot);
-  }, [visible, isEditing, defaultLocalRoot, localPath]);
-
   const loadRootSubdirs = useCallback(async (targetPath: string) => {
     const requestSeq = ++treeRequestSeq.current;
     const clean = targetPath.trim();
     if (!clean) {
       setSubdirTree([]);
       setTreeError('');
+      setTreeLoading(false);
       return;
     }
     setTreeLoading(true);
@@ -363,8 +340,12 @@ export default function TaskEditModal({
     if (!clean) {
       setSubdirTree([]);
       setTreeError('');
+      setTreeLoading(false);
       return;
     }
+    setSubdirTree([]);
+    setTreeError('');
+    setTreeLoading(true);
     const timer = window.setTimeout(() => {
       void loadRootSubdirs(clean);
     }, 250);
@@ -530,6 +511,15 @@ export default function TaskEditModal({
     }
   };
 
+  const hasSelectedLocalPath = Boolean(localPath.trim());
+
+  const handleLocalPathChange = (nextPath: string) => {
+    if (!isEditing && nextPath.trim() !== localPath.trim()) {
+      setExcludedFolders([]);
+    }
+    setLocalPath(nextPath);
+  };
+
   const folderSection = (
     <>
       <Row gutter={[12, 12]}>
@@ -539,11 +529,8 @@ export default function TaskEditModal({
             <InputGroup style={{ display: 'flex', width: '100%' }}>
               <Input
                 value={localPath}
-                onChange={(val) => {
-                  localPathEditedRef.current = true;
-                  setLocalPath(val);
-                }}
-                placeholder="/"
+                onChange={handleLocalPathChange}
+                placeholder="请选择本地目录"
                 className="cs-mono"
                 style={{ flex: 1 }}
               />
@@ -593,121 +580,114 @@ export default function TaskEditModal({
       )}
 
       {/* Selective Sync Subdirectory Tree */}
-      <div>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            marginBottom: 6,
-            gap: 8,
-            flexWrap: 'wrap',
-          }}
-        >
-          <label className="cs-field-label">
-            选择性同步（勾选需要同步的子目录）
-          </label>
-          <Space spacing={6}>
-            <Tag size="small" color="grey" type="light">
-              已排除 {excludedFolders.length} 个子目录
-            </Tag>
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={<IconRefresh />}
-              disabled={!localPath.trim()}
-              loading={treeLoading}
-              onClick={() => void loadRootSubdirs(localPath)}
-              aria-label="刷新子目录"
-            />
-          </Space>
-        </div>
-
-        <Card
-          bodyStyle={{
-            padding: '8px 10px',
-            minHeight: 120,
-            maxHeight: 200,
-            overflowY: 'auto',
-          }}
-        >
-          {!localPath.trim() ? (
-            <EmptyState
-              variant="idle"
-              layout="horizontal"
-              compact
-              title="请先选择本地目录"
-              description="选择本地目录后将自动读取子目录以配置选择性同步"
-            />
-          ) : treeLoading ? (
-            <ListSkeleton rows={4} compact />
-          ) : treeError ? (
-            <EmptyState
-              variant="failure"
-              layout="horizontal"
-              compact
-              title="读取子目录失败"
-              description={treeError}
-            >
+      {hasSelectedLocalPath && (
+        <div>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 6,
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <label className="cs-field-label">
+              选择性同步（勾选需要同步的子目录）
+            </label>
+            <Space spacing={6}>
+              <Tag size="small" color="grey" type="light">
+                已排除 {excludedFolders.length} 个子目录
+              </Tag>
               <Button
                 size="small"
-                theme="light"
+                theme="borderless"
                 type="tertiary"
                 icon={<IconRefresh />}
+                loading={treeLoading}
                 onClick={() => void loadRootSubdirs(localPath)}
-              >
-                重试
-              </Button>
-            </EmptyState>
-          ) : semiTreeData.length === 0 ? (
-            <EmptyState
-              variant="noContent"
-              layout="horizontal"
-              compact
-              title="当前本地目录下无子文件夹"
-              description="将同步该目录内的全部文件"
-            />
-          ) : (
-            <Tree
-              treeData={semiTreeData}
-              multiple
-              directory
-              leafOnly
-              checkRelation="related"
-              value={checkedTreeKeys}
-              loadData={handleLoadTreeNode}
-              onChange={handleTreeChange}
-            />
-          )}
-        </Card>
-
-        <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 4 }}>
-          取消勾选的子目录会自动以 <Text code size="small">/目录名/</Text> 写入忽略规则，同步时跳过该目录及其中文件。
-        </Text>
-
-        {orphanedExcludedFolders.length > 0 && (
-          <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <Text size="small" type="tertiary">
-              已保存的其他排除目录：
-            </Text>
-            {orphanedExcludedFolders.map((folder) => (
-              <Tag
-                key={folder}
-                size="small"
-                color="grey"
-                type="light"
-                closable
-                onClose={() =>
-                  setExcludedFolders((prev) => prev.filter((item) => item !== folder))
-                }
-              >
-                <span className="cs-mono">/{folder}/</span>
-              </Tag>
-            ))}
+                aria-label="刷新子目录"
+              />
+            </Space>
           </div>
-        )}
-      </div>
+
+          <Card
+            bodyStyle={{
+              padding: '8px 10px',
+              minHeight: 120,
+              maxHeight: 200,
+              overflowY: 'auto',
+            }}
+          >
+            {treeLoading ? (
+              <ListSkeleton rows={4} compact />
+            ) : treeError ? (
+              <EmptyState
+                variant="failure"
+                layout="horizontal"
+                compact
+                title="读取子目录失败"
+                description={treeError}
+              >
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconRefresh />}
+                  onClick={() => void loadRootSubdirs(localPath)}
+                >
+                  重试
+                </Button>
+              </EmptyState>
+            ) : semiTreeData.length === 0 ? (
+              <EmptyState
+                variant="noContent"
+                layout="horizontal"
+                compact
+                title="当前本地目录下无子文件夹"
+                description="将同步该目录内的全部文件"
+              />
+            ) : (
+              <Tree
+                treeData={semiTreeData}
+                multiple
+                directory
+                leafOnly
+                checkRelation="related"
+                value={checkedTreeKeys}
+                loadData={handleLoadTreeNode}
+                onChange={handleTreeChange}
+              />
+            )}
+          </Card>
+
+          <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 4 }}>
+            取消勾选的子目录会自动以 <Text code size="small">/目录名/</Text> 写入忽略规则，同步时跳过该目录及其中文件。
+          </Text>
+
+          {orphanedExcludedFolders.length > 0 && (
+            <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <Text size="small" type="tertiary">
+                已保存的其他排除目录：
+              </Text>
+              {orphanedExcludedFolders.map((folder) => (
+                <Tag
+                  key={folder}
+                  size="small"
+                  color="grey"
+                  type="light"
+                  closable
+                  onClose={() =>
+                    setExcludedFolders((prev) => prev.filter((item) => item !== folder))
+                  }
+                >
+                  <span className="cs-mono">/{folder}/</span>
+                </Tag>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {remote?.crypt_enabled && (
         <Banner
@@ -1077,7 +1057,7 @@ export default function TaskEditModal({
         okButtonProps={isEditing ? { disabled: Boolean(localPathConflict) } : undefined}
         okText="保存更改"
         cancelText="取消"
-        footer={isEditing ? undefined : createFooter}
+        {...(isEditing ? {} : { footer: createFooter })}
         bodyStyle={isEditing ? { paddingTop: 4 } : { padding: 0 }}
       >
         {isEditing ? (
@@ -1157,8 +1137,7 @@ export default function TaskEditModal({
           if (pickerMode === 'remote') {
             setRemotePath(picked);
           } else {
-            localPathEditedRef.current = true;
-            setLocalPath(picked);
+            handleLocalPathChange(picked);
           }
           setPickerMode(null);
         }}

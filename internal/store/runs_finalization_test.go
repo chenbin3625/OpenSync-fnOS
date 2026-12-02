@@ -2,6 +2,25 @@ package store
 
 import "testing"
 
+func TestRecoverInterruptedConflictCanBeClaimedAgain(t *testing.T) {
+	ctx := t.Context()
+	s, cipher := openTestStore(t)
+	_, task := seedRemoteAndTask(t, s, cipher, "remote-conflict", "task-conflict")
+	record := ConflictRecord{ID: "conflict", TaskID: task.ID, RelPath: "file.txt"}
+	if err := s.InsertConflict(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimConflict(ctx, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecoverInterruptedRuns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimConflict(ctx, record.ID); err != nil {
+		t.Fatalf("could not reclaim the interrupted conflict: %v", err)
+	}
+}
+
 func TestFinalizeSyncRunRollsBackAndIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	s, cipher := openTestStore(t)

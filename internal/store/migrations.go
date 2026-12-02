@@ -251,6 +251,16 @@ ALTER TABLE sync_tasks ADD COLUMN max_file_size_mb INTEGER NOT NULL DEFAULT 0;
 		sql:     `DROP INDEX IF EXISTS idx_sync_tasks_local_path;`,
 		fn:      migrateTaskLocalPathsUniqueByRemoteTx,
 	},
+	{
+		version: 6,
+		name:    "bind_sync_root_and_refresh_remote_scans",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN local_root_dev INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_tasks ADD COLUMN local_root_ino INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conflicts ADD COLUMN file_versions_json TEXT NOT NULL DEFAULT '{}';
+UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

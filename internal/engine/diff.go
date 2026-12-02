@@ -142,14 +142,13 @@ func ComputeDiff(
 		}
 		return false
 	}
-	for p, loc := range localMap {
-		if loc.Skipped || remoteMap[p].Skipped {
-			handled[p] = true
-		}
-	}
-	for p, rem := range remoteMap {
-		if rem.Skipped {
-			handled[p] = true
+	protectedDirs := make(map[string]bool)
+	for _, p := range allPaths {
+		if localMap[p].Skipped || remoteMap[p].Skipped {
+			deferredRoots[p] = true
+			for _, parent := range AncestorDirs(p) {
+				protectedDirs[parent] = true
+			}
 		}
 	}
 
@@ -173,6 +172,12 @@ func ComputeDiff(
 		if !hasLoc || !hasRem || loc.EntryType == rem.EntryType {
 			continue
 		}
+		keepBoth := opts.Mode == ModeBidirectional && opts.ConflictPolicy == ConflictKeepBothRenameLocal
+		if protectedDirs[p] || (opts.DeletePolicy == DeleteIgnore && !keepBoth) {
+			conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
+			deferredRoots[p] = true
+			continue
+		}
 		base, hasBase := baseMap[p]
 
 		// Determine whether one side changed type unilaterally while the other
@@ -182,9 +187,8 @@ func ComputeDiff(
 		remoteUntouched := hasBase && remoteStat[p] == sideUnchanged &&
 			(rem.EntryType != EntryDir || !hasActiveDescendants(p, allPaths, remoteStat))
 
-		// Respect DeleteIgnore when replacing a directory with a file would delete unchanged files.
-		canReplaceRemote := remoteUntouched && (rem.EntryType != EntryDir || opts.DeletePolicy != DeleteIgnore)
-		canReplaceLocal := localUntouched && (loc.EntryType != EntryDir || opts.DeletePolicy != DeleteIgnore)
+		canReplaceRemote := remoteUntouched && opts.DeletePolicy != DeleteIgnore
+		canReplaceLocal := localUntouched && opts.DeletePolicy != DeleteIgnore
 
 		replaceRemote := func() {
 			if rem.EntryType == EntryFile {
@@ -360,13 +364,15 @@ func ComputeDiff(
 						EntryType: EntryFile,
 						Size:      locDst.Size,
 					})
-					delFileActs = append(delFileActs, Action{
-						Phase:     PhaseDeleteFile,
-						Type:      ActionDeleteRemote,
-						RelPath:   dstR,
-						EntryType: EntryFile,
-						Size:      remDst.Size,
-					})
+					if opts.DeletePolicy != DeleteIgnore {
+						delFileActs = append(delFileActs, Action{
+							Phase:     PhaseDeleteFile,
+							Type:      ActionDeleteRemote,
+							RelPath:   dstR,
+							EntryType: EntryFile,
+							Size:      remDst.Size,
+						})
+					}
 				}
 				baseDeletes[src] = true
 				handled[src] = true
@@ -391,7 +397,9 @@ func ComputeDiff(
 						EntryType: EntryFile,
 						Size:      remDst.Size,
 					})
-					delFileActs = append(delFileActs, localFileDeleteAction(dstL, locDst.Size, opts.DeletePolicy))
+					if opts.DeletePolicy != DeleteIgnore {
+						delFileActs = append(delFileActs, localFileDeleteAction(dstL, locDst.Size, opts.DeletePolicy))
+					}
 				}
 				baseDeletes[src] = true
 				handled[src] = true
@@ -822,25 +830,6 @@ func sameFileBySizeAndModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps
 		return false
 	}
 	return mtimeEqual(loc.ModTimeNs, rem.ModTimeNs, caps.ModTimeWindowSec)
-}
-
-// sameFileBySizeWhenNoModTime is an initial create-vs-create convergence check
-// for one-way sync (upload_only / download_only) on non-encrypted backends that
-// neither expose listing content hashes (e.g. Quark/UC file/sort, WebDAV, S3
-// multipart) nor preserve client mtimes (SupportsSetModTime == false). Matching
-// path and byte size skips already-existing files cleanly into tree_baseline
-// instead of creating bulk false conflicts.
-func sameFileBySizeWhenNoModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps) bool {
-	if caps.CryptEnabled || caps.SupportsSetModTime {
-		return false
-	}
-	if loc.EntryType != EntryFile || rem.EntryType != EntryFile {
-		return false
-	}
-	if loc.Hash != "" || rem.Hash != "" {
-		return false
-	}
-	return loc.Size == rem.Size
 }
 
 func mtimeEqual(aNs, bNs, windowSec int64) bool {
@@ -1536,7 +1525,11 @@ func resolveCaseCollisions(
 			ctype = ConflictTypeModifyModify
 		}
 
-		switch opts.ConflictPolicy {
+		policy := opts.ConflictPolicy
+		if opts.DeletePolicy == DeleteIgnore && (policy == ConflictLocalWins || policy == ConflictRemoteWins) {
+			policy = ConflictSkip
+		}
+		switch policy {
 		case ConflictSkip:
 			*conflicts = append(*conflicts, makeConflict(pL, ctype, "skipped", "", loc, true, rem, hasRem))
 			handled[pL] = true
@@ -2085,7 +2078,7 @@ func applyUploadOnly(
 			return
 		}
 		if sameFileContent(loc, rem, opts.Caps) ||
-			(ls == sideCreated && rs == sideCreated && (sameFileBySizeAndModTime(loc, rem, opts.Caps) || sameFileBySizeWhenNoModTime(loc, rem, opts.Caps))) {
+			(ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
@@ -2231,7 +2224,7 @@ func applyDownloadOnly(
 			return
 		}
 		if sameFileContent(loc, rem, opts.Caps) ||
-			(ls == sideCreated && rs == sideCreated && (sameFileBySizeAndModTime(loc, rem, opts.Caps) || sameFileBySizeWhenNoModTime(loc, rem, opts.Caps))) {
+			(ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}

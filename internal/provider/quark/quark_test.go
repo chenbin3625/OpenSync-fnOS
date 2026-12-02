@@ -197,6 +197,26 @@ func (m *testQuarkServer) addFile(parentFID, name string, content []byte, update
 	return fid
 }
 
+func TestDeleteDoesNotUseCachedFIDAfterRemoteMove(t *testing.T) {
+	ctx := context.Background()
+	mock := newTestQuarkServer(t)
+	dst := mock.addDir("0", "other")
+	fid := mock.addFile("0", "report.txt", []byte("keep"), 0)
+	client := mock.newClient()
+	if _, err := client.List(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	mock.files[fid].ParentFID = dst
+	mock.mu.Unlock()
+	if err := client.Delete(ctx, "report.txt"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("deletion after remote move = %v, want ErrNotFound", err)
+	}
+	if _, err := client.Stat(ctx, "other/report.txt"); err != nil {
+		t.Fatalf("read moved file: %v", err)
+	}
+}
+
 func (m *testQuarkServer) newClient(opts ...func(*Config)) *Client {
 	cfg := Config{
 		BaseURL:          m.server.URL,

@@ -49,6 +49,9 @@ func (c *Client) ListDirByFID(ctx context.Context, parentFID int64) ([]Entry, er
 }
 
 func (c *Client) listDirByFIDWithPath(ctx context.Context, parentFID int64, dirRel string) ([]Entry, error) {
+	if provider.FreshMetadataRequired(ctx) {
+		return c.backend.ListDir(ctx, parentFID)
+	}
 	if cached, ok := c.cache.getDir(parentFID); ok {
 		return cached, nil
 	}
@@ -111,7 +114,7 @@ func (c *Client) StatEntry(ctx context.Context, relPath string) (Entry, error) {
 	curFID := c.rootFID
 	curRel := ""
 	for i, seg := range parts {
-		if child, found, ok := c.cache.getChild(curFID, seg); ok {
+		if child, found, ok := c.cache.getChild(curFID, seg); ok && !provider.FreshMetadataRequired(ctx) {
 			if !found {
 				return Entry{}, os.ErrNotExist
 			}

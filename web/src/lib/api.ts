@@ -502,7 +502,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateRemote: (id: string, payload: Partial<RemoteItem>) =>
+  updateRemote: (id: string, payload: Partial<RemoteItem> & { preserve_sync_history?: boolean }) =>
     request<RemoteItem>(`api/v1/remotes/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),

@@ -55,6 +55,9 @@ func NewRcloneBackend(
 	onClose func() error,
 ) *RcloneBackend {
 	caps := computeCapabilities(driver, rfs, cryptEnabled, rateLimitQPS)
+	if cryptEnabled {
+		delta = nil
+	}
 	return &RcloneBackend{
 		driver:             driver,
 		rfs:                rfs,
@@ -90,10 +93,9 @@ func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled bool, rateLi
 	}
 
 	if cryptEnabled {
-		// Under rclone crypt, remote objects hold ciphertext so plaintext hash comparison
-		// is impossible; preserve HasFileID, SupportsServerMove, and SupportsDelta from the
-		// underlying driver.
+		// Drive delta clients return the underlying ciphertext namespace.
 		caps.PreferredHash = HashNone
+		caps.SupportsDelta = false
 	}
 
 	if rateLimitQPS > 0 {
@@ -463,6 +465,10 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 		hashTarget = rawObj
 	}
 	hashAlgo, hashVal := extractObjectHash(ctx, hashTarget, b.driver)
+	var etag string
+	if tagged, ok := hashTarget.(interface{ ETag() string }); ok {
+		etag = tagged.ETag()
+	}
 
 	return RemoteEntry{
 		RemoteID: remoteID,
@@ -473,6 +479,7 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 		ModTime:  obj.ModTime(ctx),
 		HashAlgo: hashAlgo,
 		Hash:     hashVal,
+		ETag:     etag,
 	}
 }
 

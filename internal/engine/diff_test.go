@@ -1220,7 +1220,7 @@ func TestIdenticalFilesAutoSkip(t *testing.T) {
 		}
 	})
 
-	t.Run("create_create_hashless_no_setmtime_oneway_skips_same_size", func(t *testing.T) {
+	t.Run("create_create_hashless_oneway_needs_more_than_size", func(t *testing.T) {
 		loc := map[string]LocalEntry{
 			"MobileBackup/IMG_001.JPG": {
 				RelPath: "MobileBackup/IMG_001.JPG", EntryType: EntryFile,
@@ -1245,8 +1245,8 @@ func TestIdenticalFilesAutoSkip(t *testing.T) {
 				ModTimeWindowSec:   1,
 			}
 			res := ComputeDiff(nil, loc, remSameSize, opts)
-			if len(res.Actions) != 0 || len(res.Conflicts) != 0 || len(res.BaselineUpdates) != 1 {
-				t.Fatalf("mode=%s: expected hashless no-SetModTime same-size file to skip & converge, got actions=%+v conflicts=%+v updates=%+v",
+			if len(res.Actions) != 0 || len(res.Conflicts) != 1 || res.Conflicts[0].ResolutionApplied != "skipped" || len(res.BaselineUpdates) != 0 {
+				t.Fatalf("mode=%s: expected an unresolved conflict for same size alone, got actions=%+v conflicts=%+v updates=%+v",
 					mode, res.Actions, res.Conflicts, res.BaselineUpdates)
 			}
 

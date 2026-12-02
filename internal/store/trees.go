@@ -74,6 +74,8 @@ type TaskRuntimeState struct {
 	CursorUpdatedAt int64    `json:"cursor_updated_at"`
 	LocalScanGen    int64    `json:"local_scan_gen"`
 	RemoteScanGen   int64    `json:"remote_scan_gen"`
+	LocalRootDev    uint64   `json:"-"`
+	LocalRootIno    uint64   `json:"-"`
 }
 
 const (
@@ -410,7 +412,7 @@ func readRemote(ctx context.Context, db remoteQuerier, cipher *config.Cipher, id
 // UpdateRemote re-encrypts config & crypt_config, updates remote fields and updated_at.
 // Returns ErrNotFound if no matching remote exists.
 func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remote) error {
-	_, err := s.EditRemote(ctx, cipher, r.ID, func(current *Remote) error {
+	_, err := s.EditRemote(ctx, cipher, r.ID, false, func(current *Remote) error {
 		if current.Revision != r.Revision {
 			return ErrConflict
 		}
@@ -421,7 +423,7 @@ func (s *Store) UpdateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 }
 
 // EditRemote applies a partial update to the current connection inside the write transaction.
-func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string, edit func(*Remote) error) (Remote, error) {
+func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string, preserveSyncHistory bool, edit func(*Remote) error) (Remote, error) {
 	if cipher == nil {
 		return Remote{}, errors.New("cipher is required")
 	}
@@ -477,8 +479,12 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 		}
 	}
 
-	changed := previous.Driver != r.Driver || !maps.Equal(previous.Config, r.Config) || previous.CryptEnabled != r.CryptEnabled ||
+	settingsChanged := previous.Driver != r.Driver || previous.CryptEnabled != r.CryptEnabled ||
 		(r.CryptEnabled && !maps.Equal(previous.CryptConfig, r.CryptConfig))
+	changed := settingsChanged || !maps.Equal(previous.Config, r.Config)
+	if preserveSyncHistory && (settingsChanged || !sameRemoteTargetConfig(previous.Config, r.Config)) {
+		return Remote{}, errors.New("保留同步历史时只能更新同一账号的凭据")
+	}
 	now := time.Now().Unix()
 	_, err = tx.ExecContext(ctx, `
 		UPDATE remotes
@@ -508,19 +514,26 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	}
 	if changed {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0, local_scan_gen = 0, remote_scan_gen = 0,
+			UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0, remote_scan_gen = 0,
+				local_scan_gen = CASE WHEN ? THEN local_scan_gen ELSE 0 END,
 				status = CASE WHEN status = 'auth_expired' THEN 'idle' ELSE status END,
 				last_error = CASE WHEN status = 'auth_expired' THEN '' ELSE last_error END
-			WHERE remote_id = ?`, id); err != nil {
+			WHERE remote_id = ?`, boolToInt(preserveSyncHistory), id); err != nil {
 			return Remote{}, err
 		}
-		for _, table := range []string{"tree_local", "tree_remote", "tree_baseline"} {
+		tables := []string{"tree_remote"}
+		if !preserveSyncHistory {
+			tables = append(tables, "tree_local", "tree_baseline")
+		}
+		for _, table := range tables {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
 				return Remote{}, err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status = 'open' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
-			return Remote{}, err
+		if !preserveSyncHistory {
+			if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status = 'open' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
+				return Remote{}, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -529,6 +542,19 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	r.Revision = previous.Revision + int64(boolToInt(changed))
 	r.UpdatedAt = now
 	return r, nil
+}
+
+func sameRemoteTargetConfig(previous, next map[string]string) bool {
+	oldScope, newScope := maps.Clone(previous), maps.Clone(next)
+	for _, key := range []string{
+		"cookie", "token", "refresh_token", "access_token", "bearer_token", "session_token", "expires_at",
+		"pass", "password", "web_password", "client_secret", "access_key_id", "secret_access_key",
+		"key_pem", "key_file_pass", "direct_link_key",
+	} {
+		delete(oldScope, key)
+		delete(newScope, key)
+	}
+	return maps.Equal(oldScope, newScope)
 }
 
 // UpdateRemoteConfig applies a credential rotation only to the exact configuration that produced it.
@@ -660,13 +686,14 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	var rt TaskRuntimeState
 	var rulesRaw string
 	var watchFlag, enabledFlag int
+	var rootDev, rootIno int64
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
 		       enabled, status, last_error,
-		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen,
+		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, local_root_dev, local_root_ino,
 		       last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks WHERE id = ?;
 	`, id).Scan(
@@ -675,7 +702,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MaxFileSizeMB, &rt.Task.MassDeleteThreshold,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
-		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen,
+		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rootDev, &rootIno,
 		&rt.Task.LastSyncAt, &rt.Task.NextSyncAt, &rt.Task.CreatedAt, &rt.Task.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -686,6 +713,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	}
 	rt.Task.WatchEnabled = watchFlag == 1
 	rt.Task.Enabled = enabledFlag == 1
+	rt.LocalRootDev, rt.LocalRootIno = uint64(rootDev), uint64(rootIno)
 	if err := json.Unmarshal([]byte(rulesRaw), &rt.Task.IgnoreRules); err != nil {
 		return TaskRuntimeState{}, fmt.Errorf("decode task %s ignore rules: %w", id, err)
 	}
@@ -693,6 +721,22 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		rt.Task.IgnoreRules = []string{}
 	}
 	return rt, nil
+}
+
+// BindTaskLocalRoot records the first verified directory identity for a task.
+func (s *Store) BindTaskLocalRoot(ctx context.Context, id string, dev, ino uint64) error {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE sync_tasks SET local_root_dev = ?, local_root_ino = ?
+		WHERE id = ? AND (local_root_ino = 0 OR (local_root_dev = ? AND local_root_ino = ?))`,
+		int64(dev), int64(ino), id, int64(dev), int64(ino))
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrConflict
+	}
+	return err
 }
 
 // UpdateTaskStatus updates a task's status and last_error.

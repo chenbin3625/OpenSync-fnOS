@@ -81,14 +81,17 @@ type graphErrorBody struct {
 }
 
 type graphDriveItem struct {
-	ID                   string    `json:"id"`
-	Name                 string    `json:"name"`
-	Size                 int64     `json:"size"`
-	ETag                 string    `json:"eTag"`
-	CTag                 string    `json:"cTag"`
-	LastModifiedDateTime string    `json:"lastModifiedDateTime"`
-	Root                 *struct{} `json:"root,omitempty"`
-	Deleted              *struct {
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Size                 int64  `json:"size"`
+	ETag                 string `json:"eTag"`
+	CTag                 string `json:"cTag"`
+	LastModifiedDateTime string `json:"lastModifiedDateTime"`
+	FileSystemInfo       *struct {
+		LastModifiedDateTime string `json:"lastModifiedDateTime"`
+	} `json:"fileSystemInfo"`
+	Root    *struct{} `json:"root,omitempty"`
+	Deleted *struct {
 		State string `json:"state"`
 	} `json:"deleted,omitempty"`
 	Folder *struct {
@@ -215,7 +218,10 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		}
 
 		for _, item := range payload.Value {
-			ch, include := c.mapItem(item)
+			ch, include, reset := c.mapItem(item, cursor != "")
+			if reset {
+				return nil, "", true, nil
+			}
 			if include {
 				changes = append(changes, ch)
 			}
@@ -235,27 +241,39 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 	return nil, "", false, errors.New("onedrive delta pagination exceeded safety limit")
 }
 
-func (c *OneDriveDeltaClient) mapItem(item graphDriveItem) (DeltaChange, bool) {
+func (c *OneDriveDeltaClient) mapItem(item graphDriveItem, incremental bool) (DeltaChange, bool, bool) {
 	// Skip the drive root object itself.
-	if item.Root != nil {
-		return DeltaChange{}, false
+	if item.Root != nil || item.ID == "" {
+		return DeltaChange{}, false, item.Root == nil || item.Deleted != nil
 	}
 
 	deleted := item.Deleted != nil
 	relPath := parseOneDriveRelPath(item.ParentReference.Path, item.Name)
+	driveID := item.ParentReference.DriveID
+	if driveID == "" {
+		driveID = c.driveID
+	}
+	id := oneDriveSnapshotID(driveID, item.ID)
 
-	// Scope changes to RemoteRoot when configured.
-	if c.remoteRoot != "" {
-		if relPath == c.remoteRoot {
-			return DeltaChange{}, false
+	if c.remoteRoot != "" && relPath != "" {
+		rootParts := strings.Split(c.remoteRoot, "/")
+		parts := strings.Split(relPath, "/")
+		inScope := len(parts) >= len(rootParts)
+		for i := 0; inScope && i < len(rootParts); i++ {
+			inScope = strings.EqualFold(parts[i], rootParts[i])
 		}
-		prefix := c.remoteRoot + "/"
-		if strings.HasPrefix(relPath, prefix) {
-			relPath = strings.TrimPrefix(relPath, prefix)
-		} else if relPath != "" || !deleted {
-			// Outside task root prefix.
-			return DeltaChange{}, false
+		if !inScope {
+			// A known ID might have moved out of the task. Unknown IDs are ignored
+			// by the merger because the event carries no in-scope path.
+			return DeltaChange{RemoteID: id, Deleted: true}, incremental, false
 		}
+		if len(parts) == len(rootParts) {
+			return DeltaChange{}, false, incremental && (deleted || item.Folder == nil)
+		}
+		relPath = strings.Join(parts[len(rootParts):], "/")
+	}
+	if relPath == "" && !deleted && (item.Name == "" || item.ParentReference.ID == "") {
+		return DeltaChange{}, false, incremental
 	}
 
 	entryType := "file"
@@ -264,8 +282,12 @@ func (c *OneDriveDeltaClient) mapItem(item graphDriveItem) (DeltaChange, bool) {
 	}
 
 	var modTime time.Time
-	if item.LastModifiedDateTime != "" {
-		if t, err := time.Parse(time.RFC3339Nano, item.LastModifiedDateTime); err == nil {
+	modified := item.LastModifiedDateTime
+	if item.FileSystemInfo != nil && item.FileSystemInfo.LastModifiedDateTime != "" {
+		modified = item.FileSystemInfo.LastModifiedDateTime
+	}
+	if modified != "" {
+		if t, err := time.Parse(time.RFC3339Nano, modified); err == nil {
 			modTime = t.UTC()
 		}
 	}
@@ -288,8 +310,9 @@ func (c *OneDriveDeltaClient) mapItem(item graphDriveItem) (DeltaChange, bool) {
 	}
 
 	return DeltaChange{
-		RemoteID:  item.ID,
-		ParentID:  item.ParentReference.ID,
+		RemoteID:  id,
+		ParentID:  oneDriveSnapshotID(driveID, item.ParentReference.ID),
+		Name:      item.Name,
 		RelPath:   relPath,
 		EntryType: entryType,
 		Deleted:   deleted,
@@ -298,30 +321,32 @@ func (c *OneDriveDeltaClient) mapItem(item graphDriveItem) (DeltaChange, bool) {
 		HashAlgo:  hashAlgo,
 		Hash:      hashVal,
 		ETag:      etag,
-	}, true
+	}, true, false
+}
+
+func oneDriveSnapshotID(driveID, itemID string) string {
+	if driveID == "" || itemID == "" || strings.Contains(itemID, "#") {
+		return itemID
+	}
+	return driveID + "#" + itemID
 }
 
 // parseOneDriveRelPath turns Microsoft Graph's parentReference.path (e.g. "/drive/root:/Photos/2026"
 // or "/drives/abc/root:") plus item.Name into a normalized POSIX relative path.
 func parseOneDriveRelPath(parentRefPath, name string) string {
-	var parentRel string
-	if idx := strings.Index(strings.ToLower(parentRefPath), "root:"); idx >= 0 {
-		raw := parentRefPath[idx+len("root:"):]
-		if unescaped, err := url.PathUnescape(raw); err == nil {
-			raw = unescaped
-		}
-		parentRel = strings.TrimPrefix(raw, "/")
-	}
-	switch {
-	case parentRel == "" && name == "":
+	idx := strings.Index(strings.ToLower(parentRefPath), "root:")
+	if idx < 0 || name == "" {
 		return ""
-	case parentRel == "":
-		return name
-	case name == "":
-		return parentRel
-	default:
-		return parentRel + "/" + name
 	}
+	raw := parentRefPath[idx+len("root:"):]
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		raw = unescaped
+	}
+	parentRel := strings.TrimPrefix(raw, "/")
+	if parentRel == "" {
+		return name
+	}
+	return parentRel + "/" + name
 }
 
 // normalizeQuickXorHash decodes standard 20-byte base64 Graph quickXorHash values to

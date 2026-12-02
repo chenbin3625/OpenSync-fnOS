@@ -930,6 +930,53 @@ func TestWebDAVBackendPlainAndCrypt(t *testing.T) {
 
 // --- 3. OneDrive Delta Client Tests ---
 
+func TestOneDriveDeltaPreservesScopeAndIdentity(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"value":[
+			{"id":"moved","name":"moved.txt","parentReference":{"id":"other","path":"/drive/root:/Other"}},
+			{"id":"nested","name":"nested.txt","parentReference":{"id":"sub"}},
+			{"id":"inside","name":"inside.txt","parentReference":{"id":"root","path":"/drive/root:/PHOTOS"}},
+			{"id":"deleted","deleted":{"state":"deleted"}}
+		],"@odata.deltaLink":"next"}`)
+	}))
+	defer server.Close()
+	client := provider.NewOneDriveDeltaClient(provider.OneDriveDeltaConfig{
+		BaseURL: server.URL, DriveID: "drive", RemoteRoot: "/Photos", HTTPClient: server.Client(), AccessToken: "fixture",
+	})
+	changes, next, reset, err := client.DeltaList(ctx, "previous")
+	if err != nil || reset || next != "next" || len(changes) != 4 {
+		t.Fatalf("scoped delta = %+v, %q, %t, %v", changes, next, reset, err)
+	}
+	if !changes[0].Deleted || changes[0].RemoteID != "drive#moved" || changes[0].RelPath != "" {
+		t.Fatalf("moved-out item = %+v", changes[0])
+	}
+	if changes[1].RemoteID != "drive#nested" || changes[1].ParentID != "drive#sub" || changes[1].Name != "nested.txt" || changes[1].RelPath != "" {
+		t.Fatalf("pathless nested item = %+v", changes[1])
+	}
+	if changes[2].RelPath != "inside.txt" || changes[2].ParentID != "drive#root" || changes[2].Deleted {
+		t.Fatalf("case-insensitive scope item = %+v", changes[2])
+	}
+	if !changes[3].Deleted || changes[3].RemoteID != "drive#deleted" {
+		t.Fatalf("pathless deletion = %+v", changes[3])
+	}
+}
+
+func TestCryptBackendDoesNotExposeRawDelta(t *testing.T) {
+	for _, driver := range []provider.DriverType{provider.DriverOneDrive, provider.DriverGDrive} {
+		t.Run(string(driver), func(t *testing.T) {
+			raw := provider.NewOneDriveDeltaClient(provider.OneDriveDeltaConfig{})
+			backend := provider.NewRcloneBackend(driver, nil, true, "", false, 0, raw, nil)
+			if backend.Capabilities().SupportsDelta {
+				t.Fatal("crypt backend advertises raw provider delta")
+			}
+			if _, _, _, err := backend.DeltaList(t.Context(), "cursor"); !errors.Is(err, provider.ErrUnsupported) {
+				t.Fatalf("encrypted backend delta = %v, want ErrUnsupported", err)
+			}
+		})
+	}
+}
+
 func TestOneDriveDeltaClient(t *testing.T) {
 	ctx := context.Background()
 

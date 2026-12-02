@@ -138,6 +138,15 @@ func (s *mockStateStore) UpdateTaskCursor(_ context.Context, taskID, cursor stri
 	return nil
 }
 
+func (s *mockStateStore) BindTaskLocalRoot(_ context.Context, taskID string, dev, ino uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	task := s.tasks[taskID]
+	task.LocalRootDev, task.LocalRootIno = dev, ino
+	s.tasks[taskID] = task
+	return nil
+}
+
 func (s *mockStateStore) UpdateTaskSyncTimes(_ context.Context, taskID string, lastSyncAt, nextSyncAt int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1775,7 +1784,7 @@ func TestInitialSyncAutoSkipsIdenticalFiles(t *testing.T) {
 		}
 	})
 
-	t.Run("hashless_no_setmtime_oneway_auto_skips_existing_files", func(t *testing.T) {
+	t.Run("hashless_oneway_keeps_unverified_files_as_conflicts", func(t *testing.T) {
 		oldTime := time.Date(2021, 10, 5, 16, 17, 14, 0, time.UTC)
 		uploadTime := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 
@@ -1819,17 +1828,17 @@ func TestInitialSyncAutoSkipsIdenticalFiles(t *testing.T) {
 
 				runAndWait(t, sched, taskID)
 				run1 := store.lastRun()
-				if run1.Status != RunStatusSuccess || run1.UploadedCnt != 0 || run1.DownloadedCnt != 0 || run1.ConflictCnt != 0 {
-					t.Fatalf("expected existing same-size files skipped with 0 conflicts, got %+v", run1)
+				if run1.Status != RunStatusSuccess || run1.UploadedCnt != 0 || run1.DownloadedCnt != 0 || run1.ConflictCnt != 5 {
+					t.Fatalf("expected 5 unresolved conflicts and no transfer, got %+v", run1)
 				}
-				if sink.countType("conflict.new") != 0 {
-					t.Fatalf("expected 0 conflict.new events, got %d", sink.countType("conflict.new"))
+				if sink.countType("conflict.new") != 1 {
+					t.Fatalf("expected a coalesced conflict.new event, got %d", sink.countType("conflict.new"))
 				}
 				store.mu.Lock()
-				baseLen := len(store.baselines[taskID])
+				_, verified := store.baselines[taskID]["MobileBackup/2021/10/IMG_001.JPG"]
 				store.mu.Unlock()
-				if baseLen < 5 {
-					t.Fatalf("expected all 5 existing files converged into baseline, got %d", baseLen)
+				if verified {
+					t.Fatal("unverified file was added to the baseline")
 				}
 			})
 		}

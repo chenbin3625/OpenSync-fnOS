@@ -27,12 +27,25 @@ func ScanRemote(
 	allowMissingRoot bool,
 	maxFileSizeBytes ...int64,
 ) (entries map[string]RemoteEntry, nextCursor string, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, "", err
-	}
 	var maxBytes int64
 	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
 		maxBytes = maxFileSizeBytes[0]
+	}
+	entries, nextCursor, _, err = scanRemote(ctx, backend, ignore, existing, cursor, allowMissingRoot, maxBytes)
+	return entries, nextCursor, err
+}
+
+func scanRemote(
+	ctx context.Context,
+	backend provider.Backend,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	cursor string,
+	allowMissingRoot bool,
+	maxBytes int64,
+) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", false, err
 	}
 	caps := backend.Capabilities()
 
@@ -41,7 +54,7 @@ func ScanRemote(
 		changes, deltaNext, resetRequired, deltaErr := backend.DeltaList(ctx, cursor)
 		if deltaErr != nil {
 			if !errors.Is(deltaErr, provider.ErrCursorExpired) {
-				return nil, cursor, deltaErr
+				return nil, cursor, false, deltaErr
 			}
 			// Expired cursor triggers full BFS fallback below.
 			resetRequired = true
@@ -52,7 +65,7 @@ func ScanRemote(
 				if deltaNext == "" {
 					deltaNext = cursor
 				}
-				return merged, deltaNext, nil
+				return merged, deltaNext, false, nil
 			}
 		}
 	}
@@ -62,7 +75,7 @@ func ScanRemote(
 		_, initCursor, resetRequired, deltaErr := backend.DeltaList(ctx, "")
 		if deltaErr != nil {
 			if errors.Is(deltaErr, provider.ErrAuthExpired) {
-				return nil, "", deltaErr
+				return nil, "", false, deltaErr
 			}
 			// Non-auth cursor initialization failure degrades cleanly to BFS next run.
 		} else if !resetRequired {
@@ -70,11 +83,11 @@ func ScanRemote(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, existing, allowMissingRoot, maxBytes)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, maxBytes)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
-	return entries, nextCursor, nil
+	return entries, nextCursor, true, nil
 }
 
 func applyDeltaChanges(
@@ -302,16 +315,7 @@ func applyDeltaChanges(
 				}
 			}
 
-			if isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, etype == EntryDir)) ||
-				(etype != EntryDir && maxFileSizeBytes > 0 && ch.Size > maxFileSizeBytes) {
-				if etype == EntryFile && maxFileSizeBytes > 0 && ch.Size > maxFileSizeBytes {
-					if previous, ok := out[rel]; ok && previous.EntryType == EntryFile {
-						previous.Skipped = true
-						out[rel] = previous
-						applied[i] = true
-						continue
-					}
-				}
+			if isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, etype == EntryDir)) {
 				delete(out, rel)
 				if ch.RemoteID != "" {
 					delete(idToPath, ch.RemoteID)
@@ -348,6 +352,7 @@ func applyDeltaChanges(
 				HashAlgo:       normalizeHashAlgo(ch.HashAlgo),
 				Hash:           ch.Hash,
 				ETag:           ch.ETag,
+				Skipped:        etype == EntryFile && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
 			}
 			if ch.RemoteID != "" {
 				idToPath[ch.RemoteID] = rel
@@ -368,6 +373,7 @@ func applyDeltaChanges(
 		}
 		if ch.Deleted {
 			_, knownID := idToPath[ch.RemoteID]
+			knownID = knownID || rootParentIDs[ch.RemoteID]
 			if !knownID {
 				_, knownID = ignoredIDToPath[ch.RemoteID]
 			}
@@ -390,7 +396,6 @@ func scanRemoteFullBFS(
 	backend provider.Backend,
 	caps provider.Capabilities,
 	ignore *IgnoreMatcher,
-	existing map[string]RemoteEntry,
 	allowMissingRoot bool,
 	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, error) {
@@ -451,14 +456,6 @@ func scanRemoteFullBFS(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			if !it.IsDir && maxFileSizeBytes > 0 && it.Size > maxFileSizeBytes {
-				if previous, ok := existing[rel]; ok && previous.EntryType == EntryFile {
-					previous.Skipped = true
-					out[rel] = previous
-				}
-				continue
-			}
-
 			etype := EntryFile
 			sz := it.Size
 			if it.IsDir {
@@ -476,6 +473,7 @@ func scanRemoteFullBFS(
 				HashAlgo:       normalizeHashAlgo(it.HashAlgo),
 				Hash:           it.Hash,
 				ETag:           it.ETag,
+				Skipped:        !it.IsDir && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
 			}
 
 			if it.IsDir && !visited[rel] {

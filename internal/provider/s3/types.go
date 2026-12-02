@@ -153,17 +153,23 @@ type completeMultipartUploadResult struct {
 }
 
 type s3ResumeRecord struct {
-	Bucket    string `json:"bucket"`
-	Key       string `json:"key"`
-	UploadID  string `json:"uploadId"`
-	PartSize  int64  `json:"partSize"`
-	FileSize  int64  `json:"fileSize"`
-	HeadHash  string `json:"headHash"`
-	UpdatedAt int64  `json:"updatedAt"`
+	Bucket    string               `json:"bucket"`
+	Key       string               `json:"key"`
+	UploadID  string               `json:"uploadId"`
+	PartSize  int64                `json:"partSize"`
+	FileSize  int64                `json:"fileSize"`
+	HeadHash  string               `json:"headHash"`
+	UpdatedAt int64                `json:"updatedAt"`
+	Parts     map[int]s3ResumePart `json:"parts,omitempty"`
+}
+
+type s3ResumePart struct {
+	ETag   string `json:"etag"`
+	SHA256 string `json:"sha256"`
 }
 
 func cleanRemotePath(p string) string {
-	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	p = strings.ReplaceAll(p, "\\", "/")
 	if p == "" || p == "/" || p == "." {
 		return ""
 	}

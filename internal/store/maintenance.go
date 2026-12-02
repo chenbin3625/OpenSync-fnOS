@@ -155,6 +155,11 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return fmt.Errorf("update task %s: %w", t.ID, err)
 	}
 	rootChanged := oldLocalPath != t.LocalPath || oldRemotePath != t.RemotePath
+	if oldLocalPath != t.LocalPath {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET local_root_dev = 0, local_root_ino = 0 WHERE id = ?`, t.ID); err != nil {
+			return fmt.Errorf("clear local root binding for %s: %w", t.ID, err)
+		}
+	}
 	if rootChanged || oldIgnoreRules != string(rulesJSON) || oldMaxFileSizeMB != t.MaxFileSizeMB {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
 			return err

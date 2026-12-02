@@ -220,6 +220,8 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		RemoteID:            t.RemoteID,
 		RemoteRevision:      remoteRevision,
 		LocalPath:           t.LocalPath,
+		LocalRootDev:        rt.LocalRootDev,
+		LocalRootIno:        rt.LocalRootIno,
 		RemotePath:          t.RemotePath,
 		Mode:                engine.SyncMode(t.Mode),
 		ConflictPolicy:      engine.ConflictPolicy(t.ConflictPolicy),
@@ -248,6 +250,10 @@ func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, statu
 
 func (a *StoreEngineAdapter) UpdateTaskCursor(ctx context.Context, taskID, cursor string) error {
 	return a.store.UpdateTaskCursor(ctx, taskID, cursor)
+}
+
+func (a *StoreEngineAdapter) BindTaskLocalRoot(ctx context.Context, taskID string, dev, ino uint64) error {
+	return a.store.BindTaskLocalRoot(ctx, taskID, dev, ino)
 }
 
 func (a *StoreEngineAdapter) ResetTaskSyncState(ctx context.Context, taskID string) error {

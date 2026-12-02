@@ -1793,18 +1793,8 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 		resp, err = o.fs.srv.Call(ctx, &opts)
 		return o.fs.shouldRetry(ctx, resp, err)
 	})
-	if err != nil {
-		// Give the WebDAV server a chance to get its internal state in order after the
-		// error.  The error may have been local in which case we closed the connection.
-		// The server may still be dealing with it for a moment. A sleep isn't ideal but I
-		// haven't been able to think of a better method to find out if the server has
-		// finished - ncw
-		time.Sleep(1 * time.Second)
-		// Remove failed upload
-		_ = o.Remove(ctx)
-		return err
-	}
-	return nil
+	// The destination can still hold an existing revision after a failed PUT.
+	return err
 }
 
 // Remove an object

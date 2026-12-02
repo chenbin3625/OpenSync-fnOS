@@ -531,13 +531,26 @@ func (c *Client) copyObject(ctx context.Context, srcKey, dstKey string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return fmt.Errorf("s3: read CopyObject response: %w", err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return c.parseErrorResponse("CopyObject", resp, body)
 	}
 	// S3 CopyObject can report an embedded <Error> inside an HTTP 200 response.
 	if bytes.Contains(body, []byte("<Error>")) {
 		return c.parseErrorResponse("CopyObject", resp, body)
+	}
+	var result struct {
+		XMLName xml.Name `xml:"CopyObjectResult"`
+		ETag    string   `xml:"ETag"`
+	}
+	if err := xml.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("s3: decode CopyObject result: %w", err)
+	}
+	if strings.TrimSpace(result.ETag) == "" {
+		return errors.New("s3: CopyObject result did not confirm the destination")
 	}
 	return nil
 }

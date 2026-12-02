@@ -71,7 +71,7 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 		}
 
 		for _, obj := range page.Contents {
-			objKey := strings.TrimPrefix(obj.Key, "/")
+			objKey := obj.Key
 			// Skip empty keys and the exact directory placeholder marker itself (e.g. "dir/").
 			if objKey == "" || objKey == prefix {
 				continue
@@ -269,7 +269,10 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 		return errors.New("s3: cannot delete bucket root")
 	}
 
-	if err := c.deleteObject(ctx, clean); err == nil {
+	if _, err := c.headObject(ctx, clean); err == nil {
+		if err := c.deleteObject(ctx, clean); err != nil && !errors.Is(err, provider.ErrNotFound) {
+			return err
+		}
 		return nil
 	} else if !errors.Is(err, provider.ErrNotFound) {
 		return err
@@ -288,6 +291,33 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 		}
 	}
 	return nil
+}
+
+// DeleteIfUnchanged removes the observed key or the directory marker. Deleting
+// the marker alone protects children created after the emptiness check.
+func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expected provider.RemoteEntry) error {
+	clean := cleanRemotePath(remotePath)
+	if clean == "" {
+		return errors.New("s3: cannot delete bucket root")
+	}
+	current, err := c.Stat(ctx, clean)
+	if err != nil {
+		return err
+	}
+	if !provider.MatchesRemoteVersion(expected, current) {
+		return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, clean)
+	}
+	if !current.IsDir {
+		return c.deleteObject(ctx, clean)
+	}
+	children, err := c.List(ctx, clean)
+	if err != nil {
+		return err
+	}
+	if len(children) != 0 {
+		return fmt.Errorf("%w: directory %q is no longer empty", provider.ErrRemoteChanged, clean)
+	}
+	return c.deleteObject(ctx, clean+"/")
 }
 
 // Move implements provider.Backend via CopyObject + DeleteObject for files, or by

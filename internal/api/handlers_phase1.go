@@ -235,17 +235,18 @@ func (s *Server) openRemoteBackendWithProxyOptions(ctx context.Context, rem stor
 func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Name               *string           `json:"name"`
-		Config             map[string]string `json:"config"`
-		ProxyURL           *string           `json:"proxy_url"`
-		CryptEnabled       *bool             `json:"crypt_enabled"`
-		CryptConfig        map[string]string `json:"crypt_config"`
-		RateLimitQPS       *float64          `json:"rate_limit_qps"`
-		PollingIntervalSec *int              `json:"polling_interval_sec"`
-		BandwidthUpKBps    *int              `json:"bandwidth_up_kbps"`
-		BandwidthDownKBps  *int              `json:"bandwidth_down_kbps"`
-		ScheduleEnabled    *bool             `json:"schedule_enabled"`
-		ScheduleGrid       json.RawMessage   `json:"schedule_grid"`
+		Name                *string           `json:"name"`
+		Config              map[string]string `json:"config"`
+		ProxyURL            *string           `json:"proxy_url"`
+		CryptEnabled        *bool             `json:"crypt_enabled"`
+		CryptConfig         map[string]string `json:"crypt_config"`
+		PreserveSyncHistory bool              `json:"preserve_sync_history"`
+		RateLimitQPS        *float64          `json:"rate_limit_qps"`
+		PollingIntervalSec  *int              `json:"polling_interval_sec"`
+		BandwidthUpKBps     *int              `json:"bandwidth_up_kbps"`
+		BandwidthDownKBps   *int              `json:"bandwidth_down_kbps"`
+		ScheduleEnabled     *bool             `json:"schedule_enabled"`
+		ScheduleGrid        json.RawMessage   `json:"schedule_grid"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -379,7 +380,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	var saved store.Remote
 	update := func() error {
 		var err error
-		saved, err = s.store.EditRemote(r.Context(), s.cipher, id, edit)
+		saved, err = s.store.EditRemote(r.Context(), s.cipher, id, req.PreserveSyncHistory, edit)
 		return err
 	}
 	var err error
@@ -1914,7 +1915,10 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			code := http.StatusInternalServerError
 			errCode := "CONFLICT_FILES_FAILED"
-			if errors.Is(err, errInvalidConflictPath) {
+			if errors.Is(err, errConflictVersionChanged) || errors.Is(err, provider.ErrRemoteChanged) {
+				code = http.StatusConflict
+				errCode = "CONFLICT_FILES_CHANGED"
+			} else if errors.Is(err, errInvalidConflictPath) {
 				code = http.StatusBadRequest
 				errCode = "INVALID_CONFLICT_PATH"
 			} else if errors.Is(err, fnos.ErrPathNotAuthorized) {

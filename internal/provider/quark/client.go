@@ -516,6 +516,9 @@ func (c *Client) ListDir(ctx context.Context, dirFID string) ([]FileItem, error)
 	if dirFID == "" {
 		dirFID = c.rootFID
 	}
+	if provider.FreshMetadataRequired(ctx) {
+		return c.fetchDirPages(ctx, dirFID)
+	}
 	if cached, ok := c.dirCache.get(dirFID); ok {
 		return cached, nil
 	}
@@ -659,20 +662,21 @@ func (c *Client) ResolvePath(ctx context.Context, remotePath string) (string, er
 	if norm == "" {
 		return c.rootFID, nil
 	}
-	if fid, ok := c.fidCache.Get(norm); ok {
-		return fid, nil
-	}
-
 	segments := strings.Split(norm, "/")
 	// Walk backwards to find the deepest cached ancestor.
 	startIdx := 0
 	curFID := c.rootFID
-	for i := len(segments) - 1; i >= 1; i-- {
-		prefix := strings.Join(segments[:i], "/")
-		if fid, ok := c.fidCache.Get(prefix); ok {
-			curFID = fid
-			startIdx = i
-			break
+	if !provider.FreshMetadataRequired(ctx) {
+		if fid, ok := c.fidCache.Get(norm); ok {
+			return fid, nil
+		}
+		for i := len(segments) - 1; i >= 1; i-- {
+			prefix := strings.Join(segments[:i], "/")
+			if fid, ok := c.fidCache.Get(prefix); ok {
+				curFID = fid
+				startIdx = i
+				break
+			}
 		}
 	}
 
@@ -723,7 +727,7 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 }
 
 func (c *Client) statInDir(ctx context.Context, parentFID, parentPath, baseName string) (FileItem, error) {
-	if item, found, hit := c.dirCache.getChild(parentFID, baseName); hit {
+	if item, found, hit := c.dirCache.getChild(parentFID, baseName); hit && !provider.FreshMetadataRequired(ctx) {
 		if !found {
 			return FileItem{}, fmt.Errorf("%w: %s", provider.ErrNotFound, joinRelPath(parentPath, baseName))
 		}
@@ -1005,15 +1009,38 @@ func (c *Client) DeleteFIDs(ctx context.Context, fids []string) error {
 
 // Delete implements provider.Backend by resolving remotePath and deleting its FID.
 func (c *Client) Delete(ctx context.Context, remotePath string) error {
+	return c.deletePath(ctx, remotePath, nil)
+}
+
+func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expected provider.RemoteEntry) error {
+	return c.deletePath(ctx, remotePath, &expected)
+}
+
+func (c *Client) deletePath(ctx context.Context, remotePath string, expected *provider.RemoteEntry) error {
 	norm := normalizePath(remotePath)
 	if norm == "" {
 		return errors.New("cannot delete quark root directory")
 	}
-	fid, err := c.ResolvePath(ctx, norm)
+	ctx = provider.WithFreshMetadata(ctx)
+	entry, err := c.Stat(ctx, norm)
 	if err != nil {
 		return err
 	}
-	if err := c.DeleteFIDs(ctx, []string{fid}); err != nil {
+	if expected != nil {
+		if !provider.MatchesRemoteVersion(*expected, entry) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, norm)
+		}
+		if entry.IsDir {
+			children, err := c.ListDir(ctx, entry.RemoteID)
+			if err != nil {
+				return err
+			}
+			if len(children) != 0 {
+				return fmt.Errorf("%w: directory %q is no longer empty", provider.ErrRemoteChanged, norm)
+			}
+		}
+	}
+	if err := c.DeleteFIDs(ctx, []string{entry.RemoteID}); err != nil {
 		return err
 	}
 	c.fidCache.DeletePrefix(norm)

@@ -37,6 +37,7 @@ type watchedTask struct {
 	taskID     string
 	rootDir    string
 	evalRoot   string
+	rootInfo   os.FileInfo
 	ignore     *IgnoreMatcher
 	dirs       map[string]struct{}
 	timer      *time.Timer
@@ -243,6 +244,53 @@ func (w *LocalWatcher) WatchStats() (watched int, limit int) {
 	return len(w.dirRefCount), w.maxUserWatches
 }
 
+func (w *LocalWatcher) activeRootWatches() map[string]bool {
+	active := make(map[string]bool)
+	for _, dir := range w.fsw.WatchList() {
+		active[dir] = true
+	}
+	w.mu.Lock()
+	tasks := make([]*watchedTask, 0, len(w.tasks))
+	for _, task := range w.tasks {
+		if _, registered := task.dirs[task.rootDir]; registered {
+			tasks = append(tasks, task)
+		}
+	}
+	w.mu.Unlock()
+	roots := make(map[string]bool, len(tasks))
+	for _, task := range tasks {
+		current, err := os.Stat(task.rootDir)
+		if active[task.rootDir] && err == nil && os.SameFile(task.rootInfo, current) {
+			roots[task.taskID] = true
+			continue
+		}
+		w.mu.Lock()
+		if w.tasks[task.taskID] == task {
+			w.dropWatchesUnderLocked(task.rootDir)
+		}
+		w.mu.Unlock()
+	}
+	return roots
+}
+
+func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
+	prefix := root + string(filepath.Separator)
+	for _, task := range w.tasks {
+		for dir := range task.dirs {
+			if dir != root && !strings.HasPrefix(dir, prefix) {
+				continue
+			}
+			delete(task.dirs, dir)
+			if w.dirRefCount[dir] <= 1 {
+				delete(w.dirRefCount, dir)
+				_ = w.fsw.Remove(dir)
+			} else {
+				w.dirRefCount[dir]--
+			}
+		}
+	}
+}
+
 // AddTask registers a task root and recursively watches all non-ignored subdirectories
 // up to the configured inotify quota ratio.
 func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) error {
@@ -263,6 +311,7 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 		taskID:     taskID,
 		rootDir:    cleanRoot,
 		evalRoot:   evalRoot,
+		rootInfo:   info,
 		ignore:     ignore,
 		dirs:       make(map[string]struct{}),
 		dirtyPaths: make(map[string]struct{}),
@@ -494,6 +543,10 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		w.mu.Unlock()
 		return
 	}
+	lostWatch := w.dirRefCount[cleanPath] != 0 && (ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename))
+	if lostWatch {
+		w.dropWatchesUnderLocked(cleanPath)
+	}
 	for _, wt := range w.tasks {
 		rel, inside := relativeToTaskRoot(cleanPath, wt.rootDir, wt.evalRoot)
 		if !inside {
@@ -525,7 +578,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 
 		// Always watch newly created subdirectories even if suppressed for dirty trigger,
 		// so subsequent user writes inside engine-created folders are observed.
-		if isDir && ev.Has(fsnotify.Create) {
+		if isDir && (ev.Has(fsnotify.Create) || lostWatch) {
 			_ = w.watchSubtree(m.taskID, cleanPath)
 		}
 

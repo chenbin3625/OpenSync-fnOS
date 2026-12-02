@@ -244,13 +244,36 @@ func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteE
 // Delete implements provider.Backend by trashing remotePath and returning
 // provider.ErrNotFound when the entry does not exist.
 func (c *Client) Delete(ctx context.Context, remotePath string) error {
+	return c.deletePath(ctx, remotePath, nil)
+}
+
+func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expected provider.RemoteEntry) error {
+	return c.deletePath(ctx, remotePath, &expected)
+}
+
+func (c *Client) deletePath(ctx context.Context, remotePath string, expected *provider.RemoteEntry) error {
 	clean := cleanRelPath(remotePath)
 	if clean == "" {
 		return errors.New("cannot delete remote root directory")
 	}
+	ctx = provider.WithFreshMetadata(ctx)
 	entry, err := c.StatEntry(ctx, clean)
 	if err != nil {
 		return mapError(err)
+	}
+	if expected != nil {
+		if !provider.MatchesRemoteVersion(*expected, entryToRemoteEntry(entry, clean)) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, clean)
+		}
+		if entry.IsDir {
+			children, err := c.ListDirByFID(ctx, entry.FID)
+			if err != nil {
+				return mapError(err)
+			}
+			if len(children) != 0 {
+				return fmt.Errorf("%w: directory %q is no longer empty", provider.ErrRemoteChanged, clean)
+			}
+		}
 	}
 	if err := c.backend.Delete(ctx, entry); err != nil {
 		return mapError(err)

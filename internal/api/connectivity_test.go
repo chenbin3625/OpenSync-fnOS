@@ -80,6 +80,49 @@ func (b *remoteUpdateBody) Read(p []byte) (int, error) {
 	return b.Reader.Read(p)
 }
 
+func TestSameAccountCredentialRenewalKeepsBaseline(t *testing.T) {
+	srv, local := setupTestServer(t, true)
+	ctx := t.Context()
+	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{
+		ID: "renew", Name: "Quark", Driver: "quark", Status: "auth_expired",
+		Config: map[string]string{"cookie": "previous"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateTask(ctx, store.SyncTask{
+		ID: "backup", RemoteID: "renew", LocalPath: local, Mode: "bidirectional", Status: "auth_expired",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.BatchUpdateBaseline(ctx, "backup", []store.TreeBaselineRow{{RelPath: "retained.txt", EntryType: "file", Size: 4}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.UpdateTaskCursor(ctx, "backup", "old-cursor"); err != nil {
+		t.Fatal(err)
+	}
+	request := func(body string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/renew", strings.NewReader(body)))
+		return response
+	}
+	response := request(`{"preserve_sync_history":true,"config":{"cookie":"renewed"}}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("credential renewal: %d %s", response.Code, response.Body.String())
+	}
+	rows, err := srv.store.LoadBaseline(ctx, "backup")
+	if err != nil || len(rows) != 1 || rows["retained.txt"].Size != 4 {
+		t.Fatalf("baseline after renewal: %+v, %v", rows, err)
+	}
+	runtime, err := srv.store.GetTaskRuntime(ctx, "backup")
+	if err != nil || runtime.Task.Status != "idle" || runtime.RemoteCursor != "" {
+		t.Fatalf("runtime after renewal: %+v, %v", runtime, err)
+	}
+	response = request(`{"preserve_sync_history":true,"config":{"root_folder_id":"other"}}`)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("changed root with history preservation: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestRemoteSettingsPreserveConcurrentUpdates(t *testing.T) {
 	srv, _ := setupTestServer(t, true)
 	ctx := context.Background()

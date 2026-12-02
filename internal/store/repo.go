@@ -236,6 +236,7 @@ type ConflictRecord struct {
 	ConflictCopyPath  string `json:"conflict_copy_path"`
 	LocalMetaJSON     string `json:"local_meta_json"`
 	RemoteMetaJSON    string `json:"remote_meta_json"`
+	FileVersionsJSON  string `json:"-"`
 	Status            string `json:"status"`
 	CreatedAt         int64  `json:"created_at"`
 	ResolvedAt        int64  `json:"resolved_at"`

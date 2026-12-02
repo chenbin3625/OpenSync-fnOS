@@ -531,6 +531,9 @@ func (f *Factory) buildDeltaClient(
 	insecureSkipVerify bool,
 	remoteRoot string,
 ) (DeltaProvider, error) {
+	if spec.CryptEnabled {
+		return nil, nil
+	}
 	switch spec.Driver {
 	case DriverOneDrive:
 		httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
@@ -1096,6 +1099,10 @@ func (b *rootScopedBackend) Mkdir(ctx context.Context, remotePath string) (Remot
 
 func (b *rootScopedBackend) Delete(ctx context.Context, remotePath string) error {
 	return b.inner.Delete(ctx, b.prefix(remotePath))
+}
+
+func (b *rootScopedBackend) DeleteIfUnchanged(ctx context.Context, remotePath string, expected RemoteEntry) error {
+	return DeleteIfUnchanged(ctx, b.inner, b.prefix(remotePath), expected)
 }
 
 func (b *rootScopedBackend) Move(ctx context.Context, srcPath, dstPath string) error {

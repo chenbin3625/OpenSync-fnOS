@@ -1145,6 +1145,39 @@ type mockPreupload struct {
 	slices   map[int64][]byte
 }
 
+func TestDeleteDoesNotUseCachedEntryAfterRemoteMove(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockOpenAPIServer()
+	defer mock.close()
+	client, err := NewClient(Options{OpenAPIBaseURL: mock.url(), AccessToken: "fixture", TPSLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Mkdir(ctx, "other"); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := client.StatEntry(ctx, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	node := mock.upsertFileLocked(0, "report.txt", []byte("keep"))
+	mock.mu.Unlock()
+	client.cache.invalidateSubtree(0, "")
+	if _, err := client.List(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	node.ParentFID = dir.FID
+	mock.mu.Unlock()
+	if err := client.Delete(ctx, "report.txt"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("deletion after remote move = %v, want ErrNotFound", err)
+	}
+	if _, err := client.Stat(ctx, "other/report.txt"); err != nil {
+		t.Fatalf("read moved file: %v", err)
+	}
+}
+
 func TestOverwriteMoveHandlesPublishFailure(t *testing.T) {
 	for _, applied := range []bool{false, true} {
 		t.Run(fmt.Sprint(applied), func(t *testing.T) {

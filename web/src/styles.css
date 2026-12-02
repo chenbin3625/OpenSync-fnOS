@@ -869,8 +869,24 @@ h4.semi-typography.cs-kpi-value {
 .cs-mobile-sheet .cs-popover-body {
   width: 100%;
   max-width: 100%;
+  max-height: none;
   background-color: transparent;
-  padding: 12px 14px 16px;
+  overflow: visible;
+}
+
+.cs-mobile-sheet .cs-popover-head {
+  padding: 10px 14px 8px;
+  background-color: transparent;
+}
+
+.cs-mobile-sheet .cs-popover-scroll {
+  overflow: visible;
+  padding: 10px 14px 12px;
+}
+
+.cs-mobile-sheet .cs-popover-footer {
+  padding: 10px 14px 14px;
+  background-color: transparent;
 }
 
 .cs-mobile-card-item {
@@ -1106,6 +1122,12 @@ h4.semi-typography.cs-kpi-value {
   padding: 0 10px;
 }
 
+.cs-activity-trigger.is-open,
+.cs-activity-trigger.is-open.semi-button {
+  background-color: var(--semi-color-primary-light-default);
+  color: var(--semi-color-text-0);
+}
+
 .cs-activity-trigger.is-compact,
 .cs-activity-trigger.is-compact.semi-button {
   padding: 0 7px;
@@ -1175,22 +1197,88 @@ h4.semi-typography.cs-kpi-value {
   line-height: 1;
 }
 
+.cs-activity-popover-wrapper.semi-popover-wrapper {
+  border: 1px solid var(--semi-color-border);
+  border-radius: var(--fn-radius-md);
+  overflow: hidden;
+  padding: 0;
+}
+
 .cs-popover-body {
   width: 420px;
   max-width: calc(100vw - 24px);
-  padding: 12px 14px;
+  max-height: min(640px, calc(100vh - var(--cs-header-height) - 24px));
+  max-height: min(640px, calc(100dvh - var(--cs-header-height) - 24px));
   display: flex;
   flex-direction: column;
-  gap: 10px;
   background-color: var(--semi-color-bg-3);
   color: var(--semi-color-text-0);
+  overflow: hidden;
 }
 
 .cs-popover-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--semi-color-border);
+  background-color: var(--semi-color-bg-3);
+}
+
+.cs-popover-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.cs-popover-body .fn-speed-chart {
+  padding: 8px 10px 6px;
+  gap: 4px;
+}
+
+.cs-popover-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--fn-radius-md);
+  border: 1px solid var(--semi-color-border);
+  background-color: var(--semi-color-fill-0);
+}
+
+.cs-popover-kpi-item {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cs-popover-kpi-label {
+  font-size: var(--fn-font-xs);
+  line-height: 1.35;
+  color: var(--semi-color-text-2);
+}
+
+.cs-popover-kpi-value {
+  font-size: var(--fn-font-base);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--semi-color-text-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cs-popover-section {
+  min-width: 0;
 }
 
 .cs-popover-section-head {
@@ -1198,14 +1286,52 @@ h4.semi-typography.cs-kpi-value {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
+}
+
+.cs-popover-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--fn-radius-sm);
+  border: 1px dashed var(--semi-color-border);
+  background-color: var(--semi-color-fill-0);
+}
+
+.cs-popover-empty-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--semi-color-fill-1);
+  color: var(--semi-color-text-2);
+}
+
+.cs-popover-empty-icon.is-idle {
+  background-color: var(--semi-color-success-light-default);
+  color: var(--semi-color-success);
+}
+
+.cs-popover-empty-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 
 .cs-popover-footer {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--semi-color-border);
+  background-color: var(--semi-color-bg-3);
 }
 
 /* =========================================================

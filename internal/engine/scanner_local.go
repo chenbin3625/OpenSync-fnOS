@@ -148,16 +148,8 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 			entry.EntryType = EntryFile
 			entry.Size = info.Size()
 			if maxFileSizeBytes > 0 && entry.Size > maxFileSizeBytes {
-				if baseEntry, ok := baseline[relPath]; ok && baseEntry.EntryType == EntryFile {
-					entry.Size = baseEntry.Size
-					entry.ModTimeNs = baseEntry.LocalModTimeNs
-					entry.Dev = baseEntry.LocalDev
-					entry.Ino = baseEntry.LocalIno
-					entry.HashAlgo = baseEntry.LocalHashAlgo
-					entry.Hash = baseEntry.LocalHash
-					entry.Skipped = true
-					entries[relPath] = entry
-				}
+				entry.Skipped = true
+				entries[relPath] = entry
 				return nil
 			}
 
@@ -189,15 +181,22 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 	if walkErr != nil {
 		return nil, walkErr
 	}
+	if err := verifyOpenedLocalRoot(root); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func verifyOpenedLocalRoot(root *os.Root) error {
 	opened, err := root.Stat(".")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	current, err := os.Lstat(root.Name())
 	if err != nil || !os.SameFile(opened, current) {
-		return nil, fmt.Errorf("local root %q changed during scanning", root.Name())
+		return fmt.Errorf("local root %q changed during syncing", root.Name())
 	}
-	return entries, nil
+	return nil
 }
 
 func isReservedLocalName(base string) bool {

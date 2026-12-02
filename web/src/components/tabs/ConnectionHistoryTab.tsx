@@ -42,8 +42,10 @@ import {
   TRIGGER_TYPE_TEXT,
 } from '../../lib/cloudsync';
 import {
+  durationMsToSeconds,
   formatBytes,
   formatDuration,
+  formatDurationMs,
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
@@ -300,14 +302,14 @@ export default function ConnectionHistoryTab({
       notify.warning('当前没有可导出的日志记录');
       return;
     }
-    const headers = ['时间', '源目录', '动作', '文件路径', '大小(Bytes)', '耗时(ms)', '状态', '错误信息'];
+    const headers = ['时间', '源目录', '动作', '文件路径', '大小(Bytes)', '耗时(s)', '状态', '错误信息'];
     const rows = visibleLogs.map((item) => [
       formatTimestamp(item.created_at),
       taskPathMap.get(item.task_id) ?? item.task_id,
       ACTION_TYPE_TEXT[item.action_type] ?? item.action_type,
       item.rel_path,
       item.bytes,
-      item.duration_ms,
+      durationMsToSeconds(item.duration_ms),
       getStatusTagMeta(item.status).label,
       item.error_msg || '',
     ]);
@@ -494,7 +496,7 @@ export default function ConnectionHistoryTab({
       width: 132,
       render: (bytes: number, record) => (
         <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
-          {formatBytes(bytes)} · {record.duration_ms}ms
+          {formatBytes(bytes)} · {formatDurationMs(record.duration_ms)}
         </span>
       ),
     },
@@ -928,7 +930,7 @@ export default function ConnectionHistoryTab({
                                   {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
                                 </Text>
                                 <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                                  {formatBytes(record.bytes)} · {record.duration_ms}ms
+                                  {formatBytes(record.bytes)} · {formatDurationMs(record.duration_ms)}
                                 </Text>
                               </div>
                             </div>

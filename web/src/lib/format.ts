@@ -194,6 +194,33 @@ export function formatDuration(sec: number): string {
   return `${mins}m ${s}s`;
 }
 
+export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return '—';
+  }
+  if (ms === 0) {
+    return '0s';
+  }
+  const sec = ms / 1000;
+  if (sec < 0.01) {
+    return '<0.01s';
+  }
+  if (sec < 9.995) {
+    return `${sec.toFixed(2)}s`;
+  }
+  if (sec < 99.95) {
+    return `${sec.toFixed(1)}s`;
+  }
+  return `${Math.round(sec)}s`;
+}
+
+export function durationMsToSeconds(ms: number): number | '' {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return '';
+  }
+  return Number((ms / 1000).toFixed(3));
+}
+
 export function formatTimestamp(ts: number): string {
   if (!ts) {
     return '—';

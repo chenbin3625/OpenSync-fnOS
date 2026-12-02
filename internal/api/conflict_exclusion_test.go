@@ -30,6 +30,10 @@ type conflictFileBackend struct {
 
 func (b conflictFileBackend) Delete(ctx context.Context, _ string) error { return b.deleteFile(ctx) }
 
+func (conflictFileBackend) Stat(context.Context, string) (provider.RemoteEntry, error) {
+	return provider.RemoteEntry{RemoteID: "copy", Size: 4}, nil
+}
+
 func (b conflictFileBackend) Mkdir(context.Context, string) (provider.RemoteEntry, error) {
 	if b.onMkdir != nil {
 		b.onMkdir()
@@ -131,12 +135,17 @@ func TestConflictFileOperationBlocksTaskAndRemoteMutations(t *testing.T) {
 	defer cancel()
 	srv, _ := setupConflictExclusionTask(t, ctx, engine.StatusIdle)
 	for _, record := range []store.ConflictRecord{
-		{ID: "blocked", TaskID: "task", RelPath: "note.txt", ConflictCopyPath: "copy.txt", Status: "open"},
+		{ID: "blocked", TaskID: "task", RunID: "batch", RelPath: "note.txt", ConflictCopyPath: "copy.txt", ResolutionApplied: "keep_both_rename_local", Status: "open"},
 		{ID: "other", TaskID: "task", RelPath: "other.txt", Status: "open"},
 	} {
 		if err := srv.store.InsertConflict(ctx, record); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := srv.store.CommitFileBaselineAndLog(ctx, "task",
+		&store.TreeBaselineRow{RelPath: "copy.txt", EntryType: "file", RemoteID: "copy", RemoteSize: 4}, "",
+		store.TransferLog{RunID: "batch", ActionType: "upload", RelPath: "copy.txt", TargetPath: "note.txt"}); err != nil {
+		t.Fatal(err)
 	}
 	started, finish := make(chan struct{}), make(chan struct{})
 	factory := provider.NewFactory(nil, nil, nil)

@@ -51,8 +51,10 @@ import { copyText } from '../../lib/clipboard';
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
 import {
+  durationMsToSeconds,
   formatBytes,
   formatDuration,
+  formatDurationMs,
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
@@ -399,7 +401,7 @@ export default function GlobalHistoryModal({
       '动作',
       '相对路径',
       '大小(B)',
-      '耗时(ms)',
+      '耗时(s)',
       '状态',
       '错误信息',
     ];
@@ -414,7 +416,7 @@ export default function GlobalHistoryModal({
           ACTION_TYPE_TEXT[row.action_type] ?? row.action_type,
           row.rel_path,
           row.bytes,
-          row.duration_ms,
+          durationMsToSeconds(row.duration_ms),
           getStatusTagMeta(row.status).label,
           row.error_msg || '',
         ]
@@ -582,7 +584,7 @@ export default function GlobalHistoryModal({
         <div className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
           <div>{formatBytes(bytes)}</div>
           <div style={{ color: 'var(--semi-color-text-3)', fontSize: 'var(--fn-font-xs)' }}>
-            {record.duration_ms} ms
+            {formatDurationMs(record.duration_ms)}
           </div>
         </div>
       ),
@@ -1026,7 +1028,7 @@ export default function GlobalHistoryModal({
                                     {owner.remoteName} · {owner.taskPath}
                                   </Text>
                                   <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                                    {formatBytes(record.bytes)} · {record.duration_ms}ms
+                                    {formatBytes(record.bytes)} · {formatDurationMs(record.duration_ms)}
                                   </Text>
                                 </div>
                               </div>
