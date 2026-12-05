@@ -79,6 +79,36 @@ test("two-level storage cards, OpenList local discovery + SSRF block, OAuth help
       dialog.getByRole("button", { name: "OpenList / AList (WebDAV)", exact: true }),
     ).toBeVisible();
 
+    // Verify hot storage cards do not overflow their own borders or overlap siblings (#22)
+    const cardLayoutIssues = await dialog.locator(".native-hot-card").evaluateAll((cards) => {
+      const issues: string[] = [];
+      const rects = cards.map((card) => card.getBoundingClientRect());
+      for (let i = 0; i < cards.length; i++) {
+        const card = cards[i] as HTMLElement;
+        const rect = rects[i];
+        const label = card.getAttribute("aria-label") || `#${i}`;
+        if (card.scrollWidth > card.clientWidth + 1) {
+          issues.push(`${label}: scrollWidth ${card.scrollWidth} > clientWidth ${card.clientWidth}`);
+        }
+        for (const child of card.querySelectorAll(".native-hot-card-top, .native-hot-card-title, .semi-tag, .native-hot-card-desc")) {
+          const cRect = child.getBoundingClientRect();
+          if (cRect.right > rect.right + 1 || cRect.left < rect.left - 1) {
+            issues.push(`${label} child overflows card horizontally`);
+          }
+        }
+        for (let j = i + 1; j < rects.length; j++) {
+          const other = rects[j];
+          const overlapX = Math.min(rect.right, other.right) - Math.max(rect.left, other.left);
+          const overlapY = Math.min(rect.bottom, other.bottom) - Math.max(rect.top, other.top);
+          if (overlapX > 1 && overlapY > 1) {
+            issues.push(`card ${i} overlaps card ${j}`);
+          }
+        }
+      }
+      return issues;
+    });
+    expect(cardLayoutIssues).toEqual([]);
+
     // Collapsible 30+ full rclone protocols selector
     await expect(dialog.getByLabel("存储类型")).toBeHidden();
     await dialog
