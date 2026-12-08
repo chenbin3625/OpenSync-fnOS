@@ -66,48 +66,54 @@ jobs:
             COMMIT="${{ steps.meta.outputs.commit }}" \
             BUILD_TIME="${{ steps.meta.outputs.build_time }}"
 
-      - name: Install optional fnpack CLI if configured
+      - name: Install fnpack CLI
         env:
           FNPACK_CLI_URL: ${{ vars.FNPACK_CLI_URL }}
+          DEFAULT_FNPACK_CLI_URL: https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64
         run: |
-          if [ -n "${FNPACK_CLI_URL}" ]; then
-            echo "Downloading fnpack from FNPACK_CLI_URL..."
-            curl -fsSL "${FNPACK_CLI_URL}" -o /tmp/fnpack
-            chmod +x /tmp/fnpack
-            sudo mv /tmp/fnpack /usr/local/bin/fnpack
-          else
-            echo "FNPACK_CLI_URL not configured; release will include staged FPK tarballs and static binaries."
-          fi
+          FNPACK_URL="${FNPACK_CLI_URL:-${DEFAULT_FNPACK_CLI_URL}}"
+          echo "Downloading fnpack from ${FNPACK_URL}..."
+          curl -fsSL "${FNPACK_URL}" -o /tmp/fnpack
+          chmod +x /tmp/fnpack
+          sudo mv /tmp/fnpack /usr/local/bin/fnpack
+          fnpack --help >/dev/null
 
-      - name: Stage FPK directories (x86 & arm) and package release assets
+      - name: Build x86 & arm FPK packages
+        env:
+          FNPACK_BUILD_FLAGS: --nosign
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
           RELEASE_DIR="dist/release"
+          rm -rf "${RELEASE_DIR}"
           mkdir -p "${RELEASE_DIR}"
 
           ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/fn-cloudsync "${VERSION}" dist/fpk-x86
           ./scripts/stage-fpk.sh arm dist/bin/linux-arm64/fn-cloudsync "${VERSION}" dist/fpk-arm
 
-          # Copy standalone static binaries.
-          cp dist/bin/linux-amd64/fn-cloudsync "${RELEASE_DIR}/fn-cloudsync-${VERSION}-linux-amd64"
-          cp dist/bin/linux-arm64/fn-cloudsync "${RELEASE_DIR}/fn-cloudsync-${VERSION}-linux-arm64"
-
-          # Package staged fpk trees as tarballs for reproducible downstream fnpack builds.
-          tar -C dist -czf "${RELEASE_DIR}/fn-cloudsync-${VERSION}-fpk-x86.tar.gz" fpk-x86
-          tar -C dist -czf "${RELEASE_DIR}/fn-cloudsync-${VERSION}-fpk-arm.tar.gz" fpk-arm
-
-          # Collect built .fpk packages if fnpack ran during staging.
           for arch in x86 arm; do
             fpk_name="fn-cloudsync-${VERSION}-${arch}.fpk"
-            if [ -f "dist/${fpk_name}" ]; then
-              cp "dist/${fpk_name}" "${RELEASE_DIR}/${fpk_name}"
-            fi
+            test -s "dist/${fpk_name}"
+            cp "dist/${fpk_name}" "${RELEASE_DIR}/${fpk_name}"
           done
 
-          # Generate SHA256SUMS over all release artifacts.
-          (cd "${RELEASE_DIR}" && sha256sum * > SHA256SUMS)
+          (cd "${RELEASE_DIR}" && sha256sum *.fpk > SHA256SUMS)
           ls -la "${RELEASE_DIR}"
           cat "${RELEASE_DIR}/SHA256SUMS"
+
+      - name: Remove stale release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} does not exist yet; nothing to clean."
+            exit 0
+          fi
+          while IFS= read -r asset; do
+            [ -n "${asset}" ] || continue
+            echo "Deleting stale asset: ${asset}"
+            gh release delete-asset "${TAG}" "${asset}" --yes
+          done < <(gh release view "${TAG}" --json assets --jq '.assets[].name')
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
