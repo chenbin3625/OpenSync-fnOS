@@ -1132,7 +1132,11 @@ func (s *Scheduler) executeTaskRun(
 		maxFileSizeBytes = int64(spec.MaxFileSizeMB) * 1024 * 1024
 	}
 
-	// Scan local and remote trees concurrently.
+	// Scan local and remote trees concurrently. Cancel the peer scan as soon as
+	// either side fails so a fast local error (e.g. permission denied) does not
+	// leave a full remote BFS hammering the cloud API for minutes, and vice versa.
+	scanCtx, cancelScan := context.WithCancel(runCtx)
+	defer cancelScan()
 	var (
 		localSnap  map[string]LocalEntry
 		localErr   error
@@ -1145,12 +1149,18 @@ func (s *Scheduler) executeTaskRun(
 	scanWG.Add(2)
 	go func() {
 		defer scanWG.Done()
-		localSnap, localErr = scanLocalRoot(runCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+		localSnap, localErr = scanLocalRoot(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+		if localErr != nil {
+			cancelScan()
+		}
 	}()
 	go func() {
 		defer scanWG.Done()
 		allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-		remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
+		remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
+		if remoteErr != nil {
+			cancelScan()
+		}
 	}()
 	scanWG.Wait()
 
@@ -1162,7 +1172,7 @@ func (s *Scheduler) executeTaskRun(
 	if finishIfCanceled() {
 		return
 	}
-	if localErr != nil {
+	if localErr != nil && (!errors.Is(localErr, context.Canceled) || remoteErr == nil || errors.Is(remoteErr, context.Canceled)) {
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("local scan: %v", localErr))
 		return
 	}

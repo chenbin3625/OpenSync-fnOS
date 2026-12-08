@@ -230,7 +230,12 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
-	rfs, err := fs.NewFs(rcloneCtx, fsSpec)
+	var rfs fs.Fs
+	err = retryTransientWebDAVAuth(ctx, spec.Driver, func() error {
+		var openErr error
+		rfs, openErr = fs.NewFs(rcloneCtx, fsSpec)
+		return openErr
+	})
 	if err != nil {
 		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
 	}

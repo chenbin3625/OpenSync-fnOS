@@ -132,7 +132,12 @@ func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEn
 	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 
-	entries, err := b.rfs.List(rctx, rel)
+	var entries fs.DirEntries
+	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var listErr error
+		entries, listErr = b.rfs.List(rctx, rel)
+		return listErr
+	})
 	if err != nil {
 		return nil, ClassifyError(err)
 	}
@@ -159,7 +164,12 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 		}, nil
 	}
 
-	obj, err := b.rfs.NewObject(rctx, rel)
+	var obj fs.Object
+	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var objErr error
+		obj, objErr = b.rfs.NewObject(rctx, rel)
+		return objErr
+	})
 	if err == nil {
 		return b.objectToRemoteEntry(rctx, obj), nil
 	}
@@ -169,7 +179,12 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 
 	// Fallback: inspect parent directory listing for directory metadata.
 	parent, base := splitRemoteParentBase(rel)
-	entries, listErr := b.rfs.List(rctx, parent)
+	var entries fs.DirEntries
+	listErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var lerr error
+		entries, lerr = b.rfs.List(rctx, parent)
+		return lerr
+	})
 	if listErr != nil {
 		if errors.Is(listErr, fs.ErrorDirNotFound) || errors.Is(listErr, fs.ErrorObjectNotFound) {
 			return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
@@ -237,17 +252,26 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 	}
 
 	rctx := b.withConfig(ctx)
-	obj, err := b.rfs.NewObject(rctx, rel)
+	var obj fs.Object
+	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var objErr error
+		obj, objErr = b.rfs.NewObject(rctx, rel)
+		return objErr
+	})
 	if err != nil {
 		return nil, ClassifyError(err)
 	}
 
 	var rc io.ReadCloser
-	if offset > 0 {
-		rc, err = obj.Open(rctx, &fs.RangeOption{Start: offset, End: -1})
-	} else {
-		rc, err = obj.Open(rctx)
-	}
+	err = retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var openErr error
+		if offset > 0 {
+			rc, openErr = obj.Open(rctx, &fs.RangeOption{Start: offset, End: -1})
+		} else {
+			rc, openErr = obj.Open(rctx)
+		}
+		return openErr
+	})
 	if err != nil {
 		return nil, ClassifyError(err)
 	}
@@ -259,7 +283,9 @@ func (b *RcloneBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEnt
 	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 
-	if err := b.rfs.Mkdir(rctx, rel); err != nil {
+	if err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		return b.rfs.Mkdir(rctx, rel)
+	}); err != nil {
 		return RemoteEntry{}, ClassifyError(err)
 	}
 	if rel == "" {
@@ -286,15 +312,24 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 		return errors.New("cannot delete remote root directory")
 	}
 
-	obj, err := b.rfs.NewObject(rctx, rel)
+	var obj fs.Object
+	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var objErr error
+		obj, objErr = b.rfs.NewObject(rctx, rel)
+		return objErr
+	})
 	if err == nil {
-		return ClassifyError(obj.Remove(rctx))
+		return ClassifyError(retryTransientWebDAVAuth(ctx, b.driver, func() error {
+			return obj.Remove(rctx)
+		}))
 	}
 	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsDir) {
 		return ClassifyError(err)
 	}
 
-	rmErr := b.rfs.Rmdir(rctx, rel)
+	rmErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		return b.rfs.Rmdir(rctx, rel)
+	})
 	if rmErr != nil {
 		if errors.Is(rmErr, fs.ErrorDirNotFound) || errors.Is(rmErr, fs.ErrorObjectNotFound) {
 			return fmt.Errorf("%w: %s", ErrNotFound, rel)
@@ -319,12 +354,20 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	rctx := b.withConfig(ctx)
 	feats := b.rfs.Features()
 
-	obj, err := b.rfs.NewObject(rctx, srcRel)
+	var obj fs.Object
+	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		var objErr error
+		obj, objErr = b.rfs.NewObject(rctx, srcRel)
+		return objErr
+	})
 	if err == nil {
 		if feats == nil || feats.Move == nil {
 			return ErrUnsupported
 		}
-		if _, moveErr := feats.Move(rctx, obj, dstRel); moveErr != nil {
+		if moveErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+			_, merr := feats.Move(rctx, obj, dstRel)
+			return merr
+		}); moveErr != nil {
 			if errors.Is(moveErr, fs.ErrorCantMove) {
 				return ErrUnsupported
 			}
@@ -351,7 +394,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	if feats == nil || feats.DirMove == nil {
 		return ErrUnsupported
 	}
-	if dmErr := feats.DirMove(rctx, b.rfs, srcRel, dstRel); dmErr != nil {
+	if dmErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		return feats.DirMove(rctx, b.rfs, srcRel, dstRel)
+	}); dmErr != nil {
 		if errors.Is(dmErr, fs.ErrorCantDirMove) {
 			return ErrUnsupported
 		}
@@ -548,6 +593,40 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 		}
 	}
 	return HashNone, ""
+}
+
+// webdavTransientAuthBackoffs defines the retry delays for WebDAV HTTP 401
+// responses. Some WebDAV gateways (such as 123pan) return transient 401
+// Unauthorized errors under burst traffic even when static Basic Auth
+// credentials remain valid; retrying briefly avoids falsely marking the entire
+// remote auth_expired on a single gateway hiccup.
+var webdavTransientAuthBackoffs = []time.Duration{
+	500 * time.Millisecond,
+	1500 * time.Millisecond,
+}
+
+func retryTransientWebDAVAuth(ctx context.Context, driver DriverType, fn func() error) error {
+	err := fn()
+	if err == nil || driver != DriverWebDAV || !errors.Is(ClassifyError(err), ErrAuthExpired) {
+		return err
+	}
+	for _, delay := range webdavTransientAuthBackoffs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		err = fn()
+		if err == nil || !errors.Is(ClassifyError(err), ErrAuthExpired) {
+			return err
+		}
+	}
+	return err
 }
 
 // ClassifyError maps rclone, OAuth2, and HTTP status errors into provider sentinel errors

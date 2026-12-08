@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Avatar,
   Badge,
   Button,
   Card,
@@ -19,11 +18,8 @@ import {
   Typography,
 } from '@douyinfe/semi-ui';
 import {
-  IconAlertTriangle,
   IconChevronDown,
   IconClose,
-  IconCloud,
-  IconDownload,
   IconHistory,
   IconKey,
   IconLock,
@@ -135,7 +131,7 @@ function summarizeRemoteHealth(
 
 export default function App() {
   const queryClient = useQueryClient();
-  const { isMobile, isCompact } = useViewport();
+  const { isMobile } = useViewport();
 
   const [darkMode, setDarkMode] = useState<boolean>(
     () => document.body.getAttribute('theme-mode') === 'dark',
@@ -858,74 +854,109 @@ export default function App() {
 
       {/* Bottom-Left Compact Connection Utility Footer */}
       <div className="cs-sidebar-footer">
-        <Dropdown
-          trigger="click"
-          position="topLeft"
-          render={
-            <Dropdown.Menu>
-              <Dropdown.Item
-                icon={<IconPause />}
-                disabled={remotes.length === 0 || bulkActionLoading}
-                onClick={() => {
-                  if (inDrawer) setMobileDrawerOpen(false);
-                  void handlePauseAllRemotes();
-                }}
-              >
-                暂停全部连接
-              </Dropdown.Item>
-              <Dropdown.Item
-                icon={<IconPlay />}
-                disabled={remotes.length === 0 || bulkActionLoading}
-                onClick={() => {
-                  if (inDrawer) setMobileDrawerOpen(false);
-                  void handleResumeAllRemotes();
-                }}
-              >
-                恢复全部连接
-              </Dropdown.Item>
-              <Dropdown.Divider />
-              <Dropdown.Item
-                icon={<IconKey />}
-                disabled={!selectedRemote}
-                onClick={() => {
-                  if (inDrawer) setMobileDrawerOpen(false);
-                  if (selectedRemote) setReauthRemote(selectedRemote);
-                }}
-              >
-                更新凭据 / 重新认证
-              </Dropdown.Item>
-              {selectedRemote?.crypt_enabled && (
+        <Space spacing={6} align="center" style={{ minWidth: 0 }}>
+          <Dropdown
+            trigger="click"
+            position="topLeft"
+            render={
+              <Dropdown.Menu>
                 <Dropdown.Item
-                  icon={<IconLock />}
+                  icon={<IconPause />}
+                  disabled={remotes.length === 0 || bulkActionLoading}
                   onClick={() => {
                     if (inDrawer) setMobileDrawerOpen(false);
-                    if (selectedRemote) setCryptGuideRemote(selectedRemote);
+                    void handlePauseAllRemotes();
                   }}
                 >
-                  查看 rclone 解密指南
+                  暂停全部连接
                 </Dropdown.Item>
-              )}
-            </Dropdown.Menu>
-          }
-        >
-          <span>
-            <Tooltip content="批量管理与凭据维护" position="top">
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                icon={<IconChevronDown />}
-                iconPosition="right"
-                loading={bulkActionLoading}
-                aria-label="管理连接"
-              >
-                管理
-              </Button>
-            </Tooltip>
-          </span>
-        </Dropdown>
+                <Dropdown.Item
+                  icon={<IconPlay />}
+                  disabled={remotes.length === 0 || bulkActionLoading}
+                  onClick={() => {
+                    if (inDrawer) setMobileDrawerOpen(false);
+                    void handleResumeAllRemotes();
+                  }}
+                >
+                  恢复全部连接
+                </Dropdown.Item>
+                <Dropdown.Divider />
+                <Dropdown.Item
+                  icon={<IconKey />}
+                  disabled={!selectedRemote}
+                  onClick={() => {
+                    if (inDrawer) setMobileDrawerOpen(false);
+                    if (selectedRemote) setReauthRemote(selectedRemote);
+                  }}
+                >
+                  更新凭据 / 重新认证
+                </Dropdown.Item>
+                {selectedRemote?.crypt_enabled && (
+                  <Dropdown.Item
+                    icon={<IconLock />}
+                    onClick={() => {
+                      if (inDrawer) setMobileDrawerOpen(false);
+                      if (selectedRemote) setCryptGuideRemote(selectedRemote);
+                    }}
+                  >
+                    查看 rclone 解密指南
+                  </Dropdown.Item>
+                )}
+              </Dropdown.Menu>
+            }
+          >
+            <span>
+              <Tooltip content="批量管理与凭据维护" position="top">
+                <Button
+                  size="small"
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<IconChevronDown />}
+                  iconPosition="right"
+                  loading={bulkActionLoading}
+                  aria-label="管理连接"
+                >
+                  管理
+                </Button>
+              </Tooltip>
+            </span>
+          </Dropdown>
 
-        <Space spacing={2}>
+          <Tooltip
+            content={
+              hasVisibleUpdate && updateInfo?.latest_version
+                ? `发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`
+                : '查看版本与更新'
+            }
+            position="top"
+          >
+            <button
+              type="button"
+              className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
+              onClick={() => {
+                if (inDrawer) setMobileDrawerOpen(false);
+                setUpdateModalOpen(true);
+              }}
+              aria-label={`当前版本 v${sysInfo?.version ?? '0.10.0'}，查看版本与更新`}
+            >
+              <span>v{sysInfo?.version ?? '0.10.0'}</span>
+              {hasVisibleUpdate && <Badge dot type="primary" />}
+            </button>
+          </Tooltip>
+        </Space>
+
+        <Space spacing={2} style={{ flexShrink: 0 }}>
+          <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="top">
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={darkMode ? <IconSun /> : <IconMoon />}
+              onClick={toggleTheme}
+              aria-label="切换主题"
+            />
+          </Tooltip>
+
           <Tooltip content="全局历史记录与同步冲突" position="top">
             <Button
               size="small"
@@ -960,114 +991,6 @@ export default function App() {
 
   return (
     <Layout className="cs-shell">
-      {/* Top Global Header Bar */}
-      <Layout.Header className="cs-header">
-        <Space spacing={isMobile ? 6 : 10} align="center" style={{ minWidth: 0 }}>
-          {isMobile && !remotesLoading && remotes.length > 0 && (
-            <span className="cs-mobile-menu-trigger">
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                icon={<IconMenu />}
-                onClick={() => setMobileDrawerOpen(true)}
-                aria-label="打开云端连接列表"
-              />
-              {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
-            </span>
-          )}
-          <Avatar
-            shape="square"
-            size="extra-small"
-            style={{
-              width: isCompact ? 26 : 28,
-              height: isCompact ? 26 : 28,
-              borderRadius: 6,
-              border: '1px solid var(--semi-color-border)',
-              backgroundColor: 'var(--semi-color-fill-0)',
-              color: 'var(--semi-color-primary)',
-              flexShrink: 0,
-            }}
-          >
-            <IconCloud size="default" />
-          </Avatar>
-          <Space spacing={8} align="baseline" style={{ minWidth: 0 }}>
-            <Text
-              strong
-              className="cs-section-title"
-              ellipsis={{ showTooltip: false }}
-              style={{ letterSpacing: '-0.01em' }}
-            >
-              Cloud Sync
-            </Text>
-            {!isCompact && (
-              <Tooltip content="查看版本与更新" position="bottom">
-                <Text
-                  size="small"
-                  type="tertiary"
-                  className="cs-mono"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setUpdateModalOpen(true)}
-                >
-                  v{sysInfo?.version ?? '0.9.0'}
-                </Text>
-              </Tooltip>
-            )}
-          </Space>
-        </Space>
-
-        <Space spacing={isCompact ? 4 : 6} align="center" style={{ flexShrink: 0 }}>
-          {hasVisibleUpdate && updateInfo?.latest_version && (
-            <Tooltip content={`发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`} position="bottom">
-              <Button
-                size="small"
-                theme="light"
-                type="primary"
-                icon={<IconDownload />}
-                onClick={() => setUpdateModalOpen(true)}
-                aria-label={`发现新版本 v${updateInfo.latest_version}`}
-              >
-                {isCompact ? '更新' : `新版本 v${updateInfo.latest_version}`}
-              </Button>
-            </Tooltip>
-          )}
-
-          <ActivityPopover
-            stats={stats}
-            speedHistory={speedHistory}
-            activeTransfers={transferSnapshot.transfers}
-            remotes={remotes}
-            tasks={tasks}
-            conflictCount={totalOpenConflicts}
-            onOpenGlobalHistory={openGlobalHistory}
-          />
-
-          {totalOpenConflicts > 0 && (
-            <Button
-              size="small"
-              theme="light"
-              type="warning"
-              icon={<IconAlertTriangle />}
-              onClick={() => openGlobalHistory('conflicts')}
-              aria-label={`查看 ${totalOpenConflicts} 项同步冲突`}
-            >
-              {isCompact ? totalOpenConflicts : `冲突 (${totalOpenConflicts})`}
-            </Button>
-          )}
-
-          <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="bottomRight">
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={darkMode ? <IconSun /> : <IconMoon />}
-              onClick={toggleTheme}
-              aria-label="切换主题"
-            />
-          </Tooltip>
-        </Space>
-      </Layout.Header>
-
       {/* Main Workspace Area */}
       {remotesLoading ? (
         <AppShellSkeleton />
@@ -1087,9 +1010,39 @@ export default function App() {
             </Card>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <Text size="small" type="tertiary">
-                本地 NAS 共享目录与网络代理可在全局设置中预先配置
-              </Text>
+              <Space spacing={8} align="center" wrap>
+                <Tooltip
+                  content={
+                    hasVisibleUpdate && updateInfo?.latest_version
+                      ? `发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`
+                      : '查看版本与更新'
+                  }
+                  position="top"
+                >
+                  <button
+                    type="button"
+                    className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
+                    onClick={() => setUpdateModalOpen(true)}
+                    aria-label={`当前版本 v${sysInfo?.version ?? '0.10.0'}，查看版本与更新`}
+                  >
+                    <span>v{sysInfo?.version ?? '0.10.0'}</span>
+                    {hasVisibleUpdate && <Badge dot type="primary" />}
+                  </button>
+                </Tooltip>
+                <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="top">
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type="tertiary"
+                    icon={darkMode ? <IconSun /> : <IconMoon />}
+                    onClick={toggleTheme}
+                    aria-label="切换主题"
+                  />
+                </Tooltip>
+                <Text size="small" type="tertiary">
+                  本地 NAS 共享目录与网络代理可在全局设置中预先配置
+                </Text>
+              </Space>
               <Space spacing={8} wrap>
                 <Button
                   size="small"
@@ -1151,6 +1104,28 @@ export default function App() {
                   keepDOM={false}
                   tabBarExtraContent={
                     <div className="cs-tab-bar-actions">
+                      {isMobile && (
+                        <span className="cs-mobile-menu-trigger">
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconMenu />}
+                            onClick={() => setMobileDrawerOpen(true)}
+                            aria-label="打开云端连接列表"
+                          />
+                          {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
+                        </span>
+                      )}
+                      <ActivityPopover
+                        stats={stats}
+                        speedHistory={speedHistory}
+                        activeTransfers={transferSnapshot.transfers}
+                        remotes={remotes}
+                        tasks={tasks}
+                        conflictCount={totalOpenConflicts}
+                        onOpenGlobalHistory={openGlobalHistory}
+                      />
                       <Button
                         size="small"
                         theme="solid"

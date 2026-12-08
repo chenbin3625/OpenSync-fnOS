@@ -1,6 +1,5 @@
 :root {
   --cs-sidebar-width: 264px;
-  --cs-header-height: 48px;
 
   /* Unified Global Typography System (2 Font Families, 5 Disciplined Sizes) */
   --fn-font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
@@ -444,18 +443,6 @@ h4.semi-typography.cs-kpi-value {
   padding-top: env(safe-area-inset-top, 0px);
 }
 
-.cs-header {
-  height: var(--cs-header-height);
-  padding: 0 16px;
-  background-color: var(--semi-color-bg-1);
-  border-bottom: 1px solid var(--semi-color-border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
 .cs-body {
   flex: 1;
   min-height: 0;
@@ -482,6 +469,7 @@ h4.semi-typography.cs-kpi-value {
 }
 
 .cs-sidebar-head {
+  min-height: 45px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--semi-color-border);
   display: flex;
@@ -591,6 +579,32 @@ h4.semi-typography.cs-kpi-value {
   justify-content: space-between;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.cs-sidebar-version {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: var(--fn-radius-sm);
+  background: transparent;
+  color: var(--semi-color-text-2);
+  font-size: var(--fn-font-xs);
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.cs-sidebar-version:hover {
+  background-color: var(--semi-color-fill-0);
+  color: var(--semi-color-text-0);
+}
+
+.cs-sidebar-version.has-update {
+  color: var(--semi-color-primary);
+  font-weight: 500;
 }
 
 /* Right Connection Detail Pane (Semi Layout.Content) */
@@ -1207,8 +1221,8 @@ h4.semi-typography.cs-kpi-value {
 .cs-popover-body {
   width: 420px;
   max-width: calc(100vw - 24px);
-  max-height: min(640px, calc(100vh - var(--cs-header-height) - 24px));
-  max-height: min(640px, calc(100dvh - var(--cs-header-height) - 24px));
+  max-height: min(640px, calc(100vh - 72px));
+  max-height: min(640px, calc(100dvh - 72px));
   display: flex;
   flex-direction: column;
   background-color: var(--semi-color-bg-3);
@@ -1451,14 +1465,19 @@ h4.semi-typography.cs-kpi-value {
   max-width: calc(100vw - 16px);
 }
 
+@media (max-width: 1120px) {
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
+    flex-wrap: wrap;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-bar-extra {
+    padding: 6px 0 6px 8px;
+  }
+}
+
 @media (max-width: 900px) {
   :root {
     --cs-sidebar-width: 224px;
-    --cs-header-height: 46px;
-  }
-
-  .cs-header {
-    padding: 0 12px;
   }
 
   .cs-conn-header {
@@ -1500,15 +1519,6 @@ h4.semi-typography.cs-kpi-value {
 }
 
 @media (max-width: 767px) {
-  :root {
-    --cs-header-height: 48px;
-  }
-
-  .cs-header {
-    padding: 0 10px;
-    gap: 8px;
-  }
-
   .cs-sidebar {
     display: none !important;
   }
@@ -1565,11 +1575,16 @@ h4.semi-typography.cs-kpi-value {
 
   .cs-tab-bar-actions {
     width: 100%;
-    gap: 8px;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
-  .cs-tab-bar-actions > .semi-button {
-    flex: 1;
+  .cs-tab-bar-actions > .semi-button:not(.cs-activity-trigger) {
+    flex: 1 1 auto;
+  }
+
+  .cs-tab-bar-actions > .cs-activity-trigger {
+    flex: 0 0 auto;
   }
 
   .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
