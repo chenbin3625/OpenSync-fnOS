@@ -139,6 +139,33 @@ export interface AppSettings {
   log_retention_days: number;
   trash_retention_days: number;
   enable_beta_bidi_sync: boolean;
+  auto_check_updates?: boolean;
+}
+
+export interface ReleaseAsset {
+  name: string;
+  size: number;
+  download_url: string;
+  content_type?: string;
+  recommended?: boolean;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version?: string;
+  tag_name?: string;
+  release_name?: string;
+  release_notes?: string;
+  release_url?: string;
+  published_at?: string;
+  has_update: boolean;
+  checked_at?: number;
+  os: string;
+  arch: string;
+  repo: string;
+  recommended_asset?: ReleaseAsset;
+  assets?: ReleaseAsset[];
+  error?: string;
 }
 
 export interface ProxyTargetResult {
@@ -726,4 +753,8 @@ export const api = {
       method: 'POST',
     }),
   diagnosticsDownloadUrl: () => apiUrl('api/v1/system/diagnostics'),
+  checkUpdate: (force = false) =>
+    request<UpdateCheckResult>(`api/v1/system/update${force ? '?force=true' : ''}`),
+  updateAssetDownloadUrl: (assetName: string) =>
+    apiUrl(`api/v1/system/update/download?asset=${encodeURIComponent(assetName)}`),
 };

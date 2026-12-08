@@ -161,6 +161,7 @@ func main() {
 	defer scheduler.Stop()
 
 	apiServer.StartMaintenanceLoop(ctx)
+	apiServer.StartUpdateCheckLoop(ctx)
 
 	httpServer := &http.Server{
 		Handler:           apiServer.Handler(),

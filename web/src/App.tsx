@@ -8,6 +8,7 @@ import {
   Dropdown,
   Layout,
   List,
+  Notification,
   Popconfirm,
   SideSheet,
   Space,
@@ -22,6 +23,7 @@ import {
   IconChevronDown,
   IconClose,
   IconCloud,
+  IconDownload,
   IconHistory,
   IconKey,
   IconLock,
@@ -61,6 +63,7 @@ import GlobalHistoryModal from './components/modals/GlobalHistoryModal';
 import GlobalSettingsModal from './components/modals/GlobalSettingsModal';
 import ReauthRemoteModal from './components/modals/ReauthRemoteModal';
 import TaskEditModal from './components/modals/TaskEditModal';
+import UpdateModal from './components/modals/UpdateModal';
 import ConnectionHistoryTab from './components/tabs/ConnectionHistoryTab';
 import ConnectionSettingsTab from './components/tabs/ConnectionSettingsTab';
 import OverviewTab from './components/tabs/OverviewTab';
@@ -73,6 +76,7 @@ const { Text } = Typography;
 
 const THEME_STORAGE_KEY = 'fn-cloudsync-theme';
 const SELECTED_REMOTE_KEY = 'fn-cloudsync-selected-remote';
+const DISMISSED_UPDATE_KEY = 'fn-cloudsync-dismissed-update';
 
 type ConnectionTabKey = 'overview' | 'tasks' | 'schedule' | 'settings' | 'history';
 type GlobalHistoryTabKey = 'logs' | 'conflicts' | 'runs';
@@ -158,6 +162,16 @@ export default function App() {
   const [globalHistoryTab, setGlobalHistoryTab] = useState<GlobalHistoryTabKey>('logs');
   const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
   const [inspectingConflict, setInspectingConflict] = useState<ConflictItem | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [dismissedVersion, setDismissedVersion] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(DISMISSED_UPDATE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const notifiedUpdateVersionRef = useRef<string>('');
 
   // Busy states for quick connection operations
   const [unlinking, setUnlinking] = useState(false);
@@ -215,6 +229,92 @@ export default function App() {
     queryFn: () => api.listConflicts({ status: 'open' }),
     refetchInterval: 15_000,
   });
+
+  const { data: updateInfo } = useQuery({
+    queryKey: ['system-update'],
+    queryFn: () => api.checkUpdate(false),
+    staleTime: 30 * 60 * 1000,
+    refetchInterval: 60 * 60 * 1000,
+    retry: false,
+  });
+
+  const handleDismissVersion = useCallback((version: string) => {
+    setDismissedVersion(version);
+    try {
+      window.localStorage.setItem(DISMISSED_UPDATE_KEY, version);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleManualCheckUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkUpdate(true);
+      queryClient.setQueryData(['system-update'], res);
+      if (res.error) {
+        notify.warning(res.error);
+      } else if (res.has_update && res.latest_version) {
+        notify.success(`发现新版本 v${res.latest_version}`);
+      } else {
+        notify.info(`当前 v${res.current_version} 已是最新版本`);
+      }
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '检查更新失败');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [queryClient]);
+
+  const isUpdateDismissed = Boolean(
+    updateInfo?.latest_version && dismissedVersion === updateInfo.latest_version,
+  );
+  const hasVisibleUpdate = Boolean(updateInfo?.has_update && !isUpdateDismissed);
+
+  useEffect(() => {
+    if (!updateInfo?.has_update || !updateInfo.latest_version) return;
+    const latest = updateInfo.latest_version;
+    if (dismissedVersion === latest || notifiedUpdateVersionRef.current === latest) {
+      return;
+    }
+    notifiedUpdateVersionRef.current = latest;
+    const noticeId = Notification.info({
+      title: `发现新版本 v${latest}`,
+      content: (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <Text size="small" type="secondary">
+            当前版本 v{updateInfo.current_version}，点击下方查看更新日志并下载安装包。
+          </Text>
+          <Space spacing={8}>
+            <Button
+              size="small"
+              theme="solid"
+              type="primary"
+              onClick={() => {
+                Notification.close(noticeId);
+                setUpdateModalOpen(true);
+              }}
+            >
+              查看更新
+            </Button>
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              onClick={() => {
+                handleDismissVersion(latest);
+                Notification.close(noticeId);
+              }}
+            >
+              忽略此版本
+            </Button>
+          </Space>
+        </div>
+      ),
+      duration: 8,
+      position: 'topRight',
+    });
+  }, [updateInfo, dismissedVersion, handleDismissVersion]);
 
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['remotes'] });
@@ -901,14 +1001,37 @@ export default function App() {
               Cloud Sync
             </Text>
             {!isCompact && (
-              <Text size="small" type="tertiary" className="cs-mono">
-                v{sysInfo?.version ?? '0.8.1'}
-              </Text>
+              <Tooltip content="查看版本与更新" position="bottom">
+                <Text
+                  size="small"
+                  type="tertiary"
+                  className="cs-mono"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setUpdateModalOpen(true)}
+                >
+                  v{sysInfo?.version ?? '0.9.0'}
+                </Text>
+              </Tooltip>
             )}
           </Space>
         </Space>
 
         <Space spacing={isCompact ? 4 : 6} align="center" style={{ flexShrink: 0 }}>
+          {hasVisibleUpdate && updateInfo?.latest_version && (
+            <Tooltip content={`发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`} position="bottom">
+              <Button
+                size="small"
+                theme="light"
+                type="primary"
+                icon={<IconDownload />}
+                onClick={() => setUpdateModalOpen(true)}
+                aria-label={`发现新版本 v${updateInfo.latest_version}`}
+              >
+                {isCompact ? '更新' : `新版本 v${updateInfo.latest_version}`}
+              </Button>
+            </Tooltip>
+          )}
+
           <ActivityPopover
             stats={stats}
             speedHistory={speedHistory}
@@ -1242,11 +1365,26 @@ export default function App() {
       <GlobalSettingsModal
         visible={globalSettingsOpen}
         onCancel={() => setGlobalSettingsOpen(false)}
+        onOpenUpdateModal={() => {
+          setGlobalSettingsOpen(false);
+          setUpdateModalOpen(true);
+        }}
         onSaved={() => {
           setGlobalSettingsOpen(false);
           void queryClient.invalidateQueries({ queryKey: ['app-settings'] });
+          void queryClient.invalidateQueries({ queryKey: ['system-update'] });
           refreshAll();
         }}
+      />
+
+      <UpdateModal
+        visible={updateModalOpen}
+        updateInfo={updateInfo}
+        checking={checkingUpdate}
+        isDismissed={isUpdateDismissed}
+        onCancel={() => setUpdateModalOpen(false)}
+        onRecheck={() => void handleManualCheckUpdate()}
+        onDismissVersion={handleDismissVersion}
       />
 
       <ConflictDiffModal

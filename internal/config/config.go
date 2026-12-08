@@ -4,9 +4,10 @@ import "time"
 
 // Build metadata injected via -ldflags.
 var (
-	Version   = "0.1.0-dev"
-	Commit    = "local"
-	BuildTime = "unknown"
+	Version    = "0.1.0-dev"
+	Commit     = "local"
+	BuildTime  = "unknown"
+	GitHubRepo = "chenbin3625/OpenSync-fnOS"
 )
 
 // Options holds runtime server configuration.
@@ -38,6 +39,7 @@ type AppSettings struct {
 	LogRetentionDays   int                `json:"log_retention_days"`
 	TrashRetentionDays int                `json:"trash_retention_days"`
 	EnableBetaBidiSync bool               `json:"enable_beta_bidi_sync"`
+	AutoCheckUpdates   bool               `json:"auto_check_updates"`
 }
 
 // EffectiveBandwidthLimits returns the active upload/download KB/s caps at now.
@@ -78,5 +80,6 @@ func DefaultAppSettings() AppSettings {
 		LogRetentionDays:   30,
 		TrashRetentionDays: 14,
 		EnableBetaBidiSync: true,
+		AutoCheckUpdates:   true,
 	}
 }

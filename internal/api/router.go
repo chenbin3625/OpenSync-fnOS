@@ -39,6 +39,7 @@ type Server struct {
 	factory       *provider.Factory
 	scheduler     *engine.Scheduler
 	oauthSessions *oauthSessionStore
+	updateChecker *UpdateChecker
 
 	// Optional test hooks for injecting mock upstream URLs without exposing SSRF parameters.
 	quarkVerifyConfigHook   func(*quark.Config)
@@ -46,6 +47,9 @@ type Server struct {
 	pan123VerifyOptionsHook func(*pan123.Options)
 	sftpHostKeyFn           func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook     func(*s3.Options)
+	updateAPIBaseURL        string
+	updateVersionOverride   string
+	updateArchOverride      string
 }
 
 // NewServer constructs an HTTP API server.
@@ -59,6 +63,7 @@ func NewServer(devMode bool, gatewayPrefix string, st *store.Store, cipher *conf
 		fnosMgr:       fnosMgr,
 		wsHub:         NewWSHub(),
 		oauthSessions: newOAuthSessionStore(),
+		updateChecker: newUpdateChecker(),
 	}
 }
 
@@ -104,6 +109,8 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/v1/system/settings", s.handleGetSettings)
 	protected.HandleFunc("PUT /api/v1/system/settings", s.handlePutSettings)
 	protected.HandleFunc("POST /api/v1/system/proxy/test", s.handleProxyTest)
+	protected.HandleFunc("GET /api/v1/system/update", s.handleCheckUpdate)
+	protected.HandleFunc("GET /api/v1/system/update/download", s.handleDownloadUpdateAsset)
 
 	// Remotes CRUD, connectivity testing, remote browsing & OAuth/Cookie verification
 	protected.HandleFunc("GET /api/v1/remotes", s.handleListRemotes)
@@ -229,7 +236,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
-	var settings config.AppSettings
+	settings := config.DefaultAppSettings()
 	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return

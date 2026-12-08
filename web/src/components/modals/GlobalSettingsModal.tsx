@@ -69,6 +69,7 @@ export interface GlobalSettingsModalProps {
   visible: boolean;
   onCancel: () => void;
   onSaved: () => void;
+  onOpenUpdateModal?: () => void;
 }
 
 const DEFAULT_SCHEDULE: BandwidthSchedule = {
@@ -87,6 +88,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   log_retention_days: 30,
   trash_retention_days: 14,
   enable_beta_bidi_sync: true,
+  auto_check_updates: true,
 };
 
 const HOUR_OPTIONS = Array.from({ length: 24 }, (_, hour) => ({
@@ -117,6 +119,7 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     log_retention_days: raw.log_retention_days ?? 30,
     trash_retention_days: raw.trash_retention_days ?? 14,
     enable_beta_bidi_sync: true,
+    auto_check_updates: raw.auto_check_updates ?? true,
   };
 }
 
@@ -124,6 +127,7 @@ export default function GlobalSettingsModal({
   visible,
   onCancel,
   onSaved,
+  onOpenUpdateModal,
 }: GlobalSettingsModalProps) {
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
@@ -137,6 +141,34 @@ export default function GlobalSettingsModal({
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [authorizingRoot, setAuthorizingRoot] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const { data: updateInfo } = useQuery({
+    queryKey: ['system-update'],
+    queryFn: () => api.checkUpdate(false),
+    enabled: visible,
+    staleTime: 30 * 60 * 1000,
+    retry: false,
+  });
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkUpdate(true);
+      queryClient.setQueryData(['system-update'], res);
+      if (res.error) {
+        notify.warning(res.error);
+      } else if (res.has_update && res.latest_version) {
+        notify.success(`发现新版本 v${res.latest_version}`);
+      } else {
+        notify.info(`当前 v${res.current_version} 已是最新版本`);
+      }
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '检查更新失败');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const { data: savedSettings, isLoading: settingsLoading } = useQuery({
     queryKey: ['settings'],
@@ -1033,6 +1065,74 @@ export default function GlobalSettingsModal({
                 {/* Maintenance Actions (Semi List) */}
                 <Card bodyStyle={{ padding: 0 }}>
                   <List size="small" split>
+                    <List.Item
+                      className="cs-list-item-responsive"
+                      style={{ padding: '10px 14px' }}
+                      main={
+                        <div style={{ minWidth: 0 }}>
+                          <Space spacing={8} wrap align="center">
+                            <Text strong>
+                              版本更新检测（GitHub Releases）
+                            </Text>
+                            {updateInfo?.has_update && updateInfo.latest_version ? (
+                              <Tag size="small" color="green" type="light">
+                                新版本 v{updateInfo.latest_version}
+                              </Tag>
+                            ) : updateInfo?.latest_version && !updateInfo.error ? (
+                              <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle size="small" />}>
+                                已是最新
+                              </Tag>
+                            ) : null}
+                          </Space>
+                          <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
+                            {updateInfo?.error
+                              ? `上次检测失败：${updateInfo.error}`
+                              : updateInfo?.has_update && updateInfo.latest_version
+                                ? `检测到新版本 v${updateInfo.latest_version}，可查看更新日志并下载适配当前架构的安装包。`
+                                : '自动定期检测 GitHub 最新版本并在有更新时提醒，下载时自动复用已配置的全局代理。'}
+                          </Text>
+                          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <Switch
+                              size="small"
+                              checked={form.auto_check_updates ?? true}
+                              onChange={(checked) =>
+                                setForm((prev) => ({ ...prev, auto_check_updates: checked }))
+                              }
+                              aria-label="自动检测 GitHub 新版本"
+                            />
+                            <Text size="small" type="secondary">
+                              自动检测新版本
+                            </Text>
+                          </div>
+                        </div>
+                      }
+                      extra={
+                        <Space spacing={6}>
+                          {updateInfo?.has_update && onOpenUpdateModal && (
+                            <Button
+                              size="small"
+                              theme="solid"
+                              type="primary"
+                              icon={<IconDownload />}
+                              onClick={onOpenUpdateModal}
+                            >
+                              查看更新
+                            </Button>
+                          )}
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconRefresh />}
+                            loading={checkingUpdate}
+                            onClick={() => void handleCheckUpdate()}
+                          >
+                            检查更新
+                          </Button>
+                        </Space>
+                      }
+                    />
+
                     <List.Item
                       className="cs-list-item-responsive"
                       style={{ padding: '10px 14px' }}
