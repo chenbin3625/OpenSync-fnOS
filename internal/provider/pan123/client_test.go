@@ -1115,6 +1115,94 @@ func TestWeb_FailClosedPaginationRejectsAllInconsistencies(t *testing.T) {
 	}
 }
 
+func TestWeb_ListAcceptsEmptyNextBeforeFinalPage(t *testing.T) {
+	cases := []struct {
+		name      string
+		pages     map[string]map[string]any
+		wantCount int
+		wantPages []string
+	}{
+		{
+			name: "empty_next_with_more_pages",
+			pages: map[string]map[string]any{
+				"1": {
+					"Next": "", "Total": 3,
+					"InfoList": []map[string]any{
+						{"FileId": 1, "FileName": "a.txt", "Size": 1, "Type": 0},
+						{"FileId": 2, "FileName": "b.txt", "Size": 1, "Type": 0},
+					},
+				},
+				"2": {
+					"Next": "-1", "Total": 3,
+					"InfoList": []map[string]any{
+						{"FileId": 3, "FileName": "c.txt", "Size": 1, "Type": 0},
+					},
+				},
+			},
+			wantCount: 3,
+			wantPages: []string{"1", "2"},
+		},
+		{
+			name: "empty_next_with_complete_total",
+			pages: map[string]map[string]any{
+				"1": {
+					"Next": "", "Total": 2,
+					"InfoList": []map[string]any{
+						{"FileId": 10, "FileName": "x.txt", "Size": 1, "Type": 0},
+						{"FileId": 11, "FileName": "y.txt", "Size": 1, "Type": 0},
+					},
+				},
+			},
+			wantCount: 2,
+			wantPages: []string{"1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pages []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("Page")
+				pages = append(pages, page)
+				data, ok := tc.pages[page]
+				if !ok {
+					t.Errorf("unexpected page %q", page)
+					data = map[string]any{"Next": "-1", "Total": 0, "InfoList": []map[string]any{}}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+			}))
+			defer srv.Close()
+
+			c, err := NewClient(Options{
+				Protocol:    ProtocolWeb,
+				AccessToken: "tok",
+				WebAPIURL:   srv.URL,
+				TPSLimit:    1000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			entries, err := c.List(context.Background(), "")
+			if err != nil {
+				t.Fatalf("expected successful listing, got %v", err)
+			}
+			if len(entries) != tc.wantCount {
+				t.Fatalf("expected %d entries, got %d", tc.wantCount, len(entries))
+			}
+			if len(pages) != len(tc.wantPages) {
+				t.Fatalf("expected pages %v, got %v", tc.wantPages, pages)
+			}
+			for i := range tc.wantPages {
+				if pages[i] != tc.wantPages[i] {
+					t.Fatalf("expected pages %v, got %v", tc.wantPages, pages)
+				}
+			}
+		})
+	}
+}
+
 // --- Stateful in-memory mock OpenAPI server for comprehensive provider.Backend compliance ---
 
 type mockNode struct {

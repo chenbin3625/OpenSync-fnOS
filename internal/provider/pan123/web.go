@@ -545,7 +545,7 @@ func (b *webBackend) About(ctx context.Context) (Quota, AccountInfo, error) {
 }
 
 // ListDir implements strict fail-closed pagination:
-// Total drift, premature empty pages, duplicate IDs, or missing Next markers
+// Total drift, premature empty pages, duplicate IDs, or a stalled cursor
 // retry up to 3 full scans and fail closed instead of returning truncated data.
 func (b *webBackend) ListDir(ctx context.Context, parentID int64) ([]Entry, error) {
 	var lastErr error
@@ -639,7 +639,18 @@ func (b *webBackend) listDirOnce(ctx context.Context, parentID int64) ([]Entry, 
 			}
 			return entries, nil
 		}
-		if data.Next == "" || data.Next == previousNext {
+		if data.Next == "" {
+			// The web API omits Next on intermediate pages when it paginates
+			// by Page (observed for directories larger than one server page);
+			// only the final page emits "-1". A complete Total is safe to end;
+			// otherwise advance the page while records are still missing.
+			if int64(len(seenIDs)) == lockedTotal {
+				return entries, nil
+			}
+			page++
+			continue
+		}
+		if data.Next == previousNext {
 			return nil, fmt.Errorf("%w: 游标 Next=%q 异常", ErrInconsistentListing, data.Next)
 		}
 		previousNext = data.Next
