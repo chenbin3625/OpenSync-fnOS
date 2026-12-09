@@ -3829,9 +3829,9 @@ export default function CreateConnectionWizard({
   const [localPath, setLocalPath] = useState('');
   const localPathEditedRef = useRef(false);
   const [remotePath, setRemotePath] = useState('/');
-  const [syncMode, setSyncMode] = useState<SyncModeKey>('bidirectional');
-  const [deletePolicy, setDeletePolicy] = useState('trash_local');
-  const [conflictPolicy, setConflictPolicy] = useState('keep_both_rename_local');
+  const [syncMode, setSyncMode] = useState<SyncModeKey>('upload_only');
+  const [deletePolicy, setDeletePolicy] = useState('propagate');
+  const [conflictPolicy, setConflictPolicy] = useState('local_wins');
 
   // Step 2 encryption (rclone crypt)
   const [cryptEnabled, setCryptEnabled] = useState(false);
@@ -3934,9 +3934,9 @@ export default function CreateConnectionWizard({
     localPathEditedRef.current = false;
     setLocalPath('');
     setRemotePath('/');
-    setSyncMode('bidirectional');
-    setDeletePolicy('trash_local');
-    setConflictPolicy('keep_both_rename_local');
+    setSyncMode('upload_only');
+    setDeletePolicy('propagate');
+    setConflictPolicy('local_wins');
 
     setCryptEnabled(false);
     setCryptPassword('');
@@ -4490,9 +4490,7 @@ export default function CreateConnectionWizard({
                   direction="horizontal"
                   value={syncMode}
                   onChange={(e) => {
-                    const next = e.target.value as SyncModeKey;
-                    setSyncMode(next);
-                    setDeletePolicy(next === 'upload_only' ? 'ignore_delete' : 'trash_local');
+                    setSyncMode(e.target.value as SyncModeKey);
                   }}
                   className="cs-grid-3"
                 >
@@ -4515,7 +4513,7 @@ export default function CreateConnectionWizard({
                   <label style={LABEL_STYLE}>删除策略</label>
                   <Select
                     value={deletePolicy}
-                    onChange={(v) => setDeletePolicy(String(v ?? 'trash_local'))}
+                    onChange={(v) => setDeletePolicy(String(v ?? 'propagate'))}
                     style={{ width: '100%' }}
                     optionList={[
                       { value: 'trash_local', label: '移入本地回收站 (.opensync_trash)（推荐）' },
@@ -4528,7 +4526,7 @@ export default function CreateConnectionWizard({
                   <label style={LABEL_STYLE}>冲突处理策略</label>
                   <Select
                     value={conflictPolicy}
-                    onChange={(v) => setConflictPolicy(String(v ?? 'keep_both_rename_local'))}
+                    onChange={(v) => setConflictPolicy(String(v ?? 'local_wins'))}
                     style={{ width: '100%' }}
                     optionList={Object.entries(CONFLICT_POLICY_LABELS).map(([k, label]) => ({
                       value: k,

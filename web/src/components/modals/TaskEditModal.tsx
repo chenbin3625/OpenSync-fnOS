@@ -232,9 +232,9 @@ export default function TaskEditModal({
   const [advancedPatternsText, setAdvancedPatternsText] = useState<string>('');
 
   // Tab 3: Task settings
-  const [mode, setMode] = useState<SyncModeKey>('bidirectional');
-  const [deletePolicy, setDeletePolicy] = useState<string>('trash_local');
-  const [conflictPolicy, setConflictPolicy] = useState<string>('keep_both_rename_local');
+  const [mode, setMode] = useState<SyncModeKey>('upload_only');
+  const [deletePolicy, setDeletePolicy] = useState<string>('propagate');
+  const [conflictPolicy, setConflictPolicy] = useState<string>('local_wins');
   const [watchEnabled, setWatchEnabled] = useState<boolean>(true);
   const [scanIntervalSec, setScanIntervalSec] = useState<number>(1800);
   const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(120);
@@ -287,9 +287,9 @@ export default function TaskEditModal({
       setCustomExts([]);
       setAdvancedPatternsText('');
       setMaxFileSizeMb(0);
-      setMode('bidirectional');
-      setDeletePolicy('trash_local');
-      setConflictPolicy('keep_both_rename_local');
+      setMode('upload_only');
+      setDeletePolicy('propagate');
+      setConflictPolicy('local_wins');
       setWatchEnabled(true);
       setScanIntervalSec(1800);
       setDeltaIntervalSec(120);
@@ -818,7 +818,7 @@ export default function TaskEditModal({
             <label className="cs-field-label">删除策略</label>
             <Select
               value={deletePolicy}
-              onChange={(v) => setDeletePolicy(String(v ?? 'trash_local'))}
+              onChange={(v) => setDeletePolicy(String(v ?? 'propagate'))}
               style={{ width: '100%' }}
               optionList={Object.entries(DELETE_POLICY_LABELS).map(([k, label]) => ({
                 value: k,
@@ -833,7 +833,7 @@ export default function TaskEditModal({
             <label className="cs-field-label">冲突处理</label>
             <Select
               value={conflictPolicy}
-              onChange={(v) => setConflictPolicy(String(v ?? 'keep_both_rename_local'))}
+              onChange={(v) => setConflictPolicy(String(v ?? 'local_wins'))}
               style={{ width: '100%' }}
               optionList={Object.entries(CONFLICT_POLICY_LABELS).map(([k, label]) => ({
                 value: k,
