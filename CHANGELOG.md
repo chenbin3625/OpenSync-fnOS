@@ -4,6 +4,15 @@
 
 ---
 
+## [v0.10.1] - 2026-12-09
+
+### 修正（Fixed）
+
+- **修复飞牛 fnOS 1.2 安装报错「执行脚本出错且原因未知」（#25）**：将运行时日志目录与权限初始化从安装前置脚本 `fpk/cmd/install_init` 移至应用目录就绪后执行的 `fpk/cmd/install_callback`，避免低权限 `package` 用户在目录创建前执行 `mkdir` 触发权限拒绝。
+- **完善 FPK 生命周期脚本与清单配置**：为 `fpk/cmd/main` 与 `fpk/cmd/install_callback` 增加 `TRIM_TEMP_LOGFILE` 错误诊断输出；补充 `fpk/cmd/upgrade_init` 升级前优雅停服、`fpk/config/privilege` 显式声明 `username`/`groupname`，以及 `fpk/manifest.tmpl` 的 `ctl_stop`、`checkport` 和 `disable_authorization_path=false` 字段。
+
+---
+
 ## [v0.10.0] - 2026-12-08
 
 ### 修正（Fixed）

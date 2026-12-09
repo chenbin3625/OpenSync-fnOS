@@ -937,9 +937,9 @@ export default function App() {
                 if (inDrawer) setMobileDrawerOpen(false);
                 setUpdateModalOpen(true);
               }}
-              aria-label={`当前版本 v${sysInfo?.version ?? '0.10.0'}，查看版本与更新`}
+              aria-label={`当前版本 v${sysInfo?.version ?? '0.10.1'}，查看版本与更新`}
             >
-              <span>v{sysInfo?.version ?? '0.10.0'}</span>
+              <span>v{sysInfo?.version ?? '0.10.1'}</span>
               {hasVisibleUpdate && <Badge dot type="primary" />}
             </button>
           </Tooltip>
@@ -1023,9 +1023,9 @@ export default function App() {
                     type="button"
                     className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
                     onClick={() => setUpdateModalOpen(true)}
-                    aria-label={`当前版本 v${sysInfo?.version ?? '0.10.0'}，查看版本与更新`}
+                    aria-label={`当前版本 v${sysInfo?.version ?? '0.10.1'}，查看版本与更新`}
                   >
-                    <span>v{sysInfo?.version ?? '0.10.0'}</span>
+                    <span>v{sysInfo?.version ?? '0.10.1'}</span>
                     {hasVisibleUpdate && <Badge dot type="primary" />}
                   </button>
                 </Tooltip>
