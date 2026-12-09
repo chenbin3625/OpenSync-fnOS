@@ -15,7 +15,7 @@
 | **Nextcloud** | `https://<host>/remote.php/dav/files/<用户名>/` | `Nextcloud` | 选择 `Nextcloud` 会自动启用 `X-OC-Mtime` 保留文件修改时间及服务端校验和；强烈建议在 Nextcloud **个人设置 → 安全 → 设备与会话** 生成**应用专用密码**（避免启用 2FA 后无法登录）。 |
 | **OwnCloud** | `https://<host>/remote.php/dav/files/<用户名>/` | `OwnCloud` | 同 Nextcloud，支持服务端校验和与修改时间保留；推荐使用应用专用密码。 |
 | **OpenList / AList** | `http://<NAS局域网IP>:5244/dav/`（或具体子挂载路径） | `OpenList / AList` | 在 OpenList 后台为对应用户开启 **WebDAV 读取 / 管理** 权限；同一台 NAS 或局域网内建议在 **单网盘代理覆盖** 中设为 `direct` 强制直连。 |
-| **坚果云（Jianguoyun）** | `https://dav.jianguoyun.com/dav/<同步目录>/` | `标准 WebDAV (Standard)` | **禁止直接使用登录密码**！须在坚果云网页版 **账户信息 → 安全选项 → 第三方应用管理 → 添加应用** 生成专属应用密码。坚果云对免费版有较严格的请求频率限制（约 600 次 / 30 分钟），建议将 **API 限频（QPS）** 设为 `1.0`–`2.0`、任务并发设为 `1`–`2`，并适当拉长定时扫描间隔（如 `3600` 秒）。 |
+| **坚果云（Jianguoyun）** | `https://dav.jianguoyun.com/dav/` | `坚果云` | 使用坚果云账号和第三方应用密码。已有连接可在编辑认证时切换服务端类型。 |
 
 ### 2. 允许自签名 HTTPS 证书（仅限局域网）
 
@@ -26,12 +26,24 @@
 
 ### 3. 上传后自动 `Stat` 与 `mtime` 失真防护
 
-许多 WebDAV 服务端（尤其是 OpenList / AList、坚果云及通用 Nginx WebDAV）在接收 `PUT` 上传时会忽略客户端提交的文件修改时间，转而将文件 `Last-Modified` 标记为服务器落盘时刻。若不处理，下次扫描很容易误判「远端文件被修改」进而触发循环同步或冲突。
+许多 WebDAV 服务端（尤其是 OpenList / AList 及通用 Nginx WebDAV）在接收 `PUT` 上传时会忽略客户端提交的文件修改时间，转而将文件 `Last-Modified` 标记为服务器落盘时刻。若不处理，下次扫描很容易误判「远端文件被修改」进而触发循环同步或冲突。
 
 `opensync` 的 `RcloneBackend.Put` 针对 WebDAV 做了专项处理：
 - 每次文件上传成功后，引擎会**立即对远端对象执行一次 `Stat`**，将服务器实际记录的 `remote_mtime_ns` 与 `ETag` 回写到 `tree_baseline`。
 - 后续比对结合 ±1 秒容差窗口，彻底消除因 WebDAV `mtime` 不可写导致的重复传输与误判冲突。
 - 若服务端支持 WebDAV `MOVE` 方法，本地改名仍会通过服务端 `move_remote` 零流量完成；若服务端不支持 `MOVE`（返回 `ErrUnsupported`），引擎会自动降级为上传新路径 + 删旧路径。
+
+### 4. 坚果云预设
+
+1. 登录坚果云网页版，打开 **账户信息 → 安全选项 → 第三方应用管理**，为 OpenSync 生成第三方应用密码。[坚果云帮助中心](https://help.jianguoyun.com/?p=2064)
+2. 在 **网盘管理 → 添加网盘 → WebDAV** 中选择服务端类型 **坚果云**，填写坚果云账号（通常为邮箱）和生成的应用密码。服务地址留空时使用 `https://dav.jianguoyun.com/dav/`，也可填写同步目录的 HTTPS WebDAV 地址。
+3. 选择云端同步目录。连接支持文件上传和下载、目录创建、服务端移动和改名，以及文件和空目录删除。上传会记录坚果云返回的文件大小、修改时间和 ETag。
+
+通过 API 配置时，使用 `driver=webdav`，在 `config` 内设置 `vendor=nutstore`、`user`、`pass` 以及可选的 `url`。顶层 `rate_limit_qps` 留空或设为 `0` 时采用 `0.3`。分页、鉴权探测、文件操作及重试均使用连接共享的请求限频。
+
+- 免费账户每 30 分钟最多 600 次请求，付费账户最多 1500 次。`0.3` QPS 持续运行约为每 30 分钟 540 次请求。新建任务默认并发为 1，每小时全量扫描一次。已有连接切换预设时，可以将 API 请求限频设为 `0` 采用预设默认值。同一账户的其他连接、设备或应用也会占用服务端配额。[坚果云访问限制](https://help.jianguoyun.com/?p=2064)
+- 单次目录请求最多返回 750 个文件和目录。OpenSync 按 `Link` 响应头中的 `rel="next"` 请求后续页面，完整列完该目录后才参与同步比对。服务端返回 429 或 503 时，连接按 `Retry-After` 进入共享冷却，读取请求可在冷却后重试。[坚果云分页实现](https://github.com/nutstore/obsidian-nutstore-sync/blob/main/src/api/webdav.ts)
+- WebDAV 单文件上传默认上限为 500 MB，采用整文件 PUT。下载接口支持按偏移读取，同步引擎跨重试保留下载临时文件仍需要可校验的远端内容哈希。[坚果云上传限制](https://help.jianguoyun.com/?p=2064)
 
 ---
 

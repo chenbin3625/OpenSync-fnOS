@@ -56,9 +56,9 @@ type Server struct {
 	baidupanVerifyOptionsHook    func(*provider.BaiduPanOptions)
 	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook          func(*s3.Options)
-	updateAPIBaseURL             string
-	updateVersionOverride        string
-	updateArchOverride           string
+	updateAPIBaseURL        string
+	updateVersionOverride   string
+	updateArchOverride      string
 }
 
 // NewServer constructs an HTTP API server.
@@ -200,19 +200,19 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusOK, map[string]any{
-		"version":     config.Version,
-		"github_repo": config.GitHubRepo,
-		"commit":      config.Commit,
-		"build_time":  config.BuildTime,
-		"go_version":  runtime.Version(),
-		"os":          runtime.GOOS,
-		"arch":        runtime.GOARCH,
-		"dev_mode":    s.devMode,
-		"uptime_sec":  int64(time.Since(s.startedAt).Seconds()),
-		"ws_clients":  s.wsHub.ClientCount(),
-		"gateway":     ExtractGatewayIdentity(r),
-		"fnos":        s.fnosMgr.Snapshot(),
-		"db":          dbStats,
+		"version":           config.Version,
+		"github_repo":       config.GitHubRepo,
+		"commit":            config.Commit,
+		"build_time":        config.BuildTime,
+		"go_version":       runtime.Version(),
+		"os":                runtime.GOOS,
+		"arch":              runtime.GOARCH,
+		"dev_mode":          s.devMode,
+		"uptime_sec":        int64(time.Since(s.startedAt).Seconds()),
+		"ws_clients":       s.wsHub.ClientCount(),
+		"gateway":          ExtractGatewayIdentity(r),
+		"fnos":              s.fnosMgr.Snapshot(),
+		"db":                dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",

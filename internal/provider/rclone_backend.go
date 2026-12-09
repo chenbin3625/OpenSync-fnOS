@@ -37,6 +37,7 @@ type RcloneBackend struct {
 	insecureSkipVerify bool
 	rateLimitQPS       float64
 	pacer              *AdaptivePacer
+	httpPaced          bool // Nutstore paces requests and handles auth/429 in its own transport.
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
@@ -98,14 +99,14 @@ func (b *RcloneBackend) Pacer() *AdaptivePacer {
 }
 
 func (b *RcloneBackend) waitPacer(ctx context.Context) error {
-	if b.pacer == nil {
+	if b.pacer == nil || b.httpPaced {
 		return ctx.Err()
 	}
 	return b.pacer.Wait(ctx)
 }
 
 func (b *RcloneBackend) recordPacerOutcome(err error) {
-	if b.pacer == nil {
+	if b.pacer == nil || b.httpPaced {
 		return
 	}
 	if err == nil {
@@ -165,6 +166,9 @@ func (b *RcloneBackend) Capabilities() Capabilities {
 }
 
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
+	if b.httpPaced {
+		return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
+	}
 	qps := b.rateLimitQPS
 	if b.pacer != nil {
 		if cur := b.pacer.CurrentQPS(); cur > 0 {
@@ -196,7 +200,7 @@ func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEn
 	rel := normalizeRemotePath(remotePath)
 
 	var entries fs.DirEntries
-	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	err := b.retryTransientAuth(ctx, func() error {
 		var listErr error
 		entries, listErr = b.rfs.List(rctx, rel)
 		return listErr
@@ -234,7 +238,7 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 	rctx := b.withConfig(ctx)
 
 	var obj fs.Object
-	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	err := b.retryTransientAuth(ctx, func() error {
 		var objErr error
 		obj, objErr = b.rfs.NewObject(rctx, rel)
 		return objErr
@@ -259,7 +263,7 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 	}
 	parent, base := splitRemoteParentBase(rel)
 	var entries fs.DirEntries
-	listErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	listErr := b.retryTransientAuth(ctx, func() error {
 		var lerr error
 		entries, lerr = b.rfs.List(rctx, parent)
 		return lerr
@@ -313,7 +317,7 @@ func (b *RcloneBackend) Put(ctx context.Context, remotePath string, r io.Reader,
 	b.recordPacerOutcome(nil)
 
 	// WebDAV servers frequently ignore client ModTime on PUT; re-stat to capture real server metadata.
-	if b.driver == DriverWebDAV || obj == nil {
+	if (b.driver == DriverWebDAV && !b.httpPaced) || obj == nil {
 		if st, statErr := b.Stat(ctx, rel); statErr == nil {
 			return st, nil
 		}
@@ -345,7 +349,7 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 
 	rctx := b.withConfig(ctx)
 	var obj fs.Object
-	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	err := b.retryTransientAuth(ctx, func() error {
 		var objErr error
 		obj, objErr = b.rfs.NewObject(rctx, rel)
 		return objErr
@@ -357,7 +361,7 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 	}
 
 	var rc io.ReadCloser
-	err = retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	err = b.retryTransientAuth(ctx, func() error {
 		var openErr error
 		if offset > 0 {
 			rc, openErr = obj.Open(rctx, &fs.RangeOption{Start: offset, End: -1})
@@ -383,7 +387,7 @@ func (b *RcloneBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEnt
 	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 
-	if err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	if err := b.retryTransientAuth(ctx, func() error {
 		return b.rfs.Mkdir(rctx, rel)
 	}); err != nil {
 		classified := ClassifyError(err)
@@ -419,13 +423,13 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 	rctx := b.withConfig(ctx)
 
 	var obj fs.Object
-	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	err := b.retryTransientAuth(ctx, func() error {
 		var objErr error
 		obj, objErr = b.rfs.NewObject(rctx, rel)
 		return objErr
 	})
 	if err == nil {
-		rmErr := ClassifyError(retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		rmErr := ClassifyError(b.retryTransientAuth(ctx, func() error {
 			return obj.Remove(rctx)
 		}))
 		b.recordPacerOutcome(rmErr)
@@ -437,7 +441,7 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 		return classified
 	}
 
-	rmErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	rmErr := b.retryTransientAuth(ctx, func() error {
 		return b.rfs.Rmdir(rctx, rel)
 	})
 	if rmErr != nil {
@@ -472,7 +476,7 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	feats := b.rfs.Features()
 
 	var obj fs.Object
-	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	err := b.retryTransientAuth(ctx, func() error {
 		var objErr error
 		obj, objErr = b.rfs.NewObject(rctx, srcRel)
 		return objErr
@@ -481,7 +485,7 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 		if feats == nil || feats.Move == nil {
 			return ErrUnsupported
 		}
-		if moveErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		if moveErr := b.retryTransientAuth(ctx, func() error {
 			_, merr := feats.Move(rctx, obj, dstRel)
 			return merr
 		}); moveErr != nil {
@@ -516,7 +520,7 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	if feats == nil || feats.DirMove == nil {
 		return ErrUnsupported
 	}
-	if dmErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
+	if dmErr := b.retryTransientAuth(ctx, func() error {
 		return feats.DirMove(rctx, b.rfs, srcRel, dstRel)
 	}); dmErr != nil {
 		if errors.Is(dmErr, fs.ErrorCantDirMove) {
@@ -747,6 +751,13 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 var webdavTransientAuthBackoffs = []time.Duration{
 	500 * time.Millisecond,
 	1500 * time.Millisecond,
+}
+
+func (b *RcloneBackend) retryTransientAuth(ctx context.Context, fn func() error) error {
+	if b.httpPaced {
+		return fn()
+	}
+	return retryTransientWebDAVAuth(ctx, b.driver, fn)
 }
 
 func retryTransientWebDAVAuth(ctx context.Context, driver DriverType, fn func() error) error {

@@ -981,6 +981,8 @@ func (o *providerObject) SetModTime(ctx context.Context, t time.Time) error {
 	return fs.ErrorCantSetModTime
 }
 
+func (o *providerObject) ETag() string { return o.entry.ETag }
+
 func (o *providerObject) Hash(ctx context.Context, ty hash.Type) (string, error) {
 	switch ty {
 	case hash.MD5:

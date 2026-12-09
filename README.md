@@ -143,7 +143,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |
 | 城通网盘 | 开放接口 Session | 支持 | 支持 | 公共 / 私有空间，支持 MD5 秒传与流式 multipart 上传 |
 | 华为云空间 | 华为账号 OAuth Token | 支持 | 支持 | 华为 Drive REST API，支持增量扫描和分片续传 |
-| WebDAV | 账号密码 / Bearer Token | 支持 | 支持 | Nextcloud、OwnCloud、OpenList 等 |
+| WebDAV | 账号密码 / Bearer Token / 坚果云应用密码 | 支持 | 支持 | Nextcloud、OwnCloud、OpenList、坚果云分页预设 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |
 | S3 | Access Key / Secret Key | 支持 | 支持 | AWS、R2、MinIO、OSS 等 |
