@@ -34,12 +34,13 @@ func TestSchedulerScanLocalErrorCancelsRemoteScan(t *testing.T) {
 	writeLocalFile(t, localRoot, swapTempPrefix+"interrupted", "swap-content")
 
 	store := newMockStateStore()
-	var remoteCanceled atomic.Bool
+	var listCalled, remoteCanceled atomic.Bool
 	backend := &listHookBackend{
 		mockBackend: newMockBackend(provider.Capabilities{
 			DefaultConcurrency: 1,
 		}),
 		listFn: func(ctx context.Context, _ string) ([]provider.RemoteEntry, error) {
+			listCalled.Store(true)
 			select {
 			case <-ctx.Done():
 				remoteCanceled.Store(true)
@@ -70,7 +71,9 @@ func TestSchedulerScanLocalErrorCancelsRemoteScan(t *testing.T) {
 	runAndWait(t, sched, "task-scan-cancel")
 	elapsed := time.Since(start)
 
-	if !remoteCanceled.Load() {
+	// Either cancelScan fired before scanRemote even invoked List (aborted on
+	// ctx.Err() at scanRemote entry), or List saw ctx.Done() promptly.
+	if listCalled.Load() && !remoteCanceled.Load() {
 		t.Fatalf("expected remote scan context to be canceled when local scan failed")
 	}
 	if elapsed > 2*time.Second {
