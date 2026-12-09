@@ -73,7 +73,7 @@ func FetchSFTPHostKey(ctx context.Context, host, port string) (SFTPHostKeyResult
 	var capturedKey ssh.PublicKey
 	errHostKeyCaptured := errors.New("host key captured")
 	clientConn, _, _, sshErr := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
-		User:    "fn-cloudsync",
+		User:    "opensync",
 		Timeout: sftpHostKeyDialTimeout,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			capturedKey = key

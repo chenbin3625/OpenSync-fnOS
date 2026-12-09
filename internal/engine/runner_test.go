@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // --- Thread-Safe In-Memory Test Doubles ---
@@ -712,7 +712,7 @@ func TestEndToEndUploadOnly(t *testing.T) {
 	writeLocalFile(t, localRoot, ".DS_Store", "mac-meta")
 	writeLocalFile(t, localRoot, "docs/scratch.tmp", "temp")
 	writeLocalFile(t, localRoot, "ignored_dir/secret.txt", "secret")
-	writeLocalFile(t, localRoot, ".fncloudsync.tmp.stale", "partial")
+	writeLocalFile(t, localRoot, ".opensync.tmp.stale", "partial")
 
 	store.addTask(TaskSpec{
 		ID:                  "task-up",
@@ -750,7 +750,7 @@ func TestEndToEndUploadOnly(t *testing.T) {
 	if !ok || string(gotPhoto) != "binary-photo-data" {
 		t.Fatalf("remote sunset.bin = %q (ok=%v)", string(gotPhoto), ok)
 	}
-	for _, skipped := range []string{".DS_Store", "docs/scratch.tmp", "ignored_dir/secret.txt", ".fncloudsync.tmp.stale"} {
+	for _, skipped := range []string{".DS_Store", "docs/scratch.tmp", "ignored_dir/secret.txt", ".opensync.tmp.stale"} {
 		if _, exists := backend.readFile(skipped); exists {
 			t.Fatalf("ignored/reserved file %q was unexpectedly uploaded", skipped)
 		}
@@ -833,7 +833,7 @@ func TestEndToEndDownloadOnlyAndTrashLocal(t *testing.T) {
 		t.Fatalf("mtime not preserved: got %v, want %v", fi.ModTime().UTC(), remoteMtime)
 	}
 
-	// Ensure no stray .fncloudsync.tmp.* files remain anywhere.
+	// Ensure no stray .opensync.tmp.* files remain anywhere.
 	_ = filepath.WalkDir(localRoot, func(p string, d os.DirEntry, _ error) error {
 		if d != nil && strings.HasPrefix(d.Name(), TempPrefix) {
 			t.Errorf("leftover temp file found: %s", p)
@@ -841,7 +841,7 @@ func TestEndToEndDownloadOnlyAndTrashLocal(t *testing.T) {
 		return nil
 	})
 
-	// Delete file on remote -> second run must move local file into .fncloudsync_trash/<timestamp>/music/track01.mp3.
+	// Delete file on remote -> second run must move local file into .opensync_trash/<timestamp>/music/track01.mp3.
 	backend.deleteDirect("music/track01.mp3")
 	runAndWait(t, sched, "task-dn")
 	run2 := store.lastRun()
@@ -853,7 +853,7 @@ func TestEndToEndDownloadOnlyAndTrashLocal(t *testing.T) {
 		t.Fatalf("expected music/track01.mp3 removed from live path, stat err=%v", err)
 	}
 
-	// Verify file exists under .fncloudsync_trash/<timestamp>/music/track01.mp3 with intact contents.
+	// Verify file exists under .opensync_trash/<timestamp>/music/track01.mp3 with intact contents.
 	trashRoot := filepath.Join(localRoot, TrashDir)
 	var trashedFile string
 	_ = filepath.WalkDir(trashRoot, func(p string, d os.DirEntry, err error) error {

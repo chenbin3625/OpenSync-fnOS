@@ -20,7 +20,7 @@ export interface FnOSPlatformInfo {
   systemVersion?: string;
 }
 
-const APP_NAME = 'fn-cloudsync';
+const APP_NAME = 'opensync';
 
 let trimAppSingleton: TrimApp | null | undefined;
 
@@ -62,7 +62,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
 }
 
 /**
- * Lazily creates and caches the TrimApp singleton for fn-cloudsync.
+ * Lazily creates and caches the TrimApp singleton for opensync.
  * Returns null if construction throws in a restricted environment.
  */
 export function getTrimApp(): TrimApp | null {
@@ -157,7 +157,7 @@ export async function invokePickSharedFile(): Promise<string | null> {
 }
 
 /**
- * Opens fnOS system App Settings page for fn-cloudsync when running inside fnOS host.
+ * Opens fnOS system App Settings page for opensync when running inside fnOS host.
  * Returns true if the host call succeeded, false otherwise.
  */
 export async function openFnOSAppSettings(): Promise<boolean> {

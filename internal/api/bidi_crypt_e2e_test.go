@@ -24,11 +24,11 @@ import (
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/object"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 const (
@@ -69,7 +69,7 @@ func TestBidirectionalSyncWithRealRcloneCryptAndWebDAV(t *testing.T) {
 		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
 	})
 
-	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
+	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
 	defer srv.Close()
 
 	adapter := NewStoreEngineAdapter(st, cipher, factory)
@@ -378,7 +378,7 @@ func openStandaloneRcloneCryptFS(
 	}
 
 	// Build an inline standalone rclone webdav connection string completely independent
-	// of fn-cloudsync's SQLiteConfigStorage or provider.Factory.
+	// of opensync's SQLiteConfigStorage or provider.Factory.
 	remoteSpec := fmt.Sprintf(":webdav,url='%s',vendor='other',user='%s',pass='%s':%s",
 		davURL, user, obscuredDavPass, strings.TrimPrefix(remoteSubPath, "/"))
 

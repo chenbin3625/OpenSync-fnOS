@@ -1,4 +1,4 @@
-// Copyright 2026 fn-cloudsync Contributors
+// Copyright 2026 opensync Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 package s3
@@ -22,7 +22,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // Client is a pure-Go S3-compatible object storage client implementing provider.Backend.

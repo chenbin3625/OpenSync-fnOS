@@ -3,14 +3,12 @@ package engine
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 type listHookBackend struct {
@@ -30,21 +28,10 @@ func (b *listHookBackend) List(ctx context.Context, remotePath string) ([]provid
 }
 
 func TestSchedulerScanLocalErrorCancelsRemoteScan(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("chmod 0000 does not block root")
-	}
-
 	localRoot := t.TempDir()
-	blockedDir := filepath.Join(localRoot, "blocked")
-	if err := os.Mkdir(blockedDir, 0o700); err != nil {
-		t.Fatalf("mkdir blocked: %v", err)
-	}
-	if err := os.Chmod(blockedDir, 0o000); err != nil {
-		t.Fatalf("chmod blocked: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(blockedDir, 0o700)
-	})
+	// An unresolved swap file is a fatal local scan error that must abort the
+	// local scan immediately and cancel the concurrent remote scan.
+	writeLocalFile(t, localRoot, swapTempPrefix+"interrupted", "swap-content")
 
 	store := newMockStateStore()
 	var remoteCanceled atomic.Bool

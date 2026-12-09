@@ -12,7 +12,7 @@ import (
 )
 
 func TestFPKLaunchHelper(t *testing.T) {
-	if os.Getenv("FNCS_LAUNCH_TEST") != "1" {
+	if os.Getenv("OPENSYNC_LAUNCH_TEST") != "1" {
 		return
 	}
 	var socket string
@@ -25,7 +25,7 @@ func TestFPKLaunchHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(os.Getenv("FNCS_LAUNCH_ENV"), contents, 0o600); err != nil {
+	if err := os.WriteFile(os.Getenv("OPENSYNC_LAUNCH_ENV"), contents, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	listener, err := net.Listen("unix", socket)
@@ -50,13 +50,13 @@ func TestFPKLaunchSetsInMemoryRcloneConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcher := "#!/bin/bash\nexec " + strconv.Quote(testBinary) + " -test.run=^TestFPKLaunchHelper$ -- \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "bin", "fn-cloudsync"), []byte(launcher), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "bin", "opensync"), []byte(launcher), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	envFile := filepath.Join(dir, "env.json")
 	command := exec.CommandContext(t.Context(), "bash", "../../fpk/cmd/main", "start")
 	command.Env = append(os.Environ(), "TRIM_APPDEST="+dir, "TRIM_PKGVAR="+dir, "TRIM_PKGETC="+dir,
-		"FNCS_LAUNCH_TEST=1", "FNCS_LAUNCH_ENV="+envFile, "HOME=/fncs-test-home", "RCLONE_CONFIG=/fncs-unwanted.conf")
+		"OPENSYNC_LAUNCH_TEST=1", "OPENSYNC_LAUNCH_ENV="+envFile, "HOME=/fncs-test-home", "RCLONE_CONFIG=/fncs-unwanted.conf")
 	t.Cleanup(func() {
 		pidData, _ := os.ReadFile(filepath.Join(dir, "app.pid"))
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(pidData))); err == nil {

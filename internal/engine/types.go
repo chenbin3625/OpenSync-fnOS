@@ -172,12 +172,12 @@ type Action struct {
 	EntryType  EntryType   `json:"entry_type"`
 	Size       int64       `json:"size"`
 
-	// IsTempMove is true for the first leg (src -> .fncloudsync.tmp.*) of a
+	// IsTempMove is true for the first leg (src -> .opensync.tmp.*) of a
 	// cycle-breaking swap or case-only 2-step rename. Executors should NOT commit
 	// the temporary path to tree_baseline.
 	IsTempMove bool `json:"is_temp_move,omitempty"`
 
-	// FromTempMove is true for the final leg (.fncloudsync.tmp.* -> dst) of a
+	// FromTempMove is true for the final leg (.opensync.tmp.* -> dst) of a
 	// cycle-breaking swap or case-only 2-step rename; OriginalSource carries the
 	// logical source path so executors can reconcile baseline accurately.
 	FromTempMove   bool   `json:"from_temp_move,omitempty"`
@@ -235,11 +235,11 @@ type DiffResult struct {
 
 const (
 	// TempPrefix is the reserved filename prefix for temporary downloads and swap legs.
-	TempPrefix = ".fncloudsync.tmp."
+	TempPrefix = ".opensync.tmp."
 	downloadTempPrefix = TempPrefix + "dl."
 	swapTempPrefix     = TempPrefix + "swap."
 	// TrashDir is the reserved local recycle directory for DeleteTrashLocal.
-	TrashDir = ".fncloudsync_trash"
+	TrashDir = ".opensync_trash"
 )
 
 // NormalizeRelPath converts a relative path into canonical POSIX form with no

@@ -1886,3 +1886,61 @@ h4.semi-typography.cs-kpi-value {
     justify-content: flex-end;
   }
 }
+
+/* =========================================================
+   TrimACL Permission Diagnostic Hint
+   ========================================================= */
+
+.cs-acl-hint {
+  border-radius: var(--fn-radius-sm);
+  border: 1px solid var(--semi-color-warning-light-active);
+  background-color: var(--semi-color-warning-light-default);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.cs-acl-hint.is-compact {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.cs-acl-hint-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.cs-acl-hint-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cs-acl-hint.is-compact .cs-acl-hint-body {
+  gap: 5px;
+}
+
+.cs-acl-hint-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cs-acl-hint-cmd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cs-acl-hint-code.cs-code {
+  padding: 6px 8px;
+  background-color: var(--semi-color-bg-2);
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.45;
+}

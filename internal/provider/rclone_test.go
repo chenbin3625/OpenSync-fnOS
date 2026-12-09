@@ -31,10 +31,10 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/pan123"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
 )
 
 func newQuarkOpener() provider.QuarkOpener {

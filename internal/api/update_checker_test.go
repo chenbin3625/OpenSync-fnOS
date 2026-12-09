@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -45,33 +45,33 @@ func TestCompareVersions(t *testing.T) {
 func TestSelectRecommendedAsset(t *testing.T) {
 	assets := []ReleaseAsset{
 		{Name: "SHA256SUMS", Size: 512, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/SHA256SUMS"},
-		{Name: "fn-cloudsync-0.9.0-linux-amd64", Size: 1000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/fn-cloudsync-0.9.0-linux-amd64"},
-		{Name: "fn-cloudsync-0.9.0-fpk-x86.tar.gz", Size: 2000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/fn-cloudsync-0.9.0-fpk-x86.tar.gz"},
-		{Name: "fn-cloudsync-0.9.0-x86.fpk", Size: 3000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/fn-cloudsync-0.9.0-x86.fpk"},
-		{Name: "fn-cloudsync-0.9.0-arm.fpk", Size: 3100, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/fn-cloudsync-0.9.0-arm.fpk"},
+		{Name: "opensync-0.9.0-linux-amd64", Size: 1000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/opensync-0.9.0-linux-amd64"},
+		{Name: "opensync-0.9.0-fpk-x86.tar.gz", Size: 2000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/opensync-0.9.0-fpk-x86.tar.gz"},
+		{Name: "opensync-0.9.0-x86.fpk", Size: 3000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/opensync-0.9.0-x86.fpk"},
+		{Name: "opensync-0.9.0-arm.fpk", Size: 3100, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/opensync-0.9.0-arm.fpk"},
 	}
 
 	// amd64 should pick x86.fpk
 	amdAssets := append([]ReleaseAsset(nil), assets...)
 	recAMD := selectRecommendedAsset(amdAssets, "amd64")
-	if recAMD == nil || recAMD.Name != "fn-cloudsync-0.9.0-x86.fpk" {
+	if recAMD == nil || recAMD.Name != "opensync-0.9.0-x86.fpk" {
 		t.Fatalf("amd64 recommended = %+v, want x86.fpk", recAMD)
 	}
 
 	// arm64 should pick arm.fpk
 	armAssets := append([]ReleaseAsset(nil), assets...)
 	recARM := selectRecommendedAsset(armAssets, "arm64")
-	if recARM == nil || recARM.Name != "fn-cloudsync-0.9.0-arm.fpk" {
+	if recARM == nil || recARM.Name != "opensync-0.9.0-arm.fpk" {
 		t.Fatalf("arm64 recommended = %+v, want arm.fpk", recARM)
 	}
 
 	// Fallback to fpk tarball when .fpk is absent
 	tarOnly := []ReleaseAsset{
-		{Name: "fn-cloudsync-0.9.0-linux-amd64", Size: 1000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/fn-cloudsync-0.9.0-linux-amd64"},
-		{Name: "fn-cloudsync-0.9.0-fpk-x86.tar.gz", Size: 2000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/fn-cloudsync-0.9.0-fpk-x86.tar.gz"},
+		{Name: "opensync-0.9.0-linux-amd64", Size: 1000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/opensync-0.9.0-linux-amd64"},
+		{Name: "opensync-0.9.0-fpk-x86.tar.gz", Size: 2000, DownloadURL: "https://github.com/a/b/releases/download/v0.9.0/opensync-0.9.0-fpk-x86.tar.gz"},
 	}
 	recTar := selectRecommendedAsset(tarOnly, "amd64")
-	if recTar == nil || recTar.Name != "fn-cloudsync-0.9.0-fpk-x86.tar.gz" {
+	if recTar == nil || recTar.Name != "opensync-0.9.0-fpk-x86.tar.gz" {
 		t.Fatalf("fallback tarball recommended = %+v, want fpk-x86.tar.gz", recTar)
 	}
 }
@@ -86,26 +86,26 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name":     "v0.9.0",
-				"name":         "fn-cloudsync v0.9.0",
+				"name":         "opensync v0.9.0",
 				"body":         "## Highlights\n- Auto update checker",
 				"html_url":     "https://github.com/" + config.GitHubRepo + "/releases/tag/v0.9.0",
 				"published_at": "2026-12-08T08:00:00Z",
 				"assets": []map[string]any{
 					{
-						"name":                 "fn-cloudsync-0.9.0-x86.fpk",
+						"name":                 "opensync-0.9.0-x86.fpk",
 						"size":                 11,
-						"browser_download_url": mockServer.URL + "/download/fn-cloudsync-0.9.0-x86.fpk",
+						"browser_download_url": mockServer.URL + "/download/opensync-0.9.0-x86.fpk",
 						"content_type":         "application/octet-stream",
 					},
 					{
-						"name":                 "fn-cloudsync-0.9.0-arm.fpk",
+						"name":                 "opensync-0.9.0-arm.fpk",
 						"size":                 11,
-						"browser_download_url": mockServer.URL + "/download/fn-cloudsync-0.9.0-arm.fpk",
+						"browser_download_url": mockServer.URL + "/download/opensync-0.9.0-arm.fpk",
 						"content_type":         "application/octet-stream",
 					},
 				},
 			})
-		case "/download/fn-cloudsync-0.9.0-x86.fpk":
+		case "/download/opensync-0.9.0-x86.fpk":
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write([]byte("fake-fpk-ok"))
 		default:
@@ -142,7 +142,7 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 	if !env.Data.HasUpdate || env.Data.LatestVersion != "0.9.0" || env.Data.TagName != "v0.9.0" {
 		t.Fatalf("unexpected update result: %+v", env.Data)
 	}
-	if env.Data.RecommendedAsset == nil || env.Data.RecommendedAsset.Name != "fn-cloudsync-0.9.0-x86.fpk" {
+	if env.Data.RecommendedAsset == nil || env.Data.RecommendedAsset.Name != "opensync-0.9.0-x86.fpk" {
 		t.Fatalf("unexpected recommended asset: %+v", env.Data.RecommendedAsset)
 	}
 	if apiHits.Load() != 1 {
@@ -165,14 +165,14 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 
 	// 4. Download known asset succeeds and streams content.
 	dlRec := httptest.NewRecorder()
-	handler.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=fn-cloudsync-0.9.0-x86.fpk", nil))
+	handler.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=opensync-0.9.0-x86.fpk", nil))
 	if dlRec.Code != http.StatusOK {
 		t.Fatalf("download status = %d, body = %s", dlRec.Code, dlRec.Body.String())
 	}
 	if dlRec.Body.String() != "fake-fpk-ok" {
 		t.Fatalf("download body = %q, want %q", dlRec.Body.String(), "fake-fpk-ok")
 	}
-	if cd := dlRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "fn-cloudsync-0.9.0-x86.fpk") {
+	if cd := dlRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "opensync-0.9.0-x86.fpk") {
 		t.Fatalf("unexpected Content-Disposition: %q", cd)
 	}
 

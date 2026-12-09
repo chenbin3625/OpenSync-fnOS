@@ -1,4 +1,4 @@
-# fn-cloudsync 详细技术设计方案
+# opensync 详细技术设计方案
 
 > 基于已确认决策定型：**方案 B（Go 原生 fpk + rclone 当库 + 自研三树同步引擎）**｜**开源**｜**首发：WebDAV、夸克网盘、OneDrive、Google Drive（v0.6.0 已扩展至 9 大存储驱动）**｜**仅管理员使用、单用户、无应用内鉴权**｜**后端 Go + 前端 React / TypeScript / Semi Design**。
 
@@ -8,6 +8,7 @@
 > - **夸克 App 扫码登录与长传保活**：新增零依赖纯 Go 二维码与 CAS 扫码登录接口（`/api/v1/remotes/quark/qr/*`）、45 分钟长传保活及原子覆盖替换。
 > - **SFTP TOFU 主机公钥校验**：新增 `internal/provider/sftp_hostkey.go` 与 `POST /api/v1/remotes/sftp/hostkey`，支持不发送凭据抓取 SSH 服务器公钥与 SHA256 指纹并归一化写入 `host_keys`。
 > - **跨重启大文件分片断点续传**：执行器为非加密任务在 `<dataDir>/upload_resume/` 持久化每任务每文件断点状态，经 `provider.WithUploadResumePath` 透传给夸克/UC、123 云盘与 S3（`rclone crypt` 模式因随机 Nonce 自动跳过分片续传）。
+> - **fnOS 友好的权限与路径沙箱模型**：`config/privilege` 采用与 fnOS 官方应用（`trim.sync_server`、`trim.photos`、`trim.media`、`trim.docs` 等）一致的 `"run-as": "root"`（保留 `opensync` 账号标识），彻底规避 fnOS btrfs TrimACL 卷中任意 `chmod()` 触发内核 `trim_acl_chmod()` 写入 `<exclude inheritance permissions>` 导致非 root 应用用户权限继承断裂的问题；同时在应用层保持严格的路径沙箱（仅允许访问 `TRIM_DATA_ACCESSIBLE_PATHS` / `trim.file.getSharedAccessibleFolders` 授权目录，并经 `os.OpenRoot` 封闭文件系统操作）。
 > - **fnOS 友好展示路径**：`internal/fnos` 接入 `trim.file.convertPath`（带 60 秒 TTL 缓存与子路径推导），在 `/api/v1/system/folders` 返回 `display_path`。
 
 ---
@@ -19,7 +20,7 @@
 | 层 | 最终选型 | 相对初稿的变化与关键理由 |
 | --- | --- | --- |
 | 开源许可 | **Apache-2.0** | 与 rclone（MIT）、Semi Design（MIT）、`modernc.org/sqlite`（BSD-3）完全兼容。**合规红线**：严禁引入任何 AGPL-3.0 / GPL 源码；`quark`、`pan123`、`s3` 均为纯 Go 标准库实现（参考 MIT 许可的 `OpenSync-fnOS` 思路/协议并独立适配） |
-| 应用形态 | 原生 fpk，`run-as: package`，`x86` + `arm` 双包 | 保持不变；二进制采用 `CGO_ENABLED=0` 静态编译 |
+| 应用形态 | 原生 fpk，`run-as: root` + 应用层路径沙箱，`x86` + `arm` 双包 | 与 fnOS 官方应用（`trim.sync_server`、`trim.photos` 等）一致：在 fnOS btrfs TrimACL 上，任意 `chmod()` 会触发内核 `trim_acl_chmod()` 写入 `<exclude inheritance permissions>` 并截断父目录对 `package` 用户的 ACL 继承；改为 `run-as: root` 后由 `TRIM_DATA_ACCESSIBLE_PATHS` + `os.OpenRoot` 强制收口授权边界，二进制采用 `CGO_ENABLED=0` 静态编译 |
 | 存储访问层 | rclone 当 Go 库（**按需 import 6 个轻量后端**）+ 3 个纯 Go `fs.Fs` 驱动 | 只空白引入 `webdav`、`onedrive`、`drive`、`sftp`、`smb`、`crypt`，**严禁引入 `backend/all`**，纯 Go `s3` 未引入 AWS SDK v2，静态二进制体积压在 ~30 MB 左右；用 `config.SetData` 接管 rclone 配置到 SQLite，彻底消灭磁盘上的 `rclone.conf` |
 | 支持存储 | 首发 4 家 → **v0.6.0 九大驱动**（WebDAV、夸克、UC、123 云盘、OneDrive、Google Drive、SFTP、SMB、S3） | 覆盖公有网盘、个人/商业云盘、局域网共享与 S3 对象存储；针对 Google Drive 提供 BYOC/公网回调与代理，针对夸克提供扫码登录与 `__puus` 自动续期，针对 SFTP 提供 TOFU 公钥校验 |
 | 访问控制 | **仅管理员、无多用户、无登录页** | `app/ui/config` 设 `"allUsers": false`，只监听 `$TRIM_APPDEST/app.sock`。不建用户表、不做 JWT/Session、不调 `trim.file.checkUserACL`；仅保留 10 行网关防误入中间件校验 `X-Trim-Isadmin == "true"`（`--dev` 模式可关） |
@@ -34,9 +35,9 @@
 flowchart TB
     Browser["管理员浏览器 (fnOS 桌面 iframe / 独立页)"]
     Gateway["fnOS 统一网关 (校验登录态, 注入 X-Trim-Isadmin)"]
-    Sock["Unix Socket: $TRIM_APPDEST/app.sock (0660)"]
+    Sock["Unix Socket: $TRIM_APPDEST/app.sock (0600, peer UID 0)"]
 
-    subgraph Binary["fn-cloudsync 单 Go 二进制 (run-as: package, ~30 MB)"]
+    subgraph Binary["opensync 单 Go 二进制 (run-as: root + 路径沙箱, ~30 MB)"]
         HTTP["HTTP / WebSocket 服务 + AdminOnly 中间件 + go:embed React/Semi UI"]
         FNOS["fnOS 适配层 (getSharedAccessibleFolders / convertPath 60s缓存 / TRIM_DATA_ACCESSIBLE_PATHS)"]
         Sched["任务调度器 (Cron + fsnotify 防抖 + 限流)"]
@@ -362,7 +363,7 @@ stateDiagram-v2
 | `C` / `M` | `U` | **上传本地 → 远端** | 上传成功后原子更新 `tree_baseline` |
 | `U` | `C` / `M` | **下载远端 → 本地** | 先写临时文件，校验后原子 `os.Rename` |
 | `D` | `U` | 按 `delete_policy`：**删远端**（或忽略） | `trash_local` 仅作用于本地删除 |
-| `U` | `D` | 按 `delete_policy`：**删本地**（或移入本地回收站 `.fncloudsync_trash/`） | 可避免远端误删导致本地秒丢 |
+| `U` | `D` | 按 `delete_policy`：**删本地**（或移入本地回收站 `.opensync_trash/`） | 可避免远端误删导致本地秒丢 |
 | `R(A→B)` | `U` | **远端移动 A→B**（不支持则上传 B + 删 A） | 若移动同时伴随内容修改则走上传 B + 删 A |
 | `U` | `R(A→B)` | **本地 `os.Rename(A→B)`** | 0 流量 |
 | `C` / `M` | `C` / `M` | 先比内容指纹；若一致则仅合并 Baseline；**不一致 → 冲突** | 默认将本地改名 `name.conflict-YYYYMMDD-HHMMSS.ext` 上传，远端原名下载到本地 |
@@ -388,7 +389,7 @@ stateDiagram-v2
    - 每个 `action` 成功结束后，在单个 SQLite 事务内同步更新 `tree_baseline` + 将 `sync_actions.state` 置为 `done` + 写入 `transfer_logs`。
    - 任何时候断电、杀进程、网盘限流，已完成文件均已沉淀进 `tree_baseline`，重启后不会重复传输。
 3. **原子落盘**：
-   - 下载到本地一律先写入同目录隐藏临时文件 `.fncloudsync.tmp.<ulid>`，下载并校验完哈希/大小后再 `os.Rename` 覆盖目标文件，且保持原始权限兼容 NAS 其他用户读写（见第八节真机权限验证）。
+   - 下载到本地一律先写入同目录隐藏临时文件 `.opensync.tmp.<ulid>`，下载并校验完哈希/大小后再 `os.Rename` 覆盖目标文件，且保持原始权限兼容 NAS 其他用户读写（见第八节真机权限验证）。
 4. **大量删除熔断（Mass Delete Guard）**：
    - 若本轮 Diff 算出任意一端待删文件数 ≥ 50 **且** 占该任务基线总文件数 ≥ 50%（典型诱因：存储卷掉挂载、网盘接口 bug 返回空列表），立刻阻止执行，把任务置为 `circuit_open` 并推送高优告警，必须由管理员人工核查后决定放行或重置。
 5. **跨重启大文件分片断点续传（v0.6.0）**：
@@ -477,7 +478,7 @@ type Backend interface {
   - 因此提供 **3 种免自建中转服务器的务实接入方式**：
     1. **BYOC（自带 GCP Desktop App 凭证，主推）**：前端提供 3 步图文向导引导用户在 Google Cloud Console 创建「桌面应用」OAuth 客户端 → 填入 `client_id` + `client_secret` → 应用生成带 PKCE 的授权链接（`redirect_uri=http://127.0.0.1:53682/`）→ 用户在浏览器点同意后，地址栏跳到 `http://127.0.0.1:53682/?code=...`（即使本机端口无服务，浏览器地址栏仍有完整 URL）→ 复制地址栏粘回 NAS 页面 → 后端解析 `code` 换取 Token。
        - **必标警示**：向导中必须醒目提醒用户在 GCP OAuth 同意屏幕点击「发布应用（进入生产状态，无需提交验证）」，否则处于「测试（Testing）」状态时 Google 签发的 `refresh_token` 会 **7 天强制过期**。
-    2. **HTTPS 公网回调（可选）**：如果用户已给 fnOS 配置 HTTPS 域名，可直接建 Web App 并使用 `<origin>/app/fn-cloudsync/api/v1/oauth/gdrive/callback` 自动回跳。
+    2. **HTTPS 公网回调（可选）**：如果用户已给 fnOS 配置 HTTPS 域名，可直接建 Web App 并使用 `<origin>/app/opensync/api/v1/oauth/gdrive/callback` 自动回跳。
     3. **导入 rclone Token JSON（极客快捷通道）**：用户在任意电脑运行 `rclone authorize "drive"` 后把输出 JSON 直接粘贴导入。
 - **增量同步**：调用 Drive v3 `changes.getStartPageToken` 与 `changes.list`（配置 `supportsAllDrives=true` 兼容共享云端硬盘）。因为 Changes API 按 `fileId` 返回而非完整路径，借助 `tree_remote` 中的 `(remote_id, remote_parent_id)` 索引原地重建相对路径，并在 Token 临近过期时自动刷新。
 - **专有边界处理**：
@@ -497,7 +498,7 @@ type Backend interface {
   2. `POST /1/clouddrive/file/upload/pre` + `POST /1/clouddrive/file/upload/update/hash`；若返回 `finish == true`，**秒传成功，0 流量完成**。
   3. 未命中秒传则按 `part_size` 调用 `upload/auth` 获取 OSS 签名 → `PUT` 上传分片并收集 `ETag` → 调用 `upload/finish` 合并；配合 `provider.WithUploadResumePath` 落盘已传分片实现**跨重启断点续传**；覆盖远端同名文件时先完成新文件上传校验再原子替换旧文件。
 - **下载与断点续传**：
-  - `POST /1/clouddrive/file/download` 获取临时直链，使用带 `Cookie` + `Referer` + `Range` 头的流式下载器落盘到 `.fncloudsync.tmp.<ulid>`；支持按已落盘偏移 `Range: bytes=<offset>-` 断点续传。
+  - `POST /1/clouddrive/file/download` 获取临时直链，使用带 `Cookie` + `Referer` + `Range` 头的流式下载器落盘到 `.opensync.tmp.<ulid>`；支持按已落盘偏移 `Range: bytes=<offset>-` 断点续传。
 - **删除/移动/改名与风控熔断**：
   - `rename` / `move` / `delete` 轮询异步 `task_id` 完成后才提交 `tree_baseline`；默认令牌桶 `2.0 QPS`，429 指数退避（30s → 2m → 8m，上限 10m），401/403 立即置 `auth_expired` 暂停关联任务。
 
@@ -516,9 +517,9 @@ type Backend interface {
 ### 5.1 Go 项目目录结构
 
 ```text
-fn-cloudsync/
+opensync/
 ├── cmd/
-│   └── fn-cloudsync/
+│   └── opensync/
 │       └── main.go                  # 入口：参数解析(--dev/--socket)、初始化DB/Engine/HTTP、优雅停机
 ├── internal/
 │   ├── api/                         # HTTP REST + WebSocket (net/http 或 chi + coder/websocket)
@@ -588,7 +589,7 @@ func AdminOnlyMiddleware(devMode bool) func(http.Handler) http.Handler {
 
 ### 5.3 REST API 与 WebSocket 契约
 
-所有接口挂载在相对前缀 `./api/v1`（通过 fnOS 网关时为 `/app/fn-cloudsync/api/v1`），统一返回 `{ "data": ..., "error": { "code": "...", "message": "..." } }`。
+所有接口挂载在相对前缀 `./api/v1`（通过 fnOS 网关时为 `/app/opensync/api/v1`），统一返回 `{ "data": ..., "error": { "code": "...", "message": "..." } }`。
 
 | 分组 | 方法与路径 | 说明 |
 | --- | --- | --- |
@@ -637,7 +638,7 @@ func AdminOnlyMiddleware(devMode bool) func(http.Handler) http.Handler {
 
 - **核心依赖**：`react` 18+、`typescript`、`vite`、`@douyinfe/semi-ui`、`@douyinfe/semi-icons`、`react-router-dom`（`HashRouter`）、`zustand`（WS 实时态）、`@tanstack/react-query`（服务端状态缓存）、`@trimjs/web-app`（动态探测加载）。
 - **网关子路径防踩坑（必做）**：
-  - `vite.config.ts` 必须配置 `base: './'`，确保打包后的 JS/CSS 相对引用在 `/app/fn-cloudsync/` 下不出现 404。
+  - `vite.config.ts` 必须配置 `base: './'`，确保打包后的 JS/CSS 相对引用在 `/app/opensync/` 下不出现 404。
   - 前端计算网关根路径工具：基于 `window.location.pathname` 规范化目录前缀，所有 `fetch` 请求发往 `${basePath}api/v1/...`，WebSocket 连接 `ws(s)://${location.host}${basePath}api/v1/ws`。
 - **桌面 iframe 适配**：
   - fnOS 桌面应用窗口默认尺寸较紧凑（约 960×640 起步），采用 Semi Design `Layout` + **可折叠左导航（默认 200px，窄屏自动折叠为 60px 图标栏）**，信息密度适中，表单优先用 `SideSheet`（抽屉）而非重型居中 Modal。
@@ -668,7 +669,7 @@ fpk-build/
 ├── ICON.PNG                     # 商店图标
 ├── ICON_256.PNG                 # 桌面图标
 ├── config/
-│   ├── privilege                # run-as: package
+│   ├── privilege                # run-as: root（与 fnOS 官方应用一致，配合应用层路径沙箱）
 │   └── resource                 # api-scope: ["trim.file.sharedAccess"]
 ├── cmd/
 │   ├── main                     # start / stop / status 生命周期脚本
@@ -676,7 +677,7 @@ fpk-build/
 │   └── uninstall_init           # 卸载清理（保留还是清理用户数据依 fnOS 约定）
 └── app/
     ├── bin/
-    │   └── fn-cloudsync         # CGO_ENABLED=0 静态 Go 单二进制（内嵌 React dist）
+    │   └── opensync         # CGO_ENABLED=0 静态 Go 单二进制（内嵌 React dist）
     └── ui/
         ├── config               # 统一网关与桌面入口配置（allUsers: false）
         └── images/
@@ -688,17 +689,17 @@ fpk-build/
 **1. `manifest`（打包脚本按架构生成 `x86` / `arm` 两份）**
 
 ```ini
-appname               = fn-cloudsync
+appname               = opensync
 version               = 0.1.0
-display_name          = 云盘同步
+display_name          = OpenSync
 desc                  = 开源轻量的 fnOS 多云盘双向同步工具，支持 WebDAV、夸克网盘、OneDrive 与 Google Drive。
 platform              = x86
 source                = thirdparty
 maintainer            = your-name
-maintainer_url        = https://github.com/your-org/fn-cloudsync
+maintainer_url        = https://github.com/your-org/opensync
 distributor           = your-name
 desktop_uidir         = ui
-desktop_applaunchname = fn-cloudsync.main
+desktop_applaunchname = opensync.main
 os_min_version        = 1.2.0401
 micro_app             = true
 ```
@@ -708,10 +709,16 @@ micro_app             = true
 ```json
 {
   "defaults": {
-    "run-as": "package"
-  }
+    "run-as": "root"
+  },
+  "username": "opensync",
+  "groupname": "opensync"
 }
 ```
+
+> [!NOTE]
+> **为何采用 `"run-as": "root"` + 应用层路径沙箱**：
+> 在 fnOS 的 btrfs TrimACL 卷上，任何进程（如脚本、容器或第三方工具）对文件/目录调用 `chmod()` 时，内核 `trim_acl_chmod()` 会覆盖 `system.trim_acl` 并写入 `<exclude inheritance permissions>`，从而截断应用中心在父目录上授予非 root 应用用户（`run-as: package`）的权限继承，导致扫描或读写触发 `permission denied`。fnOS 官方应用（`trim.sync_server`、`trim.photos`、`trim.media`、`trim.docs`、`trim.fileversion` 等）均使用 `"run-as": "root"`。OpenSync 保持 `disable_authorization_path = false`，并在应用层通过 `TRIM_DATA_ACCESSIBLE_PATHS` / `trim.file.getSharedAccessibleFolders` 校验与 `os.OpenRoot` 严格限制所有同步读写仅落在已授权目录内；同时 `app.sock` 以 `0600`（root 属主）监听并校验对端 UID 为 `0`、网关头 `X-Trim-Isadmin == "true"`，不暴露任何局域网端口。
 
 **3. `config/resource`**
 
@@ -728,14 +735,14 @@ micro_app             = true
 ```json
 {
   ".url": {
-    "fn-cloudsync.main": {
-      "title": "云盘同步",
+    "opensync.main": {
+      "title": "OpenSync",
       "desc": "NAS 与云盘多向同步",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
-      "gatewayPrefix": "/app/fn-cloudsync",
+      "gatewayPrefix": "/app/opensync",
       "gatewaySocket": "app.sock",
-      "url": "/app/fn-cloudsync",
+      "url": "/app/opensync",
       "allUsers": false
     }
   }
@@ -748,7 +755,7 @@ micro_app             = true
 #!/bin/bash
 set -euo pipefail
 
-BIN="${TRIM_APPDEST}/bin/fn-cloudsync"
+BIN="${TRIM_APPDEST}/bin/opensync"
 SOCK="${TRIM_APPDEST}/app.sock"
 VAR_DIR="${TRIM_PKGVAR}"
 ETC_DIR="${TRIM_PKGETC}"
@@ -783,7 +790,7 @@ case "${1:-}" in
             fi
             sleep 0.2
         done
-        echo "fn-cloudsync failed to start, check ${LOG_FILE}" >&2
+        echo "opensync failed to start, check ${LOG_FILE}" >&2
         exit 1
         ;;
     stop)
@@ -828,9 +835,9 @@ esac
 
 在 fnOS 真机上用最小 Hello World fpk 一次性验证 6 件事（均可在 1~2 天内完成）：
 
-1. **目录权限与属主继承**：`package` 用户读写已授权目录、其他用户新建文件的 ACL 继承、应用下载的文件在 fnOS 文件管理器中能否被管理员正常删改（决定下载文件 `umask`/权限位）。
-2. **`app.sock` 与网关透传**：确认 `$TRIM_APPDEST/app.sock` 路径与权限、确认普通用户打开桌面时看不到图标（`allUsers: false`），且手工请求 `/app/fn-cloudsync/` 时 `X-Trim-Isadmin` 确实为 `false`。
-3. **WebSocket 透传**：在局域网直连、桌面 iframe 内嵌、外网 FN Connect / 反向代理三种方式下测试 `/app/fn-cloudsync/api/v1/ws` 长连接保活。
+1. **目录权限与 TrimACL 继承（已完成真机定型）**：真机实测确认在 fnOS btrfs TrimACL 卷上，任意 `chmod()` 会触发内核 `trim_acl_chmod()` 写入 `<exclude inheritance permissions>` 并切断父目录对 `package` 用户的 ACL 继承；因此最终采用与官方应用一致的 `run-as: root`，配合应用层 `TRIM_DATA_ACCESSIBLE_PATHS` + `os.OpenRoot` 路径沙箱，同时避免在同步写入阶段对 TrimACL 卷调用破坏继承的 `chmod()`。
+2. **`app.sock` 与网关透传**：确认 `$TRIM_APPDEST/app.sock` 路径与权限、确认普通用户打开桌面时看不到图标（`allUsers: false`），且手工请求 `/app/opensync/` 时 `X-Trim-Isadmin` 确实为 `false`。
+3. **WebSocket 透传**：在局域网直连、桌面 iframe 内嵌、外网 FN Connect / 反向代理三种方式下测试 `/app/opensync/api/v1/ws` 长连接保活。
 4. **授权目录动态感知**：管理员在 fnOS「应用设置」增删授权目录后，验证应用是否会被重启，以及 `trim.file.getSharedAccessibleFolders` 能否实时反映变更。
 5. **inotify 上限**：实测 `cat /proc/sys/fs/inotify/max_user_watches`（决定默认告警阈值）。
 6. **前端 `@trimjs/web-app` 调起 `pickSharedFile`**：实测在 iframe 中唤起系统文件选择器并返回合法路径。

@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 // miniWebDAV is a minimal in-memory RFC 4918 WebDAV server for end-to-end Phase 1 API+Sync tests.
@@ -157,7 +157,7 @@ func TestPhase1EndToEndWebDAVSyncAndOAuth(t *testing.T) {
 	if err := os.MkdirAll(localSyncDir, 0o755); err != nil {
 		t.Fatalf("mkdir localSyncDir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(localSyncDir, "hello.txt"), []byte("hello fn-cloudsync phase1!"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(localSyncDir, "hello.txt"), []byte("hello opensync phase1!"), 0o644); err != nil {
 		t.Fatalf("write hello.txt: %v", err)
 	}
 	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", localSyncDir)
@@ -177,7 +177,7 @@ func TestPhase1EndToEndWebDAVSyncAndOAuth(t *testing.T) {
 		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
 	})
 
-	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
+	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
 	defer srv.Close()
 
 	adapter := NewStoreEngineAdapter(st, cipher, factory)
@@ -276,7 +276,7 @@ func TestPhase1EndToEndWebDAVSyncAndOAuth(t *testing.T) {
 	dav.mu.RLock()
 	uploaded, ok := dav.files["/sync/hello.txt"]
 	dav.mu.RUnlock()
-	if !ok || string(uploaded.data) != "hello fn-cloudsync phase1!" {
+	if !ok || string(uploaded.data) != "hello opensync phase1!" {
 		t.Fatalf("expected /sync/hello.txt on WebDAV server, ok=%v data=%q", ok, string(uploaded.data))
 	}
 

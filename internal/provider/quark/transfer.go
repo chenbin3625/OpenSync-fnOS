@@ -25,7 +25,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 type ossErrorXML struct {
@@ -303,7 +303,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		if resumePath != "" {
 			if saved, ok := loadUploadResumeState(resumePath); ok &&
 				saved.ParentFID == parentFID &&
-				strings.HasPrefix(saved.FileName, ".fncloudsync-up-") &&
+				strings.HasPrefix(saved.FileName, ".opensync-up-") &&
 				strings.HasSuffix(saved.FileName, "-"+fileName) &&
 				strings.TrimSpace(saved.TaskID) != "" &&
 				strings.TrimSpace(saved.UploadID) != "" {
@@ -311,7 +311,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 			}
 		}
 		if uploadName == fileName {
-			uploadName = ".fncloudsync-up-" + randomHex(6) + "-" + fileName
+			uploadName = ".opensync-up-" + randomHex(6) + "-" + fileName
 		}
 	}
 
@@ -397,7 +397,7 @@ func (c *Client) finalizeOverwriteSwap(
 	}
 	backupName := ""
 	if oldFID != "" && oldFID != newFID {
-		backupName = ".fncloudsync.tmp.swap.quark." + randomHex(16)
+		backupName = ".opensync.tmp.swap.quark." + randomHex(16)
 		if err := c.Rename(ctx, oldFID, backupName); err != nil {
 			recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
@@ -563,7 +563,7 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 	}
 
 	// Path 4: unknown-size (declaredSize < 0) non-seekable stream -> spool to temp file with defer cleanup.
-	tmp, err := os.CreateTemp("", "fn-cloudsync-quark-upload-*")
+	tmp, err := os.CreateTemp("", "opensync-quark-upload-*")
 	if err != nil {
 		return nil, fmt.Errorf("create quark upload temp spool: %w", err)
 	}

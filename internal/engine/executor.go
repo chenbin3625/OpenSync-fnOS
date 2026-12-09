@@ -17,7 +17,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 const (
@@ -965,7 +965,7 @@ func (s *execState) verifyLocalVersion(rel string, allowMissing, expectEmpty boo
 		if os.IsNotExist(err) && (!exists || allowMissing) {
 			return nil
 		}
-		return &nonRetryableError{err: fmt.Errorf("verify local version %q: %w", rel, err)}
+		return &nonRetryableError{err: wrapPermissionHint("verify local version", rel, err)}
 	}
 	if !exists || !MatchesLocalVersion(expected, info) {
 		return &nonRetryableError{err: fmt.Errorf("local entry %q changed after scanning", rel)}
@@ -1018,8 +1018,8 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 	s.suppress(absPath)
 	s.suppress(filepath.Dir(absPath))
 
-	if err := s.localRoot.MkdirAll(name, 0o755); err != nil {
-		return fmt.Errorf("mkdir local %q: %w", a.RelPath, err)
+	if err := mkdirAllInheritOwner(s.localRoot, name, 0o755); err != nil {
+		return wrapPermissionHint("mkdir local", a.RelPath, err)
 	}
 	if s.exec.watcher != nil {
 		s.exec.watcher.WatchDir(s.task.ID, absPath)
@@ -1027,7 +1027,7 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 
 	fi, err := s.localRoot.Stat(name)
 	if err != nil {
-		return fmt.Errorf("stat created local dir %q: %w", a.RelPath, err)
+		return wrapPermissionHint("stat created local dir", a.RelPath, err)
 	}
 	dev, ino := extractDevIno(fi)
 	rem, _ := s.lookupRemoteSnap(a.RelPath)
@@ -1125,8 +1125,8 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 	srcName := filepath.FromSlash(a.RelPath)
 	dstName := filepath.FromSlash(a.TargetPath)
 
-	if err := s.localRoot.MkdirAll(filepath.Dir(dstName), 0o755); err != nil {
-		return fmt.Errorf("prepare move local parent %q: %w", a.TargetPath, err)
+	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(dstName), 0o755); err != nil {
+		return wrapPermissionHint("prepare move local parent", a.TargetPath, err)
 	}
 	s.suppress(srcAbs)
 	s.suppress(dstAbs)
@@ -1147,6 +1147,9 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			}
 		}
 		if err := s.localRoot.Rename(srcName, dstName); err != nil {
+			if isPermissionError(err) {
+				return fmt.Errorf("move local %q -> %q（%s）: %w", a.RelPath, a.TargetPath, trimACLRemediationHint, err)
+			}
 			return fmt.Errorf("move local %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
 		if applied != nil {
@@ -1477,13 +1480,13 @@ func (s *execState) execUpload(a Action, started time.Time, result *transferResu
 func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry, int64, error) {
 	f, err := s.localRoot.Open(filepath.FromSlash(relPath))
 	if err != nil {
-		return BaselineEntry{}, 0, fmt.Errorf("open local file for upload %q: %w", relPath, err)
+		return BaselineEntry{}, 0, wrapPermissionHint("open local file for upload", relPath, err)
 	}
 	defer f.Close()
 
 	fi, err := f.Stat()
 	if err != nil {
-		return BaselineEntry{}, 0, fmt.Errorf("stat local file for upload %q: %w", relPath, err)
+		return BaselineEntry{}, 0, wrapPermissionHint("stat local file for upload", relPath, err)
 	}
 	if !fi.Mode().IsRegular() {
 		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q is not a regular file", relPath)}
@@ -1666,8 +1669,8 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	dirName := filepath.Dir(name)
 
 	s.suppress(dirPath)
-	if err := s.localRoot.MkdirAll(dirName, 0o755); err != nil {
-		return BaselineEntry{}, 0, fmt.Errorf("prepare download dir %q: %w", relPath, err)
+	if err := mkdirAllInheritOwner(s.localRoot, dirName, 0o755); err != nil {
+		return BaselineEntry{}, 0, wrapPermissionHint("prepare download dir", relPath, err)
 	}
 
 	remMeta, hasRem := s.lookupRemoteSnap(relPath)
@@ -1705,10 +1708,10 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		if verifyHash && partialInfo.Mode().IsRegular() && partialInfo.Size() > 0 && partialInfo.Size() < remMeta.Size {
 			offset = partialInfo.Size()
 		} else if err := s.localRoot.Remove(tmpName); err != nil {
-			return BaselineEntry{}, 0, fmt.Errorf("remove unusable download staging file %q: %w", relPath, err)
+			return BaselineEntry{}, 0, wrapPermissionHint("remove unusable download staging file", relPath, err)
 		}
 	} else if !os.IsNotExist(statErr) {
-		return BaselineEntry{}, 0, fmt.Errorf("inspect download staging file %q: %w", relPath, statErr)
+		return BaselineEntry{}, 0, wrapPermissionHint("inspect download staging file", relPath, statErr)
 	}
 
 	txID := s.exec.progress.StartTransfer(s.task.ID, relPath, "download", remMeta.Size)
@@ -1737,7 +1740,7 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	}
 	tmpFile, err := s.localRoot.OpenFile(tmpName, openFlags, 0o644)
 	if err != nil {
-		return BaselineEntry{}, 0, fmt.Errorf("create temp file for %q: %w", relPath, err)
+		return BaselineEntry{}, 0, wrapPermissionHint("create temp file for", relPath, err)
 	}
 
 	if offset > 0 {
@@ -1809,6 +1812,9 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		return BaselineEntry{}, 0, fmt.Errorf("download %q content hash mismatch", relPath)
 	}
 
+	// Inherit parent directory UID/GID before atomic rename when running as root.
+	inheritParentOwner(s.localRoot, tmpName)
+
 	// Preserve remote modification time when available.
 	if hasRem && remMeta.ModTimeNs > 0 {
 		mt := time.Unix(0, remMeta.ModTimeNs)
@@ -1826,12 +1832,12 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	}
 	if err := s.localRoot.Rename(tmpName, name); err != nil {
 		_ = s.localRoot.Remove(tmpName)
-		return BaselineEntry{}, 0, fmt.Errorf("atomic rename download %q: %w", relPath, err)
+		return BaselineEntry{}, 0, wrapPermissionHint("atomic rename download", relPath, err)
 	}
 
 	fi, err := s.localRoot.Stat(name)
 	if err != nil {
-		return BaselineEntry{}, 0, fmt.Errorf("stat downloaded %q: %w", relPath, err)
+		return BaselineEntry{}, 0, wrapPermissionHint("stat downloaded", relPath, err)
 	}
 	dev, ino := extractDevIno(fi)
 
@@ -1870,7 +1876,7 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	s.suppress(filepath.Dir(absPath))
 
 	if err := s.localRoot.Remove(filepath.FromSlash(a.RelPath)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("delete local %q: %w", a.RelPath, err)
+		return wrapPermissionHint("delete local", a.RelPath, err)
 	}
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
@@ -1908,8 +1914,8 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 	}
 	trashName := filepath.FromSlash(trashRel)
 
-	if err := s.localRoot.MkdirAll(filepath.Dir(trashName), 0o755); err != nil {
-		return fmt.Errorf("prepare trash dir for %q: %w", a.RelPath, err)
+	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(trashName), 0o755); err != nil {
+		return wrapPermissionHint("prepare trash dir for", a.RelPath, err)
 	}
 
 	s.suppress(absPath)
@@ -2012,8 +2018,8 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	srcName := filepath.FromSlash(a.RelPath)
 	copyName := filepath.FromSlash(a.TargetPath)
 
-	if err := s.localRoot.MkdirAll(filepath.Dir(copyName), 0o755); err != nil {
-		return fmt.Errorf("prepare conflict copy parent %q: %w", a.TargetPath, err)
+	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(copyName), 0o755); err != nil {
+		return wrapPermissionHint("prepare conflict copy parent", a.TargetPath, err)
 	}
 
 	s.suppress(srcAbs)
@@ -2030,6 +2036,9 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			return err
 		}
 		if err := s.localRoot.Rename(srcName, copyName); err != nil {
+			if isPermissionError(err) {
+				return fmt.Errorf("conflict rename %q -> %q（%s）: %w", a.RelPath, a.TargetPath, trimACLRemediationHint, err)
+			}
 			return fmt.Errorf("conflict rename %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
 		state.renamed = true
@@ -2073,8 +2082,8 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	// Step 3: Materialize remote's original at RelPath and commit its baseline.
 	if a.RemoteSideEntryType == EntryDir {
 		s.suppress(srcAbs)
-		if err := s.localRoot.MkdirAll(srcName, 0o755); err != nil {
-			return fmt.Errorf("conflict mkdir local %q: %w", a.RelPath, err)
+		if err := mkdirAllInheritOwner(s.localRoot, srcName, 0o755); err != nil {
+			return wrapPermissionHint("conflict mkdir local", a.RelPath, err)
 		}
 		if s.exec.watcher != nil {
 			s.exec.watcher.WatchDir(s.task.ID, srcAbs)
@@ -2201,6 +2210,45 @@ func moveFileSafe(root *os.Root, src, dst string) error {
 		_ = root.Remove(dst)
 		return closeErr
 	}
+	inheritParentOwner(root, dst)
 	_ = root.Chtimes(dst, fi.ModTime(), fi.ModTime())
 	return root.Remove(src)
+}
+
+func mkdirAllInheritOwner(root *os.Root, name string, perm os.FileMode) error {
+	clean := filepath.Clean(name)
+	if clean == "" || clean == "." {
+		return nil
+	}
+	if fi, err := root.Stat(clean); err == nil && fi.IsDir() {
+		return nil
+	}
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		if fi, err := root.Stat(cur); err == nil {
+			if !fi.IsDir() {
+				return root.MkdirAll(clean, perm)
+			}
+			continue
+		}
+		if err := root.Mkdir(cur, perm); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				if fi, statErr := root.Stat(cur); statErr == nil && fi.IsDir() {
+					continue
+				}
+			}
+			return err
+		}
+		inheritParentOwner(root, cur)
+	}
+	return nil
 }

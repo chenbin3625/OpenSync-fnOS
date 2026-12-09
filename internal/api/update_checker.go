@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 const (
@@ -426,7 +426,7 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 		return mergePrevOnErr(fmt.Sprintf("构造更新请求失败：%v", err))
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", fmt.Sprintf("fn-cloudsync/%s", currentVer))
+	req.Header.Set("User-Agent", fmt.Sprintf("opensync/%s", currentVer))
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -626,7 +626,7 @@ func (s *Server) handleDownloadUpdateAsset(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "DOWNLOAD_REQUEST_FAILED", err.Error())
 		return
 	}
-	req.Header.Set("User-Agent", fmt.Sprintf("fn-cloudsync/%s", s.updateCurrentVersion()))
+	req.Header.Set("User-Agent", fmt.Sprintf("opensync/%s", s.updateCurrentVersion()))
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

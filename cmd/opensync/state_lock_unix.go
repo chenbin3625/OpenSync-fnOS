@@ -33,7 +33,7 @@ func lockStateDirectory(dir string) (*os.File, error) {
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another fn-cloudsync instance is using the data directory %s: %w", dir, err)
+			return nil, fmt.Errorf("another opensync instance is using the data directory %s: %w", dir, err)
 		}
 		return nil, fmt.Errorf("lock state directory: %w", err)
 	}

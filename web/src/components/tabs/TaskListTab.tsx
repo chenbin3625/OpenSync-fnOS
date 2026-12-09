@@ -7,6 +7,7 @@ import {
   List,
   Modal,
   Popconfirm,
+  Popover,
   Space,
   Spin,
   Switch,
@@ -31,6 +32,7 @@ import {
   IconSync,
 } from '@douyinfe/semi-icons';
 import { api, type RemoteItem, type SyncTaskItem } from '../../lib/api';
+import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
 import { SYNOLOGY_MODE_LABELS, getSyncDirectionArrow } from '../../lib/cloudsync';
 import {
   CONFLICT_POLICY_LABELS,
@@ -41,6 +43,7 @@ import {
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
 import { EmptyState, ListSkeleton, StatusBadge, TableSkeleton, type StatusTone } from '../SemiFeedback';
+import TrimAclHint from '../TrimAclHint';
 
 const { Text } = Typography;
 
@@ -85,6 +88,13 @@ export default function TaskListTab({
     () => tasks.filter((t) => t.status === 'circuit_open'),
     [tasks],
   );
+
+  const activeAclErrorTask = useMemo(() => {
+    if (selectedTask && isTrimAclPermissionError(selectedTask.last_error)) {
+      return selectedTask;
+    }
+    return tasks.find((t) => isTrimAclPermissionError(t.last_error)) ?? null;
+  }, [selectedTask, tasks]);
 
   const isSelectedPaused = selectedTask
     ? selectedTask.status === 'paused' || !selectedTask.enabled
@@ -285,6 +295,7 @@ export default function TaskListTab({
               : 'normal';
         const statusLabel = getStatusTagMeta(status).label;
         const hasError = Boolean(record.last_error && record.last_error.trim());
+        const isAclError = hasError && isTrimAclPermissionError(record.last_error);
 
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -294,22 +305,71 @@ export default function TaskListTab({
                 label={statusLabel}
                 textType={isErr ? 'danger' : isPaused ? 'tertiary' : 'secondary'}
               />
-              {hasError && (
-                <Tooltip
+              {isAclError ? (
+                <Popover
+                  trigger="click"
+                  position="bottomLeft"
+                  stopPropagation
                   content={
-                    <div style={{ maxWidth: 340, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                      {record.last_error}
+                    <div
+                      style={{
+                        maxWidth: 'min(480px, calc(100vw - 32px))',
+                        padding: '10px 12px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <Text strong type="danger" size="small">
+                        任务权限异常（{record.local_path}）
+                      </Text>
+                      <div
+                        className="cs-code"
+                        style={{
+                          maxHeight: 160,
+                          overflowY: 'auto',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                          color: 'var(--semi-color-danger)',
+                        }}
+                      >
+                        {record.last_error}
+                      </div>
+                      <TrimAclHint
+                        error={record.last_error}
+                        localPath={record.local_path}
+                        compact
+                      />
                     </div>
                   }
                 >
-                  <IconInfoCircle
+                  <Tag
                     size="small"
-                    style={{
-                      color: isErr ? 'var(--semi-color-danger)' : 'var(--semi-color-text-2)',
-                      cursor: 'help',
-                    }}
-                  />
-                </Tooltip>
+                    color="amber"
+                    type="light"
+                    style={{ cursor: 'pointer', flexShrink: 0 }}
+                  >
+                    权限排查
+                  </Tag>
+                </Popover>
+              ) : (
+                hasError && (
+                  <Tooltip
+                    content={
+                      <div style={{ maxWidth: 340, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                        {record.last_error}
+                      </div>
+                    }
+                  >
+                    <IconInfoCircle
+                      size="small"
+                      style={{
+                        color: isErr ? 'var(--semi-color-danger)' : 'var(--semi-color-text-2)',
+                        cursor: 'help',
+                      }}
+                    />
+                  </Tooltip>
+                )
               )}
             </Space>
             <Text size="small" type="tertiary" className="cs-mono" style={{ whiteSpace: 'nowrap' }}>
@@ -523,6 +583,13 @@ export default function TaskListTab({
         />
       ))}
 
+      {!isMobile && activeAclErrorTask && (
+        <TrimAclHint
+          error={activeAclErrorTask.last_error}
+          localPath={activeAclErrorTask.local_path}
+        />
+      )}
+
       <Card
         header={toolbarHeader}
         headerLine
@@ -626,9 +693,16 @@ export default function TaskListTab({
                           </Text>
 
                           {hasError && (
-                            <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
-                              {record.last_error}
-                            </Text>
+                            <>
+                              <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
+                                {record.last_error}
+                              </Text>
+                              <TrimAclHint
+                                error={record.last_error}
+                                localPath={record.local_path}
+                                compact
+                              />
+                            </>
                           )}
 
                           <div

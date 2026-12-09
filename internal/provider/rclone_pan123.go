@@ -83,7 +83,7 @@ func GetPan123Opener() Pan123Opener {
 func init() {
 	fs.Register(&fs.RegInfo{
 		Name:        "pan123",
-		Description: "123Pan (fn-cloudsync dual-protocol backend)",
+		Description: "123Pan (opensync dual-protocol backend)",
 		NewFs:       newPan123Fs,
 		Overview:    &overview.BackendConfig{},
 		Options: []fs.Option{

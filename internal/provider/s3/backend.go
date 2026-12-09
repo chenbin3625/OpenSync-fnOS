@@ -1,4 +1,4 @@
-// Copyright 2026 fn-cloudsync Contributors
+// Copyright 2026 opensync Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 package s3
@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // Compile-time check that *Client implements provider.Backend directly.

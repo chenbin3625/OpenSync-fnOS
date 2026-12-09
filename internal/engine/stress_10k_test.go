@@ -21,14 +21,14 @@ import (
 // multi-round concurrent local+remote mutations, and mid-run / mid-conflict
 // crash injection.
 //
-// Set FNCS_STRESS_SEEDS=10000 to run the full 10,000-seed release gate
+// Set OPENSYNC_STRESS_SEEDS=10000 to run the full 10,000-seed release gate
 // (defaults to 200 seeds for standard `go test` runs).
 func TestStressBidirectionalModel(t *testing.T) {
 	totalSeeds := 200
-	if raw := strings.TrimSpace(os.Getenv("FNCS_STRESS_SEEDS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("OPENSYNC_STRESS_SEEDS")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 {
-			t.Fatalf("invalid FNCS_STRESS_SEEDS=%q: must be a positive integer", raw)
+			t.Fatalf("invalid OPENSYNC_STRESS_SEEDS=%q: must be a positive integer", raw)
 		}
 		totalSeeds = parsed
 	}
@@ -251,7 +251,7 @@ func runBidirectionalStressSeed(
 					totalMidConflictCrs.Add(1)
 				}
 				// Simulate daemon restart recovery GC of orphaned engine temp staging files
-				// (e.g. .fncloudsync.tmp.swap.* left behind when a process crashes between swap legs).
+				// (e.g. .opensync.tmp.swap.* left behind when a process crashes between swap legs).
 				gcOrphanedTempFiles(eng)
 				continue
 			}

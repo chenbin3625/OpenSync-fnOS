@@ -5,6 +5,7 @@ import {
   Card,
   Descriptions,
   List,
+  Popover,
   Progress,
   Skeleton,
   Space,
@@ -34,6 +35,7 @@ import {
   type TransferLogItem,
 } from '../../lib/api';
 import type { SpeedSample } from '../../lib/ws';
+import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
 import {
   ACTION_TYPE_TEXT,
   SYNOLOGY_MODE_LABELS,
@@ -58,6 +60,7 @@ import {
   type StatusTone,
 } from '../SemiFeedback';
 import SpeedChart from '../SpeedChart';
+import TrimAclHint from '../TrimAclHint';
 
 const { Text, Title } = Typography;
 const LOG_TABLE_SCROLL = { x: 'max(100%, 760px)' };
@@ -251,27 +254,93 @@ export default function OverviewTab({
     {
       title: '文件路径',
       dataIndex: 'rel_path',
-      render: (path: string, record) => (
-        <div style={{ minWidth: 0, width: '100%' }}>
-          <Text
-            className="cs-mono"
-            ellipsis={{ showTooltip: true }}
-            style={{ display: 'block', maxWidth: '100%' }}
-          >
-            {path}
-          </Text>
-          {record.error_msg && (
+      render: (path: string, record) => {
+        const isAclErr = Boolean(record.error_msg && isTrimAclPermissionError(record.error_msg));
+        return (
+          <div style={{ minWidth: 0, width: '100%' }}>
             <Text
-              size="small"
-              type="danger"
+              className="cs-mono"
               ellipsis={{ showTooltip: true }}
-              style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
+              style={{ display: 'block', maxWidth: '100%' }}
             >
-              {record.error_msg}
+              {path}
             </Text>
-          )}
-        </div>
-      ),
+            {record.error_msg &&
+              (isAclErr ? (
+                <Popover
+                  trigger="click"
+                  position="bottomLeft"
+                  content={
+                    <div
+                      style={{
+                        maxWidth: 'min(480px, calc(100vw - 32px))',
+                        padding: '10px 12px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <Text strong type="danger" size="small">
+                        传输权限异常
+                      </Text>
+                      <div
+                        className="cs-code"
+                        style={{
+                          maxHeight: 160,
+                          overflowY: 'auto',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                          color: 'var(--semi-color-danger)',
+                        }}
+                      >
+                        {record.error_msg}
+                      </div>
+                      <TrimAclHint
+                        error={record.error_msg}
+                        localPath={taskPathMap.get(record.task_id)}
+                        relPath={record.rel_path}
+                        compact
+                      />
+                    </div>
+                  }
+                >
+                  <span
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      marginTop: 2,
+                      cursor: 'pointer',
+                      minWidth: 0,
+                      width: '100%',
+                    }}
+                  >
+                    <Text
+                      size="small"
+                      type="danger"
+                      ellipsis={{ showTooltip: true }}
+                      style={{ minWidth: 0, flex: '0 1 auto' }}
+                    >
+                      {record.error_msg}
+                    </Text>
+                    <Tag size="small" color="amber" type="light" style={{ flexShrink: 0 }}>
+                      权限排查
+                    </Tag>
+                  </span>
+                </Popover>
+              ) : (
+                <Text
+                  size="small"
+                  type="danger"
+                  ellipsis={{ showTooltip: true }}
+                  style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
+                >
+                  {record.error_msg}
+                </Text>
+              ))}
+          </div>
+        );
+      },
     },
     {
       title: '大小',
@@ -878,12 +947,54 @@ export default function OverviewTab({
                         >
                           {getSyncDirectionArrow(task.mode)} {task.remote_path}
                         </Text>
-                        <Space spacing={6} style={{ marginTop: 3 }}>
+                        <Space spacing={6} style={{ marginTop: 3 }} wrap>
                           <StatusBadge
                             tone={tone}
                             label={getStatusTagMeta(task.status).label}
                             textType={isErr ? 'danger' : 'tertiary'}
                           />
+                          {isTrimAclPermissionError(task.last_error) && (
+                            <Popover
+                              trigger="click"
+                              position="bottomLeft"
+                              content={
+                                <div
+                                  style={{
+                                    maxWidth: 'min(480px, calc(100vw - 32px))',
+                                    padding: '10px 12px',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <Text strong type="danger" size="small">
+                                    任务权限异常（{task.local_path}）
+                                  </Text>
+                                  <div
+                                    className="cs-code"
+                                    style={{
+                                      maxHeight: 160,
+                                      overflowY: 'auto',
+                                      whiteSpace: 'pre-wrap',
+                                      wordBreak: 'break-all',
+                                      color: 'var(--semi-color-danger)',
+                                    }}
+                                  >
+                                    {task.last_error}
+                                  </div>
+                                  <TrimAclHint
+                                    error={task.last_error}
+                                    localPath={task.local_path}
+                                    compact
+                                  />
+                                </div>
+                              }
+                            >
+                              <Tag size="small" color="amber" type="light" style={{ cursor: 'pointer' }}>
+                                权限排查
+                              </Tag>
+                            </Popover>
+                          )}
                           <Text size="small" type="tertiary" className="cs-mono">
                             · {task.last_sync_at ? formatTimestamp(task.last_sync_at) : '尚未同步'}
                           </Text>
@@ -1007,9 +1118,17 @@ export default function OverviewTab({
                         <div className="cs-mobile-card-path">{record.rel_path}</div>
 
                         {record.error_msg && (
-                          <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
-                            {record.error_msg}
-                          </Text>
+                          <>
+                            <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
+                              {record.error_msg}
+                            </Text>
+                            <TrimAclHint
+                              error={record.error_msg}
+                              localPath={taskPathMap.get(record.task_id)}
+                              relPath={record.rel_path}
+                              compact
+                            />
+                          </>
                         )}
 
                         <div className="cs-mobile-card-row">

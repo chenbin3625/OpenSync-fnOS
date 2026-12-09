@@ -70,9 +70,9 @@ import CreateConnectionWizard, {
 
 const { Text } = Typography;
 
-const THEME_STORAGE_KEY = 'fn-cloudsync-theme';
-const SELECTED_REMOTE_KEY = 'fn-cloudsync-selected-remote';
-const DISMISSED_UPDATE_KEY = 'fn-cloudsync-dismissed-update';
+const THEME_STORAGE_KEY = 'opensync-theme';
+const SELECTED_REMOTE_KEY = 'opensync-selected-remote';
+const DISMISSED_UPDATE_KEY = 'opensync-dismissed-update';
 
 type ConnectionTabKey = 'overview' | 'tasks' | 'schedule' | 'settings' | 'history';
 type GlobalHistoryTabKey = 'logs' | 'conflicts' | 'runs';
@@ -476,7 +476,7 @@ export default function App() {
                   const ok = await openFnOSAppSettings();
                   if (!ok) {
                     notify.warning(
-                      '未能唤起应用设置，请从桌面「应用中心 → 云盘同步 → 应用设置」手动打开',
+                      '未能唤起应用设置，请从桌面「应用中心 → OpenSync → 应用设置」手动打开',
                     );
                   }
                 }}

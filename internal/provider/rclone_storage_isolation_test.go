@@ -10,7 +10,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 func TestRcloneStorageIsolatesBackendSectionsAndCredentialRefresh(t *testing.T) {
@@ -75,7 +75,7 @@ func TestRcloneStorageIsolatesBackendSectionsAndCredentialRefresh(t *testing.T) 
 	}
 
 	first := open("initial-first")
-	t.Setenv("RCLONE_QUARK_USER_AGENT", "fn-cloudsync-isolation-test")
+	t.Setenv("RCLONE_QUARK_USER_AGENT", "opensync-isolation-test")
 	second := open("initial-second")
 	for _, f := range []*fixture{first, second} {
 		if _, ok := fs.ConfigFileGet(f.crypt, "remote"); !ok {

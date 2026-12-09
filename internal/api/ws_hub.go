@@ -126,7 +126,7 @@ func (h *WSHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Timestamp: time.Now().UnixMilli(),
 		Payload: map[string]any{
 			"clients": len(h.clients) + 1,
-			"message": "connected to fn-cloudsync ws",
+			"message": "connected to opensync ws",
 		},
 	})
 	client.send <- hello

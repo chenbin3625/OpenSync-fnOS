@@ -95,11 +95,11 @@ func TestIgnoreMatcher(t *testing.T) {
 		{"#recycle", true, true},
 		{"#recycle/deleted.pdf", false, true},
 		{"share/#recycle/sub/a.txt", false, true},
-		{".fncloudsync.tmp.01JXYZ", false, true},
-		{"docs/.fncloudsync.tmp.swap.1", false, true},
-		{".fncloudsync_trash", true, true},
-		{".fncloudsync_trash/old/doc.txt", false, true},
-		{".fncloudsync_trash", false, false}, // dir-only rule does not match regular file
+		{".opensync.tmp.01JXYZ", false, true},
+		{"docs/.opensync.tmp.swap.1", false, true},
+		{".opensync_trash", true, true},
+		{".opensync_trash/old/doc.txt", false, true},
+		{".opensync_trash", false, false}, // dir-only rule does not match regular file
 
 		// Custom rules
 		{"app.log", false, true},
@@ -133,8 +133,8 @@ func TestIgnoreMatcher(t *testing.T) {
 		map[string]LocalEntry{
 			".DS_Store":                     locFile(".DS_Store", 10, 100, "h1", 1),
 			"photos/@eaDir/thumb.jpg":       locFile("photos/@eaDir/thumb.jpg", 20, 100, "h2", 2),
-			".fncloudsync.tmp.swap.9":       locFile(".fncloudsync.tmp.swap.9", 30, 100, "h3", 3),
-			".fncloudsync_trash/backup.txt": locFile(".fncloudsync_trash/backup.txt", 40, 100, "h4", 4),
+			".opensync.tmp.swap.9":       locFile(".opensync.tmp.swap.9", 30, 100, "h3", 3),
+			".opensync_trash/backup.txt": locFile(".opensync_trash/backup.txt", 40, 100, "h4", 4),
 			"#recycle/old.txt":              locFile("#recycle/old.txt", 50, 100, "h5", 5),
 			"keep.txt":                      locFile("keep.txt", 60, 100, "h6", 6),
 		},
@@ -655,7 +655,7 @@ func TestSingleDirectionModes(t *testing.T) {
 		if len(res.Actions) != 4 {
 			t.Fatalf("expected 4 actions, got %+v", res.Actions)
 		}
-		if res.Actions[3].Type != ActionTrashLocal || res.Actions[3].TargetPath != ".fncloudsync_trash/del_remote.txt" {
+		if res.Actions[3].Type != ActionTrashLocal || res.Actions[3].TargetPath != ".opensync_trash/del_remote.txt" {
 			t.Fatalf("expected TrashLocal for del_remote.txt, got %+v", res.Actions[3])
 		}
 	})

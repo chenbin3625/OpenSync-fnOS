@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 )
 
 func openTestStore(t *testing.T) (*Store, *config.Cipher) {

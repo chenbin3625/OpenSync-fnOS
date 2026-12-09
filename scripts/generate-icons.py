@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crisp PNG app icons for fn-cloudsync without external dependencies."""
+"""Generate crisp PNG app icons for opensync without external dependencies."""
 
 from __future__ import annotations
 

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // tokenBucket implements a lightweight, dependency-free token bucket limiter.

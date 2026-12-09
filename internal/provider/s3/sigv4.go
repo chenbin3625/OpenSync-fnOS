@@ -1,4 +1,4 @@
-// Copyright 2026 fn-cloudsync Contributors
+// Copyright 2026 opensync Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 package s3

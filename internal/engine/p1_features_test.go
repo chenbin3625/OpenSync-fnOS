@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // --- ActionQueueStore test double wrapping mockStateStore ---
@@ -846,7 +846,7 @@ func TestExecutorResumableDownloadMidStreamDrop(t *testing.T) {
 		t.Fatalf("run stats = DownloadedCnt=%d BytesDown=%d, want 1 / %d", run.DownloadedCnt, run.BytesDown, len(payload))
 	}
 
-	// Verify no leftover .fncloudsync.tmp.* files remain.
+	// Verify no leftover .opensync.tmp.* files remain.
 	_ = filepath.WalkDir(localRoot, func(p string, d os.DirEntry, _ error) error {
 		if d != nil && strings.HasPrefix(d.Name(), TempPrefix) {
 			t.Errorf("leftover temp file after resumed download: %s", p)

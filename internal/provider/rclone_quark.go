@@ -62,13 +62,13 @@ func GetQuarkOpener() QuarkOpener {
 func init() {
 	registerQuarkFamilyFs(
 		string(DriverQuark),
-		"Quark Pan (fn-cloudsync clean-room backend)",
+		"Quark Pan (opensync clean-room backend)",
 		"Browser Cookie header string for Quark Pan.",
 		"Override Quark API base URL (optional, defaults to https://drive-pc.quark.cn).",
 	)
 	registerQuarkFamilyFs(
 		string(DriverUC),
-		"UC Pan (fn-cloudsync clean-room backend)",
+		"UC Pan (opensync clean-room backend)",
 		"Browser Cookie header string for UC Pan.",
 		"Override UC API base URL (optional, defaults to https://pc-api.uc.cn).",
 	)

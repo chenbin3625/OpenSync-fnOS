@@ -15,7 +15,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 const (
@@ -1225,18 +1225,19 @@ func (s *Scheduler) executeTaskRun(
 	scanCtx, cancelScan := context.WithCancel(runCtx)
 	defer cancelScan()
 	var (
-		localSnap  map[string]LocalEntry
-		localErr   error
-		remoteSnap map[string]RemoteEntry
-		nextCursor string
-		remoteErr  error
-		remoteFull bool
-		scanWG     sync.WaitGroup
+		localSnap   map[string]LocalEntry
+		localReport LocalScanReport
+		localErr    error
+		remoteSnap  map[string]RemoteEntry
+		nextCursor  string
+		remoteErr   error
+		remoteFull  bool
+		scanWG      sync.WaitGroup
 	)
 	scanWG.Add(2)
 	go func() {
 		defer scanWG.Done()
-		localSnap, localErr = scanLocalRoot(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+		localSnap, localReport, localErr = scanLocalRootWithReport(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
 		if localErr != nil {
 			cancelScan()
 		}
@@ -1313,7 +1314,7 @@ func (s *Scheduler) executeTaskRun(
 				return loaded
 			}
 		}
-		if hashErr := populateCrossSideLocalHashes(runCtx, localRoot, baseline, loadPrevLocal, localSnap, remoteSnap, diffCaps); hashErr != nil {
+		if hashErr := populateCrossSideLocalHashes(runCtx, localRoot, baseline, loadPrevLocal, localSnap, remoteSnap, diffCaps, &localReport); hashErr != nil {
 			if finishIfCanceled() {
 				return
 			}
@@ -1477,10 +1478,28 @@ func (s *Scheduler) executeTaskRun(
 		return
 	}
 
+	permSummary := formatPermissionDeniedSummary(localReport)
+	if localReport.PermissionDeniedCount > 0 {
+		slog.Warn("local scan skipped permission-denied paths",
+			"task_id", spec.ID,
+			"run_id", run.ID,
+			"count", localReport.PermissionDeniedCount,
+			"samples", localReport.PermissionDeniedPaths,
+		)
+	}
+
 	if execRes.err != nil || run.FailedCnt > 0 {
 		errSummary := run.ErrorSummary
 		if errSummary == "" && execRes.err != nil {
 			errSummary = execRes.err.Error()
+		}
+		if permSummary != "" {
+			if errSummary == "" {
+				errSummary = permSummary
+			} else {
+				errSummary = errSummary + "；" + permSummary
+			}
+			run.ErrorSummary = errSummary
 		}
 		succeeded := run.UploadedCnt + run.DownloadedCnt + run.MovedCnt + run.DeletedCnt
 		if succeeded > 0 {
@@ -1498,6 +1517,10 @@ func (s *Scheduler) executeTaskRun(
 	tr.retryAfter = time.Time{}
 	tr.partialRetryPending = false
 	s.mu.Unlock()
+	if localReport.PermissionDeniedCount > 0 {
+		finishRun(RunStatusPartial, StatusIdle, permSummary)
+		return
+	}
 	finishRun(RunStatusSuccess, StatusIdle, "")
 }
 

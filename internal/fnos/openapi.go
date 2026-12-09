@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultOpenAPISocketPath = "/var/run/trim_open_gateway_apiscope.socket"
-	trashDirName             = ".fncloudsync_trash"
+	trashDirName             = ".opensync_trash"
 	trashStampLayout         = "20060102-150405"
 	maxOpenAPIResponseBytes  = 4 << 20
 )
@@ -304,9 +304,9 @@ func (m *Manager) DynamicAuthorizedRoots(ctx context.Context) []string {
 	return normalizeAbsPaths(combined)
 }
 
-// CleanupTrashDirs inspects <root>/.fncloudsync_trash/ subdirectories for each task root
+// CleanupTrashDirs inspects <root>/.opensync_trash/ subdirectories for each task root
 // and safely removes expired YYYYMMDD-HHMMSS timestamped subdirectories older than retentionDays.
-// It never follows symlinks or escapes <root>/.fncloudsync_trash.
+// It never follows symlinks or escapes <root>/.opensync_trash.
 func CleanupTrashDirs(taskRoots []string, retentionDays int) (int, error) {
 	if retentionDays < 1 {
 		retentionDays = 14

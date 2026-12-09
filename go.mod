@@ -1,4 +1,4 @@
-module github.com/fn-cloudsync/fn-cloudsync
+module github.com/chenbin3625/OpenSync-fnOS
 
 go 1.26.0
 

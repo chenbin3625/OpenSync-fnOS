@@ -16,7 +16,7 @@ for var_name in TRIM_APPDEST TRIM_PKGVAR TRIM_PKGETC; do
     fi
 done
 
-BIN="${TRIM_APPDEST}/bin/fn-cloudsync"
+BIN="${TRIM_APPDEST}/bin/opensync"
 SOCK="${TRIM_APPDEST}/app.sock"
 VAR_DIR="${TRIM_PKGVAR}"
 ETC_DIR="${TRIM_PKGETC}"
@@ -36,10 +36,17 @@ case "${1:-}" in
             exit 0
         fi
         if [ ! -x "${BIN}" ]; then
-            fail "fn-cloudsync 可执行文件缺失或无执行权限：${BIN}"
+            fail "opensync 可执行文件缺失或无执行权限：${BIN}"
         fi
 
         mkdir -p "${VAR_DIR}/logs" "${ETC_DIR}" || fail "无法创建运行目录：${VAR_DIR}/logs 或 ${ETC_DIR}"
+        chmod 0750 "${VAR_DIR}/logs" 2>/dev/null || true
+        if [ "${VAR_DIR}" != "${TRIM_APPDEST}" ]; then
+            chmod 0750 "${VAR_DIR}" 2>/dev/null || true
+        fi
+        if [ "${ETC_DIR}" != "${TRIM_APPDEST}" ]; then
+            chmod 0700 "${ETC_DIR}" 2>/dev/null || true
+        fi
         rm -f "${PID_FILE}" "${SOCK}" || true
 
         RCLONE_CONFIG=/dev/null nohup "${BIN}" \
@@ -68,9 +75,9 @@ case "${1:-}" in
             rm -f "${PID_FILE}" "${SOCK}" || true
         fi
         if [ -n "${detail}" ]; then
-            fail "fn-cloudsync 启动失败（详见 ${LOG_FILE}）：${detail}"
+            fail "opensync 启动失败（详见 ${LOG_FILE}）：${detail}"
         fi
-        fail "fn-cloudsync 启动超时（10s），请检查日志：${LOG_FILE}"
+        fail "opensync 启动超时（10s），请检查日志：${LOG_FILE}"
         ;;
     stop)
         if ! is_running; then

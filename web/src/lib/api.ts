@@ -10,11 +10,11 @@ interface ApiEnvelope<T> {
   error?: ApiError;
 }
 
-const GATEWAY_PREFIX = '/app/fn-cloudsync';
+const GATEWAY_PREFIX = '/app/opensync';
 
 /**
  * Resolves the active base path so API & WebSocket calls work seamlessly
- * under fnOS gateway (/app/fn-cloudsync or /app/fn-cloudsync/) and local dev (/).
+ * under fnOS gateway (/app/opensync or /app/opensync/) and local dev (/).
  */
 export function getGatewayBasePath(): string {
   const p = window.location.pathname;

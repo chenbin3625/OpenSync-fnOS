@@ -9,6 +9,7 @@ import {
   InputGroup,
   List,
   Modal,
+  Popover,
   Space,
   Spin,
   Tag,
@@ -28,6 +29,7 @@ import {
   IconSetting,
 } from '@douyinfe/semi-icons';
 import { api, type FolderEntry, type SyncTaskItem } from '../lib/api';
+import { isTrimAclPermissionError } from '../lib/aclDiagnosis';
 import { findLocalPathConflict, formatLocalPathConflictMessage } from '../lib/cloudsync';
 import { formatBytes } from '../lib/format';
 import {
@@ -38,6 +40,7 @@ import {
 } from '../lib/fnosSdk';
 import { notify } from '../lib/notify';
 import { EmptyState, ListSkeleton } from './SemiFeedback';
+import TrimAclHint from './TrimAclHint';
 
 const { Text } = Typography;
 
@@ -283,7 +286,7 @@ export default function FolderPickerModal({
   const handleOpenFnOSAppSettings = async () => {
     const ok = await openFnOSAppSettings();
     if (!ok) {
-      notify.warning('未能唤起飞牛应用设置，请从桌面「应用中心 → 云盘同步 → 应用设置」手动授权目录');
+      notify.warning('未能唤起飞牛应用设置，请从桌面「应用中心 → OpenSync → 应用设置」手动授权目录');
     }
   };
 
@@ -333,6 +336,14 @@ export default function FolderPickerModal({
   const loading = mode === 'local' ? localLoading : remoteLoading;
   const fetching = mode === 'local' ? localFetching : remoteFetching;
   const error = mode === 'local' ? localError : remoteError;
+  const localErrorMessage =
+    mode === 'local' && localError
+      ? localError instanceof Error
+        ? localError.message
+        : String(localError)
+      : '';
+  const isLocalPermissionErr =
+    mode === 'local' && Boolean(localErrorMessage) && isTrimAclPermissionError(localErrorMessage);
   const isRemoteAuthErr =
     mode === 'remote' && Boolean(remoteError) && isAuthExpiredMessage(remoteError);
   const showEmptyLocalNoRoots =
@@ -588,7 +599,7 @@ export default function FolderPickerModal({
                     variant="noAccess"
                     compact
                     title="暂无已授权的本地共享目录"
-                    description="请通过飞牛系统选择器授权共享目录，或前往「应用中心 → 云盘同步 → 应用设置」配置可访问文件夹"
+                    description="请通过飞牛系统选择器授权共享目录，或前往「应用中心 → OpenSync → 应用设置」配置可访问文件夹"
                   >
                     {(sdkSupported || inIframe) && (
                       <Space spacing={8}>
@@ -720,9 +731,29 @@ export default function FolderPickerModal({
                                   </Tooltip>
                                 )}
                                 {!entry.readable && (
-                                  <Tag size="small" color="red" type="light" style={{ flexShrink: 0 }}>
-                                    不可读
-                                  </Tag>
+                                  <Popover
+                                    trigger="click"
+                                    position="bottomRight"
+                                    stopPropagation
+                                    content={
+                                      <div style={{ maxWidth: 'min(440px, calc(100vw - 32px))', padding: 8 }}>
+                                        <TrimAclHint
+                                          error={`open ${entry.path}: permission denied`}
+                                          localPath={entry.path}
+                                          compact
+                                        />
+                                      </div>
+                                    }
+                                  >
+                                    <Tag
+                                      size="small"
+                                      color="red"
+                                      type="light"
+                                      style={{ flexShrink: 0, cursor: 'pointer' }}
+                                    >
+                                      不可读 · 排查
+                                    </Tag>
+                                  </Popover>
                                 )}
                               </div>
                               {friendly && (
@@ -873,6 +904,14 @@ export default function FolderPickerModal({
             )}
           </div>
         </Card>
+
+        {isLocalPermissionErr && (
+          <TrimAclHint
+            error={localErrorMessage}
+            localPath={browsePath || selectedPath}
+            compact
+          />
+        )}
 
         <Text size="small" type="tertiary">
           {mode === 'local'

@@ -35,6 +35,7 @@ import {
   type SyncTaskItem,
   type TransferLogItem,
 } from '../../lib/api';
+import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
 import { copyText } from '../../lib/clipboard';
 import {
   ACTION_TYPE_TEXT,
@@ -52,6 +53,7 @@ import {
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
 import { EmptyState, ListSkeleton, StatusBadge, TableSkeleton, type StatusTone } from '../SemiFeedback';
+import TrimAclHint from '../TrimAclHint';
 
 const { Text } = Typography;
 
@@ -319,7 +321,7 @@ export default function ConnectionHistoryTab({
     const a = document.createElement('a');
     a.href = url;
     const safeName = remote.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_');
-    a.download = `cloudsync-history-${safeName}.csv`;
+    a.download = `opensync-history-${safeName}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -361,89 +363,109 @@ export default function ConnectionHistoryTab({
     }
   };
 
-  const renderErrorPopover = (title: string, msg: string) => (
-    <Popover
-      trigger="click"
-      position="bottomLeft"
-      content={
-        <div
-          style={{
-            maxWidth: 'min(460px, calc(100vw - 32px))',
-            padding: '10px 12px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <Text strong type="danger" size="small">
-              {title}
-            </Text>
-            <Button
-              size="small"
-              theme="light"
-              type="tertiary"
-              icon={<IconCopy />}
-              onClick={() => void handleCopyError(msg)}
-            >
-              复制
-            </Button>
-          </div>
+  const renderErrorPopover = (
+    title: string,
+    msg: string,
+    ctx?: { localPath?: string; relPath?: string },
+  ) => {
+    const isAclErr = isTrimAclPermissionError(msg);
+    return (
+      <Popover
+        trigger="click"
+        position="bottomLeft"
+        content={
           <div
-            className="cs-code"
             style={{
-              maxHeight: 220,
-              overflowY: 'auto',
-              whiteSpace: 'pre-wrap',
-              wordBreak: 'break-all',
-              color: 'var(--semi-color-danger)',
+              maxWidth: 'min(480px, calc(100vw - 32px))',
+              padding: '10px 12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
             }}
           >
-            {msg}
-          </div>
-        </div>
-      }
-    >
-      <span
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 6,
-          cursor: 'pointer',
-          minWidth: 0,
-          width: '100%',
-        }}
-      >
-        <Tooltip
-          content={
-            <div style={{ maxWidth: 420, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text strong type="danger" size="small">
+                {title}
+              </Text>
+              <Button
+                size="small"
+                theme="light"
+                type="tertiary"
+                icon={<IconCopy />}
+                onClick={() => void handleCopyError(msg)}
+              >
+                复制
+              </Button>
+            </div>
+            <div
+              className="cs-code"
+              style={{
+                maxHeight: 220,
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-all',
+                color: 'var(--semi-color-danger)',
+              }}
+            >
               {msg}
             </div>
-          }
+            {isAclErr && (
+              <TrimAclHint
+                error={msg}
+                localPath={ctx?.localPath}
+                relPath={ctx?.relPath}
+                compact
+              />
+            )}
+          </div>
+        }
+      >
+        <span
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            cursor: 'pointer',
+            minWidth: 0,
+            width: '100%',
+          }}
         >
-          <Text
-            type="danger"
-            size="small"
-            ellipsis={{ showTooltip: false }}
-            style={{
-              minWidth: 0,
-              flex: '0 1 auto',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              textDecoration: 'underline',
-              textDecorationStyle: 'dotted',
-            }}
+          <Tooltip
+            content={
+              <div style={{ maxWidth: 420, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                {msg}
+              </div>
+            }
           >
-            {msg}
-          </Text>
-        </Tooltip>
-        <Tag size="small" color="red" type="light" style={{ flexShrink: 0 }}>
-          详情
-        </Tag>
-      </span>
-    </Popover>
-  );
+            <Text
+              type="danger"
+              size="small"
+              ellipsis={{ showTooltip: false }}
+              style={{
+                minWidth: 0,
+                flex: '0 1 auto',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                textDecoration: 'underline',
+                textDecorationStyle: 'dotted',
+              }}
+            >
+              {msg}
+            </Text>
+          </Tooltip>
+          <Tag
+            size="small"
+            color={isAclErr ? 'amber' : 'red'}
+            type="light"
+            style={{ flexShrink: 0 }}
+          >
+            {isAclErr ? '权限排查' : '详情'}
+          </Tag>
+        </span>
+      </Popover>
+    );
+  };
 
   const logColumns: ColumnProps<TransferLogItem>[] = [
     {
@@ -486,7 +508,11 @@ export default function ConnectionHistoryTab({
           <Text className="cs-mono" ellipsis={{ showTooltip: true }} style={{ display: 'block', maxWidth: '100%' }}>
             {path}
           </Text>
-          {record.error_msg && renderErrorPopover('传输错误详情', record.error_msg)}
+          {record.error_msg &&
+            renderErrorPopover('传输错误详情', record.error_msg, {
+              localPath: taskPathMap.get(record.task_id),
+              relPath: record.rel_path,
+            })}
         </div>
       ),
     },
@@ -736,9 +762,11 @@ export default function ConnectionHistoryTab({
       title: '异常信息',
       dataIndex: 'error_summary',
       ellipsis: { showTitle: false },
-      render: (msg: string) =>
+      render: (msg: string, record) =>
         msg ? (
-          renderErrorPopover('批次异常摘要', msg)
+          renderErrorPopover('批次异常摘要', msg, {
+            localPath: taskPathMap.get(record.task_id),
+          })
         ) : (
           <Text size="small" type="tertiary">
             —
@@ -923,7 +951,11 @@ export default function ConnectionHistoryTab({
 
                               <div className="cs-mobile-card-path">{record.rel_path}</div>
 
-                              {record.error_msg && renderErrorPopover('传输错误详情', record.error_msg)}
+                              {record.error_msg &&
+                                renderErrorPopover('传输错误详情', record.error_msg, {
+                                  localPath: taskPathMap.get(record.task_id),
+                                  relPath: record.rel_path,
+                                })}
 
                               <div className="cs-mobile-card-row">
                                 <Text size="small" type="tertiary" className="cs-mono" ellipsis>
@@ -1238,7 +1270,9 @@ export default function ConnectionHistoryTab({
                               )}
 
                               {record.error_summary &&
-                                renderErrorPopover('批次异常摘要', record.error_summary)}
+                                renderErrorPopover('批次异常摘要', record.error_summary, {
+                                  localPath: taskPathMap.get(record.task_id),
+                                })}
                             </div>
                           }
                         />

@@ -18,10 +18,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 var errInvalidConflictPath = errors.New("invalid or unsafe conflict path")
@@ -124,25 +124,25 @@ func (s *Server) handleOneDriveWebCallback(w http.ResponseWriter, r *http.Reques
 		if errDesc != "" {
 			detail = fmt.Sprintf("%s (%s)", oauthErr, errDesc)
 		}
-		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "OneDrive 授权未完成", detail, "fn-cloudsync:onedrive-error")
+		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "OneDrive 授权未完成", detail, "opensync:onedrive-error")
 		return
 	}
 
 	if state == "" || code == "" {
-		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "回调参数缺失", "缺少必要的 state 或 code 参数，请返回配置页重新发起授权。", "fn-cloudsync:onedrive-error")
+		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "回调参数缺失", "缺少必要的 state 或 code 参数，请返回配置页重新发起授权。", "opensync:onedrive-error")
 		return
 	}
 
 	matchedSID, sess, ok := s.lookupOneDrivePKCESessionByState(state)
 	if !ok {
-		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "授权会话无效或已过期", "未找到对应的 OneDrive OAuth 会话，或会话已超时，请返回网盘管理页重新发起授权。", "fn-cloudsync:onedrive-error")
+		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "授权会话无效或已过期", "未找到对应的 OneDrive OAuth 会话，或会话已超时，请返回网盘管理页重新发起授权。", "opensync:onedrive-error")
 		return
 	}
 
 	proxyURL := s.resolveProxy(r.Context(), sess.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
 	if err != nil {
-		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "代理配置无效", err.Error(), "fn-cloudsync:onedrive-error")
+		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "代理配置无效", err.Error(), "opensync:onedrive-error")
 		return
 	}
 
@@ -158,7 +158,7 @@ func (s *Server) handleOneDriveWebCallback(w http.ResponseWriter, r *http.Reques
 		sess.RedirectURI,
 	)
 	if err != nil {
-		renderOAuthCallbackErrorHTML(w, http.StatusBadGateway, "交换 OneDrive 令牌失败", err.Error(), "fn-cloudsync:onedrive-error")
+		renderOAuthCallbackErrorHTML(w, http.StatusBadGateway, "交换 OneDrive 令牌失败", err.Error(), "opensync:onedrive-error")
 		return
 	}
 
@@ -168,12 +168,12 @@ func (s *Server) handleOneDriveWebCallback(w http.ResponseWriter, r *http.Reques
 
 	rawToken, err := json.Marshal(tok)
 	if err != nil {
-		renderOAuthCallbackErrorHTML(w, http.StatusInternalServerError, "令牌序列化失败", err.Error(), "fn-cloudsync:onedrive-error")
+		renderOAuthCallbackErrorHTML(w, http.StatusInternalServerError, "令牌序列化失败", err.Error(), "opensync:onedrive-error")
 		return
 	}
 
 	payload := map[string]any{
-		"type":       "fn-cloudsync:onedrive-token",
+		"type":       "opensync:onedrive-token",
 		"token_json": string(rawToken),
 	}
 	if !tok.Expiry.IsZero() {
@@ -252,7 +252,7 @@ func (s *Server) deleteGDriveSessionByState(state string) {
 }
 
 func renderGDriveCallbackErrorHTML(w http.ResponseWriter, status int, title, detail string) {
-	renderOAuthCallbackErrorHTML(w, status, title, detail, "fn-cloudsync:gdrive-error")
+	renderOAuthCallbackErrorHTML(w, status, title, detail, "opensync:gdrive-error")
 }
 
 func renderOAuthCallbackErrorHTML(w http.ResponseWriter, status int, title, detail, eventType string) {
@@ -264,7 +264,7 @@ func renderOAuthCallbackErrorHTML(w http.ResponseWriter, status int, title, deta
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>%s - fn-cloudsync</title>
+<title>%s - opensync</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1f2329;margin:0;padding:32px 16px;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}
   .card{background:#fff;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.08);max-width:520px;width:100%%;padding:28px;}
@@ -303,7 +303,7 @@ func renderOneDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string, 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OneDrive 授权成功 - fn-cloudsync</title>
+<title>OneDrive 授权成功 - opensync</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1f2329;margin:0;padding:32px 16px;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}
   .card{background:#fff;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.08);max-width:560px;width:100%%;padding:28px;}
@@ -367,7 +367,7 @@ func renderGDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Google Drive 授权成功 - fn-cloudsync</title>
+<title>Google Drive 授权成功 - opensync</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1f2329;margin:0;padding:32px 16px;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}
   .card{background:#fff;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.08);max-width:560px;width:100%%;padding:28px;}
@@ -397,7 +397,7 @@ func renderGDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string) {
   (function () {
     const token_json = %s;
     try {
-      window.opener?.postMessage({ type: 'fn-cloudsync:gdrive-token', token_json }, window.location.origin);
+      window.opener?.postMessage({ type: 'opensync:gdrive-token', token_json }, window.location.origin);
     } catch (e) {}
     window.copyToken = function () {
       const el = document.getElementById('token-json');

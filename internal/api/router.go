@@ -16,15 +16,15 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/pan123"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/s3"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/webui"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/webui"
 )
 
 // Server wires HTTP REST endpoints, WebSocket hub, and embedded React/Semi SPA.

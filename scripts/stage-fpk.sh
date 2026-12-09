@@ -7,7 +7,7 @@ Usage: $0 <arch> <binary-path> <version> <out-dir>
 
 Arguments:
   arch         Target fnOS platform architecture: x86 | arm
-  binary-path  Path to compiled fn-cloudsync binary
+  binary-path  Path to compiled opensync binary
   version      Package version x.y.z[-r] (e.g. 0.1.0 or v0.1.0-2)
   out-dir      Output directory to stage the fpk package tree
 EOF
@@ -66,7 +66,7 @@ if [ ! -d "${TEMPLATE_DIR}" ]; then
     exit 1
 fi
 
-echo "==> Staging fn-cloudsync fpk (arch=${ARCH}, version=${VERSION}) -> ${OUT_DIR}"
+echo "==> Staging opensync fpk (arch=${ARCH}, version=${VERSION}) -> ${OUT_DIR}"
 
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
@@ -98,8 +98,8 @@ mkdir -p "${OUT_DIR}/wizard"
 
 # Install compiled binary.
 mkdir -p "${OUT_DIR}/app/bin"
-cp "${BIN_PATH}" "${OUT_DIR}/app/bin/fn-cloudsync"
-chmod 0755 "${OUT_DIR}/app/bin/fn-cloudsync"
+cp "${BIN_PATH}" "${OUT_DIR}/app/bin/opensync"
+chmod 0755 "${OUT_DIR}/app/bin/opensync"
 
 # Ensure lifecycle scripts are executable and pass syntax check.
 for script in "${OUT_DIR}/cmd/"*; do
@@ -125,7 +125,7 @@ REQUIRED_FILES=(
     "cmd/upgrade_callback"
     "cmd/config_init"
     "cmd/config_callback"
-    "app/bin/fn-cloudsync"
+    "app/bin/opensync"
     "app/ui/config"
     "app/ui/images/icon_256.png"
     "app/ui/images/icon_64.png"
@@ -188,7 +188,7 @@ if [ -n "${FNPACK_CMD}" ]; then
         echo "Error: ${FNPACK_CMD} did not produce a package in ${OUT_DIR}" >&2
         exit 1
     fi
-    FINAL_FPK="$(dirname "${OUT_DIR}")/fn-cloudsync-${VERSION}-${ARCH}.fpk"
+    FINAL_FPK="$(dirname "${OUT_DIR}")/opensync-${VERSION}-${ARCH}.fpk"
     mv "${BUILT_FPK}" "${FINAL_FPK}"
     echo "==> Created package: ${FINAL_FPK}"
 else

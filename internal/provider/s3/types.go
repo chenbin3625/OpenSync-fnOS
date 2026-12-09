@@ -1,4 +1,4 @@
-// Copyright 2026 fn-cloudsync Contributors
+// Copyright 2026 opensync Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 // Package s3 implements a pure-Go (stdlib-only) S3-compatible object storage
@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 const (
@@ -39,7 +39,7 @@ const (
 
 	headHashBytes      int64 = 64 << 10 // 64 KiB head digest for resume file identity
 	defaultListMaxKeys       = 1000
-	defaultUserAgent         = "fn-cloudsync-s3/1.0"
+	defaultUserAgent         = "opensync-s3/1.0"
 )
 
 // Options configures an S3-compatible storage Client.

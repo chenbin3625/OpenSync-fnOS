@@ -11,7 +11,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 func (c *Client) lookupPath(ctx context.Context, remotePath string) (FileItem, error) {

@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // Compile-time checks that *Client implements provider.Backend and provider.PacerProvider.
@@ -492,7 +492,7 @@ func prepareUploadSource(ctx context.Context, r io.Reader, declaredSize int64) (
 }
 
 func spoolReaderToTempFile(r io.Reader, prefix []byte, declaredSize int64) (*os.File, io.ReaderAt, int64, func(), error) {
-	tmp, err := os.CreateTemp("", "fn-cloudsync-pan123-upload-*")
+	tmp, err := os.CreateTemp("", "opensync-pan123-upload-*")
 	if err != nil {
 		return nil, nil, 0, nil, fmt.Errorf("创建临时上传缓存失败: %w", err)
 	}

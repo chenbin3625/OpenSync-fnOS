@@ -38,12 +38,12 @@ func readMemStatsNow() runtime.MemStats {
 
 // TestScale100KSQLiteTrees benchmarks and validates SQLite tree batch writes,
 // pre-allocated loads, incremental scan pruning, and DB file footprint.
-// Runs 5,000 rows by default for fast `go test`, and 100,000 rows when FNCS_PERF_100K=1.
+// Runs 5,000 rows by default for fast `go test`, and 100,000 rows when OPENSYNC_PERF_100K=1.
 func TestScale100KSQLiteTrees(t *testing.T) {
 	ctx := context.Background()
 
 	rowCount := 5000
-	if os.Getenv("FNCS_PERF_100K") == "1" {
+	if os.Getenv("OPENSYNC_PERF_100K") == "1" {
 		rowCount = 100000
 	}
 	const (

@@ -1,4 +1,4 @@
-// Copyright 2026 fn-cloudsync Contributors
+// Copyright 2026 opensync Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 package provider
@@ -73,7 +73,7 @@ func GetS3Opener() S3Opener {
 func init() {
 	fs.Register(&fs.RegInfo{
 		Name:        "s3",
-		Description: "S3-compatible object storage (fn-cloudsync pure-Go backend)",
+		Description: "S3-compatible object storage (opensync pure-Go backend)",
 		NewFs:       newS3Fs,
 		Overview:    &overview.BackendConfig{},
 		Options: []fs.Option{

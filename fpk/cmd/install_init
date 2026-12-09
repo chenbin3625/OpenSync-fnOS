@@ -2,6 +2,6 @@
 set -euo pipefail
 
 # Pre-install hook runs before fnOS creates TRIM_PKGVAR / TRIM_PKGETC and extracts app.tgz.
-# With run-as: package, the package user cannot create parent directories under /vol*/@appdata,
-# so runtime directory initialization is performed in install_callback and cmd/main.
+# Runtime directory initialization and permission hardening are performed in install_callback,
+# upgrade_callback, and cmd/main after fnOS provisions the package directories.
 exit 0

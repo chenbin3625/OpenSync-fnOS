@@ -4,10 +4,10 @@ import path from 'node:path';
 
 export default defineConfig(({ command }) => ({
   // Use the exact fnOS unified gateway prefix in production builds so assets ALWAYS
-  // resolve to /app/fn-cloudsync/assets/* even if the iframe loads /app/fn-cloudsync
-  // without a trailing slash. Our Go StripGatewayPrefix middleware serves /app/fn-cloudsync/*
+  // resolve to /app/opensync/assets/* even if the iframe loads /app/opensync
+  // without a trailing slash. Our Go StripGatewayPrefix middleware serves /app/opensync/*
   // transparently both under fnOS gateway and on local --dev servers.
-  base: command === 'serve' ? '/' : '/app/fn-cloudsync/',
+  base: command === 'serve' ? '/' : '/app/opensync/',
   plugins: [react()],
   build: {
     outDir: path.resolve(__dirname, '../internal/webui/dist'),

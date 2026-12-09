@@ -269,7 +269,7 @@ export default function GlobalSettingsModal({
       const cd = resp.headers.get('Content-Disposition') || '';
       const filenameMatch = /filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i.exec(cd);
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      let filename = `fn-cloudsync-diagnostics-${stamp}.zip`;
+      let filename = `opensync-diagnostics-${stamp}.zip`;
       if (filenameMatch?.[1]) {
         try {
           filename = decodeURIComponent(filenameMatch[1].trim());
@@ -314,7 +314,7 @@ export default function GlobalSettingsModal({
   const handleOpenAppSettings = async () => {
     const ok = await openFnOSAppSettings();
     if (!ok) {
-      notify.warning('未能唤起系统应用设置，请从桌面「应用中心 → 云盘同步 → 应用设置」手动打开');
+      notify.warning('未能唤起系统应用设置，请从桌面「应用中心 → OpenSync → 应用设置」手动打开');
     }
   };
 
@@ -734,7 +734,7 @@ export default function GlobalSettingsModal({
                       }
                     />
                     <Text size="small" type="tertiary">
-                      适用于移入 <Text code size="small">.fncloudsync_trash/</Text> 的本地删除文件。
+                      适用于移入 <Text code size="small">.opensync_trash/</Text> 的本地删除文件。
                     </Text>
                   </div>
                 </Col>
@@ -960,7 +960,7 @@ export default function GlobalSettingsModal({
                         layout="horizontal"
                         compact
                         title="暂无已授权的 fnOS 共享目录"
-                        description="请在 fnOS「应用中心 → 云盘同步 → 应用设置」中授权本地共享目录"
+                        description="请在 fnOS「应用中心 → OpenSync → 应用设置」中授权本地共享目录"
                       />
                     </Card>
                   ) : (

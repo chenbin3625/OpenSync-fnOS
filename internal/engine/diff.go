@@ -1196,7 +1196,7 @@ func pruneCrossSideMoveCollisions(
 // in-degree <= 1 and out-degree <= 1) into a strictly valid execution sequence:
 //   - Chains (A -> B -> C) are emitted in reverse order (B -> C, then A -> B).
 //   - Cycles (A -> B -> A) and case-only renames (1-cycles on folded keys) are
-//     broken with a temporary path ".fncloudsync.tmp.swap.<seq>".
+//     broken with a temporary path ".opensync.tmp.swap.<seq>".
 func emitOrderedMoves(
 	moves map[string]string,
 	actType ActionType,

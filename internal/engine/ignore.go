@@ -13,8 +13,8 @@ func DefaultIgnoreRules() []string {
 		"#recycle",
 		".@#local/",
 		".xdl-tmp/",
-		".fncloudsync.tmp.*",
-		".fncloudsync_trash/",
+		".opensync.tmp.*",
+		".opensync_trash/",
 	}
 }
 
@@ -34,9 +34,9 @@ type IgnoreMatcher struct {
 // NewIgnoreMatcher compiles a slice of gitignore-style pattern strings.
 // Patterns may be:
 //   - exact basenames (e.g. ".DS_Store", "@eaDir", "#recycle")
-//   - basename globs (e.g. "*.tmp", ".fncloudsync.tmp.*")
+//   - basename globs (e.g. "*.tmp", ".opensync.tmp.*")
 //   - path prefixes / anchored paths (e.g. "docs/drafts", "/root.log", "build/*.o")
-//   - directory-only rules ending in "/" (e.g. ".fncloudsync_trash/", "node_modules/")
+//   - directory-only rules ending in "/" (e.g. ".opensync_trash/", "node_modules/")
 //   - double-star recursive globs (e.g. "**/cache/*.bin")
 //   - negated rules prefixed with "!" (e.g. "!important.log")
 func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {

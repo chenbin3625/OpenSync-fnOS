@@ -19,11 +19,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 const (
@@ -483,7 +483,7 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	filename := fmt.Sprintf("fn-cloudsync-diagnostics-%s.zip", now.Format("20060102-150405"))
+	filename := fmt.Sprintf("opensync-diagnostics-%s.zip", now.Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Header().Set("Cache-Control", "no-store")
@@ -504,7 +504,7 @@ func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// RunMaintenanceCleanup executes SQLite log/run retention pruning and local .fncloudsync_trash
+// RunMaintenanceCleanup executes SQLite log/run retention pruning and local .opensync_trash
 // cleanup across all configured sync task roots.
 func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, runsDeleted int64, trashDeleted int, err error) {
 	settings, err := s.store.GetSettings(ctx)

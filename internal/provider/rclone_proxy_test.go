@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 func TestRcloneNativeHTTPProxyModes(t *testing.T) {
-	if endpoint := os.Getenv("FNCS_RCLONE_TEST_ORIGIN"); endpoint != "" {
-		explicitProxy := os.Getenv("FNCS_RCLONE_TEST_EXPLICIT_PROXY")
+	if endpoint := os.Getenv("OPENSYNC_RCLONE_TEST_ORIGIN"); endpoint != "" {
+		explicitProxy := os.Getenv("OPENSYNC_RCLONE_TEST_EXPLICIT_PROXY")
 		bypassEnvironment := os.Getenv("NO_PROXY") != ""
 		t.Run("WebDAV", func(t *testing.T) {
 			testRcloneBackendProxyModes(t, provider.DriverWebDAV, map[string]string{
@@ -108,8 +108,8 @@ func TestRcloneNativeHTTPProxyModes(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRcloneNativeHTTPProxyModes$")
 			cmd.Env = append(os.Environ(),
-				"FNCS_RCLONE_TEST_ORIGIN="+origin.URL,
-				"FNCS_RCLONE_TEST_EXPLICIT_PROXY="+explicitProxy.URL,
+				"OPENSYNC_RCLONE_TEST_ORIGIN="+origin.URL,
+				"OPENSYNC_RCLONE_TEST_EXPLICIT_PROXY="+explicitProxy.URL,
 				"HTTP_PROXY="+environmentProxy.URL, "http_proxy=",
 				"HTTPS_PROXY="+environmentProxy.URL, "https_proxy=",
 				"NO_PROXY="+tc.noProxy, "no_proxy=", "REQUEST_METHOD=")

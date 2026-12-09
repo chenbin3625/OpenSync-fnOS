@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 )
 
 func makeTestScheduleGrid(fill bool) [][]bool {

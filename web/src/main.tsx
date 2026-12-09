@@ -8,7 +8,7 @@ import '@douyinfe/semi-ui/dist/css/semi.min.css';
 import './styles.css';
 import App from './App';
 
-const THEME_STORAGE_KEY = 'fn-cloudsync-theme';
+const THEME_STORAGE_KEY = 'opensync-theme';
 
 function initTheme(): void {
   try {

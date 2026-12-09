@@ -16,12 +16,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/api"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/api"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 func main() {
@@ -46,10 +46,10 @@ func main() {
 	}
 
 	flag.StringVar(&socketPath, "socket", defaultSock, "Unix domain socket path (production fnOS gateway)")
-	flag.StringVar(&gatewayUID, "gateway-uid", envOr("FNCS_GATEWAY_UID", "0"), "trusted fnOS gateway Unix peer UID")
-	flag.StringVar(&gatewayGID, "gateway-gid", envOr("FNCS_GATEWAY_GID", "-1"), "optional group allowed to connect to the gateway socket")
+	flag.StringVar(&gatewayUID, "gateway-uid", envOr("OPENSYNC_GATEWAY_UID", "0"), "trusted fnOS gateway Unix peer UID")
+	flag.StringVar(&gatewayGID, "gateway-gid", envOr("OPENSYNC_GATEWAY_GID", "-1"), "optional group allowed to connect to the gateway socket")
 	flag.StringVar(&listenAddr, "listen", "127.0.0.1:8080", "TCP listen address (used in --dev mode)")
-	flag.StringVar(&gatewayPrefix, "gateway-prefix", "/app/fn-cloudsync", "fnOS unified gateway path prefix")
+	flag.StringVar(&gatewayPrefix, "gateway-prefix", "/app/opensync", "fnOS unified gateway path prefix")
 	flag.StringVar(&dataDir, "data-dir", defaultVar, "Persistent data directory (SQLite WAL state.db)")
 	flag.StringVar(&etcDir, "etc-dir", defaultEtc, "Config directory (master.key)")
 	flag.StringVar(&devFoldersRaw, "dev-folders", "", "Comma-separated local folders allowed in --dev mode")
@@ -58,7 +58,7 @@ func main() {
 	flag.Parse()
 
 	if showVersion {
-		fmt.Printf("fn-cloudsync %s (commit=%s built=%s)\n", config.Version, config.Commit, config.BuildTime)
+		fmt.Printf("opensync %s (commit=%s built=%s)\n", config.Version, config.Commit, config.BuildTime)
 		return
 	}
 
@@ -175,14 +175,14 @@ func main() {
 			slog.Error("failed to listen unix socket", "path", socketPath, "err", err)
 			os.Exit(1)
 		}
-		slog.Info("fn-cloudsync listening on unix socket", "socket", socketPath, "gateway_uid", uid, "version", config.Version)
+		slog.Info("opensync listening on unix socket", "socket", socketPath, "gateway_uid", uid, "version", config.Version)
 	} else {
 		ln, err = net.Listen("tcp", listenAddr)
 		if err != nil {
 			slog.Error("failed to listen tcp", "addr", listenAddr, "err", err)
 			os.Exit(1)
 		}
-		slog.Info("fn-cloudsync listening on tcp", "addr", listenAddr, "dev", devMode, "version", config.Version)
+		slog.Info("opensync listening on tcp", "addr", listenAddr, "dev", devMode, "version", config.Version)
 	}
 
 	errCh := make(chan error, 1)
@@ -210,7 +210,7 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown error", "err", err)
 	}
-	slog.Info("fn-cloudsync stopped")
+	slog.Info("opensync stopped")
 }
 
 func envOr(key, fallback string) string {

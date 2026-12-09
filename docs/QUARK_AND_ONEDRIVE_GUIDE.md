@@ -1,12 +1,12 @@
 # 多云盘与存储后端接入指南（WebDAV / OneDrive / 夸克 / UC / 123 / SFTP / SMB / S3）
 
-本指南涵盖 `fn-cloudsync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储** 8 种存储驱动的详细接入步骤、参数调优建议与专有特性说明。（Google Drive 请参阅 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。）
+本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储** 8 种存储驱动的详细接入步骤、参数调优建议与专有特性说明。（Google Drive 请参阅 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。）
 
 ---
 
 ## 一、WebDAV 配置指南
 
-`fn-cloudsync` 通过裁剪引入的 `rclone/backend/webdav` 原生支持各类标准与主流自建 WebDAV 服务，支持 **URL + 账号密码** 与 **Bearer Token** 认证。进入 **网盘管理 → 添加网盘 → WebDAV** 填写连接信息即可。
+`opensync` 通过裁剪引入的 `rclone/backend/webdav` 原生支持各类标准与主流自建 WebDAV 服务，支持 **URL + 账号密码** 与 **Bearer Token** 认证。进入 **网盘管理 → 添加网盘 → WebDAV** 填写连接信息即可。
 
 ### 1. 主流服务端配置参考
 
@@ -28,7 +28,7 @@
 
 许多 WebDAV 服务端（尤其是 OpenList / AList、坚果云及通用 Nginx WebDAV）在接收 `PUT` 上传时会忽略客户端提交的文件修改时间，转而将文件 `Last-Modified` 标记为服务器落盘时刻。若不处理，下次扫描很容易误判「远端文件被修改」进而触发循环同步或冲突。
 
-`fn-cloudsync` 的 `RcloneBackend.Put` 针对 WebDAV 做了专项处理：
+`opensync` 的 `RcloneBackend.Put` 针对 WebDAV 做了专项处理：
 - 每次文件上传成功后，引擎会**立即对远端对象执行一次 `Stat`**，将服务器实际记录的 `remote_mtime_ns` 与 `ETag` 回写到 `tree_baseline`。
 - 后续比对结合 ±1 秒容差窗口，彻底消除因 WebDAV `mtime` 不可写导致的重复传输与误判冲突。
 - 若服务端支持 WebDAV `MOVE` 方法，本地改名仍会通过服务端 `move_remote` 零流量完成；若服务端不支持 `MOVE`（返回 `ErrUnsupported`），引擎会自动降级为上传新路径 + 删旧路径。
@@ -37,7 +37,7 @@
 
 ## 二、OneDrive 配置指南
 
-`fn-cloudsync` 支持两种 Microsoft Identity Platform v2.0 授权方式与 **Microsoft Graph Delta API** 增量同步，授权成功后自动探测并保存 `drive_id` / `drive_type`（兼容个人版、商业版与 SharePoint 文档库，亦可在表单中显式指定 SharePoint / 商业版 `drive_id`）：
+`opensync` 支持两种 Microsoft Identity Platform v2.0 授权方式与 **Microsoft Graph Delta API** 增量同步，授权成功后自动探测并保存 `drive_id` / `drive_type`（兼容个人版、商业版与 SharePoint 文档库，亦可在表单中显式指定 SharePoint / 商业版 `drive_id`）：
 
 - **方式一：OAuth 授权码流（推荐，支持 Client Secret 客户端密钥）**：适用于标准 Azure Web 机密客户端，无需开启公共客户端流，使用本地回调 `http://localhost:53682/`（与 `rclone` 默认一致，无需公网 HTTPS）。
 - **方式二：在线设备码流（Device Code Flow，无需密钥）**：属于公共客户端流，无需配置回调地址与客户端密钥，但**必须**在 Azure 门户开启「允许公共客户端流 = 是」，否则微软会返回 `AADSTS70002`。
@@ -58,10 +58,10 @@
    - 世纪互联版：[https://portal.azure.cn](https://portal.azure.cn)
 2. 搜索并进入 **Microsoft Entra ID**（旧称 Azure Active Directory）→ 左侧 **管理 → 应用注册（App registrations）** → 点击 **+ 新注册（New registration）**。
 3. 填写基础信息：
-   - **名称**：如 `fn-cloudsync`
-   - **受支持的帐户类型（Supported account types）**：个人 + 商业版通用请选择 **「任何组织目录中的帐户和个人 Microsoft 帐户」**（若仅限本企业单租户，后续在 `fn-cloudsync` 的 `Tenant ID` 中填写目录租户 ID）。
+   - **名称**：如 `opensync`
+   - **受支持的帐户类型（Supported account types）**：个人 + 商业版通用请选择 **「任何组织目录中的帐户和个人 Microsoft 帐户」**（若仅限本企业单租户，后续在 `opensync` 的 `Tenant ID` 中填写目录租户 ID）。
    - **重定向 URI（Redirect URI）**：
-     - 若使用 **方式一（OAuth 授权码 + 客户端密钥）**：平台选 **Web**，地址填 `http://localhost:53682/`（如已配置自有公网 HTTPS 反向代理，也可填 `https://<你的域名>/app/fn-cloudsync/api/v1/oauth/onedrive/callback` 实现自动回传）。
+     - 若使用 **方式一（OAuth 授权码 + 客户端密钥）**：平台选 **Web**，地址填 `http://localhost:53682/`（如已配置自有公网 HTTPS 反向代理，也可填 `https://<你的域名>/app/opensync/api/v1/oauth/onedrive/callback` 实现自动回传）。
      - 若仅使用 **方式二（设备码授权）**：重定向 URI 可留空。
    - 点击 **注册（Register）**。
 4. 在应用 **概述（Overview）** 页复制 **「应用程序(客户端) ID（Application (client) ID）」**。
@@ -78,11 +78,11 @@
      - `offline_access`（签发 `refresh_token` 以支持后台长期自动续期）
      - `User.Read`（读取基本用户信息）
 
-### 3. 在 `fn-cloudsync` 完成授权
+### 3. 在 `opensync` 完成授权
 
 #### 方式一：OAuth 授权码（客户端密钥，推荐）
 
-1. 在 `fn-cloudsync` 进入 **网盘管理 → 添加网盘 → OneDrive**，选择服务区域（`global` 或 `cn`），保持默认页签 **「OAuth 授权码（客户端密钥，推荐）」**。
+1. 在 `opensync` 进入 **网盘管理 → 添加网盘 → OneDrive**，选择服务区域（`global` 或 `cn`），保持默认页签 **「OAuth 授权码（客户端密钥，推荐）」**。
 2. 填入 **Azure Client ID** 与 **客户端密钥（Value）**，确认 **回调地址** 与 Azure 中配置的一致（默认 `http://localhost:53682/`）。
 3. 点击 **「生成微软授权链接」**，在打开的微软登录页登录并同意授权。
 4. 授权后会跳转至 `http://localhost:53682/?code=...&state=...`（页面提示无法连接属正常现象），**完整复制浏览器地址栏 URL** 粘贴到下方输入框并点击 **「换取 Token」**。
@@ -96,19 +96,19 @@
 
 ### 4. Graph Delta 增量游标与 Token 自动刷新
 
-- `fn-cloudsync` 使用 Microsoft Graph `/me/drive/root/delta`（或 `/drives/{drive_id}/root/delta`）拉取远端增量变更，仅处理任务 `remote_path` 前缀内的文件变化，大幅减少列举流量与 API 消耗。
+- `opensync` 使用 Microsoft Graph `/me/drive/root/delta`（或 `/drives/{drive_id}/root/delta`）拉取远端增量变更，仅处理任务 `remote_path` 前缀内的文件变化，大幅减少列举流量与 API 消耗。
 - 当 OAuth Access Token 距过期不足 2 分钟时，`OneDriveDeltaClient` 与 `rclone` 后端会自动持分网盘锁使用 `refresh_token` 换新并加密回写 SQLite，避免长驻增量同步中途报 `401`。
 - 每次拉取后返回的 `@odata.deltaLink` 持久化在 `sync_tasks.remote_cursor` 中，默认每 `120` 秒（`delta_interval_sec`）增量轮询一次。
 - 当长时间未同步导致游标失效（Graph 返回 HTTP `410 Gone` 或 `resyncRequired`）时，引擎会自动清空游标并无缝回退为一次全量列举以重建远端树与最新游标，无需人工介入。
 
 ### 5. OneDrive 文件名限制与大小写不敏感处理
 
-OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传前会自动通过 `ValidateOneDriveFilename` 预检并在日志中给出可读中文提示（而非盲目重试）：
+OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会自动通过 `ValidateOneDriveFilename` 预检并在日志中给出可读中文提示（而非盲目重试）：
 
 - **禁用字符**：`"`、`*`、`:`、`<`、`>`、`?`、`/`、`\`、`|` 以及 ASCII 控制字符（`< 0x20` 或 `0x7f`）。
 - **首尾限制**：文件名或目录名不能以 **空格** 开头或结尾，也不能以 **句点（`.`）** 结尾，不能为 `.` 或 `..`。
 - **Windows 保留设备名**：不允许使用 `CON`、`PRN`、`AUX`、`NUL`、`COM0`–`COM9`、`LPT0`–`LPT9`（无论是否带扩展名，如 `CON.txt` 同样被禁止）。
-- **纯大小写改名**：由于 OneDrive 路径大小写不敏感，当你将本地文件 `Photo.JPG` 改为 `photo.jpg` 时，同步引擎会自动拆分为两步服务端移动（`Photo.JPG → .fncloudsync.tmp.<rand> → photo.jpg`），避免目标同名碰撞错误。
+- **纯大小写改名**：由于 OneDrive 路径大小写不敏感，当你将本地文件 `Photo.JPG` 改为 `photo.jpg` 时，同步引擎会自动拆分为两步服务端移动（`Photo.JPG → .opensync.tmp.<rand> → photo.jpg`），避免目标同名碰撞错误。
 
 ---
 
@@ -117,7 +117,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 > [!CAUTION]
 > **非官方协议与数据安全风险声明（使用前必读）**
 >
-> 夸克网盘未提供官方开放 API 平台。`fn-cloudsync` 的 `internal/provider/quark` 为 **Apache-2.0 纯 Go 零外部依赖实现**（参考 MIT 许可的 `OpenSync-fnOS` 协议思路并独立适配，不含任何 AGPL/OpenList 代码），支持 **夸克 App 扫码登录** 与 **浏览器 Cookie** 两种方式鉴权。
+> 夸克网盘未提供官方开放 API 平台。`opensync` 的 `internal/provider/quark` 为 **Apache-2.0 纯 Go 零外部依赖实现**（参考 MIT 许可的 `OpenSync-fnOS` 协议思路并独立适配，不含任何 AGPL/OpenList 代码），支持 **夸克 App 扫码登录** 与 **浏览器 Cookie** 两种方式鉴权。
 >
 > 非官方协议天然存在以下风险：
 > - 服务端接口调整、风控策略收紧、触发图形验证码或 HTTP `429` 频繁限流；
@@ -128,7 +128,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 ### 1. 方式一：夸克 App 扫码登录（推荐，免手动抓包）
 
-1. 打开 `fn-cloudsync` → **网盘管理 → 添加网盘 → 夸克网盘**（或对已有夸克网盘点击 **「编辑 / 扫码续期」**），保持默认 **「扫码登录」** 页签。
+1. 打开 `opensync` → **网盘管理 → 添加网盘 → 夸克网盘**（或对已有夸克网盘点击 **「编辑 / 扫码续期」**），保持默认 **「扫码登录」** 页签。
 2. 点击 **「生成登录二维码」**，后端通过纯 Go 二维码生成器向 `uop.quark.cn` 申请登录会话（`POST /api/v1/remotes/quark/qr/start`）并返回 SVG 二维码，同时前端定时轮询状态（`GET /api/v1/remotes/quark/qr/{sid}`；关闭弹窗时自动调用 `DELETE /api/v1/remotes/quark/qr/{sid}` 清理会话）。
 3. 打开手机 **夸克 App** 扫描屏幕二维码并点击确认登录。
 4. 确认后系统自动换取完整登录态 Cookie、校验 `/1/clouddrive/member` 并展示账号昵称、会员类型与空间容量。
@@ -142,7 +142,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 2. 按 **`F12`** 打开开发者工具，切换到 **Network（网络）** 面板，勾选 **Fetch/XHR** 过滤（或直接在过滤框输入 `drive-pc.quark.cn`）。
 3. 按 **`F5`** 刷新网页，在请求列表中点击任意一条发往 `drive-pc.quark.cn` 的接口（例如 `member` 或 `sort`）。
 4. 在右侧 **Headers（标头）→ Request Headers（请求标头）** 中找到 **`Cookie:`** 一行，**完整复制其右侧全部值**（须包含 `__pus`、`__puus` 等核心登录态字段）。
-5. 打开 `fn-cloudsync` → **网盘管理 → 添加网盘 → 夸克网盘**，切换到 **「手动粘贴 Cookie」** 页签：
+5. 打开 `opensync` → **网盘管理 → 添加网盘 → 夸克网盘**，切换到 **「手动粘贴 Cookie」** 页签：
    - 将完整字符串粘贴到 **浏览器 Cookie** 输入框；
    - 点击 **「校验 Cookie」**，后端实时验证并展示**账号昵称、会员类型与已用/总容量**；
    - 确认 **单网盘代理覆盖** 为 **`direct`** 后点击 **「保存网盘配置」**。
@@ -151,7 +151,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 夸克桌面协议会在部分响应的 `Set-Cookie` 头中滚动下发新的会话票据（尤其是 `__puus`）。如果客户端不更新，旧 Cookie 会较快失效。
 
-`fn-cloudsync` 在 `quark.CookieStore` 与传输层内置了双重保活机制：
+`opensync` 在 `quark.CookieStore` 与传输层内置了双重保活机制：
 - **全链路 `Set-Cookie` 自动回写**：每一次 API 调用与文件下载响应都会自动解析 `Set-Cookie`；一旦检测到 `__puus` 或其他会话 Cookie 更新，立即合并并通过回调重新以 **AES-256-GCM** 加密持久化回 SQLite（`remotes.config_enc`）。
 - **45 分钟长传保活**：大文件长时间上传期间，客户端按 45 分钟周期主动执行会话保活，避免上传耗时过长导致 `__puus` 过期。
 
@@ -164,7 +164,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
    - *提示*：如果为夸克网盘开启了 `rclone crypt` 客户端加密，每个文件都会使用随机 Nonce 在本地加密，因此密文不会命中云端秒传，将自动走分片上传通道。
 3. **阿里云 OSS 分片上传 + 跨重启断点续传**：未命中秒传时，按服务端返回的 `part_size`（缺省回退 `10 MiB`）逐片向 `/1/clouddrive/file/upload/auth` 申请 OSS 签名，`PUT` 上传分片并收集 `ETag`，最后调用 `/1/clouddrive/file/upload/finish` 合并落盘。对于非加密任务，执行器在 `<dataDir>/upload_resume/` 持久化分片断点状态并通过 `provider.WithUploadResumePath` 透传，中断或进程重启后自动跳过已上传分片继续续传。
 4. **原子覆盖替换**：更新远端已存在的同名文件时，驱动先完成新文件上传校验后再替换旧文件，避免上传中断导致远端历史文件损坏或丢失。
-5. **流式 `Range` 断点下载**：通过 `/1/clouddrive/file/download` 获取临时直链，携带 `Cookie`、`Referer: https://pan.quark.cn/` 与 `Range: bytes=<offset>-` 流式下载至 `.fncloudsync.tmp.<ulid>`，下载完成后原子重命名落盘。
+5. **流式 `Range` 断点下载**：通过 `/1/clouddrive/file/download` 获取临时直链，携带 `Cookie`、`Referer: https://pan.quark.cn/` 与 `Range: bytes=<offset>-` 流式下载至 `.opensync.tmp.<ulid>`，下载完成后原子重命名落盘。
 
 ### 5. 保守限频默认值与并发调优建议
 
@@ -181,7 +181,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 - **429 限流自动退避**：当收到 HTTP `429` 或业务码 `31023`（请求过于频繁）时，驱动自动执行指数退避（**`30s → 2m → 8m`**，上限 `10m`，若服务端返回更大的 `Retry-After` 则优先遵守）。重试耗尽后任务会安全暂停，**所有已完成文件均已原子提交进 `tree_baseline`**，绝不白传。
 - **401 / Cookie 失效即时熔断**：当收到 HTTP `401` / `403` 或业务码 `31001` / `31002` / `41001`（未登录 / 登录失效）时，系统立即将该夸克网盘状态置为 **`auth_expired`**，自动暂停所有关联同步任务，并在总览页与网盘卡片顶部显示红色告警横幅。
 - **一键无损续期（扫码或粘贴 Cookie）**：
-  1. 在 `fn-cloudsync` 网盘卡片上点击 **「立即更新凭据 / Cookie」**（或 **「编辑 / 更新凭据」**）；
+  1. 在 `opensync` 网盘卡片上点击 **「立即更新凭据 / Cookie」**（或 **「编辑 / 更新凭据」**）；
   2. 直接用夸克 App **扫码续期**，或重新复制 `pan.quark.cn` 最新 Cookie 粘贴并校验；
   3. 点击 **「保存更新」**，网盘状态自动恢复为 **就绪（`ready`）**，前往任务列表恢复同步即可从上次已提交的基准断点继续传输，无需重传历史文件。
 
@@ -192,7 +192,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 > [!CAUTION]
 > **非官方协议与数据安全风险声明**
 >
-> UC 网盘与夸克网盘共享同源的阿里云 PDS 网盘桌面协议，`fn-cloudsync` 通过 `internal/provider/quark` 的 **UC Profile**（端点 `https://pc-api.uc.cn`、`pr=UCBrowser`、`Referer: https://drive.uc.cn/`）纯 Go 零依赖实现。同样属于非官方协议，存在限流、风控与 Cookie 失效风险，**请勿将其作为重要数据的唯一冷备介质**。
+> UC 网盘与夸克网盘共享同源的阿里云 PDS 网盘桌面协议，`opensync` 通过 `internal/provider/quark` 的 **UC Profile**（端点 `https://pc-api.uc.cn`、`pr=UCBrowser`、`Referer: https://drive.uc.cn/`）纯 Go 零依赖实现。同样属于非官方协议，存在限流、风控与 Cookie 失效风险，**请勿将其作为重要数据的唯一冷备介质**。
 
 ### 1. 从 `drive.uc.cn` 获取浏览器 Cookie
 
@@ -200,7 +200,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 2. 按 **`F12`** 打开开发者工具，切换到 **Network（网络）** 面板，在过滤框输入 `pc-api.uc.cn`。
 3. 按 **`F5`** 刷新页面，点击任意发往 `pc-api.uc.cn` 的请求（如 `member` 或 `sort`）。
 4. 在 **Request Headers（请求标头）** 中复制完整的 **`Cookie:`** 值（须包含 `__pus`、`__puus` 等核心字段）。
-5. 打开 `fn-cloudsync` → **网盘管理 → 添加网盘 → UC 网盘**：
+5. 打开 `opensync` → **网盘管理 → 添加网盘 → UC 网盘**：
    - 粘贴 Cookie 并点击 **「校验 Cookie」**，确认返回账号昵称与空间容量；
    - 保持 **单网盘代理覆盖** 为 **`direct`**，按需开启 `rclone crypt` 加密后点击保存。
 
@@ -213,14 +213,14 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 ## 五、123 云盘配置指南
 
-`fn-cloudsync` 内置纯 Go 零外部依赖的 **123 云盘双协议驱动（`internal/provider/pan123`）**，支持 **开放平台 OpenAPI（推荐）** 与 **个人账号 Web** 两种接入方式，均完整支持稳定 `FID` 零流量移动、MD5 秒传、跨重启分片续传与 `rclone crypt` 客户端加密。
+`opensync` 内置纯 Go 零外部依赖的 **123 云盘双协议驱动（`internal/provider/pan123`）**，支持 **开放平台 OpenAPI（推荐）** 与 **个人账号 Web** 两种接入方式，均完整支持稳定 `FID` 零流量移动、MD5 秒传、跨重启分片续传与 `rclone crypt` 客户端加密。
 
 ### 1. 方式一：开放平台 OpenAPI（推荐）
 
 开放平台使用 123 云盘官方 API（`https://open-api.123pan.com`），稳定可靠且无验证码风控干扰：
 
 1. 在 123 云盘开放平台申请应用并获取 **`Client ID`** 与 **`Client Secret`**（也可直接填入已签发的 `Access Token`）。
-2. 进入 `fn-cloudsync` → **网盘管理 → 添加网盘 → 123 云盘**，选择协议模式 **「开放平台 OpenAPI（推荐）」**。
+2. 进入 `opensync` → **网盘管理 → 添加网盘 → 123 云盘**，选择协议模式 **「开放平台 OpenAPI（推荐）」**。
 3. 填入 `client_id` 与 `client_secret`（如已开通直链服务，可按需开启 **直链下载加速 `use_direct_link`**，并选填直链签名密钥 `direct_link_key` 与链接有效时长 `direct_link_ttl`，默认 `30` 分钟）。
 4. 点击 **「校验账号」**（调用 `POST /api/v1/remotes/pan123/verify`），确认显示账号信息与空间配额。
 5. 建议将 **单网盘代理覆盖** 设为 **`direct`**，按需配置 `rclone crypt` 加密后保存。
@@ -235,7 +235,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 1. 填写 123 云盘登录账号（手机号/邮箱）与登录密码，点击 **「校验账号」** 并保存。
 
 > [!WARNING]
-> **个人 Web 协议提示**：个人账号接口属于非官方 Web 协议，若账号触发 123 云盘异地或高频安全风控（报错提示需要短信验证码或微信登录验证），请先在电脑浏览器登录 123 云盘官方网页完成安全验证后再回 `fn-cloudsync` 重试或更新凭证；长期生产使用强烈建议切换为 **开放平台 OpenAPI**。
+> **个人 Web 协议提示**：个人账号接口属于非官方 Web 协议，若账号触发 123 云盘异地或高频安全风控（报错提示需要短信验证码或微信登录验证），请先在电脑浏览器登录 123 云盘官方网页完成安全验证后再回 `opensync` 重试或更新凭证；长期生产使用强烈建议切换为 **开放平台 OpenAPI**。
 
 ### 3. 防截断保护、跨重启续传与调优参数
 
@@ -247,7 +247,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 ## 六、SFTP 配置指南
 
-`fn-cloudsync` 按需引入 `rclone/backend/sftp` 并结合自研 **TOFU 主机公钥校验模块（`internal/provider/sftp_hostkey.go`）**，可将任意 Linux 服务器、VPS 或支持 SSH/SFTP 的其他 NAS 作为同步目标。
+`opensync` 按需引入 `rclone/backend/sftp` 并结合自研 **TOFU 主机公钥校验模块（`internal/provider/sftp_hostkey.go`）**，可将任意 Linux 服务器、VPS 或支持 SSH/SFTP 的其他 NAS 作为同步目标。
 
 ### 1. 连接与认证配置
 
@@ -265,7 +265,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 ### 2. TOFU 主机公钥一键抓取与校验（推荐）
 
-为防止公网或复杂网络环境中的 SSH 中间人攻击（MITM），`fn-cloudsync` 提供了内置的 TOFU（Trust On First Use）主机公钥抓取工具：
+为防止公网或复杂网络环境中的 SSH 中间人攻击（MITM），`opensync` 提供了内置的 TOFU（Trust On First Use）主机公钥抓取工具：
 
 1. 填好 **主机（`host`）** 与 **端口（`port`）** 后，点击表单中的 **「抓取主机公钥」**（调用 `POST /api/v1/remotes/sftp/hostkey`）。
 2. 后端会发起一次仅执行 SSH 密钥交换的探测连接（**不会发送任何密码或私钥**），抓取目标服务器呈现的公钥、密钥算法（如 `ssh-ed25519`）以及 **`SHA256` 指纹**。
@@ -281,7 +281,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 ## 七、SMB 配置指南
 
-`fn-cloudsync` 按需引入 `rclone/backend/smb`，适合在家庭或办公局域网内与 **Windows 共享文件夹、群晖/威联通/飞牛等其他 NAS 或 Samba 服务器** 建立双向同步。
+`opensync` 按需引入 `rclone/backend/smb`，适合在家庭或办公局域网内与 **Windows 共享文件夹、群晖/威联通/飞牛等其他 NAS 或 Samba 服务器** 建立双向同步。
 
 ### 1. 连接配置
 
@@ -306,7 +306,7 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 ## 八、S3 兼容对象存储配置指南
 
-`fn-cloudsync` 内置 **纯 Go 零外部依赖的 AWS Signature Version 4 S3 驱动（`internal/provider/s3`）**，未引入庞大的 AWS SDK v2，在保持单二进制约 ~30 MB 的同时兼容主流公有云与自建对象存储。
+`opensync` 内置 **纯 Go 零外部依赖的 AWS Signature Version 4 S3 驱动（`internal/provider/s3`）**，未引入庞大的 AWS SDK v2，在保持单二进制约 ~30 MB 的同时兼容主流公有云与自建对象存储。
 
 ### 1. 主流 S3 服务商配置参考
 
@@ -336,4 +336,4 @@ OneDrive 对文件名有严格的保留字符规范，`fn-cloudsync` 在上传�
 
 - **分片上传 + `ListParts` 跨重启断点续传**：超过分片阈值的大文件自动走 S3 Multipart Upload；非加密任务下，执行器在 `<dataDir>/upload_resume/` 保存 `UploadId` 与文件头指纹，中断或重启后驱动调用 S3 `ListParts` 核对云端已落盘分片并直接跳过已传分片续传，大幅节省大文件流量。
 - **服务端移动（`CopyObject + DeleteObject`）**：本地改名或跨目录移动时，S3 驱动直接在云端完成对象复制并清理旧键，零 NAS 上下行流量。
-- **端到端加密**：完整支持 `rclone crypt` 包装；脱离 `fn-cloudsync` 时可直接使用官方 `rclone` 的 `s3` + `crypt` 后端在线解密恢复（详见 [rclone crypt 独立解密恢复指南](RCLONE_CRYPT_DECRYPT.md)）。
+- **端到端加密**：完整支持 `rclone crypt` 包装；脱离 `opensync` 时可直接使用官方 `rclone` 的 `s3` + `crypt` 后端在线解密恢复（详见 [rclone crypt 独立解密恢复指南](RCLONE_CRYPT_DECRYPT.md)）。

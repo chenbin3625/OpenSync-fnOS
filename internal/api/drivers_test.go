@@ -22,12 +22,12 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/pan123"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 func newDriversTestServer(t *testing.T) (*Server, *store.Store, *config.Cipher, http.Handler) {
@@ -50,7 +50,7 @@ func newDriversTestServer(t *testing.T) (*Server, *store.Store, *config.Cipher, 
 		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
 	})
 
-	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{dir}))
+	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{dir}))
 	srv.SetRuntime(factory, nil)
 	t.Cleanup(func() { srv.Close() })
 

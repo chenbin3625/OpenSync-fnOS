@@ -1134,7 +1134,7 @@ export function DriverAuthPanel({
       if (!data || typeof data !== 'object') return;
 
       if (driver === 'onedrive') {
-        if (data.type === 'fn-cloudsync:onedrive-token' && typeof data.token_json === 'string') {
+        if (data.type === 'opensync:onedrive-token' && typeof data.token_json === 'string') {
           const patch: Partial<DriverAuthState> = { odTokenJson: data.token_json };
           if (typeof data.drive_id === 'string' && data.drive_id) patch.odDriveId = data.drive_id;
           if (typeof data.drive_type === 'string' && data.drive_type) {
@@ -1155,15 +1155,15 @@ export function DriverAuthPanel({
             onVerifiedSummaryRef.current?.(owner || driveName || 'OneDrive 已授权');
           }
           notify.success('OneDrive 授权回调成功，Token 已自动填入');
-        } else if (data.type === 'fn-cloudsync:onedrive-error' && typeof data.error === 'string') {
+        } else if (data.type === 'opensync:onedrive-error' && typeof data.error === 'string') {
           notify.error(`OneDrive 授权失败：${data.error}`);
         }
       } else if (driver === 'gdrive') {
-        if (data.type === 'fn-cloudsync:gdrive-token' && typeof data.token_json === 'string') {
+        if (data.type === 'opensync:gdrive-token' && typeof data.token_json === 'string') {
           onChangeRef.current({ gdExchangedToken: data.token_json });
           onVerifiedSummaryRef.current?.('Google Drive 已授权');
           notify.success('Google Drive 授权回调成功，Token 已自动填入');
-        } else if (data.type === 'fn-cloudsync:gdrive-error' && typeof data.error === 'string') {
+        } else if (data.type === 'opensync:gdrive-error' && typeof data.error === 'string') {
           notify.error(`Google Drive 授权失败：${data.error}`);
         }
       }
@@ -4214,7 +4214,7 @@ export default function CreateConnectionWizard({
     <>
       <Modal
         visible={visible}
-        title="Cloud Sync — 创建云端连接"
+        title="OpenSync — 创建云端连接"
         width="min(780px, 94vw)"
         centered
         maskClosable={false}
@@ -4518,7 +4518,7 @@ export default function CreateConnectionWizard({
                     onChange={(v) => setDeletePolicy(String(v ?? 'trash_local'))}
                     style={{ width: '100%' }}
                     optionList={[
-                      { value: 'trash_local', label: '移入本地回收站 (.fncloudsync_trash)（推荐）' },
+                      { value: 'trash_local', label: '移入本地回收站 (.opensync_trash)（推荐）' },
                       { value: 'ignore_delete', label: '忽略删除操作（仅保留，不传播删除）' },
                       { value: 'propagate', label: '同步传播删除（保持两端完全一致）' },
                     ]}

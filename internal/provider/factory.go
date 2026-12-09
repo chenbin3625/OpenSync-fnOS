@@ -862,7 +862,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		if strings.TrimSpace(vals["region"]) == "" {
 			vals["region"] = OneDriveRegionGlobal
 		}
-		// Map fn-cloudsync's tenant_id field to rclone's native `tenant` option when set to a non-default tenant.
+		// Map opensync's tenant_id field to rclone's native `tenant` option when set to a non-default tenant.
 		if strings.TrimSpace(vals["tenant"]) == "" {
 			if tid := strings.TrimSpace(vals["tenant_id"]); tid != "" && !strings.EqualFold(tid, "common") {
 				vals["tenant"] = tid

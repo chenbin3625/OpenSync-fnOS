@@ -1,14 +1,14 @@
 {
   ".url": {
-    "fn-cloudsync.main": {
-      "title": "云盘同步",
+    "opensync.main": {
+      "title": "OpenSync",
       "desc": "NAS 与云盘多向同步",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "protocol": "",
-      "gatewayPrefix": "/app/fn-cloudsync",
+      "gatewayPrefix": "/app/opensync",
       "gatewaySocket": "app.sock",
-      "url": "/app/fn-cloudsync/",
+      "url": "/app/opensync/",
       "allUsers": false
     }
   }

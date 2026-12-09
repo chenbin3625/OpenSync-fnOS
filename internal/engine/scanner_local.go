@@ -6,21 +6,132 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
+const (
+	maxPermissionDeniedSamples = 20
+	trimACLRemediationHint     = "可能是 fnOS TrimACL 存在 <exclude inheritance permissions> 导致继承权限被截断，可在 SSH 执行 sudo /usr/trim/bin/trimacl -b <目标路径> 或在飞牛「文件管理」重新应用父目录权限"
+)
+
+// LocalScanReport summarizes non-fatal issues encountered during a local scan.
+type LocalScanReport struct {
+	PermissionDeniedCount int      `json:"permission_denied_count,omitempty"`
+	PermissionDeniedPaths []string `json:"permission_denied_paths,omitempty"`
+	seenDenied            map[string]struct{}
+}
+
+func (r *LocalScanReport) recordPermissionDenied(relPath string) {
+	if r == nil {
+		return
+	}
+	if r.seenDenied == nil {
+		r.seenDenied = make(map[string]struct{})
+	}
+	if _, dup := r.seenDenied[relPath]; dup {
+		return
+	}
+	r.seenDenied[relPath] = struct{}{}
+	r.PermissionDeniedCount++
+	if len(r.PermissionDeniedPaths) < maxPermissionDeniedSamples {
+		r.PermissionDeniedPaths = append(r.PermissionDeniedPaths, relPath)
+	}
+}
+
+func isPermissionError(err error) bool {
+	return err != nil && (errors.Is(err, os.ErrPermission) || os.IsPermission(err))
+}
+
+func wrapPermissionHint(op, relPath string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isPermissionError(err) {
+		return fmt.Errorf("%s %q（%s）: %w", op, relPath, trimACLRemediationHint, err)
+	}
+	return fmt.Errorf("%s %q: %w", op, relPath, err)
+}
+
+func formatPermissionDeniedSummary(report LocalScanReport) string {
+	if report.PermissionDeniedCount <= 0 {
+		return ""
+	}
+	const maxSamples = 3
+	samples := report.PermissionDeniedPaths
+	if len(samples) > maxSamples {
+		samples = samples[:maxSamples]
+	}
+	sampleText := strings.Join(samples, "、")
+	if report.PermissionDeniedCount > len(samples) {
+		sampleText += " 等"
+	}
+	if sampleText != "" {
+		return fmt.Sprintf("跳过 %d 个无访问权限的本地路径（%s）：%s", report.PermissionDeniedCount, sampleText, trimACLRemediationHint)
+	}
+	return fmt.Sprintf("跳过 %d 个无访问权限的本地路径：%s", report.PermissionDeniedCount, trimACLRemediationHint)
+}
+
+func preserveSkippedBaselineEntries(entries map[string]LocalEntry, baseline map[string]BaselineEntry, relPath string, isDir bool) {
+	if baseEntry, ok := baseline[relPath]; ok {
+		entries[relPath] = LocalEntry{
+			RelPath:   relPath,
+			EntryType: baseEntry.EntryType,
+			Size:      baseEntry.Size,
+			ModTimeNs: baseEntry.LocalModTimeNs,
+			Dev:       baseEntry.LocalDev,
+			Ino:       baseEntry.LocalIno,
+			HashAlgo:  baseEntry.LocalHashAlgo,
+			Hash:      baseEntry.LocalHash,
+			Skipped:   true,
+		}
+	} else if existing, ok := entries[relPath]; ok {
+		existing.Skipped = true
+		entries[relPath] = existing
+	} else {
+		et := EntryFile
+		if isDir {
+			et = EntryDir
+		}
+		entries[relPath] = LocalEntry{
+			RelPath:   relPath,
+			EntryType: et,
+			Skipped:   true,
+		}
+	}
+	if isDir && len(baseline) > 0 {
+		prefix := relPath + "/"
+		for k, baseEntry := range baseline {
+			if strings.HasPrefix(k, prefix) {
+				entries[k] = LocalEntry{
+					RelPath:   k,
+					EntryType: baseEntry.EntryType,
+					Size:      baseEntry.Size,
+					ModTimeNs: baseEntry.LocalModTimeNs,
+					Dev:       baseEntry.LocalDev,
+					Ino:       baseEntry.LocalIno,
+					HashAlgo:  baseEntry.LocalHashAlgo,
+					Hash:      baseEntry.LocalHash,
+					Skipped:   true,
+				}
+			}
+		}
+	}
+}
+
 // ScanLocal walks rootDir and builds the current local tree snapshot.
-// It skips ignored paths, reserved temporary files (.fncloudsync.tmp.*), and
-// the local trash directory (.fncloudsync_trash).
+// It skips ignored paths, reserved temporary files (.opensync.tmp.*), and
+// the local trash directory (.opensync_trash).
 //
 // Level 1 Lazy Hashing: when a regular file exists in baseline with the exact
 // same Size but drifted ModTimeNs (and preferredHash != provider.HashNone),
@@ -34,16 +145,31 @@ func ScanLocal(
 	preferredHash provider.HashAlgo,
 	maxFileSizeBytes ...int64,
 ) (map[string]LocalEntry, error) {
+	entries, _, err := ScanLocalWithReport(ctx, rootDir, ignore, baseline, preferredHash, maxFileSizeBytes...)
+	return entries, err
+}
+
+// ScanLocalWithReport walks rootDir like ScanLocal and also returns a report of
+// non-fatal single-entry permission denials (EACCES) that were gracefully skipped
+// while preserving baseline entries with Skipped=true to prevent remote deletions.
+func ScanLocalWithReport(
+	ctx context.Context,
+	rootDir string,
+	ignore *IgnoreMatcher,
+	baseline map[string]BaselineEntry,
+	preferredHash provider.HashAlgo,
+	maxFileSizeBytes ...int64,
+) (map[string]LocalEntry, LocalScanReport, error) {
 	root, err := openLocalRoot(rootDir)
 	if err != nil {
-		return nil, err
+		return nil, LocalScanReport{}, err
 	}
 	defer root.Close()
 	var maxBytes int64
 	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
 		maxBytes = maxFileSizeBytes[0]
 	}
-	return scanLocalRoot(ctx, root, ignore, baseline, preferredHash, maxBytes)
+	return scanLocalRootWithReport(ctx, root, ignore, baseline, preferredHash, maxBytes)
 }
 
 func openLocalRoot(dir string) (*os.Root, error) {
@@ -52,14 +178,14 @@ func openLocalRoot(dir string) (*os.Root, error) {
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return nil, fmt.Errorf("stat local root %q: %w", dir, err)
+		return nil, wrapPermissionHint("stat local root", dir, err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("local root %q is not a directory", dir)
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
+		return nil, wrapPermissionHint("open local root", dir, err)
 	}
 	opened, err := root.Stat(".")
 	if err != nil || !os.SameFile(info, opened) {
@@ -70,18 +196,43 @@ func openLocalRoot(dir string) (*os.Root, error) {
 }
 
 func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, maxFileSizeBytes int64) (map[string]LocalEntry, error) {
+	entries, _, err := scanLocalRootWithReport(ctx, root, ignore, baseline, preferredHash, maxFileSizeBytes)
+	return entries, err
+}
+
+func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, maxFileSizeBytes int64) (map[string]LocalEntry, LocalScanReport, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, LocalScanReport{}, err
 	}
 	entries := make(map[string]LocalEntry)
+	var report LocalScanReport
 
 	walkErr := fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
+			if relPath == "." {
+				return wrapPermissionHint("scan local root", root.Name(), err)
+			}
 			// Skip vanished entries gracefully during concurrent local mutations.
-			if relPath != "." && d == nil && os.IsNotExist(err) {
+			if d == nil && os.IsNotExist(err) {
+				return nil
+			}
+			if isPermissionError(err) {
+				isDir := d == nil || d.IsDir()
+				base := path.Base(relPath)
+				if isReservedLocalName(base) || (ignore != nil && ignore.Match(relPath, isDir)) {
+					if d != nil && d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				report.recordPermissionDenied(relPath)
+				preserveSkippedBaselineEntries(entries, baseline, relPath, isDir)
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			return err
@@ -132,6 +283,14 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 			if os.IsNotExist(err) {
 				return nil
 			}
+			if isPermissionError(err) {
+				report.recordPermissionDenied(relPath)
+				preserveSkippedBaselineEntries(entries, baseline, relPath, isDir)
+				if isDir {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			return err
 		}
 
@@ -165,6 +324,11 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 								if os.IsNotExist(hashErr) {
 									return nil
 								}
+								if isPermissionError(hashErr) {
+									report.recordPermissionDenied(relPath)
+									preserveSkippedBaselineEntries(entries, baseline, relPath, false)
+									return nil
+								}
 								return hashErr
 							}
 							if matches {
@@ -181,12 +345,12 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 		return nil
 	})
 	if walkErr != nil {
-		return nil, walkErr
+		return nil, report, walkErr
 	}
 	if err := verifyOpenedLocalRoot(root); err != nil {
-		return nil, err
+		return nil, report, err
 	}
-	return entries, nil
+	return entries, report, nil
 }
 
 func verifyOpenedLocalRoot(root *os.Root) error {
@@ -229,6 +393,7 @@ func populateCrossSideLocalHashes(
 	localSnap map[string]LocalEntry,
 	remoteSnap map[string]RemoteEntry,
 	caps ProviderCaps,
+	report *LocalScanReport,
 ) error {
 	if caps.CryptEnabled || root == nil || len(localSnap) == 0 || len(remoteSnap) == 0 {
 		return nil
@@ -236,7 +401,7 @@ func populateCrossSideLocalHashes(
 
 	candidates := make([]string, 0)
 	for p, loc := range localSnap {
-		if loc.EntryType != EntryFile || loc.Size <= 0 {
+		if loc.Skipped || loc.EntryType != EntryFile || loc.Size <= 0 {
 			continue
 		}
 		rem, ok := remoteSnap[p]
@@ -309,6 +474,11 @@ func populateCrossSideLocalHashes(
 		if err != nil {
 			if os.IsNotExist(err) {
 				delete(localSnap, p)
+				continue
+			}
+			if isPermissionError(err) {
+				report.recordPermissionDenied(p)
+				preserveSkippedBaselineEntries(localSnap, baseline, p, false)
 				continue
 			}
 			return err

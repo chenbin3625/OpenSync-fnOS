@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // Task status constants aligned with sync_tasks.status and WebSocket task.state events.

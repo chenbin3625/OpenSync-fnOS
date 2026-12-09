@@ -19,7 +19,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // Client implements a Quark / UC Pan HTTP client and provider.Backend.

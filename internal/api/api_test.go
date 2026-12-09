@@ -15,9 +15,9 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 func setupTestServer(t *testing.T, devMode bool) (*Server, string) {
@@ -39,7 +39,7 @@ func setupTestServer(t *testing.T, devMode bool) (*Server, string) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	srv := NewServer(devMode, "/app/fn-cloudsync", st, cipher, fnos.NewManager(devMode, nil))
+	srv := NewServer(devMode, "/app/opensync", st, cipher, fnos.NewManager(devMode, nil))
 	t.Cleanup(srv.Close)
 	return srv, allowed
 }
@@ -59,7 +59,7 @@ func TestAdminGuardAndGatewayPrefix(t *testing.T) {
 	handler := srv.Handler()
 
 	// 1. /healthz works without admin header, both with and without gateway prefix.
-	for _, p := range []string{"/healthz", "/app/fn-cloudsync/healthz"} {
+	for _, p := range []string{"/healthz", "/app/opensync/healthz"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, p, nil)
 		handler.ServeHTTP(rec, req)
@@ -70,7 +70,7 @@ func TestAdminGuardAndGatewayPrefix(t *testing.T) {
 
 	// 2. Non-admin request to API or UI must return 403.
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/app/fn-cloudsync/api/v1/system/info", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/opensync/api/v1/system/info", nil)
 	req.Header.Set("X-Trim-Isadmin", "false")
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -83,8 +83,8 @@ func TestAdminGuardAndGatewayPrefix(t *testing.T) {
 		isAdmin string
 	}{
 		{"/api/v1/system/info", "true"},
-		{"/app/fn-cloudsync/api/v1/system/info", "true"},
-		{"/app/fn-cloudsync/api/v1/system/info", "1"},
+		{"/app/opensync/api/v1/system/info", "true"},
+		{"/app/opensync/api/v1/system/info", "1"},
 	} {
 		rec = httptest.NewRecorder()
 		req = httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -102,11 +102,11 @@ func TestAdminGuardAndGatewayPrefix(t *testing.T) {
 
 	// 4. Exact gateway prefix without trailing slash redirects cleanly to trailing slash.
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/app/fn-cloudsync", nil)
+	req = httptest.NewRequest(http.MethodGet, "/app/opensync", nil)
 	req.Header.Set("X-Trim-Isadmin", "true")
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/app/fn-cloudsync/" {
-		t.Fatalf("expected 302 -> /app/fn-cloudsync/, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/app/opensync/" {
+		t.Fatalf("expected 302 -> /app/opensync/, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 }
 
@@ -143,7 +143,7 @@ func TestUnixSocketAndWebSocketAndCRUD(t *testing.T) {
 
 	// Create remote over Unix socket
 	body := `{"name":"My WebDAV","driver":"webdav","config":{"url":"https://dav.example.com","pass":"topsecret"}}`
-	req, _ := http.NewRequest(http.MethodPost, "http://unix/app/fn-cloudsync/api/v1/remotes", bytes.NewBufferString(body))
+	req, _ := http.NewRequest(http.MethodPost, "http://unix/app/opensync/api/v1/remotes", bytes.NewBufferString(body))
 	req.Header.Set("X-Trim-Isadmin", "true")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -184,7 +184,7 @@ func TestUnixSocketAndWebSocketAndCRUD(t *testing.T) {
 	// Verify WebSocket handshake & ping/pong over Unix socket
 	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer wsCancel()
-	wsConn, _, err := websocket.Dial(wsCtx, "ws://unix/app/fn-cloudsync/api/v1/ws", &websocket.DialOptions{
+	wsConn, _, err := websocket.Dial(wsCtx, "ws://unix/app/opensync/api/v1/ws", &websocket.DialOptions{
 		HTTPClient: client,
 		HTTPHeader: http.Header{"X-Trim-Isadmin": []string{"true"}},
 	})

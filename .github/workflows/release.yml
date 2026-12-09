@@ -87,11 +87,11 @@ jobs:
           rm -rf "${RELEASE_DIR}"
           mkdir -p "${RELEASE_DIR}"
 
-          ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/fn-cloudsync "${VERSION}" dist/fpk-x86
-          ./scripts/stage-fpk.sh arm dist/bin/linux-arm64/fn-cloudsync "${VERSION}" dist/fpk-arm
+          ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/opensync "${VERSION}" dist/fpk-x86
+          ./scripts/stage-fpk.sh arm dist/bin/linux-arm64/opensync "${VERSION}" dist/fpk-arm
 
           for arch in x86 arm; do
-            fpk_name="fn-cloudsync-${VERSION}-${arch}.fpk"
+            fpk_name="opensync-${VERSION}-${arch}.fpk"
             test -s "dist/${fpk_name}"
             cp "dist/${fpk_name}" "${RELEASE_DIR}/${fpk_name}"
           done
@@ -119,6 +119,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: fn-cloudsync ${{ steps.meta.outputs.tag }}
+          name: OpenSync ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: dist/release/*

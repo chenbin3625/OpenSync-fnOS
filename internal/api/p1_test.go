@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 func TestBandwidthScheduleEffectiveLimits(t *testing.T) {
@@ -189,7 +189,7 @@ func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
 	})
 
-	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
+	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
 	defer srv.Close()
 
 	adapter := NewStoreEngineAdapter(st, cipher, factory)
@@ -529,7 +529,7 @@ func TestTaskActionsAPIPersistence(t *testing.T) {
 	provider.RegisterQuarkOpener(NewQuarkOpener())
 	factory := provider.NewFactory(provider.GlobalConfigStorage(), nil, nil)
 
-	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
+	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{localSyncDir}))
 	defer srv.Close()
 
 	adapter := NewStoreEngineAdapter(st, cipher, factory)
@@ -709,7 +709,7 @@ func TestGDriveWebCallbackEndpoint(t *testing.T) {
 		t.Fatalf("success page expected 200, got %d", rec.Code)
 	}
 	succHTML := rec.Body.String()
-	if !strings.Contains(succHTML, "fn-cloudsync:gdrive-token") ||
+	if !strings.Contains(succHTML, "opensync:gdrive-token") ||
 		!strings.Contains(succHTML, "window.opener?.postMessage") ||
 		!strings.Contains(succHTML, "<textarea") ||
 		!strings.Contains(succHTML, "tok-123") {
@@ -768,22 +768,22 @@ func TestOneDriveOAuthEndpointsClientSecretAndWebCallback(t *testing.T) {
 		t.Fatalf("invalid onedrive callback state expected 400 HTML, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. OAuth error callback escapes HTML and fires fn-cloudsync:onedrive-error
+	// 4. OAuth error callback escapes HTML and fires opensync:onedrive-error
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/oauth/onedrive/callback?error=access_denied&error_description=%3Cblocked%3E", nil))
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "fn-cloudsync:onedrive-error") || strings.Contains(rec.Body.String(), "<blocked>") {
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "opensync:onedrive-error") || strings.Contains(rec.Body.String(), "<blocked>") {
 		t.Fatalf("unexpected onedrive error callback HTML: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 5. Success callback HTML emits postMessage with token + drive metadata
 	rec = httptest.NewRecorder()
 	renderOneDriveCallbackSuccessHTML(rec, `{"access_token":"od-tok"}`, map[string]any{
-		"type":       "fn-cloudsync:onedrive-token",
+		"type":       "opensync:onedrive-token",
 		"token_json": `{"access_token":"od-tok"}`,
 		"drive_id":   "drv-1",
 		"drive_type": "personal",
 	})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "fn-cloudsync:onedrive-token") || !strings.Contains(rec.Body.String(), "drv-1") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "opensync:onedrive-token") || !strings.Contains(rec.Body.String(), "drv-1") {
 		t.Fatalf("unexpected onedrive success callback HTML: %d %s", rec.Code, rec.Body.String())
 	}
 

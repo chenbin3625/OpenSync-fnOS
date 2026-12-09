@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 func boolPtr(b bool) *bool { return &b }
@@ -959,7 +959,7 @@ func (m *testQuarkServer) handleUpFinish(w http.ResponseWriter, r *http.Request)
 // --- Unit & Protocol Tests ---
 
 func TestComputeMD5AndSHA1(t *testing.T) {
-	payload := []byte("fn-cloudsync clean-room quark transfer payload 1234567890")
+	payload := []byte("opensync clean-room quark transfer payload 1234567890")
 	gotMD5, gotSHA1, gotSize, err := ComputeMD5AndSHA1(bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("ComputeMD5AndSHA1 failed: %v", err)
@@ -1306,14 +1306,14 @@ func TestAtomicOverwriteSwap(t *testing.T) {
 	srv.mu.Lock()
 	sawTempUpload := false
 	for _, up := range srv.uploads {
-		if strings.HasPrefix(up.FileName, ".fncloudsync-up-") && strings.HasSuffix(up.FileName, "-report.txt") && up.Finished {
+		if strings.HasPrefix(up.FileName, ".opensync-up-") && strings.HasSuffix(up.FileName, "-report.txt") && up.Finished {
 			sawTempUpload = true
 			break
 		}
 	}
 	srv.mu.Unlock()
 	if !sawTempUpload {
-		t.Fatalf("expected upload under .fncloudsync-up-<rand6hex>-report.txt temp name")
+		t.Fatalf("expected upload under .opensync-up-<rand6hex>-report.txt temp name")
 	}
 
 	// Immediate List and Open must reflect the newly swapped file with no duplicates.
@@ -1350,7 +1350,7 @@ func TestOverwriteCleanupFailureRetainsBothFiles(t *testing.T) {
 		t.Fatalf("directory after cleanup failure = %+v, %v", entries, err)
 	}
 	for _, entry := range entries {
-		if entry.RemoteID == oldFID && !strings.HasPrefix(entry.Name, ".fncloudsync.tmp.swap.quark.") {
+		if entry.RemoteID == oldFID && !strings.HasPrefix(entry.Name, ".opensync.tmp.swap.quark.") {
 			t.Fatalf("original version was not kept as a backup: %+v", entry)
 		}
 		if entry.RemoteID != oldFID && entry.Name != "report.txt" {

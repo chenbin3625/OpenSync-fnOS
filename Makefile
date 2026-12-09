@@ -1,11 +1,11 @@
-APP_NAME := fn-cloudsync
-MODULE   := github.com/fn-cloudsync/fn-cloudsync
+APP_NAME := opensync
+MODULE   := github.com/chenbin3625/OpenSync-fnOS
 GO       ?= go
 NPM      ?= npm
 
-# Fall back GOCACHE / GOMODCACHE to /tmp/fn-cloudsync-go-cache when the default
+# Fall back GOCACHE / GOMODCACHE to /tmp/opensync-go-cache when the default
 # paths (e.g., an unmounted external volume) are not writable.
-GO_FALLBACK_ROOT := /tmp/fn-cloudsync-go-cache
+GO_FALLBACK_ROOT := /tmp/opensync-go-cache
 DEFAULT_GOCACHE    := $(shell $(GO) env GOCACHE)
 DEFAULT_GOMODCACHE := $(shell $(GO) env GOMODCACHE)
 
@@ -39,7 +39,7 @@ STRESS_SEEDS ?= 10000
 .PHONY: help web-install web build dev test stress-10k bench-100k build-linux-amd64 build-linux-arm64 fpk-stage icons clean
 
 help:
-	@echo "fn-cloudsync build targets:"
+	@echo "opensync build targets:"
 	@echo "  make web-install        Install frontend dependencies in web/"
 	@echo "  make web                Build React + Semi Design UI into internal/webui/dist"
 	@echo "  make build              Build native local binary ($(BIN_DIR)/$(APP_NAME))"
@@ -61,19 +61,19 @@ web:
 
 build:
 	@mkdir -p $(BIN_DIR)
-	$(GO) build -trimpath -ldflags "$(LDFLAGS_META)" -o $(BIN_DIR)/$(APP_NAME) ./cmd/fn-cloudsync
+	$(GO) build -trimpath -ldflags "$(LDFLAGS_META)" -o $(BIN_DIR)/$(APP_NAME) ./cmd/opensync
 
 dev:
-	$(GO) run -ldflags "$(LDFLAGS_META)" ./cmd/fn-cloudsync --dev --listen 127.0.0.1:8080
+	$(GO) run -ldflags "$(LDFLAGS_META)" ./cmd/opensync --dev --listen 127.0.0.1:8080
 
 test:
 	$(GO) test -race ./...
 
 stress-10k:
-	FNCS_STRESS_SEEDS=$(STRESS_SEEDS) $(GO) test -v -timeout=15m -run TestStressBidirectionalModel ./internal/engine/...
+	OPENSYNC_STRESS_SEEDS=$(STRESS_SEEDS) $(GO) test -v -timeout=15m -run TestStressBidirectionalModel ./internal/engine/...
 
 bench-100k:
-	FNCS_PERF_100K=1 $(GO) test -v -timeout=10m -run TestScale100K ./internal/store/... ./internal/engine/...
+	OPENSYNC_PERF_100K=1 $(GO) test -v -timeout=10m -run TestScale100K ./internal/store/... ./internal/engine/...
 
 build-linux-amd64:
 	@mkdir -p $(DIST_DIR)/bin/linux-amd64
@@ -81,7 +81,7 @@ build-linux-amd64:
 		-trimpath \
 		-ldflags "$(RELEASE_LDFLAGS)" \
 		-o $(DIST_DIR)/bin/linux-amd64/$(APP_NAME) \
-		./cmd/fn-cloudsync
+		./cmd/opensync
 
 build-linux-arm64:
 	@mkdir -p $(DIST_DIR)/bin/linux-arm64
@@ -89,7 +89,7 @@ build-linux-arm64:
 		-trimpath \
 		-ldflags "$(RELEASE_LDFLAGS)" \
 		-o $(DIST_DIR)/bin/linux-arm64/$(APP_NAME) \
-		./cmd/fn-cloudsync
+		./cmd/opensync
 
 fpk-stage: build-linux-amd64 build-linux-arm64
 	./scripts/stage-fpk.sh x86 $(DIST_DIR)/bin/linux-amd64/$(APP_NAME) "$(FPK_VERSION)" $(DIST_DIR)/fpk-x86

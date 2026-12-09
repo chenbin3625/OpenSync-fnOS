@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider/quark"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 )
 
 func TestAdaptivePacerAIMDAndGlobalCooldown(t *testing.T) {

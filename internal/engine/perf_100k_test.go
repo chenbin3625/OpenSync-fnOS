@@ -14,10 +14,10 @@ func engineBytesToMB(b uint64) float64 {
 
 // TestScale100KComputeDiff benchmarks and validates Three-Tree ComputeDiff on large trees.
 // Runs 5,000 files across 1,000 directories by default for fast `go test`,
-// and 100,000 files across 1,000 directories when FNCS_PERF_100K=1.
+// and 100,000 files across 1,000 directories when OPENSYNC_PERF_100K=1.
 func TestScale100KComputeDiff(t *testing.T) {
 	fileCount := 5000
-	if os.Getenv("FNCS_PERF_100K") == "1" {
+	if os.Getenv("OPENSYNC_PERF_100K") == "1" {
 		fileCount = 100000
 	}
 	const (

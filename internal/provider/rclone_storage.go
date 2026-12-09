@@ -157,14 +157,14 @@ func (s *SQLiteConfigStorage) Install() {
 		// rclone's config.SetData returns early if configPath is empty (e.g. RCLONE_CONFIG=/dev/null).
 		// Set a non-empty synthetic path so SetData takes effect; our Load/Save never touch disk.
 		if config.GetConfigPath() == "" {
-			_ = config.SetConfigPath("/fn-cloudsync-memory-config")
+			_ = config.SetConfigPath("/opensync-memory-config")
 		}
 		config.SetData(globalStorageRouter)
 		// Prime dataLoaded = true synchronously inside sync.Once to prevent races on rclone globals.
 		_ = config.LoadedData()
 		// Prime rclone's obscure.cryptBlock synchronously before concurrent goroutines call Obscure/Reveal.
 		obscureInitOnce.Do(func() {
-			_, _ = obscure.Obscure("fn-cloudsync-init")
+			_, _ = obscure.Obscure("opensync-init")
 		})
 	})
 }
@@ -472,7 +472,7 @@ func EnsureObscured(val string) (string, error) {
 		return "", nil
 	}
 	obscureInitOnce.Do(func() {
-		_, _ = obscure.Obscure("fn-cloudsync-init")
+		_, _ = obscure.Obscure("opensync-init")
 	})
 	if isLikelyObscured(val) {
 		return val, nil

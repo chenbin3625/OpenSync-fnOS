@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/engine"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/fnos"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
-	"github.com/fn-cloudsync/fn-cloudsync/internal/store"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 func newPhase3TestHarness(t *testing.T) (*Server, *http.ServeMux, *store.Store, *config.Cipher, string) {
@@ -46,7 +46,7 @@ func newPhase3TestHarness(t *testing.T) (*Server, *http.ServeMux, *store.Store, 
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	srv := NewServer(true, "/app/fn-cloudsync", st, cipher, fnos.NewManager(true, []string{allowed}))
+	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{allowed}))
 	t.Cleanup(srv.Close)
 
 	mux := http.NewServeMux()
@@ -458,7 +458,7 @@ func TestPhase3DiagnosticsExportStrictRedaction(t *testing.T) {
 		t.Fatalf("mkdir logs: %v", err)
 	}
 	rawLog := strings.Join([]string{
-		"2026-11-27T09:00:00Z INFO starting fn-cloudsync",
+		"2026-11-27T09:00:00Z INFO starting opensync",
 		"2026-11-27T09:01:00Z ERROR proxy=http://user:proxypass@127.0.0.1:7890 failed",
 		"2026-11-27T09:02:00Z WARN Authorization: Bearer bearer_secret_777 expired",
 		"2026-11-27T09:03:00Z WARN cookie=__puus=secret_cookie_999 pass=super-secret-pass",
@@ -548,7 +548,7 @@ func TestPhase3DiagnosticsExportStrictRedaction(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "application/zip" {
 		t.Fatalf("expected Content-Type application/zip, got %q", ct)
 	}
-	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "fn-cloudsync-diagnostics-") || !strings.Contains(cd, ".zip") {
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "opensync-diagnostics-") || !strings.Contains(cd, ".zip") {
 		t.Fatalf("unexpected Content-Disposition: %q", cd)
 	}
 
@@ -683,8 +683,8 @@ func TestPhase3MaintenanceCleanup(t *testing.T) {
 		}
 	}
 
-	// Create expired & fresh .fncloudsync_trash subdirs + a symlink pointing outside trash
-	trashBase := filepath.Join(taskDir, ".fncloudsync_trash")
+	// Create expired & fresh .opensync_trash subdirs + a symlink pointing outside trash
+	trashBase := filepath.Join(taskDir, ".opensync_trash")
 	expiredStamp1 := now.UTC().Add(-20 * 24 * time.Hour).Format("20060102-150405")
 	expiredStamp2 := "20200101-120000"
 	freshStamp := now.UTC().Format("20060102-150405")

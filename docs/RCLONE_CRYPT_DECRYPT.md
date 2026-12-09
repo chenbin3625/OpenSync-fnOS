@@ -1,11 +1,11 @@
 # rclone crypt 独立解密恢复指南（零厂商锁定）
 
-`fn-cloudsync` 的客户端加密直接基于开源 `rclone/backend/crypt` 实现，**100% 遵循标准 `rclone crypt` 加密格式，无任何私有魔改或厂商锁定**。
+`opensync` 的客户端加密直接基于开源 `rclone/backend/crypt` 实现，**100% 遵循标准 `rclone crypt` 加密格式，无任何私有魔改或厂商锁定**。
 
-即使未来卸载 `fn-cloudsync`、NAS 硬件损坏或更换操作系统，只要你妥善保管了自己设置的 **加密密码（`password`）** 和 **盐值密码（`password2`，如已配置）**，随时都可以在任意 Linux / macOS / Windows 电脑上使用官方开源 `rclone` CLI 独立列出、校验并完整解密恢复全部云端文件。
+即使未来卸载 `opensync`、NAS 硬件损坏或更换操作系统，只要你妥善保管了自己设置的 **加密密码（`password`）** 和 **盐值密码（`password2`，如已配置）**，随时都可以在任意 Linux / macOS / Windows 电脑上使用官方开源 `rclone` CLI 独立列出、校验并完整解密恢复全部云端文件。
 
 > [!TIP]
-> 在 `fn-cloudsync` 界面中，任意开启了客户端加密的网盘卡片上都有一个 **「解密指南」** 按钮（**网盘管理 → 点击「解密指南」**），会自动根据该网盘的底层驱动、`filename_encryption`、`directory_name_encryption` 与是否启用盐值生成定制化的 `rclone.conf` 模板和一键复制命令。
+> 在 `opensync` 界面中，任意开启了客户端加密的网盘卡片上都有一个 **「解密指南」** 按钮（**网盘管理 → 点击「解密指南」**），会自动根据该网盘的底层驱动、`filename_encryption`、`directory_name_encryption` 与是否启用盐值生成定制化的 `rclone.conf` 模板和一键复制命令。
 
 ---
 
@@ -13,7 +13,7 @@
 
 - **加密算法**：每个文件采用标准 `rclone crypt` 布局——32 字节文件头（魔数 `RCLONE\x00\x00` + 24 字节随机 Nonce）+ 每 64 KiB 分块使用 NaCl SecretBox（XSalsa20 流加密 + Poly1305 16 字节认证标签 MAC）。因此云端密文体积略大于本地明文（0 字节文件加密后为 32 字节）。
 - **文件名加密**：默认 `filename_encryption = standard`、`directory_name_encryption = true`（EME-AES 加密后转 Base32）；也可在添加网盘时选用 `obfuscate` 或 `off`。
-- **同步引擎兼容性**：`fn-cloudsync` 的 `tree_baseline` 会**分别记录本地明文元数据（大小/mtime/哈希）与远端密文元数据（密文大小/mtime/ETag）**，两端独立比对，确保明文未变时不会触发无意义的重复加密上传。
+- **同步引擎兼容性**：`opensync` 的 `tree_baseline` 会**分别记录本地明文元数据（大小/mtime/哈希）与远端密文元数据（密文大小/mtime/ETag）**，两端独立比对，确保明文未变时不会触发无意义的重复加密上传。
 
 ---
 
@@ -51,7 +51,7 @@ rclone config file
 # 1. 对加密主密码执行 obscure（建议使用单引号避免 Shell 解析 $ ! 等特殊字符）
 rclone obscure '你的加密主密码'
 
-# 2. 如果你在 fn-cloudsync 中填写了盐值（password2），对盐值同样执行 obscure
+# 2. 如果你在 opensync 中填写了盐值（password2），对盐值同样执行 obscure
 rclone obscure '你的盐值密码'
 
 # 若密码含单引号或不想留在终端历史中，可从标准输入交互读取：
@@ -61,7 +61,7 @@ rclone obscure -
 将输出的两段字符串分别记为 `<OBSCURED_PASSWORD>` 和 `<OBSCURED_PASSWORD2>`。
 
 > [!IMPORTANT]
-> 如果你在 `fn-cloudsync` 中**没有填写盐值（`password2` 留空）**，那么在 `rclone.conf` 中**不要写 `password2` 这一行**（填写错误或多余的 `password2` 会导致解密失败）。
+> 如果你在 `opensync` 中**没有填写盐值（`password2` 留空）**，那么在 `rclone.conf` 中**不要写 `password2` 这一行**（填写错误或多余的 `password2` 会导致解密失败）。
 
 ---
 
@@ -72,7 +72,7 @@ rclone obscure -
 - **支持官方 `rclone` CLI 在线直连解密（6 种）**：**WebDAV、OneDrive、Google Drive、SFTP、SMB、S3 对象存储**，官方上游 `rclone` 原生内置对应驱动，可直接流式列举与解密恢复。
 - **离线本地解密 / WebDAV 桥接解密（3 种）**：**夸克网盘、UC 网盘、123 云盘**，官方上游 `rclone` 暂未内置对应驱动，可通过网盘客户端或网页将加密目录下载到本地后使用 `rclone` 的 `local` 后端离线解密（永久有效、零锁定），或通过 OpenList / AList 的 WebDAV 桥接在线解密。
 
-> **注意 `remote =` 路径对齐**：`fn-cloudsync` 在同步任务级别将 `crypt` 挂载于任务指定的 `remote_path`（例如 `/NAS-Sync/Photos`）。因此下方 `[myremote-crypt]` 中的 `remote` 必须精确指向**该同步任务对应的远端目录**，不能多一层也不能少一层。
+> **注意 `remote =` 路径对齐**：`opensync` 在同步任务级别将 `crypt` 挂载于任务指定的 `remote_path`（例如 `/NAS-Sync/Photos`）。因此下方 `[myremote-crypt]` 中的 `remote` 必须精确指向**该同步任务对应的远端目录**，不能多一层也不能少一层。
 
 ### 示例 A：WebDAV（Nextcloud / OwnCloud / OpenList / 坚果云）
 
@@ -142,7 +142,7 @@ password2 = <OBSCURED_PASSWORD2>
 
 ### 示例 D：夸克网盘 / UC 网盘 / 123 云盘（离线本地解密 / WebDAV 桥接解密）
 
-由于官方上游 `rclone` 暂未内置夸克网盘、UC 网盘与 123 云盘驱动，脱离 `fn-cloudsync` 独立解密这 3 家网盘上的密文有两种零锁定方案：
+由于官方上游 `rclone` 暂未内置夸克网盘、UC 网盘与 123 云盘驱动，脱离 `opensync` 独立解密这 3 家网盘上的密文有两种零锁定方案：
 
 #### 方式 1：下载密文目录到本地后离线解密（最通用、永久有效）
 
@@ -218,7 +218,7 @@ password2 = <OBSCURED_PASSWORD2>
 
 ### 示例 G：S3 对象存储（AWS S3 / Cloudflare R2 / MinIO / 阿里云 OSS / 腾讯云 COS / B2）
 
-> **注意路径包含 Bucket 名**：在 `fn-cloudsync` 中 `bucket` 配置在网盘连接里；而在官方 `rclone` 的 `s3` 驱动中，Bucket 名需要作为 `[myremote-crypt]` 的 `remote` 第一级路径（即 `myremote:<你的Bucket名>/<任务的remote_path>`）。
+> **注意路径包含 Bucket 名**：在 `opensync` 中 `bucket` 配置在网盘连接里；而在官方 `rclone` 的 `s3` 驱动中，Bucket 名需要作为 `[myremote-crypt]` 的 `remote` 第一级路径（即 `myremote:<你的Bucket名>/<任务的remote_path>`）。
 
 ```ini
 [myremote]
@@ -289,7 +289,7 @@ rclone mount myremote-crypt:/ /mnt/decrypted --read-only
 
 1. **`rclone ls myremote-crypt:/` 输出为空，或提示 `Skipping undecryptable file name`**
    - 检查 `[myremote-crypt]` 的 `remote =` 路径是否指向了正确的同步任务根目录（注意 S3 须包含 `<bucket>/` 前缀、SMB 须包含 `<share>/` 前缀，且避免拼错大小写）。
-   - 检查 `filename_encryption` 是否与在 `fn-cloudsync` 中选择的一致（`standard` / `obfuscate` / `off`）。
+   - 检查 `filename_encryption` 是否与在 `opensync` 中选择的一致（`standard` / `obfuscate` / `off`）。
    - 核对 `password` 与 `password2` 是否都经过了 `rclone obscure` 编码，且明文不含多余空格或换行符。
 2. **文件能列出明文名字，但复制下载时报 `failed to authenticate decrypted block - bad password?`**
    - 说明加密主密码（`password`）或盐值（`password2`）不匹配；请核对是否遗漏了盐值，或检查原始备份口令是否存在大小写 / 特殊字符差异。

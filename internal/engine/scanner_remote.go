@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // ScanRemote retrieves the current remote tree snapshot using incremental Delta
@@ -709,7 +709,7 @@ func scanRemoteFullBFS(
 
 func isReservedRemotePath(relPath string) bool {
 	base := path.Base(relPath)
-	if base == TrashDir || strings.HasPrefix(base, TempPrefix) || strings.HasPrefix(base, ".fncloudsync-up-") {
+	if base == TrashDir || strings.HasPrefix(base, TempPrefix) || strings.HasPrefix(base, ".opensync-up-") {
 		return true
 	}
 	for _, anc := range AncestorDirs(relPath) {

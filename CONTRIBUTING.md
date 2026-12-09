@@ -1,6 +1,6 @@
-# 贡献指南（Contributing to fn-cloudsync）
+# 贡献指南（Contributing to opensync）
 
-感谢你关注并参与 `fn-cloudsync` 的开发！在提交 Issue 或 Pull Request 之前，请仔细阅读以下合规红线、本地开发流程与测试验收标准。
+感谢你关注并参与 `opensync` 的开发！在提交 Issue 或 Pull Request 之前，请仔细阅读以下合规红线、本地开发流程与测试验收标准。
 
 ---
 
@@ -42,7 +42,7 @@ make dev
 
 # 3. 若需要指定本地可浏览/同步的测试目录，可直接启动：
 mkdir -p /tmp/fncs-local
-go run ./cmd/fn-cloudsync --dev --listen 127.0.0.1:8080 --dev-folders /tmp/fncs-local
+go run ./cmd/opensync --dev --listen 127.0.0.1:8080 --dev-folders /tmp/fncs-local
 
 # 4. 前端热更新开发（另开终端，将 API 代理到 127.0.0.1:8080）
 cd web && npm run dev
@@ -51,8 +51,8 @@ cd web && npm run dev
 ### 仓库核心目录速览
 
 ```text
-fn-cloudsync/
-├── cmd/fn-cloudsync/      # 程序入口、命令行参数与优雅停机
+opensync/
+├── cmd/opensync/      # 程序入口、命令行参数与优雅停机
 ├── internal/
 │   ├── api/               # REST API、WebSocket Hub、AdminOnly 中间件、脱敏诊断包
 │   ├── config/            # 构建元信息、全局设置、AES-256-GCM 主密钥管理
@@ -114,5 +114,5 @@ make fpk-stage
 - **Commit 风格**：推荐使用 Conventional Commits（例如 `feat(engine): ...`、`fix(quark): ...`、`docs(gdrive): ...`、`test(store): ...`），单次 PR 聚焦一个明确目标。
 - **提交 Bug Issue**：
   1. 在 fnOS 中进入 **「系统设置 → 诊断与维护 → 导出脱敏诊断包 (.zip)」**，导出后确认无敏感隐私信息再随 Issue 附上。
-  2. 注明 fnOS 版本、NAS 架构（`x86` / `arm`）、`fn-cloudsync` 版本号、涉及的网盘类型与复现步骤。
+  2. 注明 fnOS 版本、NAS 架构（`x86` / `arm`）、`opensync` 版本号、涉及的网盘类型与复现步骤。
   3. 若遇到双向同步一致性异常，请尽量提供失败的随机种子（`seed`）或最小目录复现用例，便于补充回归测试。

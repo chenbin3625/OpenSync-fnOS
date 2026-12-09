@@ -1,7 +1,7 @@
 {
   "defaults": {
-    "run-as": "package"
+    "run-as": "root"
   },
-  "username": "fn-cloudsync",
-  "groupname": "fn-cloudsync"
+  "username": "opensync",
+  "groupname": "opensync"
 }

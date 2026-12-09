@@ -420,7 +420,7 @@ func (m *Manager) ProbeFolder(target string) FolderProbeResult {
 	res.Readable = true
 	res.EntryCount = len(entries)
 
-	tmp, err := os.CreateTemp(valid, ".fn-cloudsync-probe-*")
+	tmp, err := os.CreateTemp(valid, ".opensync-probe-*")
 	if err != nil {
 		res.Error = fmt.Sprintf("write probe failed: %v", err)
 		return res
@@ -428,7 +428,7 @@ func (m *Manager) ProbeFolder(target string) FolderProbeResult {
 	tmpPath := tmp.Name()
 	defer func() { _ = os.Remove(tmpPath) }()
 
-	if _, werr := tmp.WriteString("fn-cloudsync write probe\n"); werr != nil {
+	if _, werr := tmp.WriteString("opensync write probe\n"); werr != nil {
 		_ = tmp.Close()
 		res.Error = fmt.Sprintf("write payload failed: %v", werr)
 		return res

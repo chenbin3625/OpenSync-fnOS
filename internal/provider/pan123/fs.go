@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // About queries account storage capacity.
@@ -387,7 +387,7 @@ func (c *Client) MoveWithOverwrite(ctx context.Context, srcRel, dstRel string, o
 		}
 	}()
 
-	const swapPrefix = ".fncloudsync.tmp.swap.pan123."
+	const swapPrefix = ".opensync.tmp.swap.pan123."
 	type change struct{ from, to Entry }
 	var completed []change
 	apply := func(entry *Entry, parent int64, name string) error {

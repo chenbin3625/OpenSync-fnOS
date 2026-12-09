@@ -4,6 +4,25 @@
 
 ---
 
+## [v0.12.0] - 2026-12-09
+
+### 变更（Changed）
+
+- **项目正式更名为 OpenSync（`opensync`）**：统一 Go 模块路径（`github.com/chenbin3625/OpenSync-fnOS`）、二进制入口（`cmd/opensync`）、FPK 包名与安装资产命名（`opensync-<version>-<arch>.fpk`），同步修复 GitHub Actions CI 与 Release 流水线构建路径。
+- **飞牛 fnOS 运行权限切换为 `run-as: root` + 应用层路径沙箱**：对齐飞牛官方应用（`trim.sync_server`、`trim.photos`、`trim.media` 等），从根源解决外部容器/下载器/脚本执行 `chmod()` 触发 fnOS 内核 `trim_acl_chmod()` 写入 `<exclude inheritance permissions>` 导致的非 root 权限断链与 `permission denied` 问题；所有本地读写仍严格受限于 `TRIM_DATA_ACCESSIBLE_PATHS` 与 Go `os.OpenRoot` 沙箱。
+- **root 下新建文件/目录自动继承父目录属主**：新增 `Lchown` 父目录属主继承机制，同步下载和新建的目录/文件自动归属到对应用户（如 `1000:Users`）而非 `root:root`，且绝不调用 `Chmod`，确保完整保留父目录 TrimACL 继承链。
+
+### 新增（Added）
+
+- **本地扫描单点 `EACCES` 优雅跳过与防误删保护**：`ScanLocalWithReport` 与调度器在遍历、元信息读取、懒哈希及跨端哈希阶段遇到单点权限不足时不再中断整次任务，而是跳过受限路径并保留 `Skipped: true` 基线占位（避免传播删除误删云端），最终将运行状态记为 `partial` 并输出含样本路径与 `trimacl -b` 修复指引的中文摘要。
+- **前端飞牛 TrimACL 权限断链诊断与一键复制修复命令**：在任务列表、连接历史、全局历史、概览页与目录选择器中自动识别 `permission denied` / `EACCES` / `TrimACL` 错误，展示断链原因、飞牛文件管理 Web 修复方式及可一键复制的 `sudo /usr/trim/bin/trimacl -b` / `sudo getfattr -R -n system.trim_acl` 命令。
+
+### 测试（Tests）
+
+- 新增静态 AST 测试禁止 `internal/engine` 生产代码调用 `Chmod`，新增真实 Linux 内核 `EACCES` 端到端扫描/防误删/执行器包装测试与 root 属主继承测试。
+
+---
+
 ## [v0.11.0] - 2026-12-09
 
 ### 新增（Added）
@@ -193,8 +212,8 @@
 ## [v0.4.0] - 2026-11-27
 
 ### 新增（Added）
-- **10,000 随机种子压力测试套件**：新增 `TestStressBidirectionalModel`（`FNCS_STRESS_SEEDS=10000`）与 `make stress-10k`，覆盖全部 5 种网盘能力画像（`onedrive_gdrive`、`webdav`、`webdav_no_move`、`quark`、`crypt`）的并发双端扰动与中途崩溃恢复压测。
-- **10 万文件规模性能基准**：新增 `TestScale100K`（`FNCS_PERF_100K=1`）与 `make bench-100k`，验证 SQLite WAL 读写分离连接池与三树 Diff 在 10 万级条目下的扫描耗时与内存占用。
+- **10,000 随机种子压力测试套件**：新增 `TestStressBidirectionalModel`（`OPENSYNC_STRESS_SEEDS=10000`）与 `make stress-10k`，覆盖全部 5 种网盘能力画像（`onedrive_gdrive`、`webdav`、`webdav_no_move`、`quark`、`crypt`）的并发双端扰动与中途崩溃恢复压测。
+- **10 万文件规模性能基准**：新增 `TestScale100K`（`OPENSYNC_PERF_100K=1`）与 `make bench-100k`，验证 SQLite WAL 读写分离连接池与三树 Diff 在 10 万级条目下的扫描耗时与内存占用。
 - **夜间压测 CI 流水线**：新增 `.github/workflows/stress.yml`（每日 UTC 19:00 / 北京时间 03:00 自动定时触发并支持 `workflow_dispatch` 手动触发），持续守护 `stress-10k` 与 `bench-100k`。
 - **完整开源用户文档与教程体系**：
   - 全新开源主页 [README.md](README.md) 与贡献规范 [CONTRIBUTING.md](CONTRIBUTING.md)；
@@ -230,7 +249,7 @@
   - 实时 WebSocket 推送（`WS /api/v1/ws`，500ms 节流广播活动传输进度、速率图表与任务状态变更）。
   - 集成 fnOS 官方 `@trimjs/web-app` SDK（支持 `pickSharedFile` 目录授权、`openAppSetting` 与主题同步）及后端 Open API `trim.file.getSharedAccessibleFolders`。
   - **脱敏诊断包导出**：`GET /api/v1/system/diagnostics` 生成 `.zip`（含系统信息、配置、任务、冲突、近期错误与日志尾部，自动正则抹除全部密码、Token、Cookie 与代理凭据）。
-  - **自动维护清理循环**：每 12 小时按保留天数自动清理超期传输日志、运行批次与本地 `.fncloudsync_trash/` 过期目录，支持设置页手动触发。
+  - **自动维护清理循环**：每 12 小时按保留天数自动清理超期传输日志、运行批次与本地 `.opensync_trash/` 过期目录，支持设置页手动触发。
 
 ---
 
