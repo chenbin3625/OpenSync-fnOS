@@ -160,15 +160,17 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 					if entry.ModTimeNs != baseEntry.LocalModTimeNs || (baseEntry.LocalIno != 0 && ino != 0 && (dev != baseEntry.LocalDev || ino != baseEntry.LocalIno)) {
 						algo := selectLocalHashAlgo(preferredHash, baseEntry.LocalHashAlgo)
 						if algo != provider.HashNone {
-							sum, hashErr := computeFileHash(ctx, root, filepath.FromSlash(relPath), algo)
+							sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(relPath), algo, entry.Size, entry.ModTimeNs)
 							if hashErr != nil {
 								if os.IsNotExist(hashErr) {
 									return nil
 								}
 								return hashErr
 							}
-							entry.HashAlgo = string(algo)
-							entry.Hash = sum
+							if matches {
+								entry.HashAlgo = string(algo)
+								entry.Hash = sum
+							}
 						}
 					}
 				}

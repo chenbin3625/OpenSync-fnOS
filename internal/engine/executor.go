@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	echoSuppressTTL          = 5 * time.Second
-	baselineCommitTimeout    = 10 * time.Second
-	defaultActionMaxAttempts = 3
-	defaultRetryBaseBackoff  = 500 * time.Millisecond
-	defaultRetryMaxRateLimit = 30 * time.Second
+	echoSuppressTTL           = 5 * time.Second
+	baselineCommitTimeout     = 10 * time.Second
+	defaultActionMaxAttempts  = 3
+	defaultRetryBaseBackoff   = 500 * time.Millisecond
+	defaultRetryMaxRateLimit  = 2 * time.Minute
+	rateLimitCircuitThreshold = 3
 )
 
 type nonRetryableError struct {
@@ -114,15 +115,25 @@ type execState struct {
 	taskUp      *BandwidthLimiter
 	taskDown    *BandwidthLimiter
 
-	localSnap  map[string]LocalEntry
-	remoteSnap map[string]RemoteEntry
+	localSnap     map[string]LocalEntry
+	remoteSnapMu  sync.RWMutex
+	remoteSnap    map[string]RemoteEntry
+	remoteMutated bool
+
+	pacer *provider.AdaptivePacer
 
 	baseMu   sync.RWMutex
 	baseline map[string]BaselineEntry
 
-	runMu       sync.Mutex
-	failedPaths map[string]bool
-	firstErr    error
+	runMu               sync.Mutex
+	failedPaths         map[string]bool
+	failedUpload        bool
+	failedDownload      bool
+	failedMove          bool
+	firstErr            error
+	consecutiveRL       int
+	rateLimitTripped    bool
+	rateLimitRetryAfter time.Duration
 
 	authOnce    sync.Once
 	authMu      sync.Mutex
@@ -132,6 +143,14 @@ type execState struct {
 	execCtx    context.Context
 	execCancel context.CancelFunc
 	commitCtx  context.Context
+}
+
+type executeOutcome struct {
+	authExpired   bool
+	rateLimited   bool
+	retryAfter    time.Duration
+	remoteMutated bool
+	err           error
 }
 
 // Execute runs all baseline convergences, conflict recordings, and 5-phase actions
@@ -151,7 +170,8 @@ func (e *Executor) Execute(
 		return false, err
 	}
 	defer root.Close()
-	return e.execute(ctx, task, root, run, backend, diff, localSnap, remoteSnap, baseline)
+	res := e.executeWithOutcome(ctx, task, root, run, backend, diff, localSnap, remoteSnap, baseline)
+	return res.authExpired, res.err
 }
 
 func (e *Executor) execute(
@@ -165,8 +185,23 @@ func (e *Executor) execute(
 	remoteSnap map[string]RemoteEntry,
 	baseline map[string]BaselineEntry,
 ) (bool, error) {
+	res := e.executeWithOutcome(ctx, task, root, run, backend, diff, localSnap, remoteSnap, baseline)
+	return res.authExpired, res.err
+}
+
+func (e *Executor) executeWithOutcome(
+	ctx context.Context,
+	task TaskSpec,
+	root *os.Root,
+	run *RunRecord,
+	backend provider.Backend,
+	diff DiffResult,
+	localSnap map[string]LocalEntry,
+	remoteSnap map[string]RemoteEntry,
+	baseline map[string]BaselineEntry,
+) executeOutcome {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return executeOutcome{err: err}
 	}
 
 	// Refresh global bandwidth caps from store when available.
@@ -192,6 +227,10 @@ func (e *Executor) execute(
 	if aqs, ok := e.store.(ActionQueueStore); ok {
 		actionStore = aqs
 	}
+	var pacer *provider.AdaptivePacer
+	if pp, ok := backend.(provider.PacerProvider); ok {
+		pacer = pp.Pacer()
+	}
 
 	st := &execState{
 		exec:        e,
@@ -205,6 +244,7 @@ func (e *Executor) execute(
 		taskDown:    NewBandwidthLimiter(task.BandwidthDownKBps),
 		localSnap:   localSnap,
 		remoteSnap:  remoteSnap,
+		pacer:       pacer,
 		baseline:    baseCopy,
 		failedPaths: make(map[string]bool),
 		execCtx:     execCtx,
@@ -231,7 +271,7 @@ func (e *Executor) execute(
 		}
 		ids, insertErr := actionStore.InsertSyncActions(execCtx, run.ID, task.ID, records)
 		if insertErr != nil {
-			return false, fmt.Errorf("insert sync actions: %w", insertErr)
+			return executeOutcome{err: fmt.Errorf("insert sync actions: %w", insertErr)}
 		}
 		if len(ids) == len(diff.Actions) {
 			actionIDs = ids
@@ -241,7 +281,7 @@ func (e *Executor) execute(
 	// Step 1: Apply zero-transfer baseline convergences first.
 	if len(diff.BaselineUpdates) > 0 || len(diff.BaselineDeletes) > 0 {
 		if bErr := e.store.BatchUpdateBaseline(execCtx, task.ID, diff.BaselineUpdates, diff.BaselineDeletes); bErr != nil {
-			return false, fmt.Errorf("batch update baseline: %w", bErr)
+			return executeOutcome{err: fmt.Errorf("batch update baseline: %w", bErr)}
 		}
 		st.baseMu.Lock()
 		for _, del := range diff.BaselineDeletes {
@@ -268,7 +308,7 @@ func (e *Executor) execute(
 					errPath = diff.Conflicts[idx].RelPath
 				}
 				st.recordFailure(errPath, err)
-				return false, fmt.Errorf("record conflicts: %w", err)
+				return executeOutcome{err: fmt.Errorf("record conflicts: %w", err)}
 			}
 			insertedCount = n
 			firstIdx = idx
@@ -276,7 +316,7 @@ func (e *Executor) execute(
 			for i, c := range diff.Conflicts {
 				if err := e.store.RecordConflict(execCtx, task.ID, run.ID, c); err != nil {
 					st.recordFailure(c.RelPath, err)
-					return false, fmt.Errorf("record conflict %q: %w", c.RelPath, err)
+					return executeOutcome{err: fmt.Errorf("record conflict %q: %w", c.RelPath, err)}
 				}
 				if firstIdx < 0 {
 					firstIdx = i
@@ -343,9 +383,13 @@ func (e *Executor) execute(
 	}
 
 	// Phase 20: Move (sequential, preserving cycle-breaking / chain order).
+	remoteSnapCloned := false
 	if len(moves) != 0 {
 		st.localSnap = maps.Clone(st.localSnap)
-		st.remoteSnap = maps.Clone(st.remoteSnap)
+		if st.remoteSnap != nil {
+			st.remoteSnap = maps.Clone(st.remoteSnap)
+			remoteSnapCloned = true
+		}
 	}
 	writtenLocalTargets := make(map[string]bool)
 	writtenRemoteTargets := make(map[string]bool)
@@ -390,6 +434,9 @@ func (e *Executor) execute(
 		if concurrency <= 0 {
 			concurrency = 3
 		}
+		if st.pacer != nil {
+			concurrency = st.pacer.EffectiveConcurrency(concurrency)
+		}
 		if concurrency > len(xfers) {
 			concurrency = len(xfers)
 		}
@@ -411,7 +458,10 @@ func (e *Executor) execute(
 				defer wg.Done()
 				for qa := range jobs {
 					if st.aborted() {
-						return
+						if st.isRateLimitTripped() {
+							st.setActionState(qa.id, "skipped", "remote rate limited; deferred to next sync")
+						}
+						continue
 					}
 					st.runAction(qa, nil)
 				}
@@ -421,11 +471,16 @@ func (e *Executor) execute(
 	}
 
 	// Phase 40: File deletions (sequential).
+	// Protect decomposed renames (download+delete_local, or upload+delete_remote in
+	// bidirectional mode) while allowing unrelated remote deletions in upload_only.
 	for _, qa := range delFiles {
 		if st.aborted() {
+			if st.isRateLimitTripped() {
+				st.setActionState(qa.id, "skipped", "remote rate limited; deferred to next sync")
+			}
 			break
 		}
-		if st.firstErr != nil {
+		if blockedByMove(qa.action.RelPath) || st.shouldSkipDeletion(qa.action) {
 			st.setActionState(qa.id, "skipped", "an earlier action failed")
 			continue
 		}
@@ -435,28 +490,59 @@ func (e *Executor) execute(
 	// Phase 50: Rmdir (sequential, deepest-first).
 	for _, qa := range rmdirs {
 		if st.aborted() {
+			if st.isRateLimitTripped() {
+				st.setActionState(qa.id, "skipped", "remote rate limited; deferred to next sync")
+			}
 			break
 		}
-		if st.firstErr != nil {
+		if blockedByMove(qa.action.RelPath) || st.shouldSkipDeletion(qa.action) {
 			st.setActionState(qa.id, "skipped", "an earlier action failed")
 			continue
 		}
 		st.runAction(qa, nil)
 	}
 
+	st.remoteSnapMu.RLock()
+	mutated := st.remoteMutated
+	// Copy mutations back into caller's remoteSnap only when we cloned it during Phase 20.
+	if mutated && remoteSnapCloned && remoteSnap != nil && st.remoteSnap != nil {
+		clear(remoteSnap)
+		maps.Copy(remoteSnap, st.remoteSnap)
+	}
+	st.remoteSnapMu.RUnlock()
+
 	st.authMu.Lock()
 	aExp, aErr := st.authExpired, st.authErr
 	st.authMu.Unlock()
 	if aExp {
-		return true, aErr
+		return executeOutcome{authExpired: true, remoteMutated: mutated, err: aErr}
 	}
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return executeOutcome{remoteMutated: mutated, err: ctx.Err()}
 	}
 	st.runMu.Lock()
 	firstErr := st.firstErr
+	rlTripped := st.rateLimitTripped
+	rlRetryAfter := st.rateLimitRetryAfter
 	st.runMu.Unlock()
-	return false, firstErr
+	if st.pacer != nil {
+		if rem := st.pacer.CooldownRemaining(); rem > rlRetryAfter {
+			rlRetryAfter = rem
+		}
+	}
+	return executeOutcome{
+		rateLimited:   rlTripped || errors.Is(firstErr, provider.ErrRateLimited),
+		retryAfter:    rlRetryAfter,
+		remoteMutated: mutated,
+		err:           firstErr,
+	}
+}
+
+func (s *execState) isRateLimitTripped() bool {
+	s.runMu.Lock()
+	tripped := s.rateLimitTripped
+	s.runMu.Unlock()
+	return tripped
 }
 
 func (s *execState) aborted() bool {
@@ -466,7 +552,10 @@ func (s *execState) aborted() bool {
 	s.authMu.Lock()
 	exp := s.authExpired
 	s.authMu.Unlock()
-	return exp
+	if exp {
+		return true
+	}
+	return s.isRateLimitTripped()
 }
 
 func (s *execState) handleAuthError(err error) bool {
@@ -507,6 +596,24 @@ func (s *execState) recordFailure(relPath string, err error) {
 		s.firstErr = err
 		s.run.ErrorSummary = err.Error()
 	}
+	if errors.Is(err, provider.ErrRateLimited) {
+		s.consecutiveRL++
+		var rlErr *provider.RateLimitError
+		if errors.As(err, &rlErr) && rlErr.RetryAfter > s.rateLimitRetryAfter {
+			s.rateLimitRetryAfter = rlErr.RetryAfter
+		}
+		if s.consecutiveRL >= rateLimitCircuitThreshold {
+			s.rateLimitTripped = true
+		}
+	} else {
+		s.consecutiveRL = 0
+	}
+}
+
+func (s *execState) recordActionSuccess() {
+	s.runMu.Lock()
+	s.consecutiveRL = 0
+	s.runMu.Unlock()
 }
 
 func (s *execState) hasFailedDescendant(dir string) bool {
@@ -519,6 +626,89 @@ func (s *execState) hasFailedDescendant(dir string) bool {
 		}
 	}
 	return false
+}
+
+func (s *execState) recordActionFailure(actionType ActionType, relPath string, err error) {
+	s.runMu.Lock()
+	switch actionType {
+	case ActionUpload, ActionConflictKeepBoth:
+		s.failedUpload = true
+	case ActionDownload:
+		s.failedDownload = true
+	case ActionMoveLocal, ActionMoveRemote:
+		s.failedMove = true
+	}
+	s.runMu.Unlock()
+	s.recordFailure(relPath, err)
+}
+
+func (s *execState) shouldSkipDeletion(a Action) bool {
+	if s.hasRelatedFailure(a.RelPath) {
+		return true
+	}
+	s.runMu.Lock()
+	fUp, fDown, fMove := s.failedUpload, s.failedDownload, s.failedMove
+	s.runMu.Unlock()
+
+	switch a.Type {
+	case ActionDeleteLocal, ActionTrashLocal:
+		// Never delete local files if any download or move failed (protects decomposed renames).
+		return fDown || fMove
+	case ActionDeleteRemote:
+		// In upload_only, local disk retains all live copies so unrelated remote
+		// deletions can proceed safely; in other modes guard against decomposed renames.
+		if s.task.Mode == ModeUploadOnly {
+			return false
+		}
+		return fUp || fMove
+	default:
+		return false
+	}
+}
+
+func (s *execState) hasRelatedFailure(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	prefix := rel + "/"
+	for p := range s.failedPaths {
+		if p == rel || strings.HasPrefix(p, prefix) || strings.HasPrefix(rel, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *execState) lookupRemoteSnap(rel string) (RemoteEntry, bool) {
+	s.remoteSnapMu.RLock()
+	defer s.remoteSnapMu.RUnlock()
+	if s.remoteSnap == nil {
+		return RemoteEntry{}, false
+	}
+	e, ok := s.remoteSnap[rel]
+	return e, ok
+}
+
+func (s *execState) setRemoteSnapEntry(e RemoteEntry) {
+	s.remoteSnapMu.Lock()
+	defer s.remoteSnapMu.Unlock()
+	s.remoteMutated = true
+	if s.remoteSnap == nil {
+		return
+	}
+	s.remoteSnap[e.RelPath] = e
+}
+
+func (s *execState) deleteRemoteSnapEntry(rel string) {
+	s.remoteSnapMu.Lock()
+	defer s.remoteSnapMu.Unlock()
+	s.remoteMutated = true
+	if s.remoteSnap == nil {
+		return
+	}
+	delete(s.remoteSnap, rel)
 }
 
 func (s *execState) suppress(absPath string) {
@@ -618,31 +808,47 @@ func (s *execState) retryBackoff(attempt int, err error) time.Duration {
 		if d > defaultRetryMaxRateLimit {
 			d = defaultRetryMaxRateLimit
 		}
+		if s.exec.retryBaseBackoff <= 0 {
+			return provider.JitterDuration(d)
+		}
 		return d
 	}
 	base := s.exec.retryBaseBackoff
 	if base <= 0 {
 		base = defaultRetryBaseBackoff
 	}
-	if attempt <= 1 {
-		return base
+	d := base
+	if attempt > 1 {
+		// Attempt 1 -> 500ms, Attempt 2 -> 1500ms.
+		d = base * 3
 	}
-	// Attempt 1 -> 500ms, Attempt 2 -> 1500ms.
-	return base * 3
+	if s.exec.retryBaseBackoff <= 0 {
+		return provider.JitterDuration(d)
+	}
+	return d
 }
 
 func (s *execState) execWithRetry(fn func() error) error {
 	var lastErr error
-	for attempt := 0; attempt < defaultActionMaxAttempts; attempt++ {
+	maxAttempts := defaultActionMaxAttempts
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			wait := s.retryBackoff(attempt, lastErr)
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-s.execCtx.Done():
-					timer.Stop()
-					return s.execCtx.Err()
-				case <-timer.C:
+			// When backed by a shared pacer and rate-limited, defer to the shared
+			// account-level cooldown so sibling workers cool down in lockstep.
+			if s.pacer != nil && errors.Is(lastErr, provider.ErrRateLimited) {
+				if err := s.pacer.Wait(s.execCtx); err != nil {
+					return err
+				}
+			} else {
+				wait := s.retryBackoff(attempt, lastErr)
+				if wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-s.execCtx.Done():
+						timer.Stop()
+						return s.execCtx.Err()
+					case <-timer.C:
+					}
 				}
 			}
 		}
@@ -650,7 +856,10 @@ func (s *execState) execWithRetry(fn func() error) error {
 			if s.execCtx.Err() != nil {
 				return s.execCtx.Err()
 			}
-			return lastErr
+			if lastErr != nil {
+				return lastErr
+			}
+			return provider.ErrRateLimited
 		}
 
 		err := fn()
@@ -658,6 +867,19 @@ func (s *execState) execWithRetry(fn func() error) error {
 			return nil
 		}
 		lastErr = err
+		if errors.Is(err, provider.ErrRateLimited) && s.pacer != nil {
+			var rlErr *provider.RateLimitError
+			var ra time.Duration
+			if errors.As(err, &rlErr) {
+				ra = rlErr.RetryAfter
+			}
+			s.pacer.OnRateLimit(ra)
+			// Providers with a shared pacer already performed inner HTTP retries;
+			// cap executor-level retries on 429 to avoid multiplicative retry storms.
+			if maxAttempts > 2 {
+				maxAttempts = 2
+			}
+		}
 		if isNonRetryableError(err) || s.aborted() {
 			return err
 		}
@@ -708,6 +930,7 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 	})
 
 	if err == nil {
+		s.recordActionSuccess()
 		s.setActionState(qa.id, "done", "")
 		return true
 	}
@@ -721,7 +944,7 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 		return false
 	}
 	s.setActionState(qa.id, "failed", err.Error())
-	s.recordFailure(a.RelPath, err)
+	s.recordActionFailure(a.Type, a.RelPath, err)
 	s.logFailure(a, started, err)
 	return false
 }
@@ -772,10 +995,14 @@ func observedRemoteVersion(entry RemoteEntry) provider.RemoteEntry {
 }
 
 func (s *execState) verifyRemoteVersion(rel string) error {
-	if s.remoteSnap == nil {
+	s.remoteSnapMu.RLock()
+	hasSnap := s.remoteSnap != nil
+	entry, ok := s.remoteSnap[rel]
+	s.remoteSnapMu.RUnlock()
+	if !hasSnap {
 		return nil
 	}
-	if entry, ok := s.remoteSnap[rel]; ok {
+	if ok {
 		if entry.Skipped {
 			return fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, rel)
 		}
@@ -803,7 +1030,7 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 		return fmt.Errorf("stat created local dir %q: %w", a.RelPath, err)
 	}
 	dev, ino := extractDevIno(fi)
-	rem := s.remoteSnap[a.RelPath]
+	rem, _ := s.lookupRemoteSnap(a.RelPath)
 
 	be := BaselineEntry{
 		RelPath:         a.RelPath,
@@ -870,7 +1097,7 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 		RemoteETag:      remEntry.ETag,
 		SyncedAt:        time.Now().Unix(),
 	}
-	return s.commitBaseline(&be, "", TransferLogEntry{
+	if err := s.commitBaseline(&be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -878,7 +1105,18 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 		DurationMs: time.Since(started).Milliseconds(),
 		Status:     "ok",
 		CreatedAt:  time.Now().Unix(),
+	}); err != nil {
+		return err
+	}
+	s.setRemoteSnapEntry(RemoteEntry{
+		RelPath:        a.RelPath,
+		EntryType:      EntryDir,
+		RemoteID:       remEntry.RemoteID,
+		RemoteParentID: remEntry.ParentID,
+		ModTimeNs:      timeToUnixNano(remEntry.ModTime),
+		ETag:           remEntry.ETag,
 	})
+	return nil
 }
 
 func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool, applied *bool) error {
@@ -1173,7 +1411,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		SyncedAt:        time.Now().Unix(),
 	}
 
-	return s.commitBaseline(&be, deletePath, TransferLogEntry{
+	if err := s.commitBaseline(&be, deletePath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -1183,7 +1421,21 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		DurationMs: time.Since(started).Milliseconds(),
 		Status:     "ok",
 		CreatedAt:  time.Now().Unix(),
+	}); err != nil {
+		return err
+	}
+	s.setRemoteSnapEntry(RemoteEntry{
+		RelPath:        a.TargetPath,
+		EntryType:      a.EntryType,
+		RemoteID:       remEntry.RemoteID,
+		RemoteParentID: remEntry.ParentID,
+		Size:           remSize,
+		ModTimeNs:      timeToUnixNano(remEntry.ModTime),
+		HashAlgo:       normalizeHashAlgo(remEntry.HashAlgo),
+		Hash:           remEntry.Hash,
+		ETag:           remEntry.ETag,
 	})
+	return nil
 }
 
 func (s *execState) execUpload(a Action, started time.Time, result *transferResult) error {
@@ -1267,10 +1519,19 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		reader = tee
 	}
 
-	if err := s.verifyRemoteVersion(relPath); err != nil {
-		return BaselineEntry{}, 0, err
+	// Skip redundant pre-upload remote Stat in upload_only + local_wins where
+	// local is authoritative (still honoring Skipped/oversize exclusions).
+	if entry, ok := s.lookupRemoteSnap(relPath); ok && entry.Skipped {
+		return BaselineEntry{}, 0, fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, relPath)
 	}
-	putCtx := provider.WithFreshMetadata(s.execCtx)
+	if !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
+		if err := s.verifyRemoteVersion(relPath); err != nil {
+			return BaselineEntry{}, 0, err
+		}
+	}
+	// Do NOT force WithFreshMetadata on Put: parent directory FIDs should reuse
+	// in-run provider caches instead of re-enumerating every ancestor per file.
+	putCtx := s.execCtx
 	var resumePath string
 	if s.exec.uploadResumeDir != "" && !s.task.CryptEnabled {
 		if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
@@ -1315,6 +1576,11 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 			localHash = sumHex
 		}
 	}
+	if localHash == "" && !s.task.CryptEnabled && remEntry.Hash != "" &&
+		hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {
+		localHashAlgo = normalizeHashAlgo(remEntry.HashAlgo)
+		localHash = strings.ToLower(strings.TrimSpace(remEntry.Hash))
+	}
 	if localHash == "" {
 		if loc, ok := s.localSnap[relPath]; ok && loc.Hash != "" {
 			localHashAlgo = loc.HashAlgo
@@ -1344,6 +1610,17 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		RemoteETag:      remEntry.ETag,
 		SyncedAt:        time.Now().Unix(),
 	}
+	s.setRemoteSnapEntry(RemoteEntry{
+		RelPath:        relPath,
+		EntryType:      EntryFile,
+		RemoteID:       remEntry.RemoteID,
+		RemoteParentID: remEntry.ParentID,
+		Size:           remSize,
+		ModTimeNs:      timeToUnixNano(remEntry.ModTime),
+		HashAlgo:       normalizeHashAlgo(remEntry.HashAlgo),
+		Hash:           remEntry.Hash,
+		ETag:           remEntry.ETag,
+	})
 	return be, size, nil
 }
 
@@ -1393,7 +1670,7 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		return BaselineEntry{}, 0, fmt.Errorf("prepare download dir %q: %w", relPath, err)
 	}
 
-	remMeta, hasRem := s.remoteSnap[relPath]
+	remMeta, hasRem := s.lookupRemoteSnap(relPath)
 	if !hasRem {
 		if stEntry, stErr := s.backend.Stat(s.execCtx, relPath); stErr == nil {
 			remMeta = RemoteEntry{
@@ -1677,12 +1954,16 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 		return &nonRetryableError{err: fmt.Errorf("skip rmdir remote %q: descendant action failed", a.RelPath)}
 	}
 	var deleteErr error
-	if expected, ok := s.remoteSnap[a.RelPath]; ok {
+	s.remoteSnapMu.RLock()
+	hasRemoteSnap := s.remoteSnap != nil
+	expected, hasExpected := s.remoteSnap[a.RelPath]
+	s.remoteSnapMu.RUnlock()
+	if hasExpected {
 		if expected.Skipped {
 			return fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, a.RelPath)
 		}
 		deleteErr = provider.DeleteIfUnchanged(s.execCtx, s.backend, a.RelPath, observedRemoteVersion(expected))
-	} else if s.remoteSnap == nil {
+	} else if !hasRemoteSnap {
 		ctx := provider.WithFreshMetadata(s.execCtx)
 		if a.EntryType == EntryDir {
 			entries, err := s.backend.List(ctx, a.RelPath)
@@ -1700,6 +1981,7 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	if deleteErr != nil && !errors.Is(deleteErr, provider.ErrNotFound) {
 		return fmt.Errorf("delete remote %q: %w", a.RelPath, deleteErr)
 	}
+	s.deleteRemoteSnapEntry(a.RelPath)
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
 		TaskID:     s.task.ID,
@@ -1803,7 +2085,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		if fi != nil {
 			mtimeNs = fi.ModTime().UnixNano()
 		}
-		rem := s.remoteSnap[a.RelPath]
+		rem, _ := s.lookupRemoteSnap(a.RelPath)
 		be := BaselineEntry{
 			RelPath:         a.RelPath,
 			EntryType:       EntryDir,

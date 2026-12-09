@@ -11,13 +11,17 @@ import (
 	"path"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
-// Compile-time check that *Client implements provider.Backend directly.
-var _ provider.Backend = (*Client)(nil)
+// Compile-time checks that *Client implements provider.Backend and provider.PacerProvider.
+var (
+	_ provider.Backend       = (*Client)(nil)
+	_ provider.PacerProvider = (*Client)(nil)
+)
 
 func mapError(err error) error {
 	if err == nil {
@@ -39,7 +43,16 @@ func mapError(err error) error {
 		return fmt.Errorf("%w: %w", provider.ErrAuthExpired, err)
 	}
 	if errors.Is(err, ErrRateLimited) {
-		return &provider.RateLimitError{Message: err.Error()}
+		var retryAfter time.Duration
+		var apiErr *openAPIError
+		if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+			retryAfter = apiErr.RetryAfter
+		}
+		var webErr *webAPIError
+		if errors.As(err, &webErr) && webErr.RetryAfter > 0 {
+			retryAfter = webErr.RetryAfter
+		}
+		return &provider.RateLimitError{RetryAfter: retryAfter, Message: err.Error()}
 	}
 	var apiErr *openAPIError
 	if errors.As(err, &apiErr) {
@@ -47,7 +60,7 @@ func mapError(err error) error {
 			return fmt.Errorf("%w: %w", provider.ErrAuthExpired, err)
 		}
 		if apiErr.isRateLimited() {
-			return &provider.RateLimitError{Message: err.Error()}
+			return &provider.RateLimitError{RetryAfter: apiErr.RetryAfter, Message: err.Error()}
 		}
 	}
 	var webErr *webAPIError
@@ -56,7 +69,7 @@ func mapError(err error) error {
 			return fmt.Errorf("%w: %w", provider.ErrAuthExpired, err)
 		}
 		if webErr.HTTPStatus == http.StatusTooManyRequests || webErr.Code == 429 {
-			return &provider.RateLimitError{Message: err.Error()}
+			return &provider.RateLimitError{RetryAfter: webErr.RetryAfter, Message: err.Error()}
 		}
 	}
 	return err
@@ -142,12 +155,44 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		modTime = time.Now().UTC()
 	}
 
-	osFile, ra, actualSize, cleanup, err := prepareUploadSource(ctx, r, size)
-	if cleanup != nil {
-		defer cleanup()
+	var (
+		osFile        *os.File
+		ra            io.ReaderAt
+		actualSize    int64
+		cleanup       func()
+		err           error
+		throttleBytes func(context.Context, int) error
+		onProgress    func(doneBytes int64, speed float64, rapid bool)
+	)
+	if upSrc, ok := r.(provider.UploadSource); ok && size >= 0 {
+		if rawRA := upSrc.UnthrottledReaderAt(); rawRA != nil {
+			ra = rawRA
+			actualSize = size
+			osFile, _ = rawRA.(*os.File)
+			throttleBytes = upSrc.ThrottleBytes
+			var lastReported atomic.Int64
+			onProgress = func(doneBytes int64, _ float64, _ bool) {
+				for {
+					prev := lastReported.Load()
+					if doneBytes <= prev {
+						return
+					}
+					if lastReported.CompareAndSwap(prev, doneBytes) {
+						upSrc.ReportProgress(doneBytes - prev)
+						return
+					}
+				}
+			}
+		}
 	}
-	if err != nil {
-		return provider.RemoteEntry{}, mapError(err)
+	if ra == nil {
+		osFile, ra, actualSize, cleanup, err = prepareUploadSource(ctx, r, size)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			return provider.RemoteEntry{}, mapError(err)
+		}
 	}
 
 	resumePath := provider.UploadResumePathFromContext(ctx)
@@ -159,6 +204,8 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		Concurrency:     c.uploadConcurrency,
 		ResumeStatePath: resumePath,
 		Overwrite:       true,
+		ThrottleBytes:   throttleBytes,
+		OnProgress:      onProgress,
 	})
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)

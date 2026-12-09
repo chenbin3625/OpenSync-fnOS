@@ -16,6 +16,12 @@ func WithFreshMetadata(ctx context.Context) context.Context {
 	return context.WithValue(ctx, freshMetadataKey{}, true)
 }
 
+// WithoutFreshMetadata clears the FreshMetadataRequired flag while preserving
+// cancellation and deadlines on ctx.
+func WithoutFreshMetadata(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshMetadataKey{}, false)
+}
+
 func FreshMetadataRequired(ctx context.Context) bool {
 	fresh, _ := ctx.Value(freshMetadataKey{}).(bool)
 	return fresh

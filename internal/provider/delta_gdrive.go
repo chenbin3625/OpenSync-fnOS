@@ -25,6 +25,7 @@ type GDriveDeltaConfig struct {
 	HTTPClient  *http.Client
 	AccessToken string
 	TokenFunc   func(ctx context.Context) (string, error)
+	Pacer       *AdaptivePacer
 }
 
 // GDriveDeltaClient fetches incremental Google Drive changes via Drive API v3 Changes endpoints.
@@ -34,6 +35,7 @@ type GDriveDeltaClient struct {
 	httpClient  *http.Client
 	accessToken string
 	tokenFunc   func(ctx context.Context) (string, error)
+	pacer       *AdaptivePacer
 }
 
 var _ DeltaProvider = (*GDriveDeltaClient)(nil)
@@ -54,6 +56,7 @@ func NewGDriveDeltaClient(cfg GDriveDeltaConfig) *GDriveDeltaClient {
 		httpClient:  client,
 		accessToken: strings.TrimSpace(cfg.AccessToken),
 		tokenFunc:   cfg.TokenFunc,
+		pacer:       cfg.Pacer,
 	}
 }
 
@@ -200,6 +203,11 @@ func (c *GDriveDeltaClient) fetchStartPageToken(ctx context.Context, token strin
 }
 
 func (c *GDriveDeltaClient) doGET(ctx context.Context, endpoint, token string) ([]byte, int, *http.Response, error) {
+	if c.pacer != nil {
+		if err := c.pacer.Wait(ctx); err != nil {
+			return nil, 0, nil, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("build gdrive request: %w", err)
@@ -215,6 +223,13 @@ func (c *GDriveDeltaClient) doGET(ctx context.Context, endpoint, token string) (
 	_ = resp.Body.Close()
 	if readErr != nil {
 		return nil, resp.StatusCode, resp, fmt.Errorf("read gdrive response: %w", readErr)
+	}
+	if c.pacer != nil {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			c.pacer.OnRateLimit(parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()))
+		} else if resp.StatusCode >= 200 && resp.StatusCode < 400 || resp.StatusCode == http.StatusGone {
+			c.pacer.OnSuccess()
+		}
 	}
 	return body, resp.StatusCode, resp, nil
 }

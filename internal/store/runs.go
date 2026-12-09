@@ -193,6 +193,15 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("release interrupted conflicts: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
+		UPDATE sync_actions SET state = 'skipped',
+		    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
+		    next_retry_at = 0, updated_at = ?
+		WHERE state IN ('pending', 'running') AND run_id IN (
+			SELECT id FROM sync_runs WHERE status IN ('cancelled', 'success', 'partial', 'failed')
+		)`, "同步批次已结束，动作未完成或结果未确认", now); err != nil {
+		return 0, fmt.Errorf("close unfinished historical actions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE sync_actions SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
 		WHERE state IN ('pending', 'running') AND run_id IN (SELECT id FROM sync_runs WHERE status = 'running')`,
 		reason, now); err != nil {

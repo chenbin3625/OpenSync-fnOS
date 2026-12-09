@@ -43,6 +43,7 @@ import {
   type BandwidthSchedule,
   type CleanupResult,
   type ProxyTargetResult,
+  type UpdateCheckResult,
 } from '../../lib/api';
 import { formatSpeedLimitHint } from '../../lib/cloudsync';
 import { DRIVER_META, formatBytes, formatDuration, type DriverKey } from '../../lib/format';
@@ -67,9 +68,12 @@ const { Text } = Typography;
 
 export interface GlobalSettingsModalProps {
   visible: boolean;
+  updateInfo?: UpdateCheckResult;
+  checkingUpdate: boolean;
+  onCheckUpdate: () => void;
   onCancel: () => void;
   onSaved: () => void;
-  onOpenUpdateModal?: () => void;
+  onOpenUpdateModal: () => void;
 }
 
 const DEFAULT_SCHEDULE: BandwidthSchedule = {
@@ -125,6 +129,9 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
 
 export default function GlobalSettingsModal({
   visible,
+  updateInfo,
+  checkingUpdate,
+  onCheckUpdate,
   onCancel,
   onSaved,
   onOpenUpdateModal,
@@ -141,34 +148,6 @@ export default function GlobalSettingsModal({
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [authorizingRoot, setAuthorizingRoot] = useState(false);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-
-  const { data: updateInfo } = useQuery({
-    queryKey: ['system-update'],
-    queryFn: () => api.checkUpdate(false),
-    enabled: visible,
-    staleTime: 30 * 60 * 1000,
-    retry: false,
-  });
-
-  const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
-    try {
-      const res = await api.checkUpdate(true);
-      queryClient.setQueryData(['system-update'], res);
-      if (res.error) {
-        notify.warning(res.error);
-      } else if (res.has_update && res.latest_version) {
-        notify.success(`发现新版本 v${res.latest_version}`);
-      } else {
-        notify.info(`当前 v${res.current_version} 已是最新版本`);
-      }
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '检查更新失败');
-    } finally {
-      setCheckingUpdate(false);
-    }
-  };
 
   const { data: savedSettings, isLoading: settingsLoading } = useQuery({
     queryKey: ['settings'],
@@ -1108,24 +1087,16 @@ export default function GlobalSettingsModal({
                       }
                       extra={
                         <Space spacing={6}>
-                          {updateInfo?.has_update && onOpenUpdateModal && (
-                            <Button
-                              size="small"
-                              theme="solid"
-                              type="primary"
-                              icon={<IconDownload />}
-                              onClick={onOpenUpdateModal}
-                            >
-                              查看更新
-                            </Button>
-                          )}
+                          <Button size="small" theme="light" type="tertiary" onClick={onOpenUpdateModal}>
+                            版本与更新
+                          </Button>
                           <Button
                             size="small"
                             theme="light"
                             type="tertiary"
                             icon={<IconRefresh />}
                             loading={checkingUpdate}
-                            onClick={() => void handleCheckUpdate()}
+                            onClick={onCheckUpdate}
                           >
                             检查更新
                           </Button>

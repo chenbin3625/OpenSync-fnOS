@@ -42,7 +42,7 @@ case "${1:-}" in
         mkdir -p "${VAR_DIR}/logs" "${ETC_DIR}" || fail "无法创建运行目录：${VAR_DIR}/logs 或 ${ETC_DIR}"
         rm -f "${PID_FILE}" "${SOCK}" || true
 
-        nohup "${BIN}" \
+        RCLONE_CONFIG=/dev/null nohup "${BIN}" \
             --socket="${SOCK}" \
             --data-dir="${VAR_DIR}" \
             --etc-dir="${ETC_DIR}" \

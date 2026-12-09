@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
 const (
@@ -89,6 +91,7 @@ type webBackend struct {
 	streamClient  *http.Client
 	noRedirClient *http.Client
 	limiter       *endpointLimiter
+	pacer         *provider.AdaptivePacer
 	onTokenUpdate func(string, time.Time)
 
 	nowFn  func() time.Time
@@ -142,6 +145,7 @@ func newWebBackend(opts Options, ua string, conc int, httpClient, streamClient *
 		streamClient:  streamClient,
 		noRedirClient: &noRedir,
 		limiter:       newEndpointLimiter(opts.TPSLimit, webDefaultQPS, 3.0),
+		pacer:         opts.Pacer,
 		onTokenUpdate: opts.OnTokenUpdate,
 		nowFn:         time.Now,
 		randFn:        cryptoNonce,
@@ -191,6 +195,7 @@ type webAPIError struct {
 	Code       int
 	Message    string
 	RequestID  string
+	RetryAfter time.Duration
 }
 
 func (e *webAPIError) Error() string {
@@ -354,13 +359,27 @@ func (b *webBackend) doJSON(ctx context.Context, method, endpoint string, query 
 				return fmt.Errorf("%w: %v", ErrUnauthorized, apiErr)
 			}
 			if apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.Code == 429 {
+				ra := parseRetryAfter(retryAfter)
+				if apiErr.RetryAfter <= 0 {
+					apiErr.RetryAfter = ra
+				}
+				backoff := retryBackoffDuration(attempt, apiErr.RetryAfter)
+				if b.pacer != nil {
+					pacerDelay := b.pacer.OnRateLimit(apiErr.RetryAfter)
+					if pacerDelay > backoff {
+						backoff = pacerDelay
+					}
+				}
 				if attempt < webMaxRetries {
-					if sErr := sleepContext(ctx, retryBackoff(attempt, retryAfter)); sErr != nil {
+					if sErr := sleepContext(ctx, backoff); sErr != nil {
 						return sErr
 					}
 					continue
 				}
-				return fmt.Errorf("%w: %v", ErrRateLimited, apiErr)
+				if b.pacer != nil && apiErr.RetryAfter <= 0 {
+					apiErr.RetryAfter = b.pacer.CooldownRemaining()
+				}
+				return fmt.Errorf("%w: %w", ErrRateLimited, apiErr)
 			}
 			if retryable && isRetryableHTTPStatus(apiErr.HTTPStatus) && attempt < webMaxRetries {
 				if sErr := sleepContext(ctx, retryBackoff(attempt, retryAfter)); sErr != nil {
@@ -381,6 +400,11 @@ func (b *webBackend) doJSON(ctx context.Context, method, endpoint string, query 
 }
 
 func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, query url.Values, body any, out any, token string, allowEmptyData bool) (string, error) {
+	if b.pacer != nil {
+		if err := b.pacer.Wait(ctx); err != nil {
+			return "", err
+		}
+	}
 	if err := b.limiter.Wait(ctx, endpoint); err != nil {
 		return "", err
 	}
@@ -440,7 +464,10 @@ func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, qu
 		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: -1, Message: "响应缺少 code 字段", RequestID: env.RequestID}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || *env.Code != 0 {
-		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: *env.Code, Message: env.Message, RequestID: env.RequestID}
+		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: *env.Code, Message: env.Message, RequestID: env.RequestID, RetryAfter: parseRetryAfter(retryAfter)}
+	}
+	if b.pacer != nil {
+		b.pacer.OnSuccess()
 	}
 	if out != nil {
 		if len(env.Data) == 0 || string(env.Data) == "null" {
@@ -508,13 +535,13 @@ func (b *webBackend) About(ctx context.Context) (Quota, AccountInfo, error) {
 		free = 0
 	}
 	return Quota{
-			Total: total,
-			Used:  data.SpaceUsed,
-			Free:  free,
-		}, AccountInfo{
-			UID:      data.UID,
-			Nickname: strings.TrimSpace(data.Nickname),
-		}, nil
+		Total: total,
+		Used:  data.SpaceUsed,
+		Free:  free,
+	}, AccountInfo{
+		UID:      data.UID,
+		Nickname: strings.TrimSpace(data.Nickname),
+	}, nil
 }
 
 // ListDir implements strict fail-closed pagination:
@@ -1052,7 +1079,11 @@ func (b *webBackend) UploadFile(ctx context.Context, parentID int64, name string
 		}
 
 		batchCtx, cancel := context.WithCancel(ctx)
-		sem := make(chan struct{}, min(conc, len(pending)))
+		effConc := conc
+		if b.pacer != nil {
+			effConc = b.pacer.EffectiveConcurrency(effConc)
+		}
+		sem := make(chan struct{}, min(effConc, len(pending)))
 		var (
 			wg       sync.WaitGroup
 			errMu    sync.Mutex
@@ -1069,10 +1100,21 @@ func (b *webBackend) UploadFile(ctx context.Context, parentID int64, name string
 				<-sem
 				break
 			}
+			if b.pacer != nil {
+				if slotErr := b.pacer.AcquireTransferSlot(batchCtx); slotErr != nil {
+					<-sem
+					break scheduleParts
+				}
+			}
 			wg.Add(1)
 			go func(partNo int64) {
 				defer wg.Done()
-				defer func() { <-sem }()
+				defer func() {
+					if b.pacer != nil {
+						b.pacer.ReleaseTransferSlot()
+					}
+					<-sem
+				}()
 				offset := (partNo - 1) * sliceSize
 				length := min(sliceSize, max(opt.Size-offset, 0))
 				if err := b.putPresignedPart(batchCtx, batch, partNo, src, offset, length, opt, tracker); err != nil {

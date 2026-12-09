@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
 const (
@@ -71,6 +73,7 @@ type Options struct {
 	ProxyURL           string
 	InsecureSkipVerify bool
 	TPSLimit           float64
+	Pacer              *provider.AdaptivePacer
 	UploadConcurrency  int
 	CacheTTL           time.Duration
 	DownloadURLTTL     time.Duration

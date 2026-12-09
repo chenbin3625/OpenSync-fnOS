@@ -41,6 +41,7 @@ type S3Options struct {
 	ProxyURL             string
 	InsecureSkipVerify   bool
 	RateLimitQPS         float64
+	Pacer                *AdaptivePacer
 }
 
 // S3Opener constructs an S3-compatible Backend from S3Options.

@@ -29,6 +29,7 @@ type OneDriveDeltaConfig struct {
 	HTTPClient  *http.Client
 	AccessToken string
 	TokenFunc   func(ctx context.Context) (string, error)
+	Pacer       *AdaptivePacer
 }
 
 // OneDriveDeltaClient fetches incremental OneDrive changes via Microsoft Graph Delta API.
@@ -39,6 +40,7 @@ type OneDriveDeltaClient struct {
 	httpClient  *http.Client
 	accessToken string
 	tokenFunc   func(ctx context.Context) (string, error)
+	pacer       *AdaptivePacer
 }
 
 var _ DeltaProvider = (*OneDriveDeltaClient)(nil)
@@ -65,6 +67,7 @@ func NewOneDriveDeltaClient(cfg OneDriveDeltaConfig) *OneDriveDeltaClient {
 		httpClient:  client,
 		accessToken: strings.TrimSpace(cfg.AccessToken),
 		tokenFunc:   cfg.TokenFunc,
+		pacer:       cfg.Pacer,
 	}
 }
 
@@ -176,6 +179,11 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		if err := ctx.Err(); err != nil {
 			return nil, "", false, err
 		}
+		if c.pacer != nil {
+			if err := c.pacer.Wait(ctx); err != nil {
+				return nil, "", false, err
+			}
+		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
@@ -195,6 +203,9 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		}
 
 		if resp.StatusCode == http.StatusGone {
+			if c.pacer != nil {
+				c.pacer.OnSuccess()
+			}
 			return nil, "", true, nil
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -203,13 +214,24 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 			if errResp.Error != nil {
 				codeLower := strings.ToLower(errResp.Error.Code)
 				if codeLower == "resyncrequired" {
+					if c.pacer != nil {
+						c.pacer.OnSuccess()
+					}
 					return nil, "", true, nil
 				}
 				if codeLower == "invalidauthenticationtoken" || codeLower == "unauthenticated" {
 					return nil, "", false, fmt.Errorf("%w: onedrive delta (%s): %s", ErrAuthExpired, errResp.Error.Code, errResp.Error.Message)
 				}
 			}
-			return nil, "", false, parseHTTPStatusError(resp, body, "onedrive delta")
+			statusErr := parseHTTPStatusError(resp, body, "onedrive delta")
+			var rlErr *RateLimitError
+			if c.pacer != nil && errors.As(statusErr, &rlErr) {
+				c.pacer.OnRateLimit(rlErr.RetryAfter)
+			}
+			return nil, "", false, statusErr
+		}
+		if c.pacer != nil {
+			c.pacer.OnSuccess()
 		}
 
 		var payload graphDeltaResponse

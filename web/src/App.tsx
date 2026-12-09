@@ -229,10 +229,14 @@ export default function App() {
   const { data: updateInfo } = useQuery({
     queryKey: ['system-update'],
     queryFn: () => api.checkUpdate(false),
-    staleTime: 30 * 60 * 1000,
-    refetchInterval: 60 * 60 * 1000,
+    staleTime: 5 * 60 * 1000,
+    refetchInterval: 5 * 60 * 1000,
+    refetchOnWindowFocus: true,
     retry: false,
   });
+  const currentVersion = sysInfo?.version || updateInfo?.current_version;
+  const versionLabel = currentVersion ? `v${currentVersion}` : '版本与更新';
+  const versionButtonLabel = currentVersion ? `当前版本 ${versionLabel}，查看版本与更新` : '查看版本与更新';
 
   const handleDismissVersion = useCallback((version: string) => {
     setDismissedVersion(version);
@@ -252,6 +256,8 @@ export default function App() {
         notify.warning(res.error);
       } else if (res.has_update && res.latest_version) {
         notify.success(`发现新版本 v${res.latest_version}`);
+      } else if (!res.latest_version) {
+        notify.info('未找到已发布的正式版本');
       } else {
         notify.info(`当前 v${res.current_version} 已是最新版本`);
       }
@@ -937,9 +943,9 @@ export default function App() {
                 if (inDrawer) setMobileDrawerOpen(false);
                 setUpdateModalOpen(true);
               }}
-              aria-label={`当前版本 v${sysInfo?.version ?? '0.10.1'}，查看版本与更新`}
+              aria-label={versionButtonLabel}
             >
-              <span>v{sysInfo?.version ?? '0.10.1'}</span>
+              <span>{versionLabel}</span>
               {hasVisibleUpdate && <Badge dot type="primary" />}
             </button>
           </Tooltip>
@@ -1023,9 +1029,9 @@ export default function App() {
                     type="button"
                     className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
                     onClick={() => setUpdateModalOpen(true)}
-                    aria-label={`当前版本 v${sysInfo?.version ?? '0.10.1'}，查看版本与更新`}
+                    aria-label={versionButtonLabel}
                   >
-                    <span>v{sysInfo?.version ?? '0.10.1'}</span>
+                    <span>{versionLabel}</span>
                     {hasVisibleUpdate && <Badge dot type="primary" />}
                   </button>
                 </Tooltip>
@@ -1339,6 +1345,9 @@ export default function App() {
 
       <GlobalSettingsModal
         visible={globalSettingsOpen}
+        updateInfo={updateInfo}
+        checkingUpdate={checkingUpdate}
+        onCheckUpdate={() => void handleManualCheckUpdate()}
         onCancel={() => setGlobalSettingsOpen(false)}
         onOpenUpdateModal={() => {
           setGlobalSettingsOpen(false);
@@ -1354,6 +1363,8 @@ export default function App() {
 
       <UpdateModal
         visible={updateModalOpen}
+        currentVersion={currentVersion}
+        githubRepo={sysInfo?.github_repo || updateInfo?.repo}
         updateInfo={updateInfo}
         checking={checkingUpdate}
         isDismissed={isUpdateDismissed}

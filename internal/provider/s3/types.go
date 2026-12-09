@@ -63,6 +63,7 @@ type Options struct {
 	ProxyURL             string
 	InsecureSkipVerify   bool
 	RateLimitQPS         float64
+	Pacer                *provider.AdaptivePacer
 }
 
 // APIError represents an HTTP/XML error returned by an S3-compatible endpoint.

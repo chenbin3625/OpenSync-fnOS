@@ -60,6 +60,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export interface SystemInfo {
   version: string;
+  github_repo?: string;
   commit: string;
   build_time: string;
   go_version: string;

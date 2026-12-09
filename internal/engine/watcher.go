@@ -18,11 +18,12 @@ import (
 var errWatchQuota = errors.New("inotify watch quota reached")
 
 const (
-	defaultDebounceWindow  = 3 * time.Second
-	defaultStabilityWindow = 1 * time.Second
-	defaultMaxWatchRatio   = 0.80
-	maxTrackedDirtyFiles   = 64
-	maxStabilityRetries    = 30
+	defaultDebounceWindow   = 3 * time.Second
+	defaultStabilityWindow  = 1 * time.Second
+	defaultMaxWatchRatio    = 0.80
+	maxTrackedDirtyFiles    = 64
+	maxTrackedDirtyRelPaths = 256
+	maxStabilityRetries     = 30
 )
 
 // WatcherConfig tunes LocalWatcher debounce, stability probing, and inotify quota limits.
@@ -34,16 +35,18 @@ type WatcherConfig struct {
 }
 
 type watchedTask struct {
-	taskID     string
-	rootDir    string
-	evalRoot   string
-	rootInfo   os.FileInfo
-	ignore     *IgnoreMatcher
-	dirs       map[string]struct{}
-	timer      *time.Timer
-	dirtyPaths map[string]struct{}
-	gen        uint64
-	retryCount int
+	taskID        string
+	rootDir       string
+	evalRoot      string
+	rootInfo      os.FileInfo
+	ignore        *IgnoreMatcher
+	dirs          map[string]struct{}
+	timer         *time.Timer
+	dirtyPaths    map[string]struct{}
+	dirtyRelPaths map[string]struct{}
+	dirtyOverflow bool
+	gen           uint64
+	retryCount    int
 }
 
 type fileStatSnap struct {
@@ -308,13 +311,14 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 
 	evalRoot := resolveCanonicalPath(cleanRoot)
 	wt := &watchedTask{
-		taskID:     taskID,
-		rootDir:    cleanRoot,
-		evalRoot:   evalRoot,
-		rootInfo:   info,
-		ignore:     ignore,
-		dirs:       make(map[string]struct{}),
-		dirtyPaths: make(map[string]struct{}),
+		taskID:        taskID,
+		rootDir:       cleanRoot,
+		evalRoot:      evalRoot,
+		rootInfo:      info,
+		ignore:        ignore,
+		dirs:          make(map[string]struct{}),
+		dirtyPaths:    make(map[string]struct{}),
+		dirtyRelPaths: make(map[string]struct{}),
 	}
 
 	w.mu.Lock()
@@ -590,11 +594,36 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 			continue
 		}
 
-		w.markTaskDirty(m.taskID, cleanPath, !isDir)
+		w.markTaskDirty(m.taskID, cleanPath, m.relPath, !isDir)
 	}
 }
 
-func (w *LocalWatcher) markTaskDirty(taskID, absPath string, trackForStability bool) {
+// TakeDirtyPaths drains and returns the accumulated dirty relative paths for taskID.
+// When overflow is true, too many paths changed to track individually and callers
+// should fall back to a broader scan.
+func (w *LocalWatcher) TakeDirtyPaths(taskID string) (paths []string, overflow bool) {
+	if w == nil {
+		return nil, true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	wt, ok := w.tasks[taskID]
+	if !ok {
+		return nil, true
+	}
+	overflow = wt.dirtyOverflow
+	if len(wt.dirtyRelPaths) > 0 {
+		paths = make([]string, 0, len(wt.dirtyRelPaths))
+		for p := range wt.dirtyRelPaths {
+			paths = append(paths, p)
+		}
+		clear(wt.dirtyRelPaths)
+	}
+	wt.dirtyOverflow = false
+	return paths, overflow
+}
+
+func (w *LocalWatcher) markTaskDirty(taskID, absPath, relPath string, trackForStability bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -608,6 +637,13 @@ func (w *LocalWatcher) markTaskDirty(taskID, absPath string, trackForStability b
 
 	if trackForStability && len(wt.dirtyPaths) < maxTrackedDirtyFiles {
 		wt.dirtyPaths[absPath] = struct{}{}
+	}
+	if !wt.dirtyOverflow {
+		if len(wt.dirtyRelPaths) < maxTrackedDirtyRelPaths {
+			wt.dirtyRelPaths[relPath] = struct{}{}
+		} else {
+			wt.dirtyOverflow = true
+		}
 	}
 	wt.gen++
 	wt.retryCount = 0

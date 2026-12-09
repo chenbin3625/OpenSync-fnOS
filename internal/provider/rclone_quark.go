@@ -29,6 +29,7 @@ type QuarkOptions struct {
 	ProxyURL           string
 	InsecureSkipVerify bool
 	RateLimitQPS       float64
+	Pacer              *AdaptivePacer
 	OnCookieUpdate     func(newCookie string)
 }
 

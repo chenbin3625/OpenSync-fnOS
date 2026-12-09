@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
 // tokenBucket implements a lightweight, dependency-free token bucket limiter.
@@ -71,13 +73,16 @@ func (tb *tokenBucket) Wait(ctx context.Context) error {
 // endpointLimiter enforces per-endpoint rate limits plus an optional global
 // TPS override supplied by user configuration.
 type endpointLimiter struct {
-	global   *tokenBucket
-	defaults map[string]float64
-	fallback float64
+	global    *tokenBucket
+	globalTPS float64
+	defaults  map[string]float64
+	fallback  float64
 
 	mu      sync.Mutex
 	buckets map[string]*tokenBucket
 }
+
+const defaultPan123BaseQPS = 3.0
 
 func newEndpointLimiter(globalTPS float64, defaults map[string]float64, fallback float64) *endpointLimiter {
 	var g *tokenBucket
@@ -85,11 +90,36 @@ func newEndpointLimiter(globalTPS float64, defaults map[string]float64, fallback
 		g = newTokenBucket(globalTPS)
 	}
 	return &endpointLimiter{
-		global:   g,
-		defaults: defaults,
-		fallback: fallback,
-		buckets:  make(map[string]*tokenBucket),
+		global:    g,
+		globalTPS: globalTPS,
+		defaults:  defaults,
+		fallback:  fallback,
+		buckets:   make(map[string]*tokenBucket),
 	}
+}
+
+func (el *endpointLimiter) effectiveEndpointRate(endpoint string) float64 {
+	rate := el.fallback
+	if el.defaults != nil {
+		if r, ok := el.defaults[endpoint]; ok {
+			rate = r
+		}
+	}
+	if rate <= 0 {
+		return 0
+	}
+	if el.globalTPS <= 0 {
+		return rate
+	}
+	// Scale per-endpoint rate proportionally relative to the default 3.0 QPS so
+	// stricter write endpoints (e.g. 2.0 QPS for create/move/trash) remain
+	// protected under the default global QPS while explicit high overrides scale cleanly.
+	scale := el.globalTPS / defaultPan123BaseQPS
+	scaled := rate * scale
+	if scaled > el.globalTPS {
+		scaled = el.globalTPS
+	}
+	return scaled
 }
 
 func (el *endpointLimiter) Wait(ctx context.Context, endpoint string) error {
@@ -97,14 +127,11 @@ func (el *endpointLimiter) Wait(ctx context.Context, endpoint string) error {
 		return ctx.Err()
 	}
 	if el.global != nil {
-		return el.global.Wait(ctx)
-	}
-	rate := el.fallback
-	if el.defaults != nil {
-		if r, ok := el.defaults[endpoint]; ok {
-			rate = r
+		if err := el.global.Wait(ctx); err != nil {
+			return err
 		}
 	}
+	rate := el.effectiveEndpointRate(endpoint)
 	if rate <= 0 {
 		return ctx.Err()
 	}
@@ -133,11 +160,15 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func retryBackoff(attempt int, retryAfterHeader string) time.Duration {
-	if d := parseRetryAfter(retryAfterHeader); d > 0 {
-		if d > 15*time.Second {
-			return 15 * time.Second
+	return retryBackoffDuration(attempt, parseRetryAfter(retryAfterHeader))
+}
+
+func retryBackoffDuration(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > 30*time.Second {
+			retryAfter = 30 * time.Second
 		}
-		return d
+		return provider.JitterDuration(retryAfter)
 	}
 	if attempt < 0 {
 		attempt = 0
@@ -146,7 +177,7 @@ func retryBackoff(attempt int, retryAfterHeader string) time.Duration {
 	if d > 8*time.Second {
 		d = 8 * time.Second
 	}
-	return d
+	return provider.JitterDuration(d)
 }
 
 func parseRetryAfter(raw string) time.Duration {

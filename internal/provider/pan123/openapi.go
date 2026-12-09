@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
 const (
@@ -61,6 +63,7 @@ type openAPIBackend struct {
 	httpClient    *http.Client
 	streamClient  *http.Client
 	limiter       *endpointLimiter
+	pacer         *provider.AdaptivePacer
 	onTokenUpdate func(string, time.Time)
 
 	tokenMu        sync.RWMutex
@@ -103,6 +106,7 @@ func newOpenAPIBackend(opts Options, ua string, conc int, httpClient, streamClie
 		httpClient:     httpClient,
 		streamClient:   streamClient,
 		limiter:        newEndpointLimiter(opts.TPSLimit, openAPIDefaultQPS, 4),
+		pacer:          opts.Pacer,
 		onTokenUpdate:  opts.OnTokenUpdate,
 		token:          accessToken,
 		tokenExpiresAt: opts.TokenExpiresAt,
@@ -121,6 +125,7 @@ type openAPIError struct {
 	Code       int
 	Message    string
 	TraceID    string
+	RetryAfter time.Duration
 }
 
 func (e *openAPIError) Error() string {
@@ -251,16 +256,26 @@ func (b *openAPIBackend) doJSON(ctx context.Context, method, apiPath string, que
 				return fmt.Errorf("%w: %v", ErrUnauthorized, apiErr)
 			}
 			if apiErr.isRateLimited() {
+				backoff := retryBackoffDuration(attempt, apiErr.RetryAfter)
+				if b.pacer != nil {
+					pacerDelay := b.pacer.OnRateLimit(apiErr.RetryAfter)
+					if pacerDelay > backoff {
+						backoff = pacerDelay
+					}
+				}
 				if attempt < openAPIMaxRetries {
-					if sErr := sleepContext(ctx, retryBackoff(attempt, "")); sErr != nil {
+					if sErr := sleepContext(ctx, backoff); sErr != nil {
 						return sErr
 					}
 					continue
 				}
-				return fmt.Errorf("%w: %v", ErrRateLimited, apiErr)
+				if b.pacer != nil && apiErr.RetryAfter <= 0 {
+					apiErr.RetryAfter = b.pacer.CooldownRemaining()
+				}
+				return fmt.Errorf("%w: %w", ErrRateLimited, apiErr)
 			}
 			if retryable && isRetryableHTTPStatus(apiErr.HTTPStatus) && attempt < openAPIMaxRetries {
-				if sErr := sleepContext(ctx, retryBackoff(attempt, "")); sErr != nil {
+				if sErr := sleepContext(ctx, retryBackoffDuration(attempt, apiErr.RetryAfter)); sErr != nil {
 					return sErr
 				}
 				continue
@@ -278,6 +293,11 @@ func (b *openAPIBackend) doJSON(ctx context.Context, method, apiPath string, que
 }
 
 func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string, query url.Values, body any, out any, withAuth bool, token string) error {
+	if b.pacer != nil {
+		if err := b.pacer.Wait(ctx); err != nil {
+			return err
+		}
+	}
 	if err := b.limiter.Wait(ctx, apiPath); err != nil {
 		return err
 	}
@@ -311,12 +331,13 @@ func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string,
 	}
 	defer resp.Body.Close()
 
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁"}
+		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁", RetryAfter: retryAfter}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 401, Message: "access_token 无效或已过期"}
@@ -324,7 +345,7 @@ func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string,
 	var env openAPIEnvelope
 	if err := json.Unmarshal(rawResp, &env); err != nil {
 		if resp.StatusCode >= 300 {
-			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(rawResp)}
+			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(rawResp), RetryAfter: retryAfter}
 		}
 		return fmt.Errorf("解析 123云盘开放平台响应失败: %w", err)
 	}
@@ -334,10 +355,14 @@ func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string,
 			Code:       env.Code,
 			Message:    env.Message,
 			TraceID:    env.TraceID,
+			RetryAfter: retryAfter,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: env.Message, TraceID: env.TraceID}
+		return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: env.Message, TraceID: env.TraceID, RetryAfter: retryAfter}
+	}
+	if b.pacer != nil {
+		b.pacer.OnSuccess()
 	}
 	if out != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 		if err := json.Unmarshal(env.Data, out); err != nil {
@@ -848,6 +873,9 @@ func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name st
 		if conc <= 0 {
 			conc = b.concurrency
 		}
+		if b.pacer != nil {
+			conc = b.pacer.EffectiveConcurrency(conc)
+		}
 		if int64(conc) > numSlices {
 			conc = int(numSlices)
 		}
@@ -871,10 +899,21 @@ func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name st
 				<-sem
 				break
 			}
+			if b.pacer != nil {
+				if slotErr := b.pacer.AcquireTransferSlot(uploadCtx); slotErr != nil {
+					<-sem
+					break scheduleSlices
+				}
+			}
 			wg.Add(1)
 			go func(sliceNo int64) {
 				defer wg.Done()
-				defer func() { <-sem }()
+				defer func() {
+					if b.pacer != nil {
+						b.pacer.ReleaseTransferSlot()
+					}
+					<-sem
+				}()
 				offset := (sliceNo - 1) * sliceSize
 				length := min(sliceSize, max(opt.Size-offset, 0))
 				if err := b.uploadSliceWithRetry(uploadCtx, servers, preuploadID, sliceNo, src, offset, length, opt, tracker); err != nil {

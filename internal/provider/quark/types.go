@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
 const (
@@ -89,6 +91,7 @@ type Config struct {
 	HTTPClient       *http.Client
 	RateLimitQPS     float64
 	RateLimitBurst   int
+	Pacer            *provider.AdaptivePacer
 	Backoff          *BackoffConfig
 	PageSize         int
 	CacheCapacity    int

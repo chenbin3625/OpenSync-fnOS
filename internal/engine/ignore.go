@@ -11,6 +11,8 @@ func DefaultIgnoreRules() []string {
 		".DS_Store",
 		"@eaDir",
 		"#recycle",
+		".@#local/",
+		".xdl-tmp/",
 		".fncloudsync.tmp.*",
 		".fncloudsync_trash/",
 	}

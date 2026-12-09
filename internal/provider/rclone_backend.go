@@ -35,13 +35,18 @@ type RcloneBackend struct {
 	cryptEnabled       bool
 	proxyURL           string
 	insecureSkipVerify bool
+	rateLimitQPS       float64
+	pacer              *AdaptivePacer
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
 }
 
-// Compile-time check that *RcloneBackend implements Backend.
-var _ Backend = (*RcloneBackend)(nil)
+// Compile-time checks that *RcloneBackend implements Backend and PacerProvider.
+var (
+	_ Backend       = (*RcloneBackend)(nil)
+	_ PacerProvider = (*RcloneBackend)(nil)
+)
 
 // NewRcloneBackend wraps an instantiated rclone fs.Fs into a provider.Backend.
 func NewRcloneBackend(
@@ -58,15 +63,60 @@ func NewRcloneBackend(
 	if cryptEnabled {
 		delta = nil
 	}
+	var pacer *AdaptivePacer
+	if rateLimitQPS > 0 {
+		pacer = NewAdaptivePacer(rateLimitQPS, max(caps.DefaultConcurrency*2, 4))
+	}
 	return &RcloneBackend{
 		driver:             driver,
 		rfs:                rfs,
 		cryptEnabled:       cryptEnabled,
 		proxyURL:           strings.TrimSpace(proxyURL),
 		insecureSkipVerify: insecureSkipVerify,
+		rateLimitQPS:       rateLimitQPS,
+		pacer:              pacer,
 		caps:               caps,
 		delta:              delta,
 		onClose:            onClose,
+	}
+}
+
+// SetPacer attaches a shared account-level AdaptivePacer to this RcloneBackend.
+func (b *RcloneBackend) SetPacer(pacer *AdaptivePacer) {
+	if b == nil {
+		return
+	}
+	b.pacer = pacer
+}
+
+// Pacer returns the AdaptivePacer governing this backend, if any.
+func (b *RcloneBackend) Pacer() *AdaptivePacer {
+	if b == nil {
+		return nil
+	}
+	return b.pacer
+}
+
+func (b *RcloneBackend) waitPacer(ctx context.Context) error {
+	if b.pacer == nil {
+		return ctx.Err()
+	}
+	return b.pacer.Wait(ctx)
+}
+
+func (b *RcloneBackend) recordPacerOutcome(err error) {
+	if b.pacer == nil {
+		return
+	}
+	if err == nil {
+		b.pacer.OnSuccess()
+		return
+	}
+	var rlErr *RateLimitError
+	if errors.As(err, &rlErr) {
+		b.pacer.OnRateLimit(rlErr.RetryAfter)
+	} else if errors.Is(err, ErrRateLimited) {
+		b.pacer.OnRateLimit(0)
 	}
 }
 
@@ -115,20 +165,33 @@ func (b *RcloneBackend) Capabilities() Capabilities {
 }
 
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
-	return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
+	qps := b.rateLimitQPS
+	if b.pacer != nil {
+		if cur := b.pacer.CurrentQPS(); cur > 0 {
+			qps = cur
+		}
+	}
+	return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify, qps)
 }
 
 // buildRcloneContext returns a derived context carrying an isolated *fs.ConfigInfo configured
-// with per-remote HTTP proxy and TLS verification settings for rclone's fshttp client factory.
-func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool) context.Context {
+// with per-remote HTTP proxy, TLS verification, and TPS rate limit settings for rclone.
+func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool, rateLimitQPS ...float64) context.Context {
 	rctx, ci := fs.AddConfig(ctx)
 	ci.HTTPProxy = strings.TrimSpace(proxyURL)
 	ci.InsecureSkipVerify = insecureSkipVerify
+	if len(rateLimitQPS) > 0 && rateLimitQPS[0] > 0 {
+		ci.TPSLimit = rateLimitQPS[0]
+		ci.TPSLimitBurst = max(int(rateLimitQPS[0]+0.999), 1)
+	}
 	return rctx
 }
 
 // List enumerates direct children under remotePath.
 func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEntry, error) {
+	if err := b.waitPacer(ctx); err != nil {
+		return nil, err
+	}
 	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 
@@ -139,8 +202,11 @@ func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEn
 		return listErr
 	})
 	if err != nil {
-		return nil, ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return nil, classified
 	}
+	b.recordPacerOutcome(nil)
 
 	out := make([]RemoteEntry, 0, len(entries))
 	for _, de := range entries {
@@ -154,7 +220,6 @@ func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEn
 
 // Stat retrieves metadata for a single file or directory at remotePath.
 func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntry, error) {
-	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 	if rel == "" {
 		return RemoteEntry{
@@ -163,6 +228,10 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 			IsDir:   true,
 		}, nil
 	}
+	if err := b.waitPacer(ctx); err != nil {
+		return RemoteEntry{}, err
+	}
+	rctx := b.withConfig(ctx)
 
 	var obj fs.Object
 	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
@@ -171,13 +240,23 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 		return objErr
 	})
 	if err == nil {
+		b.recordPacerOutcome(nil)
 		return b.objectToRemoteEntry(rctx, obj), nil
 	}
-	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsDir) {
-		return RemoteEntry{}, ClassifyError(err)
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		b.recordPacerOutcome(nil)
+		return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
+	}
+	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return RemoteEntry{}, classified
 	}
 
 	// Fallback: inspect parent directory listing for directory metadata.
+	if err := b.waitPacer(ctx); err != nil {
+		return RemoteEntry{}, err
+	}
 	parent, base := splitRemoteParentBase(rel)
 	var entries fs.DirEntries
 	listErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
@@ -187,10 +266,14 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 	})
 	if listErr != nil {
 		if errors.Is(listErr, fs.ErrorDirNotFound) || errors.Is(listErr, fs.ErrorObjectNotFound) {
+			b.recordPacerOutcome(nil)
 			return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
 		}
-		return RemoteEntry{}, ClassifyError(listErr)
+		classified := ClassifyError(listErr)
+		b.recordPacerOutcome(classified)
+		return RemoteEntry{}, classified
 	}
+	b.recordPacerOutcome(nil)
 
 	for _, de := range entries {
 		entryRel := normalizeRemotePath(de.Remote())
@@ -215,13 +298,19 @@ func (b *RcloneBackend) Put(ctx context.Context, remotePath string, r io.Reader,
 	if modTime.IsZero() {
 		modTime = time.Now().UTC()
 	}
+	if err := b.waitPacer(ctx); err != nil {
+		return RemoteEntry{}, err
+	}
 
 	rctx := b.withConfig(ctx)
 	srcInfo := object.NewStaticObjectInfo(rel, modTime, size, true, nil, b.rfs)
 	obj, err := b.rfs.Put(rctx, r, srcInfo)
 	if err != nil {
-		return RemoteEntry{}, ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return RemoteEntry{}, classified
 	}
+	b.recordPacerOutcome(nil)
 
 	// WebDAV servers frequently ignore client ModTime on PUT; re-stat to capture real server metadata.
 	if b.driver == DriverWebDAV || obj == nil {
@@ -250,6 +339,9 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 	if rel == "" {
 		return nil, errors.New("open requires a non-empty file path")
 	}
+	if err := b.waitPacer(ctx); err != nil {
+		return nil, err
+	}
 
 	rctx := b.withConfig(ctx)
 	var obj fs.Object
@@ -259,7 +351,9 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 		return objErr
 	})
 	if err != nil {
-		return nil, ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return nil, classified
 	}
 
 	var rc io.ReadCloser
@@ -273,21 +367,30 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 		return openErr
 	})
 	if err != nil {
-		return nil, ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return nil, classified
 	}
+	b.recordPacerOutcome(nil)
 	return rc, nil
 }
 
 // Mkdir creates remotePath (and any missing parent directories supported by the backend).
 func (b *RcloneBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEntry, error) {
+	if err := b.waitPacer(ctx); err != nil {
+		return RemoteEntry{}, err
+	}
 	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 
 	if err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
 		return b.rfs.Mkdir(rctx, rel)
 	}); err != nil {
-		return RemoteEntry{}, ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return RemoteEntry{}, classified
 	}
+	b.recordPacerOutcome(nil)
 	if rel == "" {
 		return RemoteEntry{IsDir: true}, nil
 	}
@@ -306,11 +409,14 @@ func (b *RcloneBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEnt
 
 // Delete removes either a file (via Object.Remove) or an empty directory (via Fs.Rmdir).
 func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
-	rctx := b.withConfig(ctx)
 	rel := normalizeRemotePath(remotePath)
 	if rel == "" {
 		return errors.New("cannot delete remote root directory")
 	}
+	if err := b.waitPacer(ctx); err != nil {
+		return err
+	}
+	rctx := b.withConfig(ctx)
 
 	var obj fs.Object
 	err := retryTransientWebDAVAuth(ctx, b.driver, func() error {
@@ -319,12 +425,16 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 		return objErr
 	})
 	if err == nil {
-		return ClassifyError(retryTransientWebDAVAuth(ctx, b.driver, func() error {
+		rmErr := ClassifyError(retryTransientWebDAVAuth(ctx, b.driver, func() error {
 			return obj.Remove(rctx)
 		}))
+		b.recordPacerOutcome(rmErr)
+		return rmErr
 	}
 	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsDir) {
-		return ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return classified
 	}
 
 	rmErr := retryTransientWebDAVAuth(ctx, b.driver, func() error {
@@ -332,10 +442,14 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 	})
 	if rmErr != nil {
 		if errors.Is(rmErr, fs.ErrorDirNotFound) || errors.Is(rmErr, fs.ErrorObjectNotFound) {
+			b.recordPacerOutcome(nil)
 			return fmt.Errorf("%w: %s", ErrNotFound, rel)
 		}
-		return ClassifyError(rmErr)
+		classified := ClassifyError(rmErr)
+		b.recordPacerOutcome(classified)
+		return classified
 	}
+	b.recordPacerOutcome(nil)
 	return nil
 }
 
@@ -349,6 +463,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	}
 	if srcRel == dstRel {
 		return nil
+	}
+	if err := b.waitPacer(ctx); err != nil {
+		return err
 	}
 
 	rctx := b.withConfig(ctx)
@@ -371,13 +488,18 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 			if errors.Is(moveErr, fs.ErrorCantMove) {
 				return ErrUnsupported
 			}
-			return ClassifyError(moveErr)
+			classified := ClassifyError(moveErr)
+			b.recordPacerOutcome(classified)
+			return classified
 		}
+		b.recordPacerOutcome(nil)
 		return nil
 	}
 
 	if !errors.Is(err, fs.ErrorIsDir) && !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) {
-		return ClassifyError(err)
+		classified := ClassifyError(err)
+		b.recordPacerOutcome(classified)
+		return classified
 	}
 
 	// Ensure source directory actually exists before checking DirMove support.
@@ -400,8 +522,11 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 		if errors.Is(dmErr, fs.ErrorCantDirMove) {
 			return ErrUnsupported
 		}
-		return ClassifyError(dmErr)
+		classified := ClassifyError(dmErr)
+		b.recordPacerOutcome(classified)
+		return classified
 	}
+	b.recordPacerOutcome(nil)
 	return nil
 }
 
@@ -416,9 +541,14 @@ func (b *RcloneBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaCh
 
 // TestConnection verifies connectivity and credentials by listing the backend root.
 func (b *RcloneBackend) TestConnection(ctx context.Context) error {
+	if err := b.waitPacer(ctx); err != nil {
+		return err
+	}
 	rctx := b.withConfig(ctx)
 	_, err := b.rfs.List(rctx, "")
-	return ClassifyError(err)
+	classified := ClassifyError(err)
+	b.recordPacerOutcome(classified)
+	return classified
 }
 
 // Close shuts down the underlying rclone Fs (if it implements Shutdown) and releases resources.

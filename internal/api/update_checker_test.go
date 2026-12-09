@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fn-cloudsync/fn-cloudsync/internal/config"
 )
@@ -186,6 +187,63 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 	handler.ServeHTTP(missingRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=nonexistent.fpk", nil))
 	if missingRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown asset, got %d", missingRec.Code)
+	}
+}
+
+func TestUpdateCheckRefreshesCachedVersionAfter15Minutes(t *testing.T) {
+	var apiHits atomic.Int32
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag := "v0.9.0"
+		if apiHits.Add(1) > 1 {
+			tag = "v0.10.0"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"tag_name": tag})
+	}))
+	t.Cleanup(mockServer.Close)
+
+	srv, _ := setupTestServer(t, true)
+	srv.updateAPIBaseURL = mockServer.URL
+	srv.updateVersionOverride = "0.9.0"
+	settings := config.DefaultAppSettings()
+	settings.ProxyURL = "direct"
+	ctx := context.Background()
+	if err := srv.store.SaveSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	if res := srv.CheckForUpdate(ctx, false); res.Error != "" || res.HasUpdate || res.LatestVersion != "0.9.0" {
+		t.Fatalf("expected initially up to date, got %+v", res)
+	}
+	if res := srv.CheckForUpdate(ctx, false); res.HasUpdate || apiHits.Load() != 1 {
+		t.Fatalf("expected fresh cache to be reused, got %+v with %d requests", res, apiHits.Load())
+	}
+
+	srv.updateChecker.mu.Lock()
+	srv.updateChecker.cachedAt = time.Now().Add(-15 * time.Minute)
+	srv.updateChecker.mu.Unlock()
+	if res := srv.CheckForUpdate(ctx, false); !res.HasUpdate || res.LatestVersion != "0.10.0" {
+		t.Fatalf("expected the new release after cache expiry, got %+v", res)
+	}
+}
+
+func TestSystemInfoReportsInstalledVersionAndGitHubRepository(t *testing.T) {
+	srv, _ := setupTestServer(t, true)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/info", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var resp struct {
+		Data struct {
+			Version    string `json:"version"`
+			GitHubRepo string `json:"github_repo"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode system info: %v", err)
+	}
+	if resp.Data.Version != config.Version || resp.Data.GitHubRepo != config.GitHubRepo {
+		t.Fatalf("expected installed version and configured GitHub repository, got %+v", resp.Data)
 	}
 }
 

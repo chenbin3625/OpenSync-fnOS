@@ -37,6 +37,7 @@ func NewQuarkOpener() provider.QuarkOpener {
 			UserAgent:      opts.UserAgent,
 			HTTPClient:     httpClient,
 			RateLimitQPS:   opts.RateLimitQPS,
+			Pacer:          opts.Pacer,
 			OnCookieUpdate: opts.OnCookieUpdate,
 		})
 	}
@@ -71,6 +72,7 @@ func NewPan123Opener() provider.Pan123Opener {
 			ProxyURL:           opts.ProxyURL,
 			InsecureSkipVerify: opts.InsecureSkipVerify,
 			TPSLimit:           opts.RateLimitQPS,
+			Pacer:              opts.Pacer,
 			UploadConcurrency:  opts.UploadConcurrency,
 			OnTokenUpdate:      opts.OnTokenUpdate,
 			OpenAPIBaseURL:     opts.OpenAPIBaseURL,
@@ -111,6 +113,7 @@ func NewS3Opener() provider.S3Opener {
 			ProxyURL:             opts.ProxyURL,
 			InsecureSkipVerify:   opts.InsecureSkipVerify,
 			RateLimitQPS:         opts.RateLimitQPS,
+			Pacer:                opts.Pacer,
 		})
 	}
 }

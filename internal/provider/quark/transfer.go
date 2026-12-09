@@ -264,6 +264,12 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
+const quarkNameConflictCode = "23008"
+
+func isQuarkNameConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), quarkNameConflictCode)
+}
+
 // Put implements provider.Backend by uploading r to remotePath via Quark/UC's rapid/multipart
 // protocol with atomic overwrite replacement when a file already exists at remotePath.
 func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time) (provider.RemoteEntry, error) {
@@ -291,7 +297,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	}
 
 	uploadName := fileName
-	usingTempName := oldFID != ""
+	usingTempName := oldFID != "" || (provider.DirectorySnapshotEnabled(ctx) && c.profile.Name == ProviderQuark && c.rootFID == RootFID && !c.pathLookupUnavailable.Load())
 	resumePath := provider.UploadResumePathFromContext(ctx)
 	if usingTempName {
 		if resumePath != "" {
@@ -331,7 +337,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	if res.MD5 != "" {
 		hashAlgo = provider.HashMD5
 	}
-	return provider.RemoteEntry{
+	entry := provider.RemoteEntry{
 		RemoteID: res.FID,
 		ParentID: parentFID,
 		Name:     fileName,
@@ -341,7 +347,22 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		ModTime:  modTime.UTC(),
 		HashAlgo: hashAlgo,
 		Hash:     res.MD5,
-	}, nil
+	}
+	if provider.FreshMetadataRequired(ctx) || finalFID == "" {
+		if current, lookupErr := c.lookupPath(ctx, norm); !errors.Is(lookupErr, provider.ErrUnsupported) {
+			if lookupErr != nil {
+				c.dirCache.invalidate(parentFID)
+				return provider.RemoteEntry{}, lookupErr
+			}
+			if current.FID != finalFID || current.PdirFID != parentFID {
+				c.dirCache.invalidate(parentFID)
+				return provider.RemoteEntry{}, fmt.Errorf("%w: uploaded path %q changed", provider.ErrRemoteChanged, norm)
+			}
+			c.dirCache.upsert(parentFID, current)
+			entry = itemToRemoteEntry(current, parentFID, norm)
+		}
+	}
+	return entry, nil
 }
 
 func (c *Client) finalizeOverwriteSwap(
@@ -349,7 +370,6 @@ func (c *Client) finalizeOverwriteSwap(
 	parentFID, cleanTarget, targetName, uploadName, oldFID, newFID string,
 	usingTempName bool,
 ) (string, error) {
-	c.dirCache.invalidate(parentFID)
 	c.fidCache.DeletePrefix(cleanTarget)
 	if !usingTempName {
 		if newFID != "" {
@@ -360,6 +380,7 @@ func (c *Client) finalizeOverwriteSwap(
 
 	// Locate newly uploaded temp file if upload/finish or update/hash omitted its FID.
 	if newFID == "" {
+		c.dirCache.invalidate(parentFID)
 		items, err := c.ListDir(ctx, parentFID)
 		if err != nil {
 			return "", err
@@ -378,38 +399,44 @@ func (c *Client) finalizeOverwriteSwap(
 	if oldFID != "" && oldFID != newFID {
 		backupName = ".fncloudsync.tmp.swap.quark." + randomHex(16)
 		if err := c.Rename(ctx, oldFID, backupName); err != nil {
-			return "", fmt.Errorf("stage original %q as %q before publishing: %w", targetName, backupName, err)
-		}
-	}
-	if err := c.Rename(ctx, newFID, targetName); err != nil {
-		if backupName == "" {
-			return "", fmt.Errorf("rename uploaded temp file to %q: %w", targetName, err)
-		}
-		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		c.dirCache.invalidate(parentFID)
-		items, listErr := c.ListDir(recoveryCtx, parentFID)
-		if listErr != nil {
-			return "", fmt.Errorf("publication of %q failed; original retained at %q: %w", targetName, backupName, errors.Join(err, listErr))
-		}
-		for _, item := range items {
-			if item.FileName == targetName {
-				return "", fmt.Errorf("publication of %q could not be confirmed; original retained at %q: %w", targetName, backupName, err)
+			recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if info, infoErr := c.lookupFileFID(recoveryCtx, oldFID); infoErr != nil || info.FileName != backupName {
+				c.dirCache.invalidate(parentFID)
+				return "", fmt.Errorf("%w: stage original %q as %q: %v", provider.ErrRecoveryRequired, targetName, backupName, err)
 			}
 		}
-		if restoreErr := c.Rename(recoveryCtx, oldFID, targetName); restoreErr != nil {
-			return "", fmt.Errorf("publication of %q failed; restore original from %q: %w", targetName, backupName, errors.Join(err, restoreErr))
-		}
-		_ = c.DeleteFIDs(recoveryCtx, []string{newFID})
-		return "", fmt.Errorf("publish uploaded file %q: %w", targetName, err)
 	}
-	c.dirCache.invalidate(parentFID)
+	if publishErr := c.Rename(ctx, newFID, targetName); publishErr != nil {
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		published := false
+		if info, infoErr := c.lookupFileFID(recoveryCtx, newFID); infoErr == nil && info.FileName == targetName && info.PdirFID == parentFID {
+			published = true
+		}
+		if !published {
+			c.dirCache.invalidate(parentFID)
+			if backupName != "" {
+				if restoreErr := c.Rename(recoveryCtx, oldFID, targetName); restoreErr != nil {
+					return "", fmt.Errorf("%w: publication of %q failed; original retained at %q: %v", provider.ErrRecoveryRequired, targetName, backupName, errors.Join(publishErr, restoreErr))
+				}
+			}
+			_ = c.DeleteFIDs(recoveryCtx, []string{newFID})
+			if isQuarkNameConflict(publishErr) {
+				return "", fmt.Errorf("%w: %q already exists in the remote directory", provider.ErrRemoteChanged, targetName)
+			}
+			return "", fmt.Errorf("publish uploaded file %q: %w", targetName, publishErr)
+		}
+	}
+	c.dirCache.rename(newFID, targetName)
 	c.fidCache.DeletePrefix(cleanTarget)
 	c.fidCache.Put(cleanTarget, newFID)
 	if backupName != "" {
 		if err := c.DeleteFIDs(ctx, []string{oldFID}); err != nil {
+			c.dirCache.invalidate(parentFID)
 			return "", fmt.Errorf("replacement %q published; original retained at %q: %w", targetName, backupName, err)
 		}
+		c.dirCache.remove([]string{oldFID})
 	}
 	return newFID, nil
 }
@@ -440,7 +467,7 @@ type uploadSessionParams struct {
 //     chunks without full buffering or temp files.
 //   - Non-seekable streams with known declaredSize <= 32 MiB buffer in memory for rapid upload.
 //   - Unknown-size (declaredSize < 0) non-seekable streams spool to a private temp file cleaned up via defer.
-func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Reader, declaredSize int64, modTime time.Time) (*UploadResult, error) {
+func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Reader, declaredSize int64, modTime time.Time) (result *UploadResult, uploadErr error) {
 	if strings.TrimSpace(parentFID) == "" {
 		parentFID = c.rootFID
 	}
@@ -453,6 +480,18 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 	if modTime.IsZero() {
 		modTime = time.Now().UTC()
 	}
+	defer func() {
+		if uploadErr != nil || result == nil || result.FID == "" {
+			c.dirCache.invalidate(parentFID)
+			return
+		}
+		file := true
+		c.dirCache.upsert(parentFID, FileItem{
+			FID: result.FID, PdirFID: parentFID, FileName: fileName, File: &file,
+			Size: result.Size, MD5: result.MD5, SHA1: result.SHA1,
+			UpdatedAt: modTime.UnixMilli(), LUpdatedAt: modTime.UnixMilli(),
+		})
+	}()
 
 	rapidLimit := c.streamRapidLimit
 	if rapidLimit <= 0 {
@@ -460,21 +499,40 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 	}
 
 	// Fast path 1: seekable reader -> single-pass MD5+SHA1 + rewind, zero temp files.
+	// When r implements provider.UploadSource, hash directly from the unthrottled
+	// ReaderAt at full disk speed so local rapid-upload hashing never consumes
+	// network bandwidth tokens or skews transfer progress.
 	if rs, ok := r.(io.ReadSeeker); ok {
 		if startPos, seekErr := rs.Seek(0, io.SeekCurrent); seekErr == nil {
-			md5Hex, sha1Hex, actualSize, err := ComputeMD5AndSHA1(rs)
+			var (
+				md5Hex, sha1Hex string
+				actualSize      int64
+				err             error
+				upSrc           provider.UploadSource
+			)
+			if src, okSrc := r.(provider.UploadSource); okSrc && declaredSize >= 0 {
+				if ra := src.UnthrottledReaderAt(); ra != nil {
+					upSrc = src
+					md5Hex, sha1Hex, actualSize, err = ComputeMD5AndSHA1(io.NewSectionReader(ra, startPos, declaredSize))
+				}
+			}
+			if upSrc == nil {
+				md5Hex, sha1Hex, actualSize, err = ComputeMD5AndSHA1(rs)
+				if err == nil {
+					if _, seekBackErr := rs.Seek(startPos, io.SeekStart); seekBackErr != nil {
+						return nil, fmt.Errorf("rewind seekable upload reader: %w", seekBackErr)
+					}
+				}
+			}
 			if err != nil {
 				return nil, fmt.Errorf("compute quark upload hashes: %w", err)
 			}
 			if declaredSize >= 0 && actualSize != declaredSize {
 				return nil, fmt.Errorf("quark upload source size changed: expected %d, read %d", declaredSize, actualSize)
 			}
-			if _, err := rs.Seek(startPos, io.SeekStart); err != nil {
-				return nil, fmt.Errorf("rewind seekable upload reader: %w", err)
-			}
 			res, err := c.uploadReplayable(ctx, parentFID, fileName, md5Hex, sha1Hex, actualSize, modTime, rs, startPos)
-			if err == nil {
-				c.dirCache.invalidate(parentFID)
+			if err == nil && res != nil && res.RapidUpload && upSrc != nil && actualSize > 0 {
+				upSrc.ReportProgress(actualSize)
 			}
 			return res, err
 		}
@@ -484,9 +542,6 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 	// zero full buffering and zero temp files (skips rapid-upload check).
 	if declaredSize > rapidLimit {
 		res, err := c.uploadStreamingLarge(ctx, parentFID, fileName, r, declaredSize, modTime)
-		if err == nil {
-			c.dirCache.invalidate(parentFID)
-		}
 		return res, err
 	}
 
@@ -504,9 +559,6 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 		md5Hex := hex.EncodeToString(mSum[:])
 		sha1Hex := hex.EncodeToString(sSum[:])
 		res, err := c.uploadReplayable(ctx, parentFID, fileName, md5Hex, sha1Hex, declaredSize, modTime, bytes.NewReader(data), 0)
-		if err == nil {
-			c.dirCache.invalidate(parentFID)
-		}
 		return res, err
 	}
 
@@ -533,9 +585,6 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 	md5Hex := hex.EncodeToString(md5h.Sum(nil))
 	sha1Hex := hex.EncodeToString(sha1h.Sum(nil))
 	res, err := c.uploadReplayable(ctx, parentFID, fileName, md5Hex, sha1Hex, actualSize, modTime, tmp, 0)
-	if err == nil {
-		c.dirCache.invalidate(parentFID)
-	}
 	return res, err
 }
 
@@ -1042,7 +1091,7 @@ func (c *Client) uploadOSSPart(ctx context.Context, sess uploadSessionParams, pa
 			if c.backoff.Initial > 0 && c.backoff.Initial < delay {
 				delay = c.backoff.NextDelay(attempt-1, 0)
 			}
-			if err := SleepBackoff(ctx, delay); err != nil {
+			if err := SleepBackoff(ctx, provider.JitterDuration(delay)); err != nil {
 				return "", err
 			}
 		}
@@ -1095,12 +1144,21 @@ func (c *Client) uploadOSSPart(ctx context.Context, sess uploadSessionParams, pa
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
+			if c.backoff.Max > 0 && delay > c.backoff.Max {
+				delay = c.backoff.Max
+			}
+			if c.pacer != nil {
+				if pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay)); pacerDelay > delay {
+					delay = pacerDelay
+				}
+			}
 			lastErr = &provider.RateLimitError{
-				RetryAfter: retryAfter,
+				RetryAfter: max(retryAfter, delay),
 				Message:    fmt.Sprintf("OSS part #%d PUT rate limited", partNumber),
 			}
 			if attempt < 2 {
-				if err := SleepBackoff(ctx, c.backoff.NextDelay(attempt, retryAfter)); err != nil {
+				if err := SleepBackoff(ctx, delay); err != nil {
 					return "", err
 				}
 				continue

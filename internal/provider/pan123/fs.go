@@ -110,57 +110,89 @@ func (c *Client) StatEntry(ctx context.Context, relPath string) (Entry, error) {
 			IsDir: true,
 		}, nil
 	}
+	fresh := provider.FreshMetadataRequired(ctx)
 	parts := strings.Split(clean, "/")
-	curFID := c.rootFID
-	curRel := ""
-	for i, seg := range parts {
-		if child, found, ok := c.cache.getChild(curFID, seg); ok && !provider.FreshMetadataRequired(ctx) {
-			if !found {
+
+	// When FreshMetadataRequired is requested on a nested path, resolve ancestor
+	// directory FIDs from cache and only bypass cache on the leaf's parent directory
+	// (falling back to a full root walk if the cached ancestor is stale).
+	resolve := func(freshAll bool) (Entry, error) {
+		curFID := c.rootFID
+		curRel := ""
+		for i, seg := range parts {
+			isLeaf := i == len(parts)-1
+			forceFreshStep := freshAll || (fresh && isLeaf)
+			if !forceFreshStep {
+				if child, found, ok := c.cache.getChild(curFID, seg); ok {
+					if !found {
+						return Entry{}, os.ErrNotExist
+					}
+					if isLeaf {
+						return child, nil
+					}
+					if !child.IsDir {
+						return Entry{}, os.ErrNotExist
+					}
+					curFID = child.FID
+					if curRel == "" {
+						curRel = seg
+					} else {
+						curRel += "/" + seg
+					}
+					continue
+				}
+			}
+
+			stepCtx := ctx
+			if !forceFreshStep && fresh {
+				// Avoid triggering FreshMetadataRequired for intermediate directory lookups
+				// while preserving ctx cancellation and deadlines.
+				stepCtx = provider.WithoutFreshMetadata(ctx)
+			}
+			var (
+				entries []Entry
+				err     error
+			)
+			if forceFreshStep {
+				entries, err = c.backend.ListDir(ctx, curFID)
+			} else {
+				entries, err = c.listDirByFIDWithPath(stepCtx, curFID, curRel)
+			}
+			if err != nil {
+				return Entry{}, err
+			}
+			var matched *Entry
+			for idx := range entries {
+				if entries[idx].Name == seg {
+					matched = &entries[idx]
+					break
+				}
+			}
+			if matched == nil {
 				return Entry{}, os.ErrNotExist
 			}
-			if i == len(parts)-1 {
-				return child, nil
+			if isLeaf {
+				return *matched, nil
 			}
-			if !child.IsDir {
+			if !matched.IsDir {
 				return Entry{}, os.ErrNotExist
 			}
-			curFID = child.FID
+			curFID = matched.FID
 			if curRel == "" {
 				curRel = seg
 			} else {
 				curRel += "/" + seg
 			}
-			continue
 		}
-
-		entries, err := c.listDirByFIDWithPath(ctx, curFID, curRel)
-		if err != nil {
-			return Entry{}, err
-		}
-		var matched *Entry
-		for idx := range entries {
-			if entries[idx].Name == seg {
-				matched = &entries[idx]
-				break
-			}
-		}
-		if matched == nil {
-			return Entry{}, os.ErrNotExist
-		}
-		if i == len(parts)-1 {
-			return *matched, nil
-		}
-		if !matched.IsDir {
-			return Entry{}, os.ErrNotExist
-		}
-		curFID = matched.FID
-		if curRel == "" {
-			curRel = seg
-		} else {
-			curRel += "/" + seg
-		}
+		return Entry{}, os.ErrNotExist
 	}
-	return Entry{}, os.ErrNotExist
+
+	entry, err := resolve(false)
+	if err != nil && fresh && len(parts) > 1 && errors.Is(err, os.ErrNotExist) {
+		// Cached ancestor may have moved/changed externally; verify from root once.
+		return resolve(true)
+	}
+	return entry, err
 }
 
 // ListDir resolves relPath (must be a directory) and returns its children.

@@ -236,6 +236,16 @@ func UploadResumePathFromContext(ctx context.Context) string {
 	return strings.TrimSpace(v)
 }
 
+// UploadSource is optionally implemented by upload readers (such as the sync
+// engine's throttled upload stream) so providers that perform local pre-upload
+// hashing (e.g. Quark/123Pan rapid upload) can hash directly at disk speed
+// without consuming network bandwidth tokens or skewing transfer progress.
+type UploadSource interface {
+	UnthrottledReaderAt() io.ReaderAt
+	ThrottleBytes(ctx context.Context, n int) error
+	ReportProgress(delta int64)
+}
+
 // RemoteEntry represents metadata for a file or directory on a remote provider.
 type RemoteEntry struct {
 	RemoteID string    `json:"remote_id,omitempty"`

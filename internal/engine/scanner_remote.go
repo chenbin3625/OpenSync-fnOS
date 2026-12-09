@@ -35,6 +35,84 @@ func ScanRemote(
 	return entries, nextCursor, err
 }
 
+const (
+	scanRemoteMaxAttempts  = 3
+	scanRemoteBaseBackoff  = 300 * time.Millisecond
+	scanRemoteMaxRateLimit = 60 * time.Second
+)
+
+func isScanRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, provider.ErrAuthExpired) ||
+		errors.Is(err, provider.ErrNotFound) ||
+		errors.Is(err, provider.ErrCursorExpired) ||
+		errors.Is(err, provider.ErrUnsupported) ||
+		errors.Is(err, provider.ErrRecoveryRequired) ||
+		errors.Is(err, provider.ErrRemoteChanged) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+func scanRemoteRetry(ctx context.Context, backend provider.Backend, fn func() error) error {
+	var pacer *provider.AdaptivePacer
+	if pp, ok := backend.(provider.PacerProvider); ok {
+		pacer = pp.Pacer()
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < scanRemoteMaxAttempts; attempt++ {
+		if attempt > 0 {
+			if pacer != nil && errors.Is(lastErr, provider.ErrRateLimited) {
+				if err := pacer.Wait(ctx); err != nil {
+					return err
+				}
+			} else {
+				delay := scanRemoteBaseBackoff * time.Duration(1<<(attempt-1))
+				var rlErr *provider.RateLimitError
+				if errors.As(lastErr, &rlErr) && rlErr.RetryAfter > 0 {
+					delay = rlErr.RetryAfter
+					if delay > scanRemoteMaxRateLimit {
+						delay = scanRemoteMaxRateLimit
+					}
+				}
+				delay = provider.JitterDuration(delay)
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if pacer != nil && errors.Is(err, provider.ErrRateLimited) {
+			var rlErr *provider.RateLimitError
+			var ra time.Duration
+			if errors.As(err, &rlErr) {
+				ra = rlErr.RetryAfter
+			}
+			pacer.OnRateLimit(ra)
+		}
+		if !isScanRetryableError(err) {
+			return err
+		}
+	}
+	return lastErr
+}
+
 func scanRemote(
 	ctx context.Context,
 	backend provider.Backend,
@@ -51,7 +129,16 @@ func scanRemote(
 
 	// Fast path: incremental Delta/Changes sync when cursor is present.
 	if caps.SupportsDelta && cursor != "" {
-		changes, deltaNext, resetRequired, deltaErr := backend.DeltaList(ctx, cursor)
+		var (
+			changes       []provider.DeltaChange
+			deltaNext     string
+			resetRequired bool
+		)
+		deltaErr := scanRemoteRetry(ctx, backend, func() error {
+			var derr error
+			changes, deltaNext, resetRequired, derr = backend.DeltaList(ctx, cursor)
+			return derr
+		})
 		if deltaErr != nil {
 			if !errors.Is(deltaErr, provider.ErrCursorExpired) {
 				return nil, cursor, false, deltaErr
@@ -72,7 +159,15 @@ func scanRemote(
 
 	// Start the cursor before listing so changes during BFS remain replayable.
 	if caps.SupportsDelta {
-		_, initCursor, resetRequired, deltaErr := backend.DeltaList(ctx, "")
+		var (
+			initCursor    string
+			resetRequired bool
+		)
+		deltaErr := scanRemoteRetry(ctx, backend, func() error {
+			var derr error
+			_, initCursor, resetRequired, derr = backend.DeltaList(ctx, "")
+			return derr
+		})
 		if deltaErr != nil {
 			if errors.Is(deltaErr, provider.ErrAuthExpired) {
 				return nil, "", false, deltaErr
@@ -88,6 +183,146 @@ func scanRemote(
 		return nil, "", false, err
 	}
 	return entries, nextCursor, true, nil
+}
+
+// scanRemotePartialDirs refreshes only the specified parent directories in existing
+// via targeted List calls (avoiding a full remote BFS on local watch triggers for
+// non-delta upload_only tasks). Subdirectories outside dirtyDirs keep their cached
+// descendants intact.
+func scanRemotePartialDirs(
+	ctx context.Context,
+	backend provider.Backend,
+	caps provider.Capabilities,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	dirtyDirs []string,
+	maxFileSizeBytes int64,
+) (map[string]RemoteEntry, error) {
+	out := make(map[string]RemoteEntry, len(existing))
+	for k, v := range existing {
+		out[k] = v
+	}
+
+	checked := make(map[string]bool, len(dirtyDirs))
+	for _, rawDir := range dirtyDirs {
+		dir := NormalizeRelPath(rawDir)
+		if checked[dir] {
+			continue
+		}
+		checked[dir] = true
+		if dir != "" {
+			if _, known := out[dir]; !known {
+				// Directory is not yet on remote; no remote listing needed.
+				continue
+			}
+		}
+
+		var rawItems []provider.RemoteEntry
+		err := scanRemoteRetry(ctx, backend, func() error {
+			var lerr error
+			rawItems, lerr = backend.List(ctx, dir)
+			return lerr
+		})
+		if err != nil {
+			if errors.Is(err, provider.ErrNotFound) && dir != "" {
+				delete(out, dir)
+				prefix := dir + "/"
+				for p := range out {
+					if strings.HasPrefix(p, prefix) {
+						delete(out, p)
+					}
+				}
+				continue
+			}
+			return nil, fmt.Errorf("list remote %q: %w", dir, err)
+		}
+
+		filtered, err := normalizeListedItems(dir, rawItems, caps)
+		if err != nil {
+			return nil, err
+		}
+
+		// Record previous direct children of dir so removed files/subdirs can be pruned.
+		prevDirect := make(map[string]RemoteEntry)
+		for p, e := range out {
+			if ParentPath(p) == dir {
+				prevDirect[p] = e
+			}
+		}
+		seenNow := make(map[string]bool, len(filtered))
+		for _, it := range filtered {
+			rel := it.RelPath
+			if strings.HasPrefix(path.Base(rel), swapTempPrefix) {
+				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
+			}
+			if isReservedRemotePath(rel) {
+				continue
+			}
+			if ignore != nil && ignore.Match(rel, it.IsDir) {
+				continue
+			}
+			etype := EntryFile
+			sz := it.Size
+			if it.IsDir {
+				etype = EntryDir
+				sz = 0
+			}
+			seenNow[rel] = true
+			out[rel] = RemoteEntry{
+				RelPath:        rel,
+				EntryType:      etype,
+				RemoteID:       it.RemoteID,
+				RemoteParentID: it.ParentID,
+				Size:           sz,
+				ModTimeNs:      timeToUnixNano(it.ModTime),
+				HashAlgo:       normalizeHashAlgo(it.HashAlgo),
+				Hash:           it.Hash,
+				ETag:           it.ETag,
+				Skipped:        !it.IsDir && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
+			}
+		}
+		for p, prev := range prevDirect {
+			if seenNow[p] {
+				continue
+			}
+			delete(out, p)
+			if prev.EntryType == EntryDir {
+				prefix := p + "/"
+				for child := range out {
+					if strings.HasPrefix(child, prefix) {
+						delete(out, child)
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func normalizeListedItems(dir string, rawItems []provider.RemoteEntry, caps provider.Capabilities) ([]provider.RemoteEntry, error) {
+	filtered := make([]provider.RemoteEntry, 0, len(rawItems))
+	for _, it := range rawItems {
+		if provider.IsGoogleVirtualDoc(it.MimeType) {
+			continue
+		}
+		if it.RelPath == "" && it.Name != "" {
+			if dir == "" {
+				it.RelPath = it.Name
+			} else {
+				it.RelPath = dir + "/" + it.Name
+			}
+		}
+		if !provider.ValidRelativePath(it.RelPath) || ParentPath(it.RelPath) != dir ||
+			(it.Name != "" && it.Name != path.Base(it.RelPath)) {
+			return nil, fmt.Errorf("invalid remote entry %q (%q) under %q", it.Name, it.RelPath, dir)
+		}
+		it.Name = path.Base(it.RelPath)
+		filtered = append(filtered, it)
+	}
+	if caps.AllowsDuplicateName && len(filtered) > 1 {
+		filtered, _ = provider.DeduplicateGDriveEntries(filtered)
+	}
+	return filtered, nil
 }
 
 func applyDeltaChanges(
@@ -410,7 +645,12 @@ func scanRemoteFullBFS(
 		dir := queue[0]
 		queue = queue[1:]
 
-		rawItems, err := backend.List(ctx, dir)
+		var rawItems []provider.RemoteEntry
+		err := scanRemoteRetry(ctx, backend, func() error {
+			var lerr error
+			rawItems, lerr = backend.List(ctx, dir)
+			return lerr
+		})
 		if err != nil {
 			if dir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
 				return out, nil
@@ -418,28 +658,9 @@ func scanRemoteFullBFS(
 			return nil, fmt.Errorf("list remote %q: %w", dir, err)
 		}
 
-		filtered := make([]provider.RemoteEntry, 0, len(rawItems))
-		for _, it := range rawItems {
-			if provider.IsGoogleVirtualDoc(it.MimeType) {
-				continue
-			}
-			if it.RelPath == "" && it.Name != "" {
-				if dir == "" {
-					it.RelPath = it.Name
-				} else {
-					it.RelPath = dir + "/" + it.Name
-				}
-			}
-			if !provider.ValidRelativePath(it.RelPath) || ParentPath(it.RelPath) != dir ||
-				(it.Name != "" && it.Name != path.Base(it.RelPath)) {
-				return nil, fmt.Errorf("invalid remote entry %q (%q) under %q", it.Name, it.RelPath, dir)
-			}
-			it.Name = path.Base(it.RelPath)
-			filtered = append(filtered, it)
-		}
-
-		if caps.AllowsDuplicateName && len(filtered) > 1 {
-			filtered, _ = provider.DeduplicateGDriveEntries(filtered)
+		filtered, err := normalizeListedItems(dir, rawItems, caps)
+		if err != nil {
+			return nil, err
 		}
 
 		for _, it := range filtered {

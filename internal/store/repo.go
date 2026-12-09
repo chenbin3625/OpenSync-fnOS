@@ -528,7 +528,14 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 		t.Status = "idle"
 	}
 	if t.ConflictPolicy == "" {
-		t.ConflictPolicy = "keep_both_rename_local"
+		switch t.Mode {
+		case "upload_only":
+			t.ConflictPolicy = "local_wins"
+		case "download_only":
+			t.ConflictPolicy = "remote_wins"
+		default:
+			t.ConflictPolicy = "keep_both_rename_local"
+		}
 	}
 	if t.DeletePolicy == "" {
 		t.DeletePolicy = "propagate"

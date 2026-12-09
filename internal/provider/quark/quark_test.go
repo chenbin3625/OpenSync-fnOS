@@ -108,6 +108,7 @@ type testQuarkServer struct {
 	pageSize int
 
 	sortCalls         atomic.Int32
+	pathInfoCalls     atomic.Int32
 	mkdirCalls        atomic.Int32
 	memberCalls       atomic.Int32
 	accountInfoCalls  atomic.Int32
@@ -328,6 +329,10 @@ func (m *testQuarkServer) handle(w http.ResponseWriter, r *http.Request) {
 			m.handleMember(w, r)
 		case "/file/sort":
 			m.handleSort(w, r)
+		case "/file/info/path_list":
+			m.handlePathInfo(w, r)
+		case "/file/info":
+			m.handleFileInfo(w, r)
 		case "/file":
 			m.handleMkdir(w, r)
 		case "/file/rename":
@@ -355,6 +360,65 @@ func (m *testQuarkServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.NotFound(w, r)
+}
+
+func (m *testQuarkServer) handlePathInfo(w http.ResponseWriter, r *http.Request) {
+	m.pathInfoCalls.Add(1)
+	var payload struct {
+		Paths     []string `json:"file_path"`
+		Namespace string   `json:"namespace"`
+	}
+	if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Namespace != "0" {
+		http.Error(w, "invalid path lookup", http.StatusBadRequest)
+		return
+	}
+	items := make([]map[string]any, 0, len(payload.Paths))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, fullPath := range payload.Paths {
+		parent := RootFID
+		var found *mockNode
+		for _, segment := range strings.Split(strings.TrimPrefix(fullPath, "/"), "/") {
+			found = nil
+			for _, node := range m.files {
+				if node.ParentFID == parent && node.Name == segment && (found == nil || node.UpdatedAt > found.UpdatedAt) {
+					found = node
+				}
+			}
+			if found == nil {
+				break
+			}
+			parent = found.FID
+		}
+		if found != nil && found.IsDir {
+			items = append(items, map[string]any{
+				"file_path": fullPath, "fid": found.FID, "pdir_fid": found.ParentFID,
+				"file_name": found.Name, "size": found.Size, "dir": found.IsDir,
+				"file": !found.IsDir, "md5": found.MD5, "updated_at": found.UpdatedAt,
+			})
+		}
+	}
+	writeTestJSON(w, http.StatusOK, map[string]any{"status": 200, "code": 0, "data": items})
+}
+
+func (m *testQuarkServer) handleFileInfo(w http.ResponseWriter, r *http.Request) {
+	fid := r.URL.Query().Get("fid")
+	m.mu.Lock()
+	node, ok := m.files[fid]
+	m.mu.Unlock()
+	if !ok {
+		writeTestJSON(w, http.StatusOK, map[string]any{"status": 404, "code": 31003, "message": "not found"})
+		return
+	}
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"status": 200,
+		"code":   0,
+		"data": map[string]any{
+			"fid": fid, "pdir_fid": node.ParentFID, "file_name": node.Name, "size": node.Size,
+			"dir": node.IsDir, "file": !node.IsDir, "md5": node.MD5,
+			"updated_at": node.UpdatedAt, "l_updated_at": node.UpdatedAt,
+		},
+	})
 }
 
 func (m *testQuarkServer) handleMember(w http.ResponseWriter, _ *http.Request) {
@@ -463,7 +527,15 @@ func (m *testQuarkServer) handleRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.mu.Lock()
-	if f, ok := m.files[body.FID]; ok {
+	f, ok := m.files[body.FID]
+	if ok {
+		for _, other := range m.files {
+			if other.FID != body.FID && other.ParentFID == f.ParentFID && other.Name == body.FileName {
+				m.mu.Unlock()
+				writeTestJSON(w, 200, map[string]any{"status": 400, "code": 23008, "message": "file is doloading[存在同名文件]"})
+				return
+			}
+		}
 		f.Name = body.FileName
 		f.UpdatedAt = time.Now().UnixMilli()
 	}
@@ -550,12 +622,19 @@ func (m *testQuarkServer) handleDownloadLink(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	fid := body.FIDs[0]
+	m.mu.Lock()
+	node, ok := m.files[fid]
+	m.mu.Unlock()
+	if !ok {
+		writeTestJSON(w, 200, map[string]any{"status": 404, "code": 31003, "message": "not found"})
+		return
+	}
 	writeTestJSON(w, 200, map[string]any{
 		"status": 200,
 		"code":   0,
 		"data": []map[string]any{
 			{
-				"fid":          fid,
+				"fid": fid, "file_name": node.Name, "size": node.Size, "md5": node.MD5,
 				"download_url": m.server.URL + "/cdn/" + fid,
 			},
 		},

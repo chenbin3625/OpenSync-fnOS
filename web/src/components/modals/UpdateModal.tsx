@@ -26,6 +26,8 @@ const { Text, Title } = Typography;
 
 export interface UpdateModalProps {
   visible: boolean;
+  currentVersion?: string;
+  githubRepo?: string;
   updateInfo?: UpdateCheckResult;
   checking: boolean;
   isDismissed: boolean;
@@ -60,6 +62,8 @@ function triggerAssetDownload(asset: ReleaseAsset) {
 
 export default function UpdateModal({
   visible,
+  currentVersion,
+  githubRepo,
   updateInfo,
   checking,
   isDismissed,
@@ -72,7 +76,6 @@ export default function UpdateModal({
 
   const hasUpdate = Boolean(updateInfo?.has_update);
   const latestVersion = updateInfo?.latest_version || '';
-  const currentVersion = updateInfo?.current_version || '';
   const recommended = updateInfo?.recommended_asset;
   const assets = updateInfo?.assets ?? [];
   const publishedText = formatPublishedAt(updateInfo?.published_at);
@@ -103,7 +106,7 @@ export default function UpdateModal({
               loading={checking}
               onClick={onRecheck}
             >
-              重新检查
+              检查更新
             </Button>
             {hasUpdate && latestVersion && !isDismissed && (
               <Button
@@ -182,7 +185,7 @@ export default function UpdateModal({
                 当前版本
               </Text>
               <Tag size="small" color="grey" type="light">
-                <span className="cs-mono">v{currentVersion || '—'}</span>
+                <span className="cs-mono">{currentVersion ? `v${currentVersion}` : '—'}</span>
               </Tag>
               {latestVersion && (
                 <>
@@ -220,6 +223,18 @@ export default function UpdateModal({
             </Space>
           </div>
 
+          {githubRepo && (
+            <Space spacing={8} wrap align="center" style={{ marginTop: 8 }}>
+              <Text type="secondary" size="small">GitHub 仓库</Text>
+              <Text
+                size="small"
+                link={{ href: `https://github.com/${githubRepo}`, target: '_blank', rel: 'noopener noreferrer' }}
+              >
+                {githubRepo}
+              </Text>
+            </Space>
+          )}
+
           {!hasUpdate && latestVersion && !updateInfo?.error && (
             <div style={{ marginTop: 8 }}>
               <Text size="small" type="success">
@@ -227,6 +242,11 @@ export default function UpdateModal({
               </Text>
             </div>
           )}
+          {!latestVersion && updateInfo?.checked_at && !updateInfo.error ? (
+            <div style={{ marginTop: 8 }}>
+              <Text size="small" type="secondary">未找到已发布的正式版本</Text>
+            </div>
+          ) : null}
         </Card>
 
         {/* Recommended Download Package */}

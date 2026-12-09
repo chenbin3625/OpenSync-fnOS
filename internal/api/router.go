@@ -181,6 +181,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	writeData(w, http.StatusOK, map[string]any{
 		"version":           config.Version,
+		"github_repo":       config.GitHubRepo,
 		"commit":            config.Commit,
 		"build_time":        config.BuildTime,
 		"go_version":        runtime.Version(),

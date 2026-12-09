@@ -22,10 +22,10 @@ import (
 
 const (
 	defaultGitHubAPIBaseURL  = "https://api.github.com"
-	updateCheckCacheTTL      = 6 * time.Hour
+	updateCheckCacheTTL      = 15 * time.Minute
 	updateCheckErrorCacheTTL = 5 * time.Minute
 	updateCheckInitialDelay  = 15 * time.Second
-	updateCheckLoopInterval  = 6 * time.Hour
+	updateCheckLoopInterval  = updateCheckCacheTTL
 	maxGitHubReleaseBodySize = 2 * 1024 * 1024 // 2 MiB
 )
 

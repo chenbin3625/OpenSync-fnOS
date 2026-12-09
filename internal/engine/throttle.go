@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+
+	"github.com/fn-cloudsync/fn-cloudsync/internal/provider"
 )
 
 // BandwidthLimiter implements a thread-safe, context-aware token bucket rate limiter
@@ -159,7 +161,52 @@ type RateLimitedReader struct {
 	highWater int64
 }
 
-var _ io.ReadSeeker = (*RateLimitedReader)(nil)
+var (
+	_ io.ReadSeeker         = (*RateLimitedReader)(nil)
+	_ provider.UploadSource = (*RateLimitedReader)(nil)
+)
+
+// UnthrottledReaderAt returns the underlying io.ReaderAt (e.g. *os.File) when
+// available so providers can pre-hash files at full disk speed without consuming
+// network bandwidth tokens or skewing transfer progress.
+func (r *RateLimitedReader) UnthrottledReaderAt() io.ReaderAt {
+	if r == nil {
+		return nil
+	}
+	if ra, ok := r.r.(io.ReaderAt); ok {
+		return ra
+	}
+	return nil
+}
+
+// ThrottleBytes consumes n bytes from both task and global bandwidth limiters.
+func (r *RateLimitedReader) ThrottleBytes(ctx context.Context, n int) error {
+	if r == nil || n <= 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	if r.taskLimiter != nil {
+		if err := r.taskLimiter.WaitN(ctx, n); err != nil {
+			return err
+		}
+	}
+	if r.globalLimiter != nil {
+		if err := r.globalLimiter.WaitN(ctx, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReportProgress reports delta bytes of actual network transfer progress.
+func (r *RateLimitedReader) ReportProgress(delta int64) {
+	if r == nil || delta <= 0 || r.onProgress == nil {
+		return
+	}
+	r.onProgress(delta)
+}
 
 // NewRateLimitedReader constructs a RateLimitedReader. Any nil limiter is skipped.
 func NewRateLimitedReader(
@@ -244,7 +291,42 @@ type teeReadSeeker struct {
 	lastHashed  int64
 }
 
-var _ io.ReadSeeker = (*teeReadSeeker)(nil)
+var (
+	_ io.ReadSeeker         = (*teeReadSeeker)(nil)
+	_ provider.UploadSource = (*teeReadSeeker)(nil)
+)
+
+func (t *teeReadSeeker) UnthrottledReaderAt() io.ReaderAt {
+	if t == nil {
+		return nil
+	}
+	if src, ok := t.rs.(provider.UploadSource); ok {
+		return src.UnthrottledReaderAt()
+	}
+	if ra, ok := t.rs.(io.ReaderAt); ok {
+		return ra
+	}
+	return nil
+}
+
+func (t *teeReadSeeker) ThrottleBytes(ctx context.Context, n int) error {
+	if t == nil {
+		return nil
+	}
+	if src, ok := t.rs.(provider.UploadSource); ok {
+		return src.ThrottleBytes(ctx, n)
+	}
+	return nil
+}
+
+func (t *teeReadSeeker) ReportProgress(delta int64) {
+	if t == nil || delta <= 0 {
+		return
+	}
+	if src, ok := t.rs.(provider.UploadSource); ok {
+		src.ReportProgress(delta)
+	}
+}
 
 func newTeeReadSeeker(rs io.ReadSeeker, h hash.Hash) *teeReadSeeker {
 	return &teeReadSeeker{
@@ -346,12 +428,12 @@ type ProgressTracker struct {
 	events   EventSink
 	interval time.Duration
 
-	mu       sync.Mutex
-	active   map[string]*activeTransferState
-	running  bool
-	closed   bool
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	mu      sync.Mutex
+	active  map[string]*activeTransferState
+	running bool
+	closed  bool
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
 }
 
 // NewProgressTracker creates a ProgressTracker. Broadcast interval defaults to 500ms.

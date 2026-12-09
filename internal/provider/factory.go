@@ -45,6 +45,9 @@ type Factory struct {
 	quarkOpener     QuarkOpener
 	pan123Opener    Pan123Opener
 	s3Opener        S3Opener
+
+	pacerMu sync.Mutex
+	pacers  map[string]*AdaptivePacer
 }
 
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
@@ -63,7 +66,55 @@ func NewFactory(
 		storage:         storage,
 		globalProxyFunc: globalProxyFunc,
 		onConfigPersist: onConfigPersist,
+		pacers:          make(map[string]*AdaptivePacer),
 	}
+}
+
+// PacerFor returns the shared account-level AdaptivePacer for remoteID, or nil if none exists yet.
+func (f *Factory) PacerFor(remoteID string) *AdaptivePacer {
+	if f == nil {
+		return nil
+	}
+	f.pacerMu.Lock()
+	defer f.pacerMu.Unlock()
+	return f.pacers[strings.TrimSpace(remoteID)]
+}
+
+func resolveEffectiveQPS(spec RemoteSpec) float64 {
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
+			if parsed, err := strconv.ParseFloat(raw, 64); err == nil && parsed > 0 {
+				qps = parsed
+			}
+		}
+	}
+	if qps <= 0 {
+		qps = DefaultCapabilities(spec.Driver).DefaultQPS
+	}
+	return qps
+}
+
+func (f *Factory) getOrCreatePacer(spec RemoteSpec) *AdaptivePacer {
+	qps := resolveEffectiveQPS(spec)
+	caps := DefaultCapabilities(spec.Driver)
+	maxSlots := max(caps.DefaultConcurrency*2, 4)
+
+	rid := strings.TrimSpace(spec.ID)
+	f.pacerMu.Lock()
+	defer f.pacerMu.Unlock()
+	if f.pacers == nil {
+		f.pacers = make(map[string]*AdaptivePacer)
+	}
+	if p, ok := f.pacers[rid]; ok && p != nil {
+		p.UpdateBaseQPS(qps)
+		return p
+	}
+	p := NewAdaptivePacer(qps, maxSlots)
+	if rid != "" {
+		f.pacers[rid] = p
+	}
+	return p
 }
 
 // NewCredentialUpdater keeps refresh writes ordered and advances the expected config only after saving it.
@@ -163,19 +214,21 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	}
 
+	pacer := f.getOrCreatePacer(spec)
+
 	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
 	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled {
-		return f.openDirectQuark(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
+		return f.openDirectQuark(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct 123Pan (no crypt): use the dual-protocol 123Pan client directly without rclone overhead.
 	if spec.Driver == DriverPan123 && !spec.CryptEnabled {
-		return f.openDirectPan123(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
+		return f.openDirectPan123(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct S3 (no crypt): use the pure-Go S3 client directly without rclone overhead.
 	if spec.Driver == DriverS3 && !spec.CryptEnabled {
-		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot)
+		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Auto-discover OneDrive drive_id / drive_type when absent so rclone/backend/onedrive
@@ -229,7 +282,8 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		fsSpec = cryptSection + ":"
 	}
 
-	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
+	effectiveQPS := resolveEffectiveQPS(spec)
+	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
 	var rfs fs.Fs
 	err = retryTransientWebDAVAuth(ctx, spec.Driver, func() error {
 		var openErr error
@@ -240,13 +294,13 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
 	}
 
-	deltaClient, err := f.buildDeltaClient(spec, baseSection, effectiveProxy, insecureSkipVerify, remoteRoot)
+	deltaClient, err := f.buildDeltaClient(spec, baseSection, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	if err != nil {
 		return nil, err
 	}
 
 	opened = true
-	return NewRcloneBackend(
+	rb := NewRcloneBackend(
 		spec.Driver,
 		rfs,
 		spec.CryptEnabled,
@@ -255,7 +309,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		spec.RateLimitQPS,
 		deltaClient,
 		cleanup,
-	), nil
+	)
+	rb.SetPacer(pacer)
+	return rb, nil
 }
 
 func (f *Factory) openDirectQuark(
@@ -264,6 +320,7 @@ func (f *Factory) openDirectQuark(
 	effectiveProxy string,
 	insecureSkipVerify bool,
 	remoteRoot string,
+	pacer *AdaptivePacer,
 ) (Backend, error) {
 	opener := f.quarkOpener
 	if opener == nil {
@@ -310,13 +367,14 @@ func (f *Factory) openDirectQuark(
 		ProxyURL:           effectiveProxy,
 		InsecureSkipVerify: insecureSkipVerify,
 		RateLimitQPS:       qps,
+		Pacer:              pacer,
 		OnCookieUpdate:     onCookieUpdate,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if remoteRoot != "" {
-		return &rootScopedBackend{inner: backend, root: remoteRoot}, nil
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
 	}
 	return backend, nil
 }
@@ -327,6 +385,7 @@ func (f *Factory) openDirectPan123(
 	effectiveProxy string,
 	insecureSkipVerify bool,
 	remoteRoot string,
+	pacer *AdaptivePacer,
 ) (Backend, error) {
 	opener := f.pan123Opener
 	if opener == nil {
@@ -415,6 +474,7 @@ func (f *Factory) openDirectPan123(
 		ProxyURL:           effectiveProxy,
 		InsecureSkipVerify: insecureSkipVerify,
 		RateLimitQPS:       qps,
+		Pacer:              pacer,
 		UploadConcurrency:  uploadConc,
 		OnTokenUpdate:      onTokenUpdate,
 		OpenAPIBaseURL:     strings.TrimSpace(spec.Config["open_api_base_url"]),
@@ -426,7 +486,7 @@ func (f *Factory) openDirectPan123(
 		return nil, err
 	}
 	if remoteRoot != "" {
-		return &rootScopedBackend{inner: backend, root: remoteRoot}, nil
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
 	}
 	return backend, nil
 }
@@ -437,6 +497,7 @@ func (f *Factory) openDirectS3(
 	effectiveProxy string,
 	insecureSkipVerify bool,
 	remoteRoot string,
+	pacer *AdaptivePacer,
 ) (Backend, error) {
 	opener := f.s3Opener
 	if opener == nil {
@@ -509,12 +570,13 @@ func (f *Factory) openDirectS3(
 		ProxyURL:             proxyURL,
 		InsecureSkipVerify:   insecureSkipVerify,
 		RateLimitQPS:         qps,
+		Pacer:                pacer,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if remoteRoot != "" {
-		return &rootScopedBackend{inner: backend, root: remoteRoot}, nil
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
 	}
 	return backend, nil
 }
@@ -535,6 +597,7 @@ func (f *Factory) buildDeltaClient(
 	effectiveProxy string,
 	insecureSkipVerify bool,
 	remoteRoot string,
+	pacer *AdaptivePacer,
 ) (DeltaProvider, error) {
 	if spec.CryptEnabled {
 		return nil, nil
@@ -552,6 +615,7 @@ func (f *Factory) buildDeltaClient(
 			RemoteRoot: remoteRoot,
 			HTTPClient: httpClient,
 			TokenFunc:  f.oauthTokenFunc(spec, baseSection, httpClient),
+			Pacer:      pacer,
 		}), nil
 
 	case DriverGDrive:
@@ -564,6 +628,7 @@ func (f *Factory) buildDeltaClient(
 			TeamDriveID: strings.TrimSpace(spec.Config["team_drive"]),
 			HTTPClient:  httpClient,
 			TokenFunc:   f.oauthTokenFunc(spec, baseSection, httpClient),
+			Pacer:       pacer,
 		}), nil
 
 	default:
@@ -1034,9 +1099,23 @@ func formatRemoteSpec(section, remoteRoot string) string {
 type rootScopedBackend struct {
 	inner Backend
 	root  string
+	pacer *AdaptivePacer
 }
 
-var _ Backend = (*rootScopedBackend)(nil)
+var (
+	_ Backend       = (*rootScopedBackend)(nil)
+	_ PacerProvider = (*rootScopedBackend)(nil)
+)
+
+func (b *rootScopedBackend) Pacer() *AdaptivePacer {
+	if b.pacer != nil {
+		return b.pacer
+	}
+	if pp, ok := b.inner.(PacerProvider); ok {
+		return pp.Pacer()
+	}
+	return nil
+}
 
 func (b *rootScopedBackend) prefix(p string) string {
 	norm := normalizeRemotePath(p)

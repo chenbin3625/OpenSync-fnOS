@@ -21,6 +21,55 @@ func TestRecoverInterruptedConflictCanBeClaimedAgain(t *testing.T) {
 	}
 }
 
+func TestRecoverInterruptedRunsClosesLegacyTerminalActions(t *testing.T) {
+	ctx := t.Context()
+	s, cipher := openTestStore(t)
+	_, task := seedRemoteAndTask(t, s, cipher, "legacy-remote", "legacy-task")
+	if err := s.UpdateTaskStatus(ctx, task.ID, "paused", "keep this note"); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"cancelled", "success", "partial", "failed"} {
+		run := SyncRun{ID: status, TaskID: task.ID, Status: status, StartedAt: 100, FinishedAt: 200, UploadedCnt: 1}
+		if err := s.CreateSyncRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.InsertSyncActions(ctx, run.ID, task.ID, []SyncActionRow{
+			{Phase: 20, ActionType: "upload", RelPath: "done", State: "done"},
+			{Phase: 20, ActionType: "upload", RelPath: "failed", State: "failed", ErrorMsg: "original error"},
+			{Phase: 20, ActionType: "upload", RelPath: "running", State: "running", ErrorMsg: "original error", NextRetryAt: 999},
+			{Phase: 20, ActionType: "upload", RelPath: "pending", State: "pending", NextRetryAt: 999},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if count, err := s.RecoverInterruptedRuns(ctx); err != nil || count != 0 {
+			t.Fatalf("historical recovery = %d, %v", count, err)
+		}
+		var skipped, preserved, failed int
+		err := s.readDB.QueryRowContext(ctx, `SELECT
+			SUM(state = 'skipped' AND next_retry_at = 0 AND error_msg != ''),
+			SUM(state = 'skipped' AND error_msg = 'original error'),
+			SUM(state = 'failed' AND error_msg = 'original error') FROM sync_actions`).Scan(&skipped, &preserved, &failed)
+		if err != nil || skipped != 8 || preserved != 4 || failed != 4 {
+			t.Fatalf("historical actions: skipped=%d preserved=%d failed=%d err=%v", skipped, preserved, failed, err)
+		}
+		recovered, err := s.GetTask(ctx, task.ID)
+		if err != nil || recovered.Status != "paused" || recovered.LastError != "keep this note" {
+			t.Fatalf("task changed: %+v, %v", recovered, err)
+		}
+		runs, err := s.ListSyncRuns(ctx, task.ID, 10)
+		if err != nil || len(runs) != 4 {
+			t.Fatalf("historical runs = %+v, %v", runs, err)
+		}
+		for _, run := range runs {
+			if run.Status != run.ID || run.FinishedAt != 200 || run.UploadedCnt != 1 {
+				t.Fatalf("historical run changed: %+v", run)
+			}
+		}
+	}
+}
+
 func TestFinalizeSyncRunRollsBackAndIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	s, cipher := openTestStore(t)

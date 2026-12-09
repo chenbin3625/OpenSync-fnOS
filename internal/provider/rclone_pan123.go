@@ -43,6 +43,7 @@ type Pan123Options struct {
 	ProxyURL           string
 	InsecureSkipVerify bool
 	RateLimitQPS       float64
+	Pacer              *AdaptivePacer
 	UploadConcurrency  int
 	OnTokenUpdate      func(accessToken string, expiresAt time.Time)
 

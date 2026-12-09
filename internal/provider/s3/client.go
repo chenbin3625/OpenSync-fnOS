@@ -47,6 +47,7 @@ type Client struct {
 
 	httpClient *http.Client
 	limiter    *tokenBucket
+	pacer      *provider.AdaptivePacer
 	now        func() time.Time
 }
 
@@ -141,9 +142,13 @@ func NewClient(opts Options) (*Client, error) {
 		rateLimitQPS:         opts.RateLimitQPS,
 		httpClient:           httpClient,
 		limiter:              newTokenBucket(opts.RateLimitQPS),
+		pacer:                opts.Pacer,
 		now:                  time.Now,
 	}, nil
 }
+
+// Pacer returns the shared account-level AdaptivePacer if configured.
+func (c *Client) Pacer() *provider.AdaptivePacer { return c.pacer }
 
 // Bucket returns the configured bucket name.
 func (c *Client) Bucket() string { return c.bucket }
@@ -227,7 +232,11 @@ func (c *Client) doRequest(
 	payload []byte,
 	extraHeaders map[string]string,
 ) (*http.Response, error) {
-	if err := c.limiter.Wait(ctx); err != nil {
+	if c.pacer != nil {
+		if err := c.pacer.Wait(ctx); err != nil {
+			return nil, err
+		}
+	} else if err := c.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}
 
@@ -276,6 +285,19 @@ func (c *Client) doRequest(
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	if c.pacer != nil {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			var retryAfter time.Duration
+			if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+				if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 {
+					retryAfter = time.Duration(secs) * time.Second
+				}
+			}
+			c.pacer.OnRateLimit(retryAfter)
+		} else if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			c.pacer.OnSuccess()
+		}
 	}
 	return resp, nil
 }

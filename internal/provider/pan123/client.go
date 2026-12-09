@@ -41,6 +41,7 @@ type Client struct {
 	userAgent         string
 	uploadConcurrency int
 	tpsLimit          float64
+	pacer             *provider.AdaptivePacer
 
 	httpClient   *http.Client
 	streamClient *http.Client
@@ -112,6 +113,7 @@ func NewClient(opts Options) (*Client, error) {
 		userAgent:         ua,
 		uploadConcurrency: conc,
 		tpsLimit:          opts.TPSLimit,
+		pacer:             opts.Pacer,
 		httpClient:        httpClient,
 		streamClient:      streamClient,
 		cache:             newDirCache(rootFID, cacheTTL),
@@ -142,6 +144,11 @@ func NewClient(opts Options) (*Client, error) {
 // Protocol returns the active protocol ("open_api" or "web").
 func (c *Client) Protocol() string {
 	return c.protocol
+}
+
+// Pacer returns the shared account-level AdaptivePacer if configured.
+func (c *Client) Pacer() *provider.AdaptivePacer {
+	return c.pacer
 }
 
 // Close releases idle HTTP connections held by the client.

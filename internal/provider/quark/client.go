@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -32,6 +33,7 @@ type Client struct {
 	httpClient       *http.Client
 	cookies          *CookieStore
 	limiter          *RateLimiter
+	pacer            *provider.AdaptivePacer
 	backoff          BackoffConfig
 	pageSize         int
 	partSizeOverride int64
@@ -47,10 +49,11 @@ type Client struct {
 	lastKeepalive     time.Time
 	keepaliveInterval time.Duration
 
-	dlCacheMu  sync.Mutex
-	dlCache    map[string]cachedDownloadLink
-	dlInFlight map[string]*dlFlight
-	dlTTL      time.Duration
+	dlCacheMu             sync.Mutex
+	dlCache               map[string]cachedDownloadLink
+	dlInFlight            map[string]*dlFlight
+	dlTTL                 time.Duration
+	pathLookupUnavailable atomic.Bool
 }
 
 type cachedDownloadLink struct {
@@ -64,8 +67,11 @@ type dlFlight struct {
 	err  error
 }
 
-// Compile-time check that *Client implements provider.Backend.
-var _ provider.Backend = (*Client)(nil)
+// Compile-time checks that *Client implements provider.Backend and provider.PacerProvider.
+var (
+	_ provider.Backend       = (*Client)(nil)
+	_ provider.PacerProvider = (*Client)(nil)
+)
 
 // NewClient constructs a Quark/UC Pan client with rate limiting, cookie rotation tracking,
 // directory TTL + singleflight caching, download URL caching, and path LRU cache.
@@ -144,6 +150,7 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient:        httpClient,
 		cookies:           NewCookieStore(cfg.Cookie, cfg.OnCookieUpdate),
 		limiter:           NewRateLimiter(cfg.RateLimitQPS, cfg.RateLimitBurst),
+		pacer:             cfg.Pacer,
 		backoff:           backoff,
 		pageSize:          pageSize,
 		partSizeOverride:  cfg.PartSize,
@@ -187,6 +194,18 @@ func (c *Client) Cookies() *CookieStore {
 // FIDCache returns the client's path -> fid LRU cache.
 func (c *Client) FIDCache() *PathFIDCache {
 	return c.fidCache
+}
+
+// Pacer returns the shared account-level AdaptivePacer if configured.
+func (c *Client) Pacer() *provider.AdaptivePacer {
+	return c.pacer
+}
+
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	if c.pacer != nil {
+		return c.pacer.Wait(ctx)
+	}
+	return c.limiter.Wait(ctx)
 }
 
 // Capabilities returns Quark or UC Pan's provider capabilities.
@@ -305,7 +324,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 	}
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := c.limiter.Wait(ctx); err != nil {
+		if err := c.waitRateLimit(ctx); err != nil {
 			return nil, err
 		}
 
@@ -338,12 +357,26 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
+			if c.backoff.Max > 0 && delay > c.backoff.Max {
+				delay = c.backoff.Max
+			}
+			if c.pacer != nil {
+				pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay))
+				if pacerDelay > delay {
+					delay = pacerDelay
+				}
+			}
 			if attempt < maxAttempts-1 {
-				delay := c.backoff.NextDelay(attempt, retryAfter)
 				if err := SleepBackoff(ctx, delay); err != nil {
 					return nil, err
 				}
 				continue
+			}
+			if c.pacer != nil {
+				if rem := c.pacer.CooldownRemaining(); rem > retryAfter {
+					retryAfter = rem
+				}
 			}
 			return nil, &provider.RateLimitError{
 				RetryAfter: retryAfter,
@@ -367,14 +400,32 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		}
 
 		if apiErr := classifyAPIError(resp.StatusCode, env, endpoint); apiErr != nil {
-			if errors.Is(apiErr, provider.ErrRateLimited) && attempt < maxAttempts-1 {
-				delay := c.backoff.NextDelay(attempt, 0)
-				if err := SleepBackoff(ctx, delay); err != nil {
-					return nil, err
+			if errors.Is(apiErr, provider.ErrRateLimited) {
+				delay := provider.JitterDuration(c.backoff.NextDelay(attempt, 0))
+				if c.backoff.Max > 0 && delay > c.backoff.Max {
+					delay = c.backoff.Max
 				}
-				continue
+				if c.pacer != nil {
+					pacerDelay := c.pacer.OnRateLimit(delay)
+					if pacerDelay > delay {
+						delay = pacerDelay
+					}
+				}
+				if attempt < maxAttempts-1 {
+					if err := SleepBackoff(ctx, delay); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				var rlErr *provider.RateLimitError
+				if c.pacer != nil && errors.As(apiErr, &rlErr) && rlErr.RetryAfter <= 0 {
+					rlErr.RetryAfter = c.pacer.CooldownRemaining()
+				}
 			}
 			return nil, apiErr
+		}
+		if c.pacer != nil {
+			c.pacer.OnSuccess()
 		}
 		return &env, nil
 	}
@@ -444,7 +495,7 @@ func (c *Client) fetchMember(ctx context.Context) (*AccountInfo, error) {
 
 // FetchAccountProfile fetches account nickname and avatar from <accountURL>/account/info?fr=pc&platform=pc.
 func (c *Client) FetchAccountProfile(ctx context.Context) (*AccountInfo, error) {
-	if err := c.limiter.Wait(ctx); err != nil {
+	if err := c.waitRateLimit(ctx); err != nil {
 		return nil, err
 	}
 	rawURL := c.accountURL + "/account/info?fr=pc&platform=pc"
@@ -516,58 +567,89 @@ func (c *Client) ListDir(ctx context.Context, dirFID string) ([]FileItem, error)
 	if dirFID == "" {
 		dirFID = c.rootFID
 	}
-	if provider.FreshMetadataRequired(ctx) {
-		return c.fetchDirPages(ctx, dirFID)
-	}
-	if cached, ok := c.dirCache.get(dirFID); ok {
-		return cached, nil
-	}
-
-	c.dirCache.mu.Lock()
-	if flight, exists := c.dirCache.inFlight[dirFID]; exists {
-		c.dirCache.mu.Unlock()
-		select {
-		case <-flight.done:
-			if flight.err != nil {
-				return nil, flight.err
-			}
-			out := make([]FileItem, len(flight.items))
-			copy(out, flight.items)
-			return out, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	fresh := provider.FreshMetadataRequired(ctx)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	}
-	flight := &dirFlight{done: make(chan struct{})}
-	c.dirCache.inFlight[dirFID] = flight
-	c.dirCache.mu.Unlock()
+		if !fresh {
+			if cached, ok := c.dirCache.get(dirFID, provider.DirectorySnapshotEnabled(ctx)); ok {
+				return cached, nil
+			}
+		}
 
-	var (
-		items []FileItem
-		err   error
-	)
-	func() {
-		defer func() {
-			c.dirCache.mu.Lock()
-			delete(c.dirCache.inFlight, dirFID)
+		c.dirCache.mu.Lock()
+		key := dirFlightKey{fid: dirFID, fresh: fresh, generation: c.dirCache.generation}
+		if flight, exists := c.dirCache.inFlight[key]; exists {
 			c.dirCache.mu.Unlock()
-			flight.items = items
-			flight.err = err
-			close(flight.done)
-		}()
-		items, err = c.fetchDirPages(ctx, dirFID)
-	}()
+			select {
+			case <-flight.done:
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+					continue
+				}
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				out := make([]FileItem, len(flight.items))
+				copy(out, flight.items)
+				return out, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		flight := &dirFlight{done: make(chan struct{})}
+		c.dirCache.inFlight[key] = flight
+		c.dirCache.mu.Unlock()
 
-	if err != nil {
-		return nil, err
+		var (
+			items []FileItem
+			err   error
+		)
+		func() {
+			defer func() {
+				c.dirCache.mu.Lock()
+				delete(c.dirCache.inFlight, key)
+				flight.items = items
+				flight.err = err
+				close(flight.done)
+				c.dirCache.mu.Unlock()
+			}()
+			items, err = c.fetchDirPages(ctx, dirFID)
+			if err == nil && !fresh {
+				c.dirCache.set(dirFID, items, key.generation)
+			}
+		}()
+
+		if err != nil {
+			return nil, err
+		}
+		out := make([]FileItem, len(items))
+		copy(out, items)
+		return out, nil
 	}
-	c.dirCache.set(dirFID, items)
-	out := make([]FileItem, len(items))
-	copy(out, items)
-	return out, nil
 }
 
+var errUnstableDirectory = errors.New("unstable quark directory listing")
+
 func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, error) {
+	var err error
+	for range 3 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		var items []FileItem
+		items, err = c.fetchDirPagesOnce(ctx, dirFID)
+		if !errors.Is(err, errUnstableDirectory) {
+			return items, err
+		}
+	}
+	return nil, err
+}
+
+func (c *Client) fetchDirPagesOnce(ctx context.Context, dirFID string) ([]FileItem, error) {
 	var all []FileItem
 	seenFIDs := make(map[string]struct{})
 	seenNames := make(map[string]int)
@@ -607,8 +689,11 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, 
 			}
 		}
 		if meta.Total != nil {
-			if *meta.Total < 0 || (total != nil && *total != *meta.Total) {
-				return nil, fmt.Errorf("quark directory %s changed during pagination", dirFID)
+			if *meta.Total < 0 {
+				return nil, fmt.Errorf("quark directory %s returned a negative entry count", dirFID)
+			}
+			if total != nil && *total != *meta.Total {
+				return nil, fmt.Errorf("%w: quark directory %s changed during pagination", errUnstableDirectory, dirFID)
 			}
 			total = meta.Total
 		}
@@ -618,7 +703,7 @@ func (c *Client) fetchDirPages(ctx context.Context, dirFID string) ([]FileItem, 
 				return nil, fmt.Errorf("quark directory %s page %d contains an invalid entry", dirFID, page)
 			}
 			if _, dupFID := seenFIDs[item.FID]; dupFID {
-				return nil, fmt.Errorf("quark directory %s page %d repeated an entry", dirFID, page)
+				return nil, fmt.Errorf("%w: quark directory %s page %d repeated an entry", errUnstableDirectory, dirFID, page)
 			}
 			seenFIDs[item.FID] = struct{}{}
 			item.FileName = html.UnescapeString(item.FileName)
@@ -662,47 +747,67 @@ func (c *Client) ResolvePath(ctx context.Context, remotePath string) (string, er
 	if norm == "" {
 		return c.rootFID, nil
 	}
+	if provider.FreshMetadataRequired(ctx) {
+		item, err := c.lookupPath(ctx, norm)
+		if !errors.Is(err, provider.ErrUnsupported) {
+			return item.FID, err
+		}
+	}
 	segments := strings.Split(norm, "/")
 	// Walk backwards to find the deepest cached ancestor.
+	// Even when FreshMetadataRequired is set, reuse cached parent directory FIDs
+	// and only force a fresh listing of the leaf's immediate parent directory
+	// (falling back to a full root walk if the cached parent is stale).
 	startIdx := 0
 	curFID := c.rootFID
 	if !provider.FreshMetadataRequired(ctx) {
 		if fid, ok := c.fidCache.Get(norm); ok {
 			return fid, nil
 		}
-		for i := len(segments) - 1; i >= 1; i-- {
-			prefix := strings.Join(segments[:i], "/")
-			if fid, ok := c.fidCache.Get(prefix); ok {
-				curFID = fid
-				startIdx = i
-				break
-			}
+	}
+	for i := len(segments) - 1; i >= 1; i-- {
+		prefix := strings.Join(segments[:i], "/")
+		if fid, ok := c.fidCache.Get(prefix); ok {
+			curFID = fid
+			startIdx = i
+			break
 		}
 	}
 
-	for i := startIdx; i < len(segments); i++ {
-		parentPrefix := strings.Join(segments[:i], "/")
-		targetName := segments[i]
+	resolveFrom := func(fromIdx int, fromFID string) (string, error) {
+		fid := fromFID
+		for i := fromIdx; i < len(segments); i++ {
+			parentPrefix := strings.Join(segments[:i], "/")
+			targetName := segments[i]
 
-		items, err := c.ListDir(ctx, curFID)
-		if err != nil {
-			return "", err
-		}
-
-		var foundFID string
-		for _, item := range items {
-			childPath := joinRelPath(parentPrefix, item.FileName)
-			c.fidCache.Put(childPath, item.FID)
-			if item.FileName == targetName && foundFID == "" {
-				foundFID = item.FID
+			items, err := c.ListDir(ctx, fid)
+			if err != nil {
+				return "", err
 			}
+
+			var foundFID string
+			for _, item := range items {
+				childPath := joinRelPath(parentPrefix, item.FileName)
+				c.fidCache.Put(childPath, item.FID)
+				if item.FileName == targetName && foundFID == "" {
+					foundFID = item.FID
+				}
+			}
+			if foundFID == "" {
+				return "", fmt.Errorf("%w: %s", provider.ErrNotFound, norm)
+			}
+			fid = foundFID
 		}
-		if foundFID == "" {
-			return "", fmt.Errorf("%w: %s", provider.ErrNotFound, norm)
-		}
-		curFID = foundFID
+		return fid, nil
 	}
-	return curFID, nil
+
+	fid, err := resolveFrom(startIdx, curFID)
+	if err != nil && startIdx > 0 && provider.FreshMetadataRequired(ctx) && errors.Is(err, provider.ErrNotFound) {
+		// Cached ancestor may have been moved/replaced externally; fall back to full root walk.
+		c.fidCache.DeletePrefix(strings.Join(segments[:startIdx], "/"))
+		return resolveFrom(0, c.rootFID)
+	}
+	return fid, err
 }
 
 // List implements provider.Backend by listing all entries under remotePath.
@@ -727,7 +832,16 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 }
 
 func (c *Client) statInDir(ctx context.Context, parentFID, parentPath, baseName string) (FileItem, error) {
-	if item, found, hit := c.dirCache.getChild(parentFID, baseName); hit && !provider.FreshMetadataRequired(ctx) {
+	if provider.FreshMetadataRequired(ctx) {
+		item, err := c.lookupPath(ctx, joinRelPath(parentPath, baseName))
+		if !errors.Is(err, provider.ErrUnsupported) {
+			if err == nil && item.PdirFID != parentFID {
+				return FileItem{}, fmt.Errorf("%w: parent changed for %q", provider.ErrRemoteChanged, baseName)
+			}
+			return item, err
+		}
+	}
+	if item, found, hit := c.dirCache.getChild(parentFID, baseName, provider.DirectorySnapshotEnabled(ctx)); hit && !provider.FreshMetadataRequired(ctx) {
 		if !found {
 			return FileItem{}, fmt.Errorf("%w: %s", provider.ErrNotFound, joinRelPath(parentPath, baseName))
 		}
@@ -758,6 +872,15 @@ func (c *Client) Stat(ctx context.Context, remotePath string) (provider.RemoteEn
 			RelPath:  "",
 			IsDir:    true,
 		}, nil
+	}
+	if provider.FreshMetadataRequired(ctx) {
+		item, err := c.lookupPath(ctx, norm)
+		if !errors.Is(err, provider.ErrUnsupported) {
+			if err != nil {
+				return provider.RemoteEntry{}, err
+			}
+			return itemToRemoteEntry(item, item.PdirFID, norm), nil
+		}
 	}
 	parentPath, baseName := splitParentBase(norm)
 	parentFID, err := c.ResolvePath(ctx, parentPath)
@@ -791,6 +914,7 @@ func (c *Client) MkdirFID(ctx context.Context, parentFID, name string) (string, 
 	}
 	env, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file", nil, payload)
 	if err != nil {
+		c.dirCache.invalidate(parentFID)
 		return "", err
 	}
 	var data struct {
@@ -801,10 +925,11 @@ func (c *Client) MkdirFID(ctx context.Context, parentFID, name string) (string, 
 			return "", fmt.Errorf("decode quark mkdir response: %w", err)
 		}
 	}
-	c.dirCache.invalidate(parentFID)
 	if data.FID == "" {
+		c.dirCache.invalidate(parentFID)
 		return "", errors.New("quark mkdir response missing fid")
 	}
+	c.dirCache.upsert(parentFID, FileItem{FID: data.FID, PdirFID: parentFID, FileName: name, Dir: true})
 	return data.FID, nil
 }
 
@@ -886,9 +1011,11 @@ func (c *Client) Rename(ctx context.Context, fid, newName string) error {
 		"file_name": newName,
 	}
 	if _, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/rename", nil, payload); err != nil {
+		c.dirCache.invalidateAll()
 		return err
 	}
-	c.dirCache.invalidateAll()
+	c.dirCache.rename(fid, newName)
+	c.fidCache.DeleteFID(fid)
 	return nil
 }
 
@@ -908,6 +1035,7 @@ func (c *Client) MoveFIDs(ctx context.Context, fids []string, toParentFID string
 	}
 	env, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/move", nil, payload)
 	if err != nil {
+		c.dirCache.invalidateAll()
 		return err
 	}
 	var data struct {
@@ -919,13 +1047,15 @@ func (c *Client) MoveFIDs(ctx context.Context, fids []string, toParentFID string
 	}
 	if data.TaskID != "" && !data.Finish {
 		if _, err := c.WaitTask(ctx, data.TaskID); err != nil {
+			c.dirCache.invalidateAll()
 			return err
 		}
 	}
 	for _, fid := range fids {
 		c.evictDownloadURL(fid)
+		c.fidCache.DeleteFID(fid)
 	}
-	c.dirCache.invalidateAll()
+	c.dirCache.move(fids, toParentFID)
 	return nil
 }
 
@@ -967,7 +1097,6 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	}
 
 	c.evictDownloadURL(srcFID)
-	c.dirCache.invalidateAll()
 	c.fidCache.DeletePrefix(srcNorm)
 	c.fidCache.DeletePrefix(dstNorm)
 	c.fidCache.Put(dstNorm, srcFID)
@@ -986,6 +1115,7 @@ func (c *Client) DeleteFIDs(ctx context.Context, fids []string) error {
 	}
 	env, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/delete", nil, payload)
 	if err != nil {
+		c.dirCache.invalidateAll()
 		return err
 	}
 	var data struct {
@@ -997,13 +1127,15 @@ func (c *Client) DeleteFIDs(ctx context.Context, fids []string) error {
 	}
 	if data.TaskID != "" && !data.Finish {
 		if _, err := c.WaitTask(ctx, data.TaskID); err != nil {
+			c.dirCache.invalidateAll()
 			return err
 		}
 	}
 	for _, fid := range fids {
 		c.evictDownloadURL(fid)
+		c.fidCache.DeleteFID(fid)
 	}
-	c.dirCache.invalidateAll()
+	c.dirCache.remove(fids)
 	return nil
 }
 
