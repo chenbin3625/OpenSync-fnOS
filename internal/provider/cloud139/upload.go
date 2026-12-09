@@ -166,14 +166,21 @@ func (c *Client) uploadFile(
 
 	// Attempt to restore a persisted multipart resume state if matching.
 	var (
-		resumed      bool
-		uploadName   string
-		fileID       string
-		uploadID     string
-		parallelMode = wantParallel
-		doneSet      = make(map[int]bool)
-		partURLs     = make(map[int]string)
+		published bool
+		doneSet   = make(map[int]bool)
+		partURLs  = make(map[int]string)
 	)
+	session := uploadResumeState{
+		ParentFileID:  parentID,
+		RequestedName: fileName,
+		UploadName:    fileName,
+		Size:          size,
+		ModTimeNs:     modTime.UnixNano(),
+		ContentHash:   contentHash,
+		PartSize:      partSize,
+		TotalParts:    len(parts),
+		Parallel:      wantParallel,
+	}
 	if resumePath != "" && size > 0 {
 		var saved uploadResumeState
 		if loadResumeJSON(resumePath, &saved) &&
@@ -187,175 +194,108 @@ func (c *Client) uploadFile(
 			saved.FileID != "" &&
 			saved.UploadID != "" &&
 			saved.UploadName != "" {
-			if saved.Parallel != wantParallel {
-				// Re-plan parts to match the persisted session mode (parallel vs sequential).
-				if _, replanned, rerr := planUploadParts(ctx, ra, size, partSize, saved.Parallel); rerr == nil {
-					parts = replanned
-					parallelMode = saved.Parallel
-				}
-			}
 			for _, pno := range saved.DoneParts {
 				if pno >= 1 && pno <= len(parts) {
 					doneSet[pno] = true
 				}
 			}
-			pending := pendingParts(parts, doneSet)
-			if len(pending) == 0 {
-				resumed = true
-				uploadName = saved.UploadName
-				fileID = saved.FileID
-				uploadID = saved.UploadID
+			resumeParts := parts
+			var resumeErr error
+			if len(doneSet) == len(parts) {
+				resumeErr = c.completeUpload(ctx, saved)
+				published = resumeErr == nil
 			} else {
-				batch := pending
-				if len(batch) > MaxPartsPerRequest {
-					batch = batch[:MaxPartsPerRequest]
-				}
-				if err := c.refreshUploadURLs(ctx, saved.FileID, saved.UploadID, batch, partURLs); err == nil {
-					resumed = true
-					uploadName = saved.UploadName
-					fileID = saved.FileID
-					uploadID = saved.UploadID
-				} else {
-					var apiErr *APIError
-					if errors.As(err, &apiErr) && apiErr.isUploadSessionExpired() {
-						removeResumeJSON(resumePath)
-						doneSet = make(map[int]bool)
-					} else {
+				if saved.Parallel != wantParallel {
+					_, resumeParts, err = planUploadParts(ctx, ra, size, partSize, saved.Parallel)
+					if err != nil {
 						return provider.RemoteEntry{}, err
 					}
 				}
+				pending := pendingParts(resumeParts, doneSet)
+				batch := pending[:min(len(pending), MaxPartsPerRequest)]
+				resumeErr = c.refreshUploadURLs(ctx, saved.FileID, saved.UploadID, batch, partURLs)
+			}
+			if resumeErr == nil {
+				session = saved
+				parts = resumeParts
+			} else {
+				var apiErr *APIError
+				if !errors.As(resumeErr, &apiErr) || !apiErr.isUploadSessionExpired() {
+					return provider.RemoteEntry{}, resumeErr
+				}
+				removeResumeJSON(resumePath)
+				clear(doneSet)
 			}
 		}
 	}
 
-	if !resumed {
+	if session.FileID == "" {
 		// Never delete an existing file before uploading! If a file with fileName already exists,
 		// upload to a staging name and atomically swap once the upload succeeds.
 		if existingFile != nil {
-			uploadName = ".opensync.tmp." + randomHex(6) + "." + fileName
-		} else {
-			uploadName = fileName
+			session.UploadName = ".opensync.tmp." + randomHex(6) + "." + fileName
 		}
 
-		created, usedParallel, err := c.createUploadSession(ctx, parentID, uploadName, contentHash, size, parts, parallelMode)
+		created, usedParallel, err := c.createUploadSession(ctx, parentID, session.UploadName, contentHash, size, parts, wantParallel)
 		if err != nil {
 			return provider.RemoteEntry{}, err
 		}
-		if usedParallel != parallelMode {
-			parallelMode = usedParallel
+		session.Parallel = usedParallel
+		if usedParallel != wantParallel {
 			// Strip midstate H registers for sequential /file/getUploadUrl calls.
 			for i := range parts {
 				parts[i].ParallelHashCtx = &parallelHashCtx{PartOffset: parts[i].offset}
 			}
 		}
 
-		fileID = created.FileID.String()
-		uploadID = strings.TrimSpace(created.UploadID)
+		session.FileID = created.FileID.String()
+		session.UploadID = strings.TrimSpace(created.UploadID)
 		if actual := strings.TrimSpace(created.FileName); actual != "" {
-			uploadName = actual
+			session.UploadName = actual
 		}
 
-		// Rapid/instant upload or identical file already exists.
-		if created.Exist || created.RapidUpload || created.InstantUpload || (len(created.PartInfos) == 0 && size > 0) {
-			removeResumeJSON(resumePath)
-			if reportProg != nil && size > 0 {
-				reportProg(size)
+		published = created.Exist || created.RapidUpload || created.InstantUpload
+		if !published && session.UploadID == "" && session.FileID != "" {
+			// Some instant and empty-file creates return only the published file ID.
+			published, err = c.uploadIsPublished(ctx, session)
+			if err != nil {
+				return provider.RemoteEntry{}, err
 			}
-			if uploadName != fileName {
-				if err := c.finalizeOverwriteSwap(ctx, parentID, fileName, uploadName, fileID, existingFile); err != nil {
-					return provider.RemoteEntry{}, err
-				}
-			}
-			return provider.RemoteEntry{
-				RemoteID: fileID,
-				ParentID: parentID,
-				Name:     fileName,
-				RelPath:  cleanRel,
-				IsDir:    false,
-				Size:     size,
-				ModTime:  modTime,
-				HashAlgo: provider.HashSHA256,
-				Hash:     contentHash,
-			}, nil
 		}
-
-		// Zero-byte file handling.
-		if size == 0 {
-			removeResumeJSON(resumePath)
-			if uploadID != "" {
-				if err := c.completeUpload(ctx, fileID, uploadID, contentHash); err != nil {
-					return provider.RemoteEntry{}, err
-				}
+		if !published {
+			if session.FileID == "" || session.UploadID == "" {
+				return provider.RemoteEntry{}, errors.New("cloud139: /file/create 未返回有效的 fileId 或 uploadId")
 			}
-			if uploadName != fileName {
-				if err := c.finalizeOverwriteSwap(ctx, parentID, fileName, uploadName, fileID, existingFile); err != nil {
-					return provider.RemoteEntry{}, err
-				}
+			mergePartURLs(partURLs, created.PartInfos)
+			if size > 0 {
+				saveResumeState(resumePath, session)
 			}
-			return provider.RemoteEntry{
-				RemoteID: fileID,
-				ParentID: parentID,
-				Name:     fileName,
-				RelPath:  cleanRel,
-				IsDir:    false,
-				Size:     0,
-				ModTime:  modTime,
-				HashAlgo: provider.HashSHA256,
-				Hash:     contentHash,
-			}, nil
 		}
-
-		if fileID == "" || uploadID == "" {
-			return provider.RemoteEntry{}, errors.New("cloud139: /file/create 未返回有效的 fileId 或 uploadId")
-		}
-
-		mergePartURLs(partURLs, created.PartInfos)
-		saveResumeState(resumePath, uploadResumeState{
-			ParentFileID:  parentID,
-			RequestedName: fileName,
-			UploadName:    uploadName,
-			Size:          size,
-			ModTimeNs:     modTime.UnixNano(),
-			ContentHash:   contentHash,
-			PartSize:      partSize,
-			TotalParts:    len(parts),
-			Parallel:      parallelMode,
-			FileID:        fileID,
-			UploadID:      uploadID,
-			DoneParts:     nil,
-		})
 	}
 
-	// Upload remaining parts (parallel or sequential) with automatic URL renewal & resume persistence.
-	if err := c.uploadPendingParts(ctx, ra, parts, doneSet, partURLs, fileID, uploadID, parallelMode, resumePath, uploadResumeState{
-		ParentFileID:  parentID,
-		RequestedName: fileName,
-		UploadName:    uploadName,
-		Size:          size,
-		ModTimeNs:     modTime.UnixNano(),
-		ContentHash:   contentHash,
-		PartSize:      partSize,
-		TotalParts:    len(parts),
-		Parallel:      parallelMode,
-		FileID:        fileID,
-		UploadID:      uploadID,
-	}, throttleBytes, reportProg); err != nil {
-		return provider.RemoteEntry{}, err
-	}
-
-	if err := c.completeUpload(ctx, fileID, uploadID, contentHash); err != nil {
-		return provider.RemoteEntry{}, err
-	}
-	removeResumeJSON(resumePath)
-
-	if uploadName != fileName {
-		if err := c.finalizeOverwriteSwap(ctx, parentID, fileName, uploadName, fileID, existingFile); err != nil {
+	if !published {
+		if size > 0 {
+			if err := c.uploadPendingParts(ctx, ra, parts, doneSet, partURLs, resumePath, session, throttleBytes, reportProg); err != nil {
+				return provider.RemoteEntry{}, err
+			}
+		}
+		if err := c.completeUpload(ctx, session); err != nil {
 			return provider.RemoteEntry{}, err
 		}
 	}
+	removeResumeJSON(resumePath)
+
+	if session.UploadName != fileName {
+		if err := c.finalizeOverwriteSwap(ctx, parentID, fileName, session.UploadName, session.FileID, existingFile); err != nil {
+			return provider.RemoteEntry{}, err
+		}
+	}
+	if reportProg != nil && size > 0 {
+		reportProg(size)
+	}
 
 	return provider.RemoteEntry{
-		RemoteID: fileID,
+		RemoteID: session.FileID,
 		ParentID: parentID,
 		Name:     fileName,
 		RelPath:  cleanRel,
@@ -470,8 +410,6 @@ func (c *Client) uploadPendingParts(
 	parts []uploadPartSpec,
 	doneSet map[int]bool,
 	partURLs map[int]string,
-	fileID, uploadID string,
-	parallel bool,
 	resumePath string,
 	resumeTemplate uploadResumeState,
 	throttleBytes func(context.Context, int) error,
@@ -506,13 +444,13 @@ func (c *Client) uploadPendingParts(
 			if len(missing) == 0 {
 				return nil
 			}
-			return c.refreshUploadURLs(ctx, fileID, uploadID, missing, partURLs)
+			return c.refreshUploadURLs(ctx, resumeTemplate.FileID, resumeTemplate.UploadID, missing, partURLs)
 		}
-		forceRefreshURL = func(part uploadPartSpec) (string, error) {
+		forceRefreshURL = func(uploadCtx context.Context, part uploadPartSpec) (string, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			delete(partURLs, part.PartNumber)
-			if err := c.refreshUploadURLs(ctx, fileID, uploadID, []uploadPartSpec{part}, partURLs); err != nil {
+			if err := c.refreshUploadURLs(uploadCtx, resumeTemplate.FileID, resumeTemplate.UploadID, []uploadPartSpec{part}, partURLs); err != nil {
 				return "", err
 			}
 			u := strings.TrimSpace(partURLs[part.PartNumber])
@@ -537,7 +475,7 @@ func (c *Client) uploadPendingParts(
 			mu.Unlock()
 			if u == "" {
 				var err error
-				u, err = forceRefreshURL(part)
+				u, err = forceRefreshURL(uploadCtx, part)
 				if err != nil {
 					return err
 				}
@@ -562,7 +500,7 @@ func (c *Client) uploadPendingParts(
 					uploadedBytes.Add(-partReported)
 					partReported = 0
 				}
-				freshURL, rErr := forceRefreshURL(part)
+				freshURL, rErr := forceRefreshURL(uploadCtx, part)
 				if rErr != nil {
 					return rErr
 				}
@@ -586,7 +524,7 @@ func (c *Client) uploadPendingParts(
 	)
 
 	workers := 1
-	if parallel && c.uploadConcurrency > 1 {
+	if resumeTemplate.Parallel && c.uploadConcurrency > 1 {
 		workers = min(c.uploadConcurrency, len(pending))
 	}
 
@@ -612,14 +550,12 @@ func (c *Client) uploadPendingParts(
 			errOnce  sync.Once
 			firstErr error
 		)
+	scheduleParts:
 		for _, part := range batch {
-			if batchCtx.Err() != nil {
-				break
-			}
 			select {
 			case sem <- struct{}{}:
 			case <-batchCtx.Done():
-				break
+				break scheduleParts
 			}
 			if batchCtx.Err() != nil {
 				<-sem
@@ -642,6 +578,9 @@ func (c *Client) uploadPendingParts(
 		cancelBatch()
 		if firstErr != nil {
 			return firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -767,7 +706,19 @@ func (c *Client) refreshUploadURLs(ctx context.Context, fileID, uploadID string,
 	return nil
 }
 
-func (c *Client) completeUpload(ctx context.Context, fileID, uploadID, contentHash string) error {
+func (c *Client) uploadIsPublished(ctx context.Context, session uploadResumeState) (bool, error) {
+	entry, err := c.statChildFresh(ctx, session.ParentFileID, session.UploadName)
+	if errors.Is(err, provider.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, mapError(err)
+	}
+	return !entry.IsDir && entry.FileID == session.FileID && entry.Size == session.Size &&
+		(session.Size == 0 || (entry.HashAlgo == provider.HashSHA256 && strings.EqualFold(entry.Hash, session.ContentHash))), nil
+}
+
+func (c *Client) completeUpload(ctx context.Context, session uploadResumeState) error {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -780,16 +731,27 @@ func (c *Client) completeUpload(ctx context.Context, fileID, uploadID, contentHa
 			}
 		}
 		err := c.personalPost(ctx, pathUploadComplete, map[string]any{
-			"contentHash":          contentHash,
+			"contentHash":          session.ContentHash,
 			"contentHashAlgorithm": "SHA256",
-			"fileId":               fileID,
-			"uploadId":             uploadID,
+			"fileId":               session.FileID,
+			"uploadId":             session.UploadID,
 		}, nil)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
 		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.isUploadSessionExpired() {
+			// A successful completion consumes the session even if its response was lost.
+			published, statErr := c.uploadIsPublished(ctx, session)
+			if statErr != nil {
+				return statErr
+			}
+			if published {
+				return nil
+			}
+			return err
+		}
 		if errors.As(err, &apiErr) && apiErr.HTTPStatus > 0 && apiErr.HTTPStatus < 500 {
 			return err
 		}

@@ -190,7 +190,7 @@ func (c *Client) Verify(ctx context.Context) (VerifyResult, error) {
 	if err != nil {
 		return VerifyResult{}, mapError(err)
 	}
-	if _, err := c.listDirByIDRaw(ctx, c.rootFolderID); err != nil {
+	if _, err := c.listDirPage(ctx, c.rootFolderID, "", 1); err != nil {
 		return VerifyResult{}, mapError(err)
 	}
 

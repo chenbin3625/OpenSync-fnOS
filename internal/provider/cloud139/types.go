@@ -177,17 +177,18 @@ func (e *APIError) isRateLimit() bool {
 }
 
 func (e *APIError) isUploadSessionExpired() bool {
-	if e == nil {
+	if e == nil || e.HTTPStatus >= 500 || e.isAuthError() || e.isRateLimit() {
 		return false
 	}
-	if e.HTTPStatus == http.StatusNotFound || e.HTTPStatus == http.StatusGone {
+	if e.isNotFound() || e.HTTPStatus == http.StatusGone || e.Code == "410" {
 		return true
 	}
 	lower := strings.ToLower(e.Message)
-	return strings.Contains(lower, "uploadid") && (strings.Contains(lower, "invalid") || strings.Contains(lower, "expired") || strings.Contains(lower, "not exist")) ||
-		strings.Contains(e.Message, "上传任务不存在") ||
-		strings.Contains(e.Message, "上传已过期") ||
-		strings.Contains(e.Message, "上传会话")
+	if strings.Contains(lower, "uploadid") || strings.Contains(lower, "upload session") {
+		return strings.Contains(lower, "invalid") || strings.Contains(lower, "expired")
+	}
+	return strings.Contains(lower, "上传已过期") || (strings.Contains(lower, "上传会话") &&
+		(strings.Contains(lower, "过期") || strings.Contains(lower, "无效") || strings.Contains(lower, "失效")))
 }
 
 // flexString decodes JSON string or number values cleanly into a string.

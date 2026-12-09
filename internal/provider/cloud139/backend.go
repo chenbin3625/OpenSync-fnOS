@@ -368,6 +368,22 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 
 // --- Low-level 139 Cloud directory & file operations ---
 
+func (c *Client) listDirPage(ctx context.Context, parentID, cursor string, pageSize int) (listData, error) {
+	payload := map[string]any{
+		"imageThumbnailStyleList": []string{"Small", "Large"},
+		"orderBy":                 "updated_at",
+		"orderDirection":          "DESC",
+		"pageInfo": map[string]any{
+			"pageCursor": cursor,
+			"pageSize":   pageSize,
+		},
+		"parentFileId": parentID,
+	}
+	var data listData
+	err := c.personalPost(ctx, pathFileList, payload, &data)
+	return data, err
+}
+
 func (c *Client) listDirByIDRaw(ctx context.Context, parentID string) ([]fileEntry, error) {
 	if strings.TrimSpace(parentID) == "" {
 		parentID = c.rootFolderID
@@ -381,19 +397,8 @@ func (c *Client) listDirByIDRaw(ctx context.Context, parentID string) ([]fileEnt
 	)
 
 	for page := 0; page < 20000; page++ {
-		payload := map[string]any{
-			"imageThumbnailStyleList": []string{"Small", "Large"},
-			"orderBy":                 "updated_at",
-			"orderDirection":          "DESC",
-			"pageInfo": map[string]any{
-				"pageCursor": cursor,
-				"pageSize":   DefaultListPageSize,
-			},
-			"parentFileId": parentID,
-		}
-
-		var data listData
-		if err := c.personalPost(ctx, pathFileList, payload, &data); err != nil {
+		data, err := c.listDirPage(ctx, parentID, cursor, DefaultListPageSize)
+		if err != nil {
 			return nil, err
 		}
 
@@ -496,82 +501,37 @@ func (c *Client) statEntry(ctx context.Context, relPath string) (fileEntry, erro
 
 	fresh := provider.FreshMetadataRequired(ctx)
 	parts := strings.Split(clean, "/")
-
-	resolve := func(freshAll bool) (fileEntry, error) {
-		curID := c.rootFolderID
-		curRel := ""
-		for i, seg := range parts {
-			isLeaf := i == len(parts)-1
-			forceFreshStep := freshAll || (fresh && isLeaf)
-			if !forceFreshStep {
-				if child, found, ok := c.cache.getChild(curID, seg); ok {
-					if !found {
-						return fileEntry{}, provider.ErrNotFound
-					}
-					if isLeaf {
-						return child, nil
-					}
-					if !child.IsDir {
-						return fileEntry{}, provider.ErrNotFound
-					}
-					curID = child.FileID
-					if curRel == "" {
-						curRel = seg
-					} else {
-						curRel += "/" + seg
-					}
-					continue
-				}
-			}
-
-			var (
-				entries []fileEntry
-				err     error
-			)
-			if forceFreshStep {
-				entries, err = c.listDirByIDRaw(ctx, curID)
-			} else {
-				stepCtx := ctx
-				if fresh {
-					stepCtx = provider.WithoutFreshMetadata(ctx)
-				}
-				entries, err = c.listDirByIDWithPath(stepCtx, curID, curRel)
-			}
+	curID, curRel := c.rootFolderID, ""
+	for i, seg := range parts {
+		var child fileEntry
+		var found, cached bool
+		if !fresh {
+			child, found, cached = c.cache.getChild(curID, seg)
+		}
+		if !cached {
+			entries, err := c.listDirByIDWithPath(ctx, curID, curRel)
 			if err != nil {
 				return fileEntry{}, err
 			}
-
-			var matched *fileEntry
-			for idx := range entries {
-				if entries[idx].Name == seg {
-					matched = &entries[idx]
+			for _, entry := range entries {
+				if entry.Name == seg {
+					child, found = entry, true
 					break
 				}
 			}
-			if matched == nil {
-				return fileEntry{}, provider.ErrNotFound
-			}
-			if isLeaf {
-				return *matched, nil
-			}
-			if !matched.IsDir {
-				return fileEntry{}, provider.ErrNotFound
-			}
-			curID = matched.FileID
-			if curRel == "" {
-				curRel = seg
-			} else {
-				curRel += "/" + seg
-			}
 		}
-		return fileEntry{}, provider.ErrNotFound
+		if !found {
+			return fileEntry{}, provider.ErrNotFound
+		}
+		if i == len(parts)-1 {
+			return child, nil
+		}
+		if !child.IsDir {
+			return fileEntry{}, provider.ErrNotFound
+		}
+		curID, curRel = child.FileID, path.Join(curRel, seg)
 	}
-
-	entry, err := resolve(false)
-	if err != nil && fresh && len(parts) > 1 && errors.Is(err, provider.ErrNotFound) {
-		return resolve(true)
-	}
-	return entry, err
+	return fileEntry{}, provider.ErrNotFound
 }
 
 func (c *Client) listDir(ctx context.Context, relPath string) ([]fileEntry, error) {

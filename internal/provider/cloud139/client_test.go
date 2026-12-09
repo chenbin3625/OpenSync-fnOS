@@ -305,10 +305,12 @@ type mockCloud139FS struct {
 
 	// Fault injection hooks
 	rejectParallelCreate bool
+	omitInitialPartURLs  bool
 	failPartURLOnce      map[int]bool
 	failRenameTarget     string
 	expireDownloadOnce   bool
 	downloadServedCount  int
+	listRequests         int
 	lastClientInfo       string
 	lastDeleteEndpoint   string
 	sawParallelCreate    bool
@@ -426,6 +428,7 @@ func (m *mockCloud139FS) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.Unmarshal(rawBody, &req)
 		m.mu.Lock()
+		m.listRequests++
 		children := m.childrenLocked(req.ParentFileID)
 		// Paginate 2 items per page when > 2 children to exercise cursor pagination.
 		start := 0
@@ -635,7 +638,7 @@ func (m *mockCloud139FS) handleCreate(w http.ResponseWriter, rawBody []byte) {
 	}
 	m.uploads[uploadID] = sess
 
-	if req.Size == 0 {
+	if req.Size == 0 || m.omitInitialPartURLs {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": true,
 			"code":    "0000",

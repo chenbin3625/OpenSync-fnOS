@@ -91,6 +91,7 @@ import FolderPickerModal from '../FolderPickerModal';
 import ProviderIcon from '../ProviderIcon';
 import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
 import CloudDriversAuthFields from './CloudDriversAuthFields';
+import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
 
 const { Text } = Typography;
 
@@ -461,7 +462,7 @@ function useQuarkQRSession({ active, getProxyUrl, onConfirmed }: UseQuarkQROptio
    Shared Driver Auth State & Validation (Reused by ReauthRemoteModal)
    ===================================================================== */
 
-export interface DriverAuthState {
+export interface DriverAuthState extends Cloud139AuthState {
   // WebDAV
   wdUrl: string;
   wdVendor: string;
@@ -509,15 +510,6 @@ export interface DriverAuthState {
   c189RootFolderId: string;
   c189RapidUpload: boolean;
   c189UploadConcurrency: number;
-  // Cloud139 (中国移动云盘 · 新个人云)
-  c139Tab: 'qr' | 'token';
-  c139Authorization: string;
-  c139HasAuthorization: boolean;
-  c139TokenExpiresAt: string;
-  c139RootFolderId: string;
-  c139ClientType: 'pc' | 'web';
-  c139RemoveWay: 'trash' | 'delete';
-  c139UploadConcurrency: number;
   // Pan115 (115 开放平台)
   p115Tab: 'qr' | 'token';
   p115ClientId: string;
@@ -1074,15 +1066,7 @@ export function validateAndBuildDriverConfig(params: {
     config.rapid_upload = state.c189RapidUpload ? 'true' : 'false';
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
   } else if (driver === 'cloud139') {
-    if (!isEdit && !state.c139Authorization.trim()) {
-      return { error: '请先扫码登录或填写移动云盘 Authorization 令牌' };
-    }
-    if (state.c139Authorization.trim()) config.authorization = state.c139Authorization.trim();
-    if (state.c139TokenExpiresAt.trim()) config.token_expires_at = state.c139TokenExpiresAt.trim();
-    if (state.c139RootFolderId.trim()) config.root_folder_id = state.c139RootFolderId.trim();
-    config.client_type = state.c139ClientType;
-    config.remove_way = state.c139RemoveWay;
-    config.upload_concurrency = String(Math.min(6, Math.max(1, Math.round(state.c139UploadConcurrency || 2))));
+    return buildCloud139Config(state, mode, existingConfig?.root_folder_id);
   } else if (driver === 'pan115') {
     if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
       return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
