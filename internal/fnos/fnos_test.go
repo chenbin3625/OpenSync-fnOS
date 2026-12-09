@@ -80,13 +80,17 @@ func startMockOpenAPIUnixServer(t *testing.T, handler http.HandlerFunc) string {
 
 func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 	var (
-		mu         sync.Mutex
-		statusCode = http.StatusOK
-		respBody   string
-		gotMethod  string
-		gotPath    string
-		gotAuth    string
-		gotReqPath string
+		mu          sync.Mutex
+		statusCode  = http.StatusOK
+		respBody    string
+		gotMethod   string
+		gotPath     string
+		gotAuth     string
+		gotReqName  string
+		gotReqID    string
+		gotAppName  string
+		gotReqPaths []string
+		gotReqLang  string
 	)
 	setResp := func(code int, body string) {
 		mu.Lock()
@@ -98,7 +102,13 @@ func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 	sockPath := startMockOpenAPIUnixServer(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var reqObj struct {
-			Path string `json:"path"`
+			Req     string `json:"req"`
+			ReqID   string `json:"reqId"`
+			AppName string `json:"appName"`
+			Data    struct {
+				Path     []string `json:"path"`
+				Language string   `json:"language"`
+			} `json:"data"`
 		}
 		_ = json.Unmarshal(raw, &reqObj)
 
@@ -106,7 +116,11 @@ func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
-		gotReqPath = reqObj.Path
+		gotReqName = reqObj.Req
+		gotReqID = reqObj.ReqID
+		gotAppName = reqObj.AppName
+		gotReqPaths = reqObj.Data.Path
+		gotReqLang = reqObj.Data.Language
 		code := statusCode
 		body := respBody
 		mu.Unlock()
@@ -116,6 +130,8 @@ func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 		_, _ = io.WriteString(w, body)
 	})
 
+	t.Setenv("TRIM_APPNAME", "opensync")
+	t.Setenv("TRIM_SYS_LANGUAGE", "zh-CN")
 	ctx := context.Background()
 
 	shapes := []struct {
@@ -123,11 +139,13 @@ func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 		body string
 		want string
 	}{
-		{name: "data.display_path", body: `{"data":{"display_path":"/我的文件/Photos/"}}`, want: "/我的文件/Photos"},
-		{name: "data.displayPath", body: `{"data":{"displayPath":"/我的文件/Docs"}}`, want: "/我的文件/Docs"},
-		{name: "data.path", body: `{"data":{"path":"/我的文件/Video"}}`, want: "/我的文件/Video"},
-		{name: "data.virtual_path", body: `{"data":{"virtual_path":"/共享空间/Music"}}`, want: "/共享空间/Music"},
-		{name: "data string", body: `{"data":"/我的文件/Backup"}`, want: "/我的文件/Backup"},
+		{name: "trimapp semanticPath", body: `{"reqId":"r0","code":0,"msg":"","data":[{"path":"/vol1/1000/Photos","semanticPath":"存储空间 1/chenbin 的文件/Photos"}]}`, want: "存储空间 1/chenbin 的文件/Photos"},
+		{name: "trimapp data array displayPath", body: `{"reqId":"r1","code":0,"msg":"","data":[{"path":"/vol1/1000/Photos","displayPath":"/我的文件/Photos"}]}`, want: "/我的文件/Photos"},
+		{name: "data.display_path", body: `{"code":0,"data":{"display_path":"/我的文件/Photos/"}}`, want: "/我的文件/Photos"},
+		{name: "data.displayPath", body: `{"code":0,"data":{"displayPath":"/我的文件/Docs"}}`, want: "/我的文件/Docs"},
+		{name: "data.path", body: `{"code":0,"data":{"path":"/我的文件/Video"}}`, want: "/我的文件/Video"},
+		{name: "data.virtual_path", body: `{"code":0,"data":{"virtual_path":"/共享空间/Music"}}`, want: "/共享空间/Music"},
+		{name: "data string", body: `{"code":0,"data":"/我的文件/Backup"}`, want: "/我的文件/Backup"},
 		{name: "top display_path", body: `{"display_path":"/我的文件/Top1"}`, want: "/我的文件/Top1"},
 		{name: "top displayPath", body: `{"displayPath":"/我的文件/Top2"}`, want: "/我的文件/Top2"},
 		{name: "top path", body: `{"path":"/我的文件/Top3"}`, want: "/我的文件/Top3"},
@@ -147,12 +165,18 @@ func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 				t.Fatalf("ConvertPath = %q, want %q", got, tc.want)
 			}
 			mu.Lock()
-			m, p, a, rp := gotMethod, gotPath, gotAuth, gotReqPath
+			m, p, a, rn, rid, an, rps, rl := gotMethod, gotPath, gotAuth, gotReqName, gotReqID, gotAppName, gotReqPaths, gotReqLang
 			mu.Unlock()
-			if m != http.MethodPost || p != "/trim.file.convertPath" || a != "Bearer test-token" || rp != "/vol1/1000/Photos" {
-				t.Fatalf("unexpected request: method=%q path=%q auth=%q reqPath=%q", m, p, a, rp)
+			if m != http.MethodPost || p != "/api/v1/trimapp" || a != "Bearer test-token" || rn != "trim.file.convertPath" || rid == "" || an != "opensync" || rl != "zh-CN" || len(rps) != 1 || rps[0] != "/vol1/1000/Photos" {
+				t.Fatalf("unexpected request: method=%q path=%q auth=%q req=%q reqId=%q appName=%q lang=%q reqPaths=%v", m, p, a, rn, rid, an, rl, rps)
 			}
 		})
+	}
+
+	// Non-zero business code envelope must fail even on HTTP 200.
+	setResp(http.StatusOK, `{"reqId":"r-err","code":200003,"msg":"Forbidden","data":null}`)
+	if _, err := ConvertPath(ctx, sockPath, "test-token", "/vol1/1000/Photos"); err == nil {
+		t.Fatalf("expected error on business code 200003")
 	}
 
 	// Non-2xx HTTP status must fail.
@@ -178,6 +202,106 @@ func TestConvertPathResponseShapesAndErrors(t *testing.T) {
 	}
 }
 
+func TestDynamicAuthorizedRootsLiveRefresh(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "folderA")
+	dirB := filepath.Join(base, "folderB")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	var (
+		mu       sync.Mutex
+		liveList = []string{dirA}
+		errCode  = 0
+	)
+	sockPath := startMockOpenAPIUnixServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/v1/trimapp" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"code":"not_found","message":"api not found"}`)
+			return
+		}
+		var req struct {
+			Req     string `json:"req"`
+			ReqID   string `json:"reqId"`
+			AppName string `json:"appName"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Req != "trim.file.getSharedAccessibleFolders" || req.AppName == "" || req.ReqID == "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"reqId": req.ReqID, "code": 200001, "msg": "Invalid Params", "data": nil})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer live-token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"reqId": req.ReqID, "code": 200004, "msg": "Unauthorized", "data": nil})
+			return
+		}
+		mu.Lock()
+		code := errCode
+		paths := append([]string(nil), liveList...)
+		mu.Unlock()
+		if code != 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"reqId": req.ReqID, "code": code, "msg": "Forbidden", "data": nil})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"reqId": req.ReqID,
+			"code":  0,
+			"msg":   "",
+			"data":  map[string]any{"paths": paths},
+		})
+	})
+
+	// Startup env is empty; Open API dynamically provides authorized folders without restarting.
+	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", "")
+	t.Setenv("TRIM_APPNAME", "opensync")
+	t.Setenv("TRIM_API_SOCKET", sockPath)
+	t.Setenv("TRIM_API_TOKEN", "live-token")
+
+	mgr := NewManager(false, nil)
+	ctx := context.Background()
+
+	if _, err := mgr.ValidatePath(dirA); err != nil {
+		t.Fatalf("expected dirA authorized dynamically, got %v", err)
+	}
+	if _, err := mgr.ValidatePath(dirB); !errors.Is(err, ErrPathNotAuthorized) {
+		t.Fatalf("expected dirB unauthorized initially, got %v", err)
+	}
+
+	// Simulate user adding dirB in fnOS App Center without restarting OpenSync.
+	mu.Lock()
+	liveList = []string{dirA, dirB}
+	mu.Unlock()
+
+	if _, err := mgr.ValidatePath(dirB); err != nil {
+		t.Fatalf("expected dirB authorized immediately without restart, got %v", err)
+	}
+
+	// Simulate user revoking dirA in fnOS App Center without restarting OpenSync.
+	mu.Lock()
+	liveList = []string{dirB}
+	mu.Unlock()
+
+	if _, err := mgr.ValidatePath(dirA); !errors.Is(err, ErrPathNotAuthorized) {
+		t.Fatalf("expected dirA revoked immediately without restart, got %v", err)
+	}
+	if roots := mgr.DynamicAuthorizedRoots(ctx); len(roots) != 1 || roots[0] != dirB {
+		t.Fatalf("expected live roots [%s], got %v", dirB, roots)
+	}
+
+	// Simulate Open API error -> falls back to static TRIM_DATA_ACCESSIBLE_PATHS.
+	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", dirA)
+	mu.Lock()
+	errCode = 200003
+	mu.Unlock()
+
+	if roots := mgr.DynamicAuthorizedRoots(ctx); len(roots) != 1 || roots[0] != dirA {
+		t.Fatalf("expected fallback to static root [%s] on Open API error, got %v", dirA, roots)
+	}
+}
+
 func TestManagerListFoldersDisplayPathAndCache(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "Media")
@@ -196,16 +320,26 @@ func TestManagerListFoldersDisplayPathAndCache(t *testing.T) {
 
 	sockPath := startMockOpenAPIUnixServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/trim.file.getSharedAccessibleFolders":
-			_, _ = io.WriteString(w, `{"data":[]}`)
-		case "/trim.file.convertPath":
-			raw, _ := io.ReadAll(r.Body)
-			var req struct {
-				Path string `json:"path"`
-			}
-			_ = json.Unmarshal(raw, &req)
-			if req.Path == failTarget {
+		if r.URL.Path != "/api/v1/trimapp" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Req  string `json:"req"`
+			Data struct {
+				Path []string `json:"path"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		switch req.Req {
+		case "trim.file.getSharedAccessibleFolders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"paths": []string{root}},
+			})
+		case "trim.file.convertPath":
+			if len(req.Data.Path) > 0 && req.Data.Path[0] == failTarget {
 				failedCalls.Add(1)
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = io.WriteString(w, `{"error":"unavailable"}`)
@@ -213,8 +347,9 @@ func TestManagerListFoldersDisplayPathAndCache(t *testing.T) {
 			}
 			convertCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]string{
-					"display_path": "/我的文件/媒体库",
+				"code": 0,
+				"data": []map[string]string{
+					{"path": root, "semanticPath": "/我的文件/媒体库"},
 				},
 			})
 		default:

@@ -4,6 +4,15 @@
 
 ---
 
+## [v0.12.1] - 2026-12-09
+
+### 修正（Fixed）
+
+- **对接飞牛 Open Gateway `/api/v1/trimapp` 协议，实现授权目录免重启实时生效**：更新 `internal/fnos/openapi.go` 请求格式为 `POST /api/v1/trimapp`（携带 `req`、`reqId`、`appName` 与 `Authorization: Bearer <TRIM_API_TOKEN>`），解析 `code != 0` 业务错误并在调用失败时平滑回退到静态 `TRIM_DATA_ACCESSIBLE_PATHS`。在飞牛应用中心新增或移除授权文件夹后，OpenSync 无需重启即可立即生效。
+- **补充 `trim.file.path` API Scope 并适配 `semanticPath`**：在 `fpk/config/resource` 中新增 `trim.file.path` 权限范围，更新 `ConvertPath` 为 `/api/v1/trimapp` 协议（`data.path` + `data.language`）并优先解析飞牛返回的 `semanticPath`（如 `存储空间 2/chenbin 的文件/docker`）。
+
+---
+
 ## [v0.12.0] - 2026-12-09
 
 ### 变更（Changed）

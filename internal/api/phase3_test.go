@@ -825,8 +825,16 @@ func TestPhase3OpenAPIUnixSocketDiscovery(t *testing.T) {
 		t.Fatalf("QuerySharedAccessibleFolders shape 1 failed: %v", err)
 	}
 	m, p, a, b := getCaptured()
-	if m != http.MethodPost || p != "/trim.file.getSharedAccessibleFolders" ||
-		a != "Bearer my-test-token" || b != "{}" {
+	var reqPayload struct {
+		Req     string `json:"req"`
+		ReqID   string `json:"reqId"`
+		AppName string `json:"appName"`
+	}
+	_ = json.Unmarshal([]byte(b), &reqPayload)
+	if m != http.MethodPost || p != "/api/v1/trimapp" ||
+		a != "Bearer my-test-token" ||
+		reqPayload.Req != "trim.file.getSharedAccessibleFolders" ||
+		reqPayload.ReqID == "" || reqPayload.AppName == "" {
 		t.Fatalf("unexpected Open API request: method=%q path=%q auth=%q body=%q", m, p, a, b)
 	}
 	if len(folders) != 2 || folders[0] != "/vol1/1000/Docs" || folders[1] != "/vol1/1000/Photos" {
@@ -857,7 +865,7 @@ func TestPhase3OpenAPIUnixSocketDiscovery(t *testing.T) {
 		t.Fatalf("unexpected parsed folders (shape 3): %v", folders)
 	}
 
-	// ResolveOpenAPISocket + DynamicAuthorizedRoots merge & deduplication
+	// ResolveOpenAPISocket + DynamicAuthorizedRoots live authority (and fallback on API error)
 	t.Setenv("TRIM_API_SOCKET", sockPath)
 	t.Setenv("TRIM_API_TOKEN", "merged-token")
 	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", "/vol3/ShareA:/vol1/StaticOnly")
@@ -866,15 +874,23 @@ func TestPhase3OpenAPIUnixSocketDiscovery(t *testing.T) {
 		t.Fatalf("ResolveOpenAPISocket got %q, want %q", resolved, sockPath)
 	}
 	mgr := fnos.NewManager(false, nil)
-	merged := mgr.DynamicAuthorizedRoots(ctx)
-	want := []string{"/vol1/StaticOnly", "/vol3/ShareA", "/vol3/ShareB"}
-	if len(merged) != len(want) {
-		t.Fatalf("DynamicAuthorizedRoots got %v, want %v", merged, want)
+	live := mgr.DynamicAuthorizedRoots(ctx)
+	want := []string{"/vol3/ShareA", "/vol3/ShareB"}
+	if len(live) != len(want) {
+		t.Fatalf("DynamicAuthorizedRoots got %v, want %v", live, want)
 	}
 	for i := range want {
-		if merged[i] != want[i] {
-			t.Fatalf("DynamicAuthorizedRoots[%d] got %q, want %q", i, merged[i], want[i])
+		if live[i] != want[i] {
+			t.Fatalf("DynamicAuthorizedRoots[%d] got %q, want %q", i, live[i], want[i])
 		}
+	}
+
+	// On Open API error, DynamicAuthorizedRoots must fall back to static TRIM_DATA_ACCESSIBLE_PATHS.
+	setResp(`{"reqId":"err-1","code":200003,"msg":"Forbidden","data":null}`)
+	fallback := mgr.DynamicAuthorizedRoots(ctx)
+	wantFallback := []string{"/vol1/StaticOnly", "/vol3/ShareA"}
+	if len(fallback) != len(wantFallback) || fallback[0] != wantFallback[0] || fallback[1] != wantFallback[1] {
+		t.Fatalf("DynamicAuthorizedRoots fallback got %v, want %v", fallback, wantFallback)
 	}
 
 	// Smoke-test StartMaintenanceLoop clean context cancellation

@@ -14,15 +14,129 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	defaultOpenAPISocketPath = "/var/run/trim_open_gateway_apiscope.socket"
+	openAPIDispatchPath      = "/api/v1/trimapp"
+	defaultOpenAPIAppName    = "opensync"
 	trashDirName             = ".opensync_trash"
 	trashStampLayout         = "20060102-150405"
 	maxOpenAPIResponseBytes  = 4 << 20
 )
+
+var openAPIReqSeq atomic.Uint64
+
+func resolveOpenAPIAppName() string {
+	if name := strings.TrimSpace(os.Getenv("TRIM_APPNAME")); name != "" {
+		return name
+	}
+	return defaultOpenAPIAppName
+}
+
+func nextOpenAPIReqID() string {
+	return fmt.Sprintf("opensync-%d-%d", time.Now().UnixNano(), openAPIReqSeq.Add(1))
+}
+
+func callTrimAppOpenAPI(ctx context.Context, socketPath, token, reqName string, params map[string]any) ([]byte, error) {
+	socketPath = strings.TrimSpace(socketPath)
+	if socketPath == "" {
+		return nil, errors.New("open api socket path is empty")
+	}
+	reqName = strings.TrimSpace(reqName)
+	if reqName == "" {
+		return nil, errors.New("open api req name is empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	reqBody := make(map[string]any, len(params)+3)
+	for k, v := range params {
+		reqBody[k] = v
+	}
+	reqBody["req"] = reqName
+	reqBody["reqId"] = nextOpenAPIReqID()
+	reqBody["appName"] = resolveOpenAPIAppName()
+
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("encode open api %s request: %w", reqName, err)
+	}
+
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(dctx, "unix", socketPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost"+openAPIDispatchPath, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build open api %s request: %w", reqName, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(token); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call open api %s: %w", reqName, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read open api %s response: %w", reqName, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 256 {
+			msg = msg[:256]
+		}
+		return nil, fmt.Errorf("open api %s HTTP %d: %s", reqName, resp.StatusCode, msg)
+	}
+
+	if err := checkTrimAppErrorEnvelope(reqName, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func checkTrimAppErrorEnvelope(reqName string, body []byte) error {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return nil
+	}
+	var env struct {
+		Code    *int   `json:"code"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil
+	}
+	if env.Code != nil && *env.Code != 0 {
+		msg := strings.TrimSpace(env.Msg)
+		if msg == "" {
+			msg = strings.TrimSpace(env.Message)
+		}
+		if msg == "" {
+			msg = "unknown error"
+		}
+		return fmt.Errorf("open api %s error %d: %s", reqName, *env.Code, msg)
+	}
+	return nil
+}
 
 // ResolveOpenAPISocket inspects known fnOS Open API socket environment variables and
 // the default gateway socket path, returning the first existing socket path or "".
@@ -44,120 +158,38 @@ func ResolveOpenAPISocket() string {
 }
 
 // QuerySharedAccessibleFolders calls fnOS Open API trim.file.getSharedAccessibleFolders
-// over a Unix domain socket and parses common response shapes into clean, deduplicated absolute paths.
+// via POST /api/v1/trimapp over the Unix domain socket and parses the response into
+// clean, deduplicated absolute paths.
 func QuerySharedAccessibleFolders(ctx context.Context, socketPath, token string) ([]string, error) {
-	socketPath = strings.TrimSpace(socketPath)
-	if socketPath == "" {
-		return nil, errors.New("open api socket path is empty")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(dctx, "unix", socketPath)
-		},
-	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   5 * time.Second,
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/trim.file.getSharedAccessibleFolders", strings.NewReader("{}"))
+	body, err := callTrimAppOpenAPI(ctx, socketPath, token, "trim.file.getSharedAccessibleFolders", nil)
 	if err != nil {
-		return nil, fmt.Errorf("build open api request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(token); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("call open api getSharedAccessibleFolders: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIResponseBytes))
-	if err != nil {
-		return nil, fmt.Errorf("read open api response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 256 {
-			msg = msg[:256]
-		}
-		return nil, fmt.Errorf("open api HTTP %d: %s", resp.StatusCode, msg)
-	}
-
 	return parseSharedFoldersResponse(body)
 }
 
-// ConvertPath calls fnOS Open API trim.file.convertPath over a Unix domain socket
-// to map a real filesystem path (e.g. /vol1/1000/Photos) to a user-facing fnOS
-// display path (e.g. /我的文件/Photos).
+// ConvertPath calls fnOS Open API trim.file.convertPath via POST /api/v1/trimapp over
+// the Unix domain socket to map a real filesystem path (e.g. /vol2/1000/docker) to a
+// user-facing fnOS semantic display path (e.g. 存储空间 2/chenbin 的文件/docker).
 func ConvertPath(ctx context.Context, socketPath, token, realPath string) (string, error) {
-	socketPath = strings.TrimSpace(socketPath)
-	if socketPath == "" {
-		return "", errors.New("open api socket path is empty")
-	}
 	realPath = strings.TrimSpace(realPath)
 	if realPath == "" {
 		return "", errors.New("real path is empty")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	lang := strings.TrimSpace(os.Getenv("TRIM_SYS_LANGUAGE"))
+	if lang == "" {
+		lang = "zh-CN"
 	}
-
-	payload, err := json.Marshal(map[string]string{"path": realPath})
-	if err != nil {
-		return "", fmt.Errorf("encode convertPath request: %w", err)
-	}
-
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(dctx, "unix", socketPath)
+	params := map[string]any{
+		"data": map[string]any{
+			"path":     []string{realPath},
+			"language": lang,
 		},
 	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   5 * time.Second,
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/trim.file.convertPath", bytes.NewReader(payload))
+	body, err := callTrimAppOpenAPI(ctx, socketPath, token, "trim.file.convertPath", params)
 	if err != nil {
-		return "", fmt.Errorf("build open api convertPath request: %w", err)
+		return "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(token); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("call open api convertPath: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIResponseBytes))
-	if err != nil {
-		return "", fmt.Errorf("read open api convertPath response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 256 {
-			msg = msg[:256]
-		}
-		return "", fmt.Errorf("open api convertPath HTTP %d: %s", resp.StatusCode, msg)
-	}
-
 	return parseConvertPathResponse(body)
 }
 
@@ -183,13 +215,19 @@ func extractConvertedPath(v any) string {
 	switch node := v.(type) {
 	case string:
 		return strings.TrimSpace(node)
+	case []any:
+		for _, item := range node {
+			if p := extractConvertedPath(item); p != "" {
+				return p
+			}
+		}
 	case map[string]any:
 		if dataVal, ok := node["data"]; ok && dataVal != nil {
 			if p := extractConvertedPath(dataVal); p != "" {
 				return p
 			}
 		}
-		for _, key := range []string{"display_path", "displayPath", "virtual_path", "virtualPath", "path", "result"} {
+		for _, key := range []string{"semanticPath", "semantic_path", "display_path", "displayPath", "virtual_path", "virtualPath", "paths", "items", "list", "path", "result"} {
 			if raw, ok := node[key]; ok && raw != nil {
 				if p := extractConvertedPath(raw); p != "" {
 					return p
@@ -282,11 +320,12 @@ func normalizeAbsPaths(paths []string) []string {
 	return out
 }
 
-// DynamicAuthorizedRoots merges static AuthorizedRoots with live shared folders discovered
-// via fnOS Open API (when the gateway Unix socket exists), deduplicated and sorted.
+// DynamicAuthorizedRoots returns live shared folders discovered via fnOS Open API
+// (/api/v1/trimapp -> trim.file.getSharedAccessibleFolders) so folders added or
+// removed in fnOS App Center take effect immediately without restarting OpenSync.
+// When the Open API gateway socket is unavailable or returns an error, it falls back
+// to static AuthorizedRoots (TRIM_DATA_ACCESSIBLE_PATHS / --dev folders).
 func (m *Manager) DynamicAuthorizedRoots(ctx context.Context) []string {
-	combined := append([]string(nil), m.AuthorizedRoots()...)
-
 	if sock := ResolveOpenAPISocket(); sock != "" {
 		baseCtx := ctx
 		if baseCtx == nil {
@@ -296,12 +335,15 @@ func (m *Manager) DynamicAuthorizedRoots(ctx context.Context) []string {
 		token := firstNonEmpty(os.Getenv("TRIM_API_TOKEN"), os.Getenv("FNNAS_API_TOKEN"))
 		dynamic, err := QuerySharedAccessibleFolders(qctx, sock, token)
 		cancel()
-		if err == nil && len(dynamic) > 0 {
-			combined = append(combined, dynamic...)
+		if err == nil {
+			if m.devMode && len(dynamic) == 0 {
+				return m.AuthorizedRoots()
+			}
+			return normalizeAbsPaths(dynamic)
 		}
 	}
 
-	return normalizeAbsPaths(combined)
+	return normalizeAbsPaths(m.AuthorizedRoots())
 }
 
 // CleanupTrashDirs inspects <root>/.opensync_trash/ subdirectories for each task root
