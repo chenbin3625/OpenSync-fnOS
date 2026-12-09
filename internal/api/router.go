@@ -42,11 +42,16 @@ type Server struct {
 	updateChecker *UpdateChecker
 
 	// Optional test hooks for injecting mock upstream URLs without exposing SSRF parameters.
-	quarkVerifyConfigHook   func(*quark.Config)
-	quarkQRStartFn          func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
-	pan123VerifyOptionsHook func(*pan123.Options)
-	sftpHostKeyFn           func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
-	s3VerifyOptionsHook     func(*s3.Options)
+	quarkVerifyConfigHook        func(*quark.Config)
+	quarkQRStartFn               func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
+	pan123VerifyOptionsHook      func(*pan123.Options)
+	cloud189VerifyOptionsHook    func(*provider.Cloud189Options)
+	pan115VerifyOptionsHook      func(*provider.Pan115Options)
+	pan115PassportBaseURL        string
+	aliyundriveVerifyOptionsHook func(*provider.AliyunDriveOptions)
+	baidupanVerifyOptionsHook    func(*provider.BaiduPanOptions)
+	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
+	s3VerifyOptionsHook          func(*s3.Options)
 	updateAPIBaseURL        string
 	updateVersionOverride   string
 	updateArchOverride      string
@@ -133,6 +138,13 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/v1/remotes/quark/qr/{sid}", s.handleQuarkQRPoll)
 	protected.HandleFunc("DELETE /api/v1/remotes/quark/qr/{sid}", s.handleQuarkQRCancel)
 	protected.HandleFunc("POST /api/v1/remotes/pan123/verify", s.handlePan123Verify)
+	protected.HandleFunc("POST /api/v1/remotes/cloud189/verify", s.handleCloud189Verify)
+	protected.HandleFunc("POST /api/v1/remotes/pan115/verify", s.handlePan115Verify)
+	protected.HandleFunc("POST /api/v1/remotes/pan115/qr/start", s.handlePan115QRStart)
+	protected.HandleFunc("GET /api/v1/remotes/pan115/qr/{sid}", s.handlePan115QRPoll)
+	protected.HandleFunc("DELETE /api/v1/remotes/pan115/qr/{sid}", s.handlePan115QRCancel)
+	protected.HandleFunc("POST /api/v1/remotes/aliyundrive/verify", s.handleAliyunDriveVerify)
+	protected.HandleFunc("POST /api/v1/remotes/baidupan/verify", s.handleBaiduPanVerify)
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
 
@@ -193,7 +205,11 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"gateway":           ExtractGatewayIdentity(r),
 		"fnos":              s.fnosMgr.Snapshot(),
 		"db":                dbStats,
-		"supported_drivers": []string{"webdav", "quark", "uc", "pan123", "onedrive", "gdrive", "sftp", "smb", "s3"},
+		"supported_drivers": []string{
+			"webdav", "quark", "uc", "pan123",
+			"cloud189", "pan115", "aliyundrive", "baidupan",
+			"onedrive", "gdrive", "sftp", "smb", "s3",
+		},
 	})
 }
 
@@ -356,6 +372,27 @@ func remoteTargetSummary(rem store.Remote) string {
 			return redactURLCredentials(openAPI)
 		}
 		return "123 云盘 (Open API)"
+	case string(provider.DriverCloud189):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["type"]), "family") {
+			return "天翼云盘 (家庭云)"
+		}
+		return "天翼云盘 (个人云)"
+	case string(provider.DriverPan115):
+		return "115 网盘 (开放平台)"
+	case string(provider.DriverAliyunDrive):
+		switch strings.ToLower(strings.TrimSpace(rem.Config["drive_type"])) {
+		case "backup":
+			return "阿里云盘 (备份盘)"
+		case "default":
+			return "阿里云盘 (默认盘)"
+		default:
+			return "阿里云盘 (资源库)"
+		}
+	case string(provider.DriverBaiduPan):
+		if rp := strings.TrimSpace(rem.Config["root_path"]); rp != "" && rp != "/" {
+			return fmt.Sprintf("百度网盘 (%s)", rp)
+		}
+		return "百度网盘 (开放平台)"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -569,7 +606,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		req.Config = map[string]string{}
 	}
 	switch req.Driver {
-	case "webdav", "quark", "uc", "pan123", "onedrive", "gdrive":
+	case "webdav", "quark", "uc", "pan123", "cloud189", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")
@@ -596,6 +633,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Driver == "pan123" && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 3.0
+	}
+	if (req.Driver == "cloud189" || req.Driver == "aliyundrive" || req.Driver == "baidupan") && req.RateLimitQPS <= 0 {
+		req.RateLimitQPS = 3.0
+	}
+	if req.Driver == "pan115" && req.RateLimitQPS <= 0 {
+		req.RateLimitQPS = 1.5
 	}
 	req.ID = ulid.Make().String()
 	if err := s.store.CreateRemote(r.Context(), s.cipher, req); err != nil {

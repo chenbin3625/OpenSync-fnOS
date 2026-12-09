@@ -5,6 +5,7 @@ import {
   Col,
   Input,
   InputNumber,
+  Popover,
   Radio,
   RadioGroup,
   Row,
@@ -13,16 +14,19 @@ import {
   Tag,
   Typography,
 } from '@douyinfe/semi-ui';
-import { IconKey, IconLock } from '@douyinfe/semi-icons';
+import { IconCopy, IconKey, IconLock } from '@douyinfe/semi-icons';
 import { api, type RemoteItem, type RemoteTestResult } from '../../lib/api';
+import { copyText } from '../../lib/clipboard';
 import {
   formatDriverStatusText,
   formatSpeedLimitHint,
   getRemoteAccountSummary,
 } from '../../lib/cloudsync';
-import { DRIVER_META, formatBytes } from '../../lib/format';
+import { DRIVER_META, formatBytes, getQpsHintForDriver } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { describeRemoteError } from '../../lib/remoteError';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
+import { useViewport } from '../../lib/useViewport';
 import ProviderIcon from '../ProviderIcon';
 import { StatusBadge, type StatusTone } from '../SemiFeedback';
 
@@ -33,6 +37,7 @@ export interface ConnectionSettingsTabProps {
   onSaved: () => void;
   onOpenReauth: (remote: RemoteItem) => void;
   onOpenCryptGuide: (remote: RemoteItem) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type ProxyMode = 'global' | 'direct' | 'custom';
@@ -75,7 +80,9 @@ export default function ConnectionSettingsTab({
   onSaved,
   onOpenReauth,
   onOpenCryptGuide,
+  onDirtyChange,
 }: ConnectionSettingsTabProps) {
+  const { isMobile, isWide } = useViewport();
   const initialDraft = useMemo(() => buildDraftFromRemote(remote), [remote]);
   const [draft, setDraft] = useState<SettingsDraft>(initialDraft);
   const [saving, setSaving] = useState<boolean>(false);
@@ -99,8 +106,23 @@ export default function ConnectionSettingsTab({
     );
   }, [draft, initialDraft]);
 
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
   const driverMeta = DRIVER_META[remote.driver];
   const accountSummary = useMemo(() => getRemoteAccountSummary(remote), [remote]);
+  const remoteErrorInfo = useMemo(
+    () =>
+      remote.last_error
+        ? describeRemoteError(remote.last_error, remote.status)
+        : null,
+    [remote.last_error, remote.status],
+  );
   const statusTone: StatusTone =
     remote.status === 'ready'
       ? 'normal'
@@ -161,15 +183,16 @@ export default function ConnectionSettingsTab({
     }
   };
 
-  const qpsHint = useMemo(() => {
-    if (remote.driver === 'quark' || remote.driver === 'uc') {
-      return '夸克 / UC 网盘建议保持 2.0 QPS，过高易触发限频';
+  const handleCopyError = async () => {
+    const copied = await copyText(remote.last_error);
+    if (copied) {
+      notify.success('原始错误已复制');
+    } else {
+      notify.error('复制失败，请手动选择错误详情');
     }
-    if (remote.driver === 'pan123') {
-      return '123 云盘建议保持 2.0 ~ 5.0 QPS，默认 3.0';
-    }
-    return '0 表示使用默认速率（不额外限制 API 请求频率）';
-  }, [remote.driver]);
+  };
+
+  const qpsHint = getQpsHintForDriver(remote.driver);
 
   const filenameEncLabel = useMemo(() => {
     const mode = remote.crypt_config?.filename_encryption || 'standard';
@@ -179,15 +202,19 @@ export default function ConnectionSettingsTab({
     return mode;
   }, [remote.crypt_config]);
 
+  const cardHeaderStyle = { padding: isMobile ? '10px 12px' : isWide ? '13px 18px' : '11px 16px' };
+  const cardBodyPadding = isMobile ? '12px 12px' : isWide ? '16px 18px' : '14px 16px';
+
   return (
     <Spin spinning={saving} tip="正在保存连接设置…">
       <div className="cs-stack">
-        {/* 1. Basic Settings */}
-        <Card
-          title="基本设置"
-          headerStyle={{ padding: '11px 16px' }}
-          bodyStyle={{ padding: '14px 16px' }}
-        >
+        <div className="cs-settings-grid">
+          {/* 1. Basic Settings */}
+          <Card
+            title="基本设置"
+            headerStyle={cardHeaderStyle}
+            bodyStyle={{ padding: cardBodyPadding }}
+          >
           <Row gutter={[16, 12]}>
             <Col xs={24} sm={12}>
               <div className="cs-field">
@@ -227,12 +254,12 @@ export default function ConnectionSettingsTab({
           </Row>
         </Card>
 
-        {/* 2. Account & Credentials */}
-        <Card
-          title="账号与凭据"
-          headerStyle={{ padding: '11px 16px' }}
-          bodyStyle={{ padding: '14px 16px' }}
-        >
+          {/* 2. Account & Credentials */}
+          <Card
+            title="账号与凭据"
+            headerStyle={cardHeaderStyle}
+            bodyStyle={{ padding: cardBodyPadding }}
+          >
           <div
             style={{
               display: 'flex',
@@ -265,9 +292,74 @@ export default function ConnectionSettingsTab({
                     {accountSummary}
                   </Text>
                   {remote.last_error ? (
-                    <Text size="small" type="danger">
-                      {remote.last_error}
-                    </Text>
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'flex-start',
+                        gap: 2,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Text size="small" type="danger" strong>
+                        {remoteErrorInfo?.summary}
+                      </Text>
+                      <Text size="small" type="tertiary">
+                        {remoteErrorInfo?.hint}
+                      </Text>
+                      <Popover
+                        trigger="click"
+                        position="bottomLeft"
+                        content={
+                          <div
+                            style={{
+                              maxWidth: 'min(520px, calc(100vw - 48px))',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 10,
+                            }}
+                          >
+                            <Text strong size="small">
+                              原始错误
+                            </Text>
+                            <div
+                              style={{
+                                maxHeight: 220,
+                                overflowY: 'auto',
+                                whiteSpace: 'pre-wrap',
+                                wordBreak: 'break-word',
+                                fontFamily:
+                                  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                fontSize: 12,
+                                lineHeight: 1.6,
+                              }}
+                            >
+                              {remote.last_error}
+                            </div>
+                            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                              <Button
+                                size="small"
+                                theme="light"
+                                type="tertiary"
+                                icon={<IconCopy />}
+                                onClick={() => void handleCopyError()}
+                              >
+                                复制
+                              </Button>
+                            </div>
+                          </div>
+                        }
+                      >
+                        <Button
+                          size="small"
+                          theme="borderless"
+                          type="tertiary"
+                          style={{ paddingInline: 0 }}
+                        >
+                          查看技术详情
+                        </Button>
+                      </Popover>
+                    </div>
                   ) : (
                     <Text size="small" type="tertiary">
                       凭据已使用本地 AES-256-GCM 加密持久化保存
@@ -294,18 +386,18 @@ export default function ConnectionSettingsTab({
                 icon={<IconKey />}
                 onClick={() => onOpenReauth(remote)}
               >
-                更新凭据 / 重新认证
+                编辑连接与凭据
               </Button>
             </Space>
           </div>
         </Card>
 
-        {/* 3. Traffic Control & Network */}
-        <Card
-          title="流量控制与网络"
-          headerStyle={{ padding: '11px 16px' }}
-          bodyStyle={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 14 }}
-        >
+          {/* 3. Traffic Control & Network */}
+          <Card
+            title="流量控制与网络"
+            headerStyle={cardHeaderStyle}
+            bodyStyle={{ padding: cardBodyPadding, display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
           <Row gutter={[16, 12]}>
             <Col xs={24} sm={12}>
               <div className="cs-field">
@@ -396,12 +488,12 @@ export default function ConnectionSettingsTab({
           </Row>
         </Card>
 
-        {/* 4. Data Encryption (rclone crypt) */}
-        <Card
-          title="数据加密（rclone crypt）"
-          headerStyle={{ padding: '11px 16px' }}
-          bodyStyle={{ padding: '14px 16px' }}
-        >
+          {/* 4. Data Encryption (rclone crypt) */}
+          <Card
+            title="数据加密（rclone crypt）"
+            headerStyle={cardHeaderStyle}
+            bodyStyle={{ padding: cardBodyPadding }}
+          >
           <div
             style={{
               display: 'flex',
@@ -452,11 +544,12 @@ export default function ConnectionSettingsTab({
             )}
           </div>
         </Card>
+        </div>
 
         {/* Footer Action Bar */}
         <Card
           bodyStyle={{
-            padding: '10px 16px',
+            padding: isMobile ? '10px 12px' : isWide ? '12px 18px' : '10px 16px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',

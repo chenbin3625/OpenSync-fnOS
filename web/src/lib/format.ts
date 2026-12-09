@@ -5,6 +5,10 @@ export type DriverKey =
   | 'quark'
   | 'uc'
   | 'pan123'
+  | 'cloud189'
+  | 'pan115'
+  | 'aliyundrive'
+  | 'baidupan'
   | 'onedrive'
   | 'gdrive'
   | 'sftp'
@@ -39,6 +43,30 @@ export const DRIVER_META: Record<
     shortLabel: '123云盘',
     color: 'indigo',
     subtitle: '开放平台 / 个人 Web',
+  },
+  cloud189: {
+    label: '天翼云盘',
+    shortLabel: '天翼',
+    color: 'blue',
+    subtitle: '个人云 / 家庭云 · PC 协议',
+  },
+  pan115: {
+    label: '115 网盘',
+    shortLabel: '115',
+    color: 'light-blue',
+    subtitle: '开放平台 · 扫码 / Token',
+  },
+  aliyundrive: {
+    label: '阿里云盘',
+    shortLabel: '阿里云盘',
+    color: 'violet',
+    subtitle: '开放平台 OpenAPI',
+  },
+  baidupan: {
+    label: '百度网盘',
+    shortLabel: '百度网盘',
+    color: 'cyan',
+    subtitle: '开放平台 xpan API',
   },
   onedrive: {
     label: 'OneDrive',
@@ -235,4 +263,18 @@ export function formatTimestamp(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
     d.getMinutes(),
   )}:${pad(d.getSeconds())}`;
+}
+
+export function getQpsHintForDriver(drv: DriverKey): string {
+  if (drv === 'quark') return '夸克默认 2.0 QPS，过高易触发风控';
+  if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
+  if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'cloud189') return '天翼云盘默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'pan115') return '115 开放平台限频严格，默认 1.5 QPS，建议保持 1~2 QPS';
+  if (drv === 'aliyundrive') return '阿里云盘 OpenAPI 默认 3.0 QPS，建议保持 2~4 QPS';
+  if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
+  if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
+  if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
+  return '0 表示使用默认速率（不额外限制 API 请求频率）';
 }

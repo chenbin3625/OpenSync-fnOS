@@ -7,6 +7,10 @@ export const DRIVER_ORDER: DriverKey[] = [
   'quark',
   'uc',
   'pan123',
+  'cloud189',
+  'pan115',
+  'aliyundrive',
+  'baidupan',
   'webdav',
   's3',
   'sftp',
@@ -19,6 +23,10 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   quark: 'cloud',
   uc: 'cloud',
   pan123: 'cloud',
+  cloud189: 'cloud',
+  pan115: 'cloud',
+  aliyundrive: 'cloud',
+  baidupan: 'cloud',
   webdav: 'protocol',
   s3: 'protocol',
   sftp: 'protocol',
@@ -246,6 +254,29 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       return cfg.root_folder_id ? `根目录 ID: ${cfg.root_folder_id}` : 'UC 个人网盘';
     case 'pan123':
       return cfg.protocol === 'web' ? '个人 Web 协议' : '开放平台 API';
+    case 'cloud189':
+      return cfg.type === 'family'
+        ? `家庭云${cfg.family_id ? ` (${cfg.family_id})` : ''}`
+        : cfg.username
+          ? `个人云 (${cfg.username})`
+          : '天翼个人云';
+    case 'pan115':
+      return cfg.root_folder_id && cfg.root_folder_id !== '0'
+        ? `115 开放平台 · 目录 ${cfg.root_folder_id}`
+        : '115 开放平台';
+    case 'aliyundrive': {
+      const space =
+        cfg.drive_type === 'backup'
+          ? '备份盘'
+          : cfg.drive_type === 'default'
+            ? '默认盘'
+            : '资源库';
+      return `阿里云盘 (${space})`;
+    }
+    case 'baidupan':
+      return cfg.root_path && cfg.root_path !== '/'
+        ? `百度网盘 (${cfg.root_path})`
+        : '百度网盘 (开放平台)';
     case 'sftp': {
       const host = (cfg.host || '').trim();
       const port = (cfg.port || '22').trim();

@@ -10,12 +10,12 @@ import {
   Input,
   InputGroup,
   InputNumber,
-  Modal,
   Progress,
   Radio,
   RadioGroup,
   Row,
   Select,
+  SideSheet,
   Slider,
   Space,
   Spin,
@@ -223,6 +223,7 @@ export default function TaskEditModal({
   const [subdirTree, setSubdirTree] = useState<SubdirNode[]>([]);
   const [treeLoading, setTreeLoading] = useState<boolean>(false);
   const [treeError, setTreeError] = useState<string>('');
+  const [expandedTreeKeys, setExpandedTreeKeys] = useState<string[]>([]);
   const treeRequestSeq = useRef(0);
 
   // Tab 2: File filters
@@ -249,6 +250,7 @@ export default function TaskEditModal({
     setActiveTab('folder');
     setCreateStep(0);
     setPickerMode(null);
+    setExpandedTreeKeys([]);
 
     if (task) {
       setLocalPath(task.local_path);
@@ -301,6 +303,45 @@ export default function TaskEditModal({
     }
   }, [visible, task]);
 
+  const autoExpandRootSubdirs = useCallback(
+    async (nodes: SubdirNode[], basePath: string, requestSeq: number) => {
+      const roots = nodes.filter((node) => node.depth === 0);
+      if (roots.length === 0) return;
+      const results = await Promise.all(
+        roots.map(async (node) => {
+          try {
+            const res = await api.listFolders(node.fullPath);
+            const children: SubdirNode[] = (res.entries ?? []).map((entry) => ({
+              relPath: normalizeRelFolder(basePath, entry.path, `${node.relPath}/${entry.name}`),
+              fullPath: entry.path,
+              name: entry.name,
+              depth: node.depth + 1,
+              loaded: true,
+            }));
+            return { relPath: node.relPath, children };
+          } catch {
+            return { relPath: node.relPath, children: null };
+          }
+        }),
+      );
+      if (requestSeq !== treeRequestSeq.current) return;
+      const loaded = results.filter(
+        (item): item is { relPath: string; children: SubdirNode[] } => item.children !== null,
+      );
+      if (loaded.length === 0) return;
+      setSubdirTree((prev) =>
+        loaded.reduce(
+          (tree, item) => updateNodeChildren(tree, item.relPath, item.children),
+          prev,
+        ),
+      );
+      setExpandedTreeKeys(
+        loaded.filter((item) => item.children.length > 0).map((item) => item.relPath),
+      );
+    },
+    [],
+  );
+
   const loadRootSubdirs = useCallback(async (targetPath: string) => {
     const requestSeq = ++treeRequestSeq.current;
     const clean = targetPath.trim();
@@ -324,6 +365,9 @@ export default function TaskEditModal({
         loaded: false,
       }));
       setSubdirTree(nodes);
+      if (!isEditing) {
+        void autoExpandRootSubdirs(nodes, clean, requestSeq);
+      }
     } catch (err) {
       if (requestSeq !== treeRequestSeq.current) return;
       setSubdirTree([]);
@@ -331,7 +375,7 @@ export default function TaskEditModal({
     } finally {
       if (requestSeq === treeRequestSeq.current) setTreeLoading(false);
     }
-  }, []);
+  }, [autoExpandRootSubdirs, isEditing]);
 
   useEffect(() => {
     if (!visible) return;
@@ -346,6 +390,7 @@ export default function TaskEditModal({
     setSubdirTree([]);
     setTreeError('');
     setTreeLoading(true);
+    setExpandedTreeKeys([]);
     const timer = window.setTimeout(() => {
       void loadRootSubdirs(clean);
     }, 250);
@@ -655,6 +700,8 @@ export default function TaskEditModal({
                 leafOnly
                 checkRelation="related"
                 value={checkedTreeKeys}
+                expandedKeys={expandedTreeKeys}
+                onExpand={(keys) => setExpandedTreeKeys(keys.map(String))}
                 loadData={handleLoadTreeNode}
                 onChange={handleTreeChange}
               />
@@ -1042,25 +1089,50 @@ export default function TaskEditModal({
     </div>
   );
 
+  const editFooter = (
+    <div className="cs-modal-footer">
+      <Text size="small" type="tertiary">
+        {localPathConflict
+          ? formatLocalPathConflictMessage(localPathConflict, localPath)
+          : '保存后将立即更新同步任务配置'}
+      </Text>
+      <Space spacing={8}>
+        <Button
+          theme="borderless"
+          type="tertiary"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          取消
+        </Button>
+        <Button
+          theme="solid"
+          type="primary"
+          loading={saving}
+          disabled={Boolean(localPathConflict)}
+          onClick={() => void handleSave()}
+        >
+          保存更改
+        </Button>
+      </Space>
+    </div>
+  );
+
   return (
     <>
-      <Modal
+      <SideSheet
         visible={visible}
         title={
           isEditing
             ? `任务设置 — ${task?.local_path ?? ''}`
             : `新建同步任务${remote ? ` — ${remote.name}` : ''}`
         }
-        width="min(720px, 94vw)"
-        centered
+        placement="right"
+        width="min(900px, 100vw)"
+        className="cs-app-drawer"
         maskClosable={false}
         onCancel={saving ? undefined : onCancel}
-        onOk={isEditing ? () => void handleSave() : undefined}
-        confirmLoading={isEditing ? saving : undefined}
-        okButtonProps={isEditing ? { disabled: Boolean(localPathConflict) } : undefined}
-        okText="保存更改"
-        cancelText="取消"
-        {...(isEditing ? {} : { footer: createFooter })}
+        footer={isEditing ? editFooter : createFooter}
         bodyStyle={isEditing ? { paddingTop: 4 } : { padding: 0 }}
       >
         {isEditing ? (
@@ -1124,7 +1196,7 @@ export default function TaskEditModal({
             </Spin>
           </>
         )}
-      </Modal>
+      </SideSheet>
 
       <FolderPickerModal
         visible={pickerMode !== null}

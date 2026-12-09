@@ -39,12 +39,16 @@ type CredentialPersistFunc func(id string, revision int64, expected, changes map
 // Factory constructs provider.Backend instances backed by SQLiteConfigStorage,
 // per-remote proxy resolution, rclone crypt wrapping, and Delta API clients.
 type Factory struct {
-	storage         *SQLiteConfigStorage
-	globalProxyFunc func(context.Context) string
-	onConfigPersist CredentialPersistFunc
-	quarkOpener     QuarkOpener
-	pan123Opener    Pan123Opener
-	s3Opener        S3Opener
+	storage           *SQLiteConfigStorage
+	globalProxyFunc   func(context.Context) string
+	onConfigPersist   CredentialPersistFunc
+	quarkOpener       QuarkOpener
+	pan123Opener      Pan123Opener
+	cloud189Opener    Cloud189Opener
+	pan115Opener      Pan115Opener
+	aliyundriveOpener AliyunDriveOpener
+	baidupanOpener    BaiduPanOpener
+	s3Opener          S3Opener
 
 	pacerMu sync.Mutex
 	pacers  map[string]*AdaptivePacer
@@ -125,6 +129,14 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"cookie"}
 	case DriverPan123:
 		keys = []string{"access_token", "token_expires_at"}
+	case DriverCloud189:
+		keys = []string{"access_token", "refresh_token", "device_id", "user_finger", "session_key", "session_secret"}
+	case DriverPan115:
+		keys = []string{"access_token", "refresh_token", "token_expires_at"}
+	case DriverAliyunDrive:
+		keys = []string{"access_token", "refresh_token", "token_expires_at", "drive_id"}
+	case DriverBaiduPan:
+		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverOneDrive:
 		keys = []string{"token", "drive_id", "drive_type"}
 	case DriverGDrive:
@@ -173,6 +185,26 @@ func (f *Factory) SetQuarkOpener(opener QuarkOpener) {
 // When unset, Factory falls back to the globally registered RegisterPan123Opener.
 func (f *Factory) SetPan123Opener(opener Pan123Opener) {
 	f.pan123Opener = opener
+}
+
+// SetCloud189Opener overrides the Tianyi Cloud (189PC) backend opener for this Factory instance.
+func (f *Factory) SetCloud189Opener(opener Cloud189Opener) {
+	f.cloud189Opener = opener
+}
+
+// SetPan115Opener overrides the 115 Open backend opener for this Factory instance.
+func (f *Factory) SetPan115Opener(opener Pan115Opener) {
+	f.pan115Opener = opener
+}
+
+// SetAliyunDriveOpener overrides the AliyunDrive Open backend opener for this Factory instance.
+func (f *Factory) SetAliyunDriveOpener(opener AliyunDriveOpener) {
+	f.aliyundriveOpener = opener
+}
+
+// SetBaiduPanOpener overrides the Baidu Netdisk backend opener for this Factory instance.
+func (f *Factory) SetBaiduPanOpener(opener BaiduPanOpener) {
+	f.baidupanOpener = opener
 }
 
 // SetS3Opener overrides the pure-Go S3 backend opener for this Factory instance.
@@ -226,6 +258,26 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return f.openDirectPan123(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
+	// Direct Tianyi Cloud 189PC (no crypt).
+	if spec.Driver == DriverCloud189 && !spec.CryptEnabled {
+		return f.openDirectCloud189(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+
+	// Direct 115 Open (no crypt).
+	if spec.Driver == DriverPan115 && !spec.CryptEnabled {
+		return f.openDirectPan115(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+
+	// Direct AliyunDrive Open (no crypt).
+	if spec.Driver == DriverAliyunDrive && !spec.CryptEnabled {
+		return f.openDirectAliyunDrive(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+
+	// Direct Baidu Netdisk (no crypt).
+	if spec.Driver == DriverBaiduPan && !spec.CryptEnabled {
+		return f.openDirectBaiduPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+
 	// Direct S3 (no crypt): use the pure-Go S3 client directly without rclone overhead.
 	if spec.Driver == DriverS3 && !spec.CryptEnabled {
 		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
@@ -251,6 +303,14 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.quark = f.quarkOpener
 	case DriverPan123:
 		openers.pan123 = f.pan123Opener
+	case DriverCloud189:
+		openers.cloud189 = f.cloud189Opener
+	case DriverPan115:
+		openers.pan115 = f.pan115Opener
+	case DriverAliyunDrive:
+		openers.aliyundrive = f.aliyundriveOpener
+	case DriverBaiduPan:
+		openers.baidupan = f.baidupanOpener
 	case DriverS3:
 		openers.s3 = f.s3Opener
 	}
@@ -481,6 +541,290 @@ func (f *Factory) openDirectPan123(
 		WebLoginURL:        strings.TrimSpace(spec.Config["web_login_url"]),
 		WebAPIURL:          strings.TrimSpace(spec.Config["web_api_url"]),
 		WebOrigin:          strings.TrimSpace(spec.Config["web_origin"]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectCloud189(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.cloud189Opener
+	if opener == nil {
+		opener = GetCloud189Opener()
+	}
+	if opener == nil {
+		return nil, errors.New("cloud189 backend opener is not registered: call provider.RegisterCloud189Opener first")
+	}
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure cloud189 http client: %w", err)
+	}
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
+	}
+	var onCredUpdate func(map[string]string)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onCredUpdate = func(changes map[string]string) {
+			_ = update(changes)
+		}
+	}
+	backend, err := opener(ctx, Cloud189Options{
+		LoginType:          strings.TrimSpace(spec.Config["login_type"]),
+		Username:           strings.TrimSpace(spec.Config["username"]),
+		Password:           spec.Config["password"],
+		ValidateCode:       strings.TrimSpace(spec.Config["validate_code"]),
+		SmsCode:            strings.TrimSpace(spec.Config["sms_code"]),
+		AccessToken:        strings.TrimSpace(spec.Config["access_token"]),
+		RefreshToken:       strings.TrimSpace(spec.Config["refresh_token"]),
+		SessionKey:         strings.TrimSpace(spec.Config["session_key"]),
+		SessionSecret:      strings.TrimSpace(spec.Config["session_secret"]),
+		DeviceID:           strings.TrimSpace(spec.Config["device_id"]),
+		ClientSn:           strings.TrimSpace(spec.Config["client_sn"]),
+		JgOpenId:           strings.TrimSpace(spec.Config["jg_open_id"]),
+		UserFinger:         strings.TrimSpace(spec.Config["user_finger"]),
+		Type:               strings.TrimSpace(spec.Config["type"]),
+		FamilyID:           strings.TrimSpace(spec.Config["family_id"]),
+		RootFolderID:       strings.TrimSpace(spec.Config["root_folder_id"]),
+		RapidUpload:        parseBoolDefault(spec.Config["rapid_upload"], true),
+		FamilyTransfer:     parseBoolFlag(spec.Config["family_transfer"]),
+		UploadConcurrency:  parsePositiveInt(spec.Config["upload_concurrency"]),
+		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:         httpClient,
+		ProxyURL:           effectiveProxy,
+		InsecureSkipVerify: insecureSkipVerify,
+		RateLimitQPS:       qps,
+		Pacer:              pacer,
+		OnCredentialUpdate: onCredUpdate,
+		APIBaseURL:         strings.TrimSpace(spec.Config["api_base_url"]),
+		AuthBaseURL:        strings.TrimSpace(spec.Config["auth_base_url"]),
+		UploadBaseURL:      strings.TrimSpace(spec.Config["upload_base_url"]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectPan115(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.pan115Opener
+	if opener == nil {
+		opener = GetPan115Opener()
+	}
+	if opener == nil {
+		return nil, errors.New("pan115 backend opener is not registered: call provider.RegisterPan115Opener first")
+	}
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure pan115 http client: %w", err)
+	}
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
+	}
+	var onTokenUpdate func(string, string, time.Time)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onTokenUpdate = func(accessTok, refreshTok string, exp time.Time) {
+			values := map[string]string{}
+			if accessTok != "" {
+				values["access_token"] = accessTok
+			}
+			if refreshTok != "" {
+				values["refresh_token"] = refreshTok
+			}
+			if !exp.IsZero() {
+				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			}
+			_ = update(values)
+		}
+	}
+	backend, err := opener(ctx, Pan115Options{
+		ClientID:           strings.TrimSpace(spec.Config["client_id"]),
+		ClientSecret:       strings.TrimSpace(spec.Config["client_secret"]),
+		AccessToken:        strings.TrimSpace(spec.Config["access_token"]),
+		RefreshToken:       strings.TrimSpace(spec.Config["refresh_token"]),
+		TokenExpiresAt:     parseRFC3339Time(spec.Config["token_expires_at"]),
+		RootFolderID:       strings.TrimSpace(spec.Config["root_folder_id"]),
+		PageSize:           parsePositiveInt(spec.Config["page_size"]),
+		UploadConcurrency:  parsePositiveInt(spec.Config["upload_concurrency"]),
+		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:         httpClient,
+		ProxyURL:           effectiveProxy,
+		InsecureSkipVerify: insecureSkipVerify,
+		RateLimitQPS:       qps,
+		Pacer:              pacer,
+		OnTokenUpdate:      onTokenUpdate,
+		APIBaseURL:         strings.TrimSpace(spec.Config["api_base_url"]),
+		PassportBaseURL:    strings.TrimSpace(spec.Config["passport_base_url"]),
+		UploadBaseURL:      strings.TrimSpace(spec.Config["upload_base_url"]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectAliyunDrive(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.aliyundriveOpener
+	if opener == nil {
+		opener = GetAliyunDriveOpener()
+	}
+	if opener == nil {
+		return nil, errors.New("aliyundrive backend opener is not registered: call provider.RegisterAliyunDriveOpener first")
+	}
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure aliyundrive http client: %w", err)
+	}
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
+	}
+	var onCredUpdate func(map[string]string)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onCredUpdate = func(changes map[string]string) {
+			_ = update(changes)
+		}
+	}
+	oauthURL := strings.TrimSpace(spec.Config["oauth_token_url"])
+	if oauthURL == "" {
+		oauthURL = strings.TrimSpace(spec.Config["api_url_address"])
+	}
+	backend, err := opener(ctx, AliyunDriveOptions{
+		DriveType:          strings.TrimSpace(spec.Config["drive_type"]),
+		DriveID:            strings.TrimSpace(spec.Config["drive_id"]),
+		ClientID:           strings.TrimSpace(spec.Config["client_id"]),
+		ClientSecret:       strings.TrimSpace(spec.Config["client_secret"]),
+		RefreshToken:       strings.TrimSpace(spec.Config["refresh_token"]),
+		AccessToken:        strings.TrimSpace(spec.Config["access_token"]),
+		TokenExpiresAt:     parseRFC3339Time(spec.Config["token_expires_at"]),
+		OAuthTokenURL:      oauthURL,
+		RootFolderID:       strings.TrimSpace(spec.Config["root_folder_id"]),
+		RemoveWay:          strings.TrimSpace(spec.Config["remove_way"]),
+		RapidUpload:        parseBoolDefault(spec.Config["rapid_upload"], true),
+		InternalUpload:     parseBoolFlag(spec.Config["internal_upload"]),
+		UploadConcurrency:  parsePositiveInt(spec.Config["upload_concurrency"]),
+		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:         httpClient,
+		ProxyURL:           effectiveProxy,
+		InsecureSkipVerify: insecureSkipVerify,
+		RateLimitQPS:       qps,
+		Pacer:              pacer,
+		OnCredentialUpdate: onCredUpdate,
+		APIBaseURL:         strings.TrimSpace(spec.Config["api_base_url"]),
+		OAuthBaseURL:       strings.TrimSpace(spec.Config["oauth_base_url"]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectBaiduPan(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.baidupanOpener
+	if opener == nil {
+		opener = GetBaiduPanOpener()
+	}
+	if opener == nil {
+		return nil, errors.New("baidupan backend opener is not registered: call provider.RegisterBaiduPanOpener first")
+	}
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure baidupan http client: %w", err)
+	}
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
+	}
+	var onTokenUpdate func(string, string, time.Time)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onTokenUpdate = func(accessTok, refreshTok string, exp time.Time) {
+			values := map[string]string{}
+			if accessTok != "" {
+				values["access_token"] = accessTok
+			}
+			if refreshTok != "" {
+				values["refresh_token"] = refreshTok
+			}
+			if !exp.IsZero() {
+				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			}
+			_ = update(values)
+		}
+	}
+	oauthURL := strings.TrimSpace(spec.Config["oauth_token_url"])
+	if oauthURL == "" {
+		oauthURL = strings.TrimSpace(spec.Config["api_url_address"])
+	}
+	backend, err := opener(ctx, BaiduPanOptions{
+		ClientID:             strings.TrimSpace(spec.Config["client_id"]),
+		ClientSecret:         strings.TrimSpace(spec.Config["client_secret"]),
+		RefreshToken:         strings.TrimSpace(spec.Config["refresh_token"]),
+		AccessToken:          strings.TrimSpace(spec.Config["access_token"]),
+		TokenExpiresAt:       parseRFC3339Time(spec.Config["token_expires_at"]),
+		OAuthTokenURL:        oauthURL,
+		RootPath:             strings.TrimSpace(spec.Config["root_path"]),
+		DownloadAPI:          strings.TrimSpace(spec.Config["download_api"]),
+		CustomCrackUA:        strings.TrimSpace(spec.Config["custom_crack_ua"]),
+		UploadAPI:            strings.TrimSpace(spec.Config["upload_api"]),
+		UseDynamicUploadAPI:  parseBoolDefault(spec.Config["use_dynamic_upload_api"], true),
+		CustomUploadPartSize: parsePositiveInt64(spec.Config["custom_upload_part_size"]),
+		UploadConcurrency:    parsePositiveInt(spec.Config["upload_concurrency"]),
+		UserAgent:            strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:           httpClient,
+		ProxyURL:             effectiveProxy,
+		InsecureSkipVerify:   insecureSkipVerify,
+		RateLimitQPS:         qps,
+		Pacer:                pacer,
+		OnTokenUpdate:        onTokenUpdate,
+		APIBaseURL:           strings.TrimSpace(spec.Config["api_base_url"]),
+		OAuthBaseURL:         strings.TrimSpace(spec.Config["oauth_base_url"]),
+		UploadBaseURL:        strings.TrimSpace(spec.Config["upload_base_url"]),
 	})
 	if err != nil {
 		return nil, err
@@ -888,8 +1232,8 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123:
-		vals["type"] = "pan123"
+	case DriverPan123, DriverCloud189, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
+		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
 		}

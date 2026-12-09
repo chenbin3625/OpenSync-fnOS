@@ -11,10 +11,10 @@ import {
   Card,
   Input,
   List,
-  Modal,
   Popconfirm,
   Popover,
   Select,
+  SideSheet,
   Space,
   Spin,
   Switch,
@@ -59,7 +59,14 @@ import {
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
-import { EmptyState, ListSkeleton, StatusBadge, TableSkeleton, type StatusTone } from '../SemiFeedback';
+import {
+  EmptyState,
+  ListSkeleton,
+  STATUS_TONE_TAG_COLOR,
+  StatusTag,
+  TableSkeleton,
+  type StatusTone,
+} from '../SemiFeedback';
 import TrimAclHint from '../TrimAclHint';
 
 const { Text } = Typography;
@@ -128,7 +135,7 @@ export default function GlobalHistoryModal({
   onConflictsChanged,
 }: GlobalHistoryModalProps) {
   const queryClient = useQueryClient();
-  const { isMobile, isCompact } = useViewport();
+  const { isMobile, isCompact, isWide } = useViewport();
   const [activeTab, setActiveTab] = useState<'logs' | 'conflicts' | 'runs'>(initialTab);
 
   // Logs tab filters
@@ -543,17 +550,21 @@ export default function GlobalHistoryModal({
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 166,
+      width: '17%',
       render: (ts: number) => (
-        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+        <Text
+          className="cs-mono"
+          ellipsis={{ showTooltip: true }}
+          style={{ display: 'block', maxWidth: '100%', fontSize: 'var(--fn-font-xs)' }}
+        >
           {formatTimestamp(ts)}
-        </span>
+        </Text>
       ),
     },
     {
       title: '连接 / 源目录',
       dataIndex: 'task_id',
-      width: 184,
+      width: '18%',
       ellipsis: { showTitle: false },
       render: (id: string) => {
         const owner = resolveOwner(id);
@@ -578,16 +589,19 @@ export default function GlobalHistoryModal({
     {
       title: '动作',
       dataIndex: 'action_type',
-      width: 92,
+      width: '14%',
       render: (act: string) => (
-        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
-          {ACTION_TYPE_TEXT[act] ?? act}
-        </Tag>
+        <span title={ACTION_TYPE_TEXT[act] ?? act} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
+            {ACTION_TYPE_TEXT[act] ?? act}
+          </Tag>
+        </span>
       ),
     },
     {
       title: '相对路径',
       dataIndex: 'rel_path',
+      width: '30%',
       ellipsis: { showTitle: false },
       render: (path: string, record) => (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, width: '100%' }}>
@@ -605,7 +619,7 @@ export default function GlobalHistoryModal({
     {
       title: '大小 / 耗时',
       dataIndex: 'bytes',
-      width: 112,
+      width: '11%',
       render: (bytes: number, record) => (
         <div className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
           <div>{formatBytes(bytes)}</div>
@@ -618,19 +632,14 @@ export default function GlobalHistoryModal({
     {
       title: '状态',
       dataIndex: 'status',
-      width: 78,
+      width: '10%',
       render: (status: string) => {
-        if (status === 'failed' || status === 'error') {
-          return (
-            <Tag size="small" color="red" type="light" style={{ whiteSpace: 'nowrap' }}>
-              失败
-            </Tag>
-          );
-        }
+        const meta = getStatusTagMeta(status);
         return (
-          <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>
-            {getStatusTagMeta(status).label}
-          </Text>
+          <StatusTag
+            label={status === 'failed' || status === 'error' ? '失败' : meta.label}
+            color={meta.color}
+          />
         );
       },
     },
@@ -640,6 +649,7 @@ export default function GlobalHistoryModal({
     {
       title: '冲突文件路径',
       dataIndex: 'rel_path',
+      width: '21%',
       ellipsis: { showTitle: false },
       render: (val: string, record) => (
         <div
@@ -670,7 +680,7 @@ export default function GlobalHistoryModal({
     {
       title: '连接 / 源目录',
       dataIndex: 'task_id',
-      width: 176,
+      width: '15%',
       ellipsis: { showTitle: false },
       render: (id: string) => {
         const owner = resolveOwner(id);
@@ -695,42 +705,53 @@ export default function GlobalHistoryModal({
     {
       title: '冲突类型',
       dataIndex: 'conflict_type',
-      width: 118,
+      width: '16%',
       render: (val: string) => (
-        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
-          {CONFLICT_TYPE_TEXT[val] ?? val}
-        </Tag>
+        <span title={CONFLICT_TYPE_TEXT[val] ?? val} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
+            {CONFLICT_TYPE_TEXT[val] ?? val}
+          </Tag>
+        </span>
       ),
     },
     {
       title: '状态',
       dataIndex: 'status',
-      width: 80,
-      render: (status: string) => (
-        <Tag size="small" color={status === 'open' ? 'amber' : 'grey'} type="light" style={{ whiteSpace: 'nowrap' }}>
-          {getStatusTagMeta(status).label}
-        </Tag>
-      ),
+      width: '11%',
+      render: (status: string) => {
+        const label = getStatusTagMeta(status).label;
+        return (
+          <span title={label} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+            <Tag size="small" color={status === 'open' ? 'amber' : 'grey'} type="light" style={{ whiteSpace: 'nowrap' }}>
+              {label}
+            </Tag>
+          </span>
+        );
+      },
     },
     {
       title: '发现时间',
       dataIndex: 'created_at',
-      width: 166,
+      width: '15%',
       render: (ts: number) => (
-        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+        <Text
+          className="cs-mono"
+          ellipsis={{ showTooltip: true }}
+          style={{ display: 'block', maxWidth: '100%', fontSize: 'var(--fn-font-xs)' }}
+        >
           {formatTimestamp(ts)}
-        </span>
+        </Text>
       ),
     },
     {
       title: '操作',
       dataIndex: 'id',
-      width: 204,
+      width: '22%',
       align: 'right',
       render: (id: string, record) => {
         const ackLoading = quickAckMutation.isPending && quickAckMutation.variables === id;
         return (
-          <Space spacing={6}>
+          <Space wrap spacing={6} style={{ justifyContent: 'flex-end' }}>
             <Button
               size="small"
               theme="light"
@@ -762,17 +783,21 @@ export default function GlobalHistoryModal({
     {
       title: '开始时间',
       dataIndex: 'started_at',
-      width: 166,
+      width: '15%',
       render: (ts: number) => (
-        <span className="cs-mono" style={{ whiteSpace: 'nowrap', fontSize: 'var(--fn-font-xs)' }}>
+        <Text
+          className="cs-mono"
+          ellipsis={{ showTooltip: true }}
+          style={{ display: 'block', maxWidth: '100%', fontSize: 'var(--fn-font-xs)' }}
+        >
           {formatTimestamp(ts)}
-        </span>
+        </Text>
       ),
     },
     {
       title: '连接 / 源目录',
       dataIndex: 'task_id',
-      width: 184,
+      width: '13%',
       ellipsis: { showTitle: false },
       render: (id: string) => {
         const owner = resolveOwner(id);
@@ -797,34 +822,28 @@ export default function GlobalHistoryModal({
     {
       title: '触发',
       dataIndex: 'trigger_type',
-      width: 96,
+      width: '13%',
       render: (val: string) => (
-        <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
-          {TRIGGER_TYPE_TEXT[val] ?? val}
-        </Tag>
+        <span title={TRIGGER_TYPE_TEXT[val] ?? val} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
+            {TRIGGER_TYPE_TEXT[val] ?? val}
+          </Tag>
+        </span>
       ),
     },
     {
       title: '状态',
       dataIndex: 'status',
-      width: 94,
+      width: '13%',
       render: (status: string) => {
         const meta = getRunStatusMeta(status);
-        return (
-          <span style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center' }}>
-            <StatusBadge
-              tone={meta.tone}
-              label={meta.label}
-              textType={meta.isError ? 'danger' : 'secondary'}
-            />
-          </span>
-        );
+        return <StatusTag label={meta.label} color={STATUS_TONE_TAG_COLOR[meta.tone]} />;
       },
     },
     {
       title: '耗时',
       dataIndex: 'finished_at',
-      width: 80,
+      width: '8%',
       render: (_val, record) => {
         const sec = getRunDurationSeconds(record);
         return (
@@ -837,6 +856,7 @@ export default function GlobalHistoryModal({
     {
       title: <span style={{ whiteSpace: 'nowrap' }}>变更统计</span>,
       dataIndex: 'files_scanned',
+      width: '38%',
       ellipsis: { showTitle: false },
       render: (_val, r) => (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
@@ -894,11 +914,12 @@ export default function GlobalHistoryModal({
         : runsFetching;
 
   return (
-    <Modal
+    <SideSheet
       visible={visible}
       title="全局历史记录与冲突中心"
-      width="min(980px, 95vw)"
-      centered
+      placement="right"
+      width="100%"
+      className="cs-global-history-drawer"
       onCancel={onCancel}
       bodyStyle={{ paddingTop: 4 }}
       footer={
@@ -1033,15 +1054,14 @@ export default function GlobalHistoryModal({
                                     <Tag size="small" color="grey" type="light">
                                       {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
                                     </Tag>
-                                    {isFailed ? (
-                                      <Tag size="small" color="red" type="light">
-                                        失败
-                                      </Tag>
-                                    ) : (
-                                      <Text size="small" type="secondary">
-                                        {getStatusTagMeta(record.status).label}
-                                      </Text>
-                                    )}
+                                    <StatusTag
+                                      label={
+                                        isFailed
+                                          ? '失败'
+                                          : getStatusTagMeta(record.status).label
+                                      }
+                                      color={getStatusTagMeta(record.status).color}
+                                    />
                                   </Space>
                                   <Text size="small" type="tertiary" className="cs-mono">
                                     {formatTimestamp(record.created_at)}
@@ -1081,7 +1101,7 @@ export default function GlobalHistoryModal({
                 columns={logColumns}
                 dataSource={visibleLogs}
                 pagination={false}
-                scroll={{ x: 'max(100%, 860px)', y: 360 }}
+                scroll={{ y: isWide ? 620 : 380 }}
                 empty={
                   <EmptyState
                     variant={hasLogFilters ? 'noResult' : 'noContent'}
@@ -1154,7 +1174,7 @@ export default function GlobalHistoryModal({
               <div className="cs-filter-controls">
                 <Select
                   size="small"
-                  className="cs-filter-select"
+                  className="cs-filter-select cs-filter-span-full"
                   value={conflictRemoteFilter}
                   onChange={(v) => setConflictRemoteFilter(String(v ?? 'all'))}
                   optionList={remoteOptions}
@@ -1315,7 +1335,7 @@ export default function GlobalHistoryModal({
                 columns={conflictColumns}
                 dataSource={conflicts}
                 pagination={false}
-                scroll={{ x: 'max(100%, 880px)', y: 360 }}
+                scroll={{ y: isWide ? 620 : 380 }}
                 empty={
                   <EmptyState
                     variant={debouncedConflictKeyword ? 'noResult' : 'success'}
@@ -1402,10 +1422,9 @@ export default function GlobalHistoryModal({
                               <div className="cs-mobile-card-body">
                                 <div className="cs-mobile-card-row">
                                   <Space spacing={6} wrap>
-                                    <StatusBadge
-                                      tone={meta.tone}
+                                    <StatusTag
                                       label={meta.label}
-                                      textType={meta.isError ? 'danger' : 'secondary'}
+                                      color={STATUS_TONE_TAG_COLOR[meta.tone]}
                                     />
                                     <Tag size="small" color="grey" type="light">
                                       {TRIGGER_TYPE_TEXT[record.trigger_type] ?? record.trigger_type}
@@ -1464,7 +1483,7 @@ export default function GlobalHistoryModal({
                 columns={runColumns}
                 dataSource={runs}
                 pagination={false}
-                scroll={{ x: 'max(100%, 860px)', y: 380 }}
+                scroll={{ y: isWide ? 620 : 380 }}
                 empty={
                   <EmptyState
                     variant="noContent"
@@ -1477,6 +1496,6 @@ export default function GlobalHistoryModal({
           </div>
         </TabPane>
       </Tabs>
-    </Modal>
+    </SideSheet>
   );
 }

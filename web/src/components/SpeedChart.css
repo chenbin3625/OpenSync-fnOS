@@ -82,7 +82,7 @@
 }
 
 .fn-speed-chart-tooltip-time {
-  font-size: 11px;
+  font-size: var(--fn-font-xs, 12px);
   line-height: 1.3;
   color: var(--semi-color-text-2);
   padding-bottom: 3px;
@@ -113,4 +113,16 @@
   margin-top: 2px;
   padding-top: 3px;
   border-top: 1px dashed var(--semi-color-border);
+}
+
+@media (max-width: 600px) {
+  .fn-speed-chart-tooltip,
+  .fn-speed-chart-tooltip.is-left,
+  .fn-speed-chart-tooltip.is-right {
+    top: 4px;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    min-width: 138px;
+    padding: 5px 8px;
+  }
 }

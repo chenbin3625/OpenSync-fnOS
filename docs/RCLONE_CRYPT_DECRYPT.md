@@ -65,12 +65,12 @@ rclone obscure -
 
 ---
 
-## 第三步：编写 `rclone.conf`（九大存储驱动完整示例）
+## 第三步：编写 `rclone.conf`（多云盘存储驱动示例）
 
 打开 `rclone config file` 显示的配置文件，先配置底层存储段 `[myremote]`，再追加加密包装段 `[myremote-crypt]`：
 
 - **支持官方 `rclone` CLI 在线直连解密（6 种）**：**WebDAV、OneDrive、Google Drive、SFTP、SMB、S3 对象存储**，官方上游 `rclone` 原生内置对应驱动，可直接流式列举与解密恢复。
-- **离线本地解密 / WebDAV 桥接解密（3 种）**：**夸克网盘、UC 网盘、123 云盘**，官方上游 `rclone` 暂未内置对应驱动，可通过网盘客户端或网页将加密目录下载到本地后使用 `rclone` 的 `local` 后端离线解密（永久有效、零锁定），或通过 OpenList / AList 的 WebDAV 桥接在线解密。
+- **离线本地解密 / WebDAV 桥接解密（7 种）**：**夸克网盘、UC 网盘、123 云盘、天翼云盘、115 网盘、阿里云盘、百度网盘**，官方上游 `rclone` 暂未内置对应驱动，可通过网盘客户端或网页将加密目录下载到本地后使用 `rclone` 的 `local` 后端离线解密（永久有效、零锁定），或通过 OpenList / AList 的 WebDAV 桥接在线解密。
 
 > **注意 `remote =` 路径对齐**：`opensync` 在同步任务级别将 `crypt` 挂载于任务指定的 `remote_path`（例如 `/NAS-Sync/Photos`）。因此下方 `[myremote-crypt]` 中的 `remote` 必须精确指向**该同步任务对应的远端目录**，不能多一层也不能少一层。
 
@@ -140,13 +140,13 @@ password = <OBSCURED_PASSWORD>
 password2 = <OBSCURED_PASSWORD2>
 ```
 
-### 示例 D：夸克网盘 / UC 网盘 / 123 云盘（离线本地解密 / WebDAV 桥接解密）
+### 示例 D：夸克 / UC / 123 / 天翼 / 115 / 阿里云盘 / 百度网盘（离线本地解密 / WebDAV 桥接解密）
 
-由于官方上游 `rclone` 暂未内置夸克网盘、UC 网盘与 123 云盘驱动，脱离 `opensync` 独立解密这 3 家网盘上的密文有两种零锁定方案：
+由于官方上游 `rclone` 暂未内置上述网盘驱动，脱离 `opensync` 独立解密这些网盘上的密文有两种零锁定方案：
 
 #### 方式 1：下载密文目录到本地后离线解密（最通用、永久有效）
 
-1. 通过对应网盘的网页版或官方客户端（`pan.quark.cn` / `drive.uc.cn` / `123pan.com`），将远端加密同步目录（例如 `/NAS-Sync/Photos`）完整下载到电脑本地目录 `./encrypted/`。
+1. 通过对应网盘的网页版或官方客户端，将远端加密同步目录（例如 `/NAS-Sync/Photos`）完整下载到电脑本地目录 `./encrypted/`。
 2. 在 `rclone.conf` 中使用官方 `local` 后端包装该本地目录：
 
 ```ini
@@ -164,7 +164,7 @@ password2 = <OBSCURED_PASSWORD2>
 
 #### 方式 2：通过 OpenList / AList 的 WebDAV 在线直连解密
 
-如果你在本地运行了 OpenList / AList 并挂载了夸克网盘、UC 网盘或 123 云盘，可直接参考 **示例 A（WebDAV）** 将 `url` 指向 `http://<ip>:5244/dav/<对应挂载目录>`，`vendor = other`，再套上 `[myremote-crypt]` 即可直接在线流式解密。
+如果你在本地运行了 OpenList / AList 并挂载了上述网盘，可直接参考 **示例 A（WebDAV）** 将 `url` 指向 `http://<ip>:5244/dav/<对应挂载目录>`，`vendor = other`，再套上 `[myremote-crypt]` 即可直接在线流式解密。
 
 ### 示例 E：SFTP（官方 `rclone` 原生直连解密）
 

@@ -1,5 +1,13 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import {
+  Banner,
   Button,
   ButtonGroup,
   Card,
@@ -26,13 +34,18 @@ const { Text } = Typography;
 export interface ScheduleGrid7x24Props {
   remote: RemoteItem;
   onSaved: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type BrushMode = 'run' | 'pause';
 type SchedulePreset = 'all' | 'night' | 'workday' | 'none';
 
-export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Props) {
-  const { isMobile } = useViewport();
+export default function ScheduleGrid7x24({
+  remote,
+  onSaved,
+  onDirtyChange,
+}: ScheduleGrid7x24Props) {
+  const { isMobile, isWide } = useViewport();
   const savedEnabled = Boolean(remote.schedule_enabled);
   const savedGrid = useMemo(
     () => normalizeScheduleGrid(remote.schedule_grid),
@@ -44,6 +57,10 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
   const [brush, setBrush] = useState<BrushMode>('run');
   const [painting, setPainting] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
+  const [focusCell, setFocusCell] = useState<{ day: number; hour: number }>({ day: 0, hour: 0 });
+  const cellRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   useEffect(() => {
     setDraftEnabled(savedEnabled);
@@ -67,6 +84,17 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
   }, [draftEnabled, draftGrid, savedEnabled, savedGrid]);
 
   const activeHours = useMemo(() => countScheduledHours(draftGrid), [draftGrid]);
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty]);
+
+  useEffect(
+    () => () => {
+      onDirtyChangeRef.current?.(false);
+    },
+    [],
+  );
 
   const paintCell = (dayIdx: number, hour: number) => {
     if (!draftEnabled) return;
@@ -110,6 +138,53 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
     });
   };
 
+  const focusCellAt = (dayIdx: number, hour: number) => {
+    const nextDay = Math.min(6, Math.max(0, dayIdx));
+    const nextHour = Math.min(23, Math.max(0, hour));
+    setFocusCell({ day: nextDay, hour: nextHour });
+    cellRefs.current.get(`${nextDay}-${nextHour}`)?.focus();
+  };
+
+  const handleCellKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    dayIdx: number,
+    hour: number,
+  ) => {
+    switch (event.key) {
+      case 'ArrowLeft':
+        event.preventDefault();
+        focusCellAt(dayIdx, hour - 1);
+        break;
+      case 'ArrowRight':
+        event.preventDefault();
+        focusCellAt(dayIdx, hour + 1);
+        break;
+      case 'ArrowUp':
+        event.preventDefault();
+        focusCellAt(dayIdx - 1, hour);
+        break;
+      case 'ArrowDown':
+        event.preventDefault();
+        focusCellAt(dayIdx + 1, hour);
+        break;
+      case 'Home':
+        event.preventDefault();
+        focusCellAt(dayIdx, 0);
+        break;
+      case 'End':
+        event.preventDefault();
+        focusCellAt(dayIdx, 23);
+        break;
+      case 'Enter':
+      case ' ':
+        event.preventDefault();
+        toggleCell(dayIdx, hour);
+        break;
+      default:
+        break;
+    }
+  };
+
   const applyPreset = (preset: SchedulePreset) => {
     if (!draftEnabled) return;
     if (preset === 'all') {
@@ -150,7 +225,7 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
         bodyStyle={{ padding: 0 }}
         footerLine
         footerStyle={{
-          padding: '10px 16px',
+          padding: isMobile ? '10px 12px' : isWide ? '12px 22px' : '10px 16px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -166,7 +241,7 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
                 </Tag>
               ) : (
                 <Text size="small" type="tertiary">
-                  当前计划设置已生效
+                  {draftEnabled ? '当前计划设置已生效' : '计划未启用 · 当前全天候运行'}
                 </Text>
               )}
             </Space>
@@ -194,7 +269,14 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
           </>
         }
       >
-        <div style={{ padding: isMobile ? '12px 12px' : '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div
+          style={{
+            padding: isMobile ? '12px 12px' : isWide ? '20px 22px' : '16px 18px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: isWide ? 16 : 12,
+          }}
+        >
           <div
             style={{
               display: 'flex',
@@ -341,15 +423,44 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
             )}
           </div>
 
+          {!draftEnabled && (
+            <Banner
+              fullMode={false}
+              type="info"
+              bordered
+              closeIcon={null}
+              description="同步计划未启用，当前全天候运行；开启后才能设置暂停时段。"
+            />
+          )}
+
           <div className={`cs-grid-shell ${!draftEnabled ? 'disabled' : ''}`}>
-            <div className="cs-grid-7x24">
-              <div className="cs-grid-corner" />
+            <div
+              className="cs-grid-7x24"
+              role="grid"
+              aria-label={
+                draftEnabled
+                  ? '7×24 小时同步计划'
+                  : '7×24 小时同步计划，计划未启用，当前全天候运行'
+              }
+              aria-disabled={!draftEnabled}
+            >
+              <div className="cs-grid-corner" aria-hidden="true" />
               {Array.from({ length: 24 }, (_, hour) => (
                 <div
                   key={`hdr-${hour}`}
                   className="cs-grid-hdr cs-mono"
+                  role="columnheader"
+                  tabIndex={0}
+                  aria-label={`切换 ${String(hour).padStart(2, '0')}:00 整列运行状态`}
+                  aria-disabled={!draftEnabled}
                   title={`点击整列切换 ${String(hour).padStart(2, '0')}:00`}
                   onClick={() => toggleHour(hour)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      toggleHour(hour);
+                    }
+                  }}
                 >
                   {String(hour).padStart(2, '0')}
                 </div>
@@ -359,20 +470,47 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
                 <Fragment key={dayLabel}>
                   <div
                     className="cs-grid-day"
+                    role="rowheader"
+                    tabIndex={0}
+                    aria-label={`切换 ${dayLabel} 整行运行状态`}
+                    aria-disabled={!draftEnabled}
                     title={`点击整行切换 ${dayLabel}`}
                     onClick={() => toggleDay(dayIdx)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        toggleDay(dayIdx);
+                      }
+                    }}
                   >
                     {dayLabel}
                   </div>
                   {Array.from({ length: 24 }, (_, hour) => {
                     const isActive = Boolean(draftGrid[dayIdx]?.[hour]);
+                    const hourLabel = `${String(hour).padStart(2, '0')}:00 - ${String(
+                      hour + 1,
+                    ).padStart(2, '0')}:00`;
                     return (
                       <div
                         key={`${dayIdx}-${hour}`}
                         className={`cs-grid-cell ${isActive ? 'run' : ''}`}
-                        title={`${dayLabel} ${String(hour).padStart(2, '0')}:00 - ${String(
-                          hour + 1,
-                        ).padStart(2, '0')}:00（${isActive ? '运行' : '暂停'}）`}
+                        role="gridcell"
+                        tabIndex={
+                          focusCell.day === dayIdx && focusCell.hour === hour ? 0 : -1
+                        }
+                        aria-selected={isActive}
+                        aria-disabled={!draftEnabled}
+                        aria-label={`${dayLabel} ${hourLabel}，${isActive ? '运行' : '暂停'}`}
+                        title={`${dayLabel} ${hourLabel}（${isActive ? '运行' : '暂停'}）`}
+                        ref={(el) => {
+                          if (el) {
+                            cellRefs.current.set(`${dayIdx}-${hour}`, el);
+                          } else {
+                            cellRefs.current.delete(`${dayIdx}-${hour}`);
+                          }
+                        }}
+                        onFocus={() => setFocusCell({ day: dayIdx, hour })}
+                        onKeyDown={(event) => handleCellKeyDown(event, dayIdx, hour)}
                         onClick={
                           isMobile
                             ? () => toggleCell(dayIdx, hour)
@@ -417,7 +555,7 @@ export default function ScheduleGrid7x24({ remote, onSaved }: ScheduleGrid7x24Pr
                 : '按住左键拖拽涂抹单元格，点击星期或小时表头可整行/整列切换；进入暂停时段后此连接下同步任务将自动暂停。'}
             </Text>
             <Tag size="small" color="grey" type="light">
-              本周计划运行 {activeHours} / 168 小时
+              {draftEnabled ? `本周计划运行 ${activeHours} / 168 小时` : '计划未启用'}
             </Tag>
           </div>
         </div>

@@ -8,9 +8,11 @@ import {
   Row,
   Skeleton,
   Space,
+  Tag,
   Typography,
 } from '@douyinfe/semi-ui';
 import type { BadgeType } from '@douyinfe/semi-ui/lib/es/badge';
+import type { TagColor } from '@douyinfe/semi-ui/lib/es/tag';
 import {
   IllustrationFailure,
   IllustrationFailureDark,
@@ -131,6 +133,14 @@ const STATUS_BADGE_TYPE: Record<StatusTone, BadgeType> = {
   paused: 'tertiary',
 };
 
+export const STATUS_TONE_TAG_COLOR: Record<StatusTone, TagColor> = {
+  normal: 'green',
+  syncing: 'blue',
+  warn: 'amber',
+  error: 'red',
+  paused: 'grey',
+};
+
 export function getBadgeTypeForStatus(tone: StatusTone): BadgeType {
   return STATUS_BADGE_TYPE[tone];
 }
@@ -169,6 +179,24 @@ export function StatusBadge({
         {label}
       </Text>
     </Space>
+  );
+}
+
+export interface StatusTagProps {
+  label: ReactNode;
+  color?: TagColor;
+}
+
+export function StatusTag({ label, color = 'grey' }: StatusTagProps) {
+  return (
+    <span
+      title={typeof label === 'string' ? label : undefined}
+      style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}
+    >
+      <Tag size="small" color={color} type="light" style={{ whiteSpace: 'nowrap' }}>
+        {label}
+      </Tag>
+    </span>
   );
 }
 

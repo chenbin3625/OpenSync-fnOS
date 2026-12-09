@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"strings"
 	"time"
@@ -31,7 +32,7 @@ func ScanRemote(
 	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
 		maxBytes = maxFileSizeBytes[0]
 	}
-	entries, nextCursor, _, err = scanRemote(ctx, backend, ignore, existing, cursor, allowMissingRoot, maxBytes)
+	entries, nextCursor, _, err = scanRemote(ctx, backend, ignore, existing, cursor, allowMissingRoot, nil, maxBytes)
 	return entries, nextCursor, err
 }
 
@@ -120,6 +121,7 @@ func scanRemote(
 	existing map[string]RemoteEntry,
 	cursor string,
 	allowMissingRoot bool,
+	baseline map[string]BaselineEntry,
 	maxBytes int64,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
 	if err := ctx.Err(); err != nil {
@@ -178,7 +180,7 @@ func scanRemote(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, maxBytes)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, maxBytes)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -196,6 +198,7 @@ func scanRemotePartialDirs(
 	ignore *IgnoreMatcher,
 	existing map[string]RemoteEntry,
 	dirtyDirs []string,
+	baseline map[string]BaselineEntry,
 	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, error) {
 	out := applyRemoteSizeLimit(existing, maxFileSizeBytes)
@@ -238,6 +241,10 @@ func scanRemotePartialDirs(
 		if err != nil {
 			return nil, err
 		}
+		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, maxFileSizeBytes)
+		if err != nil {
+			return nil, err
+		}
 
 		// Record previous direct children of dir so removed files/subdirs can be pruned.
 		prevDirect := make(map[string]RemoteEntry)
@@ -250,6 +257,9 @@ func scanRemotePartialDirs(
 		for _, it := range filtered {
 			rel := it.RelPath
 			if strings.HasPrefix(path.Base(rel), swapTempPrefix) {
+				if _, ok := resolved[rel]; ok {
+					continue
+				}
 				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
 			}
 			if isReservedRemotePath(rel) {
@@ -258,24 +268,12 @@ func scanRemotePartialDirs(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			etype := EntryFile
-			sz := it.Size
-			if it.IsDir {
-				etype = EntryDir
-				sz = 0
-			}
 			seenNow[rel] = true
-			out[rel] = RemoteEntry{
-				RelPath:        rel,
-				EntryType:      etype,
-				RemoteID:       it.RemoteID,
-				RemoteParentID: it.ParentID,
-				Size:           sz,
-				ModTimeNs:      timeToUnixNano(it.ModTime),
-				HashAlgo:       normalizeHashAlgo(it.HashAlgo),
-				Hash:           it.Hash,
-				ETag:           it.ETag,
-				Skipped:        !it.IsDir && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
+			out[rel] = remoteEntryFromListed(rel, it, maxFileSizeBytes)
+		}
+		for _, target := range resolved {
+			if target != "" {
+				seenNow[target] = true
 			}
 		}
 		for p, prev := range prevDirect {
@@ -629,6 +627,7 @@ func scanRemoteFullBFS(
 	caps provider.Capabilities,
 	ignore *IgnoreMatcher,
 	allowMissingRoot bool,
+	baseline map[string]BaselineEntry,
 	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, error) {
 	out := make(map[string]RemoteEntry)
@@ -659,6 +658,10 @@ func scanRemoteFullBFS(
 		if err != nil {
 			return nil, err
 		}
+		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, maxFileSizeBytes)
+		if err != nil {
+			return nil, err
+		}
 
 		for _, it := range filtered {
 			rel := it.RelPath
@@ -666,6 +669,9 @@ func scanRemoteFullBFS(
 				return nil, fmt.Errorf("duplicate remote path %q", rel)
 			}
 			if strings.HasPrefix(path.Base(rel), swapTempPrefix) {
+				if _, ok := resolved[rel]; ok {
+					continue
+				}
 				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
 			}
 			if isReservedRemotePath(rel) {
@@ -674,25 +680,7 @@ func scanRemoteFullBFS(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			etype := EntryFile
-			sz := it.Size
-			if it.IsDir {
-				etype = EntryDir
-				sz = 0
-			}
-
-			out[rel] = RemoteEntry{
-				RelPath:        rel,
-				EntryType:      etype,
-				RemoteID:       it.RemoteID,
-				RemoteParentID: it.ParentID,
-				Size:           sz,
-				ModTimeNs:      timeToUnixNano(it.ModTime),
-				HashAlgo:       normalizeHashAlgo(it.HashAlgo),
-				Hash:           it.Hash,
-				ETag:           it.ETag,
-				Skipped:        !it.IsDir && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
-			}
+			out[rel] = remoteEntryFromListed(rel, it, maxFileSizeBytes)
 
 			if it.IsDir && !visited[rel] {
 				visited[rel] = true
@@ -702,6 +690,132 @@ func scanRemoteFullBFS(
 	}
 
 	return out, nil
+}
+
+// recoverRemoteSwaps resolves leftover overwrite staging files found while listing
+// dir. A swap is the previous remote version of a file renamed aside before the
+// replacement was published. When the baseline still points at the swap FID, the
+// publication outcome is known: an existing target means the replacement was
+// published and the swap can be removed, while a missing target means the rename
+// leg was interrupted and the swap must be moved back.
+//
+// Swaps without a baseline FID match are only removed when every baseline file in
+// the directory is still present; that proves no publication was left half-done.
+// Otherwise the scan stops so an operator can decide instead of guessing.
+//
+// The returned map contains each consumed swap path mapped to the target path it
+// was restored to (empty when the swap was deleted).
+func recoverRemoteSwaps(
+	ctx context.Context,
+	backend provider.Backend,
+	dir string,
+	listed []provider.RemoteEntry,
+	baseline map[string]BaselineEntry,
+	out map[string]RemoteEntry,
+	maxFileSizeBytes int64,
+) (map[string]string, error) {
+	swaps := make([]provider.RemoteEntry, 0, 1)
+	current := make(map[string]bool, len(listed))
+	for _, it := range listed {
+		if strings.HasPrefix(path.Base(it.RelPath), swapTempPrefix) {
+			swaps = append(swaps, it)
+			continue
+		}
+		current[it.RelPath] = true
+	}
+	if len(swaps) == 0 {
+		return nil, nil
+	}
+
+	baselineByFID := make(map[string]BaselineEntry)
+	baselineInDir := 0
+	for p, b := range baseline {
+		if ParentPath(p) != dir || b.EntryType != EntryFile {
+			continue
+		}
+		baselineInDir++
+		if b.RemoteID != "" {
+			baselineByFID[b.RemoteID] = b
+		}
+	}
+
+	resolved := make(map[string]string, len(swaps))
+	var unmatched []provider.RemoteEntry
+	for _, it := range swaps {
+		b, ok := baselineByFID[it.RemoteID]
+		if !ok || ParentPath(b.RelPath) != dir {
+			unmatched = append(unmatched, it)
+			continue
+		}
+		delete(out, it.RelPath)
+		if current[b.RelPath] {
+			if err := scanRemoteRetry(ctx, backend, func() error {
+				return backend.Delete(ctx, it.RelPath)
+			}); err != nil && !errors.Is(err, provider.ErrNotFound) {
+				return nil, fmt.Errorf("remove published remote swap %q (replacement %q kept): %w", it.RelPath, b.RelPath, err)
+			}
+			resolved[it.RelPath] = ""
+			slog.Info("removed leftover remote swap", "path", it.RelPath, "replacement", b.RelPath)
+			continue
+		}
+		if err := scanRemoteRetry(ctx, backend, func() error {
+			return backend.Move(ctx, it.RelPath, b.RelPath)
+		}); err != nil {
+			return nil, fmt.Errorf("restore remote swap %q to %q: %w", it.RelPath, b.RelPath, err)
+		}
+		out[b.RelPath] = remoteEntryFromListed(b.RelPath, it, maxFileSizeBytes)
+		current[b.RelPath] = true
+		resolved[it.RelPath] = b.RelPath
+		slog.Warn("restored interrupted remote overwrite", "path", b.RelPath, "swap", it.RelPath)
+	}
+	if len(unmatched) == 0 {
+		return resolved, nil
+	}
+
+	missing := 0
+	for p, b := range baseline {
+		if ParentPath(p) != dir || b.EntryType != EntryFile {
+			continue
+		}
+		if !current[p] {
+			missing++
+		}
+	}
+	if baselineInDir == 0 || missing > 0 {
+		return nil, fmt.Errorf("unresolved remote swap at %q; cannot confirm its replacement was published (baseline incomplete); restore or remove it manually before syncing", unmatched[0].RelPath)
+	}
+	for _, it := range unmatched {
+		if err := scanRemoteRetry(ctx, backend, func() error {
+			return backend.Delete(ctx, it.RelPath)
+		}); err != nil && !errors.Is(err, provider.ErrNotFound) {
+			return nil, fmt.Errorf("remove leftover remote swap %q: %w", it.RelPath, err)
+		}
+		delete(out, it.RelPath)
+		resolved[it.RelPath] = ""
+		slog.Info("removed leftover remote swap", "path", it.RelPath)
+	}
+	return resolved, nil
+}
+
+func remoteEntryFromListed(rel string, it provider.RemoteEntry, maxFileSizeBytes int64) RemoteEntry {
+	etype := EntryFile
+	sz := it.Size
+	if it.IsDir {
+		etype = EntryDir
+		sz = 0
+	}
+	return RemoteEntry{
+		RelPath:        rel,
+		EntryType:      etype,
+		RemoteID:       it.RemoteID,
+		RemoteParentID: it.ParentID,
+		Size:           sz,
+		ModTimeNs:      timeToUnixNano(it.ModTime),
+		HashAlgo:       normalizeHashAlgo(it.HashAlgo),
+		Hash:           it.Hash,
+		ETag:           it.ETag,
+		Skipped:        !it.IsDir && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
+	}
 }
 
 func isReservedRemotePath(relPath string) bool {

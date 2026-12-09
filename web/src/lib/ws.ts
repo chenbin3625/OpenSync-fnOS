@@ -237,8 +237,6 @@ export const useWSStore = create<WSState>((set, get) => ({
       set({
         status: 'disconnected',
         socket: null,
-        transferSnapshot: EMPTY_SNAPSHOT,
-        transferUpdatedAt: null,
       });
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);

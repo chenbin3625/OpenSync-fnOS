@@ -100,6 +100,22 @@ jobs:
           ls -la "${RELEASE_DIR}"
           cat "${RELEASE_DIR}/SHA256SUMS"
 
+      - name: Extract changelog for release notes
+        id: changelog
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          NOTES_FILE="${RUNNER_TEMP}/RELEASE_NOTES.md"
+          if ./scripts/extract-changelog.sh "${TAG}" > "${NOTES_FILE}"; then
+            echo "body_path=${NOTES_FILE}" >> "${GITHUB_OUTPUT}"
+            echo "generate_notes=false" >> "${GITHUB_OUTPUT}"
+            echo "Using CHANGELOG section for ${TAG}."
+          else
+            rm -f "${NOTES_FILE}"
+            echo "generate_notes=true" >> "${GITHUB_OUTPUT}"
+            echo "No CHANGELOG section for ${TAG}; falling back to generated release notes." >&2
+          fi
+
       - name: Remove stale release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,5 +136,6 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: OpenSync ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
+          body_path: ${{ steps.changelog.outputs.body_path }}
+          generate_release_notes: ${{ steps.changelog.outputs.generate_notes }}
           files: dist/release/*

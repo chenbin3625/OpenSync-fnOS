@@ -85,6 +85,26 @@ func TestDefaultCapabilities(t *testing.T) {
 		t.Fatalf("unexpected pan123 capabilities: %+v", p123)
 	}
 
+	c189 := DefaultCapabilities(DriverCloud189)
+	if !c189.HasFileID || c189.SupportsDelta || !c189.SupportsServerMove || c189.PreferredHash != HashMD5 || c189.DefaultQPS != 3.0 || c189.DefaultConcurrency != 3 {
+		t.Fatalf("unexpected cloud189 capabilities: %+v", c189)
+	}
+
+	p115 := DefaultCapabilities(DriverPan115)
+	if !p115.HasFileID || p115.SupportsDelta || !p115.SupportsServerMove || p115.PreferredHash != HashSHA1 || p115.DefaultQPS != 1.5 || p115.DefaultConcurrency != 2 {
+		t.Fatalf("unexpected pan115 capabilities: %+v", p115)
+	}
+
+	ali := DefaultCapabilities(DriverAliyunDrive)
+	if !ali.HasFileID || ali.SupportsDelta || !ali.SupportsServerMove || ali.PreferredHash != HashSHA1 || ali.DefaultQPS != 3.0 || ali.DefaultConcurrency != 2 {
+		t.Fatalf("unexpected aliyundrive capabilities: %+v", ali)
+	}
+
+	baidu := DefaultCapabilities(DriverBaiduPan)
+	if !baidu.HasFileID || baidu.SupportsDelta || !baidu.SupportsServerMove || baidu.PreferredHash != HashMD5 || baidu.DefaultQPS != 3.0 || baidu.DefaultConcurrency != 3 {
+		t.Fatalf("unexpected baidupan capabilities: %+v", baidu)
+	}
+
 	sftpCaps := DefaultCapabilities(DriverSFTP)
 	if sftpCaps.HasFileID || !sftpCaps.SupportsServerMove || sftpCaps.SupportsDelta || !sftpCaps.SupportsSetModTime || sftpCaps.PreferredHash != HashNone || sftpCaps.CaseInsensitive || sftpCaps.DefaultConcurrency != 3 {
 		t.Fatalf("unexpected sftp capabilities: %+v", sftpCaps)
@@ -110,6 +130,10 @@ func TestParseDriverType(t *testing.T) {
 		{"  QUARK ", DriverQuark},
 		{"  UC ", DriverUC},
 		{" PAN123 ", DriverPan123},
+		{" cloud189 ", DriverCloud189},
+		{" PAN115 ", DriverPan115},
+		{" AliyunDrive ", DriverAliyunDrive},
+		{" BaiduPan ", DriverBaiduPan},
 		{"OneDrive", DriverOneDrive},
 		{"gdrive", DriverGDrive},
 		{"  SFTP ", DriverSFTP},

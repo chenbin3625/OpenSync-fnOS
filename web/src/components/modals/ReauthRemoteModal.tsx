@@ -3,13 +3,12 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
   Button,
-  Checkbox,
   Collapse,
   Input,
   InputNumber,
-  Modal,
   Radio,
   RadioGroup,
+  SideSheet,
   Space,
   Spin,
   Tag,
@@ -17,8 +16,9 @@ import {
 } from '@douyinfe/semi-ui';
 import { IconTickCircle, IconWifi } from '@douyinfe/semi-icons';
 import { api, type RemoteItem, type RemoteTestResult } from '../../lib/api';
-import { DRIVER_META, formatBytes } from '../../lib/format';
+import { DRIVER_META, formatBytes, getQpsHintForDriver } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { describeRemoteError } from '../../lib/remoteError';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import { useViewport } from '../../lib/useViewport';
 import ProviderIcon from '../ProviderIcon';
@@ -27,7 +27,6 @@ import {
   createDefaultDriverAuthState,
   createDriverAuthStateFromRemote,
   getDefaultQpsForDriver,
-  getQpsHintForDriver,
   validateAndBuildDriverConfig,
   type DriverAuthState,
 } from '../wizard/CreateConnectionWizard';
@@ -62,8 +61,10 @@ export default function ReauthRemoteModal({
   const [customProxyUrl, setCustomProxyUrl] = useState('');
   const [rateLimitQps, setRateLimitQps] = useState<number>(0);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
-  const [saving, setSaving] = useState(false);
-  const [preserveSyncHistory, setPreserveSyncHistory] = useState(false);
+  const [savingAction, setSavingAction] = useState<'save' | 'save-test' | null>(null);
+  const [saveTestResult, setSaveTestResult] = useState<RemoteTestResult | null>(null);
+  const [preserveSyncHistory, setPreserveSyncHistory] = useState(true);
+  const saving = savingAction !== null;
   const { result: testResult, testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
     visible && remote ? JSON.stringify([remote.id, remote.proxy_url, proxyMode, customProxyUrl]) : null,
   );
@@ -76,8 +77,9 @@ export default function ReauthRemoteModal({
     setCustomProxyUrl(pMode === 'custom' ? (remote.proxy_url || '').trim() : '');
     setRateLimitQps(remote.rate_limit_qps || 0);
     setAuthState(createDriverAuthStateFromRemote(remote));
-    setPreserveSyncHistory(false);
-    setSaving(false);
+    setPreserveSyncHistory(true);
+    setSavingAction(null);
+    setSaveTestResult(null);
   }, [visible, remote]);
 
   const effectiveProxyUrl = useMemo(() => {
@@ -88,6 +90,7 @@ export default function ReauthRemoteModal({
 
   const handleTest = () => {
     if (!remote) return;
+    setSaveTestResult(null);
     return runTest(
       (signal) => api.testRemote(remote.id, signal),
       (res) => {
@@ -104,7 +107,7 @@ export default function ReauthRemoteModal({
           notify.success(`${remote.name}：${parts.join(' · ')}`);
         } else {
           notify.error(
-            `${remote.name} 连通性测试失败 (${res.latency_ms} ms)：${res.message || '请更新凭据或检查代理配置'}`,
+            `${remote.name} 连通性测试失败 (${res.latency_ms} ms)：${res.message || '请编辑连接与凭据或检查代理配置'}`,
           );
         }
         queryClient.invalidateQueries({ queryKey: ['remotes'] });
@@ -113,16 +116,16 @@ export default function ReauthRemoteModal({
     );
   };
 
-  const handleSave = async () => {
+  const buildUpdatePayload = () => {
     if (!remote) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
       notify.warning('连接名称不能为空');
-      return;
+      return null;
     }
     if (proxyMode === 'custom' && !customProxyUrl.trim()) {
       notify.warning('已选择自定义代理，请填写代理地址');
-      return;
+      return null;
     }
 
     const built = validateAndBuildDriverConfig({
@@ -133,55 +136,103 @@ export default function ReauthRemoteModal({
     });
     if ('error' in built) {
       notify.warning(built.error);
-      return;
+      return null;
     }
 
     const defaultQps = getDefaultQpsForDriver(remote.driver);
     const effectiveQps =
       defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
 
-    setSaving(true);
+    return {
+      name: trimmedName,
+      proxy_url: effectiveProxyUrl,
+      rate_limit_qps: effectiveQps,
+      preserve_sync_history: preserveSyncHistory,
+      ...(Object.keys(built.config).length > 0 ? { config: built.config } : {}),
+    };
+  };
+
+  const persistChanges = async (): Promise<boolean> => {
+    if (!remote) return false;
+    const payload = buildUpdatePayload();
+    if (!payload) return false;
+
     try {
-      await api.updateRemote(remote.id, {
-        name: trimmedName,
-        proxy_url: effectiveProxyUrl,
-        rate_limit_qps: effectiveQps,
-        preserve_sync_history: preserveSyncHistory,
-        ...(Object.keys(built.config).length > 0 ? { config: built.config } : {}),
-      });
+      await api.updateRemote(remote.id, payload);
       queryClient.invalidateQueries({ queryKey: ['remotes'] });
       queryClient.invalidateQueries({ queryKey: ['system-info'] });
-      notify.success('连接凭据与配置已更新');
-      onSaved();
+      return true;
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '更新连接凭据失败');
+      notify.error(err instanceof Error ? err.message : '保存连接与凭据失败');
+      return false;
+    }
+  };
+
+  const handleSave = async () => {
+    if (!remote) return;
+    setSavingAction('save');
+    try {
+      if (!(await persistChanges())) return;
+      notify.success('连接与凭据配置已保存');
+      onSaved();
     } finally {
-      setSaving(false);
+      setSavingAction(null);
+    }
+  };
+
+  const handleSaveAndTest = async () => {
+    if (!remote) return;
+    setSavingAction('save-test');
+    setSaveTestResult(null);
+    try {
+      if (!(await persistChanges())) return;
+
+      try {
+        const result = await api.testRemote(remote.id);
+        if (result.ok) {
+          notify.success(`已保存并连通「${remote.name}」（${result.latency_ms} ms）`);
+          onSaved();
+          return;
+        }
+        setSaveTestResult(result);
+        notify.error(
+          `配置已保存，但测试未通过：${result.message || '请检查连接配置后重试'}`,
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '测试连接失败';
+        setSaveTestResult({ ok: false, latency_ms: 0, message });
+        notify.error(`配置已保存，但测试未通过：${message}`);
+      }
+    } finally {
+      setSavingAction(null);
     }
   };
 
   const isAuthExpired = remote?.status === 'auth_expired';
+  const remoteErrorInfo = describeRemoteError(remote?.last_error, remote?.status);
 
   return (
-    <Modal
+    <SideSheet
       visible={visible && Boolean(remote)}
       title={
         remote ? (
           <Space spacing={8} wrap>
             <ProviderIcon driver={remote.driver} size="xs" />
-            <span>
-              更新凭据与认证 — {remote.name} ({DRIVER_META[remote.driver].label})
-            </span>
+            <span>编辑连接与凭据 — {remote.name}</span>
+            <Tag size="small" color="grey" type="light">
+              {DRIVER_META[remote.driver].label}
+            </Tag>
           </Space>
         ) : (
-          '更新凭据与认证'
+          '编辑连接与凭据'
         )
       }
-      width="min(660px, 94vw)"
-      centered
+      placement="right"
+      width="min(760px, 100vw)"
+      className="cs-app-drawer"
       maskClosable={false}
       onCancel={saving ? undefined : onCancel}
-      bodyStyle={isMobile ? { paddingTop: 8 } : { maxHeight: '72vh', overflowY: 'auto', paddingTop: 10 }}
+      bodyStyle={{ paddingTop: isMobile ? 8 : 10 }}
       footer={
         <div className="cs-modal-footer">
           <Space spacing={8} wrap>
@@ -194,48 +245,103 @@ export default function ReauthRemoteModal({
                 disabled={saving}
                 onClick={() => void handleTest()}
               >
-                测试连通性
+                测试已保存配置
               </Button>
             )}
+            <Text type="tertiary" size="small">
+              修改后的配置需保存后再测试
+            </Text>
             <Text type="tertiary" size="small">
               敏感凭据留空将保留原加密值
             </Text>
           </Space>
-          <Space spacing={8}>
-            <Button theme="light" type="tertiary" onClick={onCancel} disabled={saving}>
+          <Space spacing={8} wrap>
+            <Button theme="borderless" type="tertiary" onClick={onCancel} disabled={saving}>
               取消
             </Button>
             <Button
               type="primary"
               theme="solid"
-              loading={saving}
+              loading={savingAction === 'save'}
+              disabled={savingAction === 'save-test'}
               onClick={() => void handleSave()}
             >
               保存更新
+            </Button>
+            <Button
+              type="primary"
+              theme="light"
+              loading={savingAction === 'save-test'}
+              disabled={savingAction === 'save'}
+              onClick={() => void handleSaveAndTest()}
+            >
+              保存并测试
             </Button>
           </Space>
         </div>
       }
     >
       {remote && (
-        <Spin spinning={saving} tip="正在保存连接凭据…">
+        <Spin
+          spinning={saving}
+          tip={savingAction === 'save-test' ? '正在保存并测试连接…' : '正在保存连接与凭据…'}
+        >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <Checkbox
-              checked={preserveSyncHistory}
-              onChange={(event) => setPreserveSyncHistory(Boolean(event.target.checked))}
-            >
-              仍使用同一账号，保留同步历史
-            </Checkbox>
+            <div className="cs-field">
+              <label className="cs-field-label">同步历史处理方式</label>
+              <RadioGroup
+                type="button"
+                direction="vertical"
+                value={preserveSyncHistory ? 'preserve' : 'rebaseline'}
+                onChange={(event) =>
+                  setPreserveSyncHistory(event.target.value === 'preserve')
+                }
+                style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}
+              >
+                <Radio value="preserve">仅续期凭据（推荐，保留同步历史）</Radio>
+                <Radio value="rebaseline">更换账号或目录（会重建同步基线）</Radio>
+              </RadioGroup>
+              <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 6 }}>
+                仅续期不会重建目录树；修改服务地址、协议或根目录时请选择重建基线。
+              </Text>
+            </div>
+
+            {!preserveSyncHistory && (
+              <Banner
+                fullMode={false}
+                type="warning"
+                bordered
+                closeIcon={null}
+                title="将重建同步基线"
+                description="保存后会清空本地/远端目录树与基线、重置任务游标，并将待处理冲突标记为 stale；仅在更换账号、根目录或协议时使用。"
+              />
+            )}
+
             {(isAuthExpired || remote.last_error) && (
               <Banner
                 fullMode={false}
                 type="danger"
                 bordered
                 closeIcon={null}
-                title={isAuthExpired ? '当前连接凭据已过期' : '连接存在异常'}
+                title={isAuthExpired ? '当前连接凭据已过期' : remoteErrorInfo.summary}
                 description={
-                  remote.last_error ||
-                  '请通过下方表单重新认证或更新有效凭据，保存后状态将自动恢复就绪。'
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <span>
+                      {remote.last_error
+                        ? remoteErrorInfo.hint
+                        : '请通过下方表单编辑连接与凭据，保存后状态将自动恢复就绪。'}
+                    </span>
+                    {remote.last_error && (
+                      <Text
+                        size="small"
+                        type="tertiary"
+                        className="cs-mono"
+                        style={{ wordBreak: 'break-word', whiteSpace: 'pre-wrap' }}
+                      >
+                        {remote.last_error}
+                      </Text>
+                    )}
+                  </div>
                 }
               />
             )}
@@ -273,6 +379,17 @@ export default function ReauthRemoteModal({
                     )}
                   </Space>
                 }
+              />
+            )}
+
+            {saveTestResult && !saveTestResult.ok && (
+              <Banner
+                fullMode={false}
+                type="danger"
+                bordered
+                closeIcon={null}
+                title="保存已成功，但测试未通过"
+                description={saveTestResult.message || '请检查连接配置后重试。'}
               />
             )}
 
@@ -337,6 +454,6 @@ export default function ReauthRemoteModal({
           </div>
         </Spin>
       )}
-    </Modal>
+    </SideSheet>
   );
 }

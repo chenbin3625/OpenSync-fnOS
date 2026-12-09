@@ -4,7 +4,7 @@ import {
   Button,
   Card,
   List,
-  Modal,
+  SideSheet,
   Space,
   Tag,
   Typography,
@@ -228,7 +228,7 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
   };
 
   return (
-    <Modal
+    <SideSheet
       visible={visible && Boolean(remote)}
       title={
         remote ? (
@@ -240,10 +240,11 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
           'rclone crypt 独立解密指南'
         )
       }
-      width="min(700px, 94vw)"
-      centered
+      placement="right"
+      width="min(760px, 100vw)"
+      className="cs-app-drawer"
       onCancel={onCancel}
-      bodyStyle={isMobile ? { paddingTop: 8 } : { maxHeight: '74vh', overflowY: 'auto', paddingTop: 10 }}
+      bodyStyle={{ paddingTop: isMobile ? 8 : 10 }}
       footer={
         <div className="cs-modal-footer">
           <Text type="tertiary" size="small">
@@ -378,6 +379,6 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
           </Card>
         </div>
       )}
-    </Modal>
+    </SideSheet>
   );
 }

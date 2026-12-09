@@ -8,8 +8,8 @@ import {
   Input,
   InputGroup,
   List,
-  Modal,
   Popover,
+  SideSheet,
   Space,
   Spin,
   Tag,
@@ -441,18 +441,37 @@ export default function FolderPickerModal({
   );
 
   return (
-    <Modal
+    <SideSheet
       visible={visible}
       title={resolvedTitle}
-      width="min(580px, 94vw)"
-      centered
-      zIndex={1060}
+      placement="right"
+      width="min(760px, 100vw)"
+      className="cs-app-drawer"
+      zIndex={1006}
       onCancel={onCancel}
-      onOk={handleConfirm}
-      okButtonProps={{ disabled: mode === 'local' && Boolean(selectedLocalConflict) }}
-      okText="选择此目录"
-      cancelText="取消"
       bodyStyle={{ paddingTop: 10 }}
+      footer={
+        <div className="cs-modal-footer">
+          <Text size="small" type="tertiary">
+            {mode === 'local'
+              ? '仅可选择已授权的本地共享目录'
+              : '支持输入不存在的新目录，首次同步时自动创建'}
+          </Text>
+          <Space spacing={8}>
+            <Button theme="borderless" type="tertiary" onClick={onCancel}>
+              取消
+            </Button>
+            <Button
+              theme="solid"
+              type="primary"
+              disabled={mode === 'local' && Boolean(selectedLocalConflict)}
+              onClick={handleConfirm}
+            >
+              选择此目录
+            </Button>
+          </Space>
+        </div>
+      }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {/* Manual Path Input */}
@@ -546,7 +565,7 @@ export default function FolderPickerModal({
           headerStyle={{ padding: '7px 10px', backgroundColor: 'var(--semi-color-fill-0)' }}
           bodyStyle={{ padding: 0 }}
         >
-          <div style={{ maxHeight: 280, minHeight: 168, overflowY: 'auto' }}>
+          <div style={{ maxHeight: 'min(52vh, 520px)', minHeight: 168, overflowY: 'auto' }}>
             {mode === 'remote' && !remoteId ? (
               <EmptyState
                 variant="noAccess"
@@ -919,6 +938,6 @@ export default function FolderPickerModal({
             : '单击选中云端目录，双击进入子目录；也可在上方直接输入如 /Backups/NAS，不存在的目录将在首次同步时自动创建。'}
         </Text>
       </div>
-    </Modal>
+    </SideSheet>
   );
 }

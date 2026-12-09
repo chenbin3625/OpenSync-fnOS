@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Banner,
   Button,
@@ -34,8 +34,8 @@ import {
   type SystemStats,
   type TransferLogItem,
 } from '../../lib/api';
-import type { SpeedSample } from '../../lib/ws';
 import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
+import { describeRemoteError } from '../../lib/remoteError';
 import {
   ACTION_TYPE_TEXT,
   SYNOLOGY_MODE_LABELS,
@@ -55,15 +55,15 @@ import { useViewport } from '../../lib/useViewport';
 import {
   EmptyState,
   ListSkeleton,
-  StatusBadge,
+  STATUS_TONE_TAG_COLOR,
+  StatusTag,
   TableSkeleton,
   type StatusTone,
 } from '../SemiFeedback';
-import SpeedChart from '../SpeedChart';
+import RemoteErrorNotice from '../RemoteErrorNotice';
 import TrimAclHint from '../TrimAclHint';
 
 const { Text, Title } = Typography;
-const LOG_TABLE_SCROLL = { x: 'max(100%, 760px)' };
 
 export interface OverviewTabProps {
   remote: RemoteItem;
@@ -71,7 +71,6 @@ export interface OverviewTabProps {
   tasksLoading?: boolean;
   stats: SystemStats | null;
   statsLoading?: boolean;
-  speedHistory: SpeedSample[];
   activeTransfers: ActiveTransfer[];
   conflictCount: number;
   onRefreshAll: () => void;
@@ -90,7 +89,6 @@ export default function OverviewTab({
   tasksLoading = false,
   stats,
   statsLoading = false,
-  speedHistory,
   activeTransfers,
   conflictCount,
   onRefreshAll,
@@ -99,7 +97,8 @@ export default function OverviewTab({
   onCreateTask,
   onEditTask,
 }: OverviewTabProps) {
-  const { isMobile, isCompact } = useViewport();
+  const { isMobile, isCompact, isWide, isNarrow } = useViewport();
+  const showCardLayout = isMobile || isNarrow;
   const { result: testResult, testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
     JSON.stringify([remote.id, remote.proxy_url]),
   );
@@ -110,7 +109,7 @@ export default function OverviewTab({
   const loadRecentLogs = useCallback(async () => {
     setLogsLoading(true);
     try {
-      const res = await api.searchLogs({ remote_id: remote.id, limit: 8 });
+      const res = await api.searchLogs({ remote_id: remote.id, limit: 12 });
       setRecentLogs(res.items ?? []);
     } catch {
       setRecentLogs([]);
@@ -123,7 +122,7 @@ export default function OverviewTab({
     let active = true;
     setLogsLoading(true);
     api
-      .searchLogs({ remote_id: remote.id, limit: 8 })
+      .searchLogs({ remote_id: remote.id, limit: 12 })
       .then((res) => {
         if (active) setRecentLogs(res.items ?? []);
       })
@@ -187,6 +186,20 @@ export default function OverviewTab({
     (err) => notify.error(err instanceof Error ? err.message : '测试连接失败'),
   );
 
+  const handleTestCard = () => {
+    if (!testing) void handleTestRemote();
+  };
+
+  const runTestRef = useRef(runTest);
+  runTestRef.current = runTest;
+  useEffect(() => {
+    void runTestRef.current(
+      (signal) => api.testRemote(remote.id, signal),
+      () => {},
+      () => {},
+    );
+  }, [remote.id]);
+
   const handleQuickRunTask = async (task: SyncTaskItem) => {
     setTriggeringTaskId(task.id);
     try {
@@ -215,45 +228,39 @@ export default function OverviewTab({
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 164,
+      width: '18%',
       render: (ts: number) => (
-        <span className="cs-mono" style={{ whiteSpace: 'nowrap' }}>
-          {formatTimestamp(ts)}
-        </span>
-      ),
-    },
-    {
-      title: '源目录',
-      dataIndex: 'task_id',
-      width: 180,
-      render: (taskId: string) => (
         <Text
           className="cs-mono"
           ellipsis={{ showTooltip: true }}
           style={{ display: 'block', maxWidth: '100%' }}
         >
-          {taskPathMap.get(taskId) ?? taskId.slice(0, 8)}
+          {formatTimestamp(ts)}
         </Text>
       ),
     },
     {
       title: '动作',
       dataIndex: 'action_type',
-      width: 88,
+      width: '12%',
       render: (action: string, record) => (
-        <Tag
-          size="small"
-          color={record.status === 'failed' ? 'red' : 'grey'}
-          type="light"
-          style={{ whiteSpace: 'nowrap' }}
-        >
-          {ACTION_TYPE_TEXT[action] ?? action}
-        </Tag>
+        <span title={ACTION_TYPE_TEXT[action] ?? action} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+          <Tag
+            size="small"
+            color={record.status === 'failed' ? 'red' : 'grey'}
+            type="light"
+            style={{ whiteSpace: 'nowrap' }}
+          >
+            {ACTION_TYPE_TEXT[action] ?? action}
+          </Tag>
+        </span>
       ),
     },
     {
-      title: '文件路径',
+      title: '文件路径 / 任务',
       dataIndex: 'rel_path',
+      width: '50%',
+      ellipsis: { showTitle: false },
       render: (path: string, record) => {
         const isAclErr = Boolean(record.error_msg && isTrimAclPermissionError(record.error_msg));
         return (
@@ -264,6 +271,15 @@ export default function OverviewTab({
               style={{ display: 'block', maxWidth: '100%' }}
             >
               {path}
+            </Text>
+            <Text
+              size="small"
+              type="tertiary"
+              className="cs-mono"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
+            >
+              {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
             </Text>
             {record.error_msg &&
               (isAclErr ? (
@@ -345,7 +361,7 @@ export default function OverviewTab({
     {
       title: '大小',
       dataIndex: 'bytes',
-      width: 100,
+      width: '10%',
       render: (bytes: number) => (
         <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
           {formatBytes(bytes)}
@@ -355,26 +371,14 @@ export default function OverviewTab({
     {
       title: '状态',
       dataIndex: 'status',
-      width: 80,
+      width: '10%',
       render: (status: string) => {
-        if (status === 'ok' || status === 'success') {
-          return (
-            <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>
-              成功
-            </Text>
-          );
-        }
-        if (status === 'failed' || status === 'error') {
-          return (
-            <Tag size="small" color="red" type="light" style={{ whiteSpace: 'nowrap' }}>
-              失败
-            </Tag>
-          );
-        }
+        const meta = getStatusTagMeta(status);
         return (
-          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
-            {getStatusTagMeta(status).label}
-          </Tag>
+          <StatusTag
+            label={status === 'failed' || status === 'error' ? '失败' : meta.label}
+            color={meta.color}
+          />
         );
       },
     },
@@ -387,16 +391,29 @@ export default function OverviewTab({
     flexDirection: 'column' as const,
   };
   const kpiCardBodyStyle = {
-    padding: isMobile ? '10px 12px' : '14px 16px',
+    padding: isMobile ? '10px 12px' : isWide ? '16px 20px' : '14px 16px',
     flex: 1,
     display: 'flex',
     flexDirection: 'column' as const,
     justifyContent: 'space-between',
   };
+  const cardHeaderPadding = isMobile ? '10px 12px' : isWide ? '13px 18px' : '11px 16px';
+  const cardBodyPadding = isMobile ? '10px 12px' : isWide ? '14px 18px' : '12px 16px';
 
   return (
     <div className="cs-stack">
       {/* Conditional Alert Banners */}
+      {(remote.status === 'error' ||
+        (Boolean(remote.last_error) && remote.status !== 'auth_expired')) && (
+        <RemoteErrorNotice
+          message={remote.last_error}
+          status={remote.status}
+          onEdit={() => onOpenReauth(remote)}
+          onTest={handleTestCard}
+          testing={testing}
+        />
+      )}
+
       {remote.status === 'auth_expired' && (
         <Banner
           fullMode={false}
@@ -595,31 +612,43 @@ export default function OverviewTab({
           </Text>
         </Card>
 
-        <Card style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 4,
-              minHeight: 20,
-              height: 20,
-            }}
-          >
-            <Text size="small" type="tertiary" style={{ lineHeight: '20px' }}>
-              云端状态
-            </Text>
-            <Button
-              size="small"
-              theme="borderless"
-              type="primary"
-              loading={testing}
-              style={{ padding: '0 4px', height: 20, lineHeight: '20px', flexShrink: 0 }}
-              onClick={() => void handleTestRemote()}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-label="测试云端连通性与配额"
+          style={{
+            cursor: 'pointer',
+            height: '100%',
+            minWidth: 0,
+            display: 'flex',
+            flexDirection: 'column',
+          }}
+          onClick={handleTestCard}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handleTestCard();
+            }
+          }}
+        >
+          <Card shadows="hover" style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 4,
+                minHeight: 20,
+                height: 20,
+              }}
             >
-              {isCompact ? '测试' : '测试连接'}
-            </Button>
-          </div>
+              <Text size="small" type="tertiary" style={{ lineHeight: '20px' }}>
+                云端状态
+              </Text>
+              <Text size="small" type="primary" style={{ flexShrink: 0 }}>
+                {testing ? '测试中…' : isCompact ? '点击测试' : '点击卡片测试'}
+              </Text>
+            </div>
 
           {quotaTotal > 0 ? (
             <>
@@ -658,7 +687,7 @@ export default function OverviewTab({
                   display: 'flex',
                   alignItems: 'center',
                   gap: 6,
-                  flexWrap: 'nowrap',
+                  flexWrap: isCompact ? 'wrap' : 'nowrap',
                   minWidth: 0,
                   minHeight: 25,
                   margin: '4px 0 2px',
@@ -670,10 +699,20 @@ export default function OverviewTab({
                   ellipsis={{ showTooltip: true }}
                   style={{
                     minWidth: 0,
-                    color: conflictCount > 0 ? 'var(--semi-color-warning)' : undefined,
+                    color: testResult
+                      ? testResult.ok
+                        ? 'var(--semi-color-success)'
+                        : 'var(--semi-color-danger)'
+                      : undefined,
                   }}
                 >
-                  {conflictCount > 0 ? `${conflictCount} 条冲突` : '双端一致'}
+                  {testing
+                    ? '检测中'
+                    : testResult
+                      ? testResult.ok
+                        ? '连接正常'
+                        : '连接异常'
+                      : '待检测'}
                 </Text>
                 <Tag
                   size="small"
@@ -682,7 +721,13 @@ export default function OverviewTab({
                   style={{ flexShrink: 0 }}
                   prefixIcon={remote.crypt_enabled ? <IconLock size="small" /> : undefined}
                 >
-                  {remote.crypt_enabled ? 'rclone crypt' : '明文同步'}
+                  {remote.crypt_enabled
+                    ? isCompact
+                      ? 'crypt'
+                      : 'rclone crypt'
+                    : isCompact
+                      ? '明文'
+                      : '明文同步'}
                 </Tag>
               </div>
               <Text
@@ -693,18 +738,25 @@ export default function OverviewTab({
               >
                 {testResult?.ok
                   ? `延迟 ${testResult.latency_ms} ms`
-                  : isCompact
-                    ? '点右上角测速与配额'
-                    : '点右上角测试连通与配额'}
+                  : testResult
+                    ? describeRemoteError(
+                        testResult.message || remote.last_error,
+                        remote.status,
+                      ).summary
+                    : isCompact
+                      ? '点击卡片测速与配额'
+                      : '点击卡片测试连通与配额'}
               </Text>
             </>
           )}
-        </Card>
+          </Card>
+        </div>
       </div>
 
       {/* Compact Connection Parameters Strip (Semi Descriptions) */}
-      <Card bodyStyle={{ padding: '10px 16px' }}>
+      <Card bodyStyle={{ padding: isMobile ? '10px 12px' : isWide ? '12px 20px' : '10px 16px' }}>
         <Descriptions
+          className="cs-desc-grid-4"
           row
           size="small"
           data={[
@@ -736,7 +788,7 @@ export default function OverviewTab({
       {/* 2-Column Content Grid */}
       <div className="cs-overview-split">
         <Card
-          title="实时传输速率"
+          title="同步任务队列"
           headerExtraContent={
             <Text
               size="small"
@@ -745,13 +797,13 @@ export default function OverviewTab({
               style={{ display: 'inline-flex', alignItems: 'center', height: 24 }}
             >
               {remoteTransfers.length > 0
-                ? `${remoteTransfers.length} 项 · ${formatSpeed(combinedSpeedBps)}`
-                : '空闲'}
+                ? `${remoteTransfers.length} 项同步中`
+                : '队列空闲'}
             </Text>
           }
-          headerStyle={{ padding: '11px 16px' }}
+          headerStyle={{ padding: cardHeaderPadding }}
           bodyStyle={{
-            padding: '12px 16px',
+            padding: cardBodyPadding,
             display: 'flex',
             flexDirection: 'column',
             gap: 10,
@@ -760,13 +812,11 @@ export default function OverviewTab({
           }}
           style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
-          <SpeedChart samples={speedHistory} height={104} />
-
           {remoteTransfers.length > 0 ? (
             <List
               size="small"
               bordered
-              style={{ maxHeight: 220, overflowY: 'auto' }}
+              style={{ maxHeight: isWide ? 280 : 220, overflowY: 'auto' }}
               dataSource={remoteTransfers}
               renderItem={(tr) => {
                 const pct =
@@ -802,9 +852,6 @@ export default function OverviewTab({
                               {tr.rel_path}
                             </Text>
                           </div>
-                          <Text className="cs-mono" strong style={{ flexShrink: 0 }}>
-                            {formatSpeed(tr.speed_bps)}
-                          </Text>
                         </div>
                         <Progress percent={pct} size="small" />
                         <div
@@ -833,7 +880,7 @@ export default function OverviewTab({
                 variant="idle"
                 layout="horizontal"
                 compact
-                title="当前无活跃传输队列"
+                title="当前同步队列为空"
                 description="本地变更或轮询触发后将实时展示传输进度"
               />
             </div>
@@ -865,9 +912,9 @@ export default function OverviewTab({
               </Button>
             </Space>
           }
-          headerStyle={{ padding: '11px 16px' }}
+          headerStyle={{ padding: cardHeaderPadding }}
           bodyStyle={{
-            padding: '12px 16px',
+            padding: cardBodyPadding,
             display: 'flex',
             flexDirection: 'column',
             gap: 10,
@@ -901,8 +948,8 @@ export default function OverviewTab({
             <List
               size="small"
               bordered
-              style={{ maxHeight: 268, overflowY: 'auto' }}
-              dataSource={tasks.slice(0, 6)}
+              style={{ maxHeight: isWide ? 340 : 268, overflowY: 'auto' }}
+              dataSource={tasks.slice(0, isWide ? 10 : 6)}
               renderItem={(task) => {
                 const modeLabel = SYNOLOGY_MODE_LABELS[task.mode]?.short ?? task.mode;
                 const isRun = ['running', 'scanning', 'diffing'].includes(task.status);
@@ -922,22 +969,22 @@ export default function OverviewTab({
                 return (
                   <List.Item
                     key={task.id}
-                    style={{ padding: '9px 12px' }}
+                    style={{ padding: isMobile ? '9px 10px' : '9px 12px' }}
                     main={
                       <div style={{ minWidth: 0, flex: 1 }}>
-                        <Space spacing={6} wrap>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                           <Text
                             strong
                             className="cs-mono"
                             ellipsis={{ showTooltip: true }}
-                            style={{ maxWidth: isMobile ? '100%' : 240 }}
+                            style={{ minWidth: 0, flex: '0 1 auto', maxWidth: '100%' }}
                           >
                             {task.local_path}
                           </Text>
-                          <Tag size="small" color="grey" type="light">
+                          <Tag size="small" color="grey" type="light" style={{ flexShrink: 0 }}>
                             {modeLabel}
                           </Tag>
-                        </Space>
+                        </div>
                         <Text
                           size="small"
                           type="tertiary"
@@ -948,10 +995,9 @@ export default function OverviewTab({
                           {getSyncDirectionArrow(task.mode)} {task.remote_path}
                         </Text>
                         <Space spacing={6} style={{ marginTop: 3 }} wrap>
-                          <StatusBadge
-                            tone={tone}
+                          <StatusTag
                             label={getStatusTagMeta(task.status).label}
-                            textType={isErr ? 'danger' : 'tertiary'}
+                            color={STATUS_TONE_TAG_COLOR[tone]}
                           />
                           {isTrimAclPermissionError(task.last_error) && (
                             <Popover
@@ -1060,16 +1106,16 @@ export default function OverviewTab({
             </Button>
           </Space>
         }
-        headerStyle={{ padding: '11px 16px' }}
+        headerStyle={{ padding: cardHeaderPadding }}
         bodyStyle={{ padding: 0 }}
       >
         {logsLoading && recentLogs.length === 0 ? (
-          isMobile ? (
+          showCardLayout ? (
             <ListSkeleton rows={4} />
           ) : (
             <TableSkeleton rows={4} />
           )
-        ) : isMobile ? (
+        ) : showCardLayout ? (
           recentLogs.length === 0 ? (
             <EmptyState
               variant="noContent"
@@ -1084,7 +1130,7 @@ export default function OverviewTab({
               dataSource={recentLogs}
               renderItem={(record) => {
                 const isFailed = record.status === 'failed' || record.status === 'error';
-                const isOk = record.status === 'ok' || record.status === 'success';
+                const statusMeta = getStatusTagMeta(record.status);
                 return (
                   <List.Item
                     key={record.id}
@@ -1096,19 +1142,10 @@ export default function OverviewTab({
                             <Tag size="small" color={isFailed ? 'red' : 'grey'} type="light">
                               {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
                             </Tag>
-                            {isFailed ? (
-                              <Tag size="small" color="red" type="light">
-                                失败
-                              </Tag>
-                            ) : isOk ? (
-                              <Text size="small" type="secondary">
-                                成功
-                              </Text>
-                            ) : (
-                              <Tag size="small" color="grey" type="light">
-                                {getStatusTagMeta(record.status).label}
-                              </Tag>
-                            )}
+                            <StatusTag
+                              label={isFailed ? '失败' : statusMeta.label}
+                              color={statusMeta.color}
+                            />
                           </Space>
                           <Text size="small" type="tertiary" className="cs-mono">
                             {formatTimestamp(record.created_at)}
@@ -1152,7 +1189,6 @@ export default function OverviewTab({
             rowKey="id"
             loading={logsLoading}
             pagination={false}
-            scroll={LOG_TABLE_SCROLL}
             columns={logColumns}
             dataSource={recentLogs}
             empty={

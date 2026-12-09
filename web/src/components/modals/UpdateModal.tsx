@@ -5,7 +5,7 @@ import {
   Card,
   Collapsible,
   List,
-  Modal,
+  SideSheet,
   Space,
   Tag,
   Typography,
@@ -20,7 +20,6 @@ import {
 } from '@douyinfe/semi-icons';
 import { api, type ReleaseAsset, type UpdateCheckResult } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
-import { useViewport } from '../../lib/useViewport';
 
 const { Text, Title } = Typography;
 
@@ -71,8 +70,7 @@ export default function UpdateModal({
   onRecheck,
   onDismissVersion,
 }: UpdateModalProps) {
-  const { isMobile } = useViewport();
-  const [showAllAssets, setShowAllAssets] = useState(false);
+  const [showAllAssets, setShowAllAssets] = useState(true);
 
   const hasUpdate = Boolean(updateInfo?.has_update);
   const latestVersion = updateInfo?.latest_version || '';
@@ -81,25 +79,18 @@ export default function UpdateModal({
   const publishedText = formatPublishedAt(updateInfo?.published_at);
 
   return (
-    <Modal
+    <SideSheet
       visible={visible}
       onCancel={onCancel}
       title={hasUpdate ? `发现新版本 v${latestVersion}` : '版本与更新'}
-      width={isMobile ? 'calc(100vw - 24px)' : 600}
-      bodyStyle={{ maxHeight: '72vh', overflowY: 'auto', paddingBottom: 12 }}
+      placement="right"
+      width="min(680px, 100vw)"
+      className="cs-app-drawer"
+      bodyStyle={{ paddingBottom: 12 }}
       footer={
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 8,
-          }}
-        >
-          <Space spacing={8}>
+        <div className="cs-modal-footer">
+          <Space spacing={8} wrap>
             <Button
-              size="small"
               theme="light"
               type="tertiary"
               icon={<IconRefresh />}
@@ -110,7 +101,6 @@ export default function UpdateModal({
             </Button>
             {hasUpdate && latestVersion && !isDismissed && (
               <Button
-                size="small"
                 theme="borderless"
                 type="tertiary"
                 onClick={() => {
@@ -126,7 +116,6 @@ export default function UpdateModal({
           <Space spacing={8}>
             {updateInfo?.release_url && (
               <Button
-                size="small"
                 theme="light"
                 type="tertiary"
                 icon={<IconExternalOpen />}
@@ -139,7 +128,6 @@ export default function UpdateModal({
             )}
             {recommended ? (
               <Button
-                size="small"
                 theme="solid"
                 type="primary"
                 icon={<IconDownload />}
@@ -148,7 +136,7 @@ export default function UpdateModal({
                 下载更新包
               </Button>
             ) : (
-              <Button size="small" theme="solid" type="primary" onClick={onCancel}>
+              <Button theme="solid" type="primary" onClick={onCancel}>
                 关闭
               </Button>
             )}
@@ -300,7 +288,7 @@ export default function UpdateModal({
         {/* Release Notes */}
         {updateInfo?.release_notes && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <Title heading={6} style={{ margin: 0, fontSize: 13 }}>
+            <Title heading={6} style={{ margin: 0 }}>
               更新日志（{updateInfo.release_name || updateInfo.tag_name}）
             </Title>
             <Card
@@ -317,7 +305,7 @@ export default function UpdateModal({
                   whiteSpace: 'pre-wrap',
                   wordBreak: 'break-word',
                   fontFamily: 'inherit',
-                  fontSize: 12.5,
+                  fontSize: 'var(--fn-font-xs)',
                   lineHeight: 1.6,
                   color: 'var(--semi-color-text-1)',
                 }}
@@ -402,6 +390,6 @@ export default function UpdateModal({
           </div>
         )}
       </div>
-    </Modal>
+    </SideSheet>
   );
 }

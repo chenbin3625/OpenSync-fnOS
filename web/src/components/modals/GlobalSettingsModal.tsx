@@ -8,11 +8,11 @@ import {
   Input,
   InputNumber,
   List,
-  Modal,
   Popconfirm,
   Progress,
   Row,
   Select,
+  SideSheet,
   Space,
   Switch,
   TabPane,
@@ -30,11 +30,8 @@ import {
   IconDownload,
   IconExternalOpen,
   IconFolder,
-  IconGlobe,
   IconPlus,
   IconRefresh,
-  IconSetting,
-  IconShield,
   IconTickCircle,
 } from '@douyinfe/semi-icons';
 import {
@@ -60,7 +57,7 @@ import {
   EmptyState,
   FormSkeleton,
   ListSkeleton,
-  StatusBadge,
+  StatusTag,
   TableSkeleton,
 } from '../SemiFeedback';
 
@@ -362,7 +359,7 @@ export default function GlobalSettingsModal({
     {
       title: '已添加存储',
       dataIndex: 'name',
-      width: 190,
+      width: '30%',
       ellipsis: { showTitle: false },
       render: (name: string, record) => {
         const driverLabel = record.driver
@@ -396,26 +393,23 @@ export default function GlobalSettingsModal({
     {
       title: '出口方式',
       dataIndex: 'proxy_source',
-      width: 102,
+      width: '16%',
       render: (_: unknown, record) => renderProxySourceTag(record),
     },
     {
       title: '状态',
       dataIndex: 'reachable',
-      width: 82,
+      width: '11%',
       render: (reachable: boolean) =>
-        reachable ? (
-          <StatusBadge tone="normal" label="可用" />
-        ) : (
-          <Tag size="small" color="red" type="light">
-            不可用
-          </Tag>
-        ),
+        <StatusTag
+          label={reachable ? '可用' : '不可用'}
+          color={reachable ? 'green' : 'red'}
+        />,
     },
     {
       title: '延迟',
       dataIndex: 'latency_ms',
-      width: 76,
+      width: '10%',
       render: (ms: number, record) => (
         <span
           className="cs-mono"
@@ -435,6 +429,7 @@ export default function GlobalSettingsModal({
     {
       title: '诊断信息',
       dataIndex: 'error',
+      width: '33%',
       ellipsis: { showTitle: false },
       render: (err: string | undefined, record) =>
         record.reachable ? (
@@ -479,11 +474,12 @@ export default function GlobalSettingsModal({
   }, [schedule.start_hour, schedule.end_hour]);
 
   return (
-    <Modal
+    <SideSheet
       visible={visible}
       title="全局设置"
-      width="min(760px, 94vw)"
-      centered
+      placement="right"
+      width="min(860px, 100vw)"
+      className="cs-app-drawer"
       onCancel={saveMutation.isPending ? undefined : onCancel}
       bodyStyle={{ paddingTop: 4 }}
       footer={
@@ -500,7 +496,6 @@ export default function GlobalSettingsModal({
             )}
             {isDirty && (
               <Button
-                size="small"
                 theme="borderless"
                 type="tertiary"
                 icon={<IconRefresh />}
@@ -545,15 +540,7 @@ export default function GlobalSettingsModal({
           onChange={(k) => setActiveTab(k as 'general' | 'network' | 'system')}
         >
           {/* Tab 1: General */}
-          <TabPane
-            itemKey="general"
-            tab={
-              <Space spacing={6}>
-                <IconSetting size="small" />
-                <span>常规</span>
-              </Space>
-            }
-          >
+          <TabPane itemKey="general" tab="常规">
             <div className="cs-modal-tab-body">
               <Row gutter={[16, 12]}>
                 <Col xs={24} sm={12}>
@@ -769,15 +756,7 @@ export default function GlobalSettingsModal({
           </TabPane>
 
           {/* Tab 2: Network & Proxy */}
-          <TabPane
-            itemKey="network"
-            tab={
-              <Space spacing={6}>
-                <IconGlobe size="small" />
-                <span>网络与代理</span>
-              </Space>
-            }
-          >
+          <TabPane itemKey="network" tab="网络与代理">
             <div className="cs-modal-tab-body">
               <div className="cs-field">
                 <label className="cs-field-label">全局代理（HTTP / HTTPS / SOCKS5）</label>
@@ -856,13 +835,10 @@ export default function GlobalSettingsModal({
                                       )}
                                     </Space>
                                     <Space spacing={6}>
-                                      {record.reachable ? (
-                                        <StatusBadge tone="normal" label="可用" />
-                                      ) : (
-                                        <Tag size="small" color="red" type="light">
-                                          不可用
-                                        </Tag>
-                                      )}
+                                      <StatusTag
+                                        label={record.reachable ? '可用' : '不可用'}
+                                        color={record.reachable ? 'green' : 'red'}
+                                      />
                                       <Text size="small" type="tertiary" className="cs-mono">
                                         {record.latency_ms} ms
                                       </Text>
@@ -893,7 +869,6 @@ export default function GlobalSettingsModal({
                       size="small"
                       rowKey={(r) => r?.remote_id || r?.name || ''}
                       loading={testingProxy}
-                      scroll={{ x: 'max(100%, 620px)' }}
                       columns={proxyColumns}
                       dataSource={proxyResults}
                       pagination={false}
@@ -917,15 +892,7 @@ export default function GlobalSettingsModal({
           </TabPane>
 
           {/* Tab 3: System & Maintenance */}
-          <TabPane
-            itemKey="system"
-            tab={
-              <Space spacing={6}>
-                <IconShield size="small" />
-                <span>系统与维护</span>
-              </Space>
-            }
-          >
+          <TabPane itemKey="system" tab="系统与维护">
             <div className="cs-modal-tab-body">
               {(sysInfoLoading || sysStatsLoading) && !sysInfo ? (
                 <ListSkeleton rows={5} />
@@ -1041,6 +1008,7 @@ export default function GlobalSettingsModal({
                 {sysInfo && (
                   <Card bodyStyle={{ padding: '10px 14px' }} style={{ backgroundColor: 'var(--semi-color-fill-0)' }}>
                     <Descriptions
+                      className="cs-desc-grid-4"
                       row
                       size="small"
                       data={[
@@ -1215,6 +1183,6 @@ export default function GlobalSettingsModal({
           </TabPane>
         </Tabs>
       )}
-    </Modal>
+    </SideSheet>
   );
 }

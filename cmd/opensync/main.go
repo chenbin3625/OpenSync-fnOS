@@ -114,9 +114,13 @@ func main() {
 		}
 	}
 
-	// Register clean-room Quark/UC Pan, dual-protocol 123Pan, and pure-Go S3 openers for direct & rclone-crypt usage.
+	// Register pure-Go cloud drive openers for direct & rclone-crypt usage.
 	provider.RegisterQuarkOpener(api.NewQuarkOpener())
 	provider.RegisterPan123Opener(api.NewPan123Opener())
+	provider.RegisterCloud189Opener(api.NewCloud189Opener())
+	provider.RegisterPan115Opener(api.NewPan115Opener())
+	provider.RegisterAliyunDriveOpener(api.NewAliyunDriveOpener())
+	provider.RegisterBaiduPanOpener(api.NewBaiduPanOpener())
 	provider.RegisterS3Opener(api.NewS3Opener())
 
 	// Initialize selective rclone + Quark provider factory backed by SQLite storage.

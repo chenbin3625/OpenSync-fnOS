@@ -134,7 +134,7 @@ export default function ActivityPopover({
     <div className="cs-popover-body">
       <div className="cs-popover-head">
         <Space spacing={8} align="center">
-          <Text strong className="cs-section-title">实时活动</Text>
+          {!isMobile && <Text strong className="cs-section-title">实时活动</Text>}
           <Tag size="small" color={isSyncing ? 'blue' : 'grey'} type="light">
             {isSyncing ? `同步中 · ${activeTransfers.length}` : '空闲'}
           </Tag>
@@ -393,21 +393,27 @@ export default function ActivityPopover({
       aria-label="查看实时活动与传输状态"
     >
       <span className="cs-activity-speeds cs-mono">
-        <span className={`cs-activity-speed-item${upBps > 0 ? ' is-active' : ''}`}>
-          <span className="cs-activity-arrow-up" aria-hidden="true">↑</span>
-          <span>{formatSpeed(upBps)}</span>
-        </span>
-        {!isCompact && (
-          <span className="cs-activity-sep" aria-hidden="true">·</span>
-        )}
-        <span className={`cs-activity-speed-item${downBps > 0 ? ' is-active' : ''}`}>
-          <span className="cs-activity-arrow-down" aria-hidden="true">↓</span>
-          <span>{formatSpeed(downBps)}</span>
-        </span>
-        {isSyncing && !isCompact && (
-          <span className="cs-activity-count" title={`${activeTransfers.length} 项正在传输`}>
-            {activeTransfers.length}
-          </span>
+        {isCompact && !isSyncing && upBps === 0 && downBps === 0 ? (
+          <span className="cs-activity-speed-item">空闲</span>
+        ) : (
+          <>
+            <span className={`cs-activity-speed-item${upBps > 0 ? ' is-active' : ''}`}>
+              <span className="cs-activity-arrow-up" aria-hidden="true">↑</span>
+              <span>{formatSpeed(upBps)}</span>
+            </span>
+            {!isCompact && (
+              <span className="cs-activity-sep" aria-hidden="true">·</span>
+            )}
+            <span className={`cs-activity-speed-item${downBps > 0 ? ' is-active' : ''}`}>
+              <span className="cs-activity-arrow-down" aria-hidden="true">↓</span>
+              <span>{formatSpeed(downBps)}</span>
+            </span>
+            {isSyncing && !isCompact && (
+              <span className="cs-activity-count" title={`${activeTransfers.length} 项正在传输`}>
+                {activeTransfers.length}
+              </span>
+            )}
+          </>
         )}
       </span>
     </Button>
@@ -424,7 +430,6 @@ export default function ActivityPopover({
           height="min(80dvh, 620px)"
           title="实时活动与传输状态"
           className="cs-mobile-sheet"
-          zIndex={1050}
         >
           {popoverContent}
         </SideSheet>

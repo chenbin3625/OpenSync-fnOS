@@ -1,0 +1,355 @@
+package provider_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/hex"
+	"io"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+)
+
+// memCloudBackend is a minimal in-memory provider.Backend used to verify Factory.Open
+// and rclone/backend/crypt wrapping for Cloud189, Pan115, AliyunDrive, and BaiduPan.
+type memCloudBackend struct {
+	mu     sync.Mutex
+	driver provider.DriverType
+	dirs   map[string]time.Time
+	files  map[string]memCloudFile
+}
+
+type memCloudFile struct {
+	id      string
+	data    []byte
+	modTime time.Time
+}
+
+func newMemCloudBackend(driver provider.DriverType) *memCloudBackend {
+	return &memCloudBackend{
+		driver: driver,
+		dirs:   map[string]time.Time{"": time.Now()},
+		files:  make(map[string]memCloudFile),
+	}
+}
+
+func (m *memCloudBackend) Capabilities() provider.Capabilities {
+	return provider.DefaultCapabilities(m.driver)
+}
+
+func cleanMemPath(p string) string {
+	p = strings.Trim(strings.TrimSpace(p), "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func (m *memCloudBackend) entryFor(p string, f memCloudFile) provider.RemoteEntry {
+	caps := m.Capabilities()
+	var hashVal string
+	switch caps.PreferredHash {
+	case provider.HashSHA1:
+		sum := sha1.Sum(f.data)
+		hashVal = hex.EncodeToString(sum[:])
+	case provider.HashMD5:
+		sum := md5.Sum(f.data)
+		hashVal = hex.EncodeToString(sum[:])
+	}
+	return provider.RemoteEntry{
+		RemoteID: f.id,
+		Name:     path.Base(p),
+		RelPath:  p,
+		IsDir:    false,
+		Size:     int64(len(f.data)),
+		ModTime:  f.modTime,
+		HashAlgo: caps.PreferredHash,
+		Hash:     hashVal,
+	}
+}
+
+func (m *memCloudBackend) List(_ context.Context, remotePath string) ([]provider.RemoteEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	dir := cleanMemPath(remotePath)
+	if _, ok := m.dirs[dir]; !ok {
+		return nil, provider.ErrNotFound
+	}
+	var out []provider.RemoteEntry
+	for d, mt := range m.dirs {
+		if d == "" {
+			continue
+		}
+		parent := path.Dir(d)
+		if parent == "." {
+			parent = ""
+		}
+		if parent == dir {
+			out = append(out, provider.RemoteEntry{
+				RemoteID: "dir:" + d,
+				Name:     path.Base(d),
+				RelPath:  d,
+				IsDir:    true,
+				ModTime:  mt,
+			})
+		}
+	}
+	for fp, f := range m.files {
+		parent := path.Dir(fp)
+		if parent == "." {
+			parent = ""
+		}
+		if parent == dir {
+			out = append(out, m.entryFor(fp, f))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (m *memCloudBackend) Stat(_ context.Context, remotePath string) (provider.RemoteEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := cleanMemPath(remotePath)
+	if mt, ok := m.dirs[p]; ok {
+		name := path.Base(p)
+		if p == "" {
+			name = ""
+		}
+		return provider.RemoteEntry{RemoteID: "dir:" + p, Name: name, RelPath: p, IsDir: true, ModTime: mt}, nil
+	}
+	if f, ok := m.files[p]; ok {
+		return m.entryFor(p, f), nil
+	}
+	return provider.RemoteEntry{}, provider.ErrNotFound
+}
+
+func (m *memCloudBackend) Put(_ context.Context, remotePath string, r io.Reader, _ int64, modTime time.Time) (provider.RemoteEntry, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := cleanMemPath(remotePath)
+	if modTime.IsZero() {
+		modTime = time.Now()
+	}
+	for parent := path.Dir(p); parent != "." && parent != ""; parent = path.Dir(parent) {
+		if _, ok := m.dirs[parent]; !ok {
+			m.dirs[parent] = modTime
+		}
+	}
+	f := memCloudFile{id: "file:" + p, data: data, modTime: modTime}
+	m.files[p] = f
+	return m.entryFor(p, f), nil
+}
+
+func (m *memCloudBackend) Open(_ context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := cleanMemPath(remotePath)
+	f, ok := m.files[p]
+	if !ok {
+		return nil, provider.ErrNotFound
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > int64(len(f.data)) {
+		offset = int64(len(f.data))
+	}
+	return io.NopCloser(bytes.NewReader(f.data[offset:])), nil
+}
+
+func (m *memCloudBackend) Mkdir(_ context.Context, remotePath string) (provider.RemoteEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := cleanMemPath(remotePath)
+	now := time.Now()
+	if p != "" {
+		parts := strings.Split(p, "/")
+		cur := ""
+		for _, part := range parts {
+			if cur == "" {
+				cur = part
+			} else {
+				cur += "/" + part
+			}
+			if _, ok := m.dirs[cur]; !ok {
+				m.dirs[cur] = now
+			}
+		}
+	}
+	return provider.RemoteEntry{RemoteID: "dir:" + p, Name: path.Base(p), RelPath: p, IsDir: true, ModTime: now}, nil
+}
+
+func (m *memCloudBackend) Delete(_ context.Context, remotePath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := cleanMemPath(remotePath)
+	if _, ok := m.files[p]; ok {
+		delete(m.files, p)
+		return nil
+	}
+	if _, ok := m.dirs[p]; ok {
+		delete(m.dirs, p)
+		prefix := p + "/"
+		for fp := range m.files {
+			if strings.HasPrefix(fp, prefix) {
+				delete(m.files, fp)
+			}
+		}
+		for dp := range m.dirs {
+			if strings.HasPrefix(dp, prefix) {
+				delete(m.dirs, dp)
+			}
+		}
+		return nil
+	}
+	return provider.ErrNotFound
+}
+
+func (m *memCloudBackend) Move(_ context.Context, srcPath, dstPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := cleanMemPath(srcPath)
+	dst := cleanMemPath(dstPath)
+	if f, ok := m.files[src]; ok {
+		delete(m.files, src)
+		f.id = "file:" + dst
+		m.files[dst] = f
+		return nil
+	}
+	if mt, ok := m.dirs[src]; ok {
+		delete(m.dirs, src)
+		m.dirs[dst] = mt
+		return nil
+	}
+	return provider.ErrNotFound
+}
+
+func (m *memCloudBackend) DeltaList(context.Context, string) ([]provider.DeltaChange, string, bool, error) {
+	return nil, "", false, provider.ErrUnsupported
+}
+
+func (m *memCloudBackend) TestConnection(context.Context) error { return nil }
+func (m *memCloudBackend) Close() error                          { return nil }
+
+func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+
+	mem189 := newMemCloudBackend(provider.DriverCloud189)
+	mem115 := newMemCloudBackend(provider.DriverPan115)
+	memAli := newMemCloudBackend(provider.DriverAliyunDrive)
+	memBaidu := newMemCloudBackend(provider.DriverBaiduPan)
+
+	factory.SetCloud189Opener(func(context.Context, provider.Cloud189Options) (provider.Backend, error) { return mem189, nil })
+	factory.SetPan115Opener(func(context.Context, provider.Pan115Options) (provider.Backend, error) { return mem115, nil })
+	factory.SetAliyunDriveOpener(func(context.Context, provider.AliyunDriveOptions) (provider.Backend, error) { return memAli, nil })
+	factory.SetBaiduPanOpener(func(context.Context, provider.BaiduPanOptions) (provider.Backend, error) { return memBaidu, nil })
+
+	drivers := []provider.DriverType{
+		provider.DriverCloud189,
+		provider.DriverPan115,
+		provider.DriverAliyunDrive,
+		provider.DriverBaiduPan,
+	}
+
+	for _, drv := range drivers {
+		t.Run(string(drv)+"_direct", func(t *testing.T) {
+			b, err := factory.Open(ctx, provider.RemoteSpec{
+				ID:         "rem-" + string(drv) + "-direct",
+				Driver:     drv,
+				Config:     map[string]string{},
+				RemoteRoot: "/sync-root",
+			})
+			if err != nil {
+				t.Fatalf("Factory.Open direct %s: %v", drv, err)
+			}
+			defer b.Close()
+
+			if _, err := b.Mkdir(ctx, ""); err != nil {
+				t.Fatalf("Mkdir root %s: %v", drv, err)
+			}
+			payload := []byte("hello opensync " + string(drv))
+			if _, err := b.Put(ctx, "docs/note.txt", bytes.NewReader(payload), int64(len(payload)), time.Now()); err != nil {
+				t.Fatalf("Put %s: %v", drv, err)
+			}
+			rc, err := b.Open(ctx, "docs/note.txt", 6)
+			if err != nil {
+				t.Fatalf("Open %s: %v", drv, err)
+			}
+			got, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if string(got) != string(payload[6:]) {
+				t.Fatalf("Open offset mismatch for %s: got %q, want %q", drv, string(got), string(payload[6:]))
+			}
+		})
+
+		t.Run(string(drv)+"_crypt", func(t *testing.T) {
+			b, err := factory.Open(ctx, provider.RemoteSpec{
+				ID:           "rem-" + string(drv) + "-crypt",
+				Driver:       drv,
+				Config:       map[string]string{},
+				CryptEnabled: true,
+				CryptConfig: map[string]string{
+					"password":            "super-secret-pass",
+					"password2":           "super-secret-salt",
+					"filename_encryption": "standard",
+				},
+				RemoteRoot: "/encrypted",
+			})
+			if err != nil {
+				t.Fatalf("Factory.Open crypt %s: %v", drv, err)
+			}
+			defer b.Close()
+
+			if _, err := b.Mkdir(ctx, ""); err != nil {
+				t.Fatalf("crypt Mkdir root %s: %v", drv, err)
+			}
+			plaintext := []byte("encrypted payload for " + string(drv) + " with range seek test 0123456789")
+			if _, err := b.Put(ctx, "secret.bin", bytes.NewReader(plaintext), int64(len(plaintext)), time.Now()); err != nil {
+				t.Fatalf("crypt Put %s: %v", drv, err)
+			}
+			rc, err := b.Open(ctx, "secret.bin", 0)
+			if err != nil {
+				t.Fatalf("crypt Open(0) %s: %v", drv, err)
+			}
+			gotFull, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil || !bytes.Equal(gotFull, plaintext) {
+				t.Fatalf("crypt decrypt mismatch for %s: err=%v got=%q", drv, err, string(gotFull))
+			}
+
+			rc2, err := b.Open(ctx, "secret.bin", 10)
+			if err != nil {
+				t.Fatalf("crypt Open(10) %s: %v", drv, err)
+			}
+			gotTail, err := io.ReadAll(rc2)
+			_ = rc2.Close()
+			if err != nil || !bytes.Equal(gotTail, plaintext[10:]) {
+				t.Fatalf("crypt seek decrypt mismatch for %s: err=%v got=%q", drv, err, string(gotTail))
+			}
+
+			if err := b.Move(ctx, "secret.bin", "moved.bin"); err != nil {
+				t.Fatalf("crypt Move %s: %v", drv, err)
+			}
+			if _, err := b.Stat(ctx, "moved.bin"); err != nil {
+				t.Fatalf("crypt Stat after move %s: %v", drv, err)
+			}
+			if err := b.Delete(ctx, "moved.bin"); err != nil {
+				t.Fatalf("crypt Delete %s: %v", drv, err)
+			}
+		})
+	}
+}

@@ -2,6 +2,45 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function () {
+        var root = document.documentElement;
+        root.setAttribute('data-booting', '');
+        try {
+          var saved = window.localStorage.getItem('opensync-theme');
+          var dark =
+            saved === 'dark' ||
+            (saved === null &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          root.setAttribute('data-theme', dark ? 'dark' : 'light');
+          root.style.colorScheme = dark ? 'dark' : 'light';
+        } catch (e) {
+          root.setAttribute('data-theme', 'light');
+          root.style.colorScheme = 'light';
+        }
+      })();
+    </script>
+    <style>
+      html[data-booting] {
+        background-color: #fff;
+        color-scheme: light;
+      }
+      html[data-booting] body,
+      html[data-booting] #root {
+        background-color: #fff;
+        color: #555;
+      }
+      html[data-booting][data-theme='dark'] {
+        background-color: #16161a;
+        color-scheme: dark;
+      }
+      html[data-booting][data-theme='dark'] body,
+      html[data-booting][data-theme='dark'] #root {
+        background-color: #16161a;
+        color: #b3b3bb;
+      }
+    </style>
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
@@ -11,8 +50,15 @@
     <title>OpenSync</title>
   </head>
   <body>
+    <script>
+      (function () {
+        if (document.documentElement.getAttribute('data-theme') === 'dark') {
+          document.body.setAttribute('theme-mode', 'dark');
+        }
+      })();
+    </script>
     <div id="root">
-      <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Roboto,'Helvetica Neue',Helvetica,Arial,sans-serif;padding:24px;color:#555;font-size:13px;line-height:1.5;">
+      <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Roboto,'Helvetica Neue',Helvetica,Arial,sans-serif;padding:24px;font-size:13px;line-height:1.5;">
         正在加载 OpenSync 界面...
       </div>
     </div>

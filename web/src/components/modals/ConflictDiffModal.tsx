@@ -1,15 +1,17 @@
 import { useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  Banner,
   Button,
   Card,
   Col,
   Descriptions,
-  Modal,
   Popconfirm,
   Row,
+  SideSheet,
   Space,
   Tag,
+  Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
 import {
@@ -56,6 +58,12 @@ interface ConflictEntrySnapshot {
 }
 
 type FieldCompareState = 'diff' | 'same' | 'none';
+type SnapshotSide = 'local' | 'remote';
+
+interface SnapshotFreshness {
+  side: SnapshotSide | null;
+  description: string;
+}
 
 function parseEntrySnapshot(raw?: string): {
   data: ConflictEntrySnapshot | null;
@@ -94,6 +102,45 @@ function formatEntryType(entryType?: string): string {
   if (entryType === 'file') return '文件 (file)';
   if (entryType === 'dir') return '目录 (dir)';
   return entryType || '—';
+}
+
+function getValidSnapshotMtime(mtimeNs?: number): number | null {
+  if (typeof mtimeNs !== 'number' || !Number.isFinite(mtimeNs) || mtimeNs <= 0) {
+    return null;
+  }
+  return mtimeNs;
+}
+
+function formatMtimeDifference(diffMs: number): string {
+  const seconds = Math.max(1, Math.round(diffMs / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.max(1, Math.round(minutes / 60));
+  if (hours < 24) return `${hours} 小时`;
+  return `${Math.max(1, Math.round(hours / 24))} 天`;
+}
+
+function getSnapshotFreshness(
+  local?: ConflictEntrySnapshot | null,
+  remote?: ConflictEntrySnapshot | null,
+): SnapshotFreshness {
+  const localMtime = getValidSnapshotMtime(local?.mtime_ns);
+  const remoteMtime = getValidSnapshotMtime(remote?.mtime_ns);
+  if (!local?.present || !remote?.present || localMtime === null || remoteMtime === null) {
+    return { side: null, description: '双端修改时间不可用，无法判断较新版本' };
+  }
+
+  const diffMs = Math.abs(localMtime - remoteMtime) / 1e6;
+  if (diffMs <= 1000) {
+    return { side: null, description: '双端修改时间差异较小，无法可靠判断较新版本' };
+  }
+
+  const side: SnapshotSide = localMtime > remoteMtime ? 'local' : 'remote';
+  return {
+    side,
+    description: `${side === 'local' ? '本地比远端' : '远端比本地'}新 ${formatMtimeDifference(diffMs)}`,
+  };
 }
 
 function resolveActionSuccessText(action: ConflictResolveAction): string {
@@ -143,6 +190,7 @@ export default function ConflictDiffModal({
     return {
       local,
       remote,
+      freshness: getSnapshotFreshness(l, r),
       states: {
         present: cmp(bothSnap, Boolean(l?.present) !== Boolean(r?.present)),
         entryType: cmp(bothPresent, l?.entry_type !== r?.entry_type),
@@ -160,6 +208,7 @@ export default function ConflictDiffModal({
       },
     };
   }, [conflict]);
+  const freshness = parsedDiff?.freshness ?? null;
 
   const handleResolve = async (action: ConflictResolveAction): Promise<void> => {
     if (!conflict) return;
@@ -219,7 +268,7 @@ export default function ConflictDiffModal({
   );
 
   const renderSnapshotCard = (
-    side: 'local' | 'remote',
+    side: SnapshotSide,
     parsed: { data: ConflictEntrySnapshot | null; parseError: boolean },
     states: {
       present: FieldCompareState;
@@ -244,6 +293,11 @@ export default function ConflictDiffModal({
               <IconCloud style={{ color: 'var(--semi-color-text-1)' }} />
             )}
             <span>{isLocal ? '本地 NAS 版本' : '远端云盘版本'}</span>
+            {freshness?.side === side && (
+              <Tag size="small" color="green" type="light">
+                较新
+              </Tag>
+            )}
           </Space>
         }
         headerExtraContent={
@@ -405,15 +459,59 @@ export default function ConflictDiffModal({
   const isOpenConflict = conflict?.status === 'open';
   const hasCopy = Boolean(conflict?.conflict_copy_path);
   const statusMeta = conflict ? getStatusTagMeta(conflict.status) : null;
+  const recommendedSide = freshness?.side ?? null;
+  const recommendedSideLabel =
+    recommendedSide === 'local' ? '本地' : recommendedSide === 'remote' ? '远端' : '';
+  const orderedKeepSides: SnapshotSide[] =
+    recommendedSide === 'remote' ? ['remote', 'local'] : ['local', 'remote'];
+
+  const renderKeepVersionButton = (side: SnapshotSide) => {
+    const isLocal = side === 'local';
+    const action: ConflictResolveAction = isLocal ? 'keep_local' : 'keep_remote';
+    const preferred = recommendedSide === side;
+
+    return (
+      <Popconfirm
+        key={side}
+        position="top"
+        title={isLocal ? '确认保留本地 NAS 版本并覆盖远端？' : '确认保留远端云盘版本？'}
+        content={
+          isLocal
+            ? hasCopy
+              ? `将使用冲突副本「${conflict?.conflict_copy_path}」恢复本地主文件并上传覆盖云端，同时清理冲突副本。`
+              : '将使用当前本地主文件上传覆盖云端文件，并标记冲突已解决。'
+            : hasCopy
+              ? `将保留当前同步主文件（远端版本），并删除本地与云端的冲突副本「${conflict?.conflict_copy_path}」。`
+              : '将确认远端版本为最终版本并标记冲突已解决。'
+        }
+        okType="warning"
+        okText={isLocal ? '确认覆盖远端' : '确认保留远端'}
+        cancelText="取消"
+        onConfirm={async () => {
+          await handleResolve(action);
+        }}
+      >
+        <Button
+          theme={preferred ? 'solid' : 'light'}
+          type={preferred ? 'primary' : 'tertiary'}
+          disabled={busy && pendingAction !== action}
+          loading={pendingAction === action}
+        >
+          {isLocal ? '保留本地覆盖远端' : '保留远端覆盖本地'}
+        </Button>
+      </Popconfirm>
+    );
+  };
 
   return (
-    <Modal
+    <SideSheet
       title="冲突双端快照对比"
       visible={visible && Boolean(conflict)}
       onCancel={busy ? undefined : onCancel}
-      width="min(860px, 94vw)"
-      zIndex={1060}
-      centered
+      placement="right"
+      width="min(1100px, 100vw)"
+      className="cs-app-drawer"
+      zIndex={1006}
       footer={
         conflict ? (
           <div className="cs-modal-footer">
@@ -436,56 +534,11 @@ export default function ConflictDiffModal({
               </Button>
               {isOpenConflict && (
                 <>
-                  <Popconfirm
-                    title="确认保留本地 NAS 版本并覆盖远端？"
-                    content={
-                      hasCopy
-                        ? `将使用冲突副本「${conflict.conflict_copy_path}」恢复本地主文件并上传覆盖云端，同时清理冲突副本。`
-                        : '将使用当前本地主文件上传覆盖云端文件，并标记冲突已解决。'
-                    }
-                    okType="warning"
-                    okText="确认覆盖远端"
-                    cancelText="取消"
-                    onConfirm={async () => {
-                      await handleResolve('keep_local');
-                    }}
-                  >
-                    <Button
-                      theme="light"
-                      type="tertiary"
-                      disabled={busy && pendingAction !== 'keep_local'}
-                      loading={pendingAction === 'keep_local'}
-                    >
-                      保留本地覆盖远端
-                    </Button>
-                  </Popconfirm>
-
-                  <Popconfirm
-                    title="确认保留远端云盘版本？"
-                    content={
-                      hasCopy
-                        ? `将保留当前同步主文件（远端版本），并删除本地与云端的冲突副本「${conflict.conflict_copy_path}」。`
-                        : '将确认远端版本为最终版本并标记冲突已解决。'
-                    }
-                    okType="warning"
-                    okText="确认保留远端"
-                    cancelText="取消"
-                    onConfirm={async () => {
-                      await handleResolve('keep_remote');
-                    }}
-                  >
-                    <Button
-                      theme="light"
-                      type="tertiary"
-                      disabled={busy && pendingAction !== 'keep_remote'}
-                      loading={pendingAction === 'keep_remote'}
-                    >
-                      保留远端覆盖本地
-                    </Button>
-                  </Popconfirm>
+                  {orderedKeepSides.map((side) => renderKeepVersionButton(side))}
 
                   {hasCopy && (
                     <Popconfirm
+                      position="top"
                       title="确认删除冲突副本？"
                       content={`本地与云端上的冲突副本「${conflict.conflict_copy_path}」将被永久删除。`}
                       okType="danger"
@@ -507,16 +560,18 @@ export default function ConflictDiffModal({
                     </Popconfirm>
                   )}
 
-                  <Button
-                    theme="solid"
-                    type="primary"
-                    icon={<IconTick />}
-                    disabled={busy && pendingAction !== 'acknowledge'}
-                    loading={pendingAction === 'acknowledge'}
-                    onClick={() => void handleResolve('acknowledge')}
-                  >
-                    确认已知
-                  </Button>
+                  <Tooltip content="不会修改或删除文件">
+                    <Button
+                      theme="borderless"
+                      type="tertiary"
+                      icon={<IconTick />}
+                      disabled={busy && pendingAction !== 'acknowledge'}
+                      loading={pendingAction === 'acknowledge'}
+                      onClick={() => void handleResolve('acknowledge')}
+                    >
+                      仅标记已知
+                    </Button>
+                  </Tooltip>
                 </>
               )}
             </Space>
@@ -609,6 +664,69 @@ export default function ConflictDiffModal({
             />
           </Card>
 
+          {isOpenConflict && recommendedSide && freshness && (
+            <Banner
+              fullMode={false}
+              type="warning"
+              bordered
+              closeIcon={null}
+              title="推荐保留较新版本"
+              description={
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <Text size="small">
+                    {freshness.description}，建议保留{recommendedSideLabel}版本。
+                  </Text>
+                  <Popconfirm
+                    position="top"
+                    title={`确认保留较新的${recommendedSide === 'local' ? '本地 NAS' : '远端云盘'}版本？`}
+                    content={
+                      recommendedSide === 'local'
+                        ? hasCopy
+                          ? `将使用冲突副本「${conflict.conflict_copy_path}」恢复本地主文件并上传覆盖云端，同时清理冲突副本。`
+                          : '将使用当前本地主文件上传覆盖云端文件，并标记冲突已解决。'
+                        : hasCopy
+                          ? `将保留当前同步主文件（远端版本），并删除本地与云端的冲突副本「${conflict.conflict_copy_path}」。`
+                          : '将确认远端版本为最终版本并标记冲突已解决。'
+                    }
+                    okType="warning"
+                    okText={recommendedSide === 'local' ? '确认覆盖远端' : '确认保留远端'}
+                    cancelText="取消"
+                    onConfirm={async () => {
+                      await handleResolve(
+                        recommendedSide === 'local' ? 'keep_local' : 'keep_remote',
+                      );
+                    }}
+                  >
+                    <Button
+                      size="small"
+                      theme="solid"
+                      type="primary"
+                      disabled={
+                        busy &&
+                        pendingAction !==
+                          (recommendedSide === 'local' ? 'keep_local' : 'keep_remote')
+                      }
+                      loading={
+                        pendingAction ===
+                        (recommendedSide === 'local' ? 'keep_local' : 'keep_remote')
+                      }
+                    >
+                      保留较新（{recommendedSideLabel}）
+                    </Button>
+                  </Popconfirm>
+                </div>
+              }
+            />
+          )}
+
           <Row gutter={[12, 12]}>
             <Col xs={24} md={12}>
               {renderSnapshotCard('local', parsedDiff.local, parsedDiff.states)}
@@ -619,6 +737,6 @@ export default function ConflictDiffModal({
           </Row>
         </div>
       )}
-    </Modal>
+    </SideSheet>
   );
 }

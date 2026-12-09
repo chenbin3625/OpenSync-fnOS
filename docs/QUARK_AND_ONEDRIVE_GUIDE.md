@@ -1,6 +1,6 @@
-# 多云盘与存储后端接入指南（WebDAV / OneDrive / 夸克 / UC / 123 / SFTP / SMB / S3）
+# 多云盘与存储后端接入指南（WebDAV / OneDrive / 夸克 / UC / 123 / 天翼 / 115 / 阿里云盘 / 百度网盘 / SFTP / SMB / S3）
 
-本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储** 8 种存储驱动的详细接入步骤、参数调优建议与专有特性说明。（Google Drive 请参阅 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。）
+本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储** 12 种存储驱动的详细接入步骤、参数调优建议与专有特性说明。（Google Drive 请参阅 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。）
 
 ---
 
@@ -337,3 +337,57 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 - **分片上传 + `ListParts` 跨重启断点续传**：超过分片阈值的大文件自动走 S3 Multipart Upload；非加密任务下，执行器在 `<dataDir>/upload_resume/` 保存 `UploadId` 与文件头指纹，中断或重启后驱动调用 S3 `ListParts` 核对云端已落盘分片并直接跳过已传分片续传，大幅节省大文件流量。
 - **服务端移动（`CopyObject + DeleteObject`）**：本地改名或跨目录移动时，S3 驱动直接在云端完成对象复制并清理旧键，零 NAS 上下行流量。
 - **端到端加密**：完整支持 `rclone crypt` 包装；脱离 `opensync` 时可直接使用官方 `rclone` 的 `s3` + `crypt` 后端在线解密恢复（详见 [rclone crypt 独立解密恢复指南](RCLONE_CRYPT_DECRYPT.md)）。
+
+---
+
+## 九、天翼云盘（189PC）配置指南
+
+`opensync` 内置纯 Go 的 **天翼云盘 189PC 驱动（`internal/provider/cloud189`）**，支持个人云与家庭云、目录批量移动 / 删除、MD5 秒传与分片上传。
+
+1. 进入 **网盘管理 → 添加网盘 → 天翼云盘**，选择 **个人云** 或 **家庭云**。
+2. 填写天翼账号（手机号 / 邮箱）与密码；若账号开启异地登录保护，在「短信验证码 / 设备 ID」中填入收到的短信验证码。
+3. 点击 **「校验账号并获取会话」**，成功后会自动回填 `access_token`、`refresh_token`、`session_key`、`session_secret` 等会话凭据。
+4. 家庭云可填写 `family_id`（留空自动选择默认家庭云）；个人云根目录默认 `-11`，也可填写自定义 `root_folder_id`。
+
+> 也可以直接填写 `refresh_token` 替代账号密码。勾选「启用秒传」后，相同内容文件可跳过实际上传；分片上传并发数建议保持默认 `3`。
+
+---
+
+## 十、115 网盘开放平台（115 Open）配置指南
+
+`opensync` 内置纯 Go 的 **115 Open 驱动（`internal/provider/pan115`）**，支持扫码授权、Token 模式、SHA1 秒传与 OSS 分片上传。
+
+1. 在 115 开放平台申请应用，获得 **AppID（`client_id`）** 与 **AppSecret（`client_secret`）**。
+2. 进入 **网盘管理 → 添加网盘 → 115 网盘**，填写 `client_id`，点击 **「获取扫码二维码」**，使用 115 App 扫码并确认授权。
+3. 扫码成功后会自动回填 `access_token`、`refresh_token` 与过期时间；也可切换到「Token」页签手动填写。
+4. 可选填写 `root_folder_id`（默认 `0` 表示根目录）与上传并发数。
+
+> 115 的大文件分片依赖 OSS **sequential** 模式按分片顺序累计文件哈希，驱动会强制串行发送分片；请勿通过修改并发数绕过该限制。
+
+---
+
+## 十一、阿里云盘 OpenAPI 配置指南
+
+`opensync` 内置纯 Go 的 **阿里云盘 Open 驱动（`internal/provider/aliyundrive`）**，支持资源库 / 备份盘 / 默认盘、SHA1 + proof_code 秒传、分片上传、跨重启续传与北京内网 OSS 上传。
+
+1. 在阿里云盘开放平台申请应用，获得 **`client_id`** 与 **`client_secret`**，并完成 OAuth 授权取得 **`refresh_token`**。
+2. 进入 **网盘管理 → 添加网盘 → 阿里云盘**，选择 **资源库 / 备份盘 / 默认盘**，填写 `client_id`、`client_secret` 与 `refresh_token`。
+3. 「在线续期地址」默认使用 `https://api.oplist.org/alicloud/renewapi`；如使用自建续期服务，可填写兼容的 `api_url_address`。
+4. 点击 **「校验 Token 并查看容量」**，成功后会自动回填 `drive_id` 与最新 Token。
+5. 可选填写 `root_folder_id`、删除方式（回收站 / 永久删除）、秒传开关、内网上传与上传并发数。
+
+> 覆盖写时驱动会先把旧文件移入回收站，再创建新文件；即使后续上传失败，旧版本仍可在回收站恢复。若需要永久删除，请使用连接设置中的删除操作，而不是依赖覆盖写。
+
+---
+
+## 十二、百度网盘 OpenAPI 配置指南
+
+`opensync` 内置纯 Go 的 **百度网盘 OpenAPI 驱动（`internal/provider/baidupan`）**，支持预上传秒传、分片上传、跨重启续传、动态上传域名与官方 / `crack` 下载模式。
+
+1. 在百度网盘开放平台创建应用，获得 **AppKey（`client_id`）** 与 **SecretKey（`client_secret`）**，并取得 **`refresh_token`**。
+2. 进入 **网盘管理 → 添加网盘 → 百度网盘**，填写应用凭据与 `refresh_token`；`root_path` 默认 `/`，建议填写应用目录（如 `/apps/opensync`）。
+3. 「在线续期地址」默认使用 `https://api.oplist.org/baiduyun/renewapi`；也可填写自建兼容续期服务。
+4. 下载方式可选 **official（官方）** 或 **crack（第三方直链，需自备 UA）**；上传域名默认动态获取，获取失败时回退到官方 PCS 域名。
+5. 点击 **「校验 Token 并查看容量」**，成功后会自动回填昵称、会员等级与根路径。
+
+> 百度网盘 OpenAPI 不支持 0 字节文件，遇到空文件时 OpenSync 会返回明确错误而不是创建假记录；请在上传前排除空文件，或改用其他云盘保存。

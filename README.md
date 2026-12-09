@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/fnOS-x86%20%7C%20arm64-green.svg)](#安装)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
 
-**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
+**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、115 网盘、阿里云盘、百度网盘、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
 
 ![OpenSync 主界面](docs/screenshots/dashboard.png)
 
@@ -12,7 +12,7 @@
 
 - **原生 fnOS 应用**：`.fpk` 直接安装，支持 x86 与 arm64，严格应用层目录沙箱（仅访问已授权路径），不额外暴露局域网端口。
 - **真正的双向同步**：本地与云端同时修改也能正确合并，改名、移动不会重复传输整个文件。
-- **九种存储一站接入**：公有网盘、WebDAV、SFTP、SMB、S3 兼容对象存储都在一个界面里管理。
+- **十三种存储一站接入**：公有网盘、WebDAV、SFTP、SMB、S3 兼容对象存储都在一个界面里管理。
 - **默认不丢数据**：冲突文件自动保留两份；大批量删除会触发熔断，核实后才继续。
 - **端到端加密可选**：开启后云端只保存密文，必要时可用官方 `rclone` 独立解密恢复。
 - **轻量省心**：单个静态二进制，内置 Web 界面；实时监听本地变更，空闲时几乎不占资源。
@@ -58,6 +58,9 @@
 - **OneDrive / Google Drive**：浏览器 OAuth 授权，支持国际版、世纪互联与共享云端硬盘。
 - **夸克 / UC 网盘**：扫码登录或粘贴浏览器 Cookie，凭证过期后可在应用内重新认证。
 - **123 云盘**：开放平台 `client_id` / `client_secret`，或个人账号方式。
+- **天翼云盘**：个人云 / 家庭云账号密码或 `refresh_token`，支持短信二次验证与秒传。
+- **115 网盘**：115 App 扫码授权（推荐），或填写开放平台 `client_id` / `refresh_token`。
+- **阿里云盘 / 百度网盘**：填写开放平台应用凭据与 `refresh_token`；阿里云盘支持资源库 / 备份盘 / 默认盘，百度网盘支持官方或 `crack` 下载模式。
 - **WebDAV / SFTP / SMB / S3**：填写地址、账号与密钥即可。
 
 保存后建议点击 **测试连接**，确认网络、账号与配额正常。所有密码、Token、Cookie 与私钥都会使用本机主密钥加密保存。
@@ -122,6 +125,10 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | 夸克网盘 | 扫码登录 / Cookie | 支持 | 支持 | 纯 Go 实现，支持分片续传 |
 | UC 网盘 | Cookie | 支持 | 支持 | 与夸克共用驱动 |
 | 123 云盘 | 开放平台 / 个人账号 | 支持 | 支持 | 支持秒传与分片续传 |
+| 天翼云盘 | 账号密码 / Refresh Token | 支持 | 支持 | 个人云 / 家庭云，支持秒传 |
+| 115 网盘 | App 扫码 / 开放平台 Token | 支持 | 支持 | 分片上传、STS 自动续期 |
+| 阿里云盘 | 开放平台 OAuth / Token | 支持 | 支持 | 资源库 / 备份盘 / 默认盘 |
+| 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |
 | WebDAV | 账号密码 / Bearer Token | 支持 | 支持 | Nextcloud、OwnCloud、OpenList 等 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |

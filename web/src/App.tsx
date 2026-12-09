@@ -7,6 +7,7 @@ import {
   Dropdown,
   Layout,
   List,
+  Modal,
   Notification,
   Popconfirm,
   SideSheet,
@@ -18,6 +19,7 @@ import {
   Typography,
 } from '@douyinfe/semi-ui';
 import {
+  IconAlertTriangle,
   IconChevronDown,
   IconClose,
   IconHistory,
@@ -40,7 +42,7 @@ import {
   type RemoteItem,
   type SyncTaskItem,
 } from './lib/api';
-import type { DriverKey } from './lib/format';
+import { formatTimestamp, type DriverKey } from './lib/format';
 import { isInFnOSIframe, openFnOSAppSettings } from './lib/fnosSdk';
 import { notify } from './lib/notify';
 import { useViewport } from './lib/useViewport';
@@ -50,6 +52,7 @@ import ProviderIcon from './components/ProviderIcon';
 import ScheduleGrid7x24 from './components/ScheduleGrid7x24';
 import {
   AppShellSkeleton,
+  EmptyState,
   getBadgeTypeForStatus,
   type StatusTone,
 } from './components/SemiFeedback';
@@ -95,6 +98,7 @@ function summarizeRemoteHealth(
   const hasActiveRun = remoteTasks.some(
     (t) => t.status === 'running' || activeTaskIds.has(t.id),
   );
+  const hasSyncedBefore = remoteTasks.some((t) => Boolean(t.last_sync_at));
   const allPaused =
     remoteTasks.length > 0 &&
     remoteTasks.every((t) => !t.enabled || t.status === 'paused');
@@ -126,12 +130,18 @@ function summarizeRemoteHealth(
   if (allPaused) {
     return { tone: 'paused', label: '已暂停', hasActiveRun, allPaused, hasCircuitOpen };
   }
-  return { tone: 'normal', label: '已同步', hasActiveRun, allPaused, hasCircuitOpen };
+  return {
+    tone: 'normal',
+    label: hasSyncedBefore ? '已同步' : '就绪',
+    hasActiveRun,
+    allPaused,
+    hasCircuitOpen,
+  };
 }
 
 export default function App() {
   const queryClient = useQueryClient();
-  const { isMobile } = useViewport();
+  const { isMobile, isCompact } = useViewport();
 
   const [darkMode, setDarkMode] = useState<boolean>(
     () => document.body.getAttribute('theme-mode') === 'dark',
@@ -146,6 +156,9 @@ export default function App() {
   });
   const [activeTab, setActiveTab] = useState<ConnectionTabKey>('overview');
   const [historySubView, setHistorySubView] = useState<GlobalHistoryTabKey>('logs');
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [scheduleDirty, setScheduleDirty] = useState(false);
+  const [wsIssueVisible, setWsIssueVisible] = useState(false);
 
   // Modals state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -175,6 +188,7 @@ export default function App() {
 
   // WebSocket live store
   const wsStatus = useWSStore((s) => s.status);
+  const connectWs = useWSStore((s) => s.connect);
   const transferSnapshot = useWSStore((s) => s.transferSnapshot);
   const speedHistory = useWSStore((s) => s.speedHistory);
   const lastAlert = useWSStore((s) => s.lastAlert);
@@ -192,6 +206,10 @@ export default function App() {
     data: remotes = [],
     isLoading: remotesLoading,
     isFetching: remotesFetching,
+    isError: remotesError,
+    error: remotesErrorValue,
+    dataUpdatedAt: remotesUpdatedAt,
+    refetch: refetchRemotes,
   } = useQuery({
     queryKey: ['remotes'],
     queryFn: api.listRemotes,
@@ -202,13 +220,18 @@ export default function App() {
     data: tasks = [],
     isLoading: tasksLoading,
     isFetching: tasksFetching,
+    isError: tasksError,
   } = useQuery({
     queryKey: ['tasks'],
     queryFn: api.listTasks,
     refetchInterval: 10_000,
   });
 
-  const { data: stats = null, isLoading: statsLoading } = useQuery({
+  const {
+    data: stats = null,
+    isLoading: statsLoading,
+    isError: statsError,
+  } = useQuery({
     queryKey: ['system-stats'],
     queryFn: api.getSystemStats,
     refetchInterval: 8_000,
@@ -327,6 +350,11 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['runs'] });
   }, [queryClient]);
 
+  const serviceUnavailable = Boolean(remotesError && remotes.length === 0);
+  const staleDataError = Boolean(
+    remotes.length > 0 && (remotesError || tasksError || statsError),
+  );
+
   const openGlobalHistory = useCallback((tab: GlobalHistoryTabKey = 'logs') => {
     setGlobalHistoryTab(tab);
     setGlobalHistoryOpen(true);
@@ -337,14 +365,55 @@ export default function App() {
     setWizardOpen(true);
   }, []);
 
+  const activeTabDirty =
+    activeTab === 'settings' ? settingsDirty : activeTab === 'schedule' ? scheduleDirty : false;
+
+  useEffect(() => {
+    if (!activeTabDirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [activeTabDirty]);
+
+  const confirmDiscard = useCallback(
+    (action: () => void) => {
+      if (!activeTabDirty) {
+        action();
+        return;
+      }
+      Modal.confirm({
+        title: '放弃未保存的更改？',
+        content: '当前页面还有未应用的设置。离开后，这些修改将丢失。',
+        okText: '放弃更改',
+        okType: 'danger',
+        cancelText: '继续编辑',
+        onOk: action,
+      });
+    },
+    [activeTabDirty],
+  );
+
   const handleSwitchTab = useCallback(
     (tab: ConnectionTabKey, subView?: GlobalHistoryTabKey) => {
-      if (tab === 'history' && subView) {
-        setHistorySubView(subView);
+      if (tab === activeTab) {
+        if (tab === 'history' && subView) {
+          setHistorySubView(subView);
+        }
+        return;
       }
-      setActiveTab(tab);
+      confirmDiscard(() => {
+        if (tab === 'history' && subView) {
+          setHistorySubView(subView);
+        }
+        setSettingsDirty(false);
+        setScheduleDirty(false);
+        setActiveTab(tab);
+      });
     },
-    [],
+    [activeTab, confirmDiscard],
   );
 
   // Connect WebSocket once on mount
@@ -409,6 +478,15 @@ export default function App() {
     }
   }, [wsStatus]);
 
+  useEffect(() => {
+    if (wsStatus === 'connected') {
+      setWsIssueVisible(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setWsIssueVisible(true), 2500);
+    return () => window.clearTimeout(timer);
+  }, [wsStatus]);
+
   // Silently refresh conflict counters/lists when live conflict events arrive (no foreground toast spam)
   useEffect(() => {
     if (conflictRevision === 0) return;
@@ -444,7 +522,7 @@ export default function App() {
       notify.error(
         <span>
           {alert.message}{' '}
-          <Text link size="small" onClick={() => setActiveTab('settings')}>
+          <Text link size="small" onClick={() => handleSwitchTab('settings')}>
             前往检查
           </Text>
         </span>,
@@ -454,7 +532,7 @@ export default function App() {
     }
 
     notify.error(alert.message, { id: alert.key, duration: 5 });
-  }, [lastAlert, clearAlert, queryClient]);
+  }, [lastAlert, clearAlert, queryClient, handleSwitchTab]);
 
   // One-time Toast reminder when no shared folders are authorized in fnOS
   useEffect(() => {
@@ -494,6 +572,8 @@ export default function App() {
   const toggleTheme = () => {
     const next = !darkMode;
     setDarkMode(next);
+    document.documentElement.setAttribute('data-theme', next ? 'dark' : 'light');
+    document.documentElement.style.colorScheme = next ? 'dark' : 'light';
     if (next) {
       document.body.setAttribute('theme-mode', 'dark');
     } else {
@@ -605,11 +685,11 @@ export default function App() {
     setUnlinking(true);
     try {
       await api.deleteRemote(selectedRemote.id, true);
-      notify.success(`已取消链接「${selectedRemote.name}」并移除关联同步任务`);
+      notify.success(`已移除连接「${selectedRemote.name}」及关联同步任务`);
       setSelectedRemoteId(null);
       refreshAll();
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '取消链接失败');
+      notify.error(err instanceof Error ? err.message : '移除连接失败');
     } finally {
       setUnlinking(false);
     }
@@ -636,7 +716,7 @@ export default function App() {
     setBulkActionLoading(true);
     try {
       const res = await api.pauseRemote(remote.id);
-      notify.success(`已暂停「${remote.name}」（影响 ${res.affected} 个任务）`);
+      notify.success(`已暂停「${remote.name}」的 ${res.affected} 个任务`);
       refreshAll();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '暂停连接失败');
@@ -649,7 +729,7 @@ export default function App() {
     setBulkActionLoading(true);
     try {
       const res = await api.resumeRemote(remote.id);
-      notify.success(`已恢复「${remote.name}」（影响 ${res.affected} 个任务）`);
+      notify.success(`已恢复「${remote.name}」的 ${res.affected} 个任务`);
       refreshAll();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '恢复连接失败');
@@ -688,28 +768,10 @@ export default function App() {
 
   const renderSidebarContent = (inDrawer: boolean) => (
     <>
-      <div className="cs-sidebar-head">
-        <Space spacing={6}>
-          <Text strong>
-            云端连接
-          </Text>
-          <Tag size="small" color="grey" type="light">
-            {remotes.length}
-          </Tag>
-        </Space>
-        <Space spacing={2}>
-          <Tooltip content="刷新连接与任务状态" position="right">
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={<IconRefresh />}
-              loading={remotesFetching || tasksFetching}
-              onClick={refreshAll}
-              aria-label="刷新"
-            />
-          </Tooltip>
-          {inDrawer && (
+      {/* Top-Left Primary Connection Actions (Synology Cloud Sync Layout) */}
+      <div className="cs-sidebar-top-actions">
+        {inDrawer && (
+          <div className="cs-sidebar-utility-row">
             <Button
               size="small"
               theme="borderless"
@@ -718,12 +780,8 @@ export default function App() {
               onClick={() => setMobileDrawerOpen(false)}
               aria-label="关闭连接抽屉"
             />
-          )}
-        </Space>
-      </div>
-
-      {/* Top-Left Primary Connection Actions (Synology Cloud Sync Layout) */}
-      <div className="cs-sidebar-top-actions">
+          </div>
+        )}
         <div className="cs-sidebar-primary-actions">
           <Tooltip content="创建新云端连接" position="bottomLeft">
             <span className="cs-sidebar-action-wrap">
@@ -746,9 +804,9 @@ export default function App() {
           </Tooltip>
 
           <Popconfirm
-            title={`取消链接「${selectedRemote?.name ?? ''}」？`}
+            title={`移除连接「${selectedRemote?.name ?? ''}」？`}
             content="将移除此云端连接及其全部同步任务（不会删除 NAS 本地或云端已有文件）。"
-            okText="确认取消链接"
+            okText="确认移除连接"
             okType="danger"
             cancelText="保留"
             disabled={!selectedRemote || unlinking}
@@ -758,7 +816,7 @@ export default function App() {
             }}
           >
             <span className="cs-sidebar-action-wrap">
-              <Tooltip content="取消链接选中网盘" position="bottom">
+              <Tooltip content="移除选中的云端连接" position="bottom">
                 <span className="cs-sidebar-action-wrap">
                   <Button
                     block
@@ -769,9 +827,9 @@ export default function App() {
                     icon={<IconUnlink />}
                     disabled={!selectedRemote}
                     loading={unlinking}
-                    aria-label="取消链接"
+                    aria-label="移除连接"
                   >
-                    断开
+                    移除
                   </Button>
                 </span>
               </Tooltip>
@@ -797,7 +855,13 @@ export default function App() {
                 key={remote.id}
                 className={`cs-conn-item ${isActive ? 'cs-conn-item-active' : ''}`}
                 onClick={() => {
-                  setSelectedRemoteId(remote.id);
+                  if (remote.id !== selectedRemote?.id) {
+                    confirmDiscard(() => {
+                      setSettingsDirty(false);
+                      setScheduleDirty(false);
+                      setSelectedRemoteId(remote.id);
+                    });
+                  }
                   if (inDrawer) setMobileDrawerOpen(false);
                 }}
                 header={<ProviderIcon driver={remote.driver} size="sm" framed />}
@@ -827,7 +891,19 @@ export default function App() {
                             />
                           </Tooltip>
                         )}
-                        {alertCount > 0 && <Badge count={alertCount} type="danger" />}
+                        {alertCount > 0 && (
+                          <Tooltip
+                            content={[
+                              rConflicts > 0 ? `${rConflicts} 条冲突` : '',
+                              health.hasCircuitOpen ? '1 个熔断待确认' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                            position="top"
+                          >
+                            <Badge count={alertCount} type="danger" />
+                          </Tooltip>
+                        )}
                       </Space>
                     </div>
 
@@ -895,7 +971,7 @@ export default function App() {
                     if (selectedRemote) setReauthRemote(selectedRemote);
                   }}
                 >
-                  更新凭据 / 重新认证
+                  编辑连接与凭据
                 </Dropdown.Item>
                 {selectedRemote?.crypt_enabled && (
                   <Dropdown.Item
@@ -936,8 +1012,10 @@ export default function App() {
             }
             position="top"
           >
-            <button
-              type="button"
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
               className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
               onClick={() => {
                 if (inDrawer) setMobileDrawerOpen(false);
@@ -947,7 +1025,7 @@ export default function App() {
             >
               <span>{versionLabel}</span>
               {hasVisibleUpdate && <Badge dot type="primary" />}
-            </button>
+            </Button>
           </Tooltip>
         </Space>
 
@@ -963,17 +1041,17 @@ export default function App() {
             />
           </Tooltip>
 
-          <Tooltip content="全局历史记录与同步冲突" position="top">
+          <Tooltip content="同步冲突中心" position="top">
             <Button
               size="small"
               theme="borderless"
               type="tertiary"
-              icon={<IconHistory />}
+              icon={<IconAlertTriangle />}
               onClick={() => {
                 if (inDrawer) setMobileDrawerOpen(false);
-                openGlobalHistory('logs');
+                openGlobalHistory('conflicts');
               }}
-              aria-label="全局历史记录"
+              aria-label="同步冲突中心"
             />
           </Tooltip>
 
@@ -998,24 +1076,67 @@ export default function App() {
   return (
     <Layout className="cs-shell">
       {/* Main Workspace Area */}
-      {remotesLoading ? (
+      {remotesLoading && !serviceUnavailable ? (
         <AppShellSkeleton />
+      ) : serviceUnavailable ? (
+        <Layout.Content className="cs-cold-start cs-service-error">
+          <div className="cs-service-error-inner">
+            <Card className="cs-service-error-card">
+              <EmptyState
+                variant="failure"
+                title="无法连接 OpenSync 服务"
+                description="服务可能正在重启，或当前网络无法访问管理接口。已有同步任务不会被删除。"
+              >
+                <Space spacing={8} wrap style={{ justifyContent: 'center' }}>
+                  <Button
+                    theme="solid"
+                    type="primary"
+                    icon={<IconRefresh />}
+                    loading={remotesFetching}
+                    onClick={() => void refetchRemotes()}
+                  >
+                    重试
+                  </Button>
+                  <Button theme="light" type="tertiary" onClick={refreshAll}>
+                    刷新全部数据
+                  </Button>
+                </Space>
+                <div className="cs-service-error-meta">
+                  {remotesUpdatedAt > 0 ? (
+                    <Text size="small" type="tertiary">
+                      上次成功读取：{formatTimestamp(remotesUpdatedAt)}
+                    </Text>
+                  ) : (
+                    <Text size="small" type="tertiary">
+                      尚未成功读取到服务数据
+                    </Text>
+                  )}
+                  {remotesErrorValue instanceof Error && (
+                    <Text size="small" type="tertiary" className="cs-mono cs-service-error-detail">
+                      {remotesErrorValue.message}
+                    </Text>
+                  )}
+                </div>
+              </EmptyState>
+            </Card>
+          </div>
+        </Layout.Content>
       ) : remotes.length === 0 ? (
         /* 0-Connection Cold Start: Provider Picker Wall */
         <Layout.Content className="cs-cold-start">
-          <div style={{ width: '100%', maxWidth: 920, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="cs-cold-start-inner">
             <Card
               className="cs-cold-start-card"
               style={{ borderColor: 'var(--semi-color-border)' }}
             >
               <ProviderPickerWall
                 title="选择云提供商以创建第一个同步连接"
-                subtitle="支持 9 种主流云盘与通用协议。点选任意提供商即可启动 4 步向导，完成账号认证、目录映射与加密配置。"
+                subtitle="支持 13 种主流云盘与通用协议。点选任意提供商即可启动 4 步向导，完成账号认证、目录映射与加密配置。"
                 onSelectDriver={(driver) => openWizard(driver)}
               />
             </Card>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div className="cs-cold-start-footer">
               <Space spacing={8} align="center" wrap>
                 <Tooltip
                   content={
@@ -1025,15 +1146,17 @@ export default function App() {
                   }
                   position="top"
                 >
-                  <button
-                    type="button"
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type="tertiary"
                     className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
                     onClick={() => setUpdateModalOpen(true)}
                     aria-label={versionButtonLabel}
                   >
                     <span>{versionLabel}</span>
                     {hasVisibleUpdate && <Badge dot type="primary" />}
-                  </button>
+                  </Button>
                 </Tooltip>
                 <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="top">
                   <Button
@@ -1090,7 +1213,6 @@ export default function App() {
               width="min(300px, 86vw)"
               headerStyle={{ display: 'none' }}
               className="cs-mobile-drawer"
-              zIndex={1040}
             >
               <div className="cs-mobile-drawer-inner">
                 {renderSidebarContent(true)}
@@ -1101,28 +1223,37 @@ export default function App() {
           {/* Right Connection Detail Pane */}
           {selectedRemote && selectedHealth && (
             <Layout.Content className="cs-main">
-              {/* 5 Connection-Level Synology Tabs */}
-              <div className="cs-tabs-wrap">
-                <Tabs
-                  type="line"
-                  activeKey={activeTab}
-                  onChange={(k) => setActiveTab(k as ConnectionTabKey)}
-                  keepDOM={false}
-                  tabBarExtraContent={
-                    <div className="cs-tab-bar-actions">
-                      {isMobile && (
-                        <span className="cs-mobile-menu-trigger">
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconMenu />}
-                            onClick={() => setMobileDrawerOpen(true)}
-                            aria-label="打开云端连接列表"
-                          />
-                          {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
+              {isMobile && (
+                <div className="cs-mobile-header">
+                  <div className="cs-mobile-topbar">
+                    <Button
+                      theme="borderless"
+                      type="tertiary"
+                      className="cs-mobile-conn-btn"
+                      onClick={() => setMobileDrawerOpen(true)}
+                      aria-label={`切换云端连接，当前选中 ${selectedRemote.name}`}
+                    >
+                      <span className="cs-mobile-menu-trigger">
+                        <IconMenu size="small" />
+                        {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
+                      </span>
+                      <ProviderIcon driver={selectedRemote.driver} size="xs" framed />
+                      <span className="cs-mobile-conn-meta">
+                        <span className="cs-mobile-conn-name">{selectedRemote.name}</span>
+                        <span className="cs-mobile-conn-sub">
+                          <Badge dot type={getBadgeTypeForStatus(selectedHealth.tone)} />
+                          <span>{selectedHealth.label}</span>
+                          <span>·</span>
+                          <span>{selectedTasks.length} 任务</span>
                         </span>
-                      )}
+                      </span>
+                      <IconChevronDown
+                        size="small"
+                        style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }}
+                      />
+                    </Button>
+
+                    <div className="cs-mobile-topbar-right">
                       <ActivityPopover
                         stats={stats}
                         speedHistory={speedHistory}
@@ -1132,6 +1263,63 @@ export default function App() {
                         conflictCount={totalOpenConflicts}
                         onOpenGlobalHistory={openGlobalHistory}
                       />
+                      {!isCompact && (
+                        <>
+                          <Button
+                            size="small"
+                            theme="solid"
+                            type="primary"
+                            icon={<IconSync />}
+                            loading={bulkActionLoading}
+                            disabled={
+                              selectedTasks.length === 0 || selectedRemote.status === 'auth_expired'
+                            }
+                            onClick={() => void handleRunRemote(selectedRemote)}
+                          >
+                            立即同步
+                          </Button>
+                          {selectedHealth.allPaused ? (
+                            <Button
+                              size="small"
+                              theme="light"
+                              type="tertiary"
+                              icon={<IconPlay />}
+                              loading={bulkActionLoading}
+                              onClick={() => void handleResumeRemote(selectedRemote)}
+                            >
+                              全部恢复
+                            </Button>
+                          ) : (
+                            <Button
+                              size="small"
+                              theme="light"
+                              type="tertiary"
+                              icon={<IconPause />}
+                              loading={bulkActionLoading}
+                              disabled={selectedTasks.length === 0}
+                              onClick={() => void handlePauseRemote(selectedRemote)}
+                            >
+                              全部暂停
+                            </Button>
+                          )}
+                        </>
+                      )}
+                      <Tooltip content="刷新连接与任务状态" position="bottomRight">
+                        <Button
+                          size="small"
+                          theme="borderless"
+                          type="tertiary"
+                          icon={<IconRefresh />}
+                          loading={remotesFetching || tasksFetching}
+                          onClick={refreshAll}
+                          aria-label="刷新"
+                        />
+                      </Tooltip>
+                    </div>
+                  </div>
+
+                  {isCompact && (
+                    <div className="cs-mobile-quickbar">
                       <Button
                         size="small"
                         theme="solid"
@@ -1154,7 +1342,7 @@ export default function App() {
                           loading={bulkActionLoading}
                           onClick={() => void handleResumeRemote(selectedRemote)}
                         >
-                          恢复连接
+                          全部恢复
                         </Button>
                       ) : (
                         <Button
@@ -1166,10 +1354,120 @@ export default function App() {
                           disabled={selectedTasks.length === 0}
                           onClick={() => void handlePauseRemote(selectedRemote)}
                         >
-                          暂停连接
+                          全部暂停
                         </Button>
                       )}
                     </div>
+                  )}
+                </div>
+              )}
+
+              {wsIssueVisible && wsStatus !== 'connected' && (
+                <div className="cs-runtime-strip cs-runtime-strip-warn" role="status">
+                  <IconAlertTriangle size="small" />
+                  <span className="cs-runtime-strip-text">
+                    实时连接已断开，正在自动重连；当前传输数据可能停在上一次快照。
+                  </span>
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type="primary"
+                    icon={<IconRefresh />}
+                    onClick={() => connectWs()}
+                  >
+                    立即重连
+                  </Button>
+                </div>
+              )}
+
+              {staleDataError && (
+                <div className="cs-runtime-strip cs-runtime-strip-danger" role="status">
+                  <IconAlertTriangle size="small" />
+                  <span className="cs-runtime-strip-text">
+                    状态数据刷新失败，当前显示上次成功数据
+                    {remotesUpdatedAt > 0 ? `（${formatTimestamp(remotesUpdatedAt)}）` : ''}。
+                  </span>
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type="primary"
+                    icon={<IconRefresh />}
+                    onClick={refreshAll}
+                  >
+                    重试
+                  </Button>
+                </div>
+              )}
+
+              {/* 5 Connection-Level Synology Tabs */}
+              <div className="cs-tabs-wrap">
+                <Tabs
+                  type="line"
+                  activeKey={activeTab}
+                  onChange={(k) => handleSwitchTab(k as ConnectionTabKey)}
+                  keepDOM={false}
+                  tabBarExtraContent={
+                    isMobile ? undefined : (
+                      <div className="cs-tab-bar-actions">
+                        <ActivityPopover
+                          stats={stats}
+                          speedHistory={speedHistory}
+                          activeTransfers={transferSnapshot.transfers}
+                          remotes={remotes}
+                          tasks={tasks}
+                          conflictCount={totalOpenConflicts}
+                          onOpenGlobalHistory={openGlobalHistory}
+                        />
+                        <Button
+                          size="small"
+                          theme="solid"
+                          type="primary"
+                          icon={<IconSync />}
+                          loading={bulkActionLoading}
+                          disabled={
+                            selectedTasks.length === 0 || selectedRemote.status === 'auth_expired'
+                          }
+                          onClick={() => void handleRunRemote(selectedRemote)}
+                        >
+                          立即同步
+                        </Button>
+                        {selectedHealth.allPaused ? (
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconPlay />}
+                            loading={bulkActionLoading}
+                            onClick={() => void handleResumeRemote(selectedRemote)}
+                          >
+                            全部恢复
+                          </Button>
+                        ) : (
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconPause />}
+                            loading={bulkActionLoading}
+                            disabled={selectedTasks.length === 0}
+                            onClick={() => void handlePauseRemote(selectedRemote)}
+                          >
+                            全部暂停
+                          </Button>
+                        )}
+                        <Tooltip content="刷新连接与任务状态" position="bottomRight">
+                          <Button
+                            size="small"
+                            theme="borderless"
+                            type="tertiary"
+                            icon={<IconRefresh />}
+                            loading={remotesFetching || tasksFetching}
+                            onClick={refreshAll}
+                            aria-label="刷新"
+                          />
+                        </Tooltip>
+                      </div>
+                    )
                   }
                 >
                   <TabPane tab="总览" itemKey="overview">
@@ -1180,7 +1478,6 @@ export default function App() {
                         tasksLoading={tasksLoading}
                         stats={stats}
                         statsLoading={statsLoading}
-                        speedHistory={speedHistory}
                         activeTransfers={transferSnapshot.transfers}
                         conflictCount={selectedConflictCount}
                         onRefreshAll={refreshAll}
@@ -1200,8 +1497,8 @@ export default function App() {
 
                   <TabPane
                     tab={
-                      <Space spacing={6} align="center">
-                        <span>任务列表</span>
+                      <Space spacing={5} align="center">
+                        <span>{isCompact ? '任务' : '任务列表'}</span>
                         <Tag size="small" color="grey" type="light">
                           {selectedTasks.length}
                         </Tag>
@@ -1219,7 +1516,7 @@ export default function App() {
                         remote={selectedRemote}
                         tasks={selectedTasks}
                         loading={tasksLoading}
-                        fetching={tasksFetching}
+                        activeTransfers={transferSnapshot.transfers}
                         onRefresh={refreshAll}
                         onCreateTask={() => {
                           setEditingTask(null);
@@ -1238,6 +1535,7 @@ export default function App() {
                       <ScheduleGrid7x24
                         remote={selectedRemote}
                         onSaved={refreshAll}
+                        onDirtyChange={setScheduleDirty}
                       />
                     </div>
                   </TabPane>
@@ -1247,6 +1545,7 @@ export default function App() {
                       <ConnectionSettingsTab
                         remote={selectedRemote}
                         onSaved={refreshAll}
+                        onDirtyChange={setSettingsDirty}
                         onOpenReauth={(r) => setReauthRemote(r)}
                         onOpenCryptGuide={(r) => setCryptGuideRemote(r)}
                       />
@@ -1255,8 +1554,8 @@ export default function App() {
 
                   <TabPane
                     tab={
-                      <Space spacing={6} align="center">
-                        <span>历史记录</span>
+                      <Space spacing={5} align="center">
+                        <span>{isCompact ? '历史' : '历史记录'}</span>
                         {selectedConflictCount > 0 && (
                           <Badge count={selectedConflictCount} type="danger" />
                         )}

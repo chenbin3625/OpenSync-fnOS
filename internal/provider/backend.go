@@ -17,21 +17,27 @@ import (
 type DriverType string
 
 const (
-	DriverWebDAV   DriverType = "webdav"
-	DriverQuark    DriverType = "quark"
-	DriverUC       DriverType = "uc"
-	DriverPan123   DriverType = "pan123"
-	DriverOneDrive DriverType = "onedrive"
-	DriverGDrive   DriverType = "gdrive"
-	DriverSFTP     DriverType = "sftp"
-	DriverSMB      DriverType = "smb"
-	DriverS3       DriverType = "s3"
+	DriverWebDAV      DriverType = "webdav"
+	DriverQuark       DriverType = "quark"
+	DriverUC          DriverType = "uc"
+	DriverPan123      DriverType = "pan123"
+	DriverCloud189    DriverType = "cloud189"
+	DriverPan115      DriverType = "pan115"
+	DriverAliyunDrive DriverType = "aliyundrive"
+	DriverBaiduPan    DriverType = "baidupan"
+	DriverOneDrive    DriverType = "onedrive"
+	DriverGDrive      DriverType = "gdrive"
+	DriverSFTP        DriverType = "sftp"
+	DriverSMB         DriverType = "smb"
+	DriverS3          DriverType = "s3"
 )
 
 // Valid reports whether d is a recognized driver type.
 func (d DriverType) Valid() bool {
 	switch d {
-	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
+		DriverCloud189, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
+		DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
 		return false
@@ -155,6 +161,54 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultQPS:          2.0,
 		}
 	case DriverPan123:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          3.0,
+		}
+	case DriverCloud189:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          3.0,
+		}
+	case DriverPan115:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashSHA1,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  2,
+			DefaultQPS:          1.5,
+		}
+	case DriverAliyunDrive:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashSHA1,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  2,
+			DefaultQPS:          3.0,
+		}
+	case DriverBaiduPan:
 		return Capabilities{
 			HasFileID:           true,
 			SupportsServerMove:  true,

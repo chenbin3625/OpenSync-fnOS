@@ -19,6 +19,7 @@ import {
   RadioGroup,
   Row,
   Select,
+  SideSheet,
   Slider,
   Space,
   Spin,
@@ -80,6 +81,7 @@ import {
   DELETE_POLICY_LABELS,
   DRIVER_META,
   formatBytes,
+  getQpsHintForDriver,
   type DriverKey,
   type SyncModeKey,
 } from '../../lib/format';
@@ -88,6 +90,7 @@ import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
 import ProviderIcon from '../ProviderIcon';
 import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
+import CloudDriversAuthFields from './CloudDriversAuthFields';
 
 const { Text } = Typography;
 
@@ -182,7 +185,17 @@ function isValidPortString(raw: string): boolean {
 }
 
 function isDirectByDefaultDriver(drv: DriverKey): boolean {
-  return drv === 'quark' || drv === 'uc' || drv === 'pan123' || drv === 'sftp' || drv === 'smb';
+  return (
+    drv === 'quark' ||
+    drv === 'uc' ||
+    drv === 'pan123' ||
+    drv === 'cloud189' ||
+    drv === 'pan115' ||
+    drv === 'aliyundrive' ||
+    drv === 'baidupan' ||
+    drv === 'sftp' ||
+    drv === 'smb'
+  );
 }
 
 export function getDefaultProxyForDriver(drv: DriverKey): string {
@@ -191,18 +204,9 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
 
 export function getDefaultQpsForDriver(drv: DriverKey): number {
   if (drv === 'quark' || drv === 'uc') return 2.0;
-  if (drv === 'pan123') return 3.0;
+  if (drv === 'pan115') return 1.5;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
   return 0;
-}
-
-export function getQpsHintForDriver(drv: DriverKey): string {
-  if (drv === 'quark') return '夸克默认 2.0 QPS，过高易触发风控';
-  if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
-  if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';
-  if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
-  if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
-  if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
-  return '0 表示按默认速率';
 }
 
 function isMaskedPlaceholder(value: string | undefined): boolean {
@@ -487,6 +491,62 @@ export interface DriverAuthState {
   p123DirectLinkKey: string;
   p123HasDirectLinkKey: boolean;
   p123DirectLinkTtl: number;
+  // Cloud189 (天翼云盘)
+  c189Type: 'personal' | 'family';
+  c189Username: string;
+  c189Password: string;
+  c189HasPassword: boolean;
+  c189SmsCode: string;
+  c189AccessToken: string;
+  c189RefreshToken: string;
+  c189HasRefreshToken: boolean;
+  c189SessionKey: string;
+  c189SessionSecret: string;
+  c189DeviceId: string;
+  c189UserFinger: string;
+  c189FamilyId: string;
+  c189RootFolderId: string;
+  c189RapidUpload: boolean;
+  c189UploadConcurrency: number;
+  // Pan115 (115 开放平台)
+  p115Tab: 'qr' | 'token';
+  p115ClientId: string;
+  p115ClientSecret: string;
+  p115AccessToken: string;
+  p115HasAccessToken: boolean;
+  p115RefreshToken: string;
+  p115HasRefreshToken: boolean;
+  p115TokenExpiresAt: string;
+  p115RootFolderId: string;
+  p115UploadConcurrency: number;
+  // AliyunDrive (阿里云盘 OpenAPI)
+  aliDriveType: 'resource' | 'backup' | 'default';
+  aliDriveId: string;
+  aliClientId: string;
+  aliClientSecret: string;
+  aliHasClientSecret: boolean;
+  aliRefreshToken: string;
+  aliHasRefreshToken: boolean;
+  aliAccessToken: string;
+  aliTokenExpiresAt: string;
+  aliApiUrlAddress: string;
+  aliRootFolderId: string;
+  aliRemoveWay: 'trash' | 'delete';
+  aliRapidUpload: boolean;
+  aliUploadConcurrency: number;
+  // BaiduPan (百度网盘 OpenAPI)
+  baiduClientId: string;
+  baiduClientSecret: string;
+  baiduHasClientSecret: boolean;
+  baiduRefreshToken: string;
+  baiduHasRefreshToken: boolean;
+  baiduAccessToken: string;
+  baiduTokenExpiresAt: string;
+  baiduApiUrlAddress: string;
+  baiduRootPath: string;
+  baiduDownloadApi: 'official' | 'crack';
+  baiduCustomCrackUa: string;
+  baiduUploadConcurrency: number;
   // OneDrive
   odTab: 'auth_code' | 'device_code' | 'rclone_token';
   odRegion: 'global' | 'cn';
@@ -579,6 +639,62 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     p123DirectLinkKey: '',
     p123HasDirectLinkKey: false,
     p123DirectLinkTtl: 30,
+
+    c189Type: 'personal',
+    c189Username: '',
+    c189Password: '',
+    c189HasPassword: false,
+    c189SmsCode: '',
+    c189AccessToken: '',
+    c189RefreshToken: '',
+    c189HasRefreshToken: false,
+    c189SessionKey: '',
+    c189SessionSecret: '',
+    c189DeviceId: '',
+    c189UserFinger: '',
+    c189FamilyId: '',
+    c189RootFolderId: '',
+    c189RapidUpload: true,
+    c189UploadConcurrency: 3,
+
+    p115Tab: 'qr',
+    p115ClientId: '',
+    p115ClientSecret: '',
+    p115AccessToken: '',
+    p115HasAccessToken: false,
+    p115RefreshToken: '',
+    p115HasRefreshToken: false,
+    p115TokenExpiresAt: '',
+    p115RootFolderId: '',
+    p115UploadConcurrency: 2,
+
+    aliDriveType: 'resource',
+    aliDriveId: '',
+    aliClientId: '',
+    aliClientSecret: '',
+    aliHasClientSecret: false,
+    aliRefreshToken: '',
+    aliHasRefreshToken: false,
+    aliAccessToken: '',
+    aliTokenExpiresAt: '',
+    aliApiUrlAddress: 'https://api.oplist.org/alicloud/renewapi',
+    aliRootFolderId: '',
+    aliRemoveWay: 'trash',
+    aliRapidUpload: true,
+    aliUploadConcurrency: 2,
+
+    baiduClientId: '',
+    baiduClientSecret: '',
+    baiduHasClientSecret: false,
+    baiduRefreshToken: '',
+    baiduHasRefreshToken: false,
+    baiduAccessToken: '',
+    baiduTokenExpiresAt: '',
+    baiduApiUrlAddress: 'https://api.oplist.org/baiduyun/renewapi',
+    baiduRootPath: '/',
+    baiduDownloadApi: 'official',
+    baiduCustomCrackUa: 'netdisk',
+    baiduUploadConcurrency: 3,
 
     odTab: 'auth_code',
     odRegion: 'global',
@@ -683,6 +799,69 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     p123DirectLinkKey: '',
     p123HasDirectLinkKey: Boolean(cfg.direct_link_key),
     p123DirectLinkTtl: Math.max(1, Number(cfg.direct_link_ttl) || 30),
+
+    c189Type: cfg.type === 'family' ? 'family' : 'personal',
+    c189Username: isMaskedPlaceholder(cfg.username) ? '' : (cfg.username ?? ''),
+    c189Password: '',
+    c189HasPassword: Boolean(cfg.password),
+    c189SmsCode: '',
+    c189AccessToken: '',
+    c189RefreshToken: '',
+    c189HasRefreshToken: Boolean(cfg.refresh_token),
+    c189SessionKey: '',
+    c189SessionSecret: '',
+    c189DeviceId: isMaskedPlaceholder(cfg.device_id) ? '' : (cfg.device_id ?? ''),
+    c189UserFinger: isMaskedPlaceholder(cfg.user_finger) ? '' : (cfg.user_finger ?? ''),
+    c189FamilyId: isMaskedPlaceholder(cfg.family_id) ? '' : (cfg.family_id ?? ''),
+    c189RootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '-11' ? cfg.root_folder_id : '',
+    c189RapidUpload: cfg.rapid_upload !== 'false',
+    c189UploadConcurrency: Math.min(8, Math.max(1, Number(cfg.upload_concurrency) || 3)),
+
+    p115Tab: cfg.client_id ? 'qr' : 'token',
+    p115ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
+    p115ClientSecret: '',
+    p115AccessToken: '',
+    p115HasAccessToken: Boolean(cfg.access_token),
+    p115RefreshToken: '',
+    p115HasRefreshToken: Boolean(cfg.refresh_token),
+    p115TokenExpiresAt: '',
+    p115RootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
+    p115UploadConcurrency: Math.min(6, Math.max(1, Number(cfg.upload_concurrency) || 2)),
+
+    aliDriveType:
+      cfg.drive_type === 'backup' ? 'backup' : cfg.drive_type === 'default' ? 'default' : 'resource',
+    aliDriveId: isMaskedPlaceholder(cfg.drive_id) ? '' : (cfg.drive_id ?? ''),
+    aliClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
+    aliClientSecret: '',
+    aliHasClientSecret: Boolean(cfg.client_secret),
+    aliRefreshToken: '',
+    aliHasRefreshToken: Boolean(cfg.refresh_token),
+    aliAccessToken: '',
+    aliTokenExpiresAt: '',
+    aliApiUrlAddress:
+      !isMaskedPlaceholder(cfg.api_url_address) && cfg.api_url_address
+        ? cfg.api_url_address
+        : 'https://api.oplist.org/alicloud/renewapi',
+    aliRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== 'root' ? cfg.root_folder_id : '',
+    aliRemoveWay: cfg.remove_way === 'delete' ? 'delete' : 'trash',
+    aliRapidUpload: cfg.rapid_upload !== 'false',
+    aliUploadConcurrency: Math.min(6, Math.max(1, Number(cfg.upload_concurrency) || 2)),
+
+    baiduClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
+    baiduClientSecret: '',
+    baiduHasClientSecret: Boolean(cfg.client_secret),
+    baiduRefreshToken: '',
+    baiduHasRefreshToken: Boolean(cfg.refresh_token),
+    baiduAccessToken: '',
+    baiduTokenExpiresAt: '',
+    baiduApiUrlAddress:
+      !isMaskedPlaceholder(cfg.api_url_address) && cfg.api_url_address
+        ? cfg.api_url_address
+        : 'https://api.oplist.org/baiduyun/renewapi',
+    baiduRootPath: cfg.root_path || '/',
+    baiduDownloadApi: cfg.download_api === 'crack' ? 'crack' : 'official',
+    baiduCustomCrackUa: cfg.custom_crack_ua || 'netdisk',
+    baiduUploadConcurrency: Math.min(8, Math.max(1, Number(cfg.upload_concurrency) || 3)),
 
     odTab: odFlow,
     odRegion: cfg.region === 'cn' ? 'cn' : 'global',
@@ -843,6 +1022,72 @@ export function validateAndBuildDriverConfig(params: {
     config.upload_concurrency = String(
       Math.min(8, Math.max(1, Math.round(state.p123UploadConcurrency || 3))),
     );
+  } else if (driver === 'cloud189') {
+    const hasCreds =
+      Boolean(state.c189Username.trim() && state.c189Password) ||
+      Boolean(state.c189RefreshToken.trim()) ||
+      Boolean(state.c189AccessToken.trim()) ||
+      Boolean(state.c189SessionKey.trim() && state.c189SessionSecret.trim());
+    if (!isEdit && !hasCreds) {
+      return { error: '请填写天翼云盘账号与密码，或先填写 Refresh Token' };
+    }
+    config.type = state.c189Type;
+    if (state.c189Username.trim()) config.username = state.c189Username.trim();
+    if (state.c189Password) config.password = state.c189Password;
+    if (state.c189SmsCode.trim()) config.sms_code = state.c189SmsCode.trim();
+    if (state.c189AccessToken.trim()) config.access_token = state.c189AccessToken.trim();
+    if (state.c189RefreshToken.trim()) config.refresh_token = state.c189RefreshToken.trim();
+    if (state.c189SessionKey.trim()) config.session_key = state.c189SessionKey.trim();
+    if (state.c189SessionSecret.trim()) config.session_secret = state.c189SessionSecret.trim();
+    if (state.c189DeviceId.trim()) config.device_id = state.c189DeviceId.trim();
+    if (state.c189UserFinger.trim()) config.user_finger = state.c189UserFinger.trim();
+    if (state.c189FamilyId.trim()) config.family_id = state.c189FamilyId.trim();
+    if (state.c189RootFolderId.trim()) config.root_folder_id = state.c189RootFolderId.trim();
+    config.rapid_upload = state.c189RapidUpload ? 'true' : 'false';
+    config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
+  } else if (driver === 'pan115') {
+    if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
+      return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
+    }
+    if (state.p115ClientId.trim()) config.client_id = state.p115ClientId.trim();
+    if (state.p115ClientSecret.trim()) config.client_secret = state.p115ClientSecret.trim();
+    if (state.p115AccessToken.trim()) config.access_token = state.p115AccessToken.trim();
+    if (state.p115RefreshToken.trim()) config.refresh_token = state.p115RefreshToken.trim();
+    if (state.p115TokenExpiresAt.trim()) config.token_expires_at = state.p115TokenExpiresAt.trim();
+    if (state.p115RootFolderId.trim()) config.root_folder_id = state.p115RootFolderId.trim();
+    config.upload_concurrency = String(Math.min(6, Math.max(1, Math.round(state.p115UploadConcurrency || 2))));
+  } else if (driver === 'aliyundrive') {
+    if (!isEdit && !state.aliRefreshToken.trim() && !state.aliAccessToken.trim()) {
+      return { error: '请填写阿里云盘 OpenAPI 的 Refresh Token 或 Access Token' };
+    }
+    config.drive_type = state.aliDriveType;
+    if (state.aliDriveId.trim()) config.drive_id = state.aliDriveId.trim();
+    if (state.aliClientId.trim()) config.client_id = state.aliClientId.trim();
+    if (state.aliClientSecret.trim()) config.client_secret = state.aliClientSecret.trim();
+    if (state.aliRefreshToken.trim()) config.refresh_token = state.aliRefreshToken.trim();
+    if (state.aliAccessToken.trim()) config.access_token = state.aliAccessToken.trim();
+    if (state.aliTokenExpiresAt.trim()) config.token_expires_at = state.aliTokenExpiresAt.trim();
+    if (state.aliApiUrlAddress.trim()) config.api_url_address = state.aliApiUrlAddress.trim();
+    if (state.aliRootFolderId.trim()) config.root_folder_id = state.aliRootFolderId.trim();
+    config.remove_way = state.aliRemoveWay;
+    config.rapid_upload = state.aliRapidUpload ? 'true' : 'false';
+    config.upload_concurrency = String(Math.min(6, Math.max(1, Math.round(state.aliUploadConcurrency || 2))));
+  } else if (driver === 'baidupan') {
+    if (!isEdit && !state.baiduRefreshToken.trim() && !state.baiduAccessToken.trim()) {
+      return { error: '请填写百度网盘开放平台的 Refresh Token 或 Access Token' };
+    }
+    if (state.baiduClientId.trim()) config.client_id = state.baiduClientId.trim();
+    if (state.baiduClientSecret.trim()) config.client_secret = state.baiduClientSecret.trim();
+    if (state.baiduRefreshToken.trim()) config.refresh_token = state.baiduRefreshToken.trim();
+    if (state.baiduAccessToken.trim()) config.access_token = state.baiduAccessToken.trim();
+    if (state.baiduTokenExpiresAt.trim()) config.token_expires_at = state.baiduTokenExpiresAt.trim();
+    if (state.baiduApiUrlAddress.trim()) config.api_url_address = state.baiduApiUrlAddress.trim();
+    config.root_path = state.baiduRootPath.trim() || '/';
+    config.download_api = state.baiduDownloadApi;
+    if (state.baiduDownloadApi === 'crack' && state.baiduCustomCrackUa.trim()) {
+      config.custom_crack_ua = state.baiduCustomCrackUa.trim();
+    }
+    config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.baiduUploadConcurrency || 3))));
   } else if (driver === 'onedrive') {
     config.region = state.odRegion;
     if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
@@ -2398,6 +2643,19 @@ export function DriverAuthPanel({
     );
   }
 
+  if (driver === 'cloud189' || driver === 'pan115' || driver === 'aliyundrive' || driver === 'baidupan') {
+    return (
+      <CloudDriversAuthFields
+        driver={driver}
+        state={state}
+        onChange={onChange}
+        proxyUrl={proxyUrl}
+        isEdit={isEdit}
+        active={active}
+      />
+    );
+  }
+
   if (driver === 'onedrive') {
     const odStepCurrent = odAuthorized ? 2 : odAuthSession ? 2 : state.odClientId.trim() ? 1 : 0;
     return (
@@ -3651,7 +3909,7 @@ export function ProviderPickerWall({
         const meta = DRIVER_META[drv];
         const isSelected = selectedDriver === drv;
         return (
-          <Col key={drv} xs={24} sm={12} md={8}>
+          <Col key={drv} xs={24} sm={12} md={8} xl={compact ? 8 : 6}>
             <div
               role="button"
               tabIndex={0}
@@ -3808,6 +4066,7 @@ export default function CreateConnectionWizard({
 
   const [step, setStep] = useState(0);
   const [driver, setDriver] = useState<DriverKey>('onedrive');
+  const [driverSelected, setDriverSelected] = useState(false);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
 
   // Step 1 connection & network state
@@ -3927,6 +4186,7 @@ export default function CreateConnectionWizard({
 
     const startDriver = initialDriver || 'onedrive';
     setDriver(startDriver);
+    setDriverSelected(Boolean(initialDriver));
     setStep(initialDriver ? 1 : 0);
     setAuthState(createDefaultDriverAuthState());
     applyDriverDefaults(startDriver, true);
@@ -3990,6 +4250,7 @@ export default function CreateConnectionWizard({
   }, [excludedTypes, customExtensions, rawIgnoreText]);
 
   const handleSelectDriver = (nextDrv: DriverKey) => {
+    setDriverSelected(true);
     if (nextDrv !== driver) {
       setDriver(nextDrv);
       applyDriverDefaults(nextDrv, true);
@@ -3998,12 +4259,30 @@ export default function CreateConnectionWizard({
 
   const handleWizardCancel = () => {
     if (stepSubmitting) return;
-    cleanupOrphanDraft();
-    onCancel();
+    if (step === 0) {
+      cleanupOrphanDraft();
+      onCancel();
+      return;
+    }
+    Modal.confirm({
+      title: '放弃创建云端连接？',
+      content: '当前步骤已填写的内容将被丢弃，已创建的临时连接也会清理。',
+      okText: '放弃并退出',
+      okType: 'danger',
+      cancelText: '继续填写',
+      onOk: () => {
+        cleanupOrphanDraft();
+        onCancel();
+      },
+    });
   };
 
   const handleNext = async () => {
     if (step === 0) {
+      if (!driverSelected) {
+        notify.warning('请先选择云提供商或通用协议');
+        return;
+      }
       setStep(1);
       return;
     }
@@ -4212,11 +4491,12 @@ export default function CreateConnectionWizard({
 
   return (
     <>
-      <Modal
+      <SideSheet
         visible={visible}
         title="OpenSync — 创建云端连接"
-        width="min(780px, 94vw)"
-        centered
+        placement="right"
+        width="min(1000px, 100vw)"
+        className="cs-app-drawer"
         maskClosable={false}
         onCancel={stepSubmitting ? undefined : handleWizardCancel}
         bodyStyle={{ padding: 0 }}
@@ -4253,6 +4533,7 @@ export default function CreateConnectionWizard({
                   theme="solid"
                   type="primary"
                   loading={stepSubmitting}
+                  disabled={step === 0 && !driverSelected}
                   onClick={() => void handleNext()}
                 >
                   下一步
@@ -4306,7 +4587,7 @@ export default function CreateConnectionWizard({
           {step === 0 && (
             <ProviderPickerWall
               compact
-              selectedDriver={driver}
+              selectedDriver={driverSelected ? driver : null}
               onSelectDriver={handleSelectDriver}
             />
           )}
@@ -4716,20 +4997,33 @@ export default function CreateConnectionWizard({
           )}
           </div>
         </Spin>
-      </Modal>
+      </SideSheet>
 
-      {/* Bottom-left Advanced Settings Sub-Modal (Synology Cloud Sync style) */}
-      <Modal
+      {/* Advanced Settings Nested Drawer (Synology Cloud Sync style) */}
+      <SideSheet
         visible={advOpen}
         title="高级设置（文件过滤、安全阈值与连接限速）"
-        width="min(580px, 94vw)"
-        centered
-        zIndex={1055}
+        placement="right"
+        width="min(760px, 100vw)"
+        className="cs-app-drawer"
+        zIndex={1004}
         onCancel={() => setAdvOpen(false)}
-        onOk={() => setAdvOpen(false)}
-        okText="确定"
-        cancelText="关闭"
-        bodyStyle={isMobile ? undefined : { maxHeight: '70vh', overflowY: 'auto' }}
+        bodyStyle={{ paddingTop: isMobile ? 8 : 10 }}
+        footer={
+          <div className="cs-modal-footer">
+            <Text size="small" type="tertiary">
+              这些设置仅作用于当前连接
+            </Text>
+            <Space spacing={8}>
+              <Button theme="borderless" type="tertiary" onClick={() => setAdvOpen(false)}>
+                关闭
+              </Button>
+              <Button theme="solid" type="primary" onClick={() => setAdvOpen(false)}>
+                确定
+              </Button>
+            </Space>
+          </div>
+        }
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {/* Max File Size */}
@@ -4867,7 +5161,7 @@ export default function CreateConnectionWizard({
             </div>
           </div>
         </div>
-      </Modal>
+      </SideSheet>
 
       {/* Local / Remote Folder Picker Sub-Modal */}
       <FolderPickerModal

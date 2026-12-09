@@ -265,6 +265,7 @@ func MaskRemoteSecrets(r Remote) Remote {
 		"bearer_token": true, "refresh_token": true,
 		"access_token": true, "web_password": true, "direct_link_key": true,
 		"secret_access_key": true, "session_token": true,
+		"session_key": true, "session_secret": true,
 		"key_pem": true, "key_file_pass": true,
 	}
 	mask := func(key, value string) string {

@@ -77,6 +77,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	}
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
+		"cloud189": true, "pan115": true, "aliyundrive": true, "baidupan": true,
 		"onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
@@ -143,6 +144,75 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 		stored.Config["web_password"] != "wpass" ||
 		stored.Config["direct_link_key"] != "dlkey" {
 		t.Fatalf("pan123 secrets were not preserved on update: %+v", stored.Config)
+	}
+
+	// 4b. Create Cloud189, Pan115, AliyunDrive, BaiduPan remotes -> verify default QPS and secret masking.
+	cloudCases := []struct {
+		name         string
+		payload      string
+		wantDriver   string
+		wantQPS      float64
+		maskedKeys   []string
+		unmaskedKeys map[string]string
+	}{
+		{
+			name:         "cloud189",
+			payload:      `{"name":"家庭天翼云","driver":"cloud189","proxy_url":"direct","config":{"type":"personal","username":"13800138000","password":"pw189","refresh_token":"rt189","session_key":"sk189","session_secret":"ss189","root_folder_id":"-11"}}`,
+			wantDriver:   "cloud189",
+			wantQPS:      3.0,
+			maskedKeys:   []string{"password", "refresh_token", "session_key", "session_secret"},
+			unmaskedKeys: map[string]string{"username": "13800138000", "type": "personal"},
+		},
+		{
+			name:         "pan115",
+			payload:      `{"name":"我的115","driver":"pan115","proxy_url":"direct","config":{"client_id":"app115","access_token":"at115","refresh_token":"rt115","root_folder_id":"0"}}`,
+			wantDriver:   "pan115",
+			wantQPS:      1.5,
+			maskedKeys:   []string{"access_token", "refresh_token"},
+			unmaskedKeys: map[string]string{"client_id": "app115", "root_folder_id": "0"},
+		},
+		{
+			name:         "aliyundrive",
+			payload:      `{"name":"阿里云盘资源库","driver":"aliyundrive","proxy_url":"direct","config":{"drive_type":"resource","client_id":"cid-ali","client_secret":"sec-ali","refresh_token":"rt-ali","api_url_address":"https://api.oplist.org/alicloud/renewapi"}}`,
+			wantDriver:   "aliyundrive",
+			wantQPS:      3.0,
+			maskedKeys:   []string{"client_secret", "refresh_token"},
+			unmaskedKeys: map[string]string{"drive_type": "resource", "api_url_address": "https://api.oplist.org/alicloud/renewapi"},
+		},
+		{
+			name:         "baidupan",
+			payload:      `{"name":"百度网盘备份","driver":"baidupan","proxy_url":"direct","config":{"client_id":"ak-bd","client_secret":"sk-bd","refresh_token":"rt-bd","root_path":"/apps/opensync","api_url_address":"https://api.oplist.org/baiduyun/renewapi"}}`,
+			wantDriver:   "baidupan",
+			wantQPS:      3.0,
+			maskedKeys:   []string{"client_secret", "refresh_token"},
+			unmaskedKeys: map[string]string{"root_path": "/apps/opensync", "api_url_address": "https://api.oplist.org/baiduyun/renewapi"},
+		},
+	}
+	for _, tc := range cloudCases {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(tc.payload)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %s remote failed: %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Data store.Remote `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %s remote: %v", tc.name, err)
+		}
+		if resp.Data.Driver != tc.wantDriver || resp.Data.RateLimitQPS != tc.wantQPS {
+			t.Fatalf("unexpected %s defaults: driver=%q qps=%v", tc.name, resp.Data.Driver, resp.Data.RateLimitQPS)
+		}
+		for _, k := range tc.maskedKeys {
+			if resp.Data.Config[k] != "********" {
+				t.Fatalf("expected %s field %q masked, got %q", tc.name, k, resp.Data.Config[k])
+			}
+		}
+		for k, want := range tc.unmaskedKeys {
+			if resp.Data.Config[k] != want {
+				t.Fatalf("expected %s field %q=%q, got %q", tc.name, k, want, resp.Data.Config[k])
+			}
+		}
 	}
 
 	// 5. SFTP validation, masking, and secret preservation on update.

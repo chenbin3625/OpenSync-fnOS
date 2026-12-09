@@ -432,9 +432,15 @@ func (c *Client) finalizeOverwriteSwap(
 	c.fidCache.DeletePrefix(cleanTarget)
 	c.fidCache.Put(cleanTarget, newFID)
 	if backupName != "" {
-		if err := c.DeleteFIDs(ctx, []string{oldFID}); err != nil {
+		// The replacement is already published; finish removing the staged original even
+		// when the run was cancelled, otherwise the swap file blocks every later scan.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := c.DeleteFIDs(cleanupCtx, []string{oldFID}); err != nil {
 			c.dirCache.invalidate(parentFID)
-			return "", fmt.Errorf("replacement %q published; original retained at %q: %w", targetName, backupName, err)
+			// The replacement is live, so retrying this upload would only stage another
+			// backup. Let the next remote scan recover the leftover swap instead.
+			return "", fmt.Errorf("%w: replacement %q published; original retained at %q: %w", provider.ErrRecoveryRequired, targetName, backupName, err)
 		}
 		c.dirCache.remove([]string{oldFID})
 	}

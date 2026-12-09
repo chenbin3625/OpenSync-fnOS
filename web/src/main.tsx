@@ -11,9 +11,10 @@ import App from './App';
 const THEME_STORAGE_KEY = 'opensync-theme';
 
 function initTheme(): void {
+  let preferDark = false;
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    const preferDark =
+    preferDark =
       saved === 'dark' ||
       (saved === null && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     if (preferDark) {
@@ -24,6 +25,9 @@ function initTheme(): void {
   } catch {
     // ignore storage access errors in sandboxed iframes
   }
+  document.documentElement.setAttribute('data-theme', preferDark ? 'dark' : 'light');
+  document.documentElement.style.colorScheme = preferDark ? 'dark' : 'light';
+  document.documentElement.removeAttribute('data-booting');
 }
 
 initTheme();

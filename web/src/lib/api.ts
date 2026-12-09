@@ -295,6 +295,123 @@ export interface QuarkQRStartResult {
   expires_in: number;
 }
 
+export interface Cloud189VerifyPayload {
+  username?: string;
+  password?: string;
+  validate_code?: string;
+  sms_code?: string;
+  access_token?: string;
+  refresh_token?: string;
+  session_key?: string;
+  session_secret?: string;
+  device_id?: string;
+  type?: 'personal' | 'family';
+  family_id?: string;
+  root_folder_id?: string;
+  proxy_url?: string;
+}
+
+export interface Cloud189VerifyResult {
+  valid: boolean;
+  account?: string;
+  login_name?: string;
+  type: string;
+  family_id?: string;
+  root_folder_id?: string;
+  total_space: number;
+  used_space: number;
+  free_space: number;
+  credentials?: Record<string, string>;
+}
+
+export interface Pan115QRStartResult {
+  session_id: string;
+  qr_code_url: string;
+  qr_code_image: string;
+  expires_in: number;
+}
+
+export interface Pan115QRPollResult {
+  status: 'waiting' | 'scanned' | 'confirmed' | 'expired';
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  expires_in?: number;
+  message?: string;
+}
+
+export interface Pan115VerifyPayload {
+  client_id?: string;
+  client_secret?: string;
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  root_folder_id?: string;
+  proxy_url?: string;
+}
+
+export interface Pan115VerifyResult {
+  valid: boolean;
+  user_id: number;
+  user_name: string;
+  vip_level?: string;
+  total_space: number;
+  used_space: number;
+  remain_space: number;
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+}
+
+export interface AliyunDriveVerifyPayload {
+  drive_type?: 'resource' | 'backup' | 'default';
+  drive_id?: string;
+  client_id?: string;
+  client_secret?: string;
+  refresh_token?: string;
+  access_token?: string;
+  api_url_address?: string;
+  root_folder_id?: string;
+  remove_way?: 'trash' | 'delete';
+  proxy_url?: string;
+}
+
+export interface AliyunDriveVerifyResult {
+  valid: boolean;
+  user_id?: string;
+  user_name?: string;
+  nick_name?: string;
+  drive_type?: string;
+  drive_id?: string;
+  default_drive_id?: string;
+  resource_drive_id?: string;
+  backup_drive_id?: string;
+  credentials?: Record<string, string>;
+}
+
+export interface BaiduPanVerifyPayload {
+  client_id?: string;
+  client_secret?: string;
+  refresh_token?: string;
+  access_token?: string;
+  api_url_address?: string;
+  root_path?: string;
+  download_api?: 'official' | 'crack';
+  proxy_url?: string;
+}
+
+export interface BaiduPanVerifyResult {
+  valid: boolean;
+  uk: number;
+  baidu_name: string;
+  netdisk_name: string;
+  vip_type: number;
+  root_path: string;
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+}
+
 export interface QuarkQRPollResult {
   status: 'waiting' | 'confirmed' | 'expired';
   cookie?: string;
@@ -628,6 +745,37 @@ export const api = {
     }),
   verifyPan123: (payload: Pan123VerifyPayload) =>
     request<Pan123VerifyResult>('api/v1/remotes/pan123/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyCloud189: (payload: Cloud189VerifyPayload) =>
+    request<Cloud189VerifyResult>('api/v1/remotes/cloud189/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyPan115: (payload: Pan115VerifyPayload) =>
+    request<Pan115VerifyResult>('api/v1/remotes/pan115/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startPan115QR: (payload: { client_id: string; proxy_url?: string }) =>
+    request<Pan115QRStartResult>('api/v1/remotes/pan115/qr/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pollPan115QR: (sid: string) =>
+    request<Pan115QRPollResult>(`api/v1/remotes/pan115/qr/${encodeURIComponent(sid)}`),
+  cancelPan115QR: (sid: string) =>
+    request<{ cancelled: string }>(`api/v1/remotes/pan115/qr/${encodeURIComponent(sid)}`, {
+      method: 'DELETE',
+    }),
+  verifyAliyunDrive: (payload: AliyunDriveVerifyPayload) =>
+    request<AliyunDriveVerifyResult>('api/v1/remotes/aliyundrive/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyBaiduPan: (payload: BaiduPanVerifyPayload) =>
+    request<BaiduPanVerifyResult>('api/v1/remotes/baidupan/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

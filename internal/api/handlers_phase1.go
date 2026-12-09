@@ -72,6 +72,7 @@ type oauthSessionStore struct {
 	onedrivePKCE map[string]oneDrivePKCESession
 	gdrive       map[string]gdrivePKCESession
 	quarkQR      map[string]quarkQRSessionEntry
+	pan115QR     map[string]pan115QRSessionEntry
 }
 
 func closeQuarkQRSession(entry quarkQRSessionEntry) {
@@ -93,6 +94,7 @@ func newOAuthSessionStore() *oauthSessionStore {
 		onedrivePKCE: make(map[string]oneDrivePKCESession),
 		gdrive:       make(map[string]gdrivePKCESession),
 		quarkQR:      make(map[string]quarkQRSessionEntry),
+		pan115QR:     make(map[string]pan115QRSessionEntry),
 	}
 }
 
@@ -116,6 +118,12 @@ func (o *oauthSessionStore) pruneLocked(now time.Time) {
 		if now.After(v.ExpiresAt) {
 			closeQuarkQRSession(v)
 			delete(o.quarkQR, k)
+		}
+	}
+	for k, v := range o.pan115QR {
+		if now.After(v.ExpiresAt) {
+			closePan115QRSession(v)
+			delete(o.pan115QR, k)
 		}
 	}
 }
@@ -166,6 +174,11 @@ func (o *oauthSessionStore) Close() {
 		sessions = append(sessions, v)
 		delete(o.quarkQR, k)
 	}
+	pan115Sessions := make([]pan115QRSessionEntry, 0, len(o.pan115QR))
+	for k, v := range o.pan115QR {
+		pan115Sessions = append(pan115Sessions, v)
+		delete(o.pan115QR, k)
+	}
 	clear(o.onedrive)
 	clear(o.onedrivePKCE)
 	clear(o.gdrive)
@@ -173,6 +186,9 @@ func (o *oauthSessionStore) Close() {
 
 	for _, entry := range sessions {
 		closeQuarkQRSession(entry)
+	}
+	for _, entry := range pan115Sessions {
+		closePan115QRSession(entry)
 	}
 }
 
@@ -658,6 +674,14 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				}
 			}
 		}
+	case string(provider.DriverCloud189):
+		accountInfo, testErr = s.testCloud189Remote(ctx, rem, proxyURL, updateCredentials)
+	case string(provider.DriverPan115):
+		accountInfo, testErr = s.testPan115Remote(ctx, rem, proxyURL, updateCredentials)
+	case string(provider.DriverAliyunDrive):
+		accountInfo, testErr = s.testAliyunDriveRemote(ctx, rem, proxyURL, updateCredentials)
+	case string(provider.DriverBaiduPan):
+		accountInfo, testErr = s.testBaiduPanRemote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverS3):
 		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh)
 		if oerr != nil {
