@@ -40,7 +40,6 @@ import {
   type BandwidthSchedule,
   type CleanupResult,
   type ProxyTargetResult,
-  type UpdateCheckResult,
 } from '../../lib/api';
 import { formatSpeedLimitHint } from '../../lib/cloudsync';
 import { DRIVER_META, formatBytes, formatDuration, type DriverKey } from '../../lib/format';
@@ -65,12 +64,8 @@ const { Text } = Typography;
 
 export interface GlobalSettingsModalProps {
   visible: boolean;
-  updateInfo?: UpdateCheckResult;
-  checkingUpdate: boolean;
-  onCheckUpdate: () => void;
   onCancel: () => void;
   onSaved: () => void;
-  onOpenUpdateModal: () => void;
 }
 
 const DEFAULT_SCHEDULE: BandwidthSchedule = {
@@ -131,12 +126,8 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
 
 export default function GlobalSettingsModal({
   visible,
-  updateInfo,
-  checkingUpdate,
-  onCheckUpdate,
   onCancel,
   onSaved,
-  onOpenUpdateModal,
 }: GlobalSettingsModalProps) {
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
@@ -150,6 +141,7 @@ export default function GlobalSettingsModal({
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [authorizingRoot, setAuthorizingRoot] = useState(false);
+  const [openingSettings, setOpeningSettings] = useState(false);
 
   const { data: savedSettings, isLoading: settingsLoading } = useQuery({
     queryKey: ['settings'],
@@ -314,9 +306,15 @@ export default function GlobalSettingsModal({
   };
 
   const handleOpenAppSettings = async () => {
-    const ok = await openFnOSAppSettings();
-    if (!ok) {
-      notify.warning('未能唤起系统应用设置，请从桌面「应用中心 → OpenSync → 应用设置」手动打开');
+    if (openingSettings) return;
+    setOpeningSettings(true);
+    try {
+      const ok = await openFnOSAppSettings();
+      if (!ok) {
+        notify.warning('未能唤起系统应用设置，请从桌面「应用中心 → OpenSync → 应用设置」手动打开');
+      }
+    } finally {
+      setOpeningSettings(false);
     }
   };
 
@@ -485,27 +483,23 @@ export default function GlobalSettingsModal({
       footer={
         <div className="cs-modal-footer">
           <Space spacing={8}>
-            {isDirty ? (
-              <Tag size="small" color="amber" type="light">
-                有未保存的更改
-              </Tag>
-            ) : (
-              <Text size="small" type="tertiary">
-                配置与服务端已同步
-              </Text>
-            )}
             {isDirty && (
-              <Button
-                theme="borderless"
-                type="tertiary"
-                icon={<IconRefresh />}
-                onClick={() => {
-                  setForm(normalizedSaved);
-                  notify.info('已还原未保存的更改');
-                }}
-              >
-                重置
-              </Button>
+              <>
+                <Tag size="small" color="amber" type="light">
+                  有未保存的更改
+                </Tag>
+                <Button
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<IconRefresh />}
+                  onClick={() => {
+                    setForm(normalizedSaved);
+                    notify.info('已还原未保存的更改');
+                  }}
+                >
+                  重置
+                </Button>
+              </>
             )}
           </Space>
 
@@ -923,6 +917,7 @@ export default function GlobalSettingsModal({
                           theme="light"
                           type="tertiary"
                           icon={<IconExternalOpen />}
+                          loading={openingSettings}
                           onClick={() => void handleOpenAppSettings()}
                         >
                           打开应用设置
@@ -1038,66 +1033,6 @@ export default function GlobalSettingsModal({
                 {/* Maintenance Actions (Semi List) */}
                 <Card bodyStyle={{ padding: 0 }}>
                   <List size="small" split>
-                    <List.Item
-                      className="cs-list-item-responsive"
-                      style={{ padding: '10px 14px' }}
-                      main={
-                        <div style={{ minWidth: 0 }}>
-                          <Space spacing={8} wrap align="center">
-                            <Text strong>
-                              版本更新检测（GitHub Releases）
-                            </Text>
-                            {updateInfo?.has_update && updateInfo.latest_version ? (
-                              <Tag size="small" color="green" type="light">
-                                新版本 v{updateInfo.latest_version}
-                              </Tag>
-                            ) : updateInfo?.latest_version && !updateInfo.error ? (
-                              <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle size="small" />}>
-                                已是最新
-                              </Tag>
-                            ) : null}
-                          </Space>
-                          <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
-                            {updateInfo?.error
-                              ? `上次检测失败：${updateInfo.error}`
-                              : updateInfo?.has_update && updateInfo.latest_version
-                                ? `检测到新版本 v${updateInfo.latest_version}，可查看更新日志并下载适配当前架构的安装包。`
-                                : '自动定期检测 GitHub 最新版本并在有更新时提醒，下载时自动复用已配置的全局代理。'}
-                          </Text>
-                          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <Switch
-                              size="small"
-                              checked={form.auto_check_updates ?? true}
-                              onChange={(checked) =>
-                                setForm((prev) => ({ ...prev, auto_check_updates: checked }))
-                              }
-                              aria-label="自动检测 GitHub 新版本"
-                            />
-                            <Text size="small" type="secondary">
-                              自动检测新版本
-                            </Text>
-                          </div>
-                        </div>
-                      }
-                      extra={
-                        <Space spacing={6}>
-                          <Button size="small" theme="light" type="tertiary" onClick={onOpenUpdateModal}>
-                            版本与更新
-                          </Button>
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconRefresh />}
-                            loading={checkingUpdate}
-                            onClick={onCheckUpdate}
-                          >
-                            检查更新
-                          </Button>
-                        </Space>
-                      }
-                    />
-
                     <List.Item
                       className="cs-list-item-responsive"
                       style={{ padding: '10px 14px' }}

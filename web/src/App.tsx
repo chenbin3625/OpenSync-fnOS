@@ -43,7 +43,7 @@ import {
   type SyncTaskItem,
 } from './lib/api';
 import { formatTimestamp, type DriverKey } from './lib/format';
-import { isInFnOSIframe, openFnOSAppSettings } from './lib/fnosSdk';
+import { isInFnOSIframe, openFnOSAppSettings, warmUpFnOSHostBridge } from './lib/fnosSdk';
 import { notify } from './lib/notify';
 import { useViewport } from './lib/useViewport';
 import { useWSStore } from './lib/ws';
@@ -419,6 +419,11 @@ export default function App() {
   // Connect WebSocket once on mount
   useEffect(() => {
     useWSStore.getState().connect();
+  }, []);
+
+  // Start fnOS host discovery early so picker/settings actions are ready on first use.
+  useEffect(() => {
+    warmUpFnOSHostBridge();
   }, []);
 
   // Close mobile navigation drawer when switching back to desktop layout
@@ -1644,14 +1649,7 @@ export default function App() {
 
       <GlobalSettingsModal
         visible={globalSettingsOpen}
-        updateInfo={updateInfo}
-        checkingUpdate={checkingUpdate}
-        onCheckUpdate={() => void handleManualCheckUpdate()}
         onCancel={() => setGlobalSettingsOpen(false)}
-        onOpenUpdateModal={() => {
-          setGlobalSettingsOpen(false);
-          setUpdateModalOpen(true);
-        }}
         onSaved={() => {
           setGlobalSettingsOpen(false);
           void queryClient.invalidateQueries({ queryKey: ['app-settings'] });

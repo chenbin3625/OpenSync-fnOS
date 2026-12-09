@@ -21,13 +21,16 @@ export interface FnOSPlatformInfo {
 }
 
 const APP_NAME = 'opensync';
+const HOST_READY_TIMEOUT_MS = 10_000;
+const HOST_ACTION_TIMEOUT_MS = 5_000;
 
 let trimAppSingleton: TrimApp | null | undefined;
 
 function isFnOSMobileWebView(): boolean {
   try {
     return typeof window !== 'undefined' && Boolean((window as { flutter_inappwebview?: unknown }).flutter_inappwebview);
-  } catch {
+  } catch (err) {
+    console.warn('[opensync] unable to open fnOS app settings', err);
     return false;
   }
 }
@@ -92,6 +95,33 @@ function isInFnOSHost(): boolean {
   return isInFnOSIframe() || isFnOSMobileWebView();
 }
 
+async function ensureFnOSBridgeReady(app: TrimApp): Promise<void> {
+  try {
+    await withTimeout(app.ready(), HOST_READY_TIMEOUT_MS);
+  } catch {
+    // The SDK may fail its first host probe while the fnOS desktop is still mounting.
+    await withTimeout(
+      app.reconnectHost().then(() => app.ready()),
+      HOST_READY_TIMEOUT_MS,
+    );
+  }
+}
+
+/**
+ * Starts fnOS host discovery early so the first picker/settings action
+ * does not pay for the SDK's full fallback probe chain.
+ */
+export function warmUpFnOSHostBridge(): void {
+  if (!isInFnOSHost()) {
+    return;
+  }
+  const app = getTrimApp();
+  if (!app) {
+    return;
+  }
+  void ensureFnOSBridgeReady(app).catch(() => undefined);
+}
+
 export function hasPickSharedFileSupport(): boolean {
   if (isInFnOSHost()) {
     return true;
@@ -126,7 +156,7 @@ export async function invokePickSharedFile(): Promise<string | null> {
   const app = getTrimApp();
   if (app && isInFnOSHost()) {
     try {
-      await withTimeout(app.ready(), 2500);
+      await ensureFnOSBridgeReady(app);
       const res = await app.pickSharedFile({
         multiple: false,
         sidebarGroup: ['storage', 'myFiles', 'otherShare', 'external'],
@@ -169,8 +199,8 @@ export async function openFnOSAppSettings(): Promise<boolean> {
     return false;
   }
   try {
-    await withTimeout(app.ready(), 2000);
-    await withTimeout(app.openAppSetting(), 3000);
+    await ensureFnOSBridgeReady(app);
+    await withTimeout(app.openAppSetting(), HOST_ACTION_TIMEOUT_MS);
     return true;
   } catch {
     return false;

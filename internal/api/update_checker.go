@@ -414,11 +414,8 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 		return mergePrevOnErr("未配置有效的 GitHub 仓库地址")
 	}
 
-	proxyURL := s.resolveProxy(ctx, "")
-	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
-	if err != nil {
-		return mergePrevOnErr(fmt.Sprintf("代理配置无效：%v", err))
-	}
+	// 更新检测固定走 DoH 直连，不继承全局/环境代理，避免共享代理出口耗尽 GitHub API 配额。
+	httpClient := newUpdateCheckHTTPClient(15 * time.Second)
 
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", s.updateGitHubAPIBaseURL(), repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -430,7 +427,7 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return mergePrevOnErr(fmt.Sprintf("无法连接 GitHub（可尝试在「全局设置 → 网络与代理」中配置代理）：%v", err))
+		return mergePrevOnErr(fmt.Sprintf("无法直连 GitHub（更新检测使用 DoH 直连，不经过全局代理）：%v", err))
 	}
 	defer resp.Body.Close()
 
