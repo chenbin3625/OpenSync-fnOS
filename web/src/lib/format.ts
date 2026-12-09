@@ -11,6 +11,7 @@ export type DriverKey =
   | 'pan115'
   | 'aliyundrive'
   | 'baidupan'
+  | 'ctfile'
   | 'onedrive'
   | 'gdrive'
   | 'sftp'
@@ -81,6 +82,12 @@ export const DRIVER_META: Record<
     shortLabel: '百度网盘',
     color: 'cyan',
     subtitle: '开放平台 xpan API',
+  },
+  ctfile: {
+    label: '城通网盘',
+    shortLabel: '城通',
+    color: 'blue',
+    subtitle: 'OpenAPI · 公共空间 / 私有空间',
   },
   onedrive: {
     label: 'OneDrive',
@@ -289,6 +296,7 @@ export function getQpsHintForDriver(drv: DriverKey): string {
   if (drv === 'pan115') return '115 开放平台限频严格，默认 1.5 QPS，建议保持 1~2 QPS';
   if (drv === 'aliyundrive') return '阿里云盘 OpenAPI 默认 3.0 QPS，建议保持 2~4 QPS';
   if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'ctfile') return '城通网盘 OpenAPI 默认 3.0 QPS';
   if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
   if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';

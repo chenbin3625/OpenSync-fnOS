@@ -19,6 +19,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -358,7 +359,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
 					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
 					k == "refresh_token" || k == "bearer_token" ||
-					k == "secret_access_key" || k == "session_token" ||
+					k == "secret_access_key" || k == "session_token" || k == "session" ||
 					k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
 					continue
 				}
@@ -410,6 +411,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				existing.CryptConfig[k] = v
+			}
+		}
+		if existing.Driver == string(provider.DriverCtFile) && req.Config != nil {
+			if err := ctfile.ValidateConfig(existing.Config["session"], existing.Config["cloud_type"], existing.Config["root_folder_id"]); err != nil {
+				return err
 			}
 		}
 		if credentialsChanged {

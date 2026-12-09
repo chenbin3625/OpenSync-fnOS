@@ -27,6 +27,7 @@ const (
 	DriverPan115      DriverType = "pan115"
 	DriverAliyunDrive DriverType = "aliyundrive"
 	DriverBaiduPan    DriverType = "baidupan"
+	DriverCtFile      DriverType = "ctfile"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
 	DriverSFTP        DriverType = "sftp"
@@ -38,7 +39,7 @@ const (
 func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
-		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
+		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
 		DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
@@ -231,7 +232,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultConcurrency:  2,
 			DefaultQPS:          3.0,
 		}
-	case DriverBaiduPan:
+	case DriverBaiduPan, DriverCtFile:
 		return Capabilities{
 			HasFileID:           true,
 			SupportsServerMove:  true,
@@ -386,6 +387,11 @@ type Backend interface {
 	DeltaList(ctx context.Context, cursor string) (changes []DeltaChange, nextCursor string, resetRequired bool, err error)
 	TestConnection(ctx context.Context) error
 	Close() error
+}
+
+// DirectoryCopier optionally copies a file or directory into another directory on the same backend.
+type DirectoryCopier interface {
+	Copy(ctx context.Context, srcPath, dstDir string) error
 }
 
 // ValidateProxySetting checks whether a setting can be used by provider transports.

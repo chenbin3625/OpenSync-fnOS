@@ -196,6 +196,7 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
     drv === 'pan115' ||
     drv === 'aliyundrive' ||
     drv === 'baidupan' ||
+    drv === 'ctfile' ||
     drv === 'sftp' ||
     drv === 'smb'
   );
@@ -208,7 +209,7 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
 export function getDefaultQpsForDriver(drv: DriverKey): number {
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile') return 3.0;
   return 0;
 }
 
@@ -558,6 +559,10 @@ export interface DriverAuthState extends Cloud139AuthState {
   baiduDownloadApi: 'official' | 'crack';
   baiduCustomCrackUa: string;
   baiduUploadConcurrency: number;
+  ctfileSession: string;
+  ctfileHasSession: boolean;
+  ctfileCloudType: 'public' | 'private';
+  ctfileRootFolderId: string;
   // OneDrive
   odTab: 'auth_code' | 'device_code' | 'rclone_token';
   odRegion: 'global' | 'cn';
@@ -723,6 +728,11 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     baiduDownloadApi: 'official',
     baiduCustomCrackUa: 'netdisk',
     baiduUploadConcurrency: 3,
+
+    ctfileSession: '',
+    ctfileHasSession: false,
+    ctfileCloudType: 'public',
+    ctfileRootFolderId: '',
 
     odTab: 'auth_code',
     odRegion: 'global',
@@ -907,6 +917,11 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     baiduDownloadApi: cfg.download_api === 'crack' ? 'crack' : 'official',
     baiduCustomCrackUa: cfg.custom_crack_ua || 'netdisk',
     baiduUploadConcurrency: Math.min(8, Math.max(1, Number(cfg.upload_concurrency) || 3)),
+
+    ctfileSession: '',
+    ctfileHasSession: Boolean(cfg.session),
+    ctfileCloudType: cfg.cloud_type?.trim().toLowerCase() === 'private' ? 'private' : 'public',
+    ctfileRootFolderId: cfg.root_folder_id ?? '',
 
     odTab: odFlow,
     odRegion: cfg.region === 'cn' ? 'cn' : 'global',
@@ -1149,6 +1164,19 @@ export function validateAndBuildDriverConfig(params: {
       config.custom_crack_ua = state.baiduCustomCrackUa.trim();
     }
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.baiduUploadConcurrency || 3))));
+  } else if (driver === 'ctfile') {
+    const session = state.ctfileSession.trim();
+    if (isMaskedPlaceholder(session) && !(isEdit && state.ctfileHasSession)) {
+      return { error: '请填写城通网盘开放接口 Session' };
+    }
+    const root = state.ctfileRootFolderId.trim();
+    if (root && !/^d?\d+$/.test(root)) {
+      return { error: '根目录 ID 必须为数字或 d 加数字' };
+    }
+    if (!isMaskedPlaceholder(session)) config.session = session;
+    const currentSpace = existingConfig?.cloud_type?.trim().toLowerCase() === 'private' ? 'private' : 'public';
+    if (!isEdit || currentSpace !== state.ctfileCloudType) config.cloud_type = state.ctfileCloudType;
+    if (!isEdit || root !== (existingConfig?.root_folder_id ?? '').trim()) config.root_folder_id = root;
   } else if (driver === 'onedrive') {
     config.region = state.odRegion;
     if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
@@ -2776,6 +2804,45 @@ export function DriverAuthPanel({
             </div>
           </Collapse.Panel>
         </Collapse>
+      </div>
+    );
+  }
+
+  if (driver === 'ctfile') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="ctfile-session" style={LABEL_STYLE}>开放接口 Session</label>
+          <Input
+            id="ctfile-session"
+            mode="password"
+            autoComplete="off"
+            value={state.ctfileSession}
+            onChange={(ctfileSession) => onChange({ ctfileSession })}
+            placeholder={state.ctfileHasSession ? '留空保留已保存的 Session' : '粘贴开放接口 Session'}
+          />
+          <Text size="small" type="tertiary">在城通网盘后台「开放接口登录密钥管理」中生成。</Text>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>存储空间</label>
+          <RadioGroup
+            type="button"
+            value={state.ctfileCloudType}
+            onChange={(e) => onChange({ ctfileCloudType: e.target.value as 'public' | 'private' })}
+          >
+            <Radio value="public">公共空间</Radio>
+            <Radio value="private">私有空间</Radio>
+          </RadioGroup>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="ctfile-root" style={LABEL_STYLE}>根目录 ID（可选）</label>
+          <Input
+            id="ctfile-root"
+            value={state.ctfileRootFolderId}
+            onChange={(ctfileRootFolderId) => onChange({ ctfileRootFolderId })}
+            placeholder="如 d123456，留空使用空间根目录"
+          />
+        </div>
       </div>
     );
   }

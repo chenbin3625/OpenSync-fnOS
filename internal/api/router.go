@@ -21,6 +21,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -214,7 +215,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"db":                dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
-			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan",
+			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
 			"onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
@@ -404,6 +405,11 @@ func remoteTargetSummary(rem store.Remote) string {
 			return fmt.Sprintf("百度网盘 (%s)", rp)
 		}
 		return "百度网盘 (开放平台)"
+	case string(provider.DriverCtFile):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["cloud_type"]), "private") {
+			return "城通网盘 (私有空间)"
+		}
+		return "城通网盘 (公共空间)"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -624,6 +630,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		if (refresh == "" || refresh == "********") && len(access) < provider.WopanMinAccessTokenLength {
 			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", "请填写沃盘 Refresh Token 或至少 16 字节的 Access Token")
 			return
+		}
+	case string(provider.DriverCtFile):
+		if err := ctfile.ValidateConfig(req.Config["session"], req.Config["cloud_type"], req.Config["root_folder_id"]); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CTFILE_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverCtFile).DefaultQPS
 		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {

@@ -37,8 +37,8 @@ var (
 	reBearerToken     = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9\-._~+/]+=*)`)
 	reCookieKV        = regexp.MustCompile(`(?i)(__puus|__pus|__kp|__kps|__ktd|__uid|b-user-id)\s*=\s*([^\s;"',}\]]+)`)
 	reCookieHeader    = regexp.MustCompile(`(?i)((?:set-)?cookie\s*[:=]\s*["']?)([^"'\r\n}]+)`)
-	reJSONSecretField = regexp.MustCompile(`(?i)(\\?"?(?:access_token|refresh_token|id_token|bearer_token|session_token|authorization|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\\?"?\s*:\s*\\?")((?:[^"\\]|\\[^"])+)(\\?")`)
-	reKVSecretField   = regexp.MustCompile(`(?i)(\b(?:access_token|refresh_token|id_token|bearer_token|session_token|authorization|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\s*=\s*)([^\s"',;}\]]+)`)
+	reJSONSecretField = regexp.MustCompile(`(?i)(\\?"?(?:access_token|refresh_token|id_token|bearer_token|session_token|session|authorization|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\\?"?\s*:\s*\\?")((?:[^"\\]|\\[^"])+)(\\?")`)
+	reKVSecretField   = regexp.MustCompile(`(?i)(\b(?:access_token|refresh_token|id_token|bearer_token|session_token|session|authorization|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\s*=\s*)([^\s"',;}\]]+)`)
 )
 
 // RegisterPhase3Routes wires Phase 3 task editing, log search, system stats,
@@ -611,6 +611,9 @@ func sanitizeRemoteForDiagnostics(rm store.Remote) store.Remote {
 
 func isSecretKeyName(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "session" {
+		return true
+	}
 	for _, needle := range []string{"pass", "secret", "token", "cookie", "auth", "key", "cred"} {
 		if strings.Contains(k, needle) {
 			return true

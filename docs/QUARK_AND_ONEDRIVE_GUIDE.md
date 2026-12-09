@@ -1,6 +1,6 @@
 # 多云盘与存储后端接入指南
 
-本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**移动云盘**、**联通云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储**的接入步骤、参数和专有特性。Google Drive 的配置见 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。
+本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**移动云盘**、**联通云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**城通网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储**的接入步骤、参数和专有特性。Google Drive 的配置见 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。
 
 ---
 
@@ -422,3 +422,21 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 同步依赖目录枚举、对象 ID、大小和服务端创建时间。沃盘接入目前没有远端增量游标、内容哈希或修改时间写入能力。启用客户端加密后，OpenSync 仍可直接同步，离线解密需先下载密文目录。[rclone crypt 独立解密指南](RCLONE_CRYPT_DECRYPT.md)
 
 实现采用沃盘网页的旧版协议。目录、令牌轮换、分片和文件操作已在模拟服务上验证，个人和家庭账号的线上表现仍需真实账号确认。[OpenList 沃盘驱动](https://github.com/OpenListTeam/OpenList/tree/main/drivers/wopan) · [wopan-sdk-go](https://github.com/OpenListTeam/wopan-sdk-go) · [沃盘网页上传实现](https://pan.wo.cn/js/app.fed41285e32f93629919.js)
+
+---
+
+## 十五、城通网盘 OpenAPI 配置指南
+
+1. 登录城通网盘后台，在 **开放接口登录密钥管理** 中生成或查看开放接口专用 Session。
+2. 进入 **网盘管理 → 添加网盘 → 城通网盘**，在 **开放接口 Session** 中粘贴密钥，再选择 **公共空间** 或 **私有空间**。
+3. 根目录 ID 可留空，默认使用所选空间的根目录 `d0`。也可以填写目录 ID（例如 `d123456`），把整个连接限制在该目录下。随后在任务中选择同步目录。
+
+| `config` 字段 | 用途 |
+| --- | --- |
+| `session` | 开放接口 Session，必填。出现认证失效时，在后台生成新密钥并编辑连接。 |
+| `cloud_type` | `public` 为公共空间，也是默认值。`private` 为私有空间。 |
+| `root_folder_id` | 空间内的根目录 ID，可用纯数字或 `d` 前缀格式。 |
+
+驱动标识为 `ctfile`，默认请求速率为 3 QPS。同步通过目录分页扫描获取变更，下载使用城通返回的直链，节点支持 HTTP Range 时可从已有偏移继续读取。删除会把文件或目录移入城通回收站。
+
+上传先用完整文件 MD5 和大小申请秒传。需要传输内容时，驱动按块读取数据并发送一个流式 `multipart/form-data` 请求。公开 OpenAPI 未描述独立分片提交或跨重启续传。覆盖同名文件时，OpenSync 在新文件上传并校验后切换名称。若服务端状态无法确认，错误会给出临时文件或备份的位置，以便在城通后台查看。账号配额、单文件上限和下载速度由城通决定。[城通 OpenAPI 文档](https://openapi.ctfile.com/)

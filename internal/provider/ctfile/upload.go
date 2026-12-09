@@ -1,0 +1,329 @@
+package ctfile
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+)
+
+func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size int64, _ time.Time) (provider.RemoteEntry, error) {
+	rel, err := remotePath(remote)
+	if err != nil || rel == "" || reader == nil {
+		return provider.RemoteEntry{}, errors.New("城通网盘上传需要有效的文件路径和内容")
+	}
+	source, size, digest, progress, cleanup, err := prepareUpload(ctx, reader, size)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	defer cleanup()
+
+	parent, err := c.Mkdir(ctx, path.Dir("/"+rel))
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	entries, err := c.list(ctx, parent.RemoteID, parent.RelPath, false)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	name := path.Base(rel)
+	original := child(entries, name)
+	if original.IsDir {
+		return provider.RemoteEntry{}, fmt.Errorf("城通网盘路径 %q 已被目录占用", rel)
+	}
+	staging := ".opensync-up-" + rand.Text()
+	if ext := path.Ext(name); len(ext) <= 24 {
+		staging += ext
+	}
+	ticket, err := c.post(ctx, "/"+c.namespace+"/file/upload", map[string]any{
+		"folder_id": parent.RemoteID,
+		"name":      staging,
+		"size":      size,
+		"checksum":  fmt.Sprintf("%s-%d", digest, size),
+	})
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	exists := scalar(ticket.Exists)
+	reused, _ := strconv.ParseInt(exists, 10, 64)
+	rapid := reused > 0 || exists == "true"
+	if !rapid {
+		if err := c.uploadMultipart(ctx, ticket.UploadURL, staging, source, size, digest, progress); err != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("上传城通网盘临时文件 %q: %w", path.Join(parent.RelPath, staging), err)
+		}
+	}
+	staged, err := c.waitForUpload(ctx, parent, staging)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	if staged.IsDir || staged.Size != size || (staged.Hash != "" && staged.Hash != digest) {
+		err = fmt.Errorf("城通网盘临时文件 %q 的大小或摘要校验失败", staged.RelPath)
+	} else {
+		var published provider.RemoteEntry
+		published, err = c.publishUpload(ctx, parent, original, staged, name)
+		if err == nil {
+			if rapid && progress != nil {
+				progress.ReportProgress(size)
+			}
+			published.HashAlgo, published.Hash = provider.HashMD5, digest
+			return published, nil
+		}
+	}
+	if !staged.IsDir && !errors.Is(err, provider.ErrRecoveryRequired) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+		defer cancel()
+		if cleanupErr := c.fileAction(cleanupCtx, "delete", staged.RemoteID, ""); cleanupErr != nil && !errors.Is(cleanupErr, provider.ErrNotFound) {
+			err = fmt.Errorf("%w: 无法确认城通网盘临时文件 %q 已清理: %w", provider.ErrRecoveryRequired, staged.RelPath, errors.Join(err, cleanupErr))
+		}
+	}
+	return provider.RemoteEntry{}, err
+}
+
+func (c *Client) waitForUpload(ctx context.Context, parent provider.RemoteEntry, name string) (provider.RemoteEntry, error) {
+	for attempt := range 3 {
+		if attempt != 0 {
+			timer := time.NewTimer(time.Duration(attempt) * 250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return provider.RemoteEntry{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		entries, err := c.list(ctx, parent.RemoteID, parent.RelPath, false)
+		if err != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("确认城通网盘临时文件 %q: %w", path.Join(parent.RelPath, name), err)
+		}
+		if entry := child(entries, name); entry.RemoteID != "" {
+			return entry, nil
+		}
+	}
+	return provider.RemoteEntry{}, fmt.Errorf("%w: 城通网盘未列出已上传的临时文件 %q", provider.ErrRecoveryRequired, path.Join(parent.RelPath, name))
+}
+
+func (c *Client) publishUpload(ctx context.Context, parent, original, staged provider.RemoteEntry, name string) (provider.RemoteEntry, error) {
+	c.mutationMu.Lock()
+	defer c.mutationMu.Unlock()
+	currentParent, err := c.resolveDir(ctx, parent.RelPath, false)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	if currentParent.RemoteID != parent.RemoteID {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: 目标目录 %q 已变化", provider.ErrRemoteChanged, parent.RelPath)
+	}
+	entries, err := c.list(ctx, parent.RemoteID, parent.RelPath, false)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	current := child(entries, name)
+	if current.RemoteID != original.RemoteID || !provider.MatchesRemoteVersion(original, current) ||
+		!provider.MatchesRemoteVersion(staged, child(entries, staged.Name)) {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: %q", provider.ErrRemoteChanged, path.Join(parent.RelPath, name))
+	}
+	backup := original
+	if original.RemoteID != "" {
+		backup.Name = ".opensync.tmp.swap.ctfile." + rand.Text() + path.Ext(staged.Name)
+		backup.RelPath = path.Join(parent.RelPath, backup.Name)
+		if err := c.relocate(ctx, original, parent.RemoteID, parent.RelPath, backup.Name); err != nil {
+			return provider.RemoteEntry{}, err
+		}
+	}
+	if err := c.relocate(ctx, staged, parent.RemoteID, parent.RelPath, name); err != nil {
+		if backup.RemoteID != "" && !errors.Is(err, provider.ErrRecoveryRequired) {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+			defer cancel()
+			if restoreErr := c.relocate(restoreCtx, backup, parent.RemoteID, parent.RelPath, name); restoreErr != nil {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: 原文件保留在 %q: %w", provider.ErrRecoveryRequired, backup.RelPath, errors.Join(err, restoreErr))
+			}
+		}
+		if errors.Is(err, provider.ErrRecoveryRequired) && backup.RemoteID != "" {
+			return provider.RemoteEntry{}, fmt.Errorf("原文件保留在 %q: %w", backup.RelPath, err)
+		}
+		return provider.RemoteEntry{}, err
+	}
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+	defer cancel()
+	entries, err = c.list(checkCtx, parent.RemoteID, parent.RelPath, false)
+	published := child(entries, name)
+	if err != nil || published.RemoteID != staged.RemoteID || published.Size != staged.Size ||
+		(backup.RemoteID != "" && child(entries, backup.Name).RemoteID != backup.RemoteID) {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: 无法确认城通网盘文件 %q 发布完成（原文件备份 %q）: %v",
+			provider.ErrRecoveryRequired, path.Join(parent.RelPath, name), backup.RelPath, err)
+	}
+	if backup.RemoteID != "" {
+		if err := c.fileAction(checkCtx, "delete", backup.RemoteID, ""); err != nil && !errors.Is(err, provider.ErrNotFound) {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: 无法确认原文件备份 %q 已移入回收站: %w", provider.ErrRecoveryRequired, backup.RelPath, err)
+		}
+	}
+	return published, nil
+}
+
+func prepareUpload(ctx context.Context, input io.Reader, size int64) (io.Reader, int64, string, provider.UploadSource, func(), error) {
+	cleanup := func() {}
+	progress, _ := input.(provider.UploadSource)
+	replay, _ := input.(io.ReadSeeker)
+	if progress != nil {
+		if at := progress.UnthrottledReaderAt(); at != nil && size >= 0 && size < math.MaxInt64 {
+			replay = io.NewSectionReader(at, 0, size+1)
+		} else {
+			progress = nil
+		}
+	}
+	hash := md5.New()
+	var (
+		start int64
+		src   io.Reader = input
+		sink  io.Writer = hash
+	)
+	if replay != nil {
+		var err error
+		start, err = replay.Seek(0, io.SeekCurrent)
+		if err == nil {
+			src = replay
+		} else {
+			replay = nil
+		}
+	}
+	if replay == nil {
+		file, err := os.CreateTemp("", "opensync-ctfile-upload-*")
+		if err != nil {
+			return nil, 0, "", nil, nil, err
+		}
+		cleanup = func() {
+			_ = file.Close()
+			_ = os.Remove(file.Name())
+		}
+		replay, sink = file, io.MultiWriter(file, hash)
+	}
+	if size >= 0 && size < math.MaxInt64 {
+		src = io.LimitReader(src, size+1)
+	}
+	written, err := io.Copy(sink, &transferReader{ctx: ctx, reader: src})
+	if err == nil && size >= 0 && size != written {
+		err = fmt.Errorf("城通网盘上传源大小变化（预期 %d 字节，读到 %d 字节）", size, written)
+	}
+	if err == nil {
+		_, err = replay.Seek(start, io.SeekStart)
+	}
+	if err != nil {
+		cleanup()
+		return nil, 0, "", nil, nil, err
+	}
+	return replay, written, hex.EncodeToString(hash.Sum(nil)), progress, cleanup, nil
+}
+
+type transferReader struct {
+	ctx      context.Context
+	reader   io.Reader
+	progress provider.UploadSource
+}
+
+func (r *transferReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.reader.Read(p)
+	if n > 0 && r.progress != nil {
+		if throttleErr := r.progress.ThrottleBytes(r.ctx, n); throttleErr != nil {
+			return 0, throttleErr
+		}
+		r.progress.ReportProgress(int64(n))
+	}
+	return n, err
+}
+
+// The upload transport can return an early response while it is still reading the body.
+// Close stops and joins any such read before the caller checks the digest or releases the source.
+type multipartBody struct {
+	mu     sync.Mutex
+	reader io.Reader
+	cancel context.CancelFunc
+}
+
+func (b *multipartBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.reader == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return b.reader.Read(p)
+}
+
+func (b *multipartBody) Close() error {
+	b.cancel()
+	b.mu.Lock()
+	b.reader = nil
+	b.mu.Unlock()
+	return nil
+}
+
+func (c *Client) uploadMultipart(ctx context.Context, link, name string, source io.Reader, size int64, digest string, progress provider.UploadSource) error {
+	endpoint, err := parseHTTPURL(link)
+	if err != nil {
+		return err
+	}
+	var framing bytes.Buffer
+	writer := multipart.NewWriter(&framing)
+	if err := writer.WriteField("name", name); err != nil {
+		return err
+	}
+	if err := writer.WriteField("filesize", strconv.FormatInt(size, 10)); err != nil {
+		return err
+	}
+	if _, err := writer.CreateFormFile("file", name); err != nil {
+		return err
+	}
+	headerLength := framing.Len()
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	if size > math.MaxInt64-int64(framing.Len()) {
+		return errors.New("城通网盘上传文件过大")
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	checksum := md5.New()
+	content := &transferReader{ctx: readCtx, reader: io.LimitReader(source, size), progress: progress}
+	body := &multipartBody{
+		reader: io.MultiReader(bytes.NewReader(framing.Bytes()[:headerLength]), io.TeeReader(content, checksum), bytes.NewReader(framing.Bytes()[headerLength:])),
+		cancel: cancel,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), body)
+	if err != nil {
+		return errors.New("无法构造城通网盘上传请求")
+	}
+	req.ContentLength = int64(framing.Len()) + size
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("User-Agent", userAgent)
+	if err := c.pacer.Wait(ctx); err != nil {
+		return err
+	}
+	resp, err := c.postClient.Do(req)
+	_ = body.Close()
+	if err != nil {
+		return transportError(err)
+	}
+	defer resp.Body.Close()
+	if _, err := c.decodeResponse(resp, "上传", false); err != nil {
+		return err
+	}
+	if hex.EncodeToString(checksum.Sum(nil)) != digest {
+		return errors.New("城通网盘上传期间本地内容已改变")
+	}
+	return nil
+}
