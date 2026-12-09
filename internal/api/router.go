@@ -215,7 +215,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "pan115", "aliyundrive", "baidupan",
-			"onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -402,6 +402,8 @@ func remoteTargetSummary(rem store.Remote) string {
 			return fmt.Sprintf("百度网盘 (%s)", rp)
 		}
 		return "百度网盘 (开放平台)"
+	case string(provider.DriverHuaweiDrive):
+		return "华为云空间 (Drive API)"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -616,6 +618,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Driver {
 	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverHuaweiDrive):
+		if err := provider.ValidateHuaweiDriveConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_HUAWEI_DRIVE_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverHuaweiDrive).DefaultQPS
+		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")

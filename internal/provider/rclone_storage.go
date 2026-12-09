@@ -45,6 +45,7 @@ type rcloneOpeners struct {
 	pan115      Pan115Opener
 	aliyundrive AliyunDriveOpener
 	baidupan    BaiduPanOpener
+	huaweidrive func() (Backend, error)
 	s3          S3Opener
 }
 

@@ -31,6 +31,8 @@ type RemoteSpec struct {
 	RemoteRoot   string // task-specific remote path prefix, e.g. "/Photos"
 	// ResolvedProxyURL fixes the effective proxy for this operation, including an empty value.
 	ResolvedProxyURL *string
+	// SkipCredentialRefresh lets a read-only connectivity probe use the current Huawei token.
+	SkipCredentialRefresh bool
 }
 
 // CredentialPersistFunc updates selected credentials against the version and values that produced them.
@@ -50,6 +52,9 @@ type Factory struct {
 	aliyundriveOpener AliyunDriveOpener
 	baidupanOpener    BaiduPanOpener
 	s3Opener          S3Opener
+	huaweiEndpoints   huaweiDriveEndpoints
+	huaweiMu          sync.Mutex
+	huaweiCredentials map[string]*huaweiDriveCredentials
 
 	pacerMu sync.Mutex
 	pacers  map[string]*AdaptivePacer
@@ -142,7 +147,7 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverOneDrive:
 		keys = []string{"token", "drive_id", "drive_type"}
-	case DriverGDrive:
+	case DriverGDrive, DriverHuaweiDrive:
 		keys = []string{"token"}
 	}
 	expected := cloneStringMap(spec.Config)
@@ -255,6 +260,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	pacer := f.getOrCreatePacer(spec)
+	if spec.Driver == DriverHuaweiDrive && !spec.CryptEnabled {
+		return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer, persistUpdate)
+	}
 
 	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
 	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled {
@@ -326,6 +334,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.aliyundrive = f.aliyundriveOpener
 	case DriverBaiduPan:
 		openers.baidupan = f.baidupanOpener
+	case DriverHuaweiDrive:
+		openers.huaweidrive = func() (Backend, error) {
+			return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, "", pacer, persistUpdate)
+		}
 	case DriverS3:
 		openers.s3 = f.s3Opener
 	}
@@ -1316,7 +1328,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverHuaweiDrive:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
