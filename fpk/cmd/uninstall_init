@@ -21,11 +21,11 @@ if [ -n "${PID_FILE}" ] && [ -f "${PID_FILE}" ]; then
         done
         kill -KILL "${pid}" 2>/dev/null || true
     fi
-    rm -f "${PID_FILE}"
+    rm -f "${PID_FILE}" 2>/dev/null || true
 fi
 
 if [ -n "${SOCK}" ]; then
-    rm -f "${SOCK}"
+    rm -f "${SOCK}" 2>/dev/null || true
 fi
 
 exit 0

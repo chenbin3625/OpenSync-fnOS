@@ -1,3 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+
+# Stop any running service cleanly before upgrading so SQLite WAL is checkpointed.
+CMD_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "${CMD_DIR}/main" ] && [ -n "${TRIM_APPDEST:-}" ] && [ -n "${TRIM_PKGVAR:-}" ] && [ -n "${TRIM_PKGETC:-}" ]; then
+    "${CMD_DIR}/main" stop || true
+fi
+
 exit 0

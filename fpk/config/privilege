@@ -1,5 +1,7 @@
 {
   "defaults": {
     "run-as": "package"
-  }
+  },
+  "username": "fn-cloudsync",
+  "groupname": "fn-cloudsync"
 }

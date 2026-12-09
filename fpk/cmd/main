@@ -1,9 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 
-TRIM_APPDEST="${TRIM_APPDEST:?TRIM_APPDEST is required}"
-TRIM_PKGVAR="${TRIM_PKGVAR:?TRIM_PKGVAR is required}"
-TRIM_PKGETC="${TRIM_PKGETC:?TRIM_PKGETC is required}"
+fail() {
+    local msg="$1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "${msg}" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    fi
+    printf '%s\n' "${msg}" >&2
+    exit 1
+}
+
+for var_name in TRIM_APPDEST TRIM_PKGVAR TRIM_PKGETC; do
+    if [ -z "${!var_name:-}" ]; then
+        fail "缺少应用目录环境变量：${var_name}"
+    fi
+done
 
 BIN="${TRIM_APPDEST}/bin/fn-cloudsync"
 SOCK="${TRIM_APPDEST}/app.sock"
@@ -25,12 +36,11 @@ case "${1:-}" in
             exit 0
         fi
         if [ ! -x "${BIN}" ]; then
-            echo "fn-cloudsync binary is missing or not executable: ${BIN}" >&2
-            exit 1
+            fail "fn-cloudsync 可执行文件缺失或无执行权限：${BIN}"
         fi
 
-        mkdir -p "${VAR_DIR}/logs" "${ETC_DIR}"
-        rm -f "${PID_FILE}" "${SOCK}"
+        mkdir -p "${VAR_DIR}/logs" "${ETC_DIR}" || fail "无法创建运行目录：${VAR_DIR}/logs 或 ${ETC_DIR}"
+        rm -f "${PID_FILE}" "${SOCK}" || true
 
         nohup "${BIN}" \
             --socket="${SOCK}" \
@@ -50,15 +60,21 @@ case "${1:-}" in
             sleep 0.2
         done
 
-        echo "fn-cloudsync failed to start within 10s, check ${LOG_FILE}" >&2
-        if ! is_running; then
-            rm -f "${PID_FILE}" "${SOCK}"
+        detail=""
+        if [ -f "${LOG_FILE}" ]; then
+            detail="$(tail -n 5 "${LOG_FILE}" 2>/dev/null || true)"
         fi
-        exit 1
+        if ! is_running; then
+            rm -f "${PID_FILE}" "${SOCK}" || true
+        fi
+        if [ -n "${detail}" ]; then
+            fail "fn-cloudsync 启动失败（详见 ${LOG_FILE}）：${detail}"
+        fi
+        fail "fn-cloudsync 启动超时（10s），请检查日志：${LOG_FILE}"
         ;;
     stop)
         if ! is_running; then
-            rm -f "${PID_FILE}" "${SOCK}"
+            rm -f "${PID_FILE}" "${SOCK}" || true
             exit 0
         fi
 
@@ -68,14 +84,14 @@ case "${1:-}" in
             kill -TERM "${pid}" 2>/dev/null || true
             for ((i = 0; i < 50; i++)); do
                 if ! kill -0 "${pid}" 2>/dev/null; then
-                    rm -f "${PID_FILE}" "${SOCK}"
+                    rm -f "${PID_FILE}" "${SOCK}" || true
                     exit 0
                 fi
                 sleep 0.2
             done
             kill -KILL "${pid}" 2>/dev/null || true
         fi
-        rm -f "${PID_FILE}" "${SOCK}"
+        rm -f "${PID_FILE}" "${SOCK}" || true
         exit 0
         ;;
     status)

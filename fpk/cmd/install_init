@@ -1,21 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Initialize runtime and configuration directories safely on first install or upgrade.
-# Existing state.db and master.key are preserved across upgrades.
-
-if [ -n "${TRIM_PKGVAR:-}" ]; then
-    mkdir -p "${TRIM_PKGVAR}/logs"
-    chmod 0750 "${TRIM_PKGVAR}" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
-fi
-
-if [ -n "${TRIM_PKGETC:-}" ]; then
-    mkdir -p "${TRIM_PKGETC}"
-    chmod 0700 "${TRIM_PKGETC}" 2>/dev/null || true
-fi
-
-if [ -n "${TRIM_APPDEST:-}" ] && [ -f "${TRIM_APPDEST}/bin/fn-cloudsync" ]; then
-    chmod 0755 "${TRIM_APPDEST}/bin/fn-cloudsync" 2>/dev/null || true
-fi
-
+# Pre-install hook runs before fnOS creates TRIM_PKGVAR / TRIM_PKGETC and extracts app.tgz.
+# With run-as: package, the package user cannot create parent directories under /vol*/@appdata,
+# so runtime directory initialization is performed in install_callback and cmd/main.
 exit 0

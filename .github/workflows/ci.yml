@@ -21,11 +21,11 @@ jobs:
 
       - name: Check shell syntax (bash -n)
         run: |
-          bash -n fpk/cmd/main fpk/cmd/install_init fpk/cmd/uninstall_init scripts/stage-fpk.sh
+          bash -n fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/uninstall_init scripts/stage-fpk.sh
 
       - name: Run shellcheck
         run: |
-          shellcheck fpk/cmd/main fpk/cmd/install_init fpk/cmd/uninstall_init scripts/stage-fpk.sh
+          shellcheck fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/uninstall_init scripts/stage-fpk.sh
 
       - name: Validate FPK JSON configs
         run: |
