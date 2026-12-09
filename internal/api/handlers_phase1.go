@@ -73,6 +73,7 @@ type oauthSessionStore struct {
 	gdrive       map[string]gdrivePKCESession
 	quarkQR      map[string]quarkQRSessionEntry
 	pan115QR     map[string]pan115QRSessionEntry
+	cloud139QR   map[string]cloud139QRSessionEntry
 }
 
 func closeQuarkQRSession(entry quarkQRSessionEntry) {
@@ -95,6 +96,7 @@ func newOAuthSessionStore() *oauthSessionStore {
 		gdrive:       make(map[string]gdrivePKCESession),
 		quarkQR:      make(map[string]quarkQRSessionEntry),
 		pan115QR:     make(map[string]pan115QRSessionEntry),
+		cloud139QR:   make(map[string]cloud139QRSessionEntry),
 	}
 }
 
@@ -124,6 +126,12 @@ func (o *oauthSessionStore) pruneLocked(now time.Time) {
 		if now.After(v.ExpiresAt) {
 			closePan115QRSession(v)
 			delete(o.pan115QR, k)
+		}
+	}
+	for k, v := range o.cloud139QR {
+		if now.After(v.ExpiresAt) {
+			closeCloud139QRSession(v)
+			delete(o.cloud139QR, k)
 		}
 	}
 }
@@ -179,6 +187,11 @@ func (o *oauthSessionStore) Close() {
 		pan115Sessions = append(pan115Sessions, v)
 		delete(o.pan115QR, k)
 	}
+	cloud139Sessions := make([]cloud139QRSessionEntry, 0, len(o.cloud139QR))
+	for k, v := range o.cloud139QR {
+		cloud139Sessions = append(cloud139Sessions, v)
+		delete(o.cloud139QR, k)
+	}
 	clear(o.onedrive)
 	clear(o.onedrivePKCE)
 	clear(o.gdrive)
@@ -189,6 +202,9 @@ func (o *oauthSessionStore) Close() {
 	}
 	for _, entry := range pan115Sessions {
 		closePan115QRSession(entry)
+	}
+	for _, entry := range cloud139Sessions {
+		closeCloud139QRSession(entry)
 	}
 }
 
@@ -339,7 +355,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
-					k == "access_token" || k == "web_password" || k == "direct_link_key" ||
+					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
 					k == "refresh_token" || k == "bearer_token" ||
 					k == "secret_access_key" || k == "session_token" ||
 					k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
@@ -676,6 +692,8 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 		}
 	case string(provider.DriverCloud189):
 		accountInfo, testErr = s.testCloud189Remote(ctx, rem, proxyURL, updateCredentials)
+	case string(provider.DriverCloud139):
+		accountInfo, testErr = s.testCloud139Remote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverPan115):
 		accountInfo, testErr = s.testPan115Remote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverAliyunDrive):

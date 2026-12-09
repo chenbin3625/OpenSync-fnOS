@@ -324,6 +324,41 @@ export interface Cloud189VerifyResult {
   credentials?: Record<string, string>;
 }
 
+export interface Cloud139QRStartResult {
+  session_id: string;
+  qr_code_url: string;
+  qr_code_image: string;
+  expires_in: number;
+}
+
+export interface Cloud139QRPollResult {
+  status: 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error';
+  account?: string;
+  authorization?: string;
+  token_expires_at?: string;
+  message?: string;
+}
+
+export interface Cloud139VerifyPayload {
+  authorization: string;
+  root_folder_id?: string;
+  client_type?: 'pc' | 'web';
+  remove_way?: 'trash' | 'delete';
+  proxy_url?: string;
+}
+
+export interface Cloud139VerifyResult {
+  valid: boolean;
+  account?: string;
+  personal_host?: string;
+  root_folder_id?: string;
+  total_space: number;
+  used_space: number;
+  free_space: number;
+  authorization?: string;
+  token_expires_at?: string;
+}
+
 export interface Pan115QRStartResult {
   session_id: string;
   qr_code_url: string;
@@ -752,6 +787,22 @@ export const api = {
     request<Cloud189VerifyResult>('api/v1/remotes/cloud189/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  verifyCloud139: (payload: Cloud139VerifyPayload) =>
+    request<Cloud139VerifyResult>('api/v1/remotes/cloud139/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startCloud139QR: (payload?: { proxy_url?: string }) =>
+    request<Cloud139QRStartResult>('api/v1/remotes/cloud139/qr/start', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  pollCloud139QR: (sid: string) =>
+    request<Cloud139QRPollResult>(`api/v1/remotes/cloud139/qr/${encodeURIComponent(sid)}`),
+  cancelCloud139QR: (sid: string) =>
+    request<{ cancelled: string }>(`api/v1/remotes/cloud139/qr/${encodeURIComponent(sid)}`, {
+      method: 'DELETE',
     }),
   verifyPan115: (payload: Pan115VerifyPayload) =>
     request<Pan115VerifyResult>('api/v1/remotes/pan115/verify', {

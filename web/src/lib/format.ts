@@ -6,6 +6,7 @@ export type DriverKey =
   | 'uc'
   | 'pan123'
   | 'cloud189'
+  | 'cloud139'
   | 'pan115'
   | 'aliyundrive'
   | 'baidupan'
@@ -49,6 +50,12 @@ export const DRIVER_META: Record<
     shortLabel: '天翼',
     color: 'blue',
     subtitle: '个人云 / 家庭云 · PC 协议',
+  },
+  cloud139: {
+    label: '移动云盘',
+    shortLabel: '移动云盘',
+    color: 'light-blue',
+    subtitle: '新个人云 · 扫码 / Authorization',
   },
   pan115: {
     label: '115 网盘',
@@ -270,6 +277,7 @@ export function getQpsHintForDriver(drv: DriverKey): string {
   if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
   if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'cloud189') return '天翼云盘默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'cloud139') return '移动云盘默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'pan115') return '115 开放平台限频严格，默认 1.5 QPS，建议保持 1~2 QPS';
   if (drv === 'aliyundrive') return '阿里云盘 OpenAPI 默认 3.0 QPS，建议保持 2~4 QPS';
   if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';

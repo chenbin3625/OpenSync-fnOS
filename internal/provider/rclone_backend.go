@@ -717,6 +717,13 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
 		}
+	case DriverCloud139:
+		if algo, h, ok := tryHash(hash.SHA256, HashSHA256); ok {
+			return algo, h
+		}
+		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
+			return algo, h
+		}
 	case DriverS3:
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h

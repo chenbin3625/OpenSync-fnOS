@@ -25,6 +25,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
@@ -45,6 +46,7 @@ func newDriversTestServer(t *testing.T) (*Server, *store.Store, *config.Cipher, 
 
 	provider.RegisterQuarkOpener(NewQuarkOpener())
 	provider.RegisterPan123Opener(NewPan123Opener())
+	provider.RegisterCloud139Opener(NewCloud139Opener())
 	provider.RegisterS3Opener(NewS3Opener())
 	factory := provider.NewFactory(provider.GlobalConfigStorage(), nil, func(remoteID string, revision int64, expected, changes map[string]string) error {
 		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
@@ -77,7 +79,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	}
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
-		"cloud189": true, "pan115": true, "aliyundrive": true, "baidupan": true,
+		"cloud189": true, "cloud139": true, "pan115": true, "aliyundrive": true, "baidupan": true,
 		"onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
@@ -162,6 +164,14 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 			wantQPS:      3.0,
 			maskedKeys:   []string{"password", "refresh_token", "session_key", "session_secret"},
 			unmaskedKeys: map[string]string{"username": "13800138000", "type": "personal"},
+		},
+		{
+			name:         "cloud139",
+			payload:      `{"name":"中国移动云盘","driver":"cloud139","proxy_url":"direct","config":{"authorization":"cGM6MTM4MDAxMzgwMDA6dG9rMWx8MnwxODkzNDU2MDAwMDAw","root_folder_id":"/","client_type":"pc","remove_way":"trash"}}`,
+			wantDriver:   "cloud139",
+			wantQPS:      3.0,
+			maskedKeys:   []string{"authorization"},
+			unmaskedKeys: map[string]string{"root_folder_id": "/", "client_type": "pc", "remove_way": "trash"},
 		},
 		{
 			name:         "pan115",
@@ -867,12 +877,175 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 		t.Fatalf("expected saved S3 remote status=auth_expired, got status=%q err=%v", updatedBad.Status, err)
 	}
 
-	// 6. Diagnostics redaction strips S3 and SFTP secrets in both JSON and KV formats.
-	sample := `{"secret_access_key":"s3-sec-1","session_token":"s3-tok-1","key_pem":"pem-secret-1","key_file_pass":"kf-pass-1"} secret_access_key=s3sec2 session_token=s3tok2 key_pem=pem2 key_file_pass=kfp2`
+	// 6. Diagnostics redaction strips S3, SFTP, and Cloud139 secrets in both JSON and KV formats.
+	sample := `{"secret_access_key":"s3-sec-1","session_token":"s3-tok-1","key_pem":"pem-secret-1","key_file_pass":"kf-pass-1","authorization":"cGM6MTM4OmFiYw=="} secret_access_key=s3sec2 session_token=s3tok2 key_pem=pem2 key_file_pass=kfp2 authorization=rawauth2`
 	redacted := redactSecretsText(sample)
-	for _, leaked := range []string{"s3-sec-1", "s3-tok-1", "pem-secret-1", "kf-pass-1", "s3sec2", "s3tok2", "pem2", "kfp2"} {
+	for _, leaked := range []string{"s3-sec-1", "s3-tok-1", "pem-secret-1", "kf-pass-1", "cGM6MTM4OmFiYw==", "s3sec2", "s3tok2", "pem2", "kfp2", "rawauth2"} {
 		if strings.Contains(redacted, leaked) {
 			t.Fatalf("diagnostic redaction leaked %q in %q", leaked, redacted)
 		}
+	}
+}
+
+func TestCloud139VerifyQRAndTestRemote(t *testing.T) {
+	srv, st, cipher, handler := newDriversTestServer(t)
+
+	futureMs := time.Now().Add(25 * 24 * time.Hour).UnixMilli()
+	validAuth := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("pc:13900139000:a|b|c|%d", futureMs)))
+
+	var qrPollCount atomic.Int32
+	var mockSrv *httptest.Server
+	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user/route/qryRoutePolicy":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    "0000",
+				"data": map[string]any{
+					"userDomainId": "dom-139",
+					"routePolicyList": []map[string]any{
+						{"modName": "personal", "httpsUrl": mockSrv.URL + "/personal"},
+					},
+				},
+			})
+		case "/user/disk/quota/detail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    "0000",
+				"data": map[string]any{
+					"diskSize":     40960,
+					"freeDiskSize": 30720,
+				},
+			})
+		case "/personal/file/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    "0000",
+				"data": map[string]any{
+					"items":          []any{},
+					"nextPageCursor": "",
+				},
+			})
+		case "/user/thirdlogin":
+			step := qrPollCount.Add(1)
+			if step == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"code":    "200059541",
+					"message": "未找到设备的二维码信息",
+				})
+				return
+			}
+			if step == 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"code":    "200059548",
+					"message": "已扫码待确认",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"code":    "0000",
+				"data": map[string]any{
+					"account": "13900139000",
+					"token":   fmt.Sprintf("qr|tok|v|%d", futureMs),
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	srv.cloud139VerifyOptionsHook = func(opts *provider.Cloud139Options) {
+		opts.RouteBaseURL = mockSrv.URL
+	}
+	srv.cloud139QROptionsHook = func(opts *cloud139.QROptions) {
+		opts.RouteBaseURL = mockSrv.URL
+		opts.PublicKeyURL = "-"
+	}
+
+	// 1. Verify endpoint returns account + quota.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/cloud139/verify",
+		strings.NewReader(fmt.Sprintf(`{"authorization":%q,"proxy_url":"direct"}`, "Basic "+validAuth))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cloud139 verify failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var verifyResp struct {
+		Data struct {
+			Valid      bool   `json:"valid"`
+			Account    string `json:"account"`
+			TotalSpace int64  `json:"total_space"`
+			UsedSpace  int64  `json:"used_space"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &verifyResp)
+	if !verifyResp.Data.Valid || verifyResp.Data.Account != "13900139000" ||
+		verifyResp.Data.TotalSpace != 40960*(1<<20) || verifyResp.Data.UsedSpace != 10240*(1<<20) {
+		t.Fatalf("unexpected cloud139 verify response: %+v", verifyResp.Data)
+	}
+
+	// 2. QR start -> waiting -> scanned -> confirmed lifecycle.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/cloud139/qr/start", strings.NewReader(`{"proxy_url":"direct"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cloud139 qr start failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var qrStart struct {
+		Data struct {
+			SessionID   string `json:"session_id"`
+			QRCodeURL   string `json:"qr_code_url"`
+			QRCodeImage string `json:"qr_code_image"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &qrStart)
+	if qrStart.Data.SessionID == "" || !strings.HasPrefix(qrStart.Data.QRCodeImage, "data:image/svg+xml;base64,") {
+		t.Fatalf("unexpected cloud139 qr start response: %+v", qrStart.Data)
+	}
+
+	for _, wantStatus := range []string{"waiting", "scanned", "confirmed"} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/remotes/cloud139/qr/"+qrStart.Data.SessionID, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"`+wantStatus+`"`) {
+			t.Fatalf("expected status=%s, got %d %s", wantStatus, rec.Code, rec.Body.String())
+		}
+		if wantStatus == "confirmed" && !strings.Contains(rec.Body.String(), `"account":"13900139000"`) {
+			t.Fatalf("confirmed qr response missing account: %s", rec.Body.String())
+		}
+	}
+
+	// 3. Saved remote test + secret preservation on update.
+	rem := store.Remote{
+		ID:       "c139-rem-1",
+		Name:     "移动云盘测试",
+		Driver:   "cloud139",
+		ProxyURL: "direct",
+		Config: map[string]string{
+			"authorization":  validAuth,
+			"route_base_url": mockSrv.URL,
+		},
+		RateLimitQPS: 100,
+	}
+	if err := st.CreateRemote(context.Background(), cipher, rem); err != nil {
+		t.Fatalf("CreateRemote cloud139: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/c139-rem-1/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("test cloud139 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Update with blank authorization must preserve the existing encrypted authorization.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/c139-rem-1", strings.NewReader(`{"name":"移动云盘重命名","config":{"authorization":"","remove_way":"delete"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update cloud139 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(context.Background(), cipher, "c139-rem-1")
+	if err != nil || stored.Config["authorization"] != validAuth || stored.Config["remove_way"] != "delete" {
+		t.Fatalf("cloud139 authorization not preserved on update: %+v err=%v", stored.Config, err)
 	}
 }

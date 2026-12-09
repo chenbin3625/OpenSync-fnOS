@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -743,6 +744,9 @@ func uploadLocalConflictWinner(
 	case provider.HashSHA1:
 		hasher = sha1.New()
 		localHashAlgo = string(provider.HashSHA1)
+	case provider.HashSHA256:
+		hasher = sha256.New()
+		localHashAlgo = string(provider.HashSHA256)
 	}
 	if hasher != nil {
 		reader = io.TeeReader(f, hasher)

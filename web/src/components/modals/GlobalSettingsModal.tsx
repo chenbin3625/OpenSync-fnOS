@@ -484,26 +484,26 @@ export default function GlobalSettingsModal({
         <div className="cs-modal-footer">
           <Space spacing={8}>
             {isDirty && (
-              <>
-                <Tag size="small" color="amber" type="light">
-                  有未保存的更改
-                </Tag>
-                <Button
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<IconRefresh />}
-                  onClick={() => {
-                    setForm(normalizedSaved);
-                    notify.info('已还原未保存的更改');
-                  }}
-                >
-                  重置
-                </Button>
-              </>
+              <Tag size="small" color="amber" type="light">
+                有未保存的更改
+              </Tag>
             )}
           </Space>
 
-          <Space spacing={8}>
+          <Space spacing={8} wrap>
+            {isDirty && (
+              <Button
+                theme="borderless"
+                type="tertiary"
+                icon={<IconRefresh />}
+                onClick={() => {
+                  setForm(normalizedSaved);
+                  notify.info('已还原未保存的更改');
+                }}
+              >
+                重置
+              </Button>
+            )}
             <Button
               theme="borderless"
               type="tertiary"

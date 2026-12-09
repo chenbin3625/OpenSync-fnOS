@@ -571,45 +571,91 @@ export default function TaskEditModal({
         <Col xs={24} sm={12}>
           <div className="cs-field">
             <label className="cs-field-label">源目录（本地 NAS 授权目录）*</label>
-            <InputGroup style={{ display: 'flex', width: '100%' }}>
-              <Input
-                value={localPath}
-                onChange={handleLocalPathChange}
-                placeholder="请选择本地目录"
-                className="cs-mono"
-                style={{ flex: 1 }}
-              />
-              <Button
-                theme="light"
-                type="tertiary"
-                onClick={() => setPickerMode('local')}
-              >
-                浏览
-              </Button>
-            </InputGroup>
+            {isEditing ? (
+              <InputGroup style={{ display: 'flex', width: '100%' }}>
+                <Input
+                  value={localPath}
+                  onChange={handleLocalPathChange}
+                  placeholder="请选择本地目录"
+                  className="cs-mono"
+                  style={{ flex: 1 }}
+                />
+                <Button
+                  theme="light"
+                  type="tertiary"
+                  onClick={() => setPickerMode('local')}
+                >
+                  浏览
+                </Button>
+              </InputGroup>
+            ) : (
+              <>
+                <Input
+                  value={localPath}
+                  onChange={handleLocalPathChange}
+                  placeholder="请选择本地目录"
+                  className="cs-mono"
+                />
+                <FolderPickerModal
+                  inline
+                  visible
+                  mode="local"
+                  remoteId={targetRemoteId}
+                  remoteName={remote?.name}
+                  initialPath={localPath}
+                  existingTasks={allTasks}
+                  excludeTaskId={task?.id}
+                  onCancel={() => undefined}
+                  onSelect={handleLocalPathChange}
+                />
+              </>
+            )}
           </div>
         </Col>
 
         <Col xs={24} sm={12}>
           <div className="cs-field">
             <label className="cs-field-label">远端路径（{remote?.name ?? '云盘'}）*</label>
-            <InputGroup style={{ display: 'flex', width: '100%' }}>
-              <Input
-                value={remotePath}
-                onChange={setRemotePath}
-                placeholder="/"
-                className="cs-mono"
-                style={{ flex: 1 }}
-              />
-              <Button
-                theme="light"
-                type="tertiary"
-                disabled={!remote}
-                onClick={() => setPickerMode('remote')}
-              >
-                浏览
-              </Button>
-            </InputGroup>
+            {isEditing ? (
+              <InputGroup style={{ display: 'flex', width: '100%' }}>
+                <Input
+                  value={remotePath}
+                  onChange={setRemotePath}
+                  placeholder="/"
+                  className="cs-mono"
+                  style={{ flex: 1 }}
+                />
+                <Button
+                  theme="light"
+                  type="tertiary"
+                  disabled={!remote}
+                  onClick={() => setPickerMode('remote')}
+                >
+                  浏览
+                </Button>
+              </InputGroup>
+            ) : (
+              <>
+                <Input
+                  value={remotePath}
+                  onChange={setRemotePath}
+                  placeholder="/"
+                  className="cs-mono"
+                />
+                <FolderPickerModal
+                  inline
+                  visible
+                  mode="remote"
+                  remoteId={targetRemoteId}
+                  remoteName={remote?.name}
+                  initialPath={remotePath}
+                  existingTasks={allTasks}
+                  excludeTaskId={task?.id}
+                  onCancel={() => undefined}
+                  onSelect={setRemotePath}
+                />
+              </>
+            )}
           </div>
         </Col>
       </Row>

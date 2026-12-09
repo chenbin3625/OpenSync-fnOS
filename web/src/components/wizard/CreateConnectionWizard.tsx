@@ -190,6 +190,7 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
     drv === 'uc' ||
     drv === 'pan123' ||
     drv === 'cloud189' ||
+    drv === 'cloud139' ||
     drv === 'pan115' ||
     drv === 'aliyundrive' ||
     drv === 'baidupan' ||
@@ -205,7 +206,7 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
 export function getDefaultQpsForDriver(drv: DriverKey): number {
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
   return 0;
 }
 
@@ -508,6 +509,15 @@ export interface DriverAuthState {
   c189RootFolderId: string;
   c189RapidUpload: boolean;
   c189UploadConcurrency: number;
+  // Cloud139 (中国移动云盘 · 新个人云)
+  c139Tab: 'qr' | 'token';
+  c139Authorization: string;
+  c139HasAuthorization: boolean;
+  c139TokenExpiresAt: string;
+  c139RootFolderId: string;
+  c139ClientType: 'pc' | 'web';
+  c139RemoveWay: 'trash' | 'delete';
+  c139UploadConcurrency: number;
   // Pan115 (115 开放平台)
   p115Tab: 'qr' | 'token';
   p115ClientId: string;
@@ -656,6 +666,15 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     c189RootFolderId: '',
     c189RapidUpload: true,
     c189UploadConcurrency: 3,
+
+    c139Tab: 'qr',
+    c139Authorization: '',
+    c139HasAuthorization: false,
+    c139TokenExpiresAt: '',
+    c139RootFolderId: '',
+    c139ClientType: 'pc',
+    c139RemoveWay: 'trash',
+    c139UploadConcurrency: 2,
 
     p115Tab: 'qr',
     p115ClientId: '',
@@ -816,6 +835,15 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     c189RootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '-11' ? cfg.root_folder_id : '',
     c189RapidUpload: cfg.rapid_upload !== 'false',
     c189UploadConcurrency: Math.min(8, Math.max(1, Number(cfg.upload_concurrency) || 3)),
+
+    c139Tab: 'qr',
+    c139Authorization: '',
+    c139HasAuthorization: Boolean(cfg.authorization || cfg.access_token),
+    c139TokenExpiresAt: cfg.token_expires_at || '',
+    c139RootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '/' ? cfg.root_folder_id : '',
+    c139ClientType: cfg.client_type === 'web' ? 'web' : 'pc',
+    c139RemoveWay: cfg.remove_way === 'delete' ? 'delete' : 'trash',
+    c139UploadConcurrency: Math.min(6, Math.max(1, Number(cfg.upload_concurrency) || 2)),
 
     p115Tab: cfg.client_id ? 'qr' : 'token',
     p115ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
@@ -1045,6 +1073,16 @@ export function validateAndBuildDriverConfig(params: {
     if (state.c189RootFolderId.trim()) config.root_folder_id = state.c189RootFolderId.trim();
     config.rapid_upload = state.c189RapidUpload ? 'true' : 'false';
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
+  } else if (driver === 'cloud139') {
+    if (!isEdit && !state.c139Authorization.trim()) {
+      return { error: '请先扫码登录或填写移动云盘 Authorization 令牌' };
+    }
+    if (state.c139Authorization.trim()) config.authorization = state.c139Authorization.trim();
+    if (state.c139TokenExpiresAt.trim()) config.token_expires_at = state.c139TokenExpiresAt.trim();
+    if (state.c139RootFolderId.trim()) config.root_folder_id = state.c139RootFolderId.trim();
+    config.client_type = state.c139ClientType;
+    config.remove_way = state.c139RemoveWay;
+    config.upload_concurrency = String(Math.min(6, Math.max(1, Math.round(state.c139UploadConcurrency || 2))));
   } else if (driver === 'pan115') {
     if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
       return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
@@ -2643,7 +2681,7 @@ export function DriverAuthPanel({
     );
   }
 
-  if (driver === 'cloud189' || driver === 'pan115' || driver === 'aliyundrive' || driver === 'baidupan') {
+  if (driver === 'cloud189' || driver === 'cloud139' || driver === 'pan115' || driver === 'aliyundrive' || driver === 'baidupan') {
     return (
       <CloudDriversAuthFields
         driver={driver}
@@ -4502,7 +4540,7 @@ export default function CreateConnectionWizard({
         bodyStyle={{ padding: 0 }}
         footer={
           <div className="cs-modal-footer">
-            <div>
+            <Space spacing={8} wrap>
               {step === 2 && (
                 <Button
                   theme="light"
@@ -4513,8 +4551,6 @@ export default function CreateConnectionWizard({
                   高级设置{advancedCustomizedCount > 0 ? ` (${advancedCustomizedCount})` : ''}
                 </Button>
               )}
-            </div>
-            <Space spacing={8} wrap>
               <Button theme="borderless" type="tertiary" onClick={handleWizardCancel} disabled={stepSubmitting}>
                 取消
               </Button>

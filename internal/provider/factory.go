@@ -45,6 +45,7 @@ type Factory struct {
 	quarkOpener       QuarkOpener
 	pan123Opener      Pan123Opener
 	cloud189Opener    Cloud189Opener
+	cloud139Opener    Cloud139Opener
 	pan115Opener      Pan115Opener
 	aliyundriveOpener AliyunDriveOpener
 	baidupanOpener    BaiduPanOpener
@@ -131,6 +132,8 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "token_expires_at"}
 	case DriverCloud189:
 		keys = []string{"access_token", "refresh_token", "device_id", "user_finger", "session_key", "session_secret"}
+	case DriverCloud139:
+		keys = []string{"authorization", "token_expires_at"}
 	case DriverPan115:
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverAliyunDrive:
@@ -190,6 +193,11 @@ func (f *Factory) SetPan123Opener(opener Pan123Opener) {
 // SetCloud189Opener overrides the Tianyi Cloud (189PC) backend opener for this Factory instance.
 func (f *Factory) SetCloud189Opener(opener Cloud189Opener) {
 	f.cloud189Opener = opener
+}
+
+// SetCloud139Opener overrides the China Mobile Cloud Drive (139) backend opener for this Factory instance.
+func (f *Factory) SetCloud139Opener(opener Cloud139Opener) {
+	f.cloud139Opener = opener
 }
 
 // SetPan115Opener overrides the 115 Open backend opener for this Factory instance.
@@ -263,6 +271,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return f.openDirectCloud189(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
+	// Direct China Mobile Cloud Drive 139 (no crypt).
+	if spec.Driver == DriverCloud139 && !spec.CryptEnabled {
+		return f.openDirectCloud139(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+
 	// Direct 115 Open (no crypt).
 	if spec.Driver == DriverPan115 && !spec.CryptEnabled {
 		return f.openDirectPan115(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
@@ -305,6 +318,8 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.pan123 = f.pan123Opener
 	case DriverCloud189:
 		openers.cloud189 = f.cloud189Opener
+	case DriverCloud139:
+		openers.cloud139 = f.cloud139Opener
 	case DriverPan115:
 		openers.pan115 = f.pan115Opener
 	case DriverAliyunDrive:
@@ -611,6 +626,75 @@ func (f *Factory) openDirectCloud189(
 		APIBaseURL:         strings.TrimSpace(spec.Config["api_base_url"]),
 		AuthBaseURL:        strings.TrimSpace(spec.Config["auth_base_url"]),
 		UploadBaseURL:      strings.TrimSpace(spec.Config["upload_base_url"]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectCloud139(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.cloud139Opener
+	if opener == nil {
+		opener = GetCloud139Opener()
+	}
+	if opener == nil {
+		return nil, errors.New("cloud139 backend opener is not registered: call provider.RegisterCloud139Opener first")
+	}
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure cloud139 http client: %w", err)
+	}
+	qps := spec.RateLimitQPS
+	if qps <= 0 {
+		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
+	}
+	var onAuthUpdate func(string, time.Time)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onAuthUpdate = func(newAuth string, exp time.Time) {
+			values := map[string]string{}
+			if newAuth != "" {
+				values["authorization"] = newAuth
+			}
+			if !exp.IsZero() {
+				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			}
+			_ = update(values)
+		}
+	}
+	auth := strings.TrimSpace(spec.Config["authorization"])
+	if auth == "" {
+		auth = strings.TrimSpace(spec.Config["access_token"])
+	}
+	backend, err := opener(ctx, Cloud139Options{
+		Authorization:         auth,
+		RootFolderID:          strings.TrimSpace(spec.Config["root_folder_id"]),
+		ClientType:            strings.TrimSpace(spec.Config["client_type"]),
+		RemoveWay:             strings.TrimSpace(spec.Config["remove_way"]),
+		CustomUploadPartSize:  parsePositiveInt64(spec.Config["custom_upload_part_size"]),
+		UploadConcurrency:     parsePositiveInt(spec.Config["upload_concurrency"]),
+		UserAgent:             strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:            httpClient,
+		ProxyURL:              effectiveProxy,
+		InsecureSkipVerify:    insecureSkipVerify,
+		RateLimitQPS:          qps,
+		Pacer:                 pacer,
+		OnAuthorizationUpdate: onAuthUpdate,
+		RouteBaseURL:          strings.TrimSpace(spec.Config["route_base_url"]),
+		PersonalBaseURL:       strings.TrimSpace(spec.Config["personal_base_url"]),
+		RefreshURL:            strings.TrimSpace(spec.Config["refresh_url"]),
+		WebOrigin:             strings.TrimSpace(spec.Config["web_origin"]),
 	})
 	if err != nil {
 		return nil, err
@@ -1232,7 +1316,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

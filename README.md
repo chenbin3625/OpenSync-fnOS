@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/fnOS-x86%20%7C%20arm64-green.svg)](#安装)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
 
-**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、115 网盘、阿里云盘、百度网盘、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
+**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、115 网盘、阿里云盘、百度网盘、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
 
 ![OpenSync 主界面](docs/screenshots/dashboard.png)
 
@@ -61,6 +61,7 @@
 - **夸克 / UC 网盘**：扫码登录或粘贴浏览器 Cookie，凭证过期后可在应用内重新认证。
 - **123 云盘**：开放平台 `client_id` / `client_secret`，或个人账号方式。
 - **天翼云盘**：个人云 / 家庭云账号密码或 `refresh_token`，支持短信二次验证与秒传。
+- **移动云盘**：中国移动云盘扫码登录或填写 `Authorization`，支持令牌自动续期、SHA-256 秒传与分片续传。
 - **115 网盘**：115 App 扫码授权（推荐），或填写开放平台 `client_id` / `refresh_token`。
 - **阿里云盘 / 百度网盘**：填写开放平台应用凭据与 `refresh_token`；阿里云盘支持资源库 / 备份盘 / 默认盘，百度网盘支持官方或 `crack` 下载模式。
 - **WebDAV / SFTP / SMB / S3**：填写地址、账号与密钥即可。
@@ -132,6 +133,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | UC 网盘 | Cookie | 支持 | 支持 | 与夸克共用驱动 |
 | 123 云盘 | 开放平台 / 个人账号 | 支持 | 支持 | 支持秒传与分片续传 |
 | 天翼云盘 | 账号密码 / Refresh Token | 支持 | 支持 | 个人云 / 家庭云，支持秒传 |
+| 移动云盘 | App 扫码 / Authorization | 支持 | 支持 | 新个人云，支持秒传与分片续传 |
 | 115 网盘 | App 扫码 / 开放平台 Token | 支持 | 支持 | 分片上传、STS 自动续期 |
 | 阿里云盘 | 开放平台 OAuth / Token | 支持 | 支持 | 资源库 / 备份盘 / 默认盘 |
 | 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |

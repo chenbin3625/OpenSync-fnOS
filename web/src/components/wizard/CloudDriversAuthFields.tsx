@@ -22,6 +22,8 @@ import {
   api,
   type AliyunDriveVerifyResult,
   type BaiduPanVerifyResult,
+  type Cloud139QRStartResult,
+  type Cloud139VerifyResult,
   type Cloud189VerifyResult,
   type Pan115QRStartResult,
   type Pan115VerifyResult,
@@ -68,7 +70,7 @@ const HINT_STYLE: React.CSSProperties = {
 };
 
 export interface CloudDriversAuthFieldsProps {
-  driver: 'cloud189' | 'pan115' | 'aliyundrive' | 'baidupan';
+  driver: 'cloud189' | 'cloud139' | 'pan115' | 'aliyundrive' | 'baidupan';
   state: DriverAuthState;
   onChange: (patch: Partial<DriverAuthState>) => void;
   proxyUrl?: string;
@@ -91,6 +93,16 @@ export default function CloudDriversAuthFields({
   const [c189Verifying, setC189Verifying] = useState(false);
   const [c189VerifyResult, setC189VerifyResult] = useState<Cloud189VerifyResult | null>(null);
 
+  // Cloud139 verify + QR state
+  const [c139Verifying, setC139Verifying] = useState(false);
+  const [c139VerifyResult, setC139VerifyResult] = useState<Cloud139VerifyResult | null>(null);
+  const [c139QrSession, setC139QrSession] = useState<Cloud139QRStartResult | null>(null);
+  const [c139QrStarting, setC139QrStarting] = useState(false);
+  const [c139QrStatus, setC139QrStatus] = useState<'idle' | 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error'>('idle');
+  const [c139QrMessage, setC139QrMessage] = useState('');
+  const [c139QrRemain, setC139QrRemain] = useState(0);
+  const c139SidRef = useRef<string | null>(null);
+
   // Pan115 verify + QR state
   const [p115Verifying, setP115Verifying] = useState(false);
   const [p115VerifyResult, setP115VerifyResult] = useState<Pan115VerifyResult | null>(null);
@@ -109,15 +121,65 @@ export default function CloudDriversAuthFields({
   const [baiduVerifying, setBaiduVerifying] = useState(false);
   const [baiduVerifyResult, setBaiduVerifyResult] = useState<BaiduPanVerifyResult | null>(null);
 
-  // Cancel any active 115 QR session when unmounting or switching driver/tab
+  // Cancel any active QR sessions when unmounting
   useEffect(() => {
     return () => {
       if (p115SidRef.current) {
         void api.cancelPan115QR(p115SidRef.current).catch(() => {});
         p115SidRef.current = null;
       }
+      if (c139SidRef.current) {
+        void api.cancelCloud139QR(c139SidRef.current).catch(() => {});
+        c139SidRef.current = null;
+      }
     };
   }, []);
+
+  // Poll Cloud139 QR status while waiting/scanned
+  useEffect(() => {
+    if (!active || driver !== 'cloud139' || !c139QrSession) return;
+    if (c139QrStatus !== 'waiting' && c139QrStatus !== 'scanned') return;
+
+    let cancelled = false;
+    const sid = c139QrSession.session_id;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.pollCloud139QR(sid);
+        if (cancelled) return;
+        setC139QrStatus(res.status);
+        setC139QrMessage(res.message || '');
+        if (res.status === 'confirmed') {
+          c139SidRef.current = null;
+          onChangeRef.current({
+            c139Authorization: res.authorization || '',
+            c139TokenExpiresAt: res.token_expires_at || '',
+          });
+          notify.success(
+            res.account
+              ? `移动云盘扫码成功（${res.account}），Authorization 已自动填充`
+              : '移动云盘扫码登录成功，Authorization 已自动填充',
+          );
+        } else if (res.status === 'expired' || res.status === 'error') {
+          c139SidRef.current = null;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setC139QrStatus('error');
+        setC139QrMessage(err instanceof Error ? err.message : '轮询扫码状态失败');
+      }
+    }, 2200);
+
+    const countdown = window.setInterval(() => {
+      setC139QrRemain((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.clearInterval(countdown);
+    };
+  }, [active, driver, c139QrSession, c139QrStatus]);
 
   // Poll 115 QR status while waiting/scanned
   useEffect(() => {
@@ -161,6 +223,58 @@ export default function CloudDriversAuthFields({
       window.clearInterval(countdown);
     };
   }, [active, driver, p115QrSession, p115QrStatus]);
+
+  const handleStartCloud139QR = async () => {
+    if (c139SidRef.current) {
+      void api.cancelCloud139QR(c139SidRef.current).catch(() => {});
+      c139SidRef.current = null;
+    }
+    setC139QrStarting(true);
+    setC139QrMessage('');
+    try {
+      const res = await api.startCloud139QR({ proxy_url: proxyUrl });
+      c139SidRef.current = res.session_id;
+      setC139QrSession(res);
+      setC139QrStatus('waiting');
+      setC139QrRemain(res.expires_in || 300);
+      setC139QrMessage('请使用中国移动云盘 App 或微信扫描二维码');
+    } catch (err) {
+      setC139QrStatus('error');
+      setC139QrMessage(err instanceof Error ? err.message : '生成二维码失败');
+      notify.error(err instanceof Error ? err.message : '获取移动云盘扫码二维码失败');
+    } finally {
+      setC139QrStarting(false);
+    }
+  };
+
+  const handleVerifyCloud139 = async () => {
+    const auth = state.c139Authorization.trim();
+    if (!auth) {
+      notify.warning('请先扫码登录或填写移动云盘 Authorization');
+      return;
+    }
+    setC139Verifying(true);
+    try {
+      const res = await api.verifyCloud139({
+        authorization: auth,
+        root_folder_id: state.c139RootFolderId.trim() || undefined,
+        client_type: state.c139ClientType,
+        remove_way: state.c139RemoveWay,
+        proxy_url: proxyUrl,
+      });
+      setC139VerifyResult(res);
+      const patch: Partial<DriverAuthState> = {};
+      if (res.authorization) patch.c139Authorization = res.authorization;
+      if (res.token_expires_at) patch.c139TokenExpiresAt = res.token_expires_at;
+      if (Object.keys(patch).length > 0) onChange(patch);
+      notify.success('移动云盘凭证校验成功');
+    } catch (err) {
+      setC139VerifyResult(null);
+      notify.error(err instanceof Error ? err.message : '移动云盘校验失败');
+    } finally {
+      setC139Verifying(false);
+    }
+  };
 
   const handleStartPan115QR = async () => {
     const cid = state.p115ClientId.trim();
@@ -460,6 +574,202 @@ export default function CloudDriversAuthFields({
                 />
               </div>
               <span style={HINT_STYLE}>相同内容文件免重复上传，显著加速备份</span>
+            </div>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  // ==================== 1.5. Cloud139 (中国移动云盘 · 新个人云) ====================
+  if (driver === 'cloud139') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_HEADER_STYLE}>
+          <Text size="small" type="tertiary">
+            新个人云协议 · 支持 30 天令牌自动续期、秒传、并行分片与断点续传
+          </Text>
+          <Button
+            size="small"
+            type="primary"
+            theme="light"
+            icon={<IconCheckCircleStroked />}
+            loading={c139Verifying}
+            disabled={!state.c139Authorization.trim()}
+            onClick={() => void handleVerifyCloud139()}
+          >
+            校验凭证并查看容量
+          </Button>
+        </div>
+
+        <Tabs
+          type="card"
+          activeKey={state.c139Tab}
+          onChange={(k) => onChange({ c139Tab: k as 'qr' | 'token' })}
+        >
+          <TabPane tab="扫码登录（推荐）" itemKey="qr">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <Button
+                  type="primary"
+                  icon={c139QrSession ? <IconRefresh /> : <IconSync />}
+                  loading={c139QrStarting}
+                  onClick={() => void handleStartCloud139QR()}
+                >
+                  {c139QrSession ? '刷新二维码' : '获取移动云盘扫码二维码'}
+                </Button>
+                {state.c139Authorization.trim() && (
+                  <Tag size="small" color="green" type="light">
+                    已获取 Authorization
+                  </Tag>
+                )}
+                {isEdit && state.c139HasAuthorization && !state.c139Authorization.trim() && (
+                  <Tag size="small" color="grey" type="light">
+                    当前已配置（留空保持不变）
+                  </Tag>
+                )}
+              </div>
+
+              {c139QrSession && (
+                <Card bodyStyle={{ padding: 14, display: 'flex', alignItems: 'center', gap: 16 }}>
+                  <img
+                    src={c139QrSession.qr_code_image}
+                    alt="移动云盘扫码登录二维码"
+                    style={{
+                      width: 144,
+                      height: 144,
+                      borderRadius: 8,
+                      border: '1px solid var(--semi-color-border)',
+                      background: '#fff',
+                      opacity: c139QrStatus === 'expired' ? 0.3 : 1,
+                    }}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <Tag
+                      color={
+                        c139QrStatus === 'confirmed'
+                          ? 'green'
+                          : c139QrStatus === 'scanned'
+                            ? 'blue'
+                            : c139QrStatus === 'expired' || c139QrStatus === 'error'
+                              ? 'red'
+                              : 'orange'
+                      }
+                    >
+                      {c139QrStatus === 'confirmed'
+                        ? '已登录'
+                        : c139QrStatus === 'scanned'
+                          ? '已扫码，请在手机上确认'
+                          : c139QrStatus === 'expired'
+                            ? '已过期'
+                            : c139QrStatus === 'error'
+                              ? '出错'
+                              : `等待扫码（剩余 ${c139QrRemain}s）`}
+                    </Tag>
+                    <Text size="small">{c139QrMessage}</Text>
+                  </div>
+                </Card>
+              )}
+            </div>
+          </TabPane>
+
+          <TabPane tab="手动填写 Authorization" itemKey="token">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label style={LABEL_STYLE}>
+                    Authorization 令牌{isEdit ? '（留空保持不变）' : ' *'}
+                  </label>
+                  {isEdit && state.c139HasAuthorization && (
+                    <Tag size="small" color="grey" type="light">
+                      已配置
+                    </Tag>
+                  )}
+                </div>
+                <Input
+                  mode="password"
+                  className="cs-mono"
+                  value={state.c139Authorization}
+                  onChange={(val) => {
+                    onChange({ c139Authorization: val });
+                    setC139VerifyResult(null);
+                  }}
+                  placeholder={
+                    isEdit
+                      ? '留空保持原有 Authorization'
+                      : '粘贴网页请求头中的 Authorization（可带 Basic 前缀或纯 Base64）'
+                  }
+                />
+                <span style={HINT_STYLE}>
+                  打开 yun.139.com 并登录 → 浏览器开发者工具（F12）→ 网络 → 任意个人云接口请求头复制 Authorization；驱动会在剩余不足 15 天时自动续期。
+                </span>
+              </div>
+            </div>
+          </TabPane>
+        </Tabs>
+
+        {c139VerifyResult && (
+          <Banner
+            type="success"
+            fullMode={false}
+            closeIcon={null}
+            description={
+              <Text size="small">
+                账号 <b>{c139VerifyResult.account || '已验证'}</b>
+                {c139VerifyResult.total_space > 0
+                  ? ` · 已用 ${formatBytes(c139VerifyResult.used_space)} / ${formatBytes(c139VerifyResult.total_space)}`
+                  : ''}
+                {c139VerifyResult.token_expires_at
+                  ? ` · 令牌有效期至 ${c139VerifyResult.token_expires_at.slice(0, 10)}`
+                  : ''}
+              </Text>
+            }
+          />
+        )}
+
+        <Card bodyStyle={{ padding: '12px 14px' }}>
+          <div className="cs-grid-2">
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>根目录 ID（默认 /）</label>
+              <Input
+                className="cs-mono"
+                value={state.c139RootFolderId}
+                onChange={(val) => onChange({ c139RootFolderId: val })}
+                placeholder="/"
+              />
+            </div>
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>分片上传并发数 (1~6)</label>
+              <InputNumber
+                min={1}
+                max={6}
+                value={state.c139UploadConcurrency}
+                onChange={(v) => onChange({ c139UploadConcurrency: Number(v) || 2 })}
+                style={{ width: '100%' }}
+              />
+              <span style={HINT_STYLE}>&gt;1 自动启用官方并行分片与 SHA-256 中间态校验</span>
+            </div>
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>单文件上限模式</label>
+              <RadioGroup
+                type="button"
+                value={state.c139ClientType}
+                onChange={(e) => onChange({ c139ClientType: e.target.value as 'pc' | 'web' })}
+              >
+                <Radio value="pc">PC 协议 (500GB)</Radio>
+                <Radio value="web">网页协议 (50GB)</Radio>
+              </RadioGroup>
+            </div>
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>删除文件方式</label>
+              <RadioGroup
+                type="button"
+                value={state.c139RemoveWay}
+                onChange={(e) => onChange({ c139RemoveWay: e.target.value as 'trash' | 'delete' })}
+              >
+                <Radio value="trash">移入回收站</Radio>
+                <Radio value="delete">永久删除</Radio>
+              </RadioGroup>
             </div>
           </div>
         </Card>

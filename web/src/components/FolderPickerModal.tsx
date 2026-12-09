@@ -47,6 +47,7 @@ const { Text } = Typography;
 export interface FolderPickerModalProps {
   visible: boolean;
   mode: 'local' | 'remote';
+  inline?: boolean;
   remoteId?: string;
   remoteName?: string;
   initialPath?: string;
@@ -146,6 +147,7 @@ function isAuthExpiredMessage(err: unknown): boolean {
 export default function FolderPickerModal({
   visible,
   mode,
+  inline = false,
   remoteId,
   remoteName,
   initialPath,
@@ -166,16 +168,17 @@ export default function FolderPickerModal({
 
   useEffect(() => {
     if (!visible) return;
-    if (mode === 'remote') {
-      setSelectedPath(normalizeRemotePath(initialPath || '/'));
+    setSelectedPath(
+      mode === 'remote'
+        ? normalizeRemotePath(initialPath || '/')
+        : (initialPath || '').trim(),
+    );
+    if (!inline) {
       setBrowsePath('');
-    } else {
-      setSelectedPath((initialPath || '').trim());
-      setBrowsePath('');
+      setNewSubName('');
+      setCreatingSub(false);
     }
-    setNewSubName('');
-    setCreatingSub(false);
-  }, [visible, mode, initialPath, remoteId]);
+  }, [visible, mode, initialPath, remoteId, inline]);
 
   const { data: localRootsResp, refetch: refetchLocalRoots } = useQuery({
     queryKey: ['folders', ''],
@@ -266,11 +269,16 @@ export default function FolderPickerModal({
     return findLocalPathConflict(selectedPath, existingTasks, remoteId, excludeTaskId);
   }, [mode, selectedPath, existingTasks, remoteId, excludeTaskId]);
 
+  const commitSelection = (nextPath: string) => {
+    setSelectedPath(nextPath);
+    if (inline) onSelect(nextPath);
+  };
+
   const handlePickWithSdk = async () => {
     try {
       const picked = await invokePickSharedFile();
       if (picked) {
-        setSelectedPath(picked);
+        commitSelection(picked);
         setBrowsePath('');
         await refetchLocalRoots();
         await refetchLocal();
@@ -302,7 +310,7 @@ export default function FolderPickerModal({
     }
     const base = browsePath.replace(/^\/+|\/+$/g, '');
     const combined = base ? `/${base}/${seg}` : `/${seg}`;
-    setSelectedPath(combined);
+    commitSelection(combined);
     setNewSubName('');
     setCreatingSub(false);
     notify.info(`已设置目标路径 ${combined}（首次同步时将自动创建）`);
@@ -370,11 +378,11 @@ export default function FolderPickerModal({
             if (mode === 'local') {
               const parent = getParentLocalDir(browsePath, localRoots);
               setBrowsePath(parent);
-              if (parent) setSelectedPath(parent);
+              if (parent) commitSelection(parent);
             } else {
               const parent = getParentRemoteRel(browsePath);
               setBrowsePath(parent);
-              setSelectedPath(normalizeRemotePath(parent));
+              commitSelection(normalizeRemotePath(parent));
             }
           }}
         >
@@ -387,7 +395,7 @@ export default function FolderPickerModal({
             onClick={() => {
               setBrowsePath('');
               if (mode === 'remote') {
-                setSelectedPath('/');
+                commitSelection('/');
               }
             }}
           >
@@ -398,7 +406,9 @@ export default function FolderPickerModal({
               key={crumb.path}
               onClick={() => {
                 setBrowsePath(crumb.path);
-                setSelectedPath(mode === 'remote' ? normalizeRemotePath(crumb.path) : crumb.path);
+                commitSelection(
+                  mode === 'remote' ? normalizeRemotePath(crumb.path) : crumb.path,
+                );
               }}
             >
               {crumb.label}
@@ -430,7 +440,9 @@ export default function FolderPickerModal({
             theme="light"
             type="primary"
             onClick={() =>
-              setSelectedPath(mode === 'remote' ? normalizeRemotePath(browsePath) : browsePath)
+              commitSelection(
+                mode === 'remote' ? normalizeRemotePath(browsePath) : browsePath,
+              )
             }
           >
             选定当前
@@ -440,123 +452,93 @@ export default function FolderPickerModal({
     </div>
   );
 
-  return (
-    <SideSheet
-      visible={visible}
-      title={resolvedTitle}
-      placement="right"
-      width="min(760px, 100vw)"
-      className="cs-app-drawer"
-      zIndex={1006}
-      onCancel={onCancel}
-      bodyStyle={{ paddingTop: 10 }}
-      footer={
-        <div className="cs-modal-footer">
-          <Text size="small" type="tertiary">
-            {mode === 'local'
-              ? '仅可选择已授权的本地共享目录'
-              : '支持输入不存在的新目录，首次同步时自动创建'}
-          </Text>
-          <Space spacing={8}>
-            <Button theme="borderless" type="tertiary" onClick={onCancel}>
-              取消
-            </Button>
-            <Button
-              theme="solid"
-              type="primary"
-              disabled={mode === 'local' && Boolean(selectedLocalConflict)}
-              onClick={handleConfirm}
-            >
-              选择此目录
-            </Button>
-          </Space>
-        </div>
-      }
-    >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+  const body = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {/* Manual Path Input */}
-        <div className="cs-field">
-          <div className="cs-field-header">
-            <label className="cs-field-label">
-              {mode === 'local' ? '已选本地路径' : '目标远端路径（支持手动输入新目录）'}
-            </label>
-            {mode === 'local' && sdkSupported && !showEmptyLocalNoRoots && (
-              <Button
-                size="small"
-                theme="light"
-                type="primary"
-                icon={<IconFolderOpen />}
-                onClick={() => void handlePickWithSdk()}
-              >
-                通过飞牛系统选择目录
-              </Button>
+        {!inline && (
+          <div className="cs-field">
+            <div className="cs-field-header">
+              <label className="cs-field-label">
+                {mode === 'local' ? '已选本地路径' : '目标远端路径（支持手动输入新目录）'}
+              </label>
+              {mode === 'local' && sdkSupported && !showEmptyLocalNoRoots && (
+                <Button
+                  size="small"
+                  theme="light"
+                  type="primary"
+                  icon={<IconFolderOpen />}
+                  onClick={() => void handlePickWithSdk()}
+                >
+                  通过飞牛系统选择目录
+                </Button>
+              )}
+              {mode === 'remote' && (
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconPlus />}
+                  onClick={() => setCreatingSub((prev) => !prev)}
+                >
+                  指定新子目录
+                </Button>
+              )}
+            </div>
+
+            <Input
+              value={selectedPath}
+              onChange={setSelectedPath}
+              prefix={mode === 'local' ? <IconFolder /> : <IconCloud />}
+              placeholder={
+                mode === 'local'
+                  ? '从下方目录列表中点选，或输入已授权根目录下的子路径'
+                  : '例如：/Backups/NAS（不存在的目录将在首次同步时自动创建）'
+              }
+              className="cs-mono"
+              showClear
+            />
+
+            {mode === 'local' && selectedLocalFriendly && (
+              <Text size="small" type="tertiary">
+                显示路径：<Text size="small" strong>{selectedLocalFriendly}</Text>
+              </Text>
             )}
-            {mode === 'remote' && (
-              <Button
-                size="small"
-                theme="light"
-                type="tertiary"
-                icon={<IconPlus />}
-                onClick={() => setCreatingSub((prev) => !prev)}
+
+            {mode === 'local' && selectedLocalConflict && (
+              <Banner
+                fullMode={false}
+                type="warning"
+                bordered
+                closeIcon={null}
+                description={formatLocalPathConflictMessage(selectedLocalConflict, selectedPath)}
+              />
+            )}
+
+            {mode === 'remote' && creatingSub && (
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '8px 10px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
               >
-                指定新子目录
-              </Button>
+                <Text size="small" type="secondary" style={{ whiteSpace: 'nowrap' }}>
+                  在 <Text code size="small">{normalizeRemotePath(browsePath)}</Text> 下：
+                </Text>
+                <InputGroup style={{ display: 'flex', flex: '1 1 180px', minWidth: 0 }}>
+                  <Input
+                    size="small"
+                    value={newSubName}
+                    onChange={setNewSubName}
+                    onEnterPress={handleApplyNewSubfolder}
+                    placeholder="输入新文件夹名称，如 NAS_Backup"
+                    style={{ flex: 1 }}
+                  />
+                  <Button size="small" theme="solid" type="primary" onClick={handleApplyNewSubfolder}>
+                    应用
+                  </Button>
+                </InputGroup>
+              </Card>
             )}
           </div>
-
-          <Input
-            value={selectedPath}
-            onChange={setSelectedPath}
-            prefix={mode === 'local' ? <IconFolder /> : <IconCloud />}
-            placeholder={
-              mode === 'local'
-                ? '从下方目录列表中点选，或输入已授权根目录下的子路径'
-                : '例如：/Backups/NAS（不存在的目录将在首次同步时自动创建）'
-            }
-            className="cs-mono"
-            showClear
-          />
-
-          {mode === 'local' && selectedLocalFriendly && (
-            <Text size="small" type="tertiary">
-              显示路径：<Text size="small" strong>{selectedLocalFriendly}</Text>
-            </Text>
-          )}
-
-          {mode === 'local' && selectedLocalConflict && (
-            <Banner
-              fullMode={false}
-              type="warning"
-              bordered
-              closeIcon={null}
-              description={formatLocalPathConflictMessage(selectedLocalConflict, selectedPath)}
-            />
-          )}
-
-          {mode === 'remote' && creatingSub && (
-            <Card
-              style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
-              bodyStyle={{ padding: '8px 10px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
-            >
-              <Text size="small" type="secondary" style={{ whiteSpace: 'nowrap' }}>
-                在 <Text code size="small">{normalizeRemotePath(browsePath)}</Text> 下：
-              </Text>
-              <InputGroup style={{ display: 'flex', flex: '1 1 180px', minWidth: 0 }}>
-                <Input
-                  size="small"
-                  value={newSubName}
-                  onChange={setNewSubName}
-                  onEnterPress={handleApplyNewSubfolder}
-                  placeholder="输入新文件夹名称，如 NAS_Backup"
-                  style={{ flex: 1 }}
-                />
-                <Button size="small" theme="solid" type="primary" onClick={handleApplyNewSubfolder}>
-                  应用
-                </Button>
-              </InputGroup>
-            </Card>
-          )}
-        </div>
+        )}
 
         {/* Directory Browser Box (Semi Card + List) */}
         <Card
@@ -565,7 +547,13 @@ export default function FolderPickerModal({
           headerStyle={{ padding: '7px 10px', backgroundColor: 'var(--semi-color-fill-0)' }}
           bodyStyle={{ padding: 0 }}
         >
-          <div style={{ maxHeight: 'min(52vh, 520px)', minHeight: 168, overflowY: 'auto' }}>
+          <div
+            style={{
+              maxHeight: inline ? 240 : 'min(52vh, 520px)',
+              minHeight: inline ? 140 : 168,
+              overflowY: 'auto',
+            }}
+          >
             {mode === 'remote' && !remoteId ? (
               <EmptyState
                 variant="noAccess"
@@ -695,9 +683,9 @@ export default function FolderPickerModal({
                                 return;
                               }
                               setBrowsePath(entry.path);
-                              setSelectedPath(entry.path);
+                              commitSelection(entry.path);
                             } else {
-                              setSelectedPath(entry.path);
+                              commitSelection(entry.path);
                             }
                           }}
                           style={{
@@ -800,7 +788,7 @@ export default function FolderPickerModal({
                                 e.stopPropagation();
                                 if (blocksSubtree) return;
                                 setBrowsePath(entry.path);
-                                setSelectedPath(entry.path);
+                                commitSelection(entry.path);
                               }}
                             >
                               进入
@@ -838,9 +826,9 @@ export default function FolderPickerModal({
                             if (e.detail >= 2) {
                               const rel = (entry.rel_path || entry.name).replace(/^\/+/, '');
                               setBrowsePath(rel);
-                              setSelectedPath(normalized);
+                              commitSelection(normalized);
                             } else {
-                              setSelectedPath(normalized);
+                              commitSelection(normalized);
                             }
                           }}
                           style={{
@@ -884,7 +872,7 @@ export default function FolderPickerModal({
                                 e.stopPropagation();
                                 const rel = (entry.rel_path || entry.name).replace(/^\/+/, '');
                                 setBrowsePath(rel);
-                                setSelectedPath(normalized);
+                                commitSelection(normalized);
                               }}
                             >
                               进入
@@ -933,11 +921,55 @@ export default function FolderPickerModal({
         )}
 
         <Text size="small" type="tertiary">
-          {mode === 'local'
-            ? '单击选中目录，双击或点击「进入」浏览子目录；如需新增共享根目录，请使用飞牛系统选择器或应用设置授权。'
-            : '单击选中云端目录，双击进入子目录；也可在上方直接输入如 /Backups/NAS，不存在的目录将在首次同步时自动创建。'}
+          {inline
+            ? mode === 'local'
+              ? '单击选中目录，双击或点击「进入」浏览子目录；选中的目录会同步到上方输入框。'
+              : '单击选中云端目录，双击进入子目录；也可在上方直接输入如 /Backups/NAS，不存在的目录将在首次同步时自动创建。'
+            : mode === 'local'
+              ? '单击选中目录，双击或点击「进入」浏览子目录；如需新增共享根目录，请使用飞牛系统选择器或应用设置授权。'
+              : '单击选中云端目录，双击进入子目录；也可在上方直接输入如 /Backups/NAS，不存在的目录将在首次同步时自动创建。'}
         </Text>
       </div>
+  );
+
+  if (inline) {
+    return <div className="cs-folder-picker-inline">{body}</div>;
+  }
+
+  return (
+    <SideSheet
+      visible={visible}
+      title={resolvedTitle}
+      placement="right"
+      width="min(760px, 100vw)"
+      className="cs-app-drawer"
+      zIndex={1006}
+      onCancel={onCancel}
+      bodyStyle={{ paddingTop: 10 }}
+      footer={
+        <div className="cs-modal-footer">
+          <Text size="small" type="tertiary">
+            {mode === 'local'
+              ? '仅可选择已授权的本地共享目录'
+              : '支持输入不存在的新目录，首次同步时自动创建'}
+          </Text>
+          <Space spacing={8}>
+            <Button theme="borderless" type="tertiary" onClick={onCancel}>
+              取消
+            </Button>
+            <Button
+              theme="solid"
+              type="primary"
+              disabled={mode === 'local' && Boolean(selectedLocalConflict)}
+              onClick={handleConfirm}
+            >
+              选择此目录
+            </Button>
+          </Space>
+        </div>
+      }
+    >
+      {body}
     </SideSheet>
   );
 }

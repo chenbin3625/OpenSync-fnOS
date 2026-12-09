@@ -41,6 +41,7 @@ type rcloneOpeners struct {
 	quark       QuarkOpener
 	pan123      Pan123Opener
 	cloud189    Cloud189Opener
+	cloud139    Cloud139Opener
 	pan115      Pan115Opener
 	aliyundrive AliyunDriveOpener
 	baidupan    BaiduPanOpener

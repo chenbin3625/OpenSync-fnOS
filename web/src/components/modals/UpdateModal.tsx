@@ -111,9 +111,6 @@ export default function UpdateModal({
                 忽略此版本
               </Button>
             )}
-          </Space>
-
-          <Space spacing={8}>
             {updateInfo?.release_url && (
               <Button
                 theme="light"

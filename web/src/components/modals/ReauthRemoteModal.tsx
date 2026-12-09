@@ -236,6 +236,14 @@ export default function ReauthRemoteModal({
       footer={
         <div className="cs-modal-footer">
           <Space spacing={8} wrap>
+            <Text type="tertiary" size="small">
+              修改后的配置需保存后再测试
+            </Text>
+            <Text type="tertiary" size="small">
+              敏感凭据留空将保留原加密值
+            </Text>
+          </Space>
+          <Space spacing={8} wrap>
             {remote && (
               <Button
                 theme="light"
@@ -248,14 +256,6 @@ export default function ReauthRemoteModal({
                 测试已保存配置
               </Button>
             )}
-            <Text type="tertiary" size="small">
-              修改后的配置需保存后再测试
-            </Text>
-            <Text type="tertiary" size="small">
-              敏感凭据留空将保留原加密值
-            </Text>
-          </Space>
-          <Space spacing={8} wrap>
             <Button theme="borderless" type="tertiary" onClick={onCancel} disabled={saving}>
               取消
             </Button>

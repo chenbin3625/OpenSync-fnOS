@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -819,7 +820,7 @@ func computeVerifiedFileHash(
 
 func isSupportedHashAlgo(algo provider.HashAlgo) bool {
 	switch algo {
-	case provider.HashMD5, provider.HashSHA1, provider.HashQuickXor:
+	case provider.HashMD5, provider.HashSHA1, provider.HashSHA256, provider.HashQuickXor:
 		return true
 	default:
 		return false
@@ -832,6 +833,8 @@ func newContentHasher(algo provider.HashAlgo) hash.Hash {
 		return md5.New()
 	case provider.HashSHA1:
 		return sha1.New()
+	case provider.HashSHA256:
+		return sha256.New()
 	case provider.HashQuickXor:
 		return newQuickXorHash()
 	default:

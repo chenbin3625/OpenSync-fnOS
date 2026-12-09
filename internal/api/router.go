@@ -20,6 +20,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -46,6 +47,8 @@ type Server struct {
 	quarkQRStartFn               func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
 	pan123VerifyOptionsHook      func(*pan123.Options)
 	cloud189VerifyOptionsHook    func(*provider.Cloud189Options)
+	cloud139VerifyOptionsHook    func(*provider.Cloud139Options)
+	cloud139QROptionsHook        func(*cloud139.QROptions)
 	pan115VerifyOptionsHook      func(*provider.Pan115Options)
 	pan115PassportBaseURL        string
 	aliyundriveVerifyOptionsHook func(*provider.AliyunDriveOptions)
@@ -139,6 +142,10 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/v1/remotes/quark/qr/{sid}", s.handleQuarkQRCancel)
 	protected.HandleFunc("POST /api/v1/remotes/pan123/verify", s.handlePan123Verify)
 	protected.HandleFunc("POST /api/v1/remotes/cloud189/verify", s.handleCloud189Verify)
+	protected.HandleFunc("POST /api/v1/remotes/cloud139/verify", s.handleCloud139Verify)
+	protected.HandleFunc("POST /api/v1/remotes/cloud139/qr/start", s.handleCloud139QRStart)
+	protected.HandleFunc("GET /api/v1/remotes/cloud139/qr/{sid}", s.handleCloud139QRPoll)
+	protected.HandleFunc("DELETE /api/v1/remotes/cloud139/qr/{sid}", s.handleCloud139QRCancel)
 	protected.HandleFunc("POST /api/v1/remotes/pan115/verify", s.handlePan115Verify)
 	protected.HandleFunc("POST /api/v1/remotes/pan115/qr/start", s.handlePan115QRStart)
 	protected.HandleFunc("GET /api/v1/remotes/pan115/qr/{sid}", s.handlePan115QRPoll)
@@ -207,7 +214,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"db":                dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
-			"cloud189", "pan115", "aliyundrive", "baidupan",
+			"cloud189", "cloud139", "pan115", "aliyundrive", "baidupan",
 			"onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
@@ -377,6 +384,8 @@ func remoteTargetSummary(rem store.Remote) string {
 			return "天翼云盘 (家庭云)"
 		}
 		return "天翼云盘 (个人云)"
+	case string(provider.DriverCloud139):
+		return "移动云盘 (新个人云)"
 	case string(provider.DriverPan115):
 		return "115 网盘 (开放平台)"
 	case string(provider.DriverAliyunDrive):
@@ -606,7 +615,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		req.Config = map[string]string{}
 	}
 	switch req.Driver {
-	case "webdav", "quark", "uc", "pan123", "cloud189", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")
@@ -634,7 +643,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	if req.Driver == "pan123" && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 3.0
 	}
-	if (req.Driver == "cloud189" || req.Driver == "aliyundrive" || req.Driver == "baidupan") && req.RateLimitQPS <= 0 {
+	if (req.Driver == "cloud189" || req.Driver == "cloud139" || req.Driver == "aliyundrive" || req.Driver == "baidupan") && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 3.0
 	}
 	if req.Driver == "pan115" && req.RateLimitQPS <= 0 {

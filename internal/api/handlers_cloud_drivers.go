@@ -14,13 +14,51 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/aliyundrive"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/baidupan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud189"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
-const pan115QRSessionTTL = 5 * time.Minute
+const (
+	pan115QRSessionTTL   = 5 * time.Minute
+	cloud139QRSessionTTL = 5 * time.Minute
+)
+
+type cloud139QRSessionEntry struct {
+	mu         *sync.Mutex
+	Session    *cloud139.QRSession
+	HTTPClient *http.Client
+	Options    cloud139.QROptions
+	ExpiresAt  time.Time
+}
+
+func closeCloud139QRSession(entry cloud139QRSessionEntry) {
+	if entry.HTTPClient != nil {
+		entry.HTTPClient.CloseIdleConnections()
+	}
+}
+
+func (o *oauthSessionStore) putCloud139QR(sid string, entry cloud139QRSessionEntry) {
+	o.mu.Lock()
+	o.pruneLocked(time.Now())
+	if prev, exists := o.cloud139QR[sid]; exists {
+		closeCloud139QRSession(prev)
+	}
+	o.cloud139QR[sid] = entry
+	o.mu.Unlock()
+}
+
+func (o *oauthSessionStore) deleteCloud139QR(sid string) {
+	o.mu.Lock()
+	entry, ok := o.cloud139QR[sid]
+	delete(o.cloud139QR, sid)
+	o.mu.Unlock()
+	if ok {
+		closeCloud139QRSession(entry)
+	}
+}
 
 type pan115QRSessionEntry struct {
 	mu              *sync.Mutex
@@ -67,6 +105,20 @@ func NewCloud189Opener() provider.Cloud189Opener {
 			opts.HTTPClient = httpClient
 		}
 		return cloud189.NewClient(opts)
+	}
+}
+
+// NewCloud139Opener returns a provider.Cloud139Opener backed by the pure-Go China Mobile Cloud Drive client.
+func NewCloud139Opener() provider.Cloud139Opener {
+	return func(_ context.Context, opts provider.Cloud139Options) (provider.Backend, error) {
+		if opts.HTTPClient == nil {
+			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			opts.HTTPClient = httpClient
+		}
+		return cloud139.NewClient(opts)
 	}
 }
 
@@ -863,4 +915,272 @@ func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 		resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
 	}
 	writeData(w, http.StatusOK, resp)
+}
+
+func (s *Server) testCloud139Remote(
+	ctx context.Context,
+	rem store.Remote,
+	proxyURL string,
+	updateCredentials func(map[string]string) error,
+) (map[string]any, error) {
+	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
+	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer httpClient.CloseIdleConnections()
+
+	var onAuthUpdate func(string, time.Time)
+	if updateCredentials != nil {
+		onAuthUpdate = func(newAuth string, exp time.Time) {
+			changes := map[string]string{}
+			if newAuth != "" {
+				changes["authorization"] = newAuth
+			}
+			if !exp.IsZero() {
+				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			}
+			if len(changes) > 0 {
+				_ = updateCredentials(changes)
+			}
+		}
+	}
+
+	auth := firstNonEmptyTrimmed(rem.Config["authorization"], rem.Config["access_token"])
+	opts := provider.Cloud139Options{
+		Authorization:         auth,
+		RootFolderID:          strings.TrimSpace(rem.Config["root_folder_id"]),
+		ClientType:            strings.TrimSpace(rem.Config["client_type"]),
+		RemoveWay:             strings.TrimSpace(rem.Config["remove_way"]),
+		UploadConcurrency:     parseAPIPosInt(rem.Config["upload_concurrency"]),
+		UserAgent:             strings.TrimSpace(rem.Config["user_agent"]),
+		HTTPClient:            httpClient,
+		ProxyURL:              proxyURL,
+		InsecureSkipVerify:    insecure,
+		RateLimitQPS:          rem.RateLimitQPS,
+		OnAuthorizationUpdate: onAuthUpdate,
+		RouteBaseURL:          strings.TrimSpace(rem.Config["route_base_url"]),
+		PersonalBaseURL:       strings.TrimSpace(rem.Config["personal_base_url"]),
+		RefreshURL:            strings.TrimSpace(rem.Config["refresh_url"]),
+		WebOrigin:             strings.TrimSpace(rem.Config["web_origin"]),
+	}
+	if s.cloud139VerifyOptionsHook != nil {
+		s.cloud139VerifyOptionsHook(&opts)
+	}
+	client, err := cloud139.NewClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+
+	res, err := client.Verify(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{
+		"account":        res.Account,
+		"nickname":       res.Account,
+		"root_folder_id": res.RootFolderID,
+		"used_bytes":     res.UsedSpace,
+		"total_bytes":    res.TotalSpace,
+	}
+	if !res.ExpiresAt.IsZero() {
+		out["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return out, nil
+}
+
+func (s *Server) handleCloud139Verify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Authorization string `json:"authorization"`
+		RootFolderID  string `json:"root_folder_id"`
+		ClientType    string `json:"client_type"`
+		RemoveWay     string `json:"remove_way"`
+		ProxyURL      string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Authorization) == "" {
+		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先扫码登录或填写移动云盘 Authorization 令牌")
+		return
+	}
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 25*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	defer httpClient.CloseIdleConnections()
+
+	opts := provider.Cloud139Options{
+		Authorization: strings.TrimSpace(req.Authorization),
+		RootFolderID:  strings.TrimSpace(req.RootFolderID),
+		ClientType:    strings.TrimSpace(req.ClientType),
+		RemoveWay:     strings.TrimSpace(req.RemoveWay),
+		HTTPClient:    httpClient,
+		ProxyURL:      proxyURL,
+	}
+	if s.cloud139VerifyOptionsHook != nil {
+		s.cloud139VerifyOptionsHook(&opts)
+	}
+	client, err := cloud139.NewClient(opts)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "CLOUD139_INIT_FAILED", err.Error())
+		return
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	res, err := client.Verify(ctx)
+	if err != nil {
+		status := http.StatusBadGateway
+		code := "CLOUD139_VERIFY_FAILED"
+		if errors.Is(err, provider.ErrAuthExpired) {
+			status = http.StatusUnauthorized
+			code = "CLOUD139_AUTH_FAILED"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+
+	resp := map[string]any{
+		"valid":          true,
+		"account":        res.Account,
+		"personal_host":  res.PersonalHost,
+		"root_folder_id": res.RootFolderID,
+		"total_space":    res.TotalSpace,
+		"used_space":     res.UsedSpace,
+		"free_space":     res.FreeSpace,
+		"authorization":  res.Authorization,
+	}
+	if !res.ExpiresAt.IsZero() {
+		resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	writeData(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCloud139QRStart(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProxyURL string `json:"proxy_url"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+
+	qrOpts := cloud139.QROptions{}
+	if s.cloud139QROptionsHook != nil {
+		s.cloud139QROptionsHook(&qrOpts)
+	}
+
+	sess, err := cloud139.StartQRLogin(r.Context(), httpClient, qrOpts)
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		writeError(w, http.StatusBadGateway, "CLOUD139_QR_START_FAILED", err.Error())
+		return
+	}
+
+	qrImage, err := quark.EncodeQRCodeSVGDataURL(sess.QRCodeURL)
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		writeError(w, http.StatusInternalServerError, "CLOUD139_QR_RENDER_FAILED", err.Error())
+		return
+	}
+
+	sid := ulid.Make().String()
+	s.oauthSessions.putCloud139QR(sid, cloud139QRSessionEntry{
+		mu:         &sync.Mutex{},
+		Session:    sess,
+		HTTPClient: httpClient,
+		Options:    qrOpts,
+		ExpiresAt:  time.Now().Add(cloud139QRSessionTTL),
+	})
+
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id":    sid,
+		"qr_code_url":   sess.QRCodeURL,
+		"qr_code_image": qrImage,
+		"expires_in":    int(cloud139QRSessionTTL / time.Second),
+	})
+}
+
+func (s *Server) handleCloud139QRPoll(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("sid"))
+	s.oauthSessions.mu.Lock()
+	entry, ok := s.oauthSessions.cloud139QR[sid]
+	expired := !ok || time.Now().After(entry.ExpiresAt)
+	if ok && expired {
+		delete(s.oauthSessions.cloud139QR, sid)
+	}
+	s.oauthSessions.mu.Unlock()
+
+	if expired {
+		if ok {
+			closeCloud139QRSession(entry)
+		}
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  "expired",
+			"message": "二维码会话已过期，请刷新二维码重新扫码",
+		})
+		return
+	}
+
+	entry.mu.Lock()
+	res, err := cloud139.PollQRLogin(r.Context(), entry.Session, entry.HTTPClient, entry.Options)
+	entry.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "CLOUD139_QR_POLL_FAILED", err.Error())
+		return
+	}
+
+	switch res.Status {
+	case cloud139.QRStatusWaiting:
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  "waiting",
+			"message": res.Message,
+		})
+	case cloud139.QRStatusScanned:
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  "scanned",
+			"message": res.Message,
+		})
+	case cloud139.QRStatusExpired, cloud139.QRStatusCanceled:
+		s.oauthSessions.deleteCloud139QR(sid)
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  "expired",
+			"message": res.Message,
+		})
+	case cloud139.QRStatusConfirmed:
+		s.oauthSessions.deleteCloud139QR(sid)
+		resp := map[string]any{
+			"status":        "confirmed",
+			"account":       res.Account,
+			"authorization": res.Authorization,
+			"message":       "中国移动云盘扫码登录成功",
+		}
+		if !res.ExpiresAt.IsZero() {
+			resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		writeData(w, http.StatusOK, resp)
+	default:
+		s.oauthSessions.deleteCloud139QR(sid)
+		writeData(w, http.StatusOK, map[string]any{
+			"status":  "error",
+			"message": res.Message,
+		})
+	}
+}
+
+func (s *Server) handleCloud139QRCancel(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("sid"))
+	s.oauthSessions.deleteCloud139QR(sid)
+	writeData(w, http.StatusOK, map[string]any{"cancelled": sid})
 }

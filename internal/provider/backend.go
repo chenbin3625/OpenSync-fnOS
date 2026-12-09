@@ -22,6 +22,7 @@ const (
 	DriverUC          DriverType = "uc"
 	DriverPan123      DriverType = "pan123"
 	DriverCloud189    DriverType = "cloud189"
+	DriverCloud139    DriverType = "cloud139"
 	DriverPan115      DriverType = "pan115"
 	DriverAliyunDrive DriverType = "aliyundrive"
 	DriverBaiduPan    DriverType = "baidupan"
@@ -36,7 +37,7 @@ const (
 func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
-		DriverCloud189, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
+		DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
 		DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
@@ -60,6 +61,7 @@ const (
 	HashNone     HashAlgo = "none"
 	HashMD5      HashAlgo = "md5"
 	HashSHA1     HashAlgo = "sha1"
+	HashSHA256   HashAlgo = "sha256"
 	HashQuickXor HashAlgo = "quickxor"
 )
 
@@ -182,6 +184,18 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			CaseInsensitive:     false,
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
+			DefaultQPS:          3.0,
+		}
+	case DriverCloud139:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashSHA256,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  2,
 			DefaultQPS:          3.0,
 		}
 	case DriverPan115:

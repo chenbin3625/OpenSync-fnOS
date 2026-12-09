@@ -5,6 +5,7 @@ import { DRIVER_META, type DriverKey } from '../lib/format';
 
 import aliyundriveIcon from '../assets/providers/aliyundrive.png';
 import baidupanIcon from '../assets/providers/baidupan.png';
+import cloud139Icon from '../assets/providers/cloud139.svg';
 import cloud189Icon from '../assets/providers/cloud189.png';
 import gdriveIcon from '../assets/providers/gdrive.svg';
 import onedriveIcon from '../assets/providers/onedrive.svg';
@@ -37,6 +38,7 @@ const BRAND_ICON_SRC: Partial<Record<DriverKey, string>> = {
   uc: ucIcon,
   pan123: pan123Icon,
   cloud189: cloud189Icon,
+  cloud139: cloud139Icon,
   pan115: pan115Icon,
   aliyundrive: aliyundriveIcon,
   baidupan: baidupanIcon,

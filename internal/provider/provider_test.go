@@ -90,6 +90,11 @@ func TestDefaultCapabilities(t *testing.T) {
 		t.Fatalf("unexpected cloud189 capabilities: %+v", c189)
 	}
 
+	c139 := DefaultCapabilities(DriverCloud139)
+	if !c139.HasFileID || c139.SupportsDelta || !c139.SupportsServerMove || c139.PreferredHash != HashSHA256 || c139.DefaultQPS != 3.0 || c139.DefaultConcurrency != 2 {
+		t.Fatalf("unexpected cloud139 capabilities: %+v", c139)
+	}
+
 	p115 := DefaultCapabilities(DriverPan115)
 	if !p115.HasFileID || p115.SupportsDelta || !p115.SupportsServerMove || p115.PreferredHash != HashSHA1 || p115.DefaultQPS != 1.5 || p115.DefaultConcurrency != 2 {
 		t.Fatalf("unexpected pan115 capabilities: %+v", p115)

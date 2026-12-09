@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"path"
@@ -58,6 +59,9 @@ func (m *memCloudBackend) entryFor(p string, f memCloudFile) provider.RemoteEntr
 	switch caps.PreferredHash {
 	case provider.HashSHA1:
 		sum := sha1.Sum(f.data)
+		hashVal = hex.EncodeToString(sum[:])
+	case provider.HashSHA256:
+		sum := sha256.Sum256(f.data)
 		hashVal = hex.EncodeToString(sum[:])
 	case provider.HashMD5:
 		sum := md5.Sum(f.data)
@@ -249,17 +253,20 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 	factory := provider.NewFactory(storage, nil, nil)
 
 	mem189 := newMemCloudBackend(provider.DriverCloud189)
+	mem139 := newMemCloudBackend(provider.DriverCloud139)
 	mem115 := newMemCloudBackend(provider.DriverPan115)
 	memAli := newMemCloudBackend(provider.DriverAliyunDrive)
 	memBaidu := newMemCloudBackend(provider.DriverBaiduPan)
 
 	factory.SetCloud189Opener(func(context.Context, provider.Cloud189Options) (provider.Backend, error) { return mem189, nil })
+	factory.SetCloud139Opener(func(context.Context, provider.Cloud139Options) (provider.Backend, error) { return mem139, nil })
 	factory.SetPan115Opener(func(context.Context, provider.Pan115Options) (provider.Backend, error) { return mem115, nil })
 	factory.SetAliyunDriveOpener(func(context.Context, provider.AliyunDriveOptions) (provider.Backend, error) { return memAli, nil })
 	factory.SetBaiduPanOpener(func(context.Context, provider.BaiduPanOptions) (provider.Backend, error) { return memBaidu, nil })
 
 	drivers := []provider.DriverType{
 		provider.DriverCloud189,
+		provider.DriverCloud139,
 		provider.DriverPan115,
 		provider.DriverAliyunDrive,
 		provider.DriverBaiduPan,

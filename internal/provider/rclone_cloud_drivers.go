@@ -56,6 +56,33 @@ type Cloud189Options struct {
 // Cloud189Opener constructs a Tianyi Cloud (189PC) Backend from Cloud189Options.
 type Cloud189Opener func(ctx context.Context, opts Cloud189Options) (Backend, error)
 
+// Cloud139Options carries all settings required to construct a China Mobile Cloud Drive
+// (139 new personal cloud) backend.
+type Cloud139Options struct {
+	Authorization         string // base64("pc:<account>:<token>") with or without "Basic "
+	RootFolderID          string // defaults to "/"
+	ClientType            string // "pc" (default, 500GB cap) or "web" (50GB cap)
+	RemoveWay             string // "trash" (default) or "delete"
+	CustomUploadPartSize  int64
+	UploadConcurrency     int
+	UserAgent             string
+	HTTPClient            *http.Client
+	ProxyURL              string
+	InsecureSkipVerify    bool
+	RateLimitQPS          float64
+	Pacer                 *AdaptivePacer
+	OnAuthorizationUpdate func(authorization string, expiresAt time.Time)
+
+	// Optional endpoint overrides (for tests).
+	RouteBaseURL    string
+	PersonalBaseURL string
+	RefreshURL      string
+	WebOrigin       string
+}
+
+// Cloud139Opener constructs a China Mobile Cloud Drive Backend from Cloud139Options.
+type Cloud139Opener func(ctx context.Context, opts Cloud139Options) (Backend, error)
+
 // Pan115Options carries all settings required to construct a 115 Open backend.
 type Pan115Options struct {
 	ClientID           string
@@ -149,6 +176,8 @@ type BaiduPanOpener func(ctx context.Context, opts BaiduPanOptions) (Backend, er
 var (
 	cloud189OpenerMu    sync.RWMutex
 	cloud189OpenerFn    Cloud189Opener
+	cloud139OpenerMu    sync.RWMutex
+	cloud139OpenerFn    Cloud139Opener
 	pan115OpenerMu      sync.RWMutex
 	pan115OpenerFn      Pan115Opener
 	aliyundriveOpenerMu sync.RWMutex
@@ -167,6 +196,19 @@ func GetCloud189Opener() Cloud189Opener {
 	cloud189OpenerMu.RLock()
 	fn := cloud189OpenerFn
 	cloud189OpenerMu.RUnlock()
+	return fn
+}
+
+func RegisterCloud139Opener(opener Cloud139Opener) {
+	cloud139OpenerMu.Lock()
+	cloud139OpenerFn = opener
+	cloud139OpenerMu.Unlock()
+}
+
+func GetCloud139Opener() Cloud139Opener {
+	cloud139OpenerMu.RLock()
+	fn := cloud139OpenerFn
+	cloud139OpenerMu.RUnlock()
 	return fn
 }
 
@@ -242,6 +284,30 @@ func init() {
 			{Name: "api_base_url", Help: "Override API base URL (for testing).", Advanced: true},
 			{Name: "auth_base_url", Help: "Override Auth base URL (for testing).", Advanced: true},
 			{Name: "upload_base_url", Help: "Override Upload base URL (for testing).", Advanced: true},
+		},
+	})
+
+	fs.Register(&fs.RegInfo{
+		Name:        string(DriverCloud139),
+		Description: "China Mobile Cloud Drive 139 New Personal (opensync pure-Go backend)",
+		NewFs:       newCloud139Fs,
+		Overview:    &overview.BackendConfig{},
+		Options: []fs.Option{
+			{Name: "authorization", Help: "China Mobile Cloud Drive Authorization token (Basic base64).", Sensitive: true},
+			{Name: "token_expires_at", Help: "RFC3339 token expiration timestamp.", Advanced: true},
+			{Name: "root_folder_id", Help: "Root folder ID (defaults to /).", Advanced: true},
+			{Name: "client_type", Help: "Client type header: pc (500GB cap) or web (50GB cap).", Advanced: true},
+			{Name: "remove_way", Help: "Deletion mode: trash or delete.", Advanced: true},
+			{Name: "custom_upload_part_size", Help: "Custom upload part size in bytes.", Advanced: true},
+			{Name: "upload_concurrency", Help: "Concurrent upload parts (1-6).", Advanced: true},
+			{Name: "user_agent", Help: "Override User-Agent.", Advanced: true},
+			{Name: "rate_limit_qps", Help: "API rate limit QPS.", Advanced: true},
+			{Name: "proxy_url", Help: "Per-remote proxy URL.", Advanced: true},
+			{Name: "insecure_skip_verify", Help: "Skip TLS verification.", Advanced: true},
+			{Name: "route_base_url", Help: "Override Route base URL (for testing).", Advanced: true},
+			{Name: "personal_base_url", Help: "Override Personal cloud base URL (for testing).", Advanced: true},
+			{Name: "refresh_url", Help: "Override AAS refresh URL (for testing).", Advanced: true},
+			{Name: "web_origin", Help: "Override Web origin header (for testing).", Advanced: true},
 		},
 	})
 
@@ -448,6 +514,58 @@ func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 		return nil, fmt.Errorf("open cloud189 backend: %w", err)
 	}
 	return wrapBackendAsFs(ctx, DriverCloud189, name, root, backend, hash.NewHashSet(hash.MD5))
+}
+
+func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
+	opener := globalStorageRouter.openersFor(name).cloud139
+	if opener == nil {
+		opener = GetCloud139Opener()
+	}
+	if opener == nil {
+		return nil, errors.New("cloud139 backend opener is not registered: call provider.RegisterCloud139Opener first")
+	}
+
+	proxyURL, insecure, httpClient, err := resolveRcloneHTTPClient(ctx, m, 60*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("configure cloud139 http client: %w", err)
+	}
+
+	get := func(k string) string { v, _ := m.Get(k); return v }
+	auth := strings.TrimSpace(get("authorization"))
+	if auth == "" {
+		auth = strings.TrimSpace(get("access_token"))
+	}
+	opts := Cloud139Options{
+		Authorization:        auth,
+		RootFolderID:         strings.TrimSpace(get("root_folder_id")),
+		ClientType:           strings.TrimSpace(get("client_type")),
+		RemoveWay:            strings.TrimSpace(get("remove_way")),
+		CustomUploadPartSize: parsePositiveInt64(get("custom_upload_part_size")),
+		UploadConcurrency:    parsePositiveInt(get("upload_concurrency")),
+		UserAgent:            strings.TrimSpace(get("user_agent")),
+		HTTPClient:           httpClient,
+		ProxyURL:             proxyURL,
+		InsecureSkipVerify:   insecure,
+		RateLimitQPS:         parsePositiveFloat(get("rate_limit_qps")),
+		RouteBaseURL:         strings.TrimSpace(get("route_base_url")),
+		PersonalBaseURL:      strings.TrimSpace(get("personal_base_url")),
+		RefreshURL:           strings.TrimSpace(get("refresh_url")),
+		WebOrigin:            strings.TrimSpace(get("web_origin")),
+		OnAuthorizationUpdate: func(newAuth string, exp time.Time) {
+			if newAuth != "" {
+				m.Set("authorization", newAuth)
+			}
+			if !exp.IsZero() {
+				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
+			}
+		},
+	}
+
+	backend, err := opener(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("open cloud139 backend: %w", err)
+	}
+	return wrapBackendAsFs(ctx, DriverCloud139, name, root, backend, hash.NewHashSet(hash.SHA256))
 }
 
 func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
@@ -872,6 +990,11 @@ func (o *providerObject) Hash(ctx context.Context, ty hash.Type) (string, error)
 		return "", nil
 	case hash.SHA1:
 		if o.entry.HashAlgo == HashSHA1 {
+			return o.entry.Hash, nil
+		}
+		return "", nil
+	case hash.SHA256:
+		if o.entry.HashAlgo == HashSHA256 {
 			return o.entry.Hash, nil
 		}
 		return "", nil
