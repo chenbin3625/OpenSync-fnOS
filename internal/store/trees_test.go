@@ -922,3 +922,65 @@ func TestRecordConflictsBatchAndAcknowledgeAll(t *testing.T) {
 		t.Fatalf("unexpected OpenConflictsByRemote after ack: %+v", byRemoteAfter)
 	}
 }
+
+func TestApplyLocalDeltaAndLastFullScanAtPersistence(t *testing.T) {
+	ctx := context.Background()
+	st, cipher := openTestStore(t)
+	_, task := seedRemoteAndTask(t, st, cipher, "rem-loc-delta", "task-loc-delta")
+
+	gen1, err := st.NextLocalScanGen(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("NextLocalScanGen gen1: %v", err)
+	}
+	if err := st.ReplaceLocalTree(ctx, task.ID, gen1, []TreeLocalRow{
+		{RelPath: "keep.txt", EntryType: "file", Size: 10, ModTimeNs: 100, Dev: 1, Ino: 10},
+		{RelPath: "stale.txt", EntryType: "file", Size: 20, ModTimeNs: 200, Dev: 1, Ino: 20},
+	}); err != nil {
+		t.Fatalf("ReplaceLocalTree: %v", err)
+	}
+
+	gen2, err := st.NextLocalScanGen(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("NextLocalScanGen gen2: %v", err)
+	}
+	if err := st.ApplyLocalDelta(ctx, task.ID, gen2, []TreeLocalRow{
+		{RelPath: "sub/new.txt", EntryType: "file", Size: 55, ModTimeNs: 300, Dev: 1, Ino: 30, HashAlgo: "md5", Hash: "deadbeef"},
+	}, []string{"stale.txt"}); err != nil {
+		t.Fatalf("ApplyLocalDelta: %v", err)
+	}
+
+	loaded, err := st.LoadLocalTree(ctx, task.ID)
+	if err != nil || len(loaded) != 2 {
+		t.Fatalf("LoadLocalTree after delta: len=%d err=%v rows=%+v", len(loaded), err, loaded)
+	}
+	if _, exists := loaded["stale.txt"]; exists {
+		t.Fatalf("stale.txt should have been deleted by ApplyLocalDelta")
+	}
+	if loaded["keep.txt"].ScanGen != gen1 || loaded["sub/new.txt"].ScanGen != gen2 || loaded["sub/new.txt"].ParentPath != "sub" {
+		t.Fatalf("unexpected local rows after ApplyLocalDelta: %+v", loaded)
+	}
+
+	// Verify last_full_scan_at persists across GetTaskRuntime and resets on ResetTaskSyncState.
+	const fullTS int64 = 1765000000
+	if err := st.UpdateTaskLastFullScanAt(ctx, task.ID, fullTS); err != nil {
+		t.Fatalf("UpdateTaskLastFullScanAt: %v", err)
+	}
+	rt, err := st.GetTaskRuntime(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskRuntime: %v", err)
+	}
+	if rt.LastFullScanAt != fullTS {
+		t.Fatalf("LastFullScanAt = %d, want %d", rt.LastFullScanAt, fullTS)
+	}
+
+	if err := st.ResetTaskSyncState(ctx, task.ID); err != nil {
+		t.Fatalf("ResetTaskSyncState: %v", err)
+	}
+	rtAfter, err := st.GetTaskRuntime(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTaskRuntime after reset: %v", err)
+	}
+	if rtAfter.LastFullScanAt != 0 {
+		t.Fatalf("LastFullScanAt after reset = %d, want 0", rtAfter.LastFullScanAt)
+	}
+}

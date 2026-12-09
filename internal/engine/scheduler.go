@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,7 +21,9 @@ const (
 	defaultTickInterval       = 15 * time.Second
 	defaultScanIntervalSec    = 1800
 	defaultDeltaIntervalSec   = 120
+	defaultFullRescanInterval = 3 * 24 * time.Hour
 	maxPartialWatchDirs       = 16
+	maxPartialLocalPaths      = maxTrackedDirtyRelPaths
 	defaultFailureBackoffBase = time.Minute
 	defaultFailureBackoffMax  = 30 * time.Minute
 	defaultPartialRetryBase   = 30 * time.Second
@@ -35,11 +36,22 @@ var ErrTaskResolvingConflict = errors.New("sync task is resolving a conflict")
 type SchedulerOption func(*schedulerOptions)
 
 type schedulerOptions struct {
-	tickInterval      time.Duration
-	watcherCfg        WatcherConfig
-	progressInterval  time.Duration
-	validateLocalPath func(string) (string, error)
-	uploadResumeDir   string
+	tickInterval       time.Duration
+	watcherCfg         WatcherConfig
+	progressInterval   time.Duration
+	fullRescanInterval time.Duration
+	validateLocalPath  func(string) (string, error)
+	uploadResumeDir    string
+}
+
+// WithFullRescanInterval overrides the periodic full local+remote reconciliation
+// interval (defaults to the global setting full_rescan_interval_days, 3 days).
+func WithFullRescanInterval(d time.Duration) SchedulerOption {
+	return func(o *schedulerOptions) {
+		if d > 0 {
+			o.fullRescanInterval = d
+		}
+	}
 }
 
 // WithTickInterval overrides the periodic schedule check tick duration.
@@ -95,8 +107,12 @@ type taskRuntime struct {
 	cancel              context.CancelFunc
 	idleCh              chan struct{}
 	lastFullAt          time.Time
+	hasCompletedFull    bool
 	lastFullAttemptAt   time.Time
+	lastPollAt          time.Time
 	lastDeltaAt         time.Time
+	localWatchSynced    bool
+	localWatchEpoch     uint64
 	consecutiveFailures int
 	retryAfter          time.Time
 	partialRetryPending bool
@@ -104,7 +120,23 @@ type taskRuntime struct {
 	watchedRoot         string
 }
 
-func (tr *taskRuntime) fullScanDue(now time.Time) bool {
+func (tr *taskRuntime) fullScanDue(now time.Time, fullInterval time.Duration) bool {
+	if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
+		return false
+	}
+	if fullInterval <= 0 {
+		fullInterval = defaultFullRescanInterval
+	}
+	attemptCooldown := min(fullInterval, defaultFailureBackoffBase)
+	if tr.consecutiveFailures > 0 {
+		shift := min(tr.consecutiveFailures-1, 5)
+		attemptCooldown = min(fullInterval, min(defaultFailureBackoffBase<<shift, defaultFailureBackoffMax))
+	}
+	return now.Sub(tr.lastFullAt) >= fullInterval &&
+		now.Sub(tr.lastFullAttemptAt) >= attemptCooldown
+}
+
+func (tr *taskRuntime) pollDue(now time.Time) bool {
 	if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
 		return false
 	}
@@ -113,12 +145,16 @@ func (tr *taskRuntime) fullScanDue(now time.Time) bool {
 		scanSec = defaultScanIntervalSec
 	}
 	interval := time.Duration(scanSec) * time.Second
+	lastPoll := tr.lastPollAt
+	if lastPoll.IsZero() {
+		lastPoll = tr.lastFullAt
+	}
 	attemptCooldown := min(interval, defaultFailureBackoffBase)
 	if tr.consecutiveFailures > 0 {
 		shift := min(tr.consecutiveFailures-1, 5)
 		attemptCooldown = min(interval, min(defaultFailureBackoffBase<<shift, defaultFailureBackoffMax))
 	}
-	return now.Sub(tr.lastFullAt) >= interval &&
+	return now.Sub(lastPoll) >= interval &&
 		now.Sub(tr.lastFullAttemptAt) >= attemptCooldown
 }
 
@@ -376,17 +412,26 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 		tr, exists := s.tasks[spec.ID]
 		ignoreChanged := false
 		if !exists {
+			lastFull := now
+			if spec.LastFullScanAt > 0 {
+				lastFull = time.Unix(spec.LastFullScanAt, 0)
+			}
 			tr = &taskRuntime{
-				spec:        spec,
-				paused:      spec.Status == StatusPaused,
-				circuitOpen: spec.Status == StatusCircuitOpen,
-				authExpired: spec.Status == StatusAuthExpired,
-				lastFullAt:  now,
-				lastDeltaAt: now,
+				spec:             spec,
+				paused:           spec.Status == StatusPaused,
+				circuitOpen:      spec.Status == StatusCircuitOpen,
+				authExpired:      spec.Status == StatusAuthExpired,
+				lastFullAt:       lastFull,
+				hasCompletedFull: spec.LastFullScanAt > 0,
+				lastPollAt:       now,
+				lastDeltaAt:      now,
 			}
 			s.tasks[spec.ID] = tr
 		} else {
 			ignoreChanged = !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules)
+			if ignoreChanged || tr.spec.MaxFileSizeMB != spec.MaxFileSizeMB || tr.spec.LocalPath != spec.LocalPath {
+				tr.localWatchSynced = false
+			}
 			tr.spec = spec
 		}
 
@@ -493,6 +538,8 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 			if revChanged {
 				task.authExpired = spec.Status == StatusAuthExpired
 				task.deletePlan = nil
+				task.hasCompletedFull = spec.LastFullScanAt > 0
+				task.localWatchSynced = false
 			}
 		}
 	}
@@ -502,16 +549,32 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 // RunNow launches an asynchronous sync pass for taskID. Returns ErrTaskAlreadyRunning
 // if a previous run or a conflict resolution still holds the task.
 func (s *Scheduler) RunNow(ctx context.Context, taskID, triggerType string) error {
-	return s.runNow(ctx, taskID, triggerType, "")
+	return s.runNow(ctx, taskID, triggerType, "", triggerType == TriggerSchedule)
 }
 
-func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID string) error {
+func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID string, forceFull bool) error {
+	fullInterval := s.effectiveFullRescanInterval(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.runNowLocked(ctx, taskID, triggerType, planID)
+	return s.runNowLocked(ctx, taskID, triggerType, planID, forceFull, fullInterval)
 }
 
-func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planID string) error {
+func (s *Scheduler) effectiveFullRescanInterval(ctx context.Context) time.Duration {
+	if s.opts.fullRescanInterval > 0 {
+		return s.opts.fullRescanInterval
+	}
+	if fr, ok := s.store.(FullRescanStore); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if d := fr.GlobalFullRescanInterval(ctx); d > 0 {
+			return d
+		}
+	}
+	return defaultFullRescanInterval
+}
+
+func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planID string, forceFull bool, fullInterval time.Duration) error {
 	if triggerType == "" {
 		triggerType = TriggerManual
 	}
@@ -567,7 +630,7 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 	tr.triggerType = triggerType
 	tr.pendingWatch = false
 	now := time.Now()
-	forceFullScan := tr.conflictScanPending || checkingCircuit || triggerType == TriggerSchedule || tr.fullScanDue(now)
+	forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.fullScanDue(now, fullInterval)
 	if forceFullScan || spec.RemoteCursor == "" {
 		tr.lastFullAttemptAt = now
 	}
@@ -581,7 +644,7 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 	go func() {
 		defer s.wg.Done()
 		defer runCancel()
-		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, executor)
+		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, fullInterval, executor)
 	}()
 
 	return nil
@@ -596,14 +659,24 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 	tr := s.tasks[taskID]
 	if tr == nil {
 		now := time.Now()
+		lastFull := now
+		if spec.LastFullScanAt > 0 {
+			lastFull = time.Unix(spec.LastFullScanAt, 0)
+		}
 		tr = &taskRuntime{
-			paused:      spec.Status == StatusPaused,
-			circuitOpen: spec.Status == StatusCircuitOpen,
-			authExpired: spec.Status == StatusAuthExpired,
-			lastFullAt:  now,
-			lastDeltaAt: now,
+			paused:           spec.Status == StatusPaused,
+			circuitOpen:      spec.Status == StatusCircuitOpen,
+			authExpired:      spec.Status == StatusAuthExpired,
+			lastFullAt:       lastFull,
+			hasCompletedFull: spec.LastFullScanAt > 0,
+			lastPollAt:       now,
+			lastDeltaAt:      now,
 		}
 		s.tasks[taskID] = tr
+	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
+		tr.spec.MaxFileSizeMB != spec.MaxFileSizeMB ||
+		tr.spec.LocalPath != spec.LocalPath {
+		tr.localWatchSynced = false
 	}
 	tr.spec = spec
 	return tr, nil
@@ -645,7 +718,11 @@ func (s *Scheduler) AcquireTaskForConflict(ctx context.Context, taskID string, w
 		tr.resolvingConflict = false
 		if fullScan {
 			tr.conflictScanPending = true
-			_ = s.runNowLocked(schedulerCtx, taskID, TriggerSchedule, "")
+			fullInterval := s.opts.fullRescanInterval
+			if fullInterval <= 0 {
+				fullInterval = defaultFullRescanInterval
+			}
+			_ = s.runNowLocked(schedulerCtx, taskID, TriggerSchedule, "", true, fullInterval)
 		}
 		s.mu.Unlock()
 		s.wg.Done()
@@ -756,7 +833,11 @@ func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) err
 	tr.paused = false
 	var err error
 	if runNow {
-		err = s.runNowLocked(ctx, taskID, TriggerManual, "")
+		fullInterval := s.opts.fullRescanInterval
+		if fullInterval <= 0 {
+			fullInterval = defaultFullRescanInterval
+		}
+		err = s.runNowLocked(ctx, taskID, TriggerManual, "", false, fullInterval)
 	}
 	s.mu.Unlock()
 	s.broadcastTaskState(taskID, StatusIdle, "", nil)
@@ -767,11 +848,18 @@ func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) err
 // and launches a fresh full sync run for taskID.
 func (s *Scheduler) Rescan(ctx context.Context, taskID string) error {
 	if err := s.UpdateTaskConfig(taskID, func() error {
-		return s.store.ResetTaskSyncState(ctx, taskID)
+		if err := s.store.ResetTaskSyncState(ctx, taskID); err != nil {
+			return err
+		}
+		if tr := s.tasks[taskID]; tr != nil {
+			tr.hasCompletedFull = false
+			tr.localWatchSynced = false
+		}
+		return nil
 	}); err != nil {
 		return fmt.Errorf("reset task sync state %q: %w", taskID, err)
 	}
-	return s.RunNow(ctx, taskID, TriggerManual)
+	return s.runNow(ctx, taskID, TriggerManual, "", true)
 }
 
 // ApproveCircuit rechecks the approved plan before allowing execution.
@@ -779,7 +867,7 @@ func (s *Scheduler) ApproveCircuit(ctx context.Context, taskID, planID string) e
 	if planID == "" {
 		return ErrDeletePlanChanged
 	}
-	return s.runNow(ctx, taskID, TriggerManual, planID)
+	return s.runNow(ctx, taskID, TriggerManual, planID, false)
 }
 
 // ActiveTransfers returns the live transfer progress snapshot across all tasks.
@@ -886,12 +974,21 @@ func (s *Scheduler) repairRootWatches() {
 
 func (s *Scheduler) triggerDueTasks(now time.Time) {
 	type dueJob struct {
-		taskID  string
-		trigger string
+		taskID    string
+		trigger   string
+		forceFull bool
 	}
 	var jobs []dueJob
 	var toCancel []context.CancelFunc
 	var toFinalize []*taskRuntime
+
+	s.mu.Lock()
+	ctx := s.ctx
+	w := s.watcher
+	s.mu.Unlock()
+
+	fullInterval := s.effectiveFullRescanInterval(ctx)
+	completeWatches := w.CompleteTasks()
 
 	s.mu.Lock()
 	for id, tr := range s.tasks {
@@ -914,8 +1011,8 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
 			continue
 		}
-		if tr.conflictScanPending || tr.fullScanDue(now) {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule})
+		if tr.conflictScanPending || tr.fullScanDue(now, fullInterval) {
+			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule, forceFull: true})
 			continue
 		}
 		if tr.partialRetryPending {
@@ -932,11 +1029,20 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			deltaSec = defaultDeltaIntervalSec
 		}
 
-		if tr.supportsDelta && now.Sub(tr.lastDeltaAt) >= time.Duration(deltaSec)*time.Second {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerDelta})
+		if tr.supportsDelta {
+			if now.Sub(tr.lastDeltaAt) >= time.Duration(deltaSec)*time.Second {
+				jobs = append(jobs, dueJob{taskID: id, trigger: TriggerDelta})
+			}
+			continue
+		}
+
+		// Non-delta providers only need periodic polling when discovering remote changes
+		// (download_only / bidirectional) or when local watch coverage is disabled/incomplete.
+		watchComplete := tr.spec.WatchEnabled && completeWatches[id]
+		if (tr.spec.Mode != ModeUploadOnly || !watchComplete) && tr.pollDue(now) {
+			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule, forceFull: false})
 		}
 	}
-	ctx := s.ctx
 	s.mu.Unlock()
 
 	for _, cancel := range toCancel {
@@ -944,7 +1050,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	}
 
 	for _, job := range jobs {
-		_ = s.RunNow(ctx, job.taskID, job.trigger)
+		_ = s.runNow(ctx, job.taskID, job.trigger, "", job.forceFull)
 	}
 	if len(toFinalize) != 0 {
 		commitCtx, cancel := context.WithTimeout(ctx, baselineCommitTimeout)
@@ -966,6 +1072,7 @@ func (s *Scheduler) executeTaskRun(
 	approved *deletePlan,
 	checkingCircuit bool,
 	forceFullScan bool,
+	fullInterval time.Duration,
 	executor *Executor,
 ) {
 	var rerunWatch bool
@@ -1031,11 +1138,47 @@ func (s *Scheduler) executeTaskRun(
 		run.FinishedAt = finished.Unix()
 		nextSyncAt := customNextSyncAt
 		if nextSyncAt <= 0 {
-			scanSec := spec.ScanIntervalSec
-			if scanSec <= 0 {
-				scanSec = defaultScanIntervalSec
+			s.mu.Lock()
+			supDelta := tr.supportsDelta
+			lastFull := tr.lastFullAt
+			w := s.watcher
+			s.mu.Unlock()
+
+			fullDueAt := finished.Add(fullInterval)
+			if !lastFull.IsZero() {
+				candidate := lastFull.Add(fullInterval)
+				if candidate.After(finished) {
+					fullDueAt = candidate
+				}
 			}
-			nextSyncAt = finished.Unix() + int64(scanSec)
+			watchComplete := false
+			if spec.WatchEnabled && w != nil {
+				watchComplete, _ = w.TaskWatchState(spec.ID)
+			}
+			switch {
+			case supDelta:
+				deltaSec := spec.DeltaIntervalSec
+				if deltaSec <= 0 {
+					deltaSec = defaultDeltaIntervalSec
+				}
+				nextAt := finished.Add(time.Duration(deltaSec) * time.Second)
+				if fullDueAt.Before(nextAt) {
+					nextAt = fullDueAt
+				}
+				nextSyncAt = nextAt.Unix()
+			case spec.Mode == ModeUploadOnly && watchComplete:
+				nextSyncAt = fullDueAt.Unix()
+			default:
+				scanSec := spec.ScanIntervalSec
+				if scanSec <= 0 {
+					scanSec = defaultScanIntervalSec
+				}
+				nextAt := finished.Add(time.Duration(scanSec) * time.Second)
+				if fullDueAt.Before(nextAt) {
+					nextAt = fullDueAt
+				}
+				nextSyncAt = nextAt.Unix()
+			}
 		}
 		s.mu.Lock()
 		tr.finalization = &runFinalization{
@@ -1191,6 +1334,22 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("load remote tree: %v", err))
 		return
 	}
+	var (
+		existingLocal    map[string]LocalEntry
+		hasLocalTreeLoad bool
+	)
+	if loader, ok := s.store.(LocalTreeLoader); ok {
+		loaded, lerr := loader.LoadLocalTree(runCtx, spec.ID)
+		if lerr != nil {
+			if finishIfCanceled() {
+				return
+			}
+			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("load local tree: %v", lerr))
+			return
+		}
+		existingLocal = loaded
+		hasLocalTreeLoad = true
+	}
 	// Scheduled full verification runs clear the cursor to force a full BFS cross-check.
 	cursor := spec.RemoteCursor
 	if forceFullScan {
@@ -1202,22 +1361,43 @@ func (s *Scheduler) executeTaskRun(
 		maxFileSizeBytes = int64(spec.MaxFileSizeMB) * 1024 * 1024
 	}
 
+	s.mu.Lock()
+	w := s.watcher
+	hasCompletedFull := tr.hasCompletedFull
+	watchSynced := tr.localWatchSynced
+	watchSyncedEpoch := tr.localWatchEpoch
+	s.mu.Unlock()
+
+	watchComplete, watchEpoch := false, uint64(0)
+	if spec.WatchEnabled && w != nil {
+		watchComplete, watchEpoch = w.TaskWatchState(spec.ID)
+	}
+	canUseCachedLocal := !forceFullScan && hasLocalTreeLoad && watchComplete && watchSynced &&
+		watchEpoch == watchSyncedEpoch && (hasCompletedFull || len(existingLocal) > 0)
+
 	var (
 		dirtyPaths    []string
 		dirtyOverflow = true
 	)
 	if triggerType == TriggerWatch {
-		s.mu.Lock()
-		w := s.watcher
-		s.mu.Unlock()
 		if w != nil {
 			dirtyPaths, dirtyOverflow = w.TakeDirtyPaths(spec.ID)
 		}
+	} else if canUseCachedLocal && w != nil {
+		if w.HasDirty(spec.ID) {
+			dirtyPaths, dirtyOverflow = w.TakeDirtyPaths(spec.ID)
+		} else {
+			dirtyOverflow = false
+		}
 	}
 
-	s.mu.Lock()
-	hasCompletedFull := !tr.lastFullAt.IsZero()
-	s.mu.Unlock()
+	hasCachedRemote := len(existingRemote) > 0 || hasCompletedFull
+	// Periodic non-delta upload_only polls (when local watch is disabled or incomplete)
+	// scan local first and refresh only the locally changed parent directories on remote
+	// instead of performing a full remote BFS on every poll interval.
+	deferUploadOnlyRemoteScan := !forceFullScan && !caps.SupportsDelta &&
+		spec.Mode == ModeUploadOnly && hasCachedRemote &&
+		triggerType == TriggerSchedule && hasLocalTreeLoad
 
 	// Scan local and remote trees concurrently. Cancel the peer scan as soon as
 	// either side fails so a fast local error (e.g. permission denied) does not
@@ -1228,49 +1408,100 @@ func (s *Scheduler) executeTaskRun(
 		localSnap   map[string]LocalEntry
 		localReport LocalScanReport
 		localErr    error
+		localFull   bool
 		remoteSnap  map[string]RemoteEntry
 		nextCursor  string
 		remoteErr   error
 		remoteFull  bool
 		scanWG      sync.WaitGroup
 	)
-	scanWG.Add(2)
-	go func() {
-		defer scanWG.Done()
+	runLocalScan := func() {
+		if canUseCachedLocal && triggerType != TriggerManual && !dirtyOverflow {
+			if len(dirtyPaths) == 0 {
+				localSnap = applyLocalSizeLimit(existingLocal, maxFileSizeBytes)
+				localFull = false
+				return
+			}
+			if len(dirtyPaths) <= maxPartialLocalPaths {
+				partialSnap, partialReport, needFull, partialErr := scanLocalPartialPaths(
+					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, maxFileSizeBytes,
+				)
+				if partialErr != nil {
+					localReport = partialReport
+					localErr = partialErr
+					cancelScan()
+					return
+				}
+				if !needFull {
+					localSnap = partialSnap
+					localReport = partialReport
+					localFull = false
+					return
+				}
+			}
+		}
 		localSnap, localReport, localErr = scanLocalRootWithReport(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+		localFull = true
 		if localErr != nil {
 			cancelScan()
 		}
-	}()
-	go func() {
-		defer scanWG.Done()
-		// For watch-triggered upload_only runs on non-delta providers, avoid a full
-		// remote BFS on every local save by refreshing only the touched parent dirs
-		// (or reusing the cached remote tree under local_wins).
-		if triggerType == TriggerWatch && !forceFullScan && !caps.SupportsDelta &&
-			spec.Mode == ModeUploadOnly && len(existingRemote) > 0 && hasCompletedFull {
-			dirtyDirs := collectDirtyParentDirs(dirtyPaths)
-			if !dirtyOverflow && len(dirtyDirs) > 0 && len(dirtyDirs) <= maxPartialWatchDirs {
-				remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, maxFileSizeBytes)
+	}
+
+	if deferUploadOnlyRemoteScan {
+		runLocalScan()
+		if localErr == nil {
+			changedDirs := diffLocalChangedParentDirs(existingLocal, localSnap, baseline)
+			switch {
+			case len(changedDirs) == 0:
+				remoteSnap = applyRemoteSizeLimit(existingRemote, maxFileSizeBytes)
 				remoteFull = false
-				if remoteErr != nil {
-					cancelScan()
+			case len(changedDirs) <= maxPartialWatchDirs:
+				remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, changedDirs, maxFileSizeBytes)
+				remoteFull = false
+			case spec.ConflictPolicy == ConflictLocalWins:
+				remoteSnap = applyRemoteSizeLimit(existingRemote, maxFileSizeBytes)
+				remoteFull = false
+			default:
+				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
+				remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
+			}
+		}
+	} else {
+		scanWG.Add(2)
+		go func() {
+			defer scanWG.Done()
+			runLocalScan()
+		}()
+		go func() {
+			defer scanWG.Done()
+			// For watch-triggered upload_only and bidirectional runs on non-delta providers,
+			// avoid a full remote BFS on every local save by refreshing only the touched
+			// parent directories (or reusing the cached remote tree under upload_only+local_wins).
+			if triggerType == TriggerWatch && !forceFullScan && !caps.SupportsDelta &&
+				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
+				dirtyDirs := collectDirtyParentDirs(dirtyPaths)
+				if !dirtyOverflow && len(dirtyDirs) > 0 && len(dirtyDirs) <= maxPartialWatchDirs {
+					remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, maxFileSizeBytes)
+					remoteFull = false
+					if remoteErr != nil {
+						cancelScan()
+					}
+					return
 				}
-				return
+				if spec.Mode == ModeUploadOnly && spec.ConflictPolicy == ConflictLocalWins {
+					remoteSnap = applyRemoteSizeLimit(existingRemote, maxFileSizeBytes)
+					remoteFull = false
+					return
+				}
 			}
-			if spec.ConflictPolicy == ConflictLocalWins {
-				remoteSnap = maps.Clone(existingRemote)
-				remoteFull = false
-				return
+			allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
+			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
+			if remoteErr != nil {
+				cancelScan()
 			}
-		}
-		allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-		remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, maxFileSizeBytes)
-		if remoteErr != nil {
-			cancelScan()
-		}
-	}()
-	scanWG.Wait()
+		}()
+		scanWG.Wait()
+	}
 
 	if remoteErr != nil && errors.Is(remoteErr, provider.ErrAuthExpired) {
 		s.markAuthExpired(runCtx, tr, spec, remoteErr)
@@ -1305,13 +1536,9 @@ func (s *Scheduler) executeTaskRun(
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled)
 	if !spec.CryptEnabled {
 		var loadPrevLocal func() map[string]LocalEntry
-		if loader, ok := s.store.(LocalTreeLoader); ok {
+		if hasLocalTreeLoad {
 			loadPrevLocal = func() map[string]LocalEntry {
-				loaded, lerr := loader.LoadLocalTree(runCtx, spec.ID)
-				if lerr != nil {
-					return nil
-				}
-				return loaded
+				return existingLocal
 			}
 		}
 		if hashErr := populateCrossSideLocalHashes(runCtx, localRoot, baseline, loadPrevLocal, localSnap, remoteSnap, diffCaps, &localReport); hashErr != nil {
@@ -1335,14 +1562,27 @@ func (s *Scheduler) executeTaskRun(
 		MassDeleteThreshold: spec.MassDeleteThreshold, Now: time.Now().UTC(),
 	}
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
-	if diffRes.CircuitOpen && !remoteFull {
-		remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, "", false, maxFileSizeBytes)
-		if remoteErr != nil {
-			if finishIfCanceled() {
+	if diffRes.CircuitOpen && (!remoteFull || !localFull) {
+		if !localFull {
+			localSnap, localReport, localErr = scanLocalRootWithReport(runCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+			if localErr != nil {
+				if finishIfCanceled() {
+					return
+				}
+				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify local deletion plan: %v", localErr))
 				return
 			}
-			finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify remote deletion plan: %v", remoteErr))
-			return
+			localFull = true
+		}
+		if !remoteFull {
+			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, "", false, maxFileSizeBytes)
+			if remoteErr != nil {
+				if finishIfCanceled() {
+					return
+				}
+				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify remote deletion plan: %v", remoteErr))
+				return
+			}
 		}
 		diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	}
@@ -1352,25 +1592,50 @@ func (s *Scheduler) executeTaskRun(
 	}
 	run.FilesScanned = len(localSnap) + len(remoteSnap)
 
-	if err := s.store.ReplaceLocalTree(runCtx, spec.ID, localSnap); err != nil {
+	if err := s.persistLocalTreeDiff(runCtx, spec.ID, existingLocal, localSnap, hasLocalTreeLoad); err != nil {
 		if finishIfCanceled() {
 			return
 		}
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist local tree: %v", err))
 		return
 	}
-	if err := s.store.ReplaceRemoteTree(runCtx, spec.ID, remoteSnap); err != nil {
+	if err := s.persistRemoteTreeDiff(runCtx, spec.ID, existingRemote, remoteSnap); err != nil {
 		if finishIfCanceled() {
 			return
 		}
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist remote tree: %v", err))
 		return
 	}
-	if remoteFull {
+	if localFull {
+		stillComplete, epochNow := false, uint64(0)
+		if watchComplete && w != nil {
+			stillComplete, epochNow = w.TaskWatchState(spec.ID)
+		}
 		s.mu.Lock()
-		tr.lastFullAt = time.Now()
-		tr.lastFullAttemptAt = time.Time{}
+		if watchComplete && stillComplete && epochNow == watchEpoch {
+			tr.localWatchSynced = true
+			tr.localWatchEpoch = watchEpoch
+		} else {
+			tr.localWatchSynced = false
+		}
 		s.mu.Unlock()
+	}
+	if remoteFull {
+		fullNow := time.Now()
+		s.mu.Lock()
+		tr.hasCompletedFull = true
+		if localFull {
+			tr.lastFullAt = fullNow
+			tr.lastFullAttemptAt = time.Time{}
+		}
+		s.mu.Unlock()
+		if localFull {
+			if fr, ok := s.store.(FullRescanStore); ok {
+				if err := fr.UpdateTaskLastFullScanAt(runCtx, spec.ID, fullNow.Unix()); err != nil {
+					slog.Warn("could not persist task last_full_scan_at", "task_id", spec.ID, "error", err)
+				}
+			}
+		}
 	}
 	var digest string
 	if diffRes.CircuitOpen || approved != nil {
@@ -1444,9 +1709,19 @@ func (s *Scheduler) executeTaskRun(
 	diffRes.CircuitOpen = false
 
 	execRes := executor.executeWithOutcome(runCtx, spec, localRoot, &run, backend, diffRes, localSnap, remoteSnap, baseline)
+	if execRes.localMutated {
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(runCtx), baselineCommitTimeout)
+		if err := s.persistLocalTreeDirty(persistCtx, spec.ID, localSnap, execRes.localDirtyPaths); err != nil {
+			slog.Warn("could not persist post-execution local tree", "task_id", spec.ID, "error", err)
+			s.mu.Lock()
+			tr.localWatchSynced = false
+			s.mu.Unlock()
+		}
+		cancelPersist()
+	}
 	if execRes.remoteMutated {
 		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(runCtx), baselineCommitTimeout)
-		if err := s.store.ReplaceRemoteTree(persistCtx, spec.ID, remoteSnap); err != nil {
+		if err := s.persistRemoteTreeDirty(persistCtx, spec.ID, remoteSnap, execRes.remoteDirtyPaths); err != nil {
 			slog.Warn("could not persist post-execution remote tree", "task_id", spec.ID, "error", err)
 			// Fall back to full rescan next pass if cached remote tree could not be updated.
 			if nextCursor != "" {
@@ -1564,6 +1839,9 @@ func (s *Scheduler) persistRunFinalization(ctx context.Context, tr *taskRuntime)
 	}
 	s.mu.Lock()
 	tr.lastDeltaAt = pending.finishedAt
+	if pending.run.TriggerType == TriggerSchedule || !tr.supportsDelta {
+		tr.lastPollAt = pending.finishedAt
+	}
 	tr.finalization = nil
 	if !tr.running {
 		close(tr.idleCh)
@@ -1646,4 +1924,133 @@ func collectDirtyParentDirs(dirtyPaths []string) []string {
 		}
 	}
 	return dirs
+}
+
+func localPersistedEqual(a, b LocalEntry) bool {
+	return a.EntryType == b.EntryType &&
+		a.Size == b.Size &&
+		a.ModTimeNs == b.ModTimeNs &&
+		a.Dev == b.Dev &&
+		a.Ino == b.Ino &&
+		a.HashAlgo == b.HashAlgo &&
+		a.Hash == b.Hash
+}
+
+func remotePersistedEqual(a, b RemoteEntry) bool {
+	return a.EntryType == b.EntryType &&
+		a.RemoteID == b.RemoteID &&
+		a.RemoteParentID == b.RemoteParentID &&
+		a.Size == b.Size &&
+		a.ModTimeNs == b.ModTimeNs &&
+		a.HashAlgo == b.HashAlgo &&
+		a.Hash == b.Hash &&
+		a.ETag == b.ETag
+}
+
+func diffLocalChangedParentDirs(prev, next map[string]LocalEntry, baseline map[string]BaselineEntry) []string {
+	seen := make(map[string]struct{})
+	dirs := make([]string, 0)
+	addParent := func(rel string) {
+		parent := ParentPath(NormalizeRelPath(rel))
+		if _, ok := seen[parent]; !ok {
+			seen[parent] = struct{}{}
+			dirs = append(dirs, parent)
+		}
+	}
+	for p, ne := range next {
+		pe, ok := prev[p]
+		if !ok || !localPersistedEqual(pe, ne) {
+			addParent(p)
+			continue
+		}
+		if baseline != nil {
+			if _, hasBase := baseline[p]; !hasBase && !ne.Skipped {
+				addParent(p)
+			}
+		}
+	}
+	for p := range prev {
+		if _, ok := next[p]; !ok {
+			addParent(p)
+		}
+	}
+	return dirs
+}
+
+func (s *Scheduler) persistLocalTreeDiff(ctx context.Context, taskID string, prev, next map[string]LocalEntry, hasPrev bool) error {
+	if hasPrev {
+		if deltaStore, ok := s.store.(TreeDeltaStore); ok {
+			upserts := make([]LocalEntry, 0)
+			deletes := make([]string, 0)
+			for p, ne := range next {
+				if pe, existed := prev[p]; !existed || !localPersistedEqual(pe, ne) {
+					upserts = append(upserts, ne)
+				}
+			}
+			for p := range prev {
+				if _, exists := next[p]; !exists {
+					deletes = append(deletes, p)
+				}
+			}
+			if len(upserts) == 0 && len(deletes) == 0 {
+				return nil
+			}
+			return deltaStore.ApplyLocalTreeDelta(ctx, taskID, upserts, deletes)
+		}
+	}
+	return s.store.ReplaceLocalTree(ctx, taskID, next)
+}
+
+func (s *Scheduler) persistRemoteTreeDiff(ctx context.Context, taskID string, prev, next map[string]RemoteEntry) error {
+	if deltaStore, ok := s.store.(TreeDeltaStore); ok {
+		upserts := make([]RemoteEntry, 0)
+		deletes := make([]string, 0)
+		for p, ne := range next {
+			if pe, existed := prev[p]; !existed || !remotePersistedEqual(pe, ne) {
+				upserts = append(upserts, ne)
+			}
+		}
+		for p := range prev {
+			if _, exists := next[p]; !exists {
+				deletes = append(deletes, p)
+			}
+		}
+		if len(upserts) == 0 && len(deletes) == 0 {
+			return nil
+		}
+		return deltaStore.ApplyRemoteTreeDelta(ctx, taskID, upserts, deletes)
+	}
+	return s.store.ReplaceRemoteTree(ctx, taskID, next)
+}
+
+func (s *Scheduler) persistLocalTreeDirty(ctx context.Context, taskID string, snap map[string]LocalEntry, dirtyPaths []string) error {
+	if deltaStore, ok := s.store.(TreeDeltaStore); ok && len(dirtyPaths) > 0 {
+		upserts := make([]LocalEntry, 0, len(dirtyPaths))
+		deletes := make([]string, 0)
+		for _, p := range dirtyPaths {
+			if e, ok := snap[p]; ok {
+				upserts = append(upserts, e)
+			} else {
+				deletes = append(deletes, p)
+			}
+		}
+		return deltaStore.ApplyLocalTreeDelta(ctx, taskID, upserts, deletes)
+	}
+	return s.store.ReplaceLocalTree(ctx, taskID, snap)
+}
+
+func (s *Scheduler) persistRemoteTreeDirty(ctx context.Context, taskID string, snap map[string]RemoteEntry, dirtyPaths []string) error {
+	if deltaStore, ok := s.store.(TreeDeltaStore); ok && len(dirtyPaths) > 0 {
+		upserts := make([]RemoteEntry, 0, len(dirtyPaths))
+		deletes := make([]string, 0)
+		for _, p := range dirtyPaths {
+			if e, ok := snap[p]; ok {
+				upserts = append(upserts, e)
+			} else {
+				deletes = append(deletes, p)
+			}
+		}
+		return deltaStore.ApplyRemoteTreeDelta(ctx, taskID, upserts, deletes)
+	}
+	return s.store.ReplaceRemoteTree(ctx, taskID, snap)
 }

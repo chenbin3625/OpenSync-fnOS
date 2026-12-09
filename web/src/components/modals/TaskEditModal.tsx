@@ -880,7 +880,7 @@ export default function TaskEditModal({
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={12}>
           <div className="cs-field">
-            <label className="cs-field-label">定期全扫间隔（秒）</label>
+            <label className="cs-field-label">定时轮询间隔（秒）</label>
             <InputNumber
               min={60}
               max={86400}
@@ -889,6 +889,9 @@ export default function TaskEditModal({
               onChange={(v) => setScanIntervalSec(Math.max(60, Number(v) || 1800))}
               style={{ width: '100%' }}
             />
+            <Text size="small" type="tertiary">
+              无增量接口的双向/下载同步或未开启实时监听时生效；全量目录树重扫周期请在「全局设置」中调整。
+            </Text>
           </div>
         </Col>
 

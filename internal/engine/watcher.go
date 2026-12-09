@@ -35,18 +35,20 @@ type WatcherConfig struct {
 }
 
 type watchedTask struct {
-	taskID        string
-	rootDir       string
-	evalRoot      string
-	rootInfo      os.FileInfo
-	ignore        *IgnoreMatcher
-	dirs          map[string]struct{}
-	timer         *time.Timer
-	dirtyPaths    map[string]struct{}
-	dirtyRelPaths map[string]struct{}
-	dirtyOverflow bool
-	gen           uint64
-	retryCount    int
+	taskID          string
+	rootDir         string
+	evalRoot        string
+	rootInfo        os.FileInfo
+	ignore          *IgnoreMatcher
+	dirs            map[string]struct{}
+	timer           *time.Timer
+	dirtyPaths      map[string]struct{}
+	dirtyRelPaths   map[string]struct{}
+	dirtyOverflow   bool
+	watchIncomplete bool
+	watchEpoch      uint64
+	gen             uint64
+	retryCount      int
 }
 
 type fileStatSnap struct {
@@ -66,16 +68,17 @@ type LocalWatcher struct {
 	maxWatchRatio   float64
 	maxUserWatches  int
 
-	mu           sync.Mutex
-	tasks        map[string]*watchedTask
-	dirRefCount  map[string]int
-	suppressed   map[string]time.Time
-	quotaAlerted bool
-	started      bool
-	closed       bool
-	ctx          context.Context
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	mu             sync.Mutex
+	tasks          map[string]*watchedTask
+	dirRefCount    map[string]int
+	suppressed     map[string]time.Time
+	nextWatchEpoch uint64
+	quotaAlerted   bool
+	started        bool
+	closed         bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 // NewLocalWatcher constructs a LocalWatcher. Call Start(ctx) to begin processing events
@@ -279,9 +282,13 @@ func (w *LocalWatcher) activeRootWatches() map[string]bool {
 func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
 	prefix := root + string(filepath.Separator)
 	for _, task := range w.tasks {
+		droppedRoot := false
 		for dir := range task.dirs {
 			if dir != root && !strings.HasPrefix(dir, prefix) {
 				continue
+			}
+			if dir == task.rootDir {
+				droppedRoot = true
 			}
 			delete(task.dirs, dir)
 			if w.dirRefCount[dir] <= 1 {
@@ -291,7 +298,69 @@ func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
 				w.dirRefCount[dir]--
 			}
 		}
+		if droppedRoot {
+			task.watchIncomplete = true
+			w.nextWatchEpoch++
+			task.watchEpoch = w.nextWatchEpoch
+		}
 	}
+}
+
+// TaskWatchState reports whether taskID has complete recursive inotify coverage
+// without quota exhaustion or watch errors, along with its watch generation epoch.
+func (w *LocalWatcher) TaskWatchState(taskID string) (complete bool, epoch uint64) {
+	if w == nil {
+		return false, 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return false, 0
+	}
+	wt, ok := w.tasks[taskID]
+	if !ok || wt == nil || wt.watchIncomplete {
+		return false, 0
+	}
+	if _, rootWatched := wt.dirs[wt.rootDir]; !rootWatched {
+		return false, 0
+	}
+	return true, wt.watchEpoch
+}
+
+// HasDirty reports whether taskID currently has unconsumed dirty watch paths or overflow.
+func (w *LocalWatcher) HasDirty(taskID string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	wt, ok := w.tasks[taskID]
+	if !ok || wt == nil {
+		return false
+	}
+	return wt.dirtyOverflow || len(wt.dirtyRelPaths) > 0 || len(wt.dirtyPaths) > 0
+}
+
+// CompleteTasks returns the set of task IDs that currently have complete recursive
+// inotify watch coverage without quota exhaustion or watch errors.
+func (w *LocalWatcher) CompleteTasks() map[string]bool {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || len(w.tasks) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(w.tasks))
+	for id, wt := range w.tasks {
+		if wt != nil && !wt.watchIncomplete {
+			if _, ok := wt.dirs[wt.rootDir]; ok {
+				out[id] = true
+			}
+		}
+	}
+	return out
 }
 
 // AddTask registers a task root and recursively watches all non-ignored subdirectories
@@ -326,6 +395,8 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 		w.mu.Unlock()
 		return nil
 	}
+	w.nextWatchEpoch++
+	wt.watchEpoch = w.nextWatchEpoch
 	w.tasks[taskID] = wt
 	w.mu.Unlock()
 
@@ -427,15 +498,31 @@ func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
 		ok, watchErr := w.addDirWatch(taskID, filepath.Clean(absPath))
 		if watchErr != nil {
 			if errors.Is(watchErr, errWatchQuota) {
+				w.markTaskWatchIncomplete(taskID)
 				return fs.SkipAll
 			}
+			if os.IsNotExist(watchErr) {
+				return nil
+			}
+			w.markTaskWatchIncomplete(taskID)
 			return watchErr
 		}
 		if !ok {
+			w.markTaskWatchIncomplete(taskID)
 			return fs.SkipAll
 		}
 		return nil
 	})
+}
+
+func (w *LocalWatcher) markTaskWatchIncomplete(taskID string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if wt, ok := w.tasks[taskID]; ok && wt != nil {
+		wt.watchIncomplete = true
+		w.nextWatchEpoch++
+		wt.watchEpoch = w.nextWatchEpoch
+	}
 }
 
 func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) (bool, error) {
@@ -517,6 +604,14 @@ func (w *LocalWatcher) eventLoop() {
 			if !ok {
 				return
 			}
+			w.mu.Lock()
+			for _, wt := range w.tasks {
+				wt.watchIncomplete = true
+				wt.dirtyOverflow = true
+				w.nextWatchEpoch++
+				wt.watchEpoch = w.nextWatchEpoch
+			}
+			w.mu.Unlock()
 		}
 	}
 }

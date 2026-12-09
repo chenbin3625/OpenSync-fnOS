@@ -269,6 +269,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
 	}
+	if settings.FullRescanIntervalDays < 1 {
+		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays
+	} else if settings.FullRescanIntervalDays > 365 {
+		settings.FullRescanIntervalDays = 365
+	}
 	settings.EnableBetaBidiSync = true
 	if err := s.store.SaveSettings(r.Context(), settings); err != nil {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())

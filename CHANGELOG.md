@@ -4,6 +4,25 @@
 
 ---
 
+## [v0.13.0] - 2026-12-09
+
+### 新增（Added）
+
+- **全局设置新增「目录树全量重扫周期（天）」配置项（默认 3 天）**：支持在 `1~365` 天范围内自定义全量目录树校验重扫周期（`full_rescan_interval_days`），并新增 SQLite v7 迁移为 `sync_tasks` 持久化 `last_full_scan_at`，重启后不丢失全扫计时。
+- **本地目录树长期维护与增量局部扫描**：新增 `scanLocalPartialPaths` 与 `LocalWatcher` 完整覆盖/epoch 追踪（`TaskWatchState` / `HasDirty` / `CompleteTasks`）；在实时监听覆盖完整且已建立基线树后，watch 触发仅对变更路径与子目录增量刷新，远端 delta 触发且本地无变更时直接复用持久化 `tree_local`（免全盘 `WalkDir`）。
+- **执行后本地树回写与 SQLite 增量差分落盘**：新增 `Store.ApplyLocalDelta` 及引擎层 `TreeDeltaStore` 接口，同步前后均按新旧目录树差异增量写入 `tree_local` / `tree_remote`（无变更时零写库），下载、新建目录、本地移动、删除、回收站及冲突副本等执行变更同步增量回写 `tree_local`。
+
+### 变更（Changed）
+
+- **扩大远端目录树增量复用范围，减少高频全量 BFS**：支持 Delta 的网盘（OneDrive / Google Drive）及开启监听的 `upload_only` 任务不再每 30 分钟强制全量重扫，改由全局全量重扫周期（默认 3 天）兜底校验；非 Delta 网盘（夸克/UC、123、WebDAV、SFTP、SMB、S3）在双向同步（`bidirectional`）的本地 watch 触发以及关闭监听的 `upload_only` 定时轮询中，均改为局部脏目录刷新（`scanRemotePartialDirs`）而非全量远端 BFS。
+- **任务编辑界面明确区分定时轮询与全局全量重扫**：任务配置中的 `scan_interval_sec` 文案更新为「定时轮询间隔（秒）」，提示无增量接口的双向/下载同步或未开启实时监听时生效，全量目录树重扫周期统一在「全局设置」调整。
+
+### 测试（Tests）
+
+- 新增 `ApplyLocalDelta` 与 `last_full_scan_at` 持久化测试、`scanLocalPartialPaths` 增量维护测试、双向非 Delta 监听局部扫描与 `TreeDeltaStore` 增量落盘测试、全局 3 天全量重扫调度测试及全局设置 API 测试。
+
+---
+
 ## [v0.12.1] - 2026-12-09
 
 ### 修正（Fixed）

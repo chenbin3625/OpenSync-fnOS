@@ -74,6 +74,7 @@ type TaskRuntimeState struct {
 	CursorUpdatedAt int64    `json:"cursor_updated_at"`
 	LocalScanGen    int64    `json:"local_scan_gen"`
 	RemoteScanGen   int64    `json:"remote_scan_gen"`
+	LastFullScanAt  int64    `json:"last_full_scan_at"`
 	LocalRootDev    uint64   `json:"-"`
 	LocalRootIno    uint64   `json:"-"`
 }
@@ -176,6 +177,7 @@ var (
 	upsertRemoteTreeBatchSQL = buildMultiRowUpsertSQL(upsertRemoteTreePrefix, 12, multiRowUpsertBatchSize, upsertRemoteTreeSuffix)
 
 	deleteBaselineBatchSQL   = buildBatchDeleteSQL("tree_baseline", batchDeleteChunkSize)
+	deleteLocalTreeBatchSQL  = buildBatchDeleteSQL("tree_local", batchDeleteChunkSize)
 	deleteRemoteTreeBatchSQL = buildBatchDeleteSQL("tree_remote", batchDeleteChunkSize)
 )
 
@@ -515,6 +517,7 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	if changed {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0, remote_scan_gen = 0,
+				last_full_scan_at = 0,
 				local_scan_gen = CASE WHEN ? THEN local_scan_gen ELSE 0 END,
 				status = CASE WHEN status = 'auth_expired' THEN 'idle' ELSE status END,
 				last_error = CASE WHEN status = 'auth_expired' THEN '' ELSE last_error END
@@ -693,7 +696,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
 		       enabled, status, last_error,
-		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, local_root_dev, local_root_ino,
+		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, last_full_scan_at, local_root_dev, local_root_ino,
 		       last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks WHERE id = ?;
 	`, id).Scan(
@@ -702,7 +705,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MaxFileSizeMB, &rt.Task.MassDeleteThreshold,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
-		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rootDev, &rootIno,
+		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rt.LastFullScanAt, &rootDev, &rootIno,
 		&rt.Task.LastSyncAt, &rt.Task.NextSyncAt, &rt.Task.CreatedAt, &rt.Task.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -769,6 +772,24 @@ func (s *Store) UpdateTaskCursor(ctx context.Context, id, cursor string) error {
 	`, cursor, cursorUpdatedAt, now, id)
 	if err != nil {
 		return fmt.Errorf("update task %s cursor: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateTaskLastFullScanAt persists the timestamp of the task's latest completed full rescan.
+func (s *Store) UpdateTaskLastFullScanAt(ctx context.Context, id string, lastFullScanAt int64) error {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE sync_tasks SET last_full_scan_at = ?, updated_at = ? WHERE id = ?;
+	`, lastFullScanAt, time.Now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("update task %s last_full_scan_at: %w", id, err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
@@ -854,7 +875,7 @@ func (s *Store) ResetTaskSyncState(ctx context.Context, taskID string) error {
 func resetTaskScanStateTx(ctx context.Context, tx *sql.Tx, taskID string) error {
 	res, err := tx.ExecContext(ctx, `
 		UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0,
-		       local_scan_gen = 0, remote_scan_gen = 0, updated_at = ? WHERE id = ?;
+		       local_scan_gen = 0, remote_scan_gen = 0, last_full_scan_at = 0, updated_at = ? WHERE id = ?;
 	`, time.Now().Unix(), taskID)
 	if err != nil {
 		return fmt.Errorf("clear task %s cursor: %w", taskID, err)
@@ -1092,13 +1113,10 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 	return res, rows.Err()
 }
 
-func (s *Store) replaceLocalTreeChunk(ctx context.Context, taskID string, scanGen int64, chunk []TreeLocalRow, pruneStale bool) error {
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin replace local tree: %w", err)
+func upsertLocalTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeLocalRow) error {
+	if len(chunk) == 0 {
+		return nil
 	}
-	defer func() { _ = tx.Rollback() }()
-
 	i := 0
 	if len(chunk) >= multiRowUpsertBatchSize {
 		batchStmt, err := tx.PrepareContext(ctx, upsertLocalTreeBatchSQL)
@@ -1137,6 +1155,19 @@ func (s *Store) replaceLocalTreeChunk(ctx context.Context, taskID string, scanGe
 			return err
 		}
 	}
+	return nil
+}
+
+func (s *Store) replaceLocalTreeChunk(ctx context.Context, taskID string, scanGen int64, chunk []TreeLocalRow, pruneStale bool) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin replace local tree: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := upsertLocalTreeChunkTx(ctx, tx, taskID, scanGen, chunk); err != nil {
+		return err
+	}
 
 	if pruneStale {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM tree_local WHERE task_id = ? AND scan_gen < ?;", taskID, scanGen); err != nil {
@@ -1165,6 +1196,58 @@ func (s *Store) ReplaceLocalTree(ctx context.Context, taskID string, scanGen int
 			end = len(rows)
 		}
 		if err := s.replaceLocalTreeChunk(ctx, taskID, scanGen, rows[start:end], end == len(rows)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyLocalDeltaTx(ctx context.Context, taskID string, scanGen int64, upserts []TreeLocalRow, deletes []string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin apply local delta: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := deletePathsTx(ctx, tx, "tree_local", deleteLocalTreeBatchSQL,
+		"DELETE FROM tree_local WHERE task_id = ? AND rel_path = ?;", taskID, deletes); err != nil {
+		return err
+	}
+	if err := upsertLocalTreeChunkTx(ctx, tx, taskID, scanGen, upserts); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit apply local delta: %w", err)
+	}
+	return nil
+}
+
+// ApplyLocalDelta applies incremental local deletions and upserts without pruning untouched rows.
+// Batches up to 5,000 operations execute in a single atomic transaction; larger deltas are chunked.
+func (s *Store) ApplyLocalDelta(ctx context.Context, taskID string, scanGen int64, upserts []TreeLocalRow, deletes []string) error {
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+	if len(upserts)+len(deletes) <= treeWriteChunkSize {
+		return s.applyLocalDeltaTx(ctx, taskID, scanGen, upserts, deletes)
+	}
+
+	for start := 0; start < len(deletes); start += treeWriteChunkSize {
+		end := start + treeWriteChunkSize
+		if end > len(deletes) {
+			end = len(deletes)
+		}
+		if err := s.applyLocalDeltaTx(ctx, taskID, scanGen, nil, deletes[start:end]); err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(upserts); start += treeWriteChunkSize {
+		end := start + treeWriteChunkSize
+		if end > len(upserts) {
+			end = len(upserts)
+		}
+		if err := s.applyLocalDeltaTx(ctx, taskID, scanGen, upserts[start:end], nil); err != nil {
 			return err
 		}
 	}

@@ -91,6 +91,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   bandwidth_schedule: DEFAULT_SCHEDULE,
   log_retention_days: 30,
   trash_retention_days: 14,
+  full_rescan_interval_days: 3,
   enable_beta_bidi_sync: true,
   auto_check_updates: true,
 };
@@ -122,6 +123,10 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
       : { ...DEFAULT_SCHEDULE },
     log_retention_days: raw.log_retention_days ?? 30,
     trash_retention_days: raw.trash_retention_days ?? 14,
+    full_rescan_interval_days:
+      raw.full_rescan_interval_days && raw.full_rescan_interval_days >= 1
+        ? raw.full_rescan_interval_days
+        : 3,
     enable_beta_bidi_sync: true,
     auto_check_updates: raw.auto_check_updates ?? true,
   };
@@ -735,6 +740,27 @@ export default function GlobalSettingsModal({
                     />
                     <Text size="small" type="tertiary">
                       适用于移入 <Text code size="small">.opensync_trash/</Text> 的本地删除文件。
+                    </Text>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">目录树全量重扫周期（天）</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={1}
+                      max={365}
+                      value={form.full_rescan_interval_days}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 3)),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 3 天）。
                     </Text>
                   </div>
                 </Col>

@@ -346,3 +346,316 @@ func TestUploadOnlyUnrelatedFailureAllowsRemoteDelete(t *testing.T) {
 		t.Fatalf("unrelated remote deletion b/removed.txt was needlessly skipped in upload_only mode")
 	}
 }
+
+type deltaTrackingStore struct {
+	*mockStateStore
+	fullRescanInterval time.Duration
+	replaceLocalCalls  atomic.Int32
+	replaceRemoteCalls atomic.Int32
+	deltaLocalCalls    atomic.Int32
+	deltaRemoteCalls   atomic.Int32
+	deltaLocalUpserts  atomic.Int32
+	deltaLocalDeletes  atomic.Int32
+	deltaRemoteUpserts atomic.Int32
+	deltaRemoteDeletes atomic.Int32
+	lastFullPersisted  atomic.Int64
+}
+
+var (
+	_ TreeDeltaStore  = (*deltaTrackingStore)(nil)
+	_ FullRescanStore = (*deltaTrackingStore)(nil)
+)
+
+func (s *deltaTrackingStore) ReplaceLocalTree(ctx context.Context, taskID string, entries map[string]LocalEntry) error {
+	s.replaceLocalCalls.Add(1)
+	return s.mockStateStore.ReplaceLocalTree(ctx, taskID, entries)
+}
+
+func (s *deltaTrackingStore) ReplaceRemoteTree(ctx context.Context, taskID string, entries map[string]RemoteEntry) error {
+	s.replaceRemoteCalls.Add(1)
+	return s.mockStateStore.ReplaceRemoteTree(ctx, taskID, entries)
+}
+
+func (s *deltaTrackingStore) ApplyLocalTreeDelta(_ context.Context, taskID string, upserts []LocalEntry, deletes []string) error {
+	s.deltaLocalCalls.Add(1)
+	s.deltaLocalUpserts.Add(int32(len(upserts)))
+	s.deltaLocalDeletes.Add(int32(len(deletes)))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.localTrees[taskID] == nil {
+		s.localTrees[taskID] = make(map[string]LocalEntry)
+	}
+	for _, p := range deletes {
+		delete(s.localTrees[taskID], p)
+	}
+	for _, e := range upserts {
+		s.localTrees[taskID][e.RelPath] = e
+	}
+	return nil
+}
+
+func (s *deltaTrackingStore) ApplyRemoteTreeDelta(_ context.Context, taskID string, upserts []RemoteEntry, deletes []string) error {
+	s.deltaRemoteCalls.Add(1)
+	s.deltaRemoteUpserts.Add(int32(len(upserts)))
+	s.deltaRemoteDeletes.Add(int32(len(deletes)))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.remoteTrees[taskID] == nil {
+		s.remoteTrees[taskID] = make(map[string]RemoteEntry)
+	}
+	for _, p := range deletes {
+		delete(s.remoteTrees[taskID], p)
+	}
+	for _, e := range upserts {
+		s.remoteTrees[taskID][e.RelPath] = e
+	}
+	return nil
+}
+
+func (s *deltaTrackingStore) GlobalFullRescanInterval(context.Context) time.Duration {
+	return s.fullRescanInterval
+}
+
+func (s *deltaTrackingStore) UpdateTaskLastFullScanAt(_ context.Context, taskID string, ts int64) error {
+	s.lastFullPersisted.Store(ts)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if task, ok := s.tasks[taskID]; ok {
+		task.LastFullScanAt = ts
+		s.tasks[taskID] = task
+	}
+	return nil
+}
+
+func TestScanLocalPartialPathsIncrementalMaintenance(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	writeLocalFile(t, rootDir, "keep/unchanged.txt", "keep-payload")
+	writeLocalFile(t, rootDir, "docs/old.txt", "v1")
+	writeLocalFile(t, rootDir, "dirmove/nested.txt", "nested-data")
+	writeLocalFile(t, rootDir, "oversize.bin", "0123456789abcdef")
+
+	root, err := openLocalRoot(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	ignore := buildTaskIgnoreMatcher([]string{"*.tmp"})
+	initial, _, err := scanLocalRootWithReport(ctx, root, ignore, nil, provider.HashMD5, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate SQLite persistence stripping transient Skipped and storing a cached hash.
+	cached := make(map[string]LocalEntry, len(initial))
+	for k, v := range initial {
+		v.Skipped = false
+		if k == "keep/unchanged.txt" {
+			v.HashAlgo = "md5"
+			v.Hash = "cached-hash-val"
+		}
+		cached[k] = v
+	}
+
+	// Mutate only docs/old.txt (deleted), docs/new.txt (created), docs/skip.tmp (ignored),
+	// and move dirmove -> dirmoved.
+	if err := os.Remove(filepath.Join(rootDir, "docs", "old.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, rootDir, "docs/new.txt", "fresh")
+	writeLocalFile(t, rootDir, "docs/skip.tmp", "ignored")
+	if err := os.Rename(filepath.Join(rootDir, "dirmove"), filepath.Join(rootDir, "dirmoved")); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, _, needFull, err := scanLocalPartialPaths(
+		ctx, root, ignore, nil, cached,
+		[]string{"docs/old.txt", "docs/new.txt", "docs/skip.tmp", "dirmove", "dirmoved"},
+		provider.HashMD5, 10,
+	)
+	if err != nil || needFull {
+		t.Fatalf("scanLocalPartialPaths err=%v needFull=%v", err, needFull)
+	}
+	if _, exists := updated["docs/old.txt"]; exists {
+		t.Fatalf("docs/old.txt should have been removed")
+	}
+	if _, exists := updated["docs/new.txt"]; !exists {
+		t.Fatalf("docs/new.txt missing after partial local scan")
+	}
+	if _, exists := updated["docs/skip.tmp"]; exists {
+		t.Fatalf("ignored docs/skip.tmp should not be present")
+	}
+	if _, exists := updated["dirmove/nested.txt"]; exists {
+		t.Fatalf("old moved subtree dirmove/nested.txt should have been pruned")
+	}
+	if _, exists := updated["dirmoved/nested.txt"]; !exists {
+		t.Fatalf("new moved subtree dirmoved/nested.txt missing")
+	}
+	if updated["keep/unchanged.txt"].Hash != "cached-hash-val" {
+		t.Fatalf("untouched entry lost cached hash: %+v", updated["keep/unchanged.txt"])
+	}
+	if !updated["oversize.bin"].Skipped {
+		t.Fatalf("oversize.bin must have Skipped=true re-applied when loaded from SQLite cache")
+	}
+}
+
+func TestWatchBidirectionalUsesPartialDirScanNotFullBFS(t *testing.T) {
+	root := t.TempDir()
+	writeLocalFile(t, root, "photos/2025/a.jpg", "old-photo")
+	writeLocalFile(t, root, "docs/readme.txt", "doc")
+
+	backend := &spyBackend{
+		mockBackend: newMockBackend(provider.Capabilities{
+			HasFileID:          true,
+			SupportsDelta:      false,
+			SupportsServerMove: true,
+			PreferredHash:      provider.HashMD5,
+		}),
+	}
+	store := &deltaTrackingStore{
+		mockStateStore:     newMockStateStore(),
+		fullRescanInterval: 72 * time.Hour,
+	}
+	store.addTask(TaskSpec{
+		ID:              "bidi-non-delta",
+		RemoteID:        "rem-quark",
+		LocalPath:       root,
+		RemotePath:      "/sync",
+		Mode:            ModeBidirectional,
+		ConflictPolicy:  ConflictKeepBothRenameLocal,
+		DeletePolicy:    DeletePropagate,
+		ScanIntervalSec: 1800,
+		WatchEnabled:    true,
+		Enabled:         true,
+	})
+
+	sched := NewScheduler(store, backend, nil, WithTickInterval(time.Hour), WithWatcherConfig(WatcherConfig{
+		DebounceWindow:  40 * time.Millisecond,
+		StabilityWindow: 20 * time.Millisecond,
+	}))
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop()
+
+	// Run 1: Initial full sync establishes both persisted trees and last_full_scan_at.
+	runAndWait(t, sched, "bidi-non-delta")
+	if store.lastFullPersisted.Load() == 0 {
+		t.Fatalf("expected initial full sync to persist last_full_scan_at")
+	}
+	photosBefore := backend.listCount("photos/2025")
+	docsBefore := backend.listCount("docs")
+
+	// Mark only docs/new.txt dirty via watcher and trigger watch run in bidirectional mode.
+	writeLocalFile(t, root, "docs/new.txt", "fresh-doc")
+	sched.watcher.markTaskDirty("bidi-non-delta", filepath.Join(root, "docs", "new.txt"), "docs/new.txt", false)
+	if err := sched.RunNow(context.Background(), "bidi-non-delta", TriggerWatch); err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sched.WaitTaskIdle(waitCtx, "bidi-non-delta"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := backend.readFile("docs/new.txt"); !ok {
+		t.Fatalf("docs/new.txt was not uploaded")
+	}
+	if got := backend.listCount("docs") - docsBefore; got != 1 {
+		t.Fatalf("expected 1 targeted List call on dirty dir 'docs', got %d", got)
+	}
+	if got := backend.listCount("photos/2025") - photosBefore; got != 0 {
+		t.Fatalf("unrelated dir 'photos/2025' was re-listed %d times during bidirectional watch sync", got)
+	}
+	if store.replaceLocalCalls.Load() != 0 || store.replaceRemoteCalls.Load() != 0 {
+		t.Fatalf("expected incremental TreeDeltaStore writes, got ReplaceLocal=%d ReplaceRemote=%d",
+			store.replaceLocalCalls.Load(), store.replaceRemoteCalls.Load())
+	}
+	if store.deltaLocalCalls.Load() == 0 || store.deltaRemoteCalls.Load() == 0 {
+		t.Fatalf("expected ApplyLocalTreeDelta and ApplyRemoteTreeDelta to be called")
+	}
+}
+
+func TestIncrementalTreePersistenceAndGlobalFullRescanInterval(t *testing.T) {
+	root := t.TempDir()
+	writeLocalFile(t, root, "a.txt", "alpha")
+
+	var listCalls atomic.Int32
+	mock := newMockBackend(provider.Capabilities{
+		HasFileID:          true,
+		SupportsDelta:      false,
+		SupportsServerMove: true,
+		PreferredHash:      provider.HashMD5,
+	})
+	backend := &spyBackend{
+		mockBackend: mock,
+		listFn: func(ctx context.Context, dir string) ([]provider.RemoteEntry, error) {
+			listCalls.Add(1)
+			return mock.List(ctx, dir)
+		},
+	}
+
+	store := &deltaTrackingStore{
+		mockStateStore:     newMockStateStore(),
+		fullRescanInterval: 72 * time.Hour, // 3 days global setting
+	}
+	store.addTask(TaskSpec{
+		ID:              "up-watch-3d",
+		RemoteID:        "rem-123",
+		LocalPath:       root,
+		RemotePath:      "/backup",
+		Mode:            ModeUploadOnly,
+		ConflictPolicy:  ConflictLocalWins,
+		DeletePolicy:    DeletePropagate,
+		ScanIntervalSec: 1800,
+		WatchEnabled:    true,
+		Enabled:         true,
+	})
+
+	sched := NewScheduler(store, backend, nil, WithTickInterval(time.Hour))
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop()
+
+	// Run 1: Initial full sync.
+	runAndWait(t, sched, "up-watch-3d")
+	listsAfterInit := listCalls.Load()
+	runsAfterInit := len(store.runs)
+
+	// 1 hour later (past ScanIntervalSec=1800s, but within global 3-day full rescan interval):
+	// upload_only with healthy watch MUST NOT trigger a full scan!
+	sched.mu.Lock()
+	sched.tasks["up-watch-3d"].lastFullAt = time.Now().Add(-time.Hour)
+	sched.mu.Unlock()
+	sched.triggerDueTasks(time.Now())
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sched.WaitTaskIdle(waitCtx, "up-watch-3d"); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.runs) != runsAfterInit {
+		t.Fatalf("upload_only+watch task unexpectedly triggered scheduled full scan after 1h (runs=%d, want %d)",
+			len(store.runs), runsAfterInit)
+	}
+
+	// 4 days later (past global 3-day full rescan interval):
+	// MUST trigger a full reconciliation rescan and update last_full_scan_at!
+	prevPersistedFull := store.lastFullPersisted.Load()
+	sched.mu.Lock()
+	sched.tasks["up-watch-3d"].lastFullAt = time.Now().Add(-96 * time.Hour)
+	sched.mu.Unlock()
+	sched.triggerDueTasks(time.Now())
+	if err := sched.WaitTaskIdle(waitCtx, "up-watch-3d"); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.runs) != runsAfterInit+1 {
+		t.Fatalf("expected 1 scheduled full rescan after 4 days, got runs=%d", len(store.runs))
+	}
+	if listCalls.Load() <= listsAfterInit {
+		t.Fatalf("expected full remote BFS List calls after 4 days")
+	}
+	if store.lastFullPersisted.Load() < prevPersistedFull {
+		t.Fatalf("expected last_full_scan_at to advance")
+	}
+}

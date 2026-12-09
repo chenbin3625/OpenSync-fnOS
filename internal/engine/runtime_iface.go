@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
@@ -71,6 +72,7 @@ type TaskSpec struct {
 	Status              string         `json:"status"`
 	CryptEnabled        bool           `json:"crypt_enabled"`
 	RemoteCursor        string         `json:"remote_cursor"`
+	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
 }
 
 // RunRecord captures summary metrics and status for a single sync execution pass.
@@ -131,10 +133,25 @@ type ActionQueueStore interface {
 }
 
 // LocalTreeLoader is an optional extension of StateStore that loads the previously
-// persisted tree_local snapshot so cross-side content verification can reuse cached
-// local hashes for unchanged files without re-reading disk.
+// persisted tree_local snapshot so incremental watch/delta passes and cross-side
+// content verification can reuse cached local entries and hashes.
 type LocalTreeLoader interface {
 	LoadLocalTree(ctx context.Context, taskID string) (map[string]LocalEntry, error)
+}
+
+// TreeDeltaStore is an optional extension of StateStore for persisting incremental
+// tree_local and tree_remote changes (upserts + deletes) instead of rewriting the
+// full persisted tree on every sync pass.
+type TreeDeltaStore interface {
+	ApplyLocalTreeDelta(ctx context.Context, taskID string, upserts []LocalEntry, deletes []string) error
+	ApplyRemoteTreeDelta(ctx context.Context, taskID string, upserts []RemoteEntry, deletes []string) error
+}
+
+// FullRescanStore is an optional extension of StateStore for reading the global
+// periodic full-rescan interval and persisting each task's last_full_scan_at timestamp.
+type FullRescanStore interface {
+	GlobalFullRescanInterval(ctx context.Context) time.Duration
+	UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error
 }
 
 type LocalRootStore interface {

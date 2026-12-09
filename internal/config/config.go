@@ -30,16 +30,33 @@ type BandwidthSchedule struct {
 	DownKBps  int  `json:"down_kbps"`
 }
 
+// DefaultFullRescanIntervalDays is the default number of days between periodic
+// full local+remote directory tree reconciliation rescans.
+const DefaultFullRescanIntervalDays = 3
+
 // AppSettings represents persisted global settings in SQLite app_settings.
 type AppSettings struct {
-	ProxyURL           string             `json:"proxy_url"`
-	BandwidthUpKBps    int                `json:"bandwidth_up_kbps"`
-	BandwidthDownKBps  int                `json:"bandwidth_down_kbps"`
-	BandwidthSchedule  *BandwidthSchedule `json:"bandwidth_schedule,omitempty"`
-	LogRetentionDays   int                `json:"log_retention_days"`
-	TrashRetentionDays int                `json:"trash_retention_days"`
-	EnableBetaBidiSync bool               `json:"enable_beta_bidi_sync"`
-	AutoCheckUpdates   bool               `json:"auto_check_updates"`
+	ProxyURL               string             `json:"proxy_url"`
+	BandwidthUpKBps        int                `json:"bandwidth_up_kbps"`
+	BandwidthDownKBps      int                `json:"bandwidth_down_kbps"`
+	BandwidthSchedule      *BandwidthSchedule `json:"bandwidth_schedule,omitempty"`
+	LogRetentionDays       int                `json:"log_retention_days"`
+	TrashRetentionDays     int                `json:"trash_retention_days"`
+	FullRescanIntervalDays int                `json:"full_rescan_interval_days"`
+	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
+	AutoCheckUpdates       bool               `json:"auto_check_updates"`
+}
+
+// EffectiveFullRescanInterval returns the configured full-rescan reconciliation
+// interval, defaulting to DefaultFullRescanIntervalDays (3 days) when unset.
+func (s AppSettings) EffectiveFullRescanInterval() time.Duration {
+	days := s.FullRescanIntervalDays
+	if days < 1 {
+		days = DefaultFullRescanIntervalDays
+	} else if days > 365 {
+		days = 365
+	}
+	return time.Duration(days) * 24 * time.Hour
 }
 
 // EffectiveBandwidthLimits returns the active upload/download KB/s caps at now.
@@ -74,12 +91,13 @@ func (s AppSettings) EffectiveBandwidthLimits(now time.Time) (upKBps int, downKB
 // DefaultAppSettings returns sensible defaults for NAS deployments.
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
-		ProxyURL:           "",
-		BandwidthUpKBps:    0,
-		BandwidthDownKBps:  0,
-		LogRetentionDays:   30,
-		TrashRetentionDays: 14,
-		EnableBetaBidiSync: true,
-		AutoCheckUpdates:   true,
+		ProxyURL:               "",
+		BandwidthUpKBps:        0,
+		BandwidthDownKBps:      0,
+		LogRetentionDays:       30,
+		TrashRetentionDays:     14,
+		FullRescanIntervalDays: DefaultFullRescanIntervalDays,
+		EnableBetaBidiSync:     true,
+		AutoCheckUpdates:       true,
 	}
 }

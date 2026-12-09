@@ -148,6 +148,60 @@ func TestBandwidthScheduleEffectiveLimits(t *testing.T) {
 	}
 }
 
+func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
+	srv, _ := setupTestServer(t, true)
+	handler := srv.Handler()
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
+
+	// 1. Default setting must be 3 days (72h).
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/settings", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Data config.AppSettings `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode GET settings: %v", err)
+	}
+	if resp.Data.FullRescanIntervalDays != 3 {
+		t.Fatalf("default full_rescan_interval_days = %d, want 3", resp.Data.FullRescanIntervalDays)
+	}
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 72*time.Hour {
+		t.Fatalf("default GlobalFullRescanInterval = %v, want 72h", got)
+	}
+
+	// 2. Updating to 7 days persists and propagates to StoreEngineAdapter.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":7}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings 7d failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 7*24*time.Hour {
+		t.Fatalf("updated GlobalFullRescanInterval = %v, want 168h", got)
+	}
+
+	// 3. Invalid/out-of-range values are normalized (0 -> 3, 999 -> 365).
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":0}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings 0 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 3*24*time.Hour {
+		t.Fatalf("zero normalized GlobalFullRescanInterval = %v, want 72h", got)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":999}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings 999 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 365*24*time.Hour {
+		t.Fatalf("clamped GlobalFullRescanInterval = %v, want 365d", got)
+	}
+}
+
 func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

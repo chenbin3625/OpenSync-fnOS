@@ -115,10 +115,14 @@ type execState struct {
 	taskUp      *BandwidthLimiter
 	taskDown    *BandwidthLimiter
 
-	localSnap     map[string]LocalEntry
-	remoteSnapMu  sync.RWMutex
-	remoteSnap    map[string]RemoteEntry
-	remoteMutated bool
+	localSnapMu      sync.RWMutex
+	localSnap        map[string]LocalEntry
+	localMutated     bool
+	localDirtyPaths  map[string]struct{}
+	remoteSnapMu     sync.RWMutex
+	remoteSnap       map[string]RemoteEntry
+	remoteMutated    bool
+	remoteDirtyPaths map[string]struct{}
 
 	pacer *provider.AdaptivePacer
 
@@ -146,11 +150,14 @@ type execState struct {
 }
 
 type executeOutcome struct {
-	authExpired   bool
-	rateLimited   bool
-	retryAfter    time.Duration
-	remoteMutated bool
-	err           error
+	authExpired      bool
+	rateLimited      bool
+	retryAfter       time.Duration
+	localMutated     bool
+	localDirtyPaths  []string
+	remoteMutated    bool
+	remoteDirtyPaths []string
+	err              error
 }
 
 // Execute runs all baseline convergences, conflict recordings, and 5-phase actions
@@ -242,8 +249,10 @@ func (e *Executor) executeWithOutcome(
 		caps:        backend.Capabilities(),
 		taskUp:      NewBandwidthLimiter(task.BandwidthUpKBps),
 		taskDown:    NewBandwidthLimiter(task.BandwidthDownKBps),
-		localSnap:   localSnap,
-		remoteSnap:  remoteSnap,
+		localSnap:        localSnap,
+		localDirtyPaths:  make(map[string]struct{}),
+		remoteSnap:       remoteSnap,
+		remoteDirtyPaths: make(map[string]struct{}),
 		pacer:       pacer,
 		baseline:    baseCopy,
 		failedPaths: make(map[string]bool),
@@ -383,9 +392,13 @@ func (e *Executor) executeWithOutcome(
 	}
 
 	// Phase 20: Move (sequential, preserving cycle-breaking / chain order).
+	localSnapCloned := false
 	remoteSnapCloned := false
 	if len(moves) != 0 {
-		st.localSnap = maps.Clone(st.localSnap)
+		if st.localSnap != nil {
+			st.localSnap = maps.Clone(st.localSnap)
+			localSnapCloned = true
+		}
 		if st.remoteSnap != nil {
 			st.remoteSnap = maps.Clone(st.remoteSnap)
 			remoteSnapCloned = true
@@ -502,8 +515,30 @@ func (e *Executor) executeWithOutcome(
 		st.runAction(qa, nil)
 	}
 
+	st.localSnapMu.RLock()
+	locMutated := st.localMutated
+	var locDirty []string
+	if locMutated && len(st.localDirtyPaths) > 0 {
+		locDirty = make([]string, 0, len(st.localDirtyPaths))
+		for p := range st.localDirtyPaths {
+			locDirty = append(locDirty, p)
+		}
+	}
+	if locMutated && localSnapCloned && localSnap != nil && st.localSnap != nil {
+		clear(localSnap)
+		maps.Copy(localSnap, st.localSnap)
+	}
+	st.localSnapMu.RUnlock()
+
 	st.remoteSnapMu.RLock()
 	mutated := st.remoteMutated
+	var remDirty []string
+	if mutated && len(st.remoteDirtyPaths) > 0 {
+		remDirty = make([]string, 0, len(st.remoteDirtyPaths))
+		for p := range st.remoteDirtyPaths {
+			remDirty = append(remDirty, p)
+		}
+	}
 	// Copy mutations back into caller's remoteSnap only when we cloned it during Phase 20.
 	if mutated && remoteSnapCloned && remoteSnap != nil && st.remoteSnap != nil {
 		clear(remoteSnap)
@@ -515,10 +550,23 @@ func (e *Executor) executeWithOutcome(
 	aExp, aErr := st.authExpired, st.authErr
 	st.authMu.Unlock()
 	if aExp {
-		return executeOutcome{authExpired: true, remoteMutated: mutated, err: aErr}
+		return executeOutcome{
+			authExpired:      true,
+			localMutated:     locMutated,
+			localDirtyPaths:  locDirty,
+			remoteMutated:    mutated,
+			remoteDirtyPaths: remDirty,
+			err:              aErr,
+		}
 	}
 	if ctx.Err() != nil {
-		return executeOutcome{remoteMutated: mutated, err: ctx.Err()}
+		return executeOutcome{
+			localMutated:     locMutated,
+			localDirtyPaths:  locDirty,
+			remoteMutated:    mutated,
+			remoteDirtyPaths: remDirty,
+			err:              ctx.Err(),
+		}
 	}
 	st.runMu.Lock()
 	firstErr := st.firstErr
@@ -531,10 +579,13 @@ func (e *Executor) executeWithOutcome(
 		}
 	}
 	return executeOutcome{
-		rateLimited:   rlTripped || errors.Is(firstErr, provider.ErrRateLimited),
-		retryAfter:    rlRetryAfter,
-		remoteMutated: mutated,
-		err:           firstErr,
+		rateLimited:      rlTripped || errors.Is(firstErr, provider.ErrRateLimited),
+		retryAfter:       rlRetryAfter,
+		localMutated:     locMutated,
+		localDirtyPaths:  locDirty,
+		remoteMutated:    mutated,
+		remoteDirtyPaths: remDirty,
+		err:              firstErr,
 	}
 }
 
@@ -681,6 +732,103 @@ func (s *execState) hasRelatedFailure(rel string) bool {
 	return false
 }
 
+func (s *execState) lookupLocalSnap(rel string) (LocalEntry, bool, bool) {
+	s.localSnapMu.RLock()
+	defer s.localSnapMu.RUnlock()
+	if s.localSnap == nil {
+		return LocalEntry{}, false, false
+	}
+	e, ok := s.localSnap[rel]
+	return e, ok, true
+}
+
+func (s *execState) setLocalSnapEntry(e LocalEntry) {
+	s.localSnapMu.Lock()
+	defer s.localSnapMu.Unlock()
+	s.localMutated = true
+	if s.localDirtyPaths != nil {
+		s.localDirtyPaths[e.RelPath] = struct{}{}
+	}
+	if s.localSnap == nil {
+		return
+	}
+	s.localSnap[e.RelPath] = e
+}
+
+func (s *execState) ensureLocalSnapAncestors(rel string) {
+	ancs := AncestorDirs(rel)
+	if len(ancs) == 0 {
+		return
+	}
+	for _, anc := range ancs {
+		if _, exists, hasSnap := s.lookupLocalSnap(anc); !hasSnap || exists {
+			continue
+		}
+		if fi, err := s.localRoot.Stat(filepath.FromSlash(anc)); err == nil && fi.IsDir() {
+			dev, ino := extractDevIno(fi)
+			s.setLocalSnapEntry(LocalEntry{
+				RelPath:   anc,
+				EntryType: EntryDir,
+				ModTimeNs: fi.ModTime().UnixNano(),
+				Dev:       dev,
+				Ino:       ino,
+			})
+		}
+	}
+}
+
+func (s *execState) deleteLocalSnapEntry(rel string) {
+	s.localSnapMu.Lock()
+	defer s.localSnapMu.Unlock()
+	s.localMutated = true
+	if s.localDirtyPaths != nil {
+		s.localDirtyPaths[rel] = struct{}{}
+	}
+	if s.localSnap == nil {
+		return
+	}
+	delete(s.localSnap, rel)
+}
+
+func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool) {
+	s.localSnapMu.Lock()
+	defer s.localSnapMu.Unlock()
+	s.localMutated = true
+	if s.localDirtyPaths != nil {
+		s.localDirtyPaths[src] = struct{}{}
+		s.localDirtyPaths[dst] = struct{}{}
+	}
+	if s.localSnap == nil {
+		return
+	}
+	if entry, ok := s.localSnap[src]; ok {
+		delete(s.localSnap, src)
+		entry.RelPath = dst
+		s.localSnap[dst] = entry
+	}
+	if isDir {
+		prefix := src + "/"
+		moved := make([]LocalEntry, 0)
+		for p, child := range s.localSnap {
+			if strings.HasPrefix(p, prefix) {
+				moved = append(moved, child)
+				delete(s.localSnap, p)
+				if s.localDirtyPaths != nil {
+					s.localDirtyPaths[p] = struct{}{}
+				}
+			}
+		}
+		for _, child := range moved {
+			newPath := dst + strings.TrimPrefix(child.RelPath, src)
+			child.RelPath = newPath
+			s.localSnap[newPath] = child
+			if s.localDirtyPaths != nil {
+				s.localDirtyPaths[newPath] = struct{}{}
+			}
+		}
+	}
+}
+
 func (s *execState) lookupRemoteSnap(rel string) (RemoteEntry, bool) {
 	s.remoteSnapMu.RLock()
 	defer s.remoteSnapMu.RUnlock()
@@ -695,6 +843,9 @@ func (s *execState) setRemoteSnapEntry(e RemoteEntry) {
 	s.remoteSnapMu.Lock()
 	defer s.remoteSnapMu.Unlock()
 	s.remoteMutated = true
+	if s.remoteDirtyPaths != nil {
+		s.remoteDirtyPaths[e.RelPath] = struct{}{}
+	}
 	if s.remoteSnap == nil {
 		return
 	}
@@ -705,10 +856,52 @@ func (s *execState) deleteRemoteSnapEntry(rel string) {
 	s.remoteSnapMu.Lock()
 	defer s.remoteSnapMu.Unlock()
 	s.remoteMutated = true
+	if s.remoteDirtyPaths != nil {
+		s.remoteDirtyPaths[rel] = struct{}{}
+	}
 	if s.remoteSnap == nil {
 		return
 	}
 	delete(s.remoteSnap, rel)
+}
+
+func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool) {
+	s.remoteSnapMu.Lock()
+	defer s.remoteSnapMu.Unlock()
+	s.remoteMutated = true
+	if s.remoteDirtyPaths != nil {
+		s.remoteDirtyPaths[src] = struct{}{}
+		s.remoteDirtyPaths[dst] = struct{}{}
+	}
+	if s.remoteSnap == nil {
+		return
+	}
+	if entry, ok := s.remoteSnap[src]; ok {
+		delete(s.remoteSnap, src)
+		entry.RelPath = dst
+		s.remoteSnap[dst] = entry
+	}
+	if isDir {
+		prefix := src + "/"
+		moved := make([]RemoteEntry, 0)
+		for p, child := range s.remoteSnap {
+			if strings.HasPrefix(p, prefix) {
+				moved = append(moved, child)
+				delete(s.remoteSnap, p)
+				if s.remoteDirtyPaths != nil {
+					s.remoteDirtyPaths[p] = struct{}{}
+				}
+			}
+		}
+		for _, child := range moved {
+			newPath := dst + strings.TrimPrefix(child.RelPath, src)
+			child.RelPath = newPath
+			s.remoteSnap[newPath] = child
+			if s.remoteDirtyPaths != nil {
+				s.remoteDirtyPaths[newPath] = struct{}{}
+			}
+		}
+	}
 }
 
 func (s *execState) suppress(absPath string) {
@@ -954,10 +1147,10 @@ func (s *execState) verifyLocalDeletion(rel string) error {
 }
 
 func (s *execState) verifyLocalVersion(rel string, allowMissing, expectEmpty bool) error {
-	if s.localSnap == nil && !expectEmpty {
+	expected, exists, hasSnap := s.lookupLocalSnap(rel)
+	if !hasSnap && !expectEmpty {
 		return nil
 	}
-	expected, exists := s.localSnap[rel]
 	exists = exists && !expectEmpty
 	name := filepath.FromSlash(rel)
 	info, err := s.localRoot.Lstat(name)
@@ -1043,6 +1236,14 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 		RemoteETag:      rem.ETag,
 		SyncedAt:        time.Now().Unix(),
 	}
+	s.ensureLocalSnapAncestors(a.RelPath)
+	s.setLocalSnapEntry(LocalEntry{
+		RelPath:   a.RelPath,
+		EntryType: EntryDir,
+		ModTimeNs: fi.ModTime().UnixNano(),
+		Dev:       dev,
+		Ino:       ino,
+	})
 	return s.commitBaseline(&be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
@@ -1155,11 +1356,8 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		if applied != nil {
 			*applied = true
 		}
-		if entry, ok := s.localSnap[a.RelPath]; ok {
-			delete(s.localSnap, a.RelPath)
-			entry.RelPath = a.TargetPath
-			s.localSnap[a.TargetPath] = entry
-		}
+		s.ensureLocalSnapAncestors(a.TargetPath)
+		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir)
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -1300,16 +1498,12 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		if applied != nil {
 			*applied = true
 		}
-		if entry, ok := s.remoteSnap[a.RelPath]; ok {
-			delete(s.remoteSnap, a.RelPath)
-			entry.RelPath = a.TargetPath
-			s.remoteSnap[a.TargetPath] = entry
-		}
+		s.moveRemoteSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir)
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
 	if a.IsTempMove {
-		if entry, ok := s.remoteSnap[a.TargetPath]; ok {
+		if entry, ok := s.lookupRemoteSnap(a.TargetPath); ok {
 			current, err := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), a.TargetPath)
 			if err != nil {
 				return fmt.Errorf("stat staged remote move %q: %w", a.TargetPath, err)
@@ -1318,7 +1512,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 			entry.RemoteParentID = current.ParentID
 			entry.ModTimeNs = timeToUnixNano(current.ModTime)
 			entry.ETag = current.ETag
-			s.remoteSnap[a.TargetPath] = entry
+			s.setRemoteSnapEntry(entry)
 		}
 		return nil
 	}
@@ -1378,14 +1572,14 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		}
 		locMtime = fi.ModTime().UnixNano()
 		dev, ino = extractDevIno(fi)
-	} else if loc, ok := s.localSnap[a.TargetPath]; ok {
+	} else if loc, ok, _ := s.lookupLocalSnap(a.TargetPath); ok {
 		locSize = loc.Size
 		locMtime = loc.ModTimeNs
 		dev, ino = loc.Dev, loc.Ino
 	}
 
 	locHashAlgo, locHash := oldBase.LocalHashAlgo, oldBase.LocalHash
-	if loc, ok := s.localSnap[a.TargetPath]; ok && loc.Hash != "" {
+	if loc, ok, _ := s.lookupLocalSnap(a.TargetPath); ok && loc.Hash != "" {
 		locHashAlgo, locHash = loc.HashAlgo, loc.Hash
 	}
 
@@ -1491,7 +1685,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	if !fi.Mode().IsRegular() {
 		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q is not a regular file", relPath)}
 	}
-	if expected, ok := s.localSnap[observedLocalPath]; ok && !MatchesLocalVersion(expected, fi) {
+	if expected, ok, _ := s.lookupLocalSnap(observedLocalPath); ok && !MatchesLocalVersion(expected, fi) {
 		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q changed after scanning", relPath)}
 	}
 	size := fi.Size()
@@ -1585,10 +1779,14 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		localHash = strings.ToLower(strings.TrimSpace(remEntry.Hash))
 	}
 	if localHash == "" {
-		if loc, ok := s.localSnap[relPath]; ok && loc.Hash != "" {
+		if loc, ok, _ := s.lookupLocalSnap(relPath); ok && loc.Hash != "" {
 			localHashAlgo = loc.HashAlgo
 			localHash = loc.Hash
 		}
+	} else if loc, ok, _ := s.lookupLocalSnap(relPath); ok && loc.Hash == "" {
+		loc.HashAlgo = localHashAlgo
+		loc.Hash = localHash
+		s.setLocalSnapEntry(loc)
 	}
 
 	remSize := remEntry.Size
@@ -1863,6 +2061,17 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		RemoteETag:      remMeta.ETag,
 		SyncedAt:        time.Now().Unix(),
 	}
+	s.ensureLocalSnapAncestors(relPath)
+	s.setLocalSnapEntry(LocalEntry{
+		RelPath:   relPath,
+		EntryType: EntryFile,
+		Size:      fi.Size(),
+		ModTimeNs: fi.ModTime().UnixNano(),
+		Dev:       dev,
+		Ino:       ino,
+		HashAlgo:  localHashAlgo,
+		Hash:      localHash,
+	})
 	return be, totalWritten, nil
 }
 
@@ -1878,6 +2087,7 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	if err := s.localRoot.Remove(filepath.FromSlash(a.RelPath)); err != nil && !os.IsNotExist(err) {
 		return wrapPermissionHint("delete local", a.RelPath, err)
 	}
+	s.deleteLocalSnapEntry(a.RelPath)
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
 		TaskID:     s.task.ID,
@@ -1930,6 +2140,7 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 		}
 		state.moved = true
 		state.trashRel = trashRel
+		s.deleteLocalSnapEntry(a.RelPath)
 	}
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
@@ -2042,6 +2253,8 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			return fmt.Errorf("conflict rename %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
 		state.renamed = true
+		s.ensureLocalSnapAncestors(a.TargetPath)
+		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.LocalSideEntryType == EntryDir)
 		if a.LocalSideEntryType == EntryDir {
 			if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
 				return err
@@ -2052,7 +2265,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	// Step 2: Upload local conflict copy (when local side is a regular file) and commit its baseline.
 	if a.LocalSideEntryType != EntryDir && !state.copyUploaded {
 		if !state.upload.applied {
-			copyBase, size, err := s.uploadFile(a.TargetPath, a.RelPath)
+			copyBase, size, err := s.uploadFile(a.TargetPath, a.TargetPath)
 			if err != nil {
 				return err
 			}
@@ -2106,6 +2319,14 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			RemoteETag:      rem.ETag,
 			SyncedAt:        time.Now().Unix(),
 		}
+		s.ensureLocalSnapAncestors(a.RelPath)
+		s.setLocalSnapEntry(LocalEntry{
+			RelPath:   a.RelPath,
+			EntryType: EntryDir,
+			ModTimeNs: mtimeNs,
+			Dev:       dev,
+			Ino:       ino,
+		})
 		return s.commitBaseline(&be, "", TransferLogEntry{
 			TaskID:     s.task.ID,
 			RunID:      s.run.ID,

@@ -261,6 +261,14 @@ ALTER TABLE conflicts ADD COLUMN file_versions_json TEXT NOT NULL DEFAULT '{}';
 UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0;
 `,
 	},
+	{
+		version: 7,
+		name:    "persist_task_last_full_scan_at",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN last_full_scan_at INTEGER NOT NULL DEFAULT 0;
+UPDATE sync_tasks SET last_full_scan_at = last_sync_at WHERE last_sync_at > 0 AND last_full_scan_at = 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

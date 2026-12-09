@@ -130,6 +130,8 @@ var (
 	_ engine.StateStore         = (*StoreEngineAdapter)(nil)
 	_ engine.ActionQueueStore   = (*StoreEngineAdapter)(nil)
 	_ engine.LocalTreeLoader    = (*StoreEngineAdapter)(nil)
+	_ engine.TreeDeltaStore     = (*StoreEngineAdapter)(nil)
+	_ engine.FullRescanStore    = (*StoreEngineAdapter)(nil)
 	_ engine.ConflictBatchStore = (*StoreEngineAdapter)(nil)
 	_ engine.BackendOpener      = (*StoreEngineAdapter)(nil)
 )
@@ -244,6 +246,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		Status:              t.Status,
 		CryptEnabled:        cryptEnabled,
 		RemoteCursor:        rt.RemoteCursor,
+		LastFullScanAt:      rt.LastFullScanAt,
 	}, nil
 }
 
@@ -356,6 +359,33 @@ func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string
 	return a.store.ReplaceLocalTree(ctx, taskID, gen, rows)
 }
 
+func (a *StoreEngineAdapter) ApplyLocalTreeDelta(ctx context.Context, taskID string, upserts []engine.LocalEntry, deletes []string) error {
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+	gen, err := a.store.NextLocalScanGen(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	rows := make([]store.TreeLocalRow, 0, len(upserts))
+	for _, e := range upserts {
+		rows = append(rows, store.TreeLocalRow{
+			TaskID:     taskID,
+			RelPath:    e.RelPath,
+			ParentPath: engine.ParentPath(e.RelPath),
+			EntryType:  string(e.EntryType),
+			Size:       e.Size,
+			ModTimeNs:  e.ModTimeNs,
+			Dev:        e.Dev,
+			Ino:        e.Ino,
+			HashAlgo:   e.HashAlgo,
+			Hash:       e.Hash,
+			ScanGen:    gen,
+		})
+	}
+	return a.store.ApplyLocalDelta(ctx, taskID, gen, rows, deletes)
+}
+
 func (a *StoreEngineAdapter) LoadRemoteTree(ctx context.Context, taskID string) (map[string]engine.RemoteEntry, error) {
 	rows, err := a.store.LoadRemoteTree(ctx, taskID)
 	if err != nil {
@@ -401,6 +431,46 @@ func (a *StoreEngineAdapter) ReplaceRemoteTree(ctx context.Context, taskID strin
 		})
 	}
 	return a.store.ReplaceRemoteTree(ctx, taskID, gen, rows)
+}
+
+func (a *StoreEngineAdapter) ApplyRemoteTreeDelta(ctx context.Context, taskID string, upserts []engine.RemoteEntry, deletes []string) error {
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+	gen, err := a.store.NextRemoteScanGen(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	rows := make([]store.TreeRemoteRow, 0, len(upserts))
+	for _, e := range upserts {
+		rows = append(rows, store.TreeRemoteRow{
+			TaskID:         taskID,
+			RelPath:        e.RelPath,
+			ParentPath:     engine.ParentPath(e.RelPath),
+			EntryType:      string(e.EntryType),
+			RemoteID:       e.RemoteID,
+			RemoteParentID: e.RemoteParentID,
+			Size:           e.Size,
+			ModTimeNs:      e.ModTimeNs,
+			HashAlgo:       e.HashAlgo,
+			Hash:           e.Hash,
+			ETag:           e.ETag,
+			ScanGen:        gen,
+		})
+	}
+	return a.store.ApplyRemoteDelta(ctx, taskID, gen, rows, deletes)
+}
+
+func (a *StoreEngineAdapter) GlobalFullRescanInterval(ctx context.Context) time.Duration {
+	settings, err := a.store.GetSettings(ctx)
+	if err != nil {
+		return config.DefaultAppSettings().EffectiveFullRescanInterval()
+	}
+	return settings.EffectiveFullRescanInterval()
+}
+
+func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {
+	return a.store.UpdateTaskLastFullScanAt(ctx, taskID, ts)
 }
 
 func (a *StoreEngineAdapter) CreateRun(ctx context.Context, run engine.RunRecord) error {

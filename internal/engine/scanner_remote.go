@@ -198,10 +198,7 @@ func scanRemotePartialDirs(
 	dirtyDirs []string,
 	maxFileSizeBytes int64,
 ) (map[string]RemoteEntry, error) {
-	out := make(map[string]RemoteEntry, len(existing))
-	for k, v := range existing {
-		out[k] = v
-	}
+	out := applyRemoteSizeLimit(existing, maxFileSizeBytes)
 
 	checked := make(map[string]bool, len(dirtyDirs))
 	for _, rawDir := range dirtyDirs {
@@ -733,4 +730,15 @@ func normalizeHashAlgo(algo provider.HashAlgo) string {
 		return ""
 	}
 	return strings.ToLower(string(algo))
+}
+
+func applyRemoteSizeLimit(entries map[string]RemoteEntry, maxFileSizeBytes int64) map[string]RemoteEntry {
+	out := make(map[string]RemoteEntry, len(entries))
+	for k, v := range entries {
+		if v.EntryType != EntryDir && maxFileSizeBytes > 0 && v.Size > maxFileSizeBytes {
+			v.Skipped = true
+		}
+		out[k] = v
+	}
+	return out
 }

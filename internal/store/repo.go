@@ -311,6 +311,11 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return settings, fmt.Errorf("decode settings: %w", err)
 	}
+	if settings.FullRescanIntervalDays < 1 {
+		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays
+	} else if settings.FullRescanIntervalDays > 365 {
+		settings.FullRescanIntervalDays = 365
+	}
 	return settings, nil
 }
 

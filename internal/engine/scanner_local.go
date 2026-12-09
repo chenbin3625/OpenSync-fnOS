@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -207,7 +208,28 @@ func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreM
 	entries := make(map[string]LocalEntry)
 	var report LocalScanReport
 
-	walkErr := fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
+	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, maxFileSizeBytes); err != nil {
+		return nil, report, err
+	}
+	if err := verifyOpenedLocalRoot(root); err != nil {
+		return nil, report, err
+	}
+	return entries, report, nil
+}
+
+func walkLocalSubtree(
+	ctx context.Context,
+	root *os.Root,
+	startRel string,
+	ignore *IgnoreMatcher,
+	baseline map[string]BaselineEntry,
+	cached map[string]LocalEntry,
+	entries map[string]LocalEntry,
+	report *LocalScanReport,
+	preferredHash provider.HashAlgo,
+	maxFileSizeBytes int64,
+) error {
+	return fs.WalkDir(root.FS(), startRel, func(relPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -294,63 +316,305 @@ func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreM
 			return err
 		}
 
-		dev, ino := extractDevIno(info)
-		entry := LocalEntry{
-			RelPath:   relPath,
-			ModTimeNs: info.ModTime().UnixNano(),
-			Dev:       dev,
-			Ino:       ino,
+		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, cached, report, preferredHash, maxFileSizeBytes)
+		if buildErr != nil {
+			return buildErr
 		}
-		if isDir {
-			entry.EntryType = EntryDir
-		} else {
-			entry.EntryType = EntryFile
-			entry.Size = info.Size()
-			if maxFileSizeBytes > 0 && entry.Size > maxFileSizeBytes {
-				entry.Skipped = true
-				entries[relPath] = entry
-				return nil
-			}
+		if !skip {
+			entries[relPath] = entry
+		}
+		return nil
+	})
+}
 
-			// Level 1 Lazy Hashing: only compute hash if file is in baseline with
-			// matching size but drifted mtime.
-			if baseline != nil {
-				if baseEntry, ok := baseline[relPath]; ok && baseEntry.EntryType == EntryFile && baseEntry.Size == entry.Size {
-					if entry.ModTimeNs != baseEntry.LocalModTimeNs || (baseEntry.LocalIno != 0 && ino != 0 && (dev != baseEntry.LocalDev || ino != baseEntry.LocalIno)) {
-						algo := selectLocalHashAlgo(preferredHash, baseEntry.LocalHashAlgo)
-						if algo != provider.HashNone {
-							sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(relPath), algo, entry.Size, entry.ModTimeNs)
-							if hashErr != nil {
-								if os.IsNotExist(hashErr) {
-									return nil
-								}
-								if isPermissionError(hashErr) {
-									report.recordPermissionDenied(relPath)
-									preserveSkippedBaselineEntries(entries, baseline, relPath, false)
-									return nil
-								}
-								return hashErr
-							}
-							if matches {
-								entry.HashAlgo = string(algo)
-								entry.Hash = sum
-							}
+func buildLocalEntryFromInfo(
+	ctx context.Context,
+	root *os.Root,
+	relPath string,
+	info os.FileInfo,
+	baseline map[string]BaselineEntry,
+	cached map[string]LocalEntry,
+	report *LocalScanReport,
+	preferredHash provider.HashAlgo,
+	maxFileSizeBytes int64,
+) (LocalEntry, bool /* skip */, error) {
+	isDir := info.IsDir()
+	dev, ino := extractDevIno(info)
+	entry := LocalEntry{
+		RelPath:   relPath,
+		ModTimeNs: info.ModTime().UnixNano(),
+		Dev:       dev,
+		Ino:       ino,
+	}
+	if isDir {
+		entry.EntryType = EntryDir
+		return entry, false, nil
+	}
+
+	entry.EntryType = EntryFile
+	entry.Size = info.Size()
+	if maxFileSizeBytes > 0 && entry.Size > maxFileSizeBytes {
+		entry.Skipped = true
+		return entry, false, nil
+	}
+
+	// Reuse cached hash from persisted tree_local when file identity and metadata are unchanged.
+	if cached != nil {
+		if prev, ok := cached[relPath]; ok &&
+			prev.EntryType == EntryFile &&
+			prev.Size == entry.Size &&
+			prev.ModTimeNs == entry.ModTimeNs &&
+			prev.Dev == entry.Dev &&
+			prev.Ino == entry.Ino &&
+			prev.Hash != "" {
+			entry.HashAlgo = prev.HashAlgo
+			entry.Hash = prev.Hash
+		}
+	}
+
+	// Level 1 Lazy Hashing: only compute hash if file is in baseline with
+	// matching size but drifted mtime or inode.
+	if baseline != nil {
+		if baseEntry, ok := baseline[relPath]; ok && baseEntry.EntryType == EntryFile && baseEntry.Size == entry.Size {
+			if entry.ModTimeNs != baseEntry.LocalModTimeNs || (baseEntry.LocalIno != 0 && ino != 0 && (dev != baseEntry.LocalDev || ino != baseEntry.LocalIno)) {
+				algo := selectLocalHashAlgo(preferredHash, baseEntry.LocalHashAlgo)
+				if algo != provider.HashNone && (entry.Hash == "" || !strings.EqualFold(entry.HashAlgo, string(algo))) {
+					sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(relPath), algo, entry.Size, entry.ModTimeNs)
+					if hashErr != nil {
+						if os.IsNotExist(hashErr) {
+							return LocalEntry{}, true, nil
 						}
+						if isPermissionError(hashErr) {
+							report.recordPermissionDenied(relPath)
+							preserveSkippedBaselineEntries(map[string]LocalEntry{}, baseline, relPath, false)
+							if base, hasBase := baseline[relPath]; hasBase {
+								return LocalEntry{
+									RelPath:   relPath,
+									EntryType: base.EntryType,
+									Size:      base.Size,
+									ModTimeNs: base.LocalModTimeNs,
+									Dev:       base.LocalDev,
+									Ino:       base.LocalIno,
+									HashAlgo:  base.LocalHashAlgo,
+									Hash:      base.LocalHash,
+									Skipped:   true,
+								}, false, nil
+							}
+							return LocalEntry{RelPath: relPath, EntryType: EntryFile, Skipped: true}, false, nil
+						}
+						return LocalEntry{}, true, hashErr
+					}
+					if matches {
+						entry.HashAlgo = string(algo)
+						entry.Hash = sum
 					}
 				}
 			}
 		}
+	}
+	return entry, false, nil
+}
 
-		entries[relPath] = entry
-		return nil
-	})
-	if walkErr != nil {
-		return nil, report, walkErr
+// applyLocalSizeLimit normalizes Skipped flags on cached LocalEntry maps loaded
+// from SQLite (which does not persist the transient Skipped flag).
+func applyLocalSizeLimit(entries map[string]LocalEntry, maxFileSizeBytes int64) map[string]LocalEntry {
+	out := maps.Clone(entries)
+	if out == nil {
+		return make(map[string]LocalEntry)
 	}
+	if maxFileSizeBytes <= 0 {
+		return out
+	}
+	for p, e := range out {
+		if e.EntryType == EntryFile && e.Size > maxFileSizeBytes {
+			e.Skipped = true
+			out[p] = e
+		}
+	}
+	return out
+}
+
+func pruneLocalEntrySubtree(entries map[string]LocalEntry, relPath string) {
+	delete(entries, relPath)
+	prefix := relPath + "/"
+	for k := range entries {
+		if strings.HasPrefix(k, prefix) {
+			delete(entries, k)
+		}
+	}
+}
+
+func hasReservedAncestor(relPath string) bool {
+	if isReservedLocalName(path.Base(relPath)) {
+		return true
+	}
+	for _, anc := range AncestorDirs(relPath) {
+		if isReservedLocalName(path.Base(anc)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasIgnoredAncestor(relPath string, ignore *IgnoreMatcher) bool {
+	if ignore == nil {
+		return false
+	}
+	for _, anc := range AncestorDirs(relPath) {
+		if ignore.Match(anc, true) {
+			return true
+		}
+	}
+	return false
+}
+
+// scanLocalPartialPaths incrementally refreshes only the specified dirty relative
+// paths (and subtrees for dirty directories) inside existing, avoiding a full
+// local fs.WalkDir on watch/delta runs when inotify coverage is complete.
+// Returns needFull=true if any dirty path targets the sync root itself.
+func scanLocalPartialPaths(
+	ctx context.Context,
+	root *os.Root,
+	ignore *IgnoreMatcher,
+	baseline map[string]BaselineEntry,
+	existing map[string]LocalEntry,
+	dirtyPaths []string,
+	preferredHash provider.HashAlgo,
+	maxFileSizeBytes int64,
+) (map[string]LocalEntry, LocalScanReport, bool /* needFull */, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, LocalScanReport{}, false, err
+	}
+
+	unique := make([]string, 0, len(dirtyPaths))
+	seen := make(map[string]bool, len(dirtyPaths))
+	for _, raw := range dirtyPaths {
+		rel := NormalizeRelPath(raw)
+		if rel == "" {
+			return nil, LocalScanReport{}, true, nil
+		}
+		if !seen[rel] {
+			seen[rel] = true
+			unique = append(unique, rel)
+		}
+	}
+	sort.Strings(unique)
+
+	out := applyLocalSizeLimit(existing, maxFileSizeBytes)
+	var report LocalScanReport
+	walkedDirs := make(map[string]bool)
+
+	isCoveredByWalkedDir := func(rel string) bool {
+		for _, anc := range AncestorDirs(rel) {
+			if walkedDirs[anc] {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, relPath := range unique {
+		if err := ctx.Err(); err != nil {
+			return nil, report, false, err
+		}
+		if isCoveredByWalkedDir(relPath) {
+			continue
+		}
+
+		base := path.Base(relPath)
+		name := filepath.FromSlash(relPath)
+		info, statErr := root.Lstat(name)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				pruneLocalEntrySubtree(out, relPath)
+				continue
+			}
+			if isPermissionError(statErr) {
+				prev, hasPrev := out[relPath]
+				baseEntry, hasBase := baseline[relPath]
+				isDir := (hasPrev && prev.EntryType == EntryDir) || (hasBase && baseEntry.EntryType == EntryDir)
+				if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.Match(relPath, isDir)) {
+					pruneLocalEntrySubtree(out, relPath)
+					continue
+				}
+				report.recordPermissionDenied(relPath)
+				preserveSkippedBaselineEntries(out, baseline, relPath, isDir)
+				continue
+			}
+			return nil, report, false, statErr
+		}
+
+		if strings.HasPrefix(base, swapTempPrefix) {
+			return nil, report, false, fmt.Errorf("unresolved local swap at %q; recover it before syncing", relPath)
+		}
+		isDir := info.IsDir()
+		if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.Match(relPath, isDir)) {
+			pruneLocalEntrySubtree(out, relPath)
+			continue
+		}
+		if !provider.ValidRelativePath(relPath) {
+			return nil, report, false, fmt.Errorf("local path %q cannot be represented without changing its name", relPath)
+		}
+
+		modeType := info.Mode().Type()
+		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
+			pruneLocalEntrySubtree(out, relPath)
+			if baseEntry, ok := baseline[relPath]; ok {
+				out[relPath] = LocalEntry{
+					RelPath: relPath, EntryType: baseEntry.EntryType, Size: baseEntry.Size,
+					ModTimeNs: baseEntry.LocalModTimeNs, Dev: baseEntry.LocalDev, Ino: baseEntry.LocalIno,
+					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
+					Skipped: true,
+				}
+			}
+			continue
+		}
+
+		// Ensure ancestor directory records exist in out for newly created nested paths.
+		for _, anc := range AncestorDirs(relPath) {
+			if _, ok := out[anc]; ok {
+				continue
+			}
+			if ancInfo, aerr := root.Lstat(filepath.FromSlash(anc)); aerr == nil && ancInfo.IsDir() {
+				dev, ino := extractDevIno(ancInfo)
+				out[anc] = LocalEntry{
+					RelPath:   anc,
+					EntryType: EntryDir,
+					ModTimeNs: ancInfo.ModTime().UnixNano(),
+					Dev:       dev,
+					Ino:       ino,
+				}
+			}
+		}
+
+		if isDir {
+			walkedDirs[relPath] = true
+			pruneLocalEntrySubtree(out, relPath)
+			if err := walkLocalSubtree(ctx, root, relPath, ignore, baseline, existing, out, &report, preferredHash, maxFileSizeBytes); err != nil {
+				return nil, report, false, err
+			}
+			continue
+		}
+
+		// Regular file: clear any stale descendants if a dir was replaced by a file.
+		if prev, ok := out[relPath]; ok && prev.EntryType == EntryDir {
+			pruneLocalEntrySubtree(out, relPath)
+		}
+		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, existing, &report, preferredHash, maxFileSizeBytes)
+		if buildErr != nil {
+			return nil, report, false, buildErr
+		}
+		if skip {
+			delete(out, relPath)
+		} else {
+			out[relPath] = entry
+		}
+	}
+
 	if err := verifyOpenedLocalRoot(root); err != nil {
-		return nil, report, err
+		return nil, report, false, err
 	}
-	return entries, report, nil
+	return out, report, false, nil
 }
 
 func verifyOpenedLocalRoot(root *os.Root) error {
