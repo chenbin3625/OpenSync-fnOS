@@ -70,6 +70,7 @@ import {
   FILE_TYPE_GROUPS,
   PROVIDER_CATEGORIES,
   SYNOLOGY_MODE_LABELS,
+  PERSONAL_VAULT_FOLDERS,
   composeIgnoreRules,
   findLocalPathConflict,
   formatLocalPathConflictMessage,
@@ -86,6 +87,7 @@ import {
   type SyncModeKey,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
 import ProviderIcon from '../ProviderIcon';
@@ -4088,6 +4090,7 @@ export default function CreateConnectionWizard({
   const [localPath, setLocalPath] = useState('');
   const localPathEditedRef = useRef(false);
   const [remotePath, setRemotePath] = useState('/');
+  const [excludePersonalVault, setExcludePersonalVault] = useState(true);
   const [syncMode, setSyncMode] = useState<SyncModeKey>('upload_only');
   const [deletePolicy, setDeletePolicy] = useState('propagate');
   const [conflictPolicy, setConflictPolicy] = useState('local_wins');
@@ -4210,6 +4213,7 @@ export default function CreateConnectionWizard({
     setExcludedTypes(['temp', 'code']);
     setCustomExtensions([]);
     setRawIgnoreText('');
+    setExcludePersonalVault(true);
     setMassDeleteThresholdPct(50);
     setPollingIntervalSec(120);
     setBwUpKbps(0);
@@ -4237,17 +4241,22 @@ export default function CreateConnectionWizard({
     return '';
   }, [proxyMode, customProxyUrl]);
 
+  const vaultFilter = usePersonalVaultFilter(
+    visible && step >= 2 && !cryptEnabled ? draftRemote : null, remotePath,
+  );
+  const skipVault = vaultFilter.available && excludePersonalVault;
+
   const composedIgnoreRules = useMemo(() => {
     const rawLines = rawIgnoreText
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
     return composeIgnoreRules({
-      excludedFolders: [],
+      excludedFolders: skipVault ? PERSONAL_VAULT_FOLDERS : [],
       excludedTypes,
       customIgnores: [...customExtensions, ...rawLines],
     });
-  }, [excludedTypes, customExtensions, rawIgnoreText]);
+  }, [excludedTypes, customExtensions, rawIgnoreText, skipVault]);
 
   const handleSelectDriver = (nextDrv: DriverKey) => {
     setDriverSelected(true);
@@ -4532,7 +4541,7 @@ export default function CreateConnectionWizard({
                 <Button
                   theme="solid"
                   type="primary"
-                  loading={stepSubmitting}
+                  loading={stepSubmitting || (step === 2 && vaultFilter.loading)}
                   disabled={step === 0 && !driverSelected}
                   onClick={() => void handleNext()}
                 >
@@ -4761,6 +4770,16 @@ export default function CreateConnectionWizard({
                   closeIcon={null}
                   description={formatLocalPathConflictMessage(localPathConflict, localPath)}
                 />
+              )}
+
+              {vaultFilter.unknown && <Text type="tertiary">未能识别 OneDrive 类型，可在文件过滤中手动排除个人保管库。</Text>}
+              {vaultFilter.available && (
+                <Checkbox
+                  checked={excludePersonalVault}
+                  onChange={(e) => setExcludePersonalVault(Boolean(e.target.checked))}
+                >
+                  跳过个人保管库（按根目录名称匹配：{PERSONAL_VAULT_FOLDERS.join('、')}）
+                </Checkbox>
               )}
 
               {/* Sync Direction */}

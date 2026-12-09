@@ -160,6 +160,21 @@ export function formatSpeedLimitHint(kbps: number): string {
   return kbps >= 1024 ? `约 ${(kbps / 1024).toFixed(2)} MB/s` : `${kbps} KB/s`;
 }
 
+// Graph exposes the vault under a localized name. These are directory-name
+// filters, so show the exact names to the user and allow opting out.
+export const PERSONAL_VAULT_FOLDERS = ['个人保管库', 'Personal Vault'];
+
+export function personalVaultFilterScope(
+  remote: RemoteItem | null | undefined,
+  remotePath: string,
+): 'available' | 'discover' | 'off' {
+  if (remote?.driver !== 'onedrive' || remote.crypt_enabled || remote.config?.root_folder_id ||
+      !/^\/+$/u.test(remotePath.trim())) return 'off';
+  const type = remote.config?.drive_type;
+  if (!type) return 'discover';
+  return type === 'personal' ? 'available' : 'off';
+}
+
 export interface DecomposedIgnoreRules {
   excludedFolders: string[];
   excludedTypes: string[];
