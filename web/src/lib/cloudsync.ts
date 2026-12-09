@@ -12,6 +12,7 @@ export const DRIVER_ORDER: DriverKey[] = [
   'pan115',
   'aliyundrive',
   'baidupan',
+  'ctfile',
   'webdav',
   's3',
   'sftp',
@@ -29,6 +30,7 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   pan115: 'cloud',
   aliyundrive: 'cloud',
   baidupan: 'cloud',
+  ctfile: 'cloud',
   webdav: 'protocol',
   s3: 'protocol',
   sftp: 'protocol',
@@ -283,6 +285,8 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       return cfg.root_path && cfg.root_path !== '/'
         ? `百度网盘 (${cfg.root_path})`
         : '百度网盘 (开放平台)';
+    case 'ctfile':
+      return cfg.cloud_type === 'private' ? '城通网盘 (私有空间)' : '城通网盘 (公共空间)';
     case 'sftp': {
       const host = (cfg.host || '').trim();
       const port = (cfg.port || '22').trim();

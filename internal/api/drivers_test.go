@@ -63,7 +63,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	_, st, cipher, handler := newDriversTestServer(t)
 	ctx := context.Background()
 
-	// 1. /api/v1/system/info advertises all 9 drivers.
+	// 1. /api/v1/system/info advertises the supported drivers.
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/info", nil))
 	if rec.Code != http.StatusOK {
@@ -79,7 +79,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	}
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
-		"cloud189": true, "cloud139": true, "pan115": true, "aliyundrive": true, "baidupan": true,
+		"cloud189": true, "cloud139": true, "pan115": true, "aliyundrive": true, "baidupan": true, "ctfile": true,
 		"onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {

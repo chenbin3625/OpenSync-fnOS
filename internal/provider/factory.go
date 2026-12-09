@@ -290,6 +290,15 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if spec.Driver == DriverBaiduPan && !spec.CryptEnabled {
 		return f.openDirectBaiduPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
+	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
+		backend, err := openCtFile(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
+		if err != nil || remoteRoot == "" {
+			return backend, err
+		}
+		return &rootScopedCtFileBackend{
+			rootScopedBackend: &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer},
+		}, nil
+	}
 
 	// Direct S3 (no crypt): use the pure-Go S3 client directly without rclone overhead.
 	if spec.Driver == DriverS3 && !spec.CryptEnabled {
@@ -1316,7 +1325,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

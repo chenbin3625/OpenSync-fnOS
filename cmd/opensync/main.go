@@ -21,6 +21,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
@@ -122,6 +123,7 @@ func main() {
 	provider.RegisterPan115Opener(api.NewPan115Opener())
 	provider.RegisterAliyunDriveOpener(api.NewAliyunDriveOpener())
 	provider.RegisterBaiduPanOpener(api.NewBaiduPanOpener())
+	provider.RegisterCtFileOpener(ctfile.Open)
 	provider.RegisterS3Opener(api.NewS3Opener())
 
 	// Initialize selective rclone + Quark provider factory backed by SQLite storage.
