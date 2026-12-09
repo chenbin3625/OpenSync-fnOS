@@ -344,6 +344,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -374,6 +375,15 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			if _, ok := existing.Config[key]; ok {
 				delete(existing.Config, key)
 				credentialsChanged = true
+			}
+		}
+		if existing.Driver == string(provider.DriverWopan) {
+			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
+			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
+				clearCredential("access_token")
+			}
+			if (refreshChanged || existing.Config["access_token"] != oldAccessToken) && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
+				clearCredential("token_expires_at")
 			}
 		}
 		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
@@ -576,6 +586,9 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 	defer func() {
 		latencyMs = time.Since(start).Milliseconds()
 	}()
+	if !persistCredentialRefresh && rem.Driver == string(provider.DriverWopan) {
+		ctx = provider.WithoutWopanRefresh(ctx)
+	}
 
 	var updateCredentials func(map[string]string) error
 	if persistCredentialRefresh {

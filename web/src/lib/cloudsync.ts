@@ -9,6 +9,7 @@ export const DRIVER_ORDER: DriverKey[] = [
   'pan123',
   'cloud189',
   'cloud139',
+  'wopan',
   'pan115',
   'aliyundrive',
   'baidupan',
@@ -26,6 +27,7 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   pan123: 'cloud',
   cloud189: 'cloud',
   cloud139: 'cloud',
+  wopan: 'cloud',
   pan115: 'cloud',
   aliyundrive: 'cloud',
   baidupan: 'cloud',
@@ -265,6 +267,11 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
     case 'cloud139': {
       const root = cfg.root_folder_id && cfg.root_folder_id !== '/' ? ` · 目录 ${cfg.root_folder_id}` : '';
       return `新个人云${root}`;
+    }
+    case 'wopan': {
+      const space = cfg.family_id ? `家庭空间 ${cfg.family_id}` : '个人空间';
+      const root = cfg.root_folder_id && cfg.root_folder_id !== '0' ? ` · 目录 ${cfg.root_folder_id}` : '';
+      return `${space}${root}`;
     }
     case 'pan115':
       return cfg.root_folder_id && cfg.root_folder_id !== '0'

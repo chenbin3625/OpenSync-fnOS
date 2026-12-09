@@ -23,6 +23,7 @@ const (
 	DriverPan123      DriverType = "pan123"
 	DriverCloud189    DriverType = "cloud189"
 	DriverCloud139    DriverType = "cloud139"
+	DriverWopan       DriverType = "wopan"
 	DriverPan115      DriverType = "pan115"
 	DriverAliyunDrive DriverType = "aliyundrive"
 	DriverBaiduPan    DriverType = "baidupan"
@@ -37,7 +38,7 @@ const (
 func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
-		DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
+		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
 		DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
@@ -209,6 +210,14 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  2,
 			DefaultQPS:          1.5,
+		}
+	case DriverWopan:
+		return Capabilities{
+			HasFileID:          true,
+			SupportsServerMove: true,
+			PreferredHash:      HashNone,
+			DefaultConcurrency: 2,
+			DefaultQPS:         3.0,
 		}
 	case DriverAliyunDrive:
 		return Capabilities{

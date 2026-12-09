@@ -1136,7 +1136,7 @@ export default function App() {
             >
               <ProviderPickerWall
                 title="选择云提供商以创建第一个同步连接"
-                subtitle="支持 13 种主流云盘与通用协议。点选任意提供商即可启动 4 步向导，完成账号认证、目录映射与加密配置。"
+                subtitle="选择提供商后，可在向导中填写账号凭据、选择同步目录和配置加密。"
                 onSelectDriver={(driver) => openWizard(driver)}
               />
             </Card>

@@ -192,6 +192,7 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
     drv === 'pan123' ||
     drv === 'cloud189' ||
     drv === 'cloud139' ||
+    drv === 'wopan' ||
     drv === 'pan115' ||
     drv === 'aliyundrive' ||
     drv === 'baidupan' ||
@@ -207,7 +208,7 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
 export function getDefaultQpsForDriver(drv: DriverKey): number {
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
   return 0;
 }
 
@@ -510,6 +511,14 @@ export interface DriverAuthState extends Cloud139AuthState {
   c189RootFolderId: string;
   c189RapidUpload: boolean;
   c189UploadConcurrency: number;
+  // WoPan (联通云盘)
+  wopanRefreshToken: string;
+  wopanHasRefreshToken: boolean;
+  wopanAccessToken: string;
+  wopanHasAccessToken: boolean;
+  wopanRootFolderId: string;
+  wopanFamilyId: string;
+  wopanUserAgent: string;
   // Pan115 (115 开放平台)
   p115Tab: 'qr' | 'token';
   p115ClientId: string;
@@ -667,6 +676,14 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     c139ClientType: 'pc',
     c139RemoveWay: 'trash',
     c139UploadConcurrency: 2,
+
+    wopanRefreshToken: '',
+    wopanHasRefreshToken: false,
+    wopanAccessToken: '',
+    wopanHasAccessToken: false,
+    wopanRootFolderId: '',
+    wopanFamilyId: '',
+    wopanUserAgent: '',
 
     p115Tab: 'qr',
     p115ClientId: '',
@@ -836,6 +853,14 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     c139ClientType: cfg.client_type === 'web' ? 'web' : 'pc',
     c139RemoveWay: cfg.remove_way === 'delete' ? 'delete' : 'trash',
     c139UploadConcurrency: Math.min(6, Math.max(1, Number(cfg.upload_concurrency) || 2)),
+
+    wopanRefreshToken: '',
+    wopanHasRefreshToken: Boolean(cfg.refresh_token),
+    wopanAccessToken: '',
+    wopanHasAccessToken: Boolean(cfg.access_token),
+    wopanRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
+    wopanFamilyId: cfg.family_id || '',
+    wopanUserAgent: cfg.user_agent || '',
 
     p115Tab: cfg.client_id ? 'qr' : 'token',
     p115ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
@@ -1067,6 +1092,20 @@ export function validateAndBuildDriverConfig(params: {
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
   } else if (driver === 'cloud139') {
     return buildCloud139Config(state, mode, existingConfig?.root_folder_id);
+  } else if (driver === 'wopan') {
+    const refreshToken = state.wopanRefreshToken.trim();
+    const accessToken = state.wopanAccessToken.trim();
+    if (accessToken && new TextEncoder().encode(accessToken).length < 16) {
+      return { error: '沃盘 Access Token 至少需要 16 字节' };
+    }
+    if (!refreshToken && !accessToken && !state.wopanHasRefreshToken && !state.wopanHasAccessToken) {
+      return { error: '请填写沃盘 Refresh Token 或 Access Token' };
+    }
+    if (refreshToken) config.refresh_token = refreshToken;
+    if (accessToken) config.access_token = accessToken;
+    config.root_folder_id = state.wopanRootFolderId.trim() || '0';
+    config.family_id = state.wopanFamilyId.trim();
+    config.user_agent = state.wopanUserAgent.trim();
   } else if (driver === 'pan115') {
     if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
       return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
@@ -2675,6 +2714,69 @@ export function DriverAuthPanel({
         isEdit={isEdit}
         active={active}
       />
+    );
+  }
+
+  if (driver === 'wopan') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="wopan-refresh-token" style={LABEL_STYLE}>Refresh Token</label>
+          <Input
+            id="wopan-refresh-token"
+            mode="password"
+            value={state.wopanRefreshToken}
+            onChange={(wopanRefreshToken) => onChange({ wopanRefreshToken })}
+            placeholder={state.wopanHasRefreshToken ? '已保存，留空保留' : '粘贴沃盘网页的 Refresh Token'}
+          />
+          <Text size="small" type="tertiary">
+            登录 pan.wo.cn 后，在浏览器开发者工具的网络响应中查找 refresh_token。
+          </Text>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="wopan-access-token" style={LABEL_STYLE}>Access Token（可选）</label>
+          <Input
+            id="wopan-access-token"
+            mode="password"
+            value={state.wopanAccessToken}
+            onChange={(wopanAccessToken) => onChange({ wopanAccessToken })}
+            placeholder={state.wopanHasAccessToken ? '已保存，留空保留' : '仅使用此令牌时需要在到期后更新'}
+          />
+        </div>
+        <Collapse>
+          <Collapse.Panel header="高级配置" itemKey="wopan-advanced">
+            <div className="cs-grid-2">
+              <div style={FIELD_STYLE}>
+                <label htmlFor="wopan-root-id" style={LABEL_STYLE}>根目录 ID</label>
+                <Input
+                  id="wopan-root-id"
+                  value={state.wopanRootFolderId}
+                  placeholder="默认 0"
+                  onChange={(wopanRootFolderId) => onChange({ wopanRootFolderId })}
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <label htmlFor="wopan-family-id" style={LABEL_STYLE}>家庭空间 ID</label>
+                <Input
+                  id="wopan-family-id"
+                  value={state.wopanFamilyId}
+                  placeholder="留空使用个人空间"
+                  onChange={(wopanFamilyId) => onChange({ wopanFamilyId })}
+                />
+              </div>
+            </div>
+            <div style={FIELD_STYLE}>
+              <label htmlFor="wopan-user-agent" style={LABEL_STYLE}>User-Agent</label>
+              <Input
+                id="wopan-user-agent"
+                value={state.wopanUserAgent}
+                placeholder="默认使用浏览器 User-Agent"
+                onChange={(wopanUserAgent) => onChange({ wopanUserAgent })}
+              />
+            </div>
+          </Collapse.Panel>
+        </Collapse>
+      </div>
     );
   }
 
@@ -4367,6 +4469,17 @@ export default function CreateConnectionWizard({
           });
           draftRemoteRef.current = created;
           setDraftRemote(created);
+        }
+        if (driver === 'wopan') {
+          // Browsing the draft may rotate its credentials before the user returns to this step.
+          const config = draftRemoteRef.current?.config;
+          setAuthState((prev) => ({
+            ...prev,
+            wopanRefreshToken: '',
+            wopanAccessToken: '',
+            wopanHasRefreshToken: Boolean(config?.refresh_token),
+            wopanHasAccessToken: Boolean(config?.access_token),
+          }));
         }
         setConnName(trimmedConnName);
         setStep(2);

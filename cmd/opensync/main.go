@@ -119,6 +119,7 @@ func main() {
 	provider.RegisterPan123Opener(api.NewPan123Opener())
 	provider.RegisterCloud189Opener(api.NewCloud189Opener())
 	provider.RegisterCloud139Opener(api.NewCloud139Opener())
+	provider.RegisterWopanOpener(api.NewWopanOpener())
 	provider.RegisterPan115Opener(api.NewPan115Opener())
 	provider.RegisterAliyunDriveOpener(api.NewAliyunDriveOpener())
 	provider.RegisterBaiduPanOpener(api.NewBaiduPanOpener())

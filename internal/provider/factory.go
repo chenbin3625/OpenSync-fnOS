@@ -46,6 +46,7 @@ type Factory struct {
 	pan123Opener      Pan123Opener
 	cloud189Opener    Cloud189Opener
 	cloud139Opener    Cloud139Opener
+	wopanOpener       WopanOpener
 	pan115Opener      Pan115Opener
 	aliyundriveOpener AliyunDriveOpener
 	baidupanOpener    BaiduPanOpener
@@ -53,6 +54,9 @@ type Factory struct {
 
 	pacerMu sync.Mutex
 	pacers  map[string]*AdaptivePacer
+
+	wopanMu       sync.Mutex
+	wopanSessions map[string]wopanRemoteSession
 }
 
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
@@ -134,7 +138,7 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "refresh_token", "device_id", "user_finger", "session_key", "session_secret"}
 	case DriverCloud139:
 		keys = []string{"authorization", "token_expires_at"}
-	case DriverPan115:
+	case DriverPan115, DriverWopan:
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverAliyunDrive:
 		keys = []string{"access_token", "refresh_token", "token_expires_at", "drive_id"}
@@ -198,6 +202,10 @@ func (f *Factory) SetCloud189Opener(opener Cloud189Opener) {
 // SetCloud139Opener overrides the China Mobile Cloud Drive (139) backend opener for this Factory instance.
 func (f *Factory) SetCloud139Opener(opener Cloud139Opener) {
 	f.cloud139Opener = opener
+}
+
+func (f *Factory) SetWopanOpener(opener WopanOpener) {
+	f.wopanOpener = opener
 }
 
 // SetPan115Opener overrides the 115 Open backend opener for this Factory instance.
@@ -275,6 +283,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if spec.Driver == DriverCloud139 && !spec.CryptEnabled {
 		return f.openDirectCloud139(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
+	if spec.Driver == DriverWopan && !spec.CryptEnabled {
+		return f.openDirectWopan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
 
 	// Direct 115 Open (no crypt).
 	if spec.Driver == DriverPan115 && !spec.CryptEnabled {
@@ -320,6 +331,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.cloud189 = f.cloud189Opener
 	case DriverCloud139:
 		openers.cloud139 = f.cloud139Opener
+	case DriverWopan:
+		openers.wopan = f.wopanOpener
+		openers.wopanSession = f.wopanSession(spec)
 	case DriverPan115:
 		openers.pan115 = f.pan115Opener
 	case DriverAliyunDrive:
@@ -1267,7 +1281,7 @@ func (f *Factory) ensureOneDriveDriveMeta(
 func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSkipVerify bool) (map[string]string, error) {
 	vals := make(map[string]string, len(spec.Config)+4)
 	for k, v := range spec.Config {
-		if k == "insecure_skip_verify" || k == "graph_base_url" || k == "api_base_url" {
+		if k == "insecure_skip_verify" || k == "graph_base_url" || (k == "api_base_url" && spec.Driver != DriverWopan) {
 			continue
 		}
 		vals[k] = v
@@ -1316,7 +1330,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

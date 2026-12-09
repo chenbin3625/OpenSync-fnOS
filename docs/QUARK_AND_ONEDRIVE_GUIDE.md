@@ -1,6 +1,6 @@
-# 多云盘与存储后端接入指南（WebDAV / OneDrive / 夸克 / UC / 123 / 天翼 / 移动云盘 / 115 / 阿里云盘 / 百度网盘 / SFTP / SMB / S3）
+# 多云盘与存储后端接入指南
 
-本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**移动云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储** 13 种存储驱动的详细接入步骤、参数调优建议与专有特性说明。（Google Drive 请参阅 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。）
+本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**移动云盘**、**联通云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储**的接入步骤、参数和专有特性。Google Drive 的配置见 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。
 
 ---
 
@@ -405,3 +405,20 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 5. 点击 **「校验 Token 并查看容量」**，成功后会自动回填昵称、会员等级与根路径。
 
 > 百度网盘 OpenAPI 不支持 0 字节文件，遇到空文件时 OpenSync 会返回明确错误而不是创建假记录；请在上传前排除空文件，或改用其他云盘保存。
+
+---
+
+## 十四、联通云盘（沃盘）配置指南
+
+1. 登录沃盘网页版，在浏览器开发者工具的「网络」中查找登录响应里的 `refresh_token`。也可登录沃盘 H5，在「应用 → 会话存储空间」中获取令牌。[沃盘网页版](https://pan.wo.cn/) · [沃盘 H5](https://panservice.mail.wo.cn/h5/wocloud_ai/login) · [OpenList 取令牌图解](https://doc.oplist.org/guide/drivers/wopan)
+2. 在 OpenSync 的添加连接向导中选择 **联通云盘（沃盘）**，填写 **Refresh Token**。可同时填写 **Access Token**，也可单独使用至少 16 字节的 Access Token。仅填写 Access Token 时，到期后需手动更新。
+3. 根目录 ID 默认 `0`。家庭空间需填写 **家庭空间 ID**，可从联通智家 App 的家庭邀请链接中读取 `groupId`。指定子目录时填目录列表返回的 `id`。家庭空间所需的根目录 ID 以账号实际返回为准。
+4. 保存连接后点击 **测试连接**，再选择同步目录。OpenSync 会加密保存续期返回的新令牌。默认直连，每秒最多发起约 3 个接口请求，可在连接设置中调整。
+
+沃盘的接口使用浏览器 User-Agent。遇到 HTTP 403 时，检查连接代理或在高级配置中填写当前浏览器的 User-Agent。HTTP 401 和沃盘的 `9999` 响应会触发一次续期，网关返回的 HTTP 403 会显示诊断信息。
+
+上传按网页协议顺序发送分片。常规分片为 8 MiB，末尾不足 8 MiB 的余量合并到末片。网络错误时可重传当前分片，应用重启后需重新上传。覆盖时驱动先上传临时文件，再把旧版本改名备份，确认新版本已发布后才清理备份。扫描遇到遗留的 `.opensync.tmp.wopan.recovery.*` 会暂停该次同步，可按错误中的路径在沃盘网页核对并恢复文件。
+
+同步依赖目录枚举、对象 ID、大小和服务端创建时间。沃盘接入目前没有远端增量游标、内容哈希或修改时间写入能力。启用客户端加密后，OpenSync 仍可直接同步，离线解密需先下载密文目录。[rclone crypt 独立解密指南](RCLONE_CRYPT_DECRYPT.md)
+
+实现采用沃盘网页的旧版协议。目录、令牌轮换、分片和文件操作已在模拟服务上验证，个人和家庭账号的线上表现仍需真实账号确认。[OpenList 沃盘驱动](https://github.com/OpenListTeam/OpenList/tree/main/drivers/wopan) · [wopan-sdk-go](https://github.com/OpenListTeam/wopan-sdk-go) · [沃盘网页上传实现](https://pan.wo.cn/js/app.fed41285e32f93629919.js)

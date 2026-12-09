@@ -214,7 +214,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"db":                dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
-			"cloud189", "cloud139", "pan115", "aliyundrive", "baidupan",
+			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan",
 			"onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
@@ -386,6 +386,8 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "天翼云盘 (个人云)"
 	case string(provider.DriverCloud139):
 		return "移动云盘 (新个人云)"
+	case string(provider.DriverWopan):
+		return "联通云盘 (沃盘)"
 	case string(provider.DriverPan115):
 		return "115 网盘 (开放平台)"
 	case string(provider.DriverAliyunDrive):
@@ -616,6 +618,13 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Driver {
 	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverWopan):
+		refresh := strings.TrimSpace(req.Config["refresh_token"])
+		access := strings.TrimSpace(req.Config["access_token"])
+		if (refresh == "" || refresh == "********") && len(access) < provider.WopanMinAccessTokenLength {
+			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", "请填写沃盘 Refresh Token 或至少 16 字节的 Access Token")
+			return
+		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")
@@ -648,6 +657,9 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Driver == "pan115" && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 1.5
+	}
+	if req.Driver == string(provider.DriverWopan) && req.RateLimitQPS <= 0 {
+		req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverWopan).DefaultQPS
 	}
 	req.ID = ulid.Make().String()
 	if err := s.store.CreateRemote(r.Context(), s.cipher, req); err != nil {

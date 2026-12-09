@@ -18,6 +18,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud189"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wopan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
@@ -119,6 +120,13 @@ func NewCloud139Opener() provider.Cloud139Opener {
 			opts.HTTPClient = httpClient
 		}
 		return cloud139.NewClient(opts)
+	}
+}
+
+// NewWopanOpener returns the native WoPan client for direct and crypt connections.
+func NewWopanOpener() provider.WopanOpener {
+	return func(_ context.Context, opts provider.WopanOptions) (provider.Backend, error) {
+		return wopan.NewClient(opts)
 	}
 }
 

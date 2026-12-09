@@ -484,7 +484,7 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	settingsChanged := previous.Driver != r.Driver || previous.CryptEnabled != r.CryptEnabled ||
 		(r.CryptEnabled && !maps.Equal(previous.CryptConfig, r.CryptConfig))
 	changed := settingsChanged || !maps.Equal(previous.Config, r.Config)
-	if preserveSyncHistory && (settingsChanged || !sameRemoteTargetConfig(previous.Config, r.Config)) {
+	if preserveSyncHistory && (settingsChanged || !sameRemoteTargetConfig(r.Driver, previous.Config, r.Config)) {
 		return Remote{}, errors.New("保留同步历史时只能更新同一账号的凭据")
 	}
 	now := time.Now().Unix()
@@ -547,7 +547,7 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	return r, nil
 }
 
-func sameRemoteTargetConfig(previous, next map[string]string) bool {
+func sameRemoteTargetConfig(driver string, previous, next map[string]string) bool {
 	oldScope, newScope := maps.Clone(previous), maps.Clone(next)
 	for _, key := range []string{
 		"cookie", "token", "refresh_token", "access_token", "bearer_token", "session_token", "expires_at",
@@ -556,6 +556,18 @@ func sameRemoteTargetConfig(previous, next map[string]string) bool {
 	} {
 		delete(oldScope, key)
 		delete(newScope, key)
+	}
+	if driver == "wopan" {
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "token_expires_at")
+			delete(scope, "user_agent")
+			if scope["root_folder_id"] == "0" || scope["root_folder_id"] == "" {
+				delete(scope, "root_folder_id")
+			}
+			if scope["family_id"] == "" {
+				delete(scope, "family_id")
+			}
+		}
 	}
 	return maps.Equal(oldScope, newScope)
 }
@@ -589,7 +601,7 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 	}
 	for key, value := range changes {
 		switch key {
-		case "cookie", "token", "access_token", "token_expires_at":
+		case "cookie", "token", "access_token", "refresh_token", "token_expires_at":
 			current[key] = value
 		case "drive_id", "drive_type":
 			if current[key] == "" {

@@ -784,6 +784,8 @@ func ClassifyError(err error) error {
 		errors.Is(err, ErrNotFound) ||
 		errors.Is(err, ErrCursorExpired) ||
 		errors.Is(err, ErrUnsupported) ||
+		errors.Is(err, ErrRecoveryRequired) ||
+		errors.Is(err, ErrRemoteChanged) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) {
 		return err
