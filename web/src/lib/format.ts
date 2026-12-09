@@ -272,7 +272,8 @@ export function formatTimestamp(ts: number): string {
   )}:${pad(d.getSeconds())}`;
 }
 
-export function getQpsHintForDriver(drv: DriverKey): string {
+export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): string {
+  if (drv === 'webdav' && webDavVendor === 'nutstore') return '0 使用坚果云默认的 0.3 QPS（约每 30 分钟 540 次请求）';
   if (drv === 'quark') return '夸克默认 2.0 QPS，过高易触发风控';
   if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
   if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';

@@ -137,7 +137,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | 115 网盘 | App 扫码 / 开放平台 Token | 支持 | 支持 | 分片上传、STS 自动续期 |
 | 阿里云盘 | 开放平台 OAuth / Token | 支持 | 支持 | 资源库 / 备份盘 / 默认盘 |
 | 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |
-| WebDAV | 账号密码 / Bearer Token | 支持 | 支持 | Nextcloud、OwnCloud、OpenList 等 |
+| WebDAV | 账号密码 / Bearer Token / 坚果云应用密码 | 支持 | 支持 | Nextcloud、OwnCloud、OpenList、坚果云分页预设 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |
 | S3 | Access Key / Secret Key | 支持 | 支持 | AWS、R2、MinIO、OSS 等 |

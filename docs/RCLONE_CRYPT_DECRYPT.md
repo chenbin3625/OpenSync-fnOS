@@ -76,6 +76,8 @@ rclone obscure -
 
 ### 示例 A：WebDAV（Nextcloud / OwnCloud / OpenList / 坚果云）
 
+坚果云使用第三方应用密码。OpenSync 的坚果云预设支持 WebDAV 目录续页。使用下列通用 rclone CLI 配置恢复大型目录时，请通过坚果云客户端下载完整的加密目录，再用本文的本地解密方式检查和恢复。
+
 ```ini
 [myremote]
 type = webdav

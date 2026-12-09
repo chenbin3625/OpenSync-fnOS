@@ -140,6 +140,7 @@ const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPla
 };
 
 const WIZARD_STEP_TITLES = ['选择云提供商', '账号认证', '任务设置', '确认摘要'] as const;
+const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
 
 const SECTION_STYLE: React.CSSProperties = {
   display: 'flex',
@@ -204,7 +205,8 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
   return isDirectByDefaultDriver(drv) ? 'direct' : '';
 }
 
-export function getDefaultQpsForDriver(drv: DriverKey): number {
+export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): number {
+  if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
   if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
@@ -956,10 +958,20 @@ export function validateAndBuildDriverConfig(params: {
   const config: Record<string, string> = {};
 
   if (driver === 'webdav') {
-    if (!state.wdUrl.trim()) {
+    const nutstore = state.wdVendor === 'nutstore';
+    const url = state.wdUrl.trim() || (nutstore ? NUTSTORE_DAV_URL : '');
+    if (!url) {
       return { error: '请填写 WebDAV 服务地址 (URL)' };
     }
-    config.url = state.wdUrl.trim();
+    if (nutstore) {
+      if (!/^https:\/\//i.test(url)) {
+        return { error: '请填写坚果云的 HTTPS WebDAV 地址' };
+      }
+      if (!state.wdUser.trim() || (!state.wdPass.trim() && !(isEdit && state.wdHasPass))) {
+        return { error: '请填写坚果云账号和第三方应用密码' };
+      }
+    }
+    config.url = url;
     config.vendor = state.wdVendor || 'standard';
     if (isEdit || state.wdUser.trim()) {
       config.user = state.wdUser.trim();
@@ -967,7 +979,7 @@ export function validateAndBuildDriverConfig(params: {
     if (state.wdPass) {
       config.pass = state.wdPass;
     }
-    config.insecure_skip_verify = state.wdInsecure ? 'true' : 'false';
+    config.insecure_skip_verify = !nutstore && state.wdInsecure ? 'true' : 'false';
   } else if (driver === 'quark') {
     if (!isEdit && !state.quarkCookie.trim()) {
       return { error: '请先使用夸克 App 扫码登录，或粘贴夸克网盘浏览器 Cookie' };
@@ -1995,15 +2007,16 @@ export function DriverAuthPanel({
   };
 
   if (driver === 'webdav') {
+    const nutstore = state.wdVendor === 'nutstore';
     return (
       <div style={SECTION_STYLE}>
         <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE}>WebDAV 服务地址 (URL) *</label>
+            <label style={LABEL_STYLE}>WebDAV 服务地址 (URL){nutstore ? '' : ' *'}</label>
             <Input
               value={state.wdUrl}
               onChange={(val) => onChange({ wdUrl: val })}
-              placeholder="https://dav.example.com/remote.php/dav/files/user"
+              placeholder={nutstore ? NUTSTORE_DAV_URL : 'https://dav.example.com/remote.php/dav/files/user'}
             />
           </div>
           <div style={FIELD_STYLE}>
@@ -2014,6 +2027,7 @@ export function DriverAuthPanel({
               onChange={(val) => onChange({ wdVendor: String(val ?? 'standard') })}
               optionList={[
                 { value: 'standard', label: '标准 WebDAV (Standard)' },
+                { value: 'nutstore', label: '坚果云' },
                 { value: 'nextcloud', label: 'Nextcloud (支持 Mtime 与校验和)' },
                 { value: 'owncloud', label: 'OwnCloud' },
                 { value: 'openlist', label: 'OpenList / AList' },
@@ -2024,17 +2038,17 @@ export function DriverAuthPanel({
 
         <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE}>用户名</label>
+            <label style={LABEL_STYLE}>{nutstore ? '坚果云账号 *' : '用户名'}</label>
             <Input
               value={state.wdUser}
               onChange={(val) => onChange({ wdUser: val })}
-              placeholder="WebDAV 登录账号"
+              placeholder={nutstore ? '坚果云账号邮箱' : 'WebDAV 登录账号'}
             />
           </div>
           <div style={FIELD_STYLE}>
             <div style={FIELD_HEADER_STYLE}>
               <label style={LABEL_STYLE}>
-                密码 / 应用专用密码{isEdit ? '（留空不变）' : ''}
+                {nutstore ? '第三方应用密码' : '密码 / 应用专用密码'}{isEdit ? '（留空不变）' : nutstore ? ' *' : ''}
               </label>
               {isEdit && state.wdHasPass && (
                 <Tag size="small" color="grey" type="light">
@@ -2051,14 +2065,18 @@ export function DriverAuthPanel({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Switch
-            checked={state.wdInsecure}
-            onChange={(checked) => onChange({ wdInsecure: checked })}
-            size="small"
-          />
-          <Text size="small">允许自签名 HTTPS 证书（仅建议局域网内 OpenList / Nextcloud 开启）</Text>
-        </div>
+        {nutstore ? (
+          <span style={HINT_STYLE}>在坚果云网页版的账户信息 → 安全选项 → 第三方应用管理中生成应用密码。</span>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Switch
+              checked={state.wdInsecure}
+              onChange={(checked) => onChange({ wdInsecure: checked })}
+              size="small"
+            />
+            <Text size="small">允许自签名 HTTPS 证书（仅建议局域网内 OpenList / Nextcloud 开启）</Text>
+          </div>
+        )}
       </div>
     );
   }
@@ -4090,6 +4108,7 @@ export default function CreateConnectionWizard({
   const [driver, setDriver] = useState<DriverKey>('onedrive');
   const [driverSelected, setDriverSelected] = useState(false);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
+  const nutstore = driver === 'webdav' && authState.wdVendor === 'nutstore';
 
   // Step 1 connection & network state
   const [connName, setConnName] = useState('');
@@ -4129,7 +4148,9 @@ export default function CreateConnectionWizard({
   const [customExtensions, setCustomExtensions] = useState<string[]>([]);
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
-  const [pollingIntervalSec, setPollingIntervalSec] = useState(120);
+  const defaultPollingIntervalSec = nutstore ? 3600 : 120;
+  const [customPollingIntervalSec, setCustomPollingIntervalSec] = useState<number>();
+  const pollingIntervalSec = customPollingIntervalSec ?? defaultPollingIntervalSec;
   const [bwUpKbps, setBwUpKbps] = useState(0);
   const [bwDownKbps, setBwDownKbps] = useState(0);
 
@@ -4233,7 +4254,7 @@ export default function CreateConnectionWizard({
     setCustomExtensions([]);
     setRawIgnoreText('');
     setMassDeleteThresholdPct(50);
-    setPollingIntervalSec(120);
+    setCustomPollingIntervalSec(undefined);
     setBwUpKbps(0);
     setBwDownKbps(0);
 
@@ -4325,7 +4346,7 @@ export default function CreateConnectionWizard({
         return;
       }
 
-      const defaultQps = getDefaultQpsForDriver(driver);
+      const defaultQps = getDefaultQpsForDriver(driver, authState.wdVendor);
       const effectiveQps =
         defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
 
@@ -4450,8 +4471,8 @@ export default function CreateConnectionWizard({
         delete_policy: deletePolicy,
         ignore_rules: composedIgnoreRules,
         watch_enabled: true,
-        concurrency: 3,
-        scan_interval_sec: 1800,
+        concurrency: nutstore ? 1 : 3,
+        scan_interval_sec: nutstore ? pollingIntervalSec : 1800,
         delta_interval_sec: Math.max(30, pollingIntervalSec),
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
@@ -4492,7 +4513,7 @@ export default function CreateConnectionWizard({
     if (excludedTypes.length > 0) n += 1;
     if (customExtensions.length > 0 || rawIgnoreText.trim()) n += 1;
     if (massDeleteThresholdPct !== 50) n += 1;
-    if (pollingIntervalSec !== 120) n += 1;
+    if (pollingIntervalSec !== defaultPollingIntervalSec) n += 1;
     if (bwUpKbps > 0 || bwDownKbps > 0) n += 1;
     return n;
   }, [
@@ -4502,6 +4523,7 @@ export default function CreateConnectionWizard({
     rawIgnoreText,
     massDeleteThresholdPct,
     pollingIntervalSec,
+    defaultPollingIntervalSec,
     bwUpKbps,
     bwDownKbps,
   ]);
@@ -4713,11 +4735,11 @@ export default function CreateConnectionWizard({
                         style={{ width: '100%', maxWidth: 220 }}
                         min={0}
                         max={100}
-                        step={0.5}
+                        step={nutstore ? 0.1 : 0.5}
                         value={rateLimitQps}
                         onChange={(val) => setRateLimitQps(Number(val) || 0)}
                       />
-                      <span style={HINT_STYLE}>{getQpsHintForDriver(driver)}</span>
+                      <span style={HINT_STYLE}>{getQpsHintForDriver(driver, authState.wdVendor)}</span>
                     </div>
                   </div>
                 </Collapse.Panel>
@@ -5133,16 +5155,16 @@ export default function CreateConnectionWizard({
             </div>
 
             <div style={FIELD_STYLE}>
-              <label style={LABEL_STYLE}>轮询间隔（秒）</label>
+              <label style={LABEL_STYLE}>{nutstore ? '全量扫描间隔（秒）' : '轮询间隔（秒）'}</label>
               <InputNumber
                 style={{ width: '100%' }}
                 min={30}
                 max={86400}
                 step={30}
                 value={pollingIntervalSec}
-                onChange={(v) => setPollingIntervalSec(Math.max(30, Number(v) || 120))}
+                onChange={(v) => setCustomPollingIntervalSec(Number(v) ? Math.max(30, Number(v)) : undefined)}
               />
-              <span style={HINT_STYLE}>每 {pollingIntervalSec} 秒检查远端增量变更</span>
+              <span style={HINT_STYLE}>每 {pollingIntervalSec} 秒{nutstore ? '全量扫描远端目录' : '检查远端增量变更'}</span>
             </div>
           </div>
 

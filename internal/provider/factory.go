@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -93,6 +94,9 @@ func resolveEffectiveQPS(spec RemoteSpec) float64 {
 				qps = parsed
 			}
 		}
+	}
+	if isNutstoreWebDAV(spec) && (qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0)) {
+		return nutstoreDefaultQPS
 	}
 	if qps <= 0 {
 		qps = DefaultCapabilities(spec.Driver).DefaultQPS
@@ -255,6 +259,20 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	pacer := f.getOrCreatePacer(spec)
+	var nutstore *nutstoreBackend
+	if isNutstoreWebDAV(spec) {
+		var err error
+		nutstore, err = newNutstoreBackend(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
+		if err != nil {
+			return nil, err
+		}
+		if !spec.CryptEnabled {
+			if remoteRoot != "" {
+				return &rootScopedBackend{inner: nutstore, root: remoteRoot}, nil
+			}
+			return nutstore, nil
+		}
+	}
 
 	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
 	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled {
@@ -306,11 +324,18 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 
 	instanceID := ulid.Make().String()
 	baseSection := sanitizeSectionName(fmt.Sprintf("%s_%s_%s", spec.Driver, spec.ID, instanceID))
-	baseValues, err := buildRcloneSectionValues(spec, effectiveProxy, insecureSkipVerify)
-	if err != nil {
-		return nil, err
+	var baseValues map[string]string
+	var err error
+	if nutstore != nil {
+		baseValues = map[string]string{"type": nutstoreRcloneName}
+	} else {
+		baseValues, err = buildRcloneSectionValues(spec, effectiveProxy, insecureSkipVerify)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var openers rcloneOpeners
+	openers.nutstore = nutstore
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
@@ -330,6 +355,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.s3 = f.s3Opener
 	}
 	if err := f.storage.setSection(baseSection, baseValues, persistFn, openers); err != nil {
+		if nutstore != nil {
+			_ = nutstore.Close()
+		}
 		return nil, fmt.Errorf("configure rclone for remote %q: %w", spec.ID, err)
 	}
 	cryptSection := ""
@@ -338,6 +366,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			f.storage.DeleteSection(cryptSection)
 		}
 		f.storage.DeleteSection(baseSection)
+		if nutstore != nil {
+			return nutstore.Close()
+		}
 		return nil
 	}
 	opened := false
@@ -360,11 +391,16 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	effectiveQPS := resolveEffectiveQPS(spec)
 	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
 	var rfs fs.Fs
-	err = retryTransientWebDAVAuth(ctx, spec.Driver, func() error {
+	open := func() error {
 		var openErr error
 		rfs, openErr = fs.NewFs(rcloneCtx, fsSpec)
 		return openErr
-	})
+	}
+	if nutstore != nil {
+		err = open()
+	} else {
+		err = retryTransientWebDAVAuth(ctx, spec.Driver, open)
+	}
 	if err != nil {
 		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
 	}
@@ -385,6 +421,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		deltaClient,
 		cleanup,
 	)
+	if nutstore != nil {
+		rb.httpPaced = true
+		rb.caps = nutstore.Capabilities()
+	}
 	rb.SetPacer(pacer)
 	return rb, nil
 }

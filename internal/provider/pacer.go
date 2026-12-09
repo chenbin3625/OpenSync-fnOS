@@ -310,6 +310,10 @@ func (p *AdaptivePacer) refillLocked(now time.Time) {
 // this remote, halving currentQPS (AIMD) and advancing the global cooldownUntil
 // deadline with random jitter. Returns the applied cooldown duration.
 func (p *AdaptivePacer) OnRateLimit(retryAfter time.Duration) time.Duration {
+	return p.onRateLimit(retryAfter, defaultPacerRetryCap)
+}
+
+func (p *AdaptivePacer) onRateLimit(retryAfter, capDelay time.Duration) time.Duration {
 	if p == nil {
 		return retryAfter
 	}
@@ -353,8 +357,8 @@ func (p *AdaptivePacer) OnRateLimit(retryAfter time.Duration) time.Duration {
 	if retryAfter > delay {
 		delay = retryAfter
 	}
-	if delay > defaultPacerRetryCap {
-		delay = defaultPacerRetryCap
+	if capDelay > 0 && delay > capDelay {
+		delay = capDelay
 	}
 	if p.jitterFn != nil {
 		delay = p.jitterFn(delay)

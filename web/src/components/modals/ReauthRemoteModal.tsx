@@ -139,7 +139,7 @@ export default function ReauthRemoteModal({
       return null;
     }
 
-    const defaultQps = getDefaultQpsForDriver(remote.driver);
+    const defaultQps = getDefaultQpsForDriver(remote.driver, authState.wdVendor);
     const effectiveQps =
       defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
 
@@ -440,12 +440,12 @@ export default function ReauthRemoteModal({
                       style={{ width: '100%', maxWidth: 220 }}
                       min={0}
                       max={100}
-                      step={0.5}
+                      step={remote.driver === 'webdav' && authState.wdVendor === 'nutstore' ? 0.1 : 0.5}
                       value={rateLimitQps}
                       onChange={(val) => setRateLimitQps(Number(val) || 0)}
                     />
                     <Text size="small" type="tertiary">
-                      {getQpsHintForDriver(remote.driver)}
+                      {getQpsHintForDriver(remote.driver, authState.wdVendor)}
                     </Text>
                   </div>
                 </div>
