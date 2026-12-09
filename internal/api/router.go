@@ -56,9 +56,9 @@ type Server struct {
 	baidupanVerifyOptionsHook    func(*provider.BaiduPanOptions)
 	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook          func(*s3.Options)
-	updateAPIBaseURL        string
-	updateVersionOverride   string
-	updateArchOverride      string
+	updateAPIBaseURL             string
+	updateVersionOverride        string
+	updateArchOverride           string
 }
 
 // NewServer constructs an HTTP API server.
@@ -200,23 +200,23 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusOK, map[string]any{
-		"version":           config.Version,
-		"github_repo":       config.GitHubRepo,
-		"commit":            config.Commit,
-		"build_time":        config.BuildTime,
-		"go_version":        runtime.Version(),
-		"os":                runtime.GOOS,
-		"arch":              runtime.GOARCH,
-		"dev_mode":          s.devMode,
-		"uptime_sec":        int64(time.Since(s.startedAt).Seconds()),
-		"ws_clients":        s.wsHub.ClientCount(),
-		"gateway":           ExtractGatewayIdentity(r),
-		"fnos":              s.fnosMgr.Snapshot(),
-		"db":                dbStats,
+		"version":     config.Version,
+		"github_repo": config.GitHubRepo,
+		"commit":      config.Commit,
+		"build_time":  config.BuildTime,
+		"go_version":  runtime.Version(),
+		"os":          runtime.GOOS,
+		"arch":        runtime.GOARCH,
+		"dev_mode":    s.devMode,
+		"uptime_sec":  int64(time.Since(s.startedAt).Seconds()),
+		"ws_clients":  s.wsHub.ClientCount(),
+		"gateway":     ExtractGatewayIdentity(r),
+		"fnos":        s.fnosMgr.Snapshot(),
+		"db":          dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -410,6 +410,8 @@ func remoteTargetSummary(rem store.Remote) string {
 			return "城通网盘 (私有空间)"
 		}
 		return "城通网盘 (公共空间)"
+	case string(provider.DriverHuaweiDrive):
+		return "华为云空间 (Drive API)"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -638,6 +640,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitQPS <= 0 {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverCtFile).DefaultQPS
+		}
+	case string(provider.DriverHuaweiDrive):
+		if err := provider.ValidateHuaweiDriveConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_HUAWEI_DRIVE_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverHuaweiDrive).DefaultQPS
 		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {

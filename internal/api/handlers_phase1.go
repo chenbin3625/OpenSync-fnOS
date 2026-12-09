@@ -252,16 +252,17 @@ func (s *Server) openRemoteBackendWithProxyOptions(ctx context.Context, rem stor
 		factory = provider.NewFactory(s.factory.Storage(), nil, nil)
 	}
 	return factory.Open(ctx, provider.RemoteSpec{
-		ID:               rem.ID,
-		Revision:         rem.Revision,
-		Driver:           driver,
-		Config:           rem.Config,
-		ProxyURL:         rem.ProxyURL,
-		ResolvedProxyURL: resolvedProxyURL,
-		CryptEnabled:     rem.CryptEnabled,
-		CryptConfig:      rem.CryptConfig,
-		RateLimitQPS:     rem.RateLimitQPS,
-		RemoteRoot:       remotePath,
+		ID:                    rem.ID,
+		Revision:              rem.Revision,
+		Driver:                driver,
+		Config:                rem.Config,
+		ProxyURL:              rem.ProxyURL,
+		ResolvedProxyURL:      resolvedProxyURL,
+		CryptEnabled:          rem.CryptEnabled,
+		CryptConfig:           rem.CryptConfig,
+		RateLimitQPS:          rem.RateLimitQPS,
+		RemoteRoot:            remotePath,
+		SkipCredentialRefresh: !persistCredentialRefresh,
 	})
 }
 
@@ -400,6 +401,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
 			for _, key := range []string{"token", "refresh_token"} {
 				clearCredential(key)
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
+			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
+				return err
 			}
 		}
 		if req.CryptConfig != nil {

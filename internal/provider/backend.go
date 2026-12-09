@@ -28,6 +28,7 @@ const (
 	DriverAliyunDrive DriverType = "aliyundrive"
 	DriverBaiduPan    DriverType = "baidupan"
 	DriverCtFile      DriverType = "ctfile"
+	DriverHuaweiDrive DriverType = "huaweidrive"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
 	DriverSFTP        DriverType = "sftp"
@@ -40,7 +41,7 @@ func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
 		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
-		DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+		DriverHuaweiDrive, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
 		return false
@@ -244,6 +245,15 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
 		}
+	case DriverHuaweiDrive:
+		return Capabilities{
+			HasFileID:          true,
+			SupportsServerMove: true,
+			SupportsDelta:      true,
+			PreferredHash:      HashSHA256,
+			DefaultConcurrency: 2,
+			DefaultQPS:         3.0,
+		}
 	case DriverSFTP:
 		return Capabilities{
 			HasFileID:           false,
@@ -291,7 +301,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 type uploadResumePathCtxKey struct{}
 
 // WithUploadResumePath returns a derived context carrying a deterministic local
-// state file path that multipart-capable backends (Quark/UC, 123Pan, S3) can use
+// state file path that multipart-capable backends can use
 // to persist completed upload parts and resume seamlessly across restarts.
 func WithUploadResumePath(ctx context.Context, statePath string) context.Context {
 	if ctx == nil {

@@ -197,6 +197,7 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
     drv === 'aliyundrive' ||
     drv === 'baidupan' ||
     drv === 'ctfile' ||
+    drv === 'huaweidrive' ||
     drv === 'sftp' ||
     drv === 'smb'
   );
@@ -209,7 +210,7 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
 export function getDefaultQpsForDriver(drv: DriverKey): number {
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile') return 3.0;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive') return 3.0;
   return 0;
 }
 
@@ -563,6 +564,13 @@ export interface DriverAuthState extends Cloud139AuthState {
   ctfileHasSession: boolean;
   ctfileCloudType: 'public' | 'private';
   ctfileRootFolderId: string;
+  // Huawei Drive
+  huaweiClientId: string;
+  huaweiClientSecret: string;
+  huaweiHasClientSecret: boolean;
+  huaweiTokenJson: string;
+  huaweiHasToken: boolean;
+  huaweiRootFolderId: string;
   // OneDrive
   odTab: 'auth_code' | 'device_code' | 'rclone_token';
   odRegion: 'global' | 'cn';
@@ -733,6 +741,13 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     ctfileHasSession: false,
     ctfileCloudType: 'public',
     ctfileRootFolderId: '',
+
+    huaweiClientId: '',
+    huaweiClientSecret: '',
+    huaweiHasClientSecret: false,
+    huaweiTokenJson: '',
+    huaweiHasToken: false,
+    huaweiRootFolderId: '',
 
     odTab: 'auth_code',
     odRegion: 'global',
@@ -922,6 +937,13 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     ctfileHasSession: Boolean(cfg.session),
     ctfileCloudType: cfg.cloud_type?.trim().toLowerCase() === 'private' ? 'private' : 'public',
     ctfileRootFolderId: cfg.root_folder_id ?? '',
+
+    huaweiClientId: cfg.client_id || '',
+    huaweiClientSecret: '',
+    huaweiHasClientSecret: Boolean(cfg.client_secret),
+    huaweiTokenJson: '',
+    huaweiHasToken: Boolean(cfg.token),
+    huaweiRootFolderId: cfg.root_folder_id || '',
 
     odTab: odFlow,
     odRegion: cfg.region === 'cn' ? 'cn' : 'global',
@@ -1177,6 +1199,25 @@ export function validateAndBuildDriverConfig(params: {
     const currentSpace = existingConfig?.cloud_type?.trim().toLowerCase() === 'private' ? 'private' : 'public';
     if (!isEdit || currentSpace !== state.ctfileCloudType) config.cloud_type = state.ctfileCloudType;
     if (!isEdit || root !== (existingConfig?.root_folder_id ?? '').trim()) config.root_folder_id = root;
+  } else if (driver === 'huaweidrive') {
+    const clientId = state.huaweiClientId.trim();
+    const clientSecret = state.huaweiClientSecret.trim();
+    if (!clientId || (!clientSecret && !(isEdit && state.huaweiHasClientSecret))) {
+      return { error: '请填写华为云空间应用的 Client ID 和 Client Secret' };
+    }
+    config.client_id = clientId;
+    if (clientSecret) config.client_secret = clientSecret;
+    if (state.huaweiTokenJson.trim()) {
+      const normalized = extractTokenJsonString(state.huaweiTokenJson);
+      const refreshToken: unknown = normalized ? JSON.parse(normalized).refresh_token : undefined;
+      if (!normalized || typeof refreshToken !== 'string' || !refreshToken.trim()) {
+        return { error: '请粘贴包含 refresh_token 的华为云空间 Token JSON' };
+      }
+      config.token = normalized;
+    } else if (!isEdit || !state.huaweiHasToken) {
+      return { error: '请先完成华为云空间授权并粘贴 Token JSON' };
+    }
+    config.root_folder_id = state.huaweiRootFolderId.trim();
   } else if (driver === 'onedrive') {
     config.region = state.odRegion;
     if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
@@ -2841,6 +2882,52 @@ export function DriverAuthPanel({
             value={state.ctfileRootFolderId}
             onChange={(ctfileRootFolderId) => onChange({ ctfileRootFolderId })}
             placeholder="如 d123456，留空使用空间根目录"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (driver === 'huaweidrive') {
+    return (
+      <div style={SECTION_STYLE}>
+        <Text size="small" type="tertiary">
+          在 rclone 中用已启用云盘服务的华为应用授权，再粘贴同一应用的凭据及 Token JSON。{' '}
+          <a href="https://rclone.org/huaweidrive/" target="_blank" rel="noreferrer">rclone 授权说明</a>
+        </Text>
+        <div className="cs-grid-2">
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE} htmlFor="huawei-client-id">Client ID</label>
+            <Input id="huawei-client-id" value={state.huaweiClientId} onChange={(value) => onChange({ huaweiClientId: value })} />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE} htmlFor="huawei-client-secret">Client Secret</label>
+            <Input
+              id="huawei-client-secret"
+              mode="password"
+              value={state.huaweiClientSecret}
+              placeholder={isEdit && state.huaweiHasClientSecret ? '已配置，留空沿用' : '华为应用的 OAuth Client Secret'}
+              onChange={(value) => onChange({ huaweiClientSecret: value })}
+            />
+          </div>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE} htmlFor="huawei-token">Token JSON</label>
+          <Input
+            id="huawei-token"
+            mode="password"
+            value={state.huaweiTokenJson}
+            placeholder={isEdit && state.huaweiHasToken ? '已配置，留空沿用' : '粘贴包含 refresh_token 的 JSON'}
+            onChange={(value) => onChange({ huaweiTokenJson: value })}
+          />
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE} htmlFor="huawei-root-folder">根目录 ID（可选）</label>
+          <Input
+            id="huawei-root-folder"
+            value={state.huaweiRootFolderId}
+            placeholder="留空使用华为云盘根目录"
+            onChange={(value) => onChange({ huaweiRootFolderId: value })}
           />
         </div>
       </div>

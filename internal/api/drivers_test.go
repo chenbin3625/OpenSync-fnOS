@@ -156,7 +156,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
 		"cloud189": true, "cloud139": true, "wopan": true, "pan115": true, "aliyundrive": true, "baidupan": true, "ctfile": true,
-		"onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
+		"huaweidrive": true, "onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
 		t.Fatalf("unexpected supported_drivers: %v", sysInfo.Data.SupportedDrivers)
@@ -272,6 +272,14 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 			wantQPS:      3.0,
 			maskedKeys:   []string{"client_secret", "refresh_token"},
 			unmaskedKeys: map[string]string{"root_path": "/apps/opensync", "api_url_address": "https://api.oplist.org/baiduyun/renewapi"},
+		},
+		{
+			name:         "huaweidrive",
+			payload:      `{"name":"我的华为云空间","driver":"huaweidrive","proxy_url":"direct","config":{"client_id":"app","client_secret":"secret","token":"{\"refresh_token\":\"refresh\"}","root_folder_id":"folder-id"}}`,
+			wantDriver:   "huaweidrive",
+			wantQPS:      3.0,
+			maskedKeys:   []string{"client_secret", "token"},
+			unmaskedKeys: map[string]string{"client_id": "app", "root_folder_id": "folder-id"},
 		},
 	}
 	for _, tc := range cloudCases {

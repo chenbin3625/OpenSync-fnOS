@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/fnOS-x86%20%7C%20arm64-green.svg)](#安装)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
 
-**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、联通云盘、115 网盘、阿里云盘、百度网盘、城通网盘、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
+**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、联通云盘、115 网盘、阿里云盘、百度网盘、城通网盘、华为云空间、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
 
 ![OpenSync 主界面](docs/screenshots/dashboard.png)
 
@@ -66,6 +66,7 @@
 - **115 网盘**：115 App 扫码授权（推荐），或填写开放平台 `client_id` / `refresh_token`。
 - **阿里云盘 / 百度网盘**：填写开放平台应用凭据与 `refresh_token`；阿里云盘支持资源库 / 备份盘 / 默认盘，百度网盘支持官方或 `crack` 下载模式。
 - **城通网盘**使用「开放接口登录密钥管理」生成的 Session，可选公共空间或私有空间。
+- **华为云空间**使用已启用云盘服务的华为应用授权，填写同一应用的凭据和包含 `refresh_token` 的 Token JSON。[华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md)
 - **WebDAV / SFTP / SMB / S3**：填写地址、账号与密钥即可。
 
 保存后建议点击 **测试连接**，确认网络、账号与配额正常。所有密码、Token、Cookie 与私钥都会使用本机主密钥加密保存。
@@ -141,6 +142,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | 阿里云盘 | 开放平台 OAuth / Token | 支持 | 支持 | 资源库 / 备份盘 / 默认盘 |
 | 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |
 | 城通网盘 | 开放接口 Session | 支持 | 支持 | 公共 / 私有空间，支持 MD5 秒传与流式 multipart 上传 |
+| 华为云空间 | 华为账号 OAuth Token | 支持 | 支持 | 华为 Drive REST API，支持增量扫描和分片续传 |
 | WebDAV | 账号密码 / Bearer Token | 支持 | 支持 | Nextcloud、OwnCloud、OpenList 等 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |
@@ -183,7 +185,8 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 
 | 文档 | 内容 |
 | --- | --- |
-| [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md) | WebDAV、OneDrive、夸克、UC、123、天翼、115、阿里云盘、百度网盘、城通网盘、SFTP、SMB、S3 配置 |
+| [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md) | WebDAV、OneDrive、夸克、UC、123、天翼、移动云盘、沃盘、115、阿里云盘、百度网盘、城通网盘、SFTP、SMB、S3 配置 |
+| [华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md) | 应用授权、Token 导入和同步限制 |
 | [Google Drive BYOC 教程](docs/GDRIVE_BYOC_GUIDE.md) | 自建 GCP 凭证、发布应用、PKCE 回调与代理配置 |
 | [rclone crypt 恢复指南](docs/RCLONE_CRYPT_DECRYPT.md) | 不依赖本应用，使用官方 rclone 解密恢复 |
 | [技术设计](docs/DESIGN.md) | 架构、三树同步模型、数据库与 API 设计 |
