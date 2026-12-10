@@ -83,6 +83,8 @@ type mockAliyunServer struct {
 	lastRangeHeader    string
 	lastMoveOverwrite  *bool
 	lastCreateCheckMod string
+	downloadStatusOnce int
+	downloadRetryAfter string
 }
 
 func newMockAliyunServer(t *testing.T) *mockAliyunServer {
@@ -642,6 +644,9 @@ func (m *mockAliyunServer) handleGetDownloadURL(w http.ResponseWriter, r *http.R
 func (m *mockAliyunServer) handleOSSDownload(w http.ResponseWriter, r *http.Request) {
 	fileID := strings.TrimPrefix(r.URL.Path, "/oss/download/")
 	m.mu.Lock()
+	status := m.downloadStatusOnce
+	m.downloadStatusOnce = 0
+	retryAfter := m.downloadRetryAfter
 	n, ok := m.nodes[fileID]
 	ignoreRange := m.ignoreRangeOnOpen
 	m.lastRangeHeader = r.Header.Get("Range")
@@ -651,6 +656,14 @@ func (m *mockAliyunServer) handleOSSDownload(w http.ResponseWriter, r *http.Requ
 	}
 	m.mu.Unlock()
 
+	if status != 0 {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("injected download failure"))
+		return
+	}
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -836,6 +849,64 @@ func TestNewClientValidationAndBasics(t *testing.T) {
 	}
 	if _, _, _, err := c.DeltaList(context.Background(), ""); !errors.Is(err, provider.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported from DeltaList, got %v", err)
+	}
+}
+
+func TestValidateConfigSharedRules(t *testing.T) {
+	if err := ValidateConfig(nil); !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("nil config error = %v, want ErrAuthExpired", err)
+	}
+	if err := ValidateConfig(map[string]string{"access_token": "at"}); err != nil {
+		t.Fatalf("access_token-only config rejected: %v", err)
+	}
+	if err := ValidateConfig(map[string]string{"refresh_token": "rt"}); !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("refresh_token without renewal method error = %v, want ErrAuthExpired", err)
+	}
+	if err := ValidateConfig(map[string]string{
+		"refresh_token":   "rt",
+		"oauth_token_url": "https://renew.example/oauth",
+		"api_url_address": "not a url",
+	}); err != nil {
+		t.Fatalf("oauth_token_url should win over legacy alias: %v", err)
+	}
+	if got := ResolveOAuthTokenURL("https://new.example/oauth", "https://legacy.example/oauth"); got != "https://new.example/oauth" {
+		t.Fatalf("ResolveOAuthTokenURL = %q, want oauth_token_url", got)
+	}
+	if got := ResolveOAuthTokenURL("", "https://legacy.example/oauth"); got != "https://legacy.example/oauth" {
+		t.Fatalf("ResolveOAuthTokenURL legacy fallback = %q", got)
+	}
+	if err := ValidateConfig(map[string]string{
+		"refresh_token":   "rt",
+		"api_url_address": "https://renew.example/legacy",
+	}); err != nil {
+		t.Fatalf("legacy api_url_address rejected: %v", err)
+	}
+	if err := ValidateConfig(map[string]string{
+		"refresh_token":   "rt",
+		"oauth_token_url": "https://renew.example/oauth",
+		"drive_type":      "invalid",
+	}); err == nil {
+		t.Fatal("expected invalid drive_type to be rejected")
+	}
+	if err := ValidateConfig(map[string]string{
+		"refresh_token":   "rt",
+		"oauth_token_url": "https://renew.example/oauth",
+		"remove_way":      "shred",
+	}); err == nil {
+		t.Fatal("expected invalid remove_way to be rejected")
+	}
+	if err := ValidateConfig(map[string]string{
+		"refresh_token":    "rt",
+		"oauth_token_url":  "https://renew.example/oauth",
+		"token_expires_at": "not-a-time",
+	}); err == nil {
+		t.Fatal("expected invalid token_expires_at to be rejected")
+	}
+	if err := ValidateConfig(map[string]string{
+		"access_token":  "********",
+		"refresh_token": "********",
+	}); !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("masked credentials error = %v, want ErrAuthExpired", err)
 	}
 }
 
@@ -1685,6 +1756,71 @@ func TestErrorClassificationAndPacerIntegration(t *testing.T) {
 		}
 		if pacer.CooldownRemaining() < 8*time.Second {
 			t.Fatalf("expected pacer cooldown >= 8s, got %v", pacer.CooldownRemaining())
+		}
+	})
+
+	t.Run("oss_upload_429_and_503_share_pacer", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+			t.Run(strconv.Itoa(status), func(t *testing.T) {
+				mock := newMockAliyunServer(t)
+				pacer := provider.NewAdaptivePacer(1000, 4)
+				client, err := NewClient(provider.AliyunDriveOptions{
+					AccessToken:       mock.validAccessToken,
+					DriveID:           "drive-resource",
+					RapidUpload:       false,
+					UploadConcurrency: 1,
+					APIBaseURL:        mock.url(),
+					Pacer:             pacer,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				client.uploadPartSize = 4096
+				mock.failPartOnce[1] = status
+
+				payload := []byte("rate limited upload")
+				if _, err := client.Put(context.Background(), "limited.bin", bytes.NewReader(payload), int64(len(payload)), time.Now()); !errors.Is(err, provider.ErrRateLimited) {
+					t.Fatalf("status %d: expected ErrRateLimited, got %v", status, err)
+				}
+				if pacer.ConsecutiveRateLimits() < 1 {
+					t.Fatalf("status %d: expected upload 429/503 to reach the shared pacer", status)
+				}
+			})
+		}
+	})
+
+	t.Run("download_429_and_503_share_pacer", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+			t.Run(strconv.Itoa(status), func(t *testing.T) {
+				mock := newMockAliyunServer(t)
+				mock.addFile("root", "limited.bin", []byte("download payload"))
+				mock.downloadStatusOnce = status
+				mock.downloadRetryAfter = "7"
+				pacer := provider.NewAdaptivePacer(1000, 4)
+				client, err := NewClient(provider.AliyunDriveOptions{
+					AccessToken: mock.validAccessToken,
+					DriveID:     "drive-resource",
+					APIBaseURL:  mock.url(),
+					Pacer:       pacer,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+
+				_, err = client.Open(context.Background(), "limited.bin", 0)
+				if !errors.Is(err, provider.ErrRateLimited) {
+					t.Fatalf("status %d: expected ErrRateLimited, got %v", status, err)
+				}
+				var rateLimitErr *provider.RateLimitError
+				if !errors.As(err, &rateLimitErr) || rateLimitErr.RetryAfter != 7*time.Second {
+					t.Fatalf("status %d: expected RateLimitError with RetryAfter=7s, got %#v", status, err)
+				}
+				if pacer.ConsecutiveRateLimits() < 1 {
+					t.Fatalf("status %d: expected download 429/503 to reach the shared pacer", status)
+				}
+			})
 		}
 	})
 

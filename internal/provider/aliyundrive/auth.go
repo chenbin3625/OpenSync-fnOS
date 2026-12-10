@@ -220,7 +220,7 @@ func (c *Client) exchangeRefreshToken(ctx context.Context, refreshToken string) 
 		return "", "", time.Time{}, err
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	if isRateLimitStatus(resp.StatusCode) {
 		if c.pacer != nil {
 			c.pacer.OnRateLimit(retryAfter)
 		}
