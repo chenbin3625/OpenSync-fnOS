@@ -746,7 +746,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch req.Driver {
-	case "webdav", "quark", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive":
+	case string(provider.DriverWebDAV):
+		if err := provider.ValidateWebDAVConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
+			return
+		}
+	case "quark", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive":
 	case string(provider.DriverGDrive):
 		if err := provider.ValidateGDriveConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CONFIG", err.Error())

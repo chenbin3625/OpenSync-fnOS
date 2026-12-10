@@ -252,6 +252,12 @@ type memWebDAVNode struct {
 	modTime time.Time
 }
 
+type memWebDAVRequest struct {
+	Method string
+	Path   string
+	At     time.Time
+}
+
 type memWebDAVServer struct {
 	mu       sync.RWMutex
 	user     string
@@ -259,6 +265,9 @@ type memWebDAVServer struct {
 	nodes    map[string]*memWebDAVNode
 	fixedMod time.Time // simulates WebDAV servers overriding client mtime on PUT
 	srv      *httptest.Server
+
+	reqMu    sync.Mutex
+	requests []memWebDAVRequest
 }
 
 func newMemWebDAVServer(user, pass string, fixedMod time.Time) *memWebDAVServer {
@@ -303,7 +312,22 @@ func (s *memWebDAVServer) relFromURLPath(p string) string {
 	return p
 }
 
+func (s *memWebDAVServer) recordRequest(r *http.Request) {
+	s.reqMu.Lock()
+	s.requests = append(s.requests, memWebDAVRequest{Method: r.Method, Path: r.URL.Path, At: time.Now()})
+	s.reqMu.Unlock()
+}
+
+func (s *memWebDAVServer) takeRequests() []memWebDAVRequest {
+	s.reqMu.Lock()
+	defer s.reqMu.Unlock()
+	out := s.requests
+	s.requests = nil
+	return out
+}
+
 func (s *memWebDAVServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.recordRequest(r)
 	if s.user != "" || s.pass != "" {
 		u, p, ok := r.BasicAuth()
 		if !ok || u != s.user || p != s.pass {

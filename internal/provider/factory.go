@@ -353,6 +353,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if strings.TrimSpace(spec.ID) == "" {
 		return nil, errors.New("remote spec ID must not be empty")
 	}
+	if spec.Driver == DriverWebDAV {
+		if err := ValidateWebDAVConfig(spec.Config); err != nil {
+			return nil, err
+		}
+	}
 	compressionMode, compressionLevel, err := compression.Normalize(spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel)
 	if err != nil {
 		return nil, err
