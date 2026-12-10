@@ -391,14 +391,18 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	if err := c.doAPI(ctx, "查询账号", http.MethodGet, "/drive/v1/about", nil, nil, &about, true); err != nil {
 		return err
 	}
-	if c.rootID == "" {
+	if c.rootID == "" || c.rootID == "root" {
 		return nil
 	}
-	if _, err := c.List(ctx, "/"); err != nil {
+	file, err := c.getFile(ctx, c.rootID)
+	if err != nil {
 		if errors.Is(err, provider.ErrNotFound) {
 			return fmt.Errorf("%w: PikPak 根目录 %q 不存在或不可访问: %v", provider.ErrNotFound, c.rootID, err)
 		}
 		return fmt.Errorf("PikPak 根目录 %q 不可访问: %w", c.rootID, err)
+	}
+	if file.Kind != kindFolder {
+		return fmt.Errorf("%w: PikPak 根目录 %q 不是文件夹", provider.ErrNotFound, c.rootID)
 	}
 	return nil
 }

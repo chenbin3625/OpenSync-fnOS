@@ -144,10 +144,9 @@ export function buildPikPakConfig(
     config[key] = key === 'password' ? value : trimmed;
   };
 
-  if (state.authMode === 'token') {
-    put('refresh_token', state.refreshToken);
-    put('access_token', state.accessToken);
-  } else {
+  put('refresh_token', state.refreshToken);
+  put('access_token', state.accessToken);
+  if (state.authMode === 'password') {
     put('username', state.username);
     put('password', state.password);
   }
