@@ -507,6 +507,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		if req.Config != nil && existing.Driver == string(provider.DriverWebDAV) {
+			if err := provider.ValidateWebDAVConfig(existing.Config); err != nil {
+				return err
+			}
+		}
 		if req.Config != nil {
 			switch provider.DriverType(existing.Driver) {
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
