@@ -783,7 +783,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 					_ = updateCredentials(map[string]string{"cookie": newCookie})
 				}
 			}
-			qc, cerr := quark.NewClient(quark.Config{
+			qcfg := quark.Config{
 				Provider:       rem.Driver,
 				BaseURL:        rem.Config["base_url"],
 				RootFolderID:   strings.TrimSpace(rem.Config["root_folder_id"]),
@@ -793,7 +793,13 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				RateLimitQPS:   rem.RateLimitQPS,
 				Pacer:          s.savedRemotePacer(rem),
 				OnCookieUpdate: onCookieUpdate,
-			})
+			}
+			if rem.Driver == string(provider.DriverUC) {
+				qcfg.Backoff = &quark.BackoffConfig{
+					Initial: time.Millisecond, Max: time.Millisecond, MaxRetries: 1,
+				}
+			}
+			qc, cerr := quark.NewClient(qcfg)
 			if cerr != nil {
 				testErr = cerr
 			} else {
@@ -1802,6 +1808,11 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.RateLimitQPS = provider.EffectiveQPS(provider.RemoteSpec{Driver: provider.DriverUC, RateLimitQPS: req.RateLimitQPS})
+		// Keep the one-shot 401 cookie refresh retry, but do not block verification
+		// on the transfer-layer backoff for tens of seconds.
+		cfg.Backoff = &quark.BackoffConfig{
+			Initial: time.Millisecond, Max: time.Millisecond, MaxRetries: 1,
+		}
 		cfg.BaseURL = req.BaseURL
 		cfg.UserAgent = req.UserAgent
 		insecure = req.InsecureSkipVerify
