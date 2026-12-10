@@ -552,7 +552,7 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 	for _, key := range []string{
 		"cookie", "token", "refresh_token", "access_token", "bearer_token", "session_token", "session", "expires_at",
 		"pass", "password", "web_password", "client_secret", "access_key_id", "secret_access_key",
-		"key_pem", "key_file_pass", "direct_link_key",
+		"key_pem", "key_file_pass", "direct_link_key", "cookies", "trust_token", "session_id", "master_key", "2fa",
 	} {
 		delete(oldScope, key)
 		delete(newScope, key)
@@ -601,7 +601,8 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 	}
 	for key, value := range changes {
 		switch key {
-		case "cookie", "token", "access_token", "refresh_token", "token_expires_at":
+		case "cookie", "cookies", "token", "access_token", "refresh_token", "token_expires_at",
+			"trust_token", "session_id", "master_key":
 			current[key] = value
 		case "drive_id", "drive_type":
 			if current[key] == "" {

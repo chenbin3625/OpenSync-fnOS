@@ -42,21 +42,23 @@ type CredentialPersistFunc func(id string, revision int64, expected, changes map
 // Factory constructs provider.Backend instances backed by SQLiteConfigStorage,
 // per-remote proxy resolution, rclone crypt wrapping, and Delta API clients.
 type Factory struct {
-	storage           *SQLiteConfigStorage
-	globalProxyFunc   func(context.Context) string
-	onConfigPersist   CredentialPersistFunc
-	quarkOpener       QuarkOpener
-	pan123Opener      Pan123Opener
-	cloud189Opener    Cloud189Opener
-	cloud139Opener    Cloud139Opener
-	wopanOpener       WopanOpener
-	pan115Opener      Pan115Opener
-	aliyundriveOpener AliyunDriveOpener
-	baidupanOpener    BaiduPanOpener
-	s3Opener          S3Opener
-	huaweiEndpoints   huaweiDriveEndpoints
-	huaweiMu          sync.Mutex
-	huaweiCredentials map[string]*huaweiDriveCredentials
+	storage            *SQLiteConfigStorage
+	globalProxyFunc    func(context.Context) string
+	onConfigPersist    CredentialPersistFunc
+	quarkOpener        QuarkOpener
+	pan123Opener       Pan123Opener
+	cloud189Opener     Cloud189Opener
+	cloud139Opener     Cloud139Opener
+	wopanOpener        WopanOpener
+	pan115Opener       Pan115Opener
+	aliyundriveOpener  AliyunDriveOpener
+	baidupanOpener     BaiduPanOpener
+	s3Opener           S3Opener
+	huaweiEndpoints    huaweiDriveEndpoints
+	huaweiMu           sync.Mutex
+	huaweiCredentials  map[string]*huaweiDriveCredentials
+	rcloneOpen         func(context.Context, string) (fs.Fs, error)
+	pcloudTokenFetcher func(context.Context, string, string, string, string, bool) (string, error)
 
 	pacerMu sync.Mutex
 	pacers  map[string]*AdaptivePacer
@@ -81,10 +83,12 @@ func NewFactory(
 		storage.Install()
 	}
 	return &Factory{
-		storage:         storage,
-		globalProxyFunc: globalProxyFunc,
-		onConfigPersist: onConfigPersist,
-		pacers:          make(map[string]*AdaptivePacer),
+		storage:            storage,
+		globalProxyFunc:    globalProxyFunc,
+		onConfigPersist:    onConfigPersist,
+		pacers:             make(map[string]*AdaptivePacer),
+		rcloneOpen:         fs.NewFs,
+		pcloudTokenFetcher: fetchPCloudAuthToken,
 	}
 }
 
@@ -160,6 +164,12 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"token", "drive_id", "drive_type"}
 	case DriverGDrive, DriverHuaweiDrive:
 		keys = []string{"token"}
+	case DriverDropbox, DriverPCloud:
+		keys = []string{"token"}
+	case DriverMega:
+		keys = []string{"session_id", "master_key"}
+	case DriverICloudDrive:
+		keys = []string{"trust_token", "cookies"}
 	}
 	expected := cloneStringMap(spec.Config)
 	var mu sync.Mutex
@@ -362,6 +372,31 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			return nil, err
 		}
 	}
+	if spec.Driver == DriverPCloud && strings.TrimSpace(spec.Config["token"]) == "" {
+		fetchToken := f.pcloudTokenFetcher
+		if fetchToken == nil {
+			fetchToken = fetchPCloudAuthToken
+		}
+		token, err := fetchToken(
+			ctx,
+			NormalizePCloudHostname(spec.Config["hostname"]),
+			strings.TrimSpace(spec.Config["username"]),
+			spec.Config["password"],
+			effectiveProxy,
+			insecureSkipVerify,
+		)
+		if err != nil {
+			return nil, ClassifyError(err)
+		}
+		cfg := cloneStringMap(spec.Config)
+		cfg["token"] = token
+		spec.Config = cfg
+		if persistUpdate != nil {
+			if err := persistUpdate(map[string]string{"token": token}); err != nil {
+				return nil, fmt.Errorf("save pcloud token: %w", err)
+			}
+		}
+	}
 
 	instanceID := ulid.Make().String()
 	baseSection := sanitizeSectionName(fmt.Sprintf("%s_%s_%s", spec.Driver, spec.ID, instanceID))
@@ -442,7 +477,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	var rfs fs.Fs
 	open := func() error {
 		var openErr error
-		rfs, openErr = fs.NewFs(rcloneCtx, fsSpec)
+		openRclone := f.rcloneOpen
+		if openRclone == nil {
+			openRclone = fs.NewFs
+		}
+		rfs, openErr = openRclone(rcloneCtx, fsSpec)
 		return openErr
 	}
 	if nutstore != nil {
@@ -1375,6 +1414,103 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		if strings.TrimSpace(vals["skip_gdocs"]) == "" {
 			vals["skip_gdocs"] = "true"
 		}
+
+	case DriverDropbox:
+		vals["type"] = "dropbox"
+		vals["token"] = strings.TrimSpace(spec.Config["token"])
+		for _, key := range []string{"client_id", "client_secret", "chunk_size"} {
+			if value := strings.TrimSpace(spec.Config[key]); value != "" {
+				vals[key] = value
+			} else {
+				delete(vals, key)
+			}
+		}
+		if strings.TrimSpace(vals["chunk_size"]) == "" {
+			vals["chunk_size"] = "48Mi"
+		}
+		for _, key := range []string{"shared_files", "shared_folders", "skip_shared_folders", "skip_unowned_folders"} {
+			if value := strings.TrimSpace(spec.Config[key]); value != "" {
+				vals[key] = value
+			} else {
+				delete(vals, key)
+			}
+		}
+
+	case DriverMega:
+		vals["type"] = "mega"
+		vals["user"] = strings.TrimSpace(spec.Config["user"])
+		vals["2fa"] = strings.TrimSpace(spec.Config["2fa"])
+		if rawPass := spec.Config["pass"]; rawPass != "" {
+			obscured, err := EnsureObscured(rawPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure mega password: %w", err)
+			}
+			vals["pass"] = obscured
+		} else {
+			delete(vals, "pass")
+		}
+		for _, key := range []string{"hard_delete", "use_https"} {
+			if value := strings.TrimSpace(spec.Config[key]); value != "" {
+				vals[key] = value
+			} else {
+				vals[key] = "false"
+			}
+		}
+
+	case DriverPCloud:
+		vals["type"] = "pcloud"
+		vals["token"] = strings.TrimSpace(spec.Config["token"])
+		if vals["token"] == "" {
+			return nil, errors.New("pcloud token is missing")
+		}
+		vals["hostname"] = NormalizePCloudHostname(spec.Config["hostname"])
+		vals["root_folder_id"] = normalizePCloudRootFolderID(spec.Config["root_folder_id"])
+		vals["username"] = strings.TrimSpace(spec.Config["username"])
+		if vals["username"] == "" {
+			delete(vals, "username")
+		}
+		for _, key := range []string{"client_id", "client_secret"} {
+			if value := strings.TrimSpace(spec.Config[key]); value != "" {
+				vals[key] = value
+			} else {
+				delete(vals, key)
+			}
+		}
+		if rawPass := spec.Config["password"]; rawPass != "" {
+			obscured, err := EnsureObscured(rawPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure pcloud password: %w", err)
+			}
+			vals["password"] = obscured
+		} else {
+			delete(vals, "password")
+		}
+
+	case DriverICloudDrive:
+		vals["type"] = "iclouddrive"
+		vals["service"] = "drive"
+		vals["apple_id"] = strings.TrimSpace(spec.Config["apple_id"])
+		if rawPass := spec.Config["password"]; rawPass != "" {
+			obscured, err := EnsureObscured(rawPass)
+			if err != nil {
+				return nil, fmt.Errorf("obscure icloud password: %w", err)
+			}
+			vals["password"] = obscured
+		} else {
+			delete(vals, "password")
+		}
+		for _, key := range []string{"trust_token", "cookies", "client_id"} {
+			if value := strings.TrimSpace(spec.Config[key]); value != "" {
+				vals[key] = value
+			} else {
+				delete(vals, key)
+			}
+		}
+		region, err := NormalizeICloudRegion(spec.Config["region"])
+		if err != nil {
+			return nil, err
+		}
+		vals["region"] = region
 
 	case DriverQuark, DriverUC:
 		vals["type"] = string(spec.Driver)

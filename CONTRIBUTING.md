@@ -14,7 +14,7 @@
 2. **依赖许可证白名单**：
    - 新增的 Go 模块（`go.mod`）或前端依赖（`web/package.json`）必须使用与 Apache-2.0 兼容的宽松开源协议（如 `MIT`、`Apache-2.0`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`MPL-2.0`）。
 3. **严禁引入 `rclone/backend/all`**：
-   - 为将静态单二进制体积控制在 ~28 MB 内并保持依赖可控，只允许按需空白引入所需 rclone 后端（当前仅 `webdav`、`onedrive`、`drive`、`crypt`），禁止引入 `github.com/rclone/rclone/backend/all`。
+   - 为保持依赖可控，只允许按需空白引入所需 rclone 后端（当前为 `webdav`、`onedrive`、`drive`、`sftp`、`smb`、`crypt`、`dropbox`、`mega`、`pcloud`、`iclouddrive`），禁止引入 `github.com/rclone/rclone/backend/all`。
 4. **安全与隐私底线**：
    - 任何测试夹具、日志样本或诊断报告中，严禁提交真实的 OAuth `client_secret`、`refresh_token`、网盘密码、夸克 `Cookie`（含 `__puus` / `__pus`）或加密密码。
    - 新增配置字段若包含敏感凭据，必须同步更新 `store.MaskRemoteSecrets` 与 `internal/api/handlers_phase3.go` 中的诊断包脱敏规则。

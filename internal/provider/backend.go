@@ -31,6 +31,10 @@ const (
 	DriverHuaweiDrive DriverType = "huaweidrive"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
+	DriverDropbox     DriverType = "dropbox"
+	DriverMega        DriverType = "mega"
+	DriverPCloud      DriverType = "pcloud"
+	DriverICloudDrive DriverType = "iclouddrive"
 	DriverSFTP        DriverType = "sftp"
 	DriverSMB         DriverType = "smb"
 	DriverS3          DriverType = "s3"
@@ -41,7 +45,8 @@ func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
 		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
-		DriverHuaweiDrive, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+		DriverHuaweiDrive, DriverOneDrive, DriverGDrive, DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive,
+		DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
 		return false
@@ -66,6 +71,7 @@ const (
 	HashSHA1     HashAlgo = "sha1"
 	HashSHA256   HashAlgo = "sha256"
 	HashQuickXor HashAlgo = "quickxor"
+	HashDropbox  HashAlgo = "dropbox"
 )
 
 // Sentinel errors returned by storage providers for consistent engine classification.
@@ -150,6 +156,54 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			PreferredHash:       HashMD5,
 			CaseInsensitive:     false,
 			AllowsDuplicateName: true,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverDropbox:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashDropbox,
+			CaseInsensitive:     true,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverMega:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: true,
+			DefaultConcurrency:  2,
+			DefaultQPS:          0,
+		}
+	case DriverPCloud:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+		}
+	case DriverICloudDrive:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     true,
+			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          0,
 		}

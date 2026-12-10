@@ -13,7 +13,11 @@ import (
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
 	_ "github.com/rclone/rclone/backend/crypt"
 	_ "github.com/rclone/rclone/backend/drive"
+	_ "github.com/rclone/rclone/backend/dropbox"
+	_ "github.com/rclone/rclone/backend/iclouddrive"
+	_ "github.com/rclone/rclone/backend/mega"
 	_ "github.com/rclone/rclone/backend/onedrive"
+	_ "github.com/rclone/rclone/backend/pcloud"
 	_ "github.com/rclone/rclone/backend/sftp"
 	_ "github.com/rclone/rclone/backend/smb"
 	_ "github.com/rclone/rclone/backend/webdav"
@@ -139,6 +143,12 @@ func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled bool, rateLi
 				caps.PreferredHash = HashSHA1
 			default:
 				caps.PreferredHash = HashNone
+			}
+		}
+		if driver == DriverPCloud {
+			hashes := rfs.Hashes()
+			if !hashes.Contains(hash.MD5) && hashes.Contains(hash.SHA1) {
+				caps.PreferredHash = HashSHA1
 			}
 		}
 	}
@@ -714,6 +724,20 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
 			return algo, h
 		}
+	case DriverPCloud:
+		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
+			return algo, h
+		}
+		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
+			return algo, h
+		}
+	case DriverDropbox:
+		var dropboxHash hash.Type
+		if err := dropboxHash.Set("dropbox"); err == nil {
+			if algo, h, ok := tryHash(dropboxHash, HashDropbox); ok {
+				return algo, h
+			}
+		}
 	case DriverPan115, DriverAliyunDrive:
 		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
 			return algo, h
@@ -816,6 +840,7 @@ func ClassifyError(err error) error {
 		strings.Contains(msg, "invalidauthenticationtoken") ||
 		strings.Contains(msg, "token has been expired or revoked") ||
 		strings.Contains(msg, "token expired") ||
+		strings.Contains(msg, "trust token") ||
 		strings.Contains(msg, "unauthorized") {
 		return fmt.Errorf("%w: %v", ErrAuthExpired, err)
 	}

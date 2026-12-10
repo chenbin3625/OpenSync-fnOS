@@ -4,7 +4,7 @@
 
 > [!NOTE]
 > **v0.6.0 架构演进同步说明（保留下方初稿设计脉络）**
-> - **9 大存储驱动**：rclone 按需引入扩展至 6 个轻量后端（`webdav`、`onedrive`、`drive`、`sftp`、`smb`、`crypt`，严禁 `backend/all`）；新增 3 个纯 Go 零外部依赖驱动：`internal/provider/quark`（夸克网盘 + UC Profile）、`internal/provider/pan123`（123 云盘开放平台 OpenAPI + 个人 Web 双协议）与 `internal/provider/s3`（纯 Go SigV4 S3 兼容对象存储，未引入 AWS SDK v2），静态单文件约 **~30 MB**；均参考 MIT 许可思路独立适配并保持 Apache-2.0 零 AGPL 合规。
+> - **存储驱动**：rclone 按需引入 10 个轻量后端（`webdav`、`onedrive`、`drive`、`sftp`、`smb`、`crypt`、`dropbox`、`mega`、`pcloud`、`iclouddrive`，严禁 `backend/all`）；新增 3 个纯 Go 零外部依赖驱动：`internal/provider/quark`（夸克网盘 + UC Profile）、`internal/provider/pan123`（123 云盘开放平台 OpenAPI + 个人 Web 双协议）与 `internal/provider/s3`（纯 Go SigV4 S3 兼容对象存储，未引入 AWS SDK v2）；均参考 MIT 许可思路独立适配并保持 Apache-2.0 零 AGPL 合规。
 > - **夸克 App 扫码登录与长传保活**：新增零依赖纯 Go 二维码与 CAS 扫码登录接口（`/api/v1/remotes/quark/qr/*`）、45 分钟长传保活及原子覆盖替换。
 > - **SFTP TOFU 主机公钥校验**：新增 `internal/provider/sftp_hostkey.go` 与 `POST /api/v1/remotes/sftp/hostkey`，支持不发送凭据抓取 SSH 服务器公钥与 SHA256 指纹并归一化写入 `host_keys`。
 > - **跨重启大文件分片断点续传**：执行器为非加密任务在 `<dataDir>/upload_resume/` 持久化每任务每文件断点状态，经 `provider.WithUploadResumePath` 透传给夸克/UC、123 云盘与 S3（`rclone crypt` 模式因随机 Nonce 自动跳过分片续传）。
@@ -21,13 +21,13 @@
 | --- | --- | --- |
 | 开源许可 | **Apache-2.0** | 与 rclone（MIT）、Semi Design（MIT）、`modernc.org/sqlite`（BSD-3）完全兼容。**合规红线**：严禁引入任何 AGPL-3.0 / GPL 源码；`quark`、`pan123`、`s3` 均为纯 Go 标准库实现（参考 MIT 许可的 `OpenSync-fnOS` 思路/协议并独立适配） |
 | 应用形态 | 原生 fpk，`run-as: root` + 应用层路径沙箱，`x86` + `arm` 双包 | 与 fnOS 官方应用（`trim.sync_server`、`trim.photos` 等）一致：在 fnOS btrfs TrimACL 上，任意 `chmod()` 会触发内核 `trim_acl_chmod()` 写入 `<exclude inheritance permissions>` 并截断父目录对 `package` 用户的 ACL 继承；改为 `run-as: root` 后由 `TRIM_DATA_ACCESSIBLE_PATHS` + `os.OpenRoot` 强制收口授权边界，二进制采用 `CGO_ENABLED=0` 静态编译 |
-| 存储访问层 | rclone 当 Go 库（**按需 import 6 个轻量后端**）+ 3 个纯 Go `fs.Fs` 驱动 | 只空白引入 `webdav`、`onedrive`、`drive`、`sftp`、`smb`、`crypt`，**严禁引入 `backend/all`**，纯 Go `s3` 未引入 AWS SDK v2，静态二进制体积压在 ~30 MB 左右；用 `config.SetData` 接管 rclone 配置到 SQLite，彻底消灭磁盘上的 `rclone.conf` |
+| 存储访问层 | rclone 当 Go 库（**按需 import 10 个轻量后端**）+ 3 个纯 Go `fs.Fs` 驱动 | 只空白引入 `webdav`、`onedrive`、`drive`、`sftp`、`smb`、`crypt`、`dropbox`、`mega`、`pcloud`、`iclouddrive`，**严禁引入 `backend/all`**，纯 Go `s3` 未引入 AWS SDK v2；用 `config.SetData` 接管 rclone 配置到 SQLite，彻底消灭磁盘上的 `rclone.conf` |
 | 支持存储 | 首发 4 家 → **v0.6.0 九大驱动**（WebDAV、夸克、UC、123 云盘、OneDrive、Google Drive、SFTP、SMB、S3） | 覆盖公有网盘、个人/商业云盘、局域网共享与 S3 对象存储；针对 Google Drive 提供 BYOC/公网回调与代理，针对夸克提供扫码登录与 `__puus` 自动续期，针对 SFTP 提供 TOFU 公钥校验 |
 | 访问控制 | **仅管理员、无多用户、无登录页** | `app/ui/config` 设 `"allUsers": false`，只监听 `$TRIM_APPDEST/app.sock`。不建用户表、不做 JWT/Session、不调 `trim.file.checkUserACL`；仅保留 10 行网关防误入中间件校验 `X-Trim-Isadmin == "true"`（`--dev` 模式可关） |
 | 状态库 | SQLite WAL（`modernc.org/sqlite`）+ 读写分离连接池 | 写库 `MaxOpenConns(1)` 消除 `SQLITE_BUSY`，读库 `MaxOpenConns(4)` 保证同步扫描期间前端查询零阻塞；`cache_size=-16000` 控内存 |
 | 代理支持 | 全局 + 单网盘级 `HTTP/HTTPS/SOCKS5` 代理 | **新增刚需**：国内 NAS 访问 Google Drive / OneDrive / 海外 S3 可走代理，夸克 / UC / 123 云盘 / 内网存储支持 `direct` 直连 |
 | 前端栈 | **React 18 + TypeScript + Vite + Semi Design** | 替换 Vue 3；使用 `@douyinfe/semi-ui`、`zustand`、`@tanstack/react-query`；`vite.config.ts` 设 `base: './'` + `HashRouter` 适配 fnOS 统一网关路径前缀，`go:embed` 打进单二进制 |
-| 客户端加密 | rclone `crypt` 兼容格式 | 通过自定义 `config.Storage` + `fs.Register("quark"/"uc"/"pan123"/"s3")` 让 `rclone/backend/crypt` 原生包装全部 9 个后端，用户脱离本应用也能用开源 `rclone` 解密 |
+| 客户端加密 | rclone `crypt` 兼容格式 | 通过自定义 `config.Storage` + `fs.Register("quark"/"uc"/"pan123"/"s3")` 让 `rclone/backend/crypt` 原生包装全部已注册后端，用户脱离本应用也能用开源 `rclone` 解密 |
 
 ### 1.2 系统总体架构
 
@@ -439,7 +439,7 @@ type Backend interface {
 ```
 
 **四个关键工程设计**：
-1. **按需引入 rclone 后端**：仅 import `backend/webdav`、`backend/onedrive`、`backend/drive`、`backend/sftp`、`backend/smb`、`backend/crypt`（v0.6.0 共 6 个轻量后端），**严禁引入 `backend/all`**，并在 `go.mod` 中锁定 rclone 具体版本；S3 未引入 AWS SDK v2 而采用零依赖纯 Go SigV4 实现，静态单文件体积保持约 ~30 MB。
+1. **按需引入 rclone 后端**：仅 import `backend/webdav`、`backend/onedrive`、`backend/drive`、`backend/sftp`、`backend/smb`、`backend/crypt`、`backend/dropbox`、`backend/mega`、`backend/pcloud`、`backend/iclouddrive`（共 10 个轻量后端），**严禁引入 `backend/all`**，并在 `go.mod` 中锁定 rclone 具体版本；S3 未引入 AWS SDK v2 而采用零依赖纯 Go SigV4 实现。
 2. **自定义 `config.Storage` 接管 rclone 配置**：启动时调用 `config.SetData(sqliteStorage)`。当 `oauthutil` 刷新 OneDrive/GDrive Token、123 云盘刷新开放平台 Token 或夸克/UC 驱动更新 `__puus` Cookie 时，自动经由 `config.Storage.SetValue` 或持久化回调加密写回 `remotes.config_enc`，彻底无 `rclone.conf` 文件并发冲突。
 3. **统一 `crypt` 加密包装**：自研纯 Go 驱动（`quark`、`uc`、`pan123`、`s3`）均通过 `fs.Register` 注册进 rclone 注册表。当任务关联的网盘开启 `crypt_enabled=1` 时，`sqliteStorage` 动态暴露虚拟段 `crypt_<remote_id>` 指向 `<remote_id>:<root>`，再通过 `fs.NewFs(ctx, "crypt_<remote_id>:")` 实例化，**全部 9 个驱动自动获得完全一致且与开源 rclone 互通的加密能力**。
 4. **独立 HTTP Transport 与代理注入**：每个 `Backend` 通过 `fs.AddConfig(ctx)` 注入独立 `fs.ConfigInfo`（带专属 `Proxy`、限速器与超时配置），不同网盘可独立选择「走代理」或「直连」（例如夸克/UC/123 云盘/内网 MinIO 设为 `direct`，Google Drive / OneDrive 走代理）。
@@ -544,7 +544,7 @@ opensync/
 │   │   ├── backend.go               # Backend 接口 & Capabilities & WithUploadResumePath
 │   │   ├── factory.go               # 驱动工厂、代理注入与 crypt 包装
 │   │   ├── rclone_storage.go        # 实现 rclone config.Storage（读写 SQLite）
-│   │   ├── rclone_backend.go        # 按需引入 6 个轻量 rclone 后端 (webdav/onedrive/drive/sftp/smb/crypt)
+│   │   ├── rclone_backend.go        # 按需引入 10 个轻量 rclone 后端 (webdav/onedrive/drive/sftp/smb/crypt/dropbox/mega/pcloud/iclouddrive)
 │   │   ├── rclone_quark.go          # 夸克 / UC 的 rclone fs.Fs 适配层
 │   │   ├── rclone_pan123.go         # 123 云盘的 rclone fs.Fs 适配层
 │   │   ├── rclone_s3.go             # 纯 Go S3 的 rclone fs.Fs 适配层
@@ -593,7 +593,7 @@ func AdminOnlyMiddleware(devMode bool) func(http.Handler) http.Handler {
 
 | 分组 | 方法与路径 | 说明 |
 | --- | --- | --- |
-| **系统与目录** | `GET /api/v1/system/info` | 应用版本、架构、Go 版本、inotify 已用/上限、fnOS 开放 API 状态与支持的 9 大驱动列表 |
+| **系统与目录** | `GET /api/v1/system/info` | 应用版本、架构、Go 版本、inotify 已用/上限、fnOS 开放 API 状态与支持的存储驱动列表 |
 | | `GET /api/v1/system/folders?path=` | 列出已授权根目录（优先调 `trim.file.getSharedAccessibleFolders`，降级读 `TRIM_DATA_ACCESSIBLE_PATHS`）及子目录；通过 `trim.file.convertPath`（60 秒 TTL 缓存与子路径推导）返回 `display_path` 并严格校验路径越界 |
 | | `GET /PUT /api/v1/system/settings` | 读写全局代理（HTTP/SOCKS5）、全局上下行限速、分时段限速、日志保留天数、回收站保留天数 |
 | | `POST /api/v1/system/proxy/test` | 测试代理到 `graph.microsoft.com` / `www.googleapis.com` / `drive-pc.quark.cn` 连通性与延迟 |
