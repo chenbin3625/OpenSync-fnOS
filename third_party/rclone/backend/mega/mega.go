@@ -17,6 +17,7 @@ Improvements:
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -53,7 +54,7 @@ const (
 
 var (
 	megaCacheMu sync.Mutex                // mutex for the below
-	megaCache   = map[string]*mega.Mega{} // cache logged in Mega's by user
+	megaCache   = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
 )
 
 // Register with Fs
@@ -155,6 +156,28 @@ type Fs struct {
 	mkdirMu    sync.Mutex   // used to serialize calls to mkdir / rmdir
 }
 
+// megaCacheKey identifies a Mega client and the settings captured by its
+// HTTP transport.  Keeping these values in the key prevents one remote from
+// reusing another remote's credentials, proxy, TLS, or retry configuration
+// while preserving the shared in-memory node tree for identical remotes.
+type megaCacheKey struct {
+	user                 string
+	auth                 string
+	httpProxy            string
+	insecureSkipVerify   bool
+	useHTTPS             bool
+	lowLevelRetries      int
+	debug                bool
+	tpsLimit             float64
+	tpsLimitBurst        int
+	connectTimeout       time.Duration
+	timeout              time.Duration
+	disableHTTP2         bool
+	disableHTTPKeepAlive bool
+	noGzip                bool
+	userAgent             string
+}
+
 // Object describes a mega object
 //
 // Will definitely have info but maybe not meta.
@@ -196,6 +219,88 @@ func parsePath(path string) (root string) {
 	return
 }
 
+func validateMegaOptions(opt *Options) error {
+	if opt == nil {
+		return errors.New("mega options are required")
+	}
+	opt.User = strings.TrimSpace(opt.User)
+	if opt.User == "" {
+		return errors.New("mega user is required")
+	}
+
+	hasSessionID := strings.TrimSpace(opt.SessionID) != ""
+	hasMasterKey := strings.TrimSpace(opt.MasterKey) != ""
+	if hasSessionID != hasMasterKey {
+		return errors.New("mega session_id and master_key must be provided together")
+	}
+	if hasMasterKey {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
+		if err != nil {
+			return fmt.Errorf("couldn't decode master key: %w", err)
+		}
+		if len(decoded) == 0 {
+			return errors.New("mega master_key must not be empty")
+		}
+	}
+	if !hasSessionID && opt.Pass == "" {
+		return errors.New("mega pass is required when session_id and master_key are not set")
+	}
+	return nil
+}
+
+func makeMegaCacheKey(opt Options, ci *fs.ConfigInfo) megaCacheKey {
+	key := megaCacheKey{
+		user:      strings.ToLower(strings.TrimSpace(opt.User)),
+		auth:      megaAuthFingerprint(opt),
+		useHTTPS:  opt.UseHTTPS,
+		debug:     opt.Debug,
+	}
+	if ci != nil {
+		key.httpProxy = ci.HTTPProxy
+		key.insecureSkipVerify = ci.InsecureSkipVerify
+		key.lowLevelRetries = ci.LowLevelRetries
+		key.tpsLimit = ci.TPSLimit
+		key.tpsLimitBurst = ci.TPSLimitBurst
+		key.connectTimeout = time.Duration(ci.ConnectTimeout)
+		key.timeout = time.Duration(ci.Timeout)
+		key.disableHTTP2 = ci.DisableHTTP2
+		key.disableHTTPKeepAlive = ci.DisableHTTPKeepAlives
+		key.noGzip = ci.NoGzip
+		key.userAgent = ci.UserAgent
+	}
+	return key
+}
+
+func megaAuthFingerprint(opt Options) string {
+	var auth string
+	if strings.TrimSpace(opt.SessionID) != "" {
+		auth = "session\x00" + strings.TrimSpace(opt.SessionID) + "\x00" + strings.TrimSpace(opt.MasterKey)
+	} else {
+		auth = "password\x00" + opt.Pass + "\x00" + opt.TwoFA
+	}
+	sum := sha256.Sum256([]byte(auth))
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func megaSessionFingerprint(sessionID string, masterKey []byte) string {
+	auth := "session\x00" + strings.TrimSpace(sessionID) + "\x00" + base64.StdEncoding.EncodeToString(masterKey)
+	sum := sha256.Sum256([]byte(auth))
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func classifyMegaLoginError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, mega.ESID) {
+		return fmt.Errorf("%s: %w: %v", operation, fs.ErrorAuthExpired, err)
+	}
+	if errors.Is(err, mega.ERATELIMIT) {
+		return fmt.Errorf("%s: %w: %v", operation, fs.ErrorRateLimitExceeded, err)
+	}
+	return fmt.Errorf("%s: %w", operation, err)
+}
+
 // shouldRetry returns a boolean as to whether this err deserves to be
 // retried.  It returns the err as a convenience
 func shouldRetry(ctx context.Context, err error) (bool, error) {
@@ -230,7 +335,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("couldn't decrypt password: %w", err)
 		}
 	}
+	if err := validateMegaOptions(opt); err != nil {
+		return nil, err
+	}
 	ci := fs.GetConfig(ctx)
+	cacheKey := makeMegaCacheKey(*opt, ci)
 
 	// Create Fs
 	root = parsePath(root)
@@ -245,14 +354,16 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		CanHaveEmptyDirectories: true,
 	}).Fill(ctx, f)
 
-	// cache *mega.Mega on username so we can reuse and share
+	// Cache *mega.Mega on the normalized account, authentication material,
+	// and transport settings so identical remotes share their in-memory tree
+	// without crossing credential or network boundaries.
 	// them between remotes.  They are expensive to make as they
 	// contain all the objects and sharing the objects makes the
 	// move code easier as we don't have to worry about mixing
 	// them up between different remotes.
 	megaCacheMu.Lock()
 	defer megaCacheMu.Unlock()
-	srv := megaCache[opt.User]
+	srv := megaCache[cacheKey]
 	if srv == nil {
 		srv = mega.New().SetClient(fshttp.NewClient(ctx))
 		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
@@ -266,30 +377,35 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			})
 		}
 
-		if opt.SessionID == "" {
+		if strings.TrimSpace(opt.SessionID) == "" {
 			fs.Debugf(f, "Using username and password to initialize the Mega API")
 			err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
 			if err != nil {
-				return nil, fmt.Errorf("couldn't login: %w", err)
+				return nil, classifyMegaLoginError("couldn't login", err)
 			}
 			m.Set(sessionIDConfigKey, srv.GetSessionID())
 			encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
 			m.Set(masterKeyConfigKey, encodedMasterKey)
 		} else {
 			fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
-			decodedMasterKey, err := base64.StdEncoding.DecodeString(opt.MasterKey)
+			decodedMasterKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
 			if err != nil {
 				return nil, fmt.Errorf("couldn't decode master key: %w", err)
 			}
 			err = srv.LoginWithKeys(opt.SessionID, decodedMasterKey)
 			if err != nil {
-				return nil, fmt.Errorf("login with previous auth keys failed: %w", err)
+				return nil, classifyMegaLoginError("login with previous auth keys failed", err)
 			}
 		}
-		// Cache the session so all Fs instances of this user share
-		// it - the move code relies on all objects being in the same
-		// in-memory tree.
-		megaCache[opt.User] = srv
+		// Cache the session so all Fs instances with the same authentication
+		// and transport settings share it. A password login also gets a
+		// session-key alias so a persisted session can reuse the same tree.
+		megaCache[cacheKey] = srv
+		if strings.TrimSpace(opt.SessionID) == "" {
+			persistedKey := cacheKey
+			persistedKey.auth = megaSessionFingerprint(srv.GetSessionID(), srv.GetMasterKey())
+			megaCache[persistedKey] = srv
+		}
 	}
 	f.srv = srv
 
