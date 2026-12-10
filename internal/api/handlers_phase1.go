@@ -422,6 +422,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		oldAppleID, oldICloudRegion := existing.Config["apple_id"], existing.Config["region"]
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -458,6 +459,17 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		provided := func(key string) bool {
 			v := strings.TrimSpace(req.Config[key])
 			return v != "" && v != "********"
+		}
+		if existing.Driver == string(provider.DriverICloudDrive) && req.Config != nil {
+			accountChanged := !strings.EqualFold(strings.TrimSpace(oldAppleID), strings.TrimSpace(existing.Config["apple_id"]))
+			if accountChanged && !provided("trust_token") {
+				return errors.New("更换 Apple ID 时，请提交新账号的 trust token")
+			}
+			previousRegion, _ := provider.NormalizeICloudRegion(oldICloudRegion)
+			nextRegion, _ := provider.NormalizeICloudRegion(existing.Config["region"])
+			if (accountChanged || previousRegion != nextRegion || provided("trust_token")) && !provided("cookies") {
+				clearCredential("cookies")
+			}
 		}
 		if existing.Driver == string(provider.DriverWopan) || existing.Driver == string(provider.DriverBaiduPan) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
@@ -1666,31 +1678,23 @@ func (s *Server) handleBaiduPanExchange(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleICloudDriveAuthStart(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		AppleID  string `json:"apple_id"`
-		Password string `json:"password"`
-		ClientID string `json:"client_id"`
-	}
+	var req provider.ICloudDriveAuthOptions
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	sid := ulid.Make().String()
-	session, err := provider.NewICloudDriveAuthSession(
-		"opensync-icloud-"+sid,
-		req.AppleID,
-		req.Password,
-		req.ClientID,
-	)
+	req.ProxyURL = s.resolveProxy(r.Context(), req.ProxyURL)
+	session, err := provider.NewICloudDriveAuthSession(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_ICLOUD_AUTH", err.Error())
 		return
 	}
 	step, err := session.Start(r.Context())
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "ICLOUD_AUTH_FAILED", err.Error())
+		writeICloudDriveAuthFailure(w, "ICLOUD_AUTH_FAILED", err)
 		return
 	}
+	sid := ulid.Make().String()
 	if !step.Done {
 		s.oauthSessions.mu.Lock()
 		s.oauthSessions.pruneLocked(time.Now())
@@ -1730,7 +1734,7 @@ func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Reques
 
 	step, err := entry.Session.Continue(r.Context(), req.Result)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "ICLOUD_AUTH_STEP_FAILED", err.Error())
+		writeICloudDriveAuthFailure(w, "ICLOUD_AUTH_STEP_FAILED", err)
 		return
 	}
 	if step.Done {
@@ -1746,6 +1750,19 @@ func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Reques
 		s.oauthSessions.mu.Unlock()
 	}
 	writeData(w, http.StatusOK, map[string]any{"step": step})
+}
+
+func writeICloudDriveAuthFailure(w http.ResponseWriter, code string, err error) {
+	err = provider.ClassifyError(err)
+	status := http.StatusBadGateway
+	if errors.Is(err, provider.ErrRateLimited) {
+		status = http.StatusTooManyRequests
+		if retryAfter := provider.RateLimitRetryAfter(err); retryAfter > 0 {
+			seconds := (retryAfter-1)/time.Second + 1
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		}
+	}
+	writeError(w, status, code, err.Error())
 }
 
 func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {

@@ -314,6 +314,7 @@ export interface ICloudDriveAuthStep {
   done: boolean;
   apple_id?: string;
   client_id?: string;
+  region?: 'global' | 'china';
   trust_token?: string;
   cookies?: string;
 }
@@ -1102,6 +1103,9 @@ export const api = {
     apple_id: string;
     password: string;
     client_id?: string;
+    region: 'global' | 'china';
+    proxy_url?: string;
+    insecure_skip_verify?: boolean;
   }) =>
     request<ICloudDriveAuthStartResult>('api/v1/remotes/oauth/iclouddrive/start', {
       method: 'POST',

@@ -1861,6 +1861,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 	case DriverICloudDrive:
 		vals["type"] = "iclouddrive"
 		vals["service"] = "drive"
+		vals["disable_webservices_cache"] = "true"
 		vals["apple_id"] = strings.TrimSpace(spec.Config["apple_id"])
 		if rawPass := spec.Config["password"]; rawPass != "" {
 			obscured, err := EnsureObscured(rawPass)

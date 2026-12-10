@@ -66,6 +66,7 @@ export interface InternationalRcloneAuthFieldsProps {
   onChange: (patch: Partial<InternationalRcloneAuthState>) => void;
   isEdit?: boolean;
   proxyUrl?: string;
+  insecureSkipVerify?: boolean;
 }
 
 const SECTION_STYLE: React.CSSProperties = {
@@ -227,7 +228,7 @@ export function buildInternationalRcloneConfig(
   if (state.icloudPassword) config.password = state.icloudPassword;
   if (state.icloudTrustToken.trim()) config.trust_token = state.icloudTrustToken.trim();
   if (state.icloudCookies.trim()) config.cookies = state.icloudCookies.trim();
-  if (state.icloudClientId.trim()) config.client_id = state.icloudClientId.trim();
+  if (state.icloudClientId.trim() || existingConfig.client_id) config.client_id = state.icloudClientId.trim();
   return { config };
 }
 
@@ -260,6 +261,7 @@ export default function InternationalRcloneAuthFields({
   onChange,
   isEdit = false,
   proxyUrl,
+  insecureSkipVerify,
 }: InternationalRcloneAuthFieldsProps): JSX.Element {
   const [dropboxTab, setDropboxTab] = useState<'oauth' | 'token'>('oauth');
   const [dropboxSession, setDropboxSession] = useState<ProviderOAuthStartResult | null>(null);
@@ -346,9 +348,10 @@ export default function InternationalRcloneAuthFields({
     if (step.done) {
       const patch: Partial<InternationalRcloneAuthState> = {};
       if (step.trust_token) patch.icloudTrustToken = step.trust_token;
-      if (step.cookies) patch.icloudCookies = step.cookies;
+      patch.icloudCookies = step.cookies ?? '';
       if (step.apple_id) patch.icloudAppleId = step.apple_id;
       if (step.client_id) patch.icloudClientId = step.client_id;
+      if (step.region) patch.icloudRegion = step.region;
       onChange(patch);
       setIcloudAuthorized(true);
       setIcloudSession(null);
@@ -383,6 +386,9 @@ export default function InternationalRcloneAuthFields({
         apple_id: state.icloudAppleId.trim(),
         password: state.icloudPassword,
         client_id: state.icloudClientId.trim() || undefined,
+        region: state.icloudRegion,
+        proxy_url: proxyUrl?.trim() || undefined,
+        insecure_skip_verify: insecureSkipVerify,
       });
       setIcloudSession(res);
       applyICloudStep(res.step);
@@ -774,16 +780,17 @@ export default function InternationalRcloneAuthFields({
             }}
           />
         </Field>
-        <Field label="区域" hint="rclone v1.76 没有 region 配置项，当前仍使用内置 Apple 端点；中国区仅记录选择。">
+        <Field label="区域" hint="中国大陆（云上贵州）账号可直接使用中国区端点。">
           <Select
             value={state.icloudRegion}
             optionList={[
-              { value: 'global', label: '全球（Global）' },
-              { value: 'china', label: '中国（China）' },
+              { value: 'global', label: '自动识别（从全球端点开始）' },
+              { value: 'china', label: '中国大陆（云上贵州）' },
             ]}
-            onChange={(value) =>
-              onChange({ icloudRegion: value as InternationalRcloneAuthState['icloudRegion'] })
-            }
+            onChange={(value) => {
+              onChange({ icloudRegion: value as InternationalRcloneAuthState['icloudRegion'] });
+              resetICloudFlow();
+            }}
           />
         </Field>
       </div>

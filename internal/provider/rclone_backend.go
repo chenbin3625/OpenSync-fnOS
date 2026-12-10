@@ -18,6 +18,7 @@ import (
 	_ "github.com/rclone/rclone/backend/drive"
 	_ "github.com/rclone/rclone/backend/dropbox"
 	_ "github.com/rclone/rclone/backend/iclouddrive"
+	icloudapi "github.com/rclone/rclone/backend/iclouddrive/api"
 	_ "github.com/rclone/rclone/backend/mega"
 	_ "github.com/rclone/rclone/backend/onedrive"
 	_ "github.com/rclone/rclone/backend/pcloud"
@@ -876,6 +877,18 @@ func ClassifyError(err error) error {
 	}
 	if errors.Is(err, fs.ErrorCantMove) || errors.Is(err, fs.ErrorCantDirMove) || errors.Is(err, fs.ErrorNotImplemented) {
 		return fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	var icloudResponse *icloudapi.ResponseError
+	if errors.As(err, &icloudResponse) {
+		switch icloudResponse.StatusCode {
+		case http.StatusTooManyRequests:
+			return &RateLimitError{RetryAfter: ParseRetryAfter(icloudResponse.RetryAfter, time.Now()), Message: icloudResponse.Error()}
+		case http.StatusUnauthorized, http.StatusMisdirectedRequest:
+			return fmt.Errorf("%w: %w", ErrAuthExpired, err)
+		}
+	}
+	if errors.Is(err, icloudapi.ErrAuthExpired) {
+		return fmt.Errorf("%w: %w", ErrAuthExpired, err)
 	}
 
 	msg := strings.ToLower(err.Error())

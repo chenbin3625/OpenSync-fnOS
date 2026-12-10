@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -33,7 +34,12 @@ type DriveService struct {
 
 // NewDriveService creates a new DriveService instance.
 func NewDriveService(icloud *Client) (*DriveService, error) {
-	return &DriveService{icloud: icloud, RootID: "FOLDER::com.apple.CloudDocs::root", endpoint: icloud.Session.AccountInfo.Webservices[WsDrive].URL, docsEndpoint: icloud.Session.AccountInfo.Webservices[WsDocs].URL}, nil
+	services := icloud.Session.AccountInfo.Webservices
+	drive, docs := services[WsDrive], services[WsDocs]
+	if drive == nil || drive.URL == "" || docs == nil || docs.URL == "" {
+		return nil, errors.New("iCloud account response is missing Drive service endpoints")
+	}
+	return &DriveService{icloud: icloud, RootID: "FOLDER::com.apple.CloudDocs::root", endpoint: drive.URL, docsEndpoint: docs.URL}, nil
 }
 
 // GetItemByDriveID retrieves a DriveItem by its Drive ID.
@@ -41,6 +47,9 @@ func (d *DriveService) GetItemByDriveID(ctx context.Context, id string, includeC
 	items, resp, err := d.GetItemsByDriveID(ctx, []string{id}, includeChildren)
 	if err != nil {
 		return nil, resp, err
+	}
+	if len(items) == 0 || items[0] == nil {
+		return nil, resp, errors.New("iCloud returned no Drive details for the requested item")
 	}
 	return items[0], resp, err
 }
@@ -233,10 +242,16 @@ func (d *DriveService) GetDownloadURLByDriveID(ctx context.Context, id string) (
 	}
 
 	var url string
+	if filer == nil {
+		return "", resp, errors.New("iCloud returned no download URL")
+	}
 	if filer.DataToken != nil {
 		url = filer.DataToken.URL
-	} else {
+	} else if filer.PackageToken != nil {
 		url = filer.PackageToken.URL
+	}
+	if url == "" {
+		return "", resp, errors.New("iCloud returned no download URL")
 	}
 
 	return url, resp, err
