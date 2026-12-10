@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,6 +334,61 @@ func (s *Server) openRemoteBackendWithProxyOptions(
 		RemoteRoot:            remotePath,
 		SkipCredentialRefresh: !persistCredentialRefresh,
 	})
+}
+
+func (s *Server) validateSMBTaskRoot(ctx context.Context, rem store.Remote, remotePath string) error {
+	if rem.Driver != string(provider.DriverSMB) {
+		return nil
+	}
+	clean := strings.Trim(strings.TrimSpace(remotePath), "/")
+	if clean == "" {
+		return errors.New("SMB 任务根必须包含共享名称，请从顶层共享列表中选择")
+	}
+	share := strings.SplitN(clean, "/", 2)[0]
+	proxyURL, _, err := s.remoteProxySnapshot(ctx, rem)
+	if err != nil {
+		return err
+	}
+	probe := rem
+	probe.CryptEnabled = false
+	probe.CryptConfig = nil
+	backend, err := s.openRemoteBackendWithProxyOptions(ctx, probe, "", &proxyURL, false, false, "", 0)
+	if err != nil {
+		return fmt.Errorf("SMB 共享校验失败: %w", err)
+	}
+	defer backend.Close()
+	entries, err := backend.List(ctx, "")
+	if err != nil {
+		return fmt.Errorf("SMB 共享校验失败: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir && strings.EqualFold(strings.TrimSpace(entry.Name), share) {
+			return nil
+		}
+	}
+	return fmt.Errorf("SMB 共享 %q 不可用，请从顶层共享列表中选择", share)
+}
+
+func (s *Server) openSMBBrowseBackend(
+	ctx context.Context,
+	rem store.Remote,
+	browsePath string,
+	resolvedProxyURL *string,
+) (provider.Backend, string, bool, error) {
+	if rem.Driver != string(provider.DriverSMB) || !rem.CryptEnabled {
+		backend, err := s.openRemoteBackendWithProxy(ctx, rem, "", resolvedProxyURL)
+		return backend, browsePath, false, err
+	}
+	clean := strings.Trim(strings.TrimSpace(browsePath), "/")
+	if clean == "" {
+		probe := rem
+		probe.CryptEnabled = false
+		probe.CryptConfig = nil
+		backend, err := s.openRemoteBackendWithProxy(ctx, probe, "", resolvedProxyURL)
+		return backend, "", true, err
+	}
+	backend, err := s.openRemoteBackendWithProxy(ctx, rem, clean, resolvedProxyURL)
+	return backend, "", true, err
 }
 
 func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
@@ -970,14 +1026,14 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
-	backend, err := s.openRemoteBackendWithProxy(ctx, rem, "", &proxyURL)
+	backend, backendPath, smbCryptRoot, err := s.openSMBBrowseBackend(ctx, rem, browsePath, &proxyURL)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BACKEND_OPEN_FAILED", err.Error())
 		return
 	}
 	defer backend.Close()
 
-	entries, err := backend.List(ctx, browsePath)
+	entries, err := backend.List(ctx, backendPath)
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
 			if updateErr := s.store.UpdateRemoteStatusIfCurrent(r.Context(), rem, inheritedProxy, "auth_expired", err.Error()); errors.Is(updateErr, store.ErrConflict) {
@@ -1011,9 +1067,13 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 		if !e.ModTime.IsZero() {
 			mt = e.ModTime.UTC().Format(time.RFC3339)
 		}
+		relPath := e.RelPath
+		if smbCryptRoot && strings.TrimSpace(browsePath) != "" {
+			relPath = path.Join(strings.Trim(browsePath, "/"), relPath)
+		}
 		out = append(out, browseEntry{
 			Name:    e.Name,
-			RelPath: e.RelPath,
+			RelPath: relPath,
 			IsDir:   e.IsDir,
 			Size:    e.Size,
 			ModTime: mt,

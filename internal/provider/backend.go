@@ -468,6 +468,17 @@ func ValidTaskRoot(p string) bool {
 	return p == "" || p == "/" || ValidRelativePath(strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/"))
 }
 
+// ValidSMBTaskRoot requires the first path segment to name an SMB share.
+// The share is checked by the SMB operation when the task connects, so an
+// incomplete connection can still be saved and edited before it is tested.
+func ValidSMBTaskRoot(p string) bool {
+	if !ValidTaskRoot(p) {
+		return false
+	}
+	clean := strings.Trim(strings.TrimSpace(p), "/")
+	return clean != ""
+}
+
 // DeltaChange represents an incremental change returned by Delta/Changes APIs.
 type DeltaChange struct {
 	RemoteID  string    `json:"remote_id,omitempty"`
