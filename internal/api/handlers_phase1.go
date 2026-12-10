@@ -819,6 +819,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "REMOTE_UPDATE_CONFLICT", "有任务正在运行或网盘配置已变化，请刷新后重试")
 		return
 	}
+	if errors.Is(err, provider.ErrInvalidWebDAVConfig) {
+		writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "REMOTE_UPDATE_FAILED", err.Error())
 		return
