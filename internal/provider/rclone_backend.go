@@ -17,6 +17,7 @@ import (
 	_ "github.com/rclone/rclone/backend/crypt"
 	_ "github.com/rclone/rclone/backend/dropbox"
 	_ "github.com/rclone/rclone/backend/iclouddrive"
+	icloudapi "github.com/rclone/rclone/backend/iclouddrive/api"
 	_ "github.com/rclone/rclone/backend/mega"
 	_ "github.com/rclone/rclone/backend/onedrive"
 	_ "github.com/rclone/rclone/backend/pcloud"
@@ -896,6 +897,18 @@ func ClassifyError(err error) error {
 		}
 		return err
 	}
+	var icloudResponse *icloudapi.ResponseError
+	if errors.As(err, &icloudResponse) {
+		switch icloudResponse.StatusCode {
+		case http.StatusTooManyRequests:
+			return &RateLimitError{RetryAfter: ParseRetryAfter(icloudResponse.RetryAfter, time.Now()), Message: icloudResponse.Error()}
+		case http.StatusUnauthorized, http.StatusMisdirectedRequest:
+			return fmt.Errorf("%w: %w", ErrAuthExpired, err)
+		}
+	}
+	if errors.Is(err, icloudapi.ErrAuthExpired) {
+		return fmt.Errorf("%w: %w", ErrAuthExpired, err)
+	}
 
 	msg := strings.ToLower(err.Error())
 
@@ -904,6 +917,7 @@ func ClassifyError(err error) error {
 		strings.Contains(msg, "invalidauthenticationtoken") ||
 		strings.Contains(msg, "token has been expired or revoked") ||
 		strings.Contains(msg, "token expired") ||
+		strings.Contains(msg, "session expired") ||
 		strings.Contains(msg, "trust token") ||
 		strings.Contains(msg, "unauthorized") {
 		return fmt.Errorf("%w: %v", ErrAuthExpired, err)
@@ -914,6 +928,7 @@ func ClassifyError(err error) error {
 		strings.Contains(msg, "ratelimitexceeded") ||
 		strings.Contains(msg, "userratelimitexceeded") ||
 		strings.Contains(msg, "activitylimitreached") ||
+		strings.Contains(msg, "rate limit exceeded") ||
 		strings.Contains(msg, "throttl") {
 		return &RateLimitError{Message: err.Error()}
 	}

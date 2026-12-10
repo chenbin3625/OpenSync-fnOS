@@ -35,6 +35,7 @@ type configAuthState struct {
 	SessionToken   string     `json:"t"`
 	ClientID       string     `json:"c"`
 	AccountCountry string     `json:"ac"`
+	DomainToUse    string     `json:"d,omitempty"`
 	Phones         []smsPhone `json:"p,omitempty"`
 }
 
@@ -53,6 +54,7 @@ func saveAuthSession(m configmap.Mapper, s *api.Session, phones []smsPhone) {
 		SessionToken:   s.SessionToken,
 		ClientID:       s.ClientID,
 		AccountCountry: s.AccountCountry,
+		DomainToUse:    s.DomainToUse,
 		Phones:         phones,
 	}
 	data, err := json.Marshal(st)
@@ -61,6 +63,7 @@ func saveAuthSession(m configmap.Mapper, s *api.Session, phones []smsPhone) {
 		return
 	}
 	m.Set(configAuthSession, base64.StdEncoding.EncodeToString(data))
+	m.Set(configCookies, s.GetCookieString())
 }
 
 func loadAuthSession(m configmap.Mapper) (*configAuthState, error) {
@@ -79,7 +82,7 @@ func loadAuthSession(m configmap.Mapper) (*configAuthState, error) {
 	return &st, nil
 }
 
-func restoreAuthSession(icloud *api.Client, st *configAuthState) {
+func restoreAuthSession(icloud *api.Client, st *configAuthState) error {
 	icloud.Session.Scnt = st.Scnt
 	icloud.Session.SessionID = st.SessionID
 	icloud.Session.AuthAttributes = st.AuthAttributes
@@ -87,20 +90,23 @@ func restoreAuthSession(icloud *api.Client, st *configAuthState) {
 	icloud.Session.SessionToken = st.SessionToken
 	icloud.Session.ClientID = st.ClientID
 	icloud.Session.AccountCountry = st.AccountCountry
+	if st.DomainToUse != "" {
+		return icloud.Session.SetDomainToUse(st.DomainToUse)
+	}
+	return nil
 }
 
 // resumeConfigClient recreates an API client and restores session state saved
 // from a previous Config() step. Used across 2FA states to avoid re-authenticating
-func resumeConfigClient(m configmap.Mapper, appleid, password, trustToken, clientID string, cookies []*http.Cookie) (*api.Client, *configAuthState, error) {
+func resumeConfigClient(ctx context.Context, m configmap.Mapper, appleid, password, trustToken, clientID string, cookies []*http.Cookie) (*api.Client, *configAuthState, error) {
 	st, err := loadAuthSession(m)
 	if err != nil {
 		return nil, nil, err
 	}
-	icloud, err := api.New(appleid, password, trustToken, clientID, cookies, nil, "_config", "")
-	if err != nil {
+	icloud := api.New(ctx, appleid, password, trustToken, clientID, cookies, nil, "", "")
+	if err := restoreAuthSession(icloud, st); err != nil {
 		return nil, nil, err
 	}
-	restoreAuthSession(icloud, st)
 	return icloud, st, nil
 }
 
@@ -108,9 +114,27 @@ func resumeConfigClient(m configmap.Mapper, appleid, password, trustToken, clien
 // after successful 2FA validation
 func saveAuthCredentials(m configmap.Mapper, icloud *api.Client, name string) {
 	m.Set(configTrustToken, icloud.Session.TrustToken)
+	saveSessionRegion(m, icloud.Session)
 	m.Set(configCookies, icloud.Session.GetCookieString())
 	m.Set(configAuthSession, "")
 	api.ClearCacheDir(name)
+}
+
+func setSessionRegion(session *api.Session, region string) error {
+	switch region {
+	case "", regionGlobal:
+		return nil
+	case regionChina:
+		return session.SetDomainToUse("iCloud.com.cn")
+	default:
+		return fmt.Errorf("unsupported iCloud region %q", region)
+	}
+}
+
+func saveSessionRegion(m configmap.Mapper, session *api.Session) {
+	if session.DomainToUse != "" {
+		m.Set(configRegion, regionChina)
+	}
 }
 
 // triggerSMSFlow handles phone selection and SMS triggering
@@ -146,6 +170,50 @@ func triggerSMSFlow(ctx context.Context, icloud *api.Client, phones []api.Truste
 		}
 	}
 	return fs.ConfigChooseExclusiveFixed("2fa_sms_select", "config_2fa_phone", "Select phone number for SMS verification", items)
+}
+
+func finishConfigAuthentication(ctx context.Context, name string, m configmap.Mapper, icloud *api.Client) (*fs.ConfigOut, error) {
+	if icloud.Session.Requires2FA() {
+		authState, err := icloud.Session.GetAuthState(ctx)
+		var status *api.ResponseError
+		if ctx.Err() != nil || (errors.As(err, &status) && status.StatusCode == http.StatusTooManyRequests) {
+			return nil, err
+		}
+		if err == nil && authState.NoTrustedDevices && len(authState.TrustedPhoneNumbers) > 0 {
+			return triggerSMSFlow(ctx, icloud, authState.TrustedPhoneNumbers, m)
+		}
+		// Explicitly request push to trusted devices - required for iOS 26.4+
+		// where the SRP 409 no longer auto-pushes. GET /appleauth/auth above
+		// may also trigger a push (cosmetic double on pre-26.4, harmless)
+		if err := icloud.Session.RequestPushNotification(ctx); err != nil {
+			if ctx.Err() != nil || (errors.As(err, &status) && status.StatusCode == http.StatusTooManyRequests) {
+				return nil, err
+			}
+			fs.Debugf(nil, "iclouddrive: push notification request failed (SMS fallback available): %v", err)
+		} else {
+			fs.Debugf(nil, "iclouddrive: push notification requested to trusted devices")
+		}
+		// Save session state so 2fa_do can validate without re-authenticating
+		// Push codes are account-scoped so session reuse is not strictly required,
+		// but it avoids a redundant SRP roundtrip and a second push on pre-26.4
+		saveAuthSession(m, icloud.Session, nil)
+		return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
+	}
+	saveAuthCredentials(m, icloud, name)
+	return nil, nil
+}
+
+func retryConfigDomain(ctx context.Context, name string, m configmap.Mapper, previous *api.Client, appleid, password, clientID string) (*fs.ConfigOut, error) {
+	domain := previous.Session.DomainToUse
+	icloud := api.New(ctx, appleid, password, previous.Session.TrustToken, clientID, nil, nil, "", "")
+	defer icloud.CloseIdleConnections()
+	if err := icloud.Session.SetDomainToUse(domain); err != nil {
+		return nil, err
+	}
+	if err := icloud.Authenticate(ctx); err != nil {
+		return nil, err
+	}
+	return finishConfigAuthentication(ctx, name, m, icloud)
 }
 
 const (
@@ -230,6 +298,18 @@ func init() {
 			Sensitive:  true,
 			Hide:       fs.OptionHideBoth,
 		}, {
+			Name:     configRegion,
+			Help:     "Region for iCloud accounts. China Mainland (GCBD) accounts are normally detected automatically.",
+			Advanced: true,
+			Default:  regionGlobal,
+			Examples: []fs.OptionExample{{
+				Value: regionGlobal,
+				Help:  "Global (automatically detects China Mainland accounts).",
+			}, {
+				Value: regionChina,
+				Help:  "China Mainland (GCBD).",
+			}},
+		}, {
 			Name:      configCookies,
 			Help:      "Session cookies.",
 			Required:  false,
@@ -241,7 +321,11 @@ func init() {
 			Help:     "Client ID for iCloud API access.",
 			Required: false,
 			Advanced: true,
-			Default:  "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d",
+			Default:  defaultClientID,
+		}, {
+			Name:    "disable_webservices_cache",
+			Default: false,
+			Hide:    fs.OptionHideBoth,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
@@ -273,6 +357,10 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 	trustToken, _ := m.Get(configTrustToken)
 	cookieRaw, _ := m.Get(configCookies)
 	clientID, _ := m.Get(configClientID)
+	if clientID == "" {
+		clientID = defaultClientID
+	}
+	region, _ := m.Get(configRegion)
 	cookies := ReadCookies(cookieRaw)
 
 	switch {
@@ -280,38 +368,15 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		// Force fresh SRP authentication - ignore stale trust token and cookies
 		// so that reconnect always prompts for 2FA
 		m.Set(configAuthSession, "")
-		icloud, err := api.New(appleid, password, "", clientID, nil, nil, "_config", "")
-		if err != nil {
+		icloud := api.New(ctx, appleid, password, "", clientID, nil, nil, "", "")
+		defer icloud.CloseIdleConnections()
+		if err := setSessionRegion(icloud.Session, region); err != nil {
 			return nil, err
 		}
 		if err := icloud.Authenticate(ctx); err != nil {
 			return nil, err
 		}
-		m.Set(configCookies, icloud.Session.GetCookieString())
-		if icloud.Session.Requires2FA() {
-			// Check if user has no trusted devices - auto-trigger SMS if so
-			authState, err := icloud.Session.GetAuthState(ctx)
-			if err == nil && authState.NoTrustedDevices && len(authState.TrustedPhoneNumbers) > 0 {
-				return triggerSMSFlow(ctx, icloud, authState.TrustedPhoneNumbers, m)
-			}
-			// Explicitly request push to trusted devices - required for iOS 26.4+
-			// where the SRP 409 no longer auto-pushes. GET /appleauth/auth above
-			// may also trigger a push (cosmetic double on pre-26.4, harmless)
-			if err := icloud.Session.RequestPushNotification(ctx); err != nil {
-				fs.Debugf(nil, "iclouddrive: push notification request failed (SMS fallback available): %v", err)
-			} else {
-				fs.Debugf(nil, "iclouddrive: push notification requested to trusted devices")
-			}
-			// Save session state so 2fa_do can validate without re-authenticating
-			// Push codes are account-scoped so session reuse is not strictly required,
-			// but it avoids a redundant SRP roundtrip and a second push on pre-26.4
-			saveAuthSession(m, icloud.Session, nil)
-			return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
-		}
-		// Auth succeeded without 2FA - save updated credentials and clear stale cache
-		m.Set(configTrustToken, icloud.Session.TrustToken)
-		api.ClearCacheDir(name)
-		return nil, nil
+		return finishConfigAuthentication(ctx, name, m, icloud)
 
 	case config.State == "2fa_do":
 		code := config.Result
@@ -321,10 +386,11 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 
 		// Restore session from initial sign-in instead of re-authenticating
 		// This avoids a redundant SRP roundtrip and extra push on pre-26.4
-		icloud, _, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
+		icloud, _, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
 		if err != nil {
 			return nil, err
 		}
+		defer icloud.CloseIdleConnections()
 
 		if strings.EqualFold(code, "sms") {
 			authState, err := icloud.Session.GetAuthState(ctx)
@@ -338,6 +404,9 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		}
 
 		if err := icloud.Session.Validate2FACode(ctx, code); err != nil {
+			if errors.Is(err, api.ErrDomainChanged) {
+				return retryConfigDomain(ctx, name, m, icloud, appleid, password, clientID)
+			}
 			return nil, err
 		}
 		saveAuthCredentials(m, icloud, name)
@@ -354,10 +423,11 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		if mode == "" {
 			mode = "sms"
 		}
-		icloud, smsState, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
+		icloud, smsState, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
 		if err != nil {
 			return nil, err
 		}
+		defer icloud.CloseIdleConnections()
 		// Find the selected phone's display number
 		var phoneNum string
 		for _, p := range smsState.Phones {
@@ -368,7 +438,6 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		}
 
 		if err := icloud.Session.RequestSMSCode(ctx, phoneID, mode); err != nil {
-			m.Set(configAuthSession, "")
 			return nil, fmt.Errorf("failed to send SMS code: %w", err)
 		}
 		saveAuthSession(m, icloud.Session, nil)
@@ -391,13 +460,16 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 			mode = "sms"
 		}
 
-		icloud, _, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
+		icloud, _, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
 		if err != nil {
 			return nil, err
 		}
+		defer icloud.CloseIdleConnections()
 
 		if err := icloud.Session.ValidateSMSCode(ctx, code, phoneID, mode); err != nil {
-			m.Set(configAuthSession, "")
+			if errors.Is(err, api.ErrDomainChanged) {
+				return retryConfigDomain(ctx, name, m, icloud, appleid, password, clientID)
+			}
 			return nil, err
 		}
 		saveAuthCredentials(m, icloud, name)
@@ -426,35 +498,53 @@ func newICloudClient(ctx context.Context, name string, m configmap.Mapper, pcsWS
 	}
 
 	if opt.TrustToken == "" {
-		return nil, nil, fmt.Errorf("missing icloud trust token: try refreshing it with \"rclone config reconnect %s:\"", name)
+		return nil, nil, fmt.Errorf("%w: missing iCloud trust token, please reauthorize", api.ErrAuthExpired)
 	}
 
 	cookies := ReadCookies(opt.Cookies)
 
 	callback := func(session *api.Session) {
-		m.Set(configCookies, session.GetCookieString())
+		if session.DomainToUse != "" && opt.Region != regionChina {
+			m.Set(configRegion, regionChina)
+			opt.Region = regionChina
+		}
+		if session.TrustToken != "" && session.TrustToken != opt.TrustToken {
+			m.Set(configTrustToken, session.TrustToken)
+			opt.TrustToken = session.TrustToken
+		}
+		if cookies := session.GetCookieString(); cookies != opt.Cookies {
+			m.Set(configCookies, cookies)
+			opt.Cookies = cookies
+		}
 	}
 
-	icloud, err := api.New(
+	cacheName := name
+	if pcsWSKey == api.WsDrive && opt.DisableWebservicesCache {
+		cacheName = ""
+	}
+	icloud := api.New(
+		ctx,
 		opt.AppleID,
 		opt.Password,
 		opt.TrustToken,
 		opt.ClientID,
 		cookies,
 		callback,
-		name,
+		cacheName,
 		pcsWSKey,
 	)
-	if err != nil {
+	if err := setSessionRegion(icloud.Session, opt.Region); err != nil {
 		return nil, nil, err
 	}
 
 	if err := icloud.Authenticate(ctx); err != nil {
+		icloud.CloseIdleConnections()
 		return nil, nil, err
 	}
 
 	if icloud.Session.Requires2FA() {
-		return nil, nil, errors.New("trust token expired, please reauth")
+		icloud.CloseIdleConnections()
+		return nil, nil, fmt.Errorf("%w: trust token expired, please reauthorize", api.ErrAuthExpired)
 	}
 
 	return icloud, opt, nil

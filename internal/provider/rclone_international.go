@@ -62,8 +62,7 @@ func normalizePCloudRootFolderID(raw string) string {
 	return id
 }
 
-// NormalizeICloudRegion validates the OpenSync region selector. rclone v1.76
-// does not expose a region option and uses its built-in Apple endpoints.
+// NormalizeICloudRegion validates the region used by the iCloud web endpoints.
 func NormalizeICloudRegion(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", iCloudRegionGL:

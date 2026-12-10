@@ -1113,6 +1113,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       pcloudHostname: cfg.hostname === 'eapi.pcloud.com' ? 'eapi.pcloud.com' : 'api.pcloud.com',
       pcloudRootFolderId: cfg.root_folder_id || 'd0',
       icloudAppleId: cfg.apple_id || '',
+      icloudClientId: cfg.client_id || '',
       icloudRegion: cfg.region === 'china' ? 'china' : 'global',
     },
   };
@@ -2542,6 +2543,7 @@ export function DriverAuthPanel({
         onChange={(patch) => onChange({ intl: { ...state.intl, ...patch } })}
         isEdit={isEdit}
         proxyUrl={proxyUrl}
+        insecureSkipVerify={/^(1|true|yes|on)$/i.test(existingConfig?.insecure_skip_verify?.trim() ?? '')}
       />
     );
   }

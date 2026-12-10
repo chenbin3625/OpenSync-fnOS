@@ -53,8 +53,10 @@ const (
 )
 
 var (
-	megaCacheMu sync.Mutex                // mutex for the below
-	megaCache   = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
+	megaCacheMu        sync.Mutex                      // mutex for the below
+	megaCache          = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
+	errMegaAuthExpired = errors.New("mega session expired")
+	errMegaRateLimited = errors.New("mega rate limit exceeded")
 )
 
 // Register with Fs
@@ -174,8 +176,8 @@ type megaCacheKey struct {
 	timeout              time.Duration
 	disableHTTP2         bool
 	disableHTTPKeepAlive bool
-	noGzip                bool
-	userAgent             string
+	noGzip               bool
+	userAgent            string
 }
 
 // Object describes a mega object
@@ -250,10 +252,10 @@ func validateMegaOptions(opt *Options) error {
 
 func makeMegaCacheKey(opt Options, ci *fs.ConfigInfo) megaCacheKey {
 	key := megaCacheKey{
-		user:      strings.ToLower(strings.TrimSpace(opt.User)),
-		auth:      megaAuthFingerprint(opt),
-		useHTTPS:  opt.UseHTTPS,
-		debug:     opt.Debug,
+		user:     strings.ToLower(strings.TrimSpace(opt.User)),
+		auth:     megaAuthFingerprint(opt),
+		useHTTPS: opt.UseHTTPS,
+		debug:    opt.Debug,
 	}
 	if ci != nil {
 		key.httpProxy = ci.HTTPProxy
@@ -293,10 +295,10 @@ func classifyMegaLoginError(operation string, err error) error {
 		return nil
 	}
 	if errors.Is(err, mega.ESID) {
-		return fmt.Errorf("%s: %w: %v", operation, fs.ErrorAuthExpired, err)
+		return fmt.Errorf("%s: %w: %v", operation, errMegaAuthExpired, err)
 	}
 	if errors.Is(err, mega.ERATELIMIT) {
-		return fmt.Errorf("%s: %w: %v", operation, fs.ErrorRateLimitExceeded, err)
+		return fmt.Errorf("%s: %w: %v", operation, errMegaRateLimited, err)
 	}
 	return fmt.Errorf("%s: %w", operation, err)
 }
