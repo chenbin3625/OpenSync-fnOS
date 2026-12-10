@@ -214,8 +214,13 @@ func (c *Client) upload(ctx context.Context, parentID, name string, r io.Reader,
 					return err
 				}
 				form["accessToken"], form["fileInfo"] = token, encoded
-				finalPartSent = index == totalParts
-				return c.uploadPart(ctx, endpoint, name, contentType, form, part, source)
+				err = c.uploadPart(ctx, endpoint, name, contentType, form, part, source)
+				// A rejected part did not publish the staged file. Keep checking if
+				// an earlier attempt could have applied before losing its response.
+				if index == totalParts && !errors.Is(err, provider.ErrRateLimited) && !errors.Is(err, provider.ErrAuthExpired) {
+					finalPartSent = true
+				}
+				return err
 			}
 			if err := send(token); !errors.Is(err, provider.ErrAuthExpired) {
 				return err
@@ -271,17 +276,18 @@ func (c *Client) uploadPart(ctx context.Context, endpoint, name, contentType str
 	var result struct {
 		Code string `json:"code"`
 	}
-	if err := c.doJSON(req, c.uploadClient, "upload2C", &result); err != nil {
+	retryHeader, err := c.doJSON(req, c.uploadClient, "upload2C", &result)
+	if err != nil {
 		return err
 	}
 	switch result.Code {
 	case "0000":
+		c.pacer.OnSuccess()
 		return nil
 	case "9999", "401", "invalid_token":
 		return fmt.Errorf("%w: 沃盘上传令牌已失效", provider.ErrAuthExpired)
 	case "429":
-		c.pacer.OnRateLimit(0)
-		return &provider.RateLimitError{Message: "沃盘 upload2C"}
+		return c.rateLimited("upload2C", retryHeader)
 	default:
 		return fmt.Errorf("沃盘 upload2C 失败 (代码 %q)", result.Code)
 	}

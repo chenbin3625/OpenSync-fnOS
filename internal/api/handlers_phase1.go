@@ -24,6 +24,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wopan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
@@ -422,12 +423,19 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		isWopan := existing.Driver == string(provider.DriverWopan)
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
 				existing.Config = map[string]string{}
 			}
 			for k, v := range req.Config {
+				if isWopan && (k == "access_token" || k == "refresh_token" || k == "token_expires_at") {
+					v = provider.NormalizeWopanToken(v)
+					if v == "" {
+						continue
+					}
+				}
 				// Preserve existing stored secrets if the UI sent a mask placeholder or empty secret.
 				if v == "********" {
 					continue
@@ -459,7 +467,20 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			v := strings.TrimSpace(req.Config[key])
 			return v != "" && v != "********"
 		}
-		if existing.Driver == string(provider.DriverWopan) || existing.Driver == string(provider.DriverBaiduPan) {
+		if isWopan && req.Config != nil {
+			refreshChanged := provider.NormalizeWopanToken(existing.Config["refresh_token"]) != provider.NormalizeWopanToken(oldRefreshToken)
+			accessChanged := provider.NormalizeWopanToken(existing.Config["access_token"]) != provider.NormalizeWopanToken(oldAccessToken)
+			if refreshChanged && provider.NormalizeWopanToken(req.Config["access_token"]) == "" {
+				clearCredential("access_token")
+			}
+			if (refreshChanged || accessChanged) && provider.NormalizeWopanToken(req.Config["token_expires_at"]) == "" {
+				clearCredential("token_expires_at")
+			}
+			if err := wopan.ValidateConfig(existing.Config, req.Config["access_token"]); err != nil {
+				return err
+			}
+		}
+		if existing.Driver == string(provider.DriverBaiduPan) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
 				clearCredential("access_token")
