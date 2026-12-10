@@ -69,7 +69,6 @@ const (
 	HashSHA1     HashAlgo = "sha1"
 	HashSHA256   HashAlgo = "sha256"
 	HashQuickXor HashAlgo = "quickxor"
-	HashGCID     HashAlgo = "gcid"
 )
 
 // Sentinel errors returned by storage providers for consistent engine classification.
