@@ -23,8 +23,11 @@ func ValidateWebDAVConfig(config map[string]string) error {
 		return errors.New("WebDAV 服务地址不能为空")
 	}
 	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("WebDAV 服务地址必须是有效的 HTTP 或 HTTPS URL")
+	}
 	scheme := strings.ToLower(u.Scheme)
-	if err != nil || u.Host == "" || u.Hostname() == "" || (scheme != "http" && scheme != "https") {
+	if u.Host == "" || u.Hostname() == "" || (scheme != "http" && scheme != "https") {
 		return fmt.Errorf("WebDAV 服务地址必须是有效的 HTTP 或 HTTPS URL")
 	}
 	if vendor == "nutstore" && scheme != "https" {
