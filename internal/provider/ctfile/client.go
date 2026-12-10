@@ -86,9 +86,18 @@ func NewClient(opts provider.CtFileOptions) (*Client, error) {
 	post := *client
 	// Session is sent in the control request body, so never forward that body on redirects.
 	post.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	pacer := opts.Pacer
+	if pacer == nil {
+		caps := provider.DefaultCapabilities(provider.DriverCtFile)
+		qps := opts.RateLimitQPS
+		if qps <= 0 {
+			qps = caps.DefaultQPS
+		}
+		pacer = provider.NewAdaptivePacer(qps, caps.DefaultConcurrency*2)
+	}
 	return &Client{
 		session: strings.TrimSpace(opts.Session), namespace: space, rootID: root, apiURL: base,
-		httpClient: client, postClient: &post, pacer: opts.Pacer,
+		httpClient: client, postClient: &post, pacer: pacer,
 	}, nil
 }
 
@@ -115,7 +124,11 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 }
 
 func (c *Client) Capabilities() provider.Capabilities {
-	return provider.DefaultCapabilities(provider.DriverCtFile)
+	caps := provider.DefaultCapabilities(provider.DriverCtFile)
+	if c.pacer != nil {
+		caps.DefaultQPS = c.pacer.BaseQPS()
+	}
+	return caps
 }
 
 func (c *Client) Close() error {
@@ -158,9 +171,11 @@ func (e *apiError) Error() string {
 }
 
 func (e *apiError) Unwrap() error {
-	switch e.code {
-	case 401:
+	message := strings.ToLower(e.message)
+	if e.code == 401 || (e.code == 403 && isSessionMessage(message)) || (e.code == 400 && isSessionMessage(message)) {
 		return provider.ErrAuthExpired
+	}
+	switch e.code {
 	case 404:
 		return provider.ErrNotFound
 	case 405, 501:
@@ -172,6 +187,12 @@ func (e *apiError) Unwrap() error {
 		}
 	}
 	return nil
+}
+
+func isSessionMessage(message string) bool {
+	return strings.Contains(message, "session") || strings.Contains(message, "密钥") ||
+		strings.Contains(message, "令牌") || strings.Contains(message, "token") ||
+		strings.Contains(message, "登录")
 }
 
 func (c *Client) post(ctx context.Context, endpoint string, payload map[string]any) (apiResponse, error) {
@@ -245,7 +266,11 @@ func (c *Client) rateLimit(resp *http.Response) error {
 	} else if until, err := http.ParseTime(raw); err == nil {
 		delay = max(0, time.Until(until))
 	}
-	delay = c.pacer.OnRateLimit(delay)
+	configured := delay
+	applied := c.pacer.OnRateLimit(delay)
+	if configured == 0 {
+		delay = applied
+	}
 	return &provider.RateLimitError{RetryAfter: delay, Message: "城通网盘请求过于频繁"}
 }
 

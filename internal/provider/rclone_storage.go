@@ -40,6 +40,7 @@ type rcloneConfigSection struct {
 type rcloneOpeners struct {
 	pacer           *AdaptivePacer
 	nutstore        *nutstoreBackend
+	ctfile          CtFileOpener
 	quark           QuarkOpener
 	quarkPacer      *AdaptivePacer
 	pan123          Pan123Opener
