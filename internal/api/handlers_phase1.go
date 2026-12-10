@@ -531,6 +531,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		if existing.Driver == string(provider.DriverSFTP) && req.Config != nil {
+			if err := provider.NormalizeSFTPConfig(existing.Config); err != nil {
+				return err
+			}
+		}
 		if credentialsChanged {
 			existing.Status = "ready"
 			existing.LastError = ""

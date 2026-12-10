@@ -801,8 +801,8 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverPikPak).DefaultQPS
 		}
 	case "sftp":
-		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
-			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")
+		if err := provider.NormalizeSFTPConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", err.Error())
 			return
 		}
 	case "smb":
