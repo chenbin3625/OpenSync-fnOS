@@ -102,14 +102,21 @@
 +	return f.RootID(ctx)
 --- a/backend/onedrive/onedrive.go
 +++ b/backend/onedrive/onedrive.go
-@@ -887,0 +888 @@
+@@ -615,0 +616,6 @@
++// DefaultOAuthCredentials returns the credentials used by rclone authorize
++// when no custom OneDrive OAuth client is configured.
++func DefaultOAuthCredentials() (clientID, clientSecret string) {
++	return oauthConfig.ClientID, oauthConfig.ClientSecret
++}
++
+@@ -887,0 +894 @@
 +	etag          string    // Version tag of the object
-@@ -2521,0 +2523,4 @@
+@@ -2521,0 +2529,4 @@
 +	o.etag = info.ETag
 +	if o.etag == "" {
 +		o.etag = info.CTag
 +	}
-@@ -3150,0 +3156,5 @@
+@@ -3150,0 +3162,5 @@
 +}
 +
 +// ETag returns the Graph version tag for the observed object.

@@ -52,6 +52,7 @@ import {
   api,
   type GDriveAuthStartResult,
   type OneDriveAuthStartResult,
+  type OneDriveAuthExchangeResult,
   type OneDriveDevicePollResult,
   type OneDriveDeviceStartResult,
   type Pan123VerifyPayload,
@@ -1387,14 +1388,22 @@ export function validateAndBuildDriverConfig(params: {
     }
     config.root_folder_id = state.huaweiRootFolderId.trim();
   } else if (driver === 'onedrive') {
-    config.region = state.odRegion;
-    if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
+    const clientId = state.odClientId.trim();
+    const tenantId = state.odTenantId.trim() || 'common';
+    const driveId = state.odDriveId.trim();
+    const driveType = state.odDriveType.trim();
+    if (!isEdit || state.odRegion !== (existingConfig?.region || 'global')) config.region = state.odRegion;
+    if (clientId || (isEdit && state.odTab === 'rclone_token' && existingConfig?.client_id)) {
+      config.client_id = clientId;
+    }
     if (state.odTab !== 'device_code' && state.odClientSecret.trim()) {
       config.client_secret = state.odClientSecret.trim();
     }
-    if (state.odTenantId.trim()) config.tenant_id = state.odTenantId.trim();
-    if (state.odDriveId.trim()) config.drive_id = state.odDriveId.trim();
-    if (state.odDriveType.trim()) config.drive_type = state.odDriveType.trim();
+    if (!isEdit || tenantId !== (existingConfig?.tenant_id || 'common')) config.tenant_id = tenantId;
+    if (isEdit ? driveId !== (existingConfig?.drive_id ?? '').trim() : driveId) config.drive_id = driveId;
+    if (isEdit ? driveType !== (existingConfig?.drive_type ?? '').trim() : driveType) {
+      config.drive_type = driveType;
+    }
 
     if (state.odTokenJson.trim()) {
       const normalizedToken = extractTokenJsonString(state.odTokenJson);
@@ -1406,7 +1415,7 @@ export function validateAndBuildDriverConfig(params: {
       if (state.odTab === 'auth_code') {
         config.redirect_uri = state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI;
       }
-    } else if (!isEdit) {
+    } else if (!isEdit || !state.odHasToken || state.odTab !== (existingConfig?.auth_flow || 'auth_code')) {
       return { error: '请先完成 OneDrive 授权换取 Token，或手动粘贴 Token JSON' };
     }
   } else if (driver === 'gdrive') {
@@ -1590,7 +1599,6 @@ export function DriverAuthPanel({
   const [odPollIntervalSec, setOdPollIntervalSec] = useState(5);
   const [odRemainingSec, setOdRemainingSec] = useState(0);
   const [odAuthorized, setOdAuthorized] = useState(false);
-  const odPollInFlightRef = useRef(false);
 
   // GDrive OAuth transient state
   const [gdAuthStarting, setGdAuthStarting] = useState(false);
@@ -1619,11 +1627,33 @@ export function DriverAuthPanel({
   const onChangeRef = useRef(onChange);
   const onSuggestedNameRef = useRef(onSuggestedName);
   const onVerifiedSummaryRef = useRef(onVerifiedSummary);
+  const oneDriveSelectionRef = useRef({ driveId: state.odDriveId, driveType: state.odDriveType });
   const requestGenerationRef = useRef(0);
   const huaweiRequestGenerationRef = useRef(0);
   onChangeRef.current = onChange;
   onSuggestedNameRef.current = onSuggestedName;
   onVerifiedSummaryRef.current = onVerifiedSummary;
+  oneDriveSelectionRef.current = { driveId: state.odDriveId.trim(), driveType: state.odDriveType.trim() };
+
+  const applyOneDriveAuthorization = useCallback((result: OneDriveAuthExchangeResult) => {
+    const { driveId, driveType } = oneDriveSelectionRef.current;
+    const patch: Partial<DriverAuthState> = { odTokenJson: result.token_json };
+    const matches = Boolean(result.drive_id) && (!driveId || driveId === result.drive_id);
+    if (matches) {
+      if (!driveId) patch.odDriveId = result.drive_id;
+      if (!driveType && result.drive_type) patch.odDriveType = result.drive_type;
+    }
+    onChangeRef.current(patch);
+    setOdAuthorized(true);
+    setOdTokenExpiry(result.expiry || '');
+    setOdDriveMeta(matches ? {
+      drive_name: result.drive_name,
+      owner_name: result.owner_name,
+      used_bytes: result.used_bytes,
+      total_bytes: result.total_bytes,
+    } : null);
+    onVerifiedSummaryRef.current?.((matches && (result.owner_name || result.drive_name)) || 'OneDrive 已授权');
+  }, []);
 
   useEffect(() => {
     requestGenerationRef.current += 1;
@@ -1645,7 +1675,6 @@ export function DriverAuthPanel({
     setOdRemainingSec(0);
     setOdAuthorized(false);
     setOdDriveMeta(null);
-    odPollInFlightRef.current = false;
   }, []);
 
   const resetGDriveTransient = useCallback(() => {
@@ -1722,25 +1751,16 @@ export function DriverAuthPanel({
 
       if (driver === 'onedrive') {
         if (data.type === 'opensync:onedrive-token' && typeof data.token_json === 'string') {
-          const patch: Partial<DriverAuthState> = { odTokenJson: data.token_json };
-          if (typeof data.drive_id === 'string' && data.drive_id) patch.odDriveId = data.drive_id;
-          if (typeof data.drive_type === 'string' && data.drive_type) {
-            patch.odDriveType = data.drive_type;
-          }
-          onChangeRef.current(patch);
-          setOdAuthorized(true);
-          if (typeof data.expiry === 'string') setOdTokenExpiry(data.expiry);
-          const owner = typeof data.owner_name === 'string' ? data.owner_name : undefined;
-          const driveName = typeof data.drive_name === 'string' ? data.drive_name : undefined;
-          setOdDriveMeta({
-            drive_name: driveName,
-            owner_name: owner,
+          applyOneDriveAuthorization({
+            token_json: data.token_json,
+            expiry: typeof data.expiry === 'string' ? data.expiry : undefined,
+            drive_id: typeof data.drive_id === 'string' ? data.drive_id : undefined,
+            drive_type: typeof data.drive_type === 'string' ? data.drive_type : undefined,
+            drive_name: typeof data.drive_name === 'string' ? data.drive_name : undefined,
+            owner_name: typeof data.owner_name === 'string' ? data.owner_name : undefined,
             used_bytes: typeof data.used_bytes === 'number' ? data.used_bytes : undefined,
             total_bytes: typeof data.total_bytes === 'number' ? data.total_bytes : undefined,
           });
-          if (owner || driveName) {
-            onVerifiedSummaryRef.current?.(owner || driveName || 'OneDrive 已授权');
-          }
           notify.success('OneDrive 授权回调成功，Token 已自动填入');
         } else if (data.type === 'opensync:onedrive-error' && typeof data.error === 'string') {
           notify.error(`OneDrive 授权失败：${data.error}`);
@@ -1757,7 +1777,7 @@ export function DriverAuthPanel({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [active, driver, state.gdTab]);
+  }, [active, driver, state.gdTab, applyOneDriveAuthorization]);
 
   // OneDrive Device Code polling & countdown
   const isOdPolling = Boolean(
@@ -1796,25 +1816,10 @@ export function DriverAuthPanel({
       try {
         const res = await api.pollOneDriveDevice(sessionId);
         if (disposed) return;
-        if (res.status === 'authorized') {
+        if (res.status === 'authorized' && res.token_json) {
           setOdPollStatus('authorized');
-          setOdAuthorized(true);
           setOdPollMessage(res.message || 'OneDrive 授权完成，Token 已自动填入');
-          const patch: Partial<DriverAuthState> = {};
-          if (res.token_json) patch.odTokenJson = res.token_json;
-          if (res.drive_id) patch.odDriveId = res.drive_id;
-          if (res.drive_type) patch.odDriveType = res.drive_type;
-          onChangeRef.current(patch);
-          if (res.expiry) setOdTokenExpiry(res.expiry);
-          if (res.drive_name || res.owner_name || (res.total_bytes ?? 0) > 0) {
-            setOdDriveMeta({
-              drive_name: res.drive_name,
-              owner_name: res.owner_name,
-              used_bytes: res.used_bytes,
-              total_bytes: res.total_bytes,
-            });
-          }
-          onVerifiedSummaryRef.current?.(res.owner_name || res.drive_name || 'OneDrive 已授权');
+          applyOneDriveAuthorization({ ...res, token_json: res.token_json });
           notify.success('OneDrive 设备码授权成功');
         } else if (res.status === 'slow_down') {
           setOdPollStatus('slow_down');
@@ -1849,7 +1854,7 @@ export function DriverAuthPanel({
       disposed = true;
       window.clearInterval(intervalId);
     };
-  }, [isOdPolling, odSession, odPollIntervalSec]);
+  }, [isOdPolling, odSession, odPollIntervalSec, applyOneDriveAuthorization]);
 
   const parsedOdCode = useMemo(() => extractOAuthCode(odCallbackInput), [odCallbackInput]);
   const parsedGdCode = useMemo(
@@ -2008,6 +2013,7 @@ export function DriverAuthPanel({
         region: state.odRegion,
         tenant_id: state.odTenantId.trim() || 'common',
         client_id: state.odClientId.trim(),
+        drive_id: state.odDriveId.trim() || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
       if (requestGeneration !== requestGenerationRef.current) return;
@@ -2040,6 +2046,7 @@ export function DriverAuthPanel({
         tenant_id: state.odTenantId.trim() || 'common',
         client_id: state.odClientId.trim(),
         client_secret: state.odClientSecret.trim() || undefined,
+        drive_id: state.odDriveId.trim() || undefined,
         redirect_uri: state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI,
         proxy_url: proxyUrl.trim() || undefined,
       });
@@ -2073,26 +2080,8 @@ export function DriverAuthPanel({
         proxy_url: proxyUrl.trim() || undefined,
       });
       if (requestGeneration !== requestGenerationRef.current) return;
-      const patch: Partial<DriverAuthState> = { odTokenJson: res.token_json };
-      if (res.drive_id) patch.odDriveId = res.drive_id;
-      if (res.drive_type) patch.odDriveType = res.drive_type;
-      onChange(patch);
-      setOdTokenExpiry(res.expiry || '');
-      setOdAuthorized(true);
-      if (res.drive_name || res.owner_name || (res.total_bytes ?? 0) > 0) {
-        setOdDriveMeta({
-          drive_name: res.drive_name,
-          owner_name: res.owner_name,
-          used_bytes: res.used_bytes,
-          total_bytes: res.total_bytes,
-        });
-      }
-      onVerifiedSummary?.(res.owner_name || res.drive_name || 'OneDrive 已授权');
-      notify.success(
-        res.drive_id
-          ? `OneDrive Token 换取成功，已自动识别 ${res.drive_type || 'OneDrive'} 网盘`
-          : 'OneDrive Token 换取成功并已自动填充',
-      );
+      applyOneDriveAuthorization(res);
+      notify.success('OneDrive Token 换取成功并已自动填充');
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '换取 OneDrive Token 失败');
     } finally {
@@ -3522,10 +3511,9 @@ export function DriverAuthPanel({
           activeKey={state.odTab}
           onChange={(k) => {
             const nextTab = k as 'auth_code' | 'device_code' | 'rclone_token';
-            onChange({ odTab: nextTab });
-            setOdSession(null);
-            setOdPollStatus(null);
-            setOdPollMessage('');
+            if (nextTab === state.odTab) return;
+            onChange({ odTab: nextTab, odTokenJson: '' });
+            resetOneDriveTransient();
           }}
           type="card"
         >
@@ -3950,7 +3938,14 @@ export function DriverAuthPanel({
             <Input
               className="cs-mono"
               value={state.odDriveId}
-              onChange={(val) => onChange({ odDriveId: val })}
+              onChange={(val) => {
+                if (val.trim() === state.odDriveId.trim()) {
+                  onChange({ odDriveId: val });
+                } else {
+                  onChange({ odDriveId: val, odDriveType: '' });
+                  setOdDriveMeta(null);
+                }
+              }}
               placeholder="留空自动探测主驱动器（SharePoint 可手填）"
             />
           </div>

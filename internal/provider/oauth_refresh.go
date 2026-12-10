@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rclone/rclone/backend/onedrive"
 )
 
 var (
@@ -180,6 +182,14 @@ func RefreshOneDriveToken(
 	}
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
+	useRcloneClient := clientID == ""
+	if useRcloneClient {
+		id, secret := onedrive.DefaultOAuthCredentials()
+		clientID = id
+		if clientSecret == "" {
+			clientSecret = secret
+		}
+	}
 
 	endpoint, err := resolveOneDriveTokenEndpoint(region, tenant)
 	if err != nil {
@@ -198,7 +208,9 @@ func RefreshOneDriveToken(
 		form.Set("client_secret", clientSecret)
 	}
 	form.Set("refresh_token", refreshToken)
-	form.Set("scope", OneDriveDefaultScope)
+	if !useRcloneClient {
+		form.Set("scope", OneDriveDefaultScope)
+	}
 
 	return postOAuthTokenRefresh(ctx, client, endpoint, form, refreshToken, "onedrive")
 }

@@ -40,7 +40,6 @@ type OneDriveDeltaClient struct {
 	httpClient  *http.Client
 	accessToken string
 	tokenFunc   func(ctx context.Context) (string, error)
-	pacer       *AdaptivePacer
 }
 
 var _ DeltaProvider = (*OneDriveDeltaClient)(nil)
@@ -60,6 +59,15 @@ func NewOneDriveDeltaClient(cfg OneDriveDeltaConfig) *OneDriveDeltaClient {
 	if client == nil {
 		client = http.DefaultClient
 	}
+	if cfg.Pacer != nil {
+		copyClient := *client
+		base := copyClient.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		copyClient.Transport = pacedRcloneTransport{base: base, driver: DriverOneDrive, pacer: cfg.Pacer}
+		client = &copyClient
+	}
 	return &OneDriveDeltaClient{
 		baseURL:     baseURL,
 		driveID:     strings.TrimSpace(cfg.DriveID),
@@ -67,7 +75,6 @@ func NewOneDriveDeltaClient(cfg OneDriveDeltaConfig) *OneDriveDeltaClient {
 		httpClient:  client,
 		accessToken: strings.TrimSpace(cfg.AccessToken),
 		tokenFunc:   cfg.TokenFunc,
-		pacer:       cfg.Pacer,
 	}
 }
 
@@ -179,12 +186,6 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		if err := ctx.Err(); err != nil {
 			return nil, "", false, err
 		}
-		if c.pacer != nil {
-			if err := c.pacer.Wait(ctx); err != nil {
-				return nil, "", false, err
-			}
-		}
-
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			return nil, "", false, fmt.Errorf("build onedrive delta request: %w", err)
@@ -203,9 +204,6 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		}
 
 		if resp.StatusCode == http.StatusGone {
-			if c.pacer != nil {
-				c.pacer.OnSuccess()
-			}
 			return nil, "", true, nil
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -214,24 +212,13 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 			if errResp.Error != nil {
 				codeLower := strings.ToLower(errResp.Error.Code)
 				if codeLower == "resyncrequired" {
-					if c.pacer != nil {
-						c.pacer.OnSuccess()
-					}
 					return nil, "", true, nil
 				}
 				if codeLower == "invalidauthenticationtoken" || codeLower == "unauthenticated" {
 					return nil, "", false, fmt.Errorf("%w: onedrive delta (%s): %s", ErrAuthExpired, errResp.Error.Code, errResp.Error.Message)
 				}
 			}
-			statusErr := parseHTTPStatusError(resp, body, "onedrive delta")
-			var rlErr *RateLimitError
-			if c.pacer != nil && errors.As(statusErr, &rlErr) {
-				c.pacer.OnRateLimit(rlErr.RetryAfter)
-			}
-			return nil, "", false, statusErr
-		}
-		if c.pacer != nil {
-			c.pacer.OnSuccess()
+			return nil, "", false, parseHTTPStatusError(resp, body, "onedrive delta")
 		}
 
 		var payload graphDeltaResponse
@@ -271,6 +258,11 @@ func (c *OneDriveDeltaClient) mapItem(item graphDriveItem, incremental bool) (De
 
 	deleted := item.Deleted != nil
 	relPath := parseOneDriveRelPath(item.ParentReference.Path, item.Name)
+	if incremental && c.remoteRoot != "" && deleted && relPath == "" && item.ParentReference.ID == "" {
+		// Graph can return only the ID of the deleted task root. A snapshot
+		// without that root's ID cannot distinguish it from an unrelated item.
+		return DeltaChange{}, false, true
+	}
 	driveID := item.ParentReference.DriveID
 	if driveID == "" {
 		driveID = c.driveID

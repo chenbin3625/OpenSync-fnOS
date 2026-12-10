@@ -478,7 +478,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	// Auto-discover OneDrive drive_id / drive_type when absent so rclone/backend/onedrive
 	// can open immediately without requiring manual `rclone config`.
 	if spec.Driver == DriverOneDrive {
-		if err := f.ensureOneDriveDriveMeta(ctx, &spec, effectiveProxy, insecureSkipVerify, persistUpdate); err != nil {
+		if err := f.ensureOneDriveDriveMeta(ctx, &spec, effectiveProxy, insecureSkipVerify, pacer, persistUpdate); err != nil {
 			return nil, err
 		}
 	}
@@ -1497,6 +1497,7 @@ func (f *Factory) buildDeltaClient(
 		if err != nil {
 			return nil, fmt.Errorf("configure onedrive delta http client: %w", err)
 		}
+		httpClient.Transport = pacedRcloneTransport{base: httpClient.Transport, driver: DriverOneDrive, pacer: pacer}
 		return NewOneDriveDeltaClient(OneDriveDeltaConfig{
 			BaseURL:    strings.TrimSpace(spec.Config["graph_base_url"]),
 			Region:     strings.TrimSpace(spec.Config["region"]),
@@ -1504,7 +1505,6 @@ func (f *Factory) buildDeltaClient(
 			RemoteRoot: remoteRoot,
 			HTTPClient: httpClient,
 			TokenFunc:  f.oauthTokenFunc(spec, baseSection, httpClient),
-			Pacer:      pacer,
 		}), nil
 
 	case DriverGDrive:
@@ -1543,6 +1543,9 @@ func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *ht
 	if driver == DriverGDrive {
 		values, _ := f.storage.GetSection(section)
 		clientID, clientSecret, gdriveTokenURL = drive.OAuthClientCredentials(configmap.Simple(values))
+	}
+	if driver == DriverOneDrive {
+		clientSecret = oneDriveClientSecret(spec.Config)
 	}
 
 	readToken := func() (*OAuthToken, error) {
@@ -1637,6 +1640,7 @@ func (f *Factory) ensureOneDriveDriveMeta(
 	spec *RemoteSpec,
 	effectiveProxy string,
 	insecureSkipVerify bool,
+	pacer *AdaptivePacer,
 	persistUpdate func(map[string]string) error,
 ) error {
 	if spec == nil {
@@ -1659,6 +1663,7 @@ func (f *Factory) ensureOneDriveDriveMeta(
 	if err != nil {
 		return fmt.Errorf("configure onedrive drive discovery http client: %w", err)
 	}
+	httpClient.Transport = pacedRcloneTransport{base: httpClient.Transport, driver: DriverOneDrive, pacer: pacer}
 
 	cfg := cloneStringMap(spec.Config)
 	region := strings.TrimSpace(cfg["region"])
@@ -1667,13 +1672,11 @@ func (f *Factory) ensureOneDriveDriveMeta(
 		tenant = strings.TrimSpace(cfg["tenant"])
 	}
 	clientID := strings.TrimSpace(cfg["client_id"])
-	clientSecret := strings.TrimSpace(cfg["client_secret"])
+	clientSecret := oneDriveClientSecret(cfg)
 	graphBase := strings.TrimSpace(cfg["graph_base_url"])
+	driveID := strings.TrimSpace(cfg["drive_id"])
 
 	refreshIfPossible := func() (string, error) {
-		if strings.TrimSpace(tok.RefreshToken) == "" || clientID == "" {
-			return "", fmt.Errorf("%w: onedrive access token expired and cannot refresh without client_id/refresh_token", ErrAuthExpired)
-		}
 		refreshed, rerr := RefreshOneDriveToken(ctx, httpClient, region, tenant, clientID, clientSecret, tok.RefreshToken)
 		if rerr != nil {
 			return "", rerr
@@ -1694,23 +1697,24 @@ func (f *Factory) ensureOneDriveDriveMeta(
 	}
 
 	accessToken := strings.TrimSpace(tok.AccessToken)
+	canRefresh := !spec.SkipCredentialRefresh && strings.TrimSpace(tok.RefreshToken) != ""
 	refreshedOnce := false
-	if accessToken == "" || (!tok.Expiry.IsZero() && time.Until(tok.Expiry) <= 30*time.Second) {
-		if strings.TrimSpace(tok.RefreshToken) != "" && clientID != "" {
-			nextToken, rerr := refreshIfPossible()
-			if rerr != nil {
-				return rerr
-			}
-			accessToken = nextToken
-			refreshedOnce = true
+	if canRefresh && (accessToken == "" || (!tok.Expiry.IsZero() && time.Until(tok.Expiry) <= 30*time.Second)) {
+		nextToken, rerr := refreshIfPossible()
+		if rerr != nil {
+			return rerr
 		}
+		accessToken = nextToken
+		refreshedOnce = true
 	}
 
-	info, err := DiscoverOneDriveDrive(ctx, httpClient, region, graphBase, accessToken)
-	if err != nil && errors.Is(err, ErrAuthExpired) && !refreshedOnce && strings.TrimSpace(tok.RefreshToken) != "" && clientID != "" {
-		if nextToken, rerr := refreshIfPossible(); rerr == nil {
-			info, err = DiscoverOneDriveDrive(ctx, httpClient, region, graphBase, nextToken)
+	info, err := DiscoverOneDriveDriveByID(ctx, httpClient, region, graphBase, driveID, accessToken)
+	if errors.Is(err, ErrAuthExpired) && canRefresh && !refreshedOnce {
+		nextToken, rerr := refreshIfPossible()
+		if rerr != nil {
+			return rerr
 		}
+		info, err = DiscoverOneDriveDriveByID(ctx, httpClient, region, graphBase, driveID, nextToken)
 	}
 	if err != nil {
 		return ClassifyError(fmt.Errorf("discover onedrive drive metadata: %w", err))
@@ -1756,8 +1760,16 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 
 	case DriverOneDrive:
 		vals["type"] = "onedrive"
-		if strings.TrimSpace(vals["region"]) == "" {
+		switch strings.ToLower(strings.TrimSpace(vals["region"])) {
+		case "", "global":
 			vals["region"] = OneDriveRegionGlobal
+		case "cn", "21vianet", "china":
+			vals["region"] = OneDriveRegionCN
+		}
+		if secret := oneDriveClientSecret(spec.Config); secret != "" {
+			vals["client_secret"] = secret
+		} else {
+			delete(vals, "client_secret")
 		}
 		// Map opensync's tenant_id field to rclone's native `tenant` option when set to a non-default tenant.
 		if strings.TrimSpace(vals["tenant"]) == "" {

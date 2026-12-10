@@ -613,6 +613,12 @@ func chooseDrive(ctx context.Context, name string, m configmap.Mapper, srv *rest
 	})
 }
 
+// DefaultOAuthCredentials returns the credentials used by rclone authorize
+// when no custom OneDrive OAuth client is configured.
+func DefaultOAuthCredentials() (clientID, clientSecret string) {
+	return oauthConfig.ClientID, oauthConfig.ClientSecret
+}
+
 // Make the oauth config for the backend
 func makeOauthConfig(ctx context.Context, opt *Options) (*oauthutil.Config, error) {
 	// Copy the default oauthConfig

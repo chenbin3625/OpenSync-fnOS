@@ -998,6 +998,7 @@ export const api = {
     region: 'global' | 'cn';
     tenant_id?: string;
     client_id: string;
+    drive_id?: string;
     proxy_url?: string;
   }) =>
     request<OneDriveDeviceStartResult>('api/v1/remotes/oauth/onedrive/device', {
@@ -1011,6 +1012,7 @@ export const api = {
     tenant_id?: string;
     client_id: string;
     client_secret?: string;
+    drive_id?: string;
     redirect_uri?: string;
     proxy_url?: string;
   }) =>
