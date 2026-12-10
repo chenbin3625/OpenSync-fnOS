@@ -583,7 +583,7 @@ func TestWPSUploadDownloadAndHiddenNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("put hidden file: %v", err)
 	}
-	if entry.Name != "_.env" || entry.RelPath != "我的云文档/_.env" {
+	if entry.Name != ".env" || entry.RelPath != "我的云文档/.env" {
 		t.Fatalf("hidden upload entry: %+v", entry)
 	}
 	if mock.create["sha1"] != fmt.Sprintf("%x", sha1.Sum(content)) {
@@ -713,13 +713,13 @@ func TestWPSMoveCopyRenameDelete(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	hiddenDir, err := client.Mkdir(ctx, "我的云文档/.cache")
-	if err != nil || hiddenDir.Name != "_.cache" {
+	if err != nil || hiddenDir.Name != ".cache" {
 		t.Fatalf("hidden mkdir: %v %+v", err, hiddenDir)
 	}
 	if err := client.Copy(ctx, "我的云文档/archive/.secret.txt", "我的云文档/copies"); err != nil {
 		t.Fatalf("copy: %v", err)
 	}
-	if _, err := client.Stat(ctx, "我的云文档/copies/_.secret.txt"); err != nil {
+	if _, err := client.Stat(ctx, "我的云文档/copies/.secret.txt"); err != nil {
 		t.Fatalf("stat copied: %v", err)
 	}
 	if err := client.Delete(ctx, "我的云文档/copies"); err != nil {

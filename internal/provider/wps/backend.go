@@ -38,6 +38,7 @@ type node struct {
 	provider.RemoteEntry
 	groupID     int64
 	fileID      int64
+	rawName     string
 	kind        string // root | group | folder | file
 	canDownload bool
 }
@@ -63,6 +64,13 @@ func groupRemoteID(id int64) string {
 func safeName(name string) string {
 	if strings.HasPrefix(name, ".") && name != "." && name != ".." {
 		return "_" + name
+	}
+	return name
+}
+
+func displayName(name string) string {
+	if strings.HasPrefix(name, "_.") && len(name) > 2 {
+		return name[1:]
 	}
 	return name
 }
@@ -186,7 +194,8 @@ func (c *Client) findChild(ctx context.Context, groupID, parentID int64, parentP
 		alternate = "_" + name
 	}
 	for _, file := range files {
-		if file.Name == name || (alternate != "" && file.Name == alternate) {
+		if file.rawName == name || file.Name == name ||
+			(alternate != "" && (file.rawName == alternate || file.Name == alternate)) {
 			return file, nil
 		}
 	}
@@ -225,17 +234,18 @@ func (c *Client) listFilesByID(ctx context.Context, groupID, parentID int64, par
 			if file.ID <= 0 || file.Deleted {
 				continue
 			}
-			if !provider.ValidRelativePath(file.Name) || strings.Contains(file.Name, "/") {
+			display := displayName(file.Name)
+			if !provider.ValidRelativePath(display) || strings.Contains(display, "/") {
 				return nil, fmt.Errorf("%w: WPS 目录 %q 返回了无效条目 %q", provider.ErrRemoteChanged, parentPath, file.Name)
 			}
 			if file.Size < 0 {
 				return nil, fmt.Errorf("%w: WPS 条目 %q 的大小无效", provider.ErrRemoteChanged, file.Name)
 			}
-			if seenIDs[file.ID] || seenNames[file.Name] {
+			if seenIDs[file.ID] || seenNames[display] {
 				return nil, fmt.Errorf("%w: WPS 目录 %q 返回了重复条目 %q", provider.ErrRemoteChanged, parentPath, file.Name)
 			}
 			seenIDs[file.ID] = true
-			seenNames[file.Name] = true
+			seenNames[display] = true
 			isDir := strings.EqualFold(file.Type, "folder")
 			itemGroupID := groupID
 			if file.GroupID > 0 {
@@ -253,14 +263,15 @@ func (c *Client) listFilesByID(ctx context.Context, groupID, parentID int64, par
 				RemoteEntry: provider.RemoteEntry{
 					RemoteID: strconv.FormatInt(file.ID, 10),
 					ParentID: strconv.FormatInt(itemParentID, 10),
-					Name:     file.Name,
-					RelPath:  path.Join(parentPath, file.Name),
+					Name:     display,
+					RelPath:  path.Join(parentPath, display),
 					IsDir:    isDir,
 					Size:     file.Size,
 					ModTime:  entryModTime(file.Mtime),
 				},
 				groupID:     itemGroupID,
 				fileID:      file.ID,
+				rawName:     file.Name,
 				kind:        kind,
 				canDownload: !isDir && (file.Perms.Download != 0 || c.isPersonal()),
 			})
