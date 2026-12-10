@@ -2009,6 +2009,13 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		if insecureSkipVerify {
 			vals["insecure_skip_verify"] = "true"
 		}
+		if spec.Driver == DriverGuangYaPan {
+			if spec.SkipCredentialRefresh {
+				vals["skip_credential_refresh"] = "true"
+			} else {
+				delete(vals, "skip_credential_refresh")
+			}
+		}
 
 	case DriverSFTP:
 		if err := ValidateSFTPConfig(spec.Config); err != nil {

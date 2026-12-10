@@ -140,6 +140,35 @@ func TestGuangYaPanVerifyCreateAndTestRemote(t *testing.T) {
 	}
 }
 
+func TestGuangYaPanVerifyRejectsMissingRootFolder(t *testing.T) {
+	srv, _, _, handler := newDriversTestServer(t)
+	provider.RegisterGuangYaPanOpener(NewGuangYaPanOpener())
+
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/user/me":
+			_, _ = w.Write([]byte(`{"sub":"sub-1","name":"光鸭用户"}`))
+		case "/nd.bizuserres.s/v1/file/get_file_list":
+			_, _ = w.Write([]byte(`{"code":1,"msg":"文件不存在"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloud.Close()
+
+	srv.guangyapanVerifyOptionsHook = func(opts *guangyapan.Options) {
+		opts.APIBaseURL = cloud.URL
+		opts.AccountBaseURL = cloud.URL
+	}
+	rec := httptest.NewRecorder()
+	body := `{"access_token":"access-ok","root_folder_id":"missing","proxy_url":"direct"}`
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/guangyapan/verify", strings.NewReader(body)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "GUANGYAPAN_ROOT_NOT_FOUND") {
+		t.Fatalf("expected GUANGYAPAN_ROOT_NOT_FOUND, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestGuangYaPanDeviceAuthQRFlow(t *testing.T) {
 	srv, _, _, handler := newDriversTestServer(t)
 
