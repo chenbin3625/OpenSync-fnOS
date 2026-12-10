@@ -114,6 +114,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		}
 
+		if err := c.waitPacer(ctx); err != nil {
+			return nil, err
+		}
 		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			return nil, err
@@ -134,16 +137,14 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			return nil, fmt.Errorf("aliyundrive download range %d not satisfiable for %q (size=%d)", offset, clean, entry.Size)
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if isRateLimitStatus(resp.StatusCode) {
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
-			if c.pacer != nil {
-				c.pacer.OnRateLimit(retryAfter)
-			}
+			c.recordRateLimit(retryAfter)
 			return nil, &provider.RateLimitError{
 				RetryAfter: retryAfter,
-				Message:    fmt.Sprintf("aliyundrive download rate limited (http 429): %s", scrubSecrets(strings.TrimSpace(string(snippet)))),
+				Message:    fmt.Sprintf("aliyundrive download rate limited (http %d): %s", resp.StatusCode, scrubSecrets(strings.TrimSpace(string(snippet)))),
 			}
 		}
 
@@ -163,6 +164,7 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			}
 		}
 
+		c.recordSuccess()
 		return resp.Body, nil
 	}
 

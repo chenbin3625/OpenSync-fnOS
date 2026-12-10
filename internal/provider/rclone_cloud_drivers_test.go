@@ -505,3 +505,37 @@ func TestPan115FactorySharesPacerForDirectAndCrypt(t *testing.T) {
 		}
 	}
 }
+
+func TestAliyunDriveCryptSharesFactoryPacer(t *testing.T) {
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+	memAli := newMemCloudBackend(provider.DriverAliyunDrive)
+	var openerPacer *provider.AdaptivePacer
+	factory.SetAliyunDriveOpener(func(_ context.Context, opts provider.AliyunDriveOptions) (provider.Backend, error) {
+		openerPacer = opts.Pacer
+		return memAli, nil
+	})
+
+	backend, err := factory.Open(context.Background(), provider.RemoteSpec{
+		ID:           "aliyundrive-crypt-pacer",
+		Driver:       provider.DriverAliyunDrive,
+		CryptEnabled: true,
+		ProxyURL:     "direct",
+		RateLimitQPS: 2.5,
+		Config:       map[string]string{"access_token": "test-token", "drive_id": "test-drive"},
+		CryptConfig:  map[string]string{"password": "aliyundrive crypt pacing test"},
+	})
+	if err != nil {
+		t.Fatalf("open crypt AliyunDrive backend: %v", err)
+	}
+	defer backend.Close()
+
+	shared := factory.PacerFor("aliyundrive-crypt-pacer")
+	if openerPacer == nil || openerPacer != shared {
+		t.Fatalf("crypt AliyunDrive opener pacer = %p, want shared factory pacer %p", openerPacer, shared)
+	}
+	pacerProvider, ok := backend.(provider.PacerProvider)
+	if !ok || pacerProvider.Pacer() != shared {
+		t.Fatalf("crypt AliyunDrive backend does not expose the shared factory pacer")
+	}
+}

@@ -338,6 +338,9 @@ func (s *Server) testAliyunDriveRemote(
 	proxyURL string,
 	updateCredentials func(map[string]string) error,
 ) (map[string]any, error) {
+	if err := aliyundrive.ValidateConfig(rem.Config); err != nil {
+		return nil, err
+	}
 	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
 	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
 	if err != nil {
@@ -351,7 +354,7 @@ func (s *Server) testAliyunDriveRemote(
 			_ = updateCredentials(changes)
 		}
 	}
-	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
+	oauthURL := aliyundrive.ResolveOAuthTokenURL(rem.Config["oauth_token_url"], rem.Config["api_url_address"])
 	opts := provider.AliyunDriveOptions{
 		DriveType:          strings.TrimSpace(rem.Config["drive_type"]),
 		DriveID:            strings.TrimSpace(rem.Config["drive_id"]),
@@ -443,7 +446,7 @@ func (s *Server) testBaiduPanRemote(
 			}
 		}
 	}
-	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
+	oauthURL := firstNonEmptyTrimmed(rem.Config["oauth_token_url"], rem.Config["api_url_address"])
 	opts := provider.BaiduPanOptions{
 		ClientID:            strings.TrimSpace(rem.Config["client_id"]),
 		ClientSecret:        strings.TrimSpace(rem.Config["client_secret"]),
@@ -821,6 +824,20 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请填写阿里云盘 OpenAPI 的 Refresh Token 或 Access Token")
 		return
 	}
+	config := map[string]string{
+		"drive_type":      strings.TrimSpace(req.DriveType),
+		"client_id":       strings.TrimSpace(req.ClientID),
+		"client_secret":   strings.TrimSpace(req.ClientSecret),
+		"refresh_token":   strings.TrimSpace(req.RefreshToken),
+		"access_token":    strings.TrimSpace(req.AccessToken),
+		"oauth_token_url": aliyundrive.ResolveOAuthTokenURL(req.OAuthTokenURL, req.APIURLAddress),
+		"root_folder_id":  strings.TrimSpace(req.RootFolderID),
+		"remove_way":      strings.TrimSpace(req.RemoveWay),
+	}
+	if err := aliyundrive.ValidateConfig(config); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_ALIYUNDRIVE_CONFIG", err.Error())
+		return
+	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 25*time.Second)
@@ -837,7 +854,7 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		ClientSecret:  strings.TrimSpace(req.ClientSecret),
 		RefreshToken:  strings.TrimSpace(req.RefreshToken),
 		AccessToken:   strings.TrimSpace(req.AccessToken),
-		OAuthTokenURL: firstNonEmptyTrimmed(req.APIURLAddress, req.OAuthTokenURL),
+		OAuthTokenURL: aliyundrive.ResolveOAuthTokenURL(req.OAuthTokenURL, req.APIURLAddress),
 		RootFolderID:  strings.TrimSpace(req.RootFolderID),
 		RemoveWay:     strings.TrimSpace(req.RemoveWay),
 		HTTPClient:    httpClient,
@@ -915,7 +932,7 @@ func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 		ClientSecret:  strings.TrimSpace(req.ClientSecret),
 		RefreshToken:  strings.TrimSpace(req.RefreshToken),
 		AccessToken:   strings.TrimSpace(req.AccessToken),
-		OAuthTokenURL: firstNonEmptyTrimmed(req.APIURLAddress, req.OAuthTokenURL),
+		OAuthTokenURL: firstNonEmptyTrimmed(req.OAuthTokenURL, req.APIURLAddress),
 		RootPath:      strings.TrimSpace(req.RootPath),
 		DownloadAPI:   strings.TrimSpace(req.DownloadAPI),
 		HTTPClient:    httpClient,

@@ -20,6 +20,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/aliyundrive"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
@@ -752,7 +753,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
 			return
 		}
-	case "quark", "cloud189", "aliyundrive", "baidupan", "onedrive":
+	case "quark", "cloud189", "baidupan", "onedrive":
 	case string(provider.DriverGDrive):
 		if err := provider.ValidateGDriveConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CONFIG", err.Error())
@@ -782,6 +783,11 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	case "pan115":
 		if err := pan115.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_PAN115_CONFIG", err.Error())
+			return
+		}
+	case string(provider.DriverAliyunDrive):
+		if err := aliyundrive.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_ALIYUNDRIVE_CONFIG", err.Error())
 			return
 		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
