@@ -56,6 +56,7 @@ type Factory struct {
 	wpsOpener         WPSOpener
 	xunleiOpener      XunleiOpener
 	s3Opener          S3Opener
+	pikpakOpener      PikPakOpener
 	huaweiEndpoints   huaweiDriveEndpoints
 	huaweiMu          sync.Mutex
 	huaweiCredentials map[string]*huaweiDriveCredentials
@@ -68,6 +69,9 @@ type Factory struct {
 
 	baidupanMu       sync.Mutex
 	baidupanSessions map[string]baidupanRemoteSession
+
+	pikpakMu       sync.Mutex
+	pikpakSessions map[string]pikpakRemoteSession
 }
 
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
@@ -162,6 +166,8 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"cookie"}
 	case DriverXunlei:
 		keys = []string{"access_token", "refresh_token", "token_expires_at", "device_id", "captcha_token", "captcha_token_expires_at", "user_id"}
+	case DriverPikPak:
+		keys = []string{"access_token", "refresh_token", "token_expires_at", "captcha_token", "device_id", "user_id"}
 	case DriverOneDrive:
 		keys = []string{"token", "drive_id", "drive_type"}
 	case DriverGDrive, DriverHuaweiDrive:
@@ -267,6 +273,11 @@ func (f *Factory) SetS3Opener(opener S3Opener) {
 // When unset, Factory falls back to the globally registered RegisterWPSOpener.
 func (f *Factory) SetWPSOpener(opener WPSOpener) {
 	f.wpsOpener = opener
+}
+
+// SetPikPakOpener overrides the native PikPak backend opener for this Factory instance.
+func (f *Factory) SetPikPakOpener(opener PikPakOpener) {
+	f.pikpakOpener = opener
 }
 
 // Open instantiates a ready-to-use Backend for spec.
@@ -380,6 +391,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
+	// Direct PikPak (no crypt): use the native REST + OSS multipart client.
+	if spec.Driver == DriverPikPak && !spec.CryptEnabled {
+		return f.openDirectPikPak(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+
 	// Auto-discover OneDrive drive_id / drive_type when absent so rclone/backend/onedrive
 	// can open immediately without requiring manual `rclone config`.
 	if spec.Driver == DriverOneDrive {
@@ -437,6 +453,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	case DriverS3:
 		openers.s3 = f.s3Opener
+	case DriverPikPak:
+		openers.pikpak = f.pikpakOpener
+		openers.pikpakSession = f.pikpakSession(spec)
 	}
 	if err := f.storage.setSection(baseSection, baseValues, persistFn, openers); err != nil {
 		if nutstore != nil {
@@ -1569,7 +1588,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS, DriverXunlei:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS, DriverXunlei, DriverPikPak:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

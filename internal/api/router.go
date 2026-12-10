@@ -59,6 +59,7 @@ type Server struct {
 	wpsVerifyOptionsHook         func(*provider.WPSOptions)
 	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook          func(*s3.Options)
+	pikpakVerifyOptionsHook      func(*provider.PikPakOptions)
 	updateAPIBaseURL             string
 	updateVersionOverride        string
 	updateArchOverride           string
@@ -160,6 +161,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/xunlei/verify", s.handleXunleiVerify)
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
+	protected.HandleFunc("POST /api/v1/remotes/pikpak/verify", s.handlePikPakVerify)
 
 	// Tasks CRUD & runtime controls
 	protected.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
@@ -221,7 +223,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "wps", "xunlei", "onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "wps", "xunlei", "pikpak", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -435,6 +437,11 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "WPS 云盘 (Cookie)"
 	case string(provider.DriverXunlei):
 		return "迅雷云盘"
+	case string(provider.DriverPikPak):
+		if root := strings.TrimSpace(rem.Config["root_folder_id"]); root != "" {
+			return fmt.Sprintf("PikPak (目录 %s)", root)
+		}
+		return "PikPak"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -687,6 +694,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitQPS <= 0 {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverXunlei).DefaultQPS
+		}
+	case string(provider.DriverPikPak):
+		if err := provider.ValidatePikPakConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PIKPAK_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverPikPak).DefaultQPS
 		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {

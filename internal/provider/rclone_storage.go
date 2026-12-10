@@ -53,6 +53,8 @@ type rcloneOpeners struct {
 	wps             WPSOpener
 	xunlei          XunleiOpener
 	s3              S3Opener
+	pikpak          PikPakOpener
+	pikpakSession   *PikPakSession
 }
 
 // Compile-time check that *SQLiteConfigStorage satisfies rclone's config.Storage.
