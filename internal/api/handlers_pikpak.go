@@ -32,6 +32,7 @@ func (s *Server) handlePikPakVerify(w http.ResponseWriter, r *http.Request) {
 		Password           string `json:"password"`
 		RefreshToken       string `json:"refresh_token"`
 		AccessToken        string `json:"access_token"`
+		TokenExpiresAt     string `json:"token_expires_at"`
 		DeviceID           string `json:"device_id"`
 		CaptchaToken       string `json:"captcha_token"`
 		Platform           string `json:"platform"`
@@ -48,6 +49,7 @@ func (s *Server) handlePikPakVerify(w http.ResponseWriter, r *http.Request) {
 		"password":             req.Password,
 		"refresh_token":        strings.TrimSpace(req.RefreshToken),
 		"access_token":         strings.TrimSpace(req.AccessToken),
+		"token_expires_at":     strings.TrimSpace(req.TokenExpiresAt),
 		"device_id":            strings.TrimSpace(req.DeviceID),
 		"captcha_token":        strings.TrimSpace(req.CaptchaToken),
 		"platform":             strings.TrimSpace(req.Platform),
@@ -72,6 +74,7 @@ func (s *Server) handlePikPakVerify(w http.ResponseWriter, r *http.Request) {
 		Password:           config["password"],
 		AccessToken:        config["access_token"],
 		RefreshToken:       config["refresh_token"],
+		TokenExpiresAt:     parseAPIRFC3339(config["token_expires_at"]),
 		DeviceID:           config["device_id"],
 		CaptchaToken:       config["captcha_token"],
 		Platform:           config["platform"],
@@ -100,11 +103,12 @@ func (s *Server) handlePikPakVerify(w http.ResponseWriter, r *http.Request) {
 			status, code = http.StatusUnauthorized, "PIKPAK_AUTH_FAILED"
 		case errors.Is(err, provider.ErrRateLimited):
 			status, code = http.StatusTooManyRequests, "PIKPAK_RATE_LIMITED"
+		case errors.Is(err, provider.ErrNotFound):
+			status, code = http.StatusNotFound, "PIKPAK_ROOT_NOT_FOUND"
 		}
 		writeError(w, status, code, err.Error())
 		return
 	}
-
 	credentials := client.Credentials()
 	resp := map[string]any{
 		"valid":          true,

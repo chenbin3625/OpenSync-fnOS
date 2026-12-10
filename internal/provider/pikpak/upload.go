@@ -15,6 +15,8 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
+const maxUploadRateLimitWaits = 3
+
 func (c *Client) uploadSinglePut(
 	ctx context.Context,
 	upload *ossUpload,
@@ -31,7 +33,11 @@ func (c *Client) uploadSinglePut(
 		}
 	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	transientAttempts, rateLimitWaits := 0, 0
+	for {
+		if err := c.pacer.Wait(ctx); err != nil {
+			return err
+		}
 		if data.source != nil {
 			if err := data.source.ThrottleBytes(ctx, len(buffer)); err != nil {
 				return err
@@ -40,8 +46,9 @@ func (c *Client) uploadSinglePut(
 		resp, err := upload.do(ctx, http.MethodPut, upload.objectURL(), "application/octet-stream", bytes.NewReader(buffer), size)
 		if err != nil {
 			lastErr = err
-			if attempt < 2 && ctx.Err() == nil {
-				if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(attempt+1)*400*time.Millisecond)); sleepErr != nil {
+			if transientAttempts < 2 && ctx.Err() == nil {
+				transientAttempts++
+				if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(transientAttempts)*400*time.Millisecond)); sleepErr != nil {
 					return sleepErr
 				}
 				continue
@@ -59,14 +66,19 @@ func (c *Client) uploadSinglePut(
 			}
 			c.pacer.OnRateLimit(retryAfter)
 			lastErr = &provider.RateLimitError{RetryAfter: retryAfter, Message: "PikPak 单次上传被限频"}
-			if attempt < 2 {
-				continue
+			if rateLimitWaits >= maxUploadRateLimitWaits {
+				return lastErr
 			}
-			return lastErr
+			rateLimitWaits++
+			if err := c.pacer.Wait(ctx); err != nil {
+				return err
+			}
+			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			lastErr = ossHTTPError("PikPak 单次上传失败", resp.StatusCode, body)
-			if resp.StatusCode >= 500 && attempt < 2 {
+			if resp.StatusCode >= 500 && transientAttempts < 2 {
+				transientAttempts++
 				continue
 			}
 			return lastErr
@@ -77,7 +89,6 @@ func (c *Client) uploadSinglePut(
 		c.pacer.OnSuccess()
 		return nil
 	}
-	return lastErr
 }
 
 func (c *Client) uploadPartWithRetry(
@@ -89,8 +100,12 @@ func (c *Client) uploadPartWithRetry(
 	offset, length int64,
 ) (string, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	transientAttempts, rateLimitWaits := 0, 0
+	for {
 		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := c.pacer.Wait(ctx); err != nil {
 			return "", err
 		}
 		if data.source != nil {
@@ -107,8 +122,19 @@ func (c *Client) uploadPartWithRetry(
 			return etag, nil
 		}
 		lastErr = err
-		if attempt < 2 && ctx.Err() == nil {
-			if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(attempt+1)*500*time.Millisecond)); sleepErr != nil {
+		if errors.Is(err, provider.ErrRateLimited) {
+			if rateLimitWaits >= maxUploadRateLimitWaits {
+				break
+			}
+			rateLimitWaits++
+			if waitErr := c.pacer.Wait(ctx); waitErr != nil {
+				return "", waitErr
+			}
+			continue
+		}
+		if transientAttempts < 2 && ctx.Err() == nil {
+			transientAttempts++
+			if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(transientAttempts)*500*time.Millisecond)); sleepErr != nil {
 				return "", sleepErr
 			}
 			continue
