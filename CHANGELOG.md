@@ -4,7 +4,7 @@
 
 ---
 
-## [Unreleased]
+## [v0.18.0] - 2026-12-10
 
 ### 新增（Added）
 
@@ -13,12 +13,34 @@
 - 新增 **PikPak**（Refresh Token / 账号密码，OSS 分片上传、跨重启续传与 MD5 秒传）。
 - 新增 **Dropbox、MEGA、pCloud、iCloud Drive** 四个 rclone 驱动；Dropbox 增加 DropboxHash 本地扫描校验，pCloud 按美国 / 欧洲区域自动选择 MD5 / SHA1。
 - 前端向导接入上述 7 个驱动的认证表单、验证接口和连接摘要。
+- 支持上述驱动的 `rclone crypt` 加密包装；迅雷上传复用纯 Go S3 直传，不引入 AWS SDK。
 
 ### 说明（Notes）
 
 - iCloud Drive 使用网页认证协议，`trust_token` 约 30 天失效，需要人工重新授权；仅支持 iCloud Drive，不支持 iCloud Photos。
 - MEGA 使用社区非官方 `go-mega` 实现，连续登录或高频操作可能触发临时限制。
 - 迅雷与 WPS 属于非官方客户端协议，协议变动时可能需要跟进适配。
+- WPS 不支持隐藏文件名原样落盘，驱动使用 `_.name` 映射并在列表/读写时还原；迅雷暂不支持跨重启上传会话恢复。
+
+### 测试（Tests）
+
+- `go test -race ./internal/provider/... ./internal/api/... ./internal/engine ./internal/store` 通过。
+- `go vet ./...`、`npm run build` 与 `CGO_ENABLED=0 go build` 通过。
+
+---
+
+## [v0.17.3] - 2026-12-10
+
+### 修正（Fixed）
+
+- **Delta 网盘任务重启后不自动排程**：进程启动时任务运行态缺少 Delta 能力，`upload_only + watch` 的 Google Drive / OneDrive 任务会一直等到手动运行或 watch 事件才恢复。现在加载任务时会根据网盘驱动能力预置 `supportsDelta`（rclone crypt 仍强制关闭），首次运行后再以实际后端能力校准。
+
+### 测试（Tests）
+
+- 新增重启后按任务规格自动触发 Delta 运行、以及驱动能力映射（含 crypt 禁用）的回归测试。
+
+
+---
 
 ## [v0.17.2] - 2026-12-10
 

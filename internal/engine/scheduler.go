@@ -442,6 +442,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				hasCompletedFull: spec.LastFullScanAt > 0,
 				lastPollAt:       now,
 				lastDeltaAt:      now,
+				supportsDelta:    spec.SupportsDelta,
 			}
 			s.tasks[spec.ID] = tr
 		} else {
@@ -787,6 +788,7 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 			hasCompletedFull: spec.LastFullScanAt > 0,
 			lastPollAt:       now,
 			lastDeltaAt:      now,
+			supportsDelta:    spec.SupportsDelta,
 		}
 		s.tasks[taskID] = tr
 	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
