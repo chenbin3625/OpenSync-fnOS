@@ -268,7 +268,7 @@ func TestGDriveQuotaAndRetryAfter(t *testing.T) {
 	}
 }
 
-func TestFactoryGDriveNativeRetryWaitsForRetryAfter(t *testing.T) {
+func TestFactoryGDrive429SetsSharedCooldown(t *testing.T) {
 	var requests atomic.Int32
 	_, proxyURL := newGDriveTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/drive/v3/files" {
@@ -287,7 +287,8 @@ func TestFactoryGDriveNativeRetryWaitsForRetryAfter(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	backend, err := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil).Open(ctx, provider.RemoteSpec{
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	backend, err := factory.Open(ctx, provider.RemoteSpec{
 		ID: "drive-retry", Driver: provider.DriverGDrive, ProxyURL: proxyURL,
 		Config: map[string]string{
 			"root_folder_id": "root", "insecure_skip_verify": "true", "token": `{"access_token":"fixture"}`,
@@ -297,11 +298,21 @@ func TestFactoryGDriveNativeRetryWaitsForRetryAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer backend.Close()
-	start := time.Now()
-	if entries, err := backend.List(ctx, ""); err != nil || len(entries) != 0 || requests.Load() != 2 {
-		t.Fatalf("native list did not retry successfully: entries=%v requests=%d err=%v", entries, requests.Load(), err)
+	entries, err := backend.List(ctx, "")
+	var rate *provider.RateLimitError
+	if !errors.As(err, &rate) || rate.RetryAfter < 3*time.Second {
+		t.Fatalf("expected Retry-After rate-limit error, got entries=%v err=%v", entries, err)
 	}
-	if elapsed := time.Since(start); elapsed < 3*time.Second {
-		t.Fatalf("native retry ignored Retry-After: %s", elapsed)
+	if requests.Load() != 1 {
+		t.Fatalf("rate-limited request was retried inline: requests=%d", requests.Load())
+	}
+	pacer := factory.PacerFor("drive-retry")
+	if pacer == nil || pacer.CooldownRemaining() < 2500*time.Millisecond {
+		t.Fatalf("Retry-After did not set the shared cooldown: %v", pacer)
+	}
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelShort()
+	if _, err := backend.List(shortCtx, ""); err == nil || requests.Load() != 1 {
+		t.Fatalf("second request ignored cooldown: err=%v requests=%d", err, requests.Load())
 	}
 }

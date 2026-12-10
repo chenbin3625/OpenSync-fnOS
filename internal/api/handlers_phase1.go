@@ -704,7 +704,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
+		if existing.Driver != string(provider.DriverPan123) && oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
 			}
