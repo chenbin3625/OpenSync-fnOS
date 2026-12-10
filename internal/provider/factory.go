@@ -483,6 +483,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
+		openers.quarkPacer = pacer
 	case DriverPan123:
 		openers.pan123 = f.pan123Opener
 	case DriverCloud189:
@@ -613,6 +614,12 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		deltaClient,
 		cleanup,
 	)
+	if spec.Driver == DriverQuark || spec.Driver == DriverUC {
+		// The clean-room client owns every API, OSS, and CDN request. Let it use
+		// the shared account pacer once per network request instead of pacing the
+		// outer rclone operation a second time.
+		rb.httpPaced = true
+	}
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()

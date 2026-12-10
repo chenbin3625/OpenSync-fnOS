@@ -150,7 +150,8 @@ var (
 
 func newQuarkFsFor(defaultProvider string) func(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
 	return func(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-		opener := globalStorageRouter.openersFor(name).quark
+		sectionOpeners := globalStorageRouter.openersFor(name)
+		opener := sectionOpeners.quark
 		if opener == nil {
 			opener = GetQuarkOpener()
 		}
@@ -203,6 +204,7 @@ func newQuarkFsFor(defaultProvider string) func(ctx context.Context, name, root 
 			ProxyURL:           proxyURL,
 			InsecureSkipVerify: insecure,
 			RateLimitQPS:       qps,
+			Pacer:              sectionOpeners.quarkPacer,
 			OnCookieUpdate: func(newCookie string) {
 				// Persist rotated __puus session cookies through rclone configmap -> SQLiteConfigStorage.
 				m.Set("cookie", newCookie)

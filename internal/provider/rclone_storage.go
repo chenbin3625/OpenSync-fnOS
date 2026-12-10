@@ -40,6 +40,7 @@ type rcloneConfigSection struct {
 type rcloneOpeners struct {
 	nutstore        *nutstoreBackend
 	quark           QuarkOpener
+	quarkPacer      *AdaptivePacer
 	pan123          Pan123Opener
 	cloud189        Cloud189Opener
 	cloud139        Cloud139Opener
