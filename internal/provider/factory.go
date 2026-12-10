@@ -116,6 +116,15 @@ func (f *Factory) PacerFor(remoteID string) *AdaptivePacer {
 	return f.pacers[strings.TrimSpace(remoteID)]
 }
 
+// PacerForRemote returns the shared account-level pacer for spec, creating it
+// when a connection probe runs before the first backend open.
+func (f *Factory) PacerForRemote(spec RemoteSpec) *AdaptivePacer {
+	if f == nil {
+		return nil
+	}
+	return f.getOrCreatePacer(spec)
+}
+
 func resolveEffectiveQPS(spec RemoteSpec) float64 {
 	qps := spec.RateLimitQPS
 	if qps <= 0 {
@@ -499,6 +508,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	case DriverBaiduPan:
 		openers.baidupan = f.baidupanOpener
 		openers.baidupanSession = f.baidupanSession(spec)
+		openers.baidupanPacer = pacer
 	case DriverWPS:
 		openers.wps = f.wpsOpener
 		if openers.wps == nil {

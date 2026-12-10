@@ -740,6 +740,7 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 		OAuthBaseURL:         strings.TrimSpace(get("oauth_base_url")),
 		UploadBaseURL:        strings.TrimSpace(get("upload_base_url")),
 		Session:              session,
+		Pacer:                openers.baidupanPacer,
 	}
 
 	backend, err := opener(ctx, opts)
@@ -982,13 +983,13 @@ func (f *providerFs) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (o *providerObject) Fs() fs.Info                   { return o.fs }
-func (o *providerObject) String() string                { return o.remote }
-func (o *providerObject) Remote() string                { return o.remote }
+func (o *providerObject) Fs() fs.Info                           { return o.fs }
+func (o *providerObject) String() string                        { return o.remote }
+func (o *providerObject) Remote() string                        { return o.remote }
 func (o *providerObject) ModTime(ctx context.Context) time.Time { return o.entry.ModTime }
-func (o *providerObject) Size() int64                   { return o.entry.Size }
-func (o *providerObject) ID() string                    { return o.entry.RemoteID }
-func (o *providerObject) Storable() bool                { return true }
+func (o *providerObject) Size() int64                           { return o.entry.Size }
+func (o *providerObject) ID() string                            { return o.entry.RemoteID }
+func (o *providerObject) Storable() bool                        { return true }
 func (o *providerObject) SetModTime(ctx context.Context, t time.Time) error {
 	return fs.ErrorCantSetModTime
 }

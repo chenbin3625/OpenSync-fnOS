@@ -49,6 +49,7 @@ type rcloneOpeners struct {
 	aliyundrive     AliyunDriveOpener
 	baidupan        BaiduPanOpener
 	baidupanSession *BaiduPanSession
+	baidupanPacer   *AdaptivePacer
 	huaweidrive     func() (Backend, error)
 	wps             WPSOpener
 	xunlei          XunleiOpener

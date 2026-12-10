@@ -116,6 +116,15 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 		conc = MaxUploadConcurrency
 	}
 
+	qps := opts.RateLimitQPS
+	if qps <= 0 {
+		qps = provider.DefaultCapabilities(provider.DriverBaiduPan).DefaultQPS
+	}
+	pacer := opts.Pacer
+	if pacer == nil {
+		pacer = provider.NewAdaptivePacer(qps, 0)
+	}
+
 	apiBaseURL := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
 	if apiBaseURL == "" {
 		apiBaseURL = DefaultAPIBaseURL
@@ -178,8 +187,8 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 		customUploadPartSize: opts.CustomUploadPartSize,
 		uploadConcurrency:    conc,
 		userAgent:            ua,
-		rateLimitQPS:         opts.RateLimitQPS,
-		pacer:                opts.Pacer,
+		rateLimitQPS:         qps,
+		pacer:                pacer,
 		onTokenUpdate:        opts.OnTokenUpdate,
 		session:              session,
 		skipRefresh:          opts.SkipRefresh,

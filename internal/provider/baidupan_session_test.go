@@ -38,6 +38,65 @@ func TestFactorySharesBaiduPanSession(t *testing.T) {
 	}
 }
 
+func TestFactorySharesBaiduPanSessionAndPacerWithCrypt(t *testing.T) {
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	var captured []provider.BaiduPanOptions
+	factory.SetBaiduPanOpener(func(_ context.Context, opts provider.BaiduPanOptions) (provider.Backend, error) {
+		captured = append(captured, opts)
+		return newMemCloudBackend(provider.DriverBaiduPan), nil
+	})
+
+	spec := provider.RemoteSpec{
+		ID:           "baidu-shared-pacer",
+		Revision:     4,
+		Driver:       provider.DriverBaiduPan,
+		RateLimitQPS: 6.5,
+		Config: map[string]string{
+			"access_token":    "access-token",
+			"refresh_token":   "refresh-token",
+			"oauth_token_url": "https://oauth-primary.example/token",
+			"api_url_address": "https://oauth-fallback.example/token",
+		},
+	}
+
+	direct, err := factory.Open(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Open direct: %v", err)
+	}
+	_ = direct.Close()
+
+	spec.CryptEnabled = true
+	spec.CryptConfig = map[string]string{"password": "crypt-password", "password2": "crypt-salt"}
+	encrypted, err := factory.Open(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Open crypt: %v", err)
+	}
+	_ = encrypted.Close()
+
+	if len(captured) < 2 {
+		t.Fatalf("expected direct and crypt opens to construct the backend, got %d", len(captured))
+	}
+	sharedPacer := factory.PacerFor(spec.ID)
+	if sharedPacer == nil || sharedPacer.BaseQPS() != 6.5 {
+		t.Fatalf("expected shared pacer with QPS 6.5, got %#v", sharedPacer)
+	}
+	sharedSession := captured[0].Session
+	if sharedSession == nil {
+		t.Fatal("expected a shared OAuth session")
+	}
+	for i, opts := range captured {
+		if opts.Pacer != sharedPacer {
+			t.Fatalf("open #%d did not reuse the factory pacer", i)
+		}
+		if opts.Session != sharedSession {
+			t.Fatalf("open #%d did not reuse the factory OAuth session", i)
+		}
+		if opts.OAuthTokenURL != "https://oauth-primary.example/token" {
+			t.Fatalf("open #%d used OAuth URL %q, want oauth_token_url first", i, opts.OAuthTokenURL)
+		}
+	}
+}
+
 func TestNewCredentialUpdaterClearsBaiduPanExpiry(t *testing.T) {
 	spec := provider.RemoteSpec{
 		ID:       "baidu-expiry-test",

@@ -348,7 +348,7 @@ func (s *Server) testAliyunDriveRemote(
 			_ = updateCredentials(changes)
 		}
 	}
-	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
+	oauthURL := firstNonEmptyTrimmed(rem.Config["oauth_token_url"], rem.Config["api_url_address"])
 	opts := provider.AliyunDriveOptions{
 		DriveType:          strings.TrimSpace(rem.Config["drive_type"]),
 		DriveID:            strings.TrimSpace(rem.Config["drive_id"]),
@@ -439,7 +439,7 @@ func (s *Server) testBaiduPanRemote(
 			}
 		}
 	}
-	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
+	oauthURL := firstNonEmptyTrimmed(rem.Config["oauth_token_url"], rem.Config["api_url_address"])
 	opts := provider.BaiduPanOptions{
 		ClientID:            strings.TrimSpace(rem.Config["client_id"]),
 		ClientSecret:        strings.TrimSpace(rem.Config["client_secret"]),
@@ -458,6 +458,7 @@ func (s *Server) testBaiduPanRemote(
 		ProxyURL:            proxyURL,
 		InsecureSkipVerify:  insecure,
 		RateLimitQPS:        rem.RateLimitQPS,
+		Pacer:               s.baidupanPacer(rem),
 		OnTokenUpdate:       onTokenUpdate,
 		Session:             session,
 		SkipRefresh:         updateCredentials == nil,
@@ -485,6 +486,23 @@ func (s *Server) testBaiduPanRemote(
 		"vip_type":   res.VIPType,
 		"root_path":  res.RootPath,
 	}, nil
+}
+
+func (s *Server) baidupanPacer(rem store.Remote) *provider.AdaptivePacer {
+	if s.factory != nil {
+		return s.factory.PacerForRemote(provider.RemoteSpec{
+			ID:           rem.ID,
+			Revision:     rem.Revision,
+			Driver:       provider.DriverBaiduPan,
+			Config:       rem.Config,
+			RateLimitQPS: rem.RateLimitQPS,
+		})
+	}
+	qps := rem.RateLimitQPS
+	if qps <= 0 {
+		qps = provider.DefaultCapabilities(provider.DriverBaiduPan).DefaultQPS
+	}
+	return provider.NewAdaptivePacer(qps, 0)
 }
 
 func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
@@ -822,7 +840,7 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		ClientSecret:  strings.TrimSpace(req.ClientSecret),
 		RefreshToken:  strings.TrimSpace(req.RefreshToken),
 		AccessToken:   strings.TrimSpace(req.AccessToken),
-		OAuthTokenURL: firstNonEmptyTrimmed(req.APIURLAddress, req.OAuthTokenURL),
+		OAuthTokenURL: firstNonEmptyTrimmed(req.OAuthTokenURL, req.APIURLAddress),
 		RootFolderID:  strings.TrimSpace(req.RootFolderID),
 		RemoveWay:     strings.TrimSpace(req.RemoveWay),
 		HTTPClient:    httpClient,
@@ -868,15 +886,16 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ClientID      string `json:"client_id"`
-		ClientSecret  string `json:"client_secret"`
-		RefreshToken  string `json:"refresh_token"`
-		AccessToken   string `json:"access_token"`
-		APIURLAddress string `json:"api_url_address"`
-		OAuthTokenURL string `json:"oauth_token_url"`
-		RootPath      string `json:"root_path"`
-		DownloadAPI   string `json:"download_api"`
-		ProxyURL      string `json:"proxy_url"`
+		ClientID      string  `json:"client_id"`
+		ClientSecret  string  `json:"client_secret"`
+		RefreshToken  string  `json:"refresh_token"`
+		AccessToken   string  `json:"access_token"`
+		APIURLAddress string  `json:"api_url_address"`
+		OAuthTokenURL string  `json:"oauth_token_url"`
+		RateLimitQPS  float64 `json:"rate_limit_qps"`
+		RootPath      string  `json:"root_path"`
+		DownloadAPI   string  `json:"download_api"`
+		ProxyURL      string  `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -900,12 +919,17 @@ func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 		ClientSecret:  strings.TrimSpace(req.ClientSecret),
 		RefreshToken:  strings.TrimSpace(req.RefreshToken),
 		AccessToken:   strings.TrimSpace(req.AccessToken),
-		OAuthTokenURL: firstNonEmptyTrimmed(req.APIURLAddress, req.OAuthTokenURL),
+		OAuthTokenURL: firstNonEmptyTrimmed(req.OAuthTokenURL, req.APIURLAddress),
 		RootPath:      strings.TrimSpace(req.RootPath),
 		DownloadAPI:   strings.TrimSpace(req.DownloadAPI),
 		HTTPClient:    httpClient,
 		ProxyURL:      proxyURL,
+		RateLimitQPS:  req.RateLimitQPS,
 	}
+	if opts.RateLimitQPS <= 0 {
+		opts.RateLimitQPS = provider.DefaultCapabilities(provider.DriverBaiduPan).DefaultQPS
+	}
+	opts.Pacer = provider.NewAdaptivePacer(opts.RateLimitQPS, 0)
 	if s.baidupanVerifyOptionsHook != nil {
 		s.baidupanVerifyOptionsHook(&opts)
 	}
