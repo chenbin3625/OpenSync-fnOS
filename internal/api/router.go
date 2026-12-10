@@ -64,7 +64,7 @@ type Server struct {
 	wpsVerifyOptionsHook           func(*provider.WPSOptions)
 	guangyapanVerifyOptionsHook    func(*guangyapan.Options)
 	guangyapanDeviceAuthConfigHook func(*guangyapan.DeviceAuthConfig)
-	sftpHostKeyFn                  func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
+	sftpHostKeyFn                  func(ctx context.Context, host, port, proxyURL string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook            func(*s3.Options)
 	pikpakVerifyOptionsHook        func(*provider.PikPakOptions)
 	updateAPIBaseURL               string

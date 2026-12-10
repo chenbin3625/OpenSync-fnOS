@@ -788,6 +788,18 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if existing.Driver == string(provider.DriverSFTP) && req.Config != nil {
+			if authMode, ok := req.Config["auth_mode"]; ok {
+				switch strings.ToLower(strings.TrimSpace(authMode)) {
+				case "password":
+					clearCredential("key_pem")
+					clearCredential("key_file")
+					clearCredential("key_file_pass")
+					clearCredential("pubkey")
+					clearCredential("pubkey_file")
+				case "key":
+					clearCredential("pass")
+				}
+			}
 			if err := provider.NormalizeSFTPConfig(existing.Config); err != nil {
 				return err
 			}
@@ -2347,26 +2359,12 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Host string          `json:"host"`
-		Port json.RawMessage `json:"port"`
+		Host     string          `json:"host"`
+		Port     json.RawMessage `json:"port"`
+		ProxyURL string          `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
-
-	host := strings.TrimSpace(req.Host)
-	if host == "" || strings.ContainsAny(host, "/\\ \t\r\n") {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
-		return
-	}
-	if strings.HasPrefix(host, "[") != strings.HasSuffix(host, "]") {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
-		return
-	}
-	cleanHost := strings.TrimSpace(strings.Trim(host, "[]"))
-	if cleanHost == "" || strings.ContainsAny(cleanHost, "/\\ \t\r\n[]") {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
 		return
 	}
 
@@ -2388,23 +2386,40 @@ func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	if portNum, err := strconv.ParseUint(port, 10, 16); err != nil || portNum == 0 {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", fmt.Sprintf("SFTP 端口无效: %s（须为 1-65535）", port))
+	cleanHost, cleanPort, err := provider.NormalizeSFTPHostPort(req.Host, port)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", err.Error())
 		return
 	}
 
-	fetchFn := provider.FetchSFTPHostKey
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	if proxyURL == "" {
+		proxyURL = s.resolveProxy(r.Context(), "")
+	}
+	if err := provider.ValidateProxySetting(proxyURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct")
+		return
+	}
+
+	fetchFn := func(ctx context.Context, host, port, proxyURL string) (provider.SFTPHostKeyResult, error) {
+		return provider.FetchSFTPHostKeyWithProxy(ctx, host, port, proxyURL)
+	}
 	if s.sftpHostKeyFn != nil {
 		fetchFn = s.sftpHostKeyFn
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	res, err := fetchFn(ctx, host, port)
+	res, err := fetchFn(ctx, cleanHost, cleanPort, proxyURL)
 	if err != nil {
 		lower := strings.ToLower(err.Error())
 		if strings.Contains(lower, "invalid sftp host") || strings.Contains(lower, "invalid sftp port") {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", err.Error())
+			return
+		}
+		if strings.Contains(lower, "invalid proxy") || strings.Contains(lower, "unsupported proxy") ||
+			strings.Contains(lower, "missing host") {
+			writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 			return
 		}
 		writeError(w, http.StatusBadGateway, "SFTP_HOSTKEY_FETCH_FAILED", err.Error())
