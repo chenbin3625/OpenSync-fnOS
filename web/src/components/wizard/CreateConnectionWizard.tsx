@@ -1087,6 +1087,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       authMode: cfg.username ? 'password' : 'token',
       platform: cfg.platform === 'android' || cfg.platform === 'pc' ? cfg.platform : 'web',
       username: cfg.username || '',
+      tokenExpiresAt: cfg.token_expires_at || '',
       deviceId: cfg.device_id || '',
       rootFolderId: cfg.root_folder_id || '',
       userAgent: cfg.user_agent || '',
@@ -2434,6 +2435,7 @@ export function DriverAuthPanel({
                 ...state.pikpak,
                 accessToken: result.access_token ?? state.pikpak.accessToken,
                 refreshToken: result.refresh_token ?? state.pikpak.refreshToken,
+                tokenExpiresAt: result.token_expires_at ?? state.pikpak.tokenExpiresAt,
                 deviceId: result.device_id ?? state.pikpak.deviceId,
                 rootFolderId: result.root_folder_id ?? state.pikpak.rootFolderId,
                 platform:

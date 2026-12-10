@@ -11,6 +11,7 @@ export interface PikPakAuthState {
   platform: PikPakPlatform;
   refreshToken: string;
   accessToken: string;
+  tokenExpiresAt: string;
   username: string;
   password: string;
   captchaToken: string;
@@ -69,6 +70,7 @@ export function createDefaultPikPakAuthState(): PikPakAuthState {
     platform: 'web',
     refreshToken: '',
     accessToken: '',
+    tokenExpiresAt: '',
     username: '',
     password: '',
     captchaToken: '',
@@ -149,6 +151,7 @@ export function buildPikPakConfig(
     put('username', state.username);
     put('password', state.password);
   }
+  put('token_expires_at', state.tokenExpiresAt);
   put('captcha_token', state.captchaToken);
   put('device_id', state.deviceId);
   put('root_folder_id', state.rootFolderId);

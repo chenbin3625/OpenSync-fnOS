@@ -32,6 +32,9 @@ func (c *Client) uploadSinglePut(
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if err := c.pacer.Wait(ctx); err != nil {
+			return err
+		}
 		if data.source != nil {
 			if err := data.source.ThrottleBytes(ctx, len(buffer)); err != nil {
 				return err
@@ -91,6 +94,9 @@ func (c *Client) uploadPartWithRetry(
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := c.pacer.Wait(ctx); err != nil {
 			return "", err
 		}
 		if data.source != nil {

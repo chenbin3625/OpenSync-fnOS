@@ -1701,7 +1701,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 	vals := make(map[string]string, len(spec.Config)+4)
 	for k, v := range spec.Config {
 		if k == "insecure_skip_verify" || k == "graph_base_url" ||
-			(k == "api_base_url" && spec.Driver != DriverWopan && spec.Driver != DriverGuangYaPan) {
+			(k == "api_base_url" && spec.Driver != DriverWopan && spec.Driver != DriverGuangYaPan && spec.Driver != DriverPikPak) {
 			continue
 		}
 		vals[k] = v
@@ -1857,6 +1857,9 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		}
 		if insecureSkipVerify {
 			vals["insecure_skip_verify"] = "true"
+		}
+		if spec.Driver == DriverPikPak && spec.SkipCredentialRefresh {
+			vals["skip_credential_refresh"] = "true"
 		}
 
 	case DriverSFTP:

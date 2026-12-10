@@ -638,6 +638,7 @@ export interface PikPakVerifyPayload {
   password?: string;
   refresh_token?: string;
   access_token?: string;
+  token_expires_at?: string;
   device_id?: string;
   captcha_token?: string;
   platform?: string;
