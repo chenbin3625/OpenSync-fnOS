@@ -119,6 +119,7 @@ type taskRuntime struct {
 	lastFullAttemptAt   time.Time
 	lastPollAt          time.Time
 	lastDeltaAt         time.Time
+	lastAuditAt         time.Time
 	localWatchSynced    bool
 	localWatchEpoch     uint64
 	consecutiveFailures int
@@ -126,6 +127,9 @@ type taskRuntime struct {
 	partialRetryPending bool
 	supportsDelta       bool
 	watchedRoot         string
+	auditRunning        bool
+	auditCancel         context.CancelFunc
+	auditIdleCh         chan struct{}
 }
 
 func (tr *taskRuntime) fullScanDue(now time.Time, fullInterval time.Duration) bool {
@@ -393,6 +397,9 @@ func (s *Scheduler) Stop() {
 		if tr.cancel != nil {
 			tr.cancel()
 		}
+		if tr.auditCancel != nil {
+			tr.auditCancel()
+		}
 	}
 	watcher := s.watcher
 	s.mu.Unlock()
@@ -454,6 +461,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				hasCompletedFull: spec.LastFullScanAt > 0,
 				lastPollAt:       now,
 				lastDeltaAt:      now,
+				lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
 				supportsDelta:    spec.SupportsDelta,
 			}
 			s.tasks[spec.ID] = tr
@@ -540,7 +548,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 func (s *Scheduler) UpdateTaskConfig(taskID string, update func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if tr := s.tasks[taskID]; tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict) {
+	if tr := s.tasks[taskID]; tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning) {
 		return ErrTaskAlreadyRunning
 	}
 	return update()
@@ -551,7 +559,7 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, task := range s.tasks {
-		if task.spec.RemoteID == remoteID && (task.running || task.finalization != nil || task.resolvingConflict) {
+		if task.spec.RemoteID == remoteID && (task.running || task.finalization != nil || task.resolvingConflict || task.auditRunning) {
 			return ErrTaskAlreadyRunning
 		}
 	}
@@ -644,6 +652,9 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
+		return ErrTaskAlreadyRunning
+	}
+	if tr.auditRunning {
 		return ErrTaskAlreadyRunning
 	}
 
@@ -801,6 +812,7 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 			hasCompletedFull: spec.LastFullScanAt > 0,
 			lastPollAt:       now,
 			lastDeltaAt:      now,
+			lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
 			supportsDelta:    spec.SupportsDelta,
 		}
 		s.tasks[taskID] = tr
@@ -893,6 +905,9 @@ func (s *Scheduler) CancelRunsForRemoval(taskIDs ...string) error {
 			if tr.cancel != nil {
 				tr.cancel()
 			}
+			if tr.auditCancel != nil {
+				tr.auditCancel()
+			}
 		}
 	}
 	return nil
@@ -908,17 +923,28 @@ func (s *Scheduler) Pause(taskID string) error {
 	tr.paused = true
 	tr.pendingWatch = false
 	cancel := tr.cancel
+	auditCancel := tr.auditCancel
 	var queuedIdle <-chan struct{}
+	var auditIdle <-chan struct{}
 	if tr.waitingForSlot != nil {
 		queuedIdle = tr.idleCh
+	}
+	if tr.auditRunning {
+		auditIdle = tr.auditIdleCh
 	}
 	s.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	if auditCancel != nil {
+		auditCancel()
+	}
 	if queuedIdle != nil {
 		<-queuedIdle
+	}
+	if auditIdle != nil {
+		<-auditIdle
 	}
 
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), baselineCommitTimeout)
@@ -995,7 +1021,7 @@ func (s *Scheduler) Rescan(ctx context.Context, taskID string) error {
 		return context.Canceled
 	}
 	tr := s.tasks[taskID]
-	if tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict) {
+	if tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning) {
 		return ErrTaskAlreadyRunning
 	}
 	if err := s.store.ResetTaskSyncState(ctx, taskID); err != nil {
@@ -1034,17 +1060,20 @@ func (s *Scheduler) WaitTaskIdle(ctx context.Context, taskID string) error {
 	for {
 		s.mu.Lock()
 		var idleCh chan struct{}
+		var auditIdleCh chan struct{}
 		if tr := s.tasks[taskID]; tr != nil {
 			idleCh = tr.idleCh
+			auditIdleCh = tr.auditIdleCh
 		}
 		schedulerCtx := s.ctx
 		s.mu.Unlock()
 
-		if idleCh == nil {
+		if idleCh == nil && auditIdleCh == nil {
 			return nil
 		}
 		select {
 		case <-idleCh:
+		case <-auditIdleCh:
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-schedulerCtx.Done():
@@ -1134,6 +1163,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	s.mu.Unlock()
 
 	fullInterval := s.effectiveFullRescanInterval(ctx)
+	auditInterval := s.effectiveAuditInterval(ctx)
 	completeWatches := w.CompleteTasks()
 
 	s.mu.Lock()
@@ -1188,6 +1218,30 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule, forceFull: false})
 		}
 	}
+	var dueAudits []string
+	if auditInterval > 0 {
+		scheduledSync := make(map[string]bool, len(jobs))
+		for _, job := range jobs {
+			scheduledSync[job.taskID] = true
+		}
+		for id, tr := range s.tasks {
+			if scheduledSync[id] || tr.auditRunning || tr.running || tr.finalization != nil {
+				continue
+			}
+			if !tr.spec.Enabled || tr.paused || tr.circuitOpen || tr.authExpired || tr.resolvingConflict {
+				continue
+			}
+			if !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) {
+				continue
+			}
+			if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
+				continue
+			}
+			if tr.lastAuditAt.IsZero() || now.Sub(tr.lastAuditAt) >= auditInterval {
+				dueAudits = append(dueAudits, id)
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	for _, cancel := range toCancel {
@@ -1196,6 +1250,11 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 
 	for _, job := range jobs {
 		_ = s.runNow(ctx, job.taskID, job.trigger, "", job.forceFull)
+	}
+	for _, taskID := range dueAudits {
+		if _, err := s.StartAudit(ctx, taskID, TriggerSchedule); err != nil && !errors.Is(err, ErrTaskAlreadyRunning) {
+			slog.Warn("could not start scheduled hash audit", "task_id", taskID, "error", err)
+		}
 	}
 	if len(toFinalize) != 0 {
 		commitCtx, cancel := context.WithTimeout(ctx, baselineCommitTimeout)
@@ -1677,7 +1736,8 @@ func (s *Scheduler) executeTaskRun(
 	diffOpts := DiffOptions{
 		Mode: spec.Mode, ConflictPolicy: spec.ConflictPolicy, DeletePolicy: spec.DeletePolicy,
 		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: 50,
-		MassDeleteThreshold: spec.MassDeleteThreshold, Now: time.Now().UTC(),
+		StrictHashVerification: spec.StrictHashVerification,
+		MassDeleteThreshold:    spec.MassDeleteThreshold, Now: time.Now().UTC(),
 	}
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && (!remoteFull || !localFull) {

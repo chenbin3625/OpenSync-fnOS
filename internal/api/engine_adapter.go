@@ -134,6 +134,7 @@ var (
 	_ engine.FullRescanStore      = (*StoreEngineAdapter)(nil)
 	_ engine.SyncFolderLimitStore = (*StoreEngineAdapter)(nil)
 	_ engine.ConflictBatchStore   = (*StoreEngineAdapter)(nil)
+	_ engine.AuditStore           = (*StoreEngineAdapter)(nil)
 	_ engine.BackendOpener        = (*StoreEngineAdapter)(nil)
 )
 
@@ -223,35 +224,40 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 	}
 	supportsDelta := remoteDeltaCapability(rem)
 	scanInterval, deltaInterval := effectiveTaskIntervals(t.ScanIntervalSec, t.DeltaIntervalSec, rem.PollingIntervalSec)
+	strictHashVerification := false
+	if settings, serr := a.store.GetSettings(ctx); serr == nil {
+		strictHashVerification = settings.StrictHashVerification
+	}
 	return engine.TaskSpec{
-		ID:                  t.ID,
-		RemoteID:            t.RemoteID,
-		RemoteRevision:      remoteRevision,
-		LocalPath:           t.LocalPath,
-		LocalRootDev:        rt.LocalRootDev,
-		LocalRootIno:        rt.LocalRootIno,
-		RemotePath:          t.RemotePath,
-		Mode:                engine.SyncMode(t.Mode),
-		ConflictPolicy:      engine.ConflictPolicy(t.ConflictPolicy),
-		DeletePolicy:        engine.DeletePolicy(t.DeletePolicy),
-		IgnoreRules:         t.IgnoreRules,
-		WatchEnabled:        t.WatchEnabled,
-		ScanIntervalSec:     scanInterval,
-		DeltaIntervalSec:    deltaInterval,
-		Concurrency:         t.Concurrency,
-		BandwidthUpKBps:     bwUp,
-		BandwidthDownKBps:   bwDown,
-		ScheduleEnabled:     scheduleEnabled,
-		ScheduleGrid:        scheduleGrid,
-		MinFileSizeBytes:    t.MinFileSizeBytes,
-		MaxFileSizeBytes:    t.MaxFileSizeBytes,
-		MassDeleteThreshold: t.MassDeleteThreshold,
-		Enabled:             t.Enabled,
-		Status:              t.Status,
-		CryptEnabled:        cryptEnabled,
-		SupportsDelta:       supportsDelta,
-		RemoteCursor:        rt.RemoteCursor,
-		LastFullScanAt:      rt.LastFullScanAt,
+		ID:                     t.ID,
+		RemoteID:               t.RemoteID,
+		RemoteRevision:         remoteRevision,
+		LocalPath:              t.LocalPath,
+		LocalRootDev:           rt.LocalRootDev,
+		LocalRootIno:           rt.LocalRootIno,
+		RemotePath:             t.RemotePath,
+		Mode:                   engine.SyncMode(t.Mode),
+		ConflictPolicy:         engine.ConflictPolicy(t.ConflictPolicy),
+		DeletePolicy:           engine.DeletePolicy(t.DeletePolicy),
+		IgnoreRules:            t.IgnoreRules,
+		WatchEnabled:           t.WatchEnabled,
+		ScanIntervalSec:        scanInterval,
+		DeltaIntervalSec:       deltaInterval,
+		Concurrency:            t.Concurrency,
+		BandwidthUpKBps:        bwUp,
+		BandwidthDownKBps:      bwDown,
+		ScheduleEnabled:        scheduleEnabled,
+		ScheduleGrid:           scheduleGrid,
+		MinFileSizeBytes:       t.MinFileSizeBytes,
+		MaxFileSizeBytes:       t.MaxFileSizeBytes,
+		MassDeleteThreshold:    t.MassDeleteThreshold,
+		Enabled:                t.Enabled,
+		Status:                 t.Status,
+		CryptEnabled:           cryptEnabled,
+		SupportsDelta:          supportsDelta,
+		RemoteCursor:           rt.RemoteCursor,
+		LastFullScanAt:         rt.LastFullScanAt,
+		StrictHashVerification: strictHashVerification,
 	}, nil
 }
 
@@ -511,6 +517,54 @@ func (a *StoreEngineAdapter) GlobalSyncFoldersPerRemote(ctx context.Context) (in
 
 func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {
 	return a.store.UpdateTaskLastFullScanAt(ctx, taskID, ts)
+}
+
+func (a *StoreEngineAdapter) CreateAuditRun(ctx context.Context, run engine.AuditRun) error {
+	return a.store.CreateAuditRun(ctx, store.AuditRun(run))
+}
+
+func (a *StoreEngineAdapter) UpdateAuditRunProgress(ctx context.Context, runID string, total, processed, matched, mismatch, unverifiable, skipped, failed int) error {
+	return a.store.UpdateAuditRunProgress(ctx, runID, total, processed, matched, mismatch, unverifiable, skipped, failed)
+}
+
+func (a *StoreEngineAdapter) FinalizeAuditRun(ctx context.Context, run engine.AuditRun) error {
+	return a.store.FinalizeAuditRun(ctx, store.AuditRun(run))
+}
+
+func (a *StoreEngineAdapter) AppendAuditItems(ctx context.Context, items []engine.AuditItem) error {
+	rows := make([]store.AuditItem, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, store.AuditItem(item))
+	}
+	return a.store.AppendAuditItems(ctx, rows)
+}
+
+func (a *StoreEngineAdapter) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]engine.AuditRun, error) {
+	rows, err := a.store.ListAuditRuns(ctx, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]engine.AuditRun, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, engine.AuditRun(row))
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) LatestAuditRun(ctx context.Context, taskID string) (engine.AuditRun, bool, error) {
+	row, found, err := a.store.LatestAuditRun(ctx, taskID)
+	if err != nil || !found {
+		return engine.AuditRun{}, found, err
+	}
+	return engine.AuditRun(row), true, nil
+}
+
+func (a *StoreEngineAdapter) GlobalAuditInterval(ctx context.Context) (time.Duration, error) {
+	settings, err := a.store.GetSettings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return settings.EffectiveAuditInterval(), nil
 }
 
 func (a *StoreEngineAdapter) CreateRun(ctx context.Context, run engine.RunRecord) error {

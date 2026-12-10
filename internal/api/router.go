@@ -195,9 +195,14 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/tasks/{id}/pause", s.handlePauseTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/resume", s.handleResumeTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/rescan", s.handleRescanTask)
+	protected.HandleFunc("POST /api/v1/tasks/{id}/audit", s.handleStartTaskAudit)
+	protected.HandleFunc("POST /api/v1/tasks/{id}/audit/cancel", s.handleCancelTaskAudit)
+	protected.HandleFunc("GET /api/v1/tasks/{id}/audits", s.handleListTaskAudits)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/circuit/approve", s.handleApproveCircuit)
 	protected.HandleFunc("GET /api/v1/tasks/{id}/runs", s.handleListTaskRuns)
 	protected.HandleFunc("GET /api/v1/runs", s.handleListRuns)
+	protected.HandleFunc("GET /api/v1/audits/{id}", s.handleGetAudit)
+	protected.HandleFunc("GET /api/v1/audits/{id}/items", s.handleListAuditItems)
 
 	// Conflicts, logs & live transfer snapshots
 	protected.HandleFunc("GET /api/v1/conflicts", s.handleListConflicts)
@@ -343,6 +348,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if settings.SyncFoldersPerRemote < 1 || settings.SyncFoldersPerRemote > config.MaxSyncFoldersPerRemote {
 		writeError(w, http.StatusBadRequest, "INVALID_SYNC_FOLDERS_PER_REMOTE", "同一存储的并行同步文件夹数必须为 1 到 3")
+		return
+	}
+	if settings.AuditIntervalDays < 0 {
+		settings.AuditIntervalDays = 0
+	} else if settings.AuditIntervalDays > 365 {
+		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_INTERVAL", "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验")
 		return
 	}
 	settings.EnableBetaBidiSync = true
@@ -912,6 +923,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	type taskResponse struct {
 		store.SyncTask
 		DeletePlanID string `json:"delete_plan_id,omitempty"`
+		AuditRunning bool   `json:"audit_running"`
 	}
 	response := make([]taskResponse, len(tasks))
 	for i, task := range tasks {
@@ -924,6 +936,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		} else if task.Status == engine.StatusCircuitOpen {
 			response[i].DeletePlanID = s.scheduler.DeletePlanID(task.ID)
 		}
+		response[i].AuditRunning = s.scheduler.AuditRunning(task.ID)
 	}
 	writeData(w, http.StatusOK, response)
 }

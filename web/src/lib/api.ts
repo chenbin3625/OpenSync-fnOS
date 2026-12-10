@@ -144,6 +144,8 @@ export interface AppSettings {
   version_max_per_path: number;
   full_rescan_interval_days: number;
   sync_folders_per_remote: number;
+  audit_interval_days: number;
+  strict_hash_verification: boolean;
   enable_beta_bidi_sync: boolean;
   auto_check_updates?: boolean;
 }
@@ -676,8 +678,57 @@ export interface SyncTaskItem {
   status: string;
   last_error: string;
   delete_plan_id?: string;
+  audit_running?: boolean;
   last_sync_at: number;
   created_at: number;
+}
+
+export type AuditItemStatus = 'match' | 'mismatch' | 'unverifiable' | 'skipped' | 'error';
+
+export interface AuditRunItem {
+  id: string;
+  task_id: string;
+  trigger_type: string;
+  status: string;
+  total_files: number;
+  processed_files: number;
+  matched_files: number;
+  mismatch_files: number;
+  unverifiable_files: number;
+  skipped_files: number;
+  error_files: number;
+  local_hash_algo: string;
+  error_summary: string;
+  started_at: number;
+  finished_at: number;
+}
+
+export interface AuditFileItem {
+  id: number;
+  run_id: string;
+  task_id: string;
+  rel_path: string;
+  status: AuditItemStatus;
+  reason: string;
+  size: number;
+  local_hash_algo: string;
+  local_hash: string;
+  baseline_local_hash_algo: string;
+  baseline_local_hash: string;
+  remote_hash_algo: string;
+  remote_hash: string;
+  baseline_remote_hash_algo: string;
+  baseline_remote_hash: string;
+  remote_etag: string;
+  baseline_remote_etag: string;
+  created_at: number;
+}
+
+export interface AuditItemPage {
+  items: AuditFileItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface SyncRunItem {
@@ -1202,6 +1253,29 @@ export const api = {
     request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/rescan`, {
       method: 'POST',
     }),
+  startTaskAudit: (id: string) =>
+    request<AuditRunItem>(`api/v1/tasks/${encodeURIComponent(id)}/audit`, {
+      method: 'POST',
+    }),
+  cancelTaskAudit: (id: string) =>
+    request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/audit/cancel`, {
+      method: 'POST',
+    }),
+  listTaskAudits: (id: string, limit = 30) =>
+    request<AuditRunItem[]>(
+      `api/v1/tasks/${encodeURIComponent(id)}/audits?limit=${encodeURIComponent(String(limit))}`,
+    ),
+  getAudit: (id: string) =>
+    request<AuditRunItem>(`api/v1/audits/${encodeURIComponent(id)}`),
+  listAuditItems: (id: string, params?: { status?: AuditItemStatus | 'all'; q?: string; limit?: number; offset?: number }) => {
+    const query = new URLSearchParams();
+    if (params?.status && params.status !== 'all') query.set('status', params.status);
+    if (params?.q) query.set('q', params.q);
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.offset) query.set('offset', String(params.offset));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request<AuditItemPage>(`api/v1/audits/${encodeURIComponent(id)}/items${suffix}`);
+  },
   approveTaskCircuit: (id: string, planId: string) =>
     request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/circuit/approve`, {
       method: 'POST',

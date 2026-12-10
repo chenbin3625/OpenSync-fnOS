@@ -79,6 +79,10 @@ type TaskSpec struct {
 	SupportsDelta       bool           `json:"-"`
 	RemoteCursor        string         `json:"remote_cursor"`
 	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
+
+	// StrictHashVerification is resolved from global settings and disables the
+	// hashless create-create size+mtime fallback for this task.
+	StrictHashVerification bool `json:"strict_hash_verification"`
 }
 
 // RunRecord captures summary metrics and status for a single sync execution pass.

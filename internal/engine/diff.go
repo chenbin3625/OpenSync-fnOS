@@ -814,7 +814,10 @@ func sameFileContent(loc LocalEntry, rem RemoteEntry, caps ProviderCaps) bool {
 // create-vs-create convergence on non-encrypted backends that do not expose
 // content hashes (such as standard WebDAV, SMB, or hashless SFTP). When either
 // side carries a content hash, callers rely strictly on sameFileContent.
-func sameFileBySizeAndModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps) bool {
+func sameFileBySizeAndModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps, strict bool) bool {
+	if strict {
+		return false
+	}
 	if caps.CryptEnabled {
 		return false
 	}
@@ -1866,7 +1869,7 @@ func applyBidirectional(
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
-		if sameFileContent(loc, rem, opts.Caps) || (ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
+		if sameFileContent(loc, rem, opts.Caps) || (ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps, opts.StrictHashVerification)) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
@@ -2080,7 +2083,7 @@ func applyUploadOnly(
 			return
 		}
 		if sameFileContent(loc, rem, opts.Caps) ||
-			(ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
+			(ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps, opts.StrictHashVerification)) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}
@@ -2226,7 +2229,7 @@ func applyDownloadOnly(
 			return
 		}
 		if sameFileContent(loc, rem, opts.Caps) ||
-			(ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps)) {
+			(ls == sideCreated && rs == sideCreated && sameFileBySizeAndModTime(loc, rem, opts.Caps, opts.StrictHashVerification)) {
 			baseUpdates[p] = mergeBaseline(p, base, hasBase, loc, rem, opts.Now)
 			return
 		}

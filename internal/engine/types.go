@@ -179,7 +179,13 @@ type DiffOptions struct {
 	MassDeleteMinCount    int     // default 50
 	MassDeleteThreshold   float64 // default 0.5
 	BypassMassDeleteGuard bool    // set true only after explicit admin approval
-	Now                   time.Time
+
+	// StrictHashVerification disables the hashless create-create size+mtime
+	// fallback. Files that cannot be content-verified become conflicts for the
+	// configured conflict policy instead of silently converging.
+	StrictHashVerification bool
+
+	Now time.Time
 }
 
 // Action is a single planned operation emitted by ComputeDiff.

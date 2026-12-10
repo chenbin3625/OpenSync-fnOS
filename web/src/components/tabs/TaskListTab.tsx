@@ -5,6 +5,7 @@ import {
   Card,
   Dropdown,
   List,
+  Modal,
   Popconfirm,
   Popover,
   Progress,
@@ -23,6 +24,7 @@ import {
   IconDelete,
   IconEdit,
   IconFolder,
+  IconHistory,
   IconInfoCircle,
   IconLock,
   IconMore,
@@ -52,6 +54,7 @@ import {
   type StatusTone,
 } from '../SemiFeedback';
 import TrimAclHint from '../TrimAclHint';
+import AuditHistoryModal from '../modals/AuditHistoryModal';
 
 const { Text } = Typography;
 
@@ -82,6 +85,7 @@ export default function TaskListTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
+  const [auditTask, setAuditTask] = useState<SyncTaskItem | null>(null);
 
   useEffect(() => {
     if (tasks.length === 0) {
@@ -238,6 +242,35 @@ export default function TaskListTab({
     setConfirmAction({ kind: 'rescan', task });
   };
 
+  const handleOpenAuditHistory = (task: SyncTaskItem) => {
+    setSelectedId(task.id);
+    setAuditTask(task);
+  };
+
+  const handleTriggerAudit = (task: SyncTaskItem) => {
+    Modal.confirm({
+      title: `开始「${task.local_path}」的哈希校验？`,
+      content:
+        '全量哈希校验会完整读取本地文件内容，并只读取远端哈希/ETag 元数据；任务较大时可能持续较久、占用较多磁盘 IO 与 CPU。校验期间该任务会暂停普通同步。',
+      okText: '开始校验',
+      cancelText: '取消',
+      onOk: async () => {
+        setBusyKey(`audit:${task.id}`);
+        try {
+          await api.startTaskAudit(task.id);
+          notify.success(`已开始「${task.local_path}」的哈希校验`);
+          setSelectedId(task.id);
+          setAuditTask(task);
+          onRefresh();
+        } catch (err) {
+          notify.error(err instanceof Error ? err.message : '启动哈希校验失败');
+        } finally {
+          setBusyKey(null);
+        }
+      },
+    });
+  };
+
   const handleConfirmAction = async () => {
     if (!confirmAction) return;
     if (confirmAction.kind === 'delete') {
@@ -377,6 +410,11 @@ export default function TaskListTab({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <Space spacing={5}>
               {renderStatusTag(record, statusLabel, tone)}
+              {record.audit_running && (
+                <Tag size="small" color="blue" type="light">
+                  哈希校验中
+                </Tag>
+              )}
               {isAclError ? (
                 <Popover
                   trigger="click"
@@ -515,6 +553,25 @@ export default function TaskListTab({
                     }}
                   >
                     全量重扫
+                  </Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconHistory />}
+                    disabled={isBusy || Boolean(record.audit_running)}
+                    onClick={() => {
+                      setSelectedId(record.id);
+                      handleTriggerAudit(record);
+                    }}
+                  >
+                    哈希校验
+                  </Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconHistory />}
+                    onClick={() => {
+                      setSelectedId(record.id);
+                      handleOpenAuditHistory(record);
+                    }}
+                  >
+                    校验历史
                   </Dropdown.Item>
                   <Dropdown.Item
                     icon={isPaused ? <IconPlay /> : <IconPause />}
@@ -678,6 +735,20 @@ export default function TaskListTab({
                 onClick={() => selectedTask && handleTriggerRescan(selectedTask)}
               >
                 全量重扫
+              </Dropdown.Item>
+              <Dropdown.Item
+                icon={<IconHistory />}
+                disabled={!selectedTask || isSelectedBusy || Boolean(selectedTask?.audit_running)}
+                onClick={() => selectedTask && handleTriggerAudit(selectedTask)}
+              >
+                哈希校验
+              </Dropdown.Item>
+              <Dropdown.Item
+                icon={<IconHistory />}
+                disabled={!selectedTask}
+                onClick={() => selectedTask && handleOpenAuditHistory(selectedTask)}
+              >
+                校验历史
               </Dropdown.Item>
             </Dropdown.Menu>
           }
@@ -861,6 +932,11 @@ export default function TaskListTab({
                                 : getStatusTagMeta(record.status).label,
                               tone,
                             )}
+                            {record.audit_running && (
+                              <Tag size="small" color="blue" type="light">
+                                哈希校验中
+                              </Tag>
+                            )}
                             <Text size="small" type="tertiary" className="cs-mono">
                               {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
                             </Text>
@@ -946,6 +1022,25 @@ export default function TaskListTab({
                                     }}
                                   >
                                     全量重扫
+                                  </Dropdown.Item>
+                                  <Dropdown.Item
+                                    icon={<IconHistory />}
+                                    disabled={isBusy || Boolean(record.audit_running)}
+                                    onClick={() => {
+                                      setSelectedId(record.id);
+                                      handleTriggerAudit(record);
+                                    }}
+                                  >
+                                    哈希校验
+                                  </Dropdown.Item>
+                                  <Dropdown.Item
+                                    icon={<IconHistory />}
+                                    onClick={() => {
+                                      setSelectedId(record.id);
+                                      handleOpenAuditHistory(record);
+                                    }}
+                                  >
+                                    校验历史
                                   </Dropdown.Item>
                                   <Dropdown.Divider />
                                   <Dropdown.Item
@@ -1067,6 +1162,13 @@ export default function TaskListTab({
           </div>
         )}
       </SideSheet>
+
+      <AuditHistoryModal
+        visible={Boolean(auditTask)}
+        task={auditTask}
+        onClose={() => setAuditTask(null)}
+        onChanged={onRefresh}
+      />
     </div>
   );
 }

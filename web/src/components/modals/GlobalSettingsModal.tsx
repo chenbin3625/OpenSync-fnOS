@@ -88,6 +88,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   version_max_per_path: 15,
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
+  audit_interval_days: 0,
+  strict_hash_verification: false,
   enable_beta_bidi_sync: true,
   auto_check_updates: true,
 };
@@ -127,6 +129,11 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
         ? raw.full_rescan_interval_days
         : 3,
     sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
+    audit_interval_days:
+      raw.audit_interval_days === undefined
+        ? 0
+        : Math.max(0, Math.min(365, raw.audit_interval_days)),
+    strict_hash_verification: Boolean(raw.strict_hash_verification),
     enable_beta_bidi_sync: true,
     auto_check_updates: raw.auto_check_updates ?? true,
   };
@@ -816,6 +823,44 @@ export default function GlobalSettingsModal({
                     <Text size="small" type="tertiary">
                       平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 3 天）。
                     </Text>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">定时哈希校验周期（天）</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={0}
+                      max={365}
+                      value={form.audit_interval_days}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          audit_interval_days: Math.max(0, Math.min(365, Number(val) || 0)),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      0 表示关闭。开启后会按周期完整读取本地文件内容做哈希校验，并核对云端哈希/ETag，占用较多磁盘 IO 与 CPU。
+                    </Text>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">严格哈希校验</label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 32 }}>
+                      <Switch
+                        checked={form.strict_hash_verification}
+                        onChange={(checked) =>
+                          setForm((prev) => ({ ...prev, strict_hash_verification: checked }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        开启后，无哈希的云端不适合用「大小 + 修改时间」判断首次同名文件相同，会按冲突策略处理。
+                      </Text>
+                    </div>
                   </div>
                 </Col>
 

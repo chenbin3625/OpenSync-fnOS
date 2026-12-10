@@ -31,6 +31,7 @@ interface WSState {
   alertQueue: WSAlert[];
   taskStateRevision: number;
   conflictRevision: number;
+  auditRevision: number;
   connect: () => void;
   setTransferSnapshot: (snapshot: TransferSnapshot) => void;
   clearAlert: () => void;
@@ -162,6 +163,7 @@ export const useWSStore = create<WSState>((set, get) => ({
   alertQueue: [],
   taskStateRevision: 0,
   conflictRevision: 0,
+  auditRevision: 0,
 
   connect: () => {
     const existing = get().socket;
@@ -221,6 +223,13 @@ export const useWSStore = create<WSState>((set, get) => ({
         if (frame.type === 'conflict.new') {
           set((state) => ({
             conflictRevision: state.conflictRevision + 1,
+          }));
+          return;
+        }
+
+        if (frame.type === 'audit.state') {
+          set((state) => ({
+            auditRevision: state.auditRevision + 1,
           }));
           return;
         }

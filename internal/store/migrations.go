@@ -321,6 +321,53 @@ CREATE INDEX IF NOT EXISTS idx_file_versions_task_time ON file_versions(task_id,
 CREATE INDEX IF NOT EXISTS idx_file_versions_time ON file_versions(captured_at DESC, id DESC);
 `,
 	},
+	{
+		version: 12,
+		name:    "full_hash_audit_runs_and_items",
+		sql: `
+CREATE TABLE IF NOT EXISTS audit_runs (
+    id                 TEXT PRIMARY KEY,
+    task_id            TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    trigger_type       TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    total_files        INTEGER NOT NULL DEFAULT 0,
+    processed_files    INTEGER NOT NULL DEFAULT 0,
+    matched_files      INTEGER NOT NULL DEFAULT 0,
+    mismatch_files     INTEGER NOT NULL DEFAULT 0,
+    unverifiable_files INTEGER NOT NULL DEFAULT 0,
+    skipped_files      INTEGER NOT NULL DEFAULT 0,
+    error_files        INTEGER NOT NULL DEFAULT 0,
+    local_hash_algo    TEXT NOT NULL DEFAULT '',
+    error_summary      TEXT NOT NULL DEFAULT '',
+    started_at         INTEGER NOT NULL,
+    finished_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_audit_runs_task ON audit_runs(task_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_items (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id                   TEXT NOT NULL REFERENCES audit_runs(id) ON DELETE CASCADE,
+    task_id                  TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    rel_path                 TEXT NOT NULL,
+    status                   TEXT NOT NULL,
+    reason                   TEXT NOT NULL DEFAULT '',
+    size                     INTEGER NOT NULL DEFAULT 0,
+    local_hash_algo          TEXT NOT NULL DEFAULT '',
+    local_hash               TEXT NOT NULL DEFAULT '',
+    baseline_local_hash_algo TEXT NOT NULL DEFAULT '',
+    baseline_local_hash      TEXT NOT NULL DEFAULT '',
+    remote_hash_algo         TEXT NOT NULL DEFAULT '',
+    remote_hash              TEXT NOT NULL DEFAULT '',
+    baseline_remote_hash_algo TEXT NOT NULL DEFAULT '',
+    baseline_remote_hash     TEXT NOT NULL DEFAULT '',
+    remote_etag              TEXT NOT NULL DEFAULT '',
+    baseline_remote_etag     TEXT NOT NULL DEFAULT '',
+    created_at               INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_items_run_status_path ON audit_items(run_id, status, rel_path);
+CREATE INDEX IF NOT EXISTS idx_audit_items_run_path ON audit_items(run_id, rel_path);
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

@@ -194,6 +194,7 @@ export default function App() {
   const lastAlert = useWSStore((s) => s.lastAlert);
   const taskStateRevision = useWSStore((s) => s.taskStateRevision);
   const conflictRevision = useWSStore((s) => s.conflictRevision);
+  const auditRevision = useWSStore((s) => s.auditRevision);
   const clearAlert = useWSStore((s) => s.clearAlert);
 
   const hasConnectedOnceRef = useRef(false);
@@ -442,6 +443,12 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
     void queryClient.invalidateQueries({ queryKey: ['system-info'] });
   }, [taskStateRevision, queryClient]);
+
+  useEffect(() => {
+    if (auditRevision === 0) return;
+    void queryClient.invalidateQueries({ queryKey: ['audits'] });
+    void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+  }, [auditRevision, queryClient]);
 
   // Keep selectedRemoteId valid and persisted in sessionStorage
   useEffect(() => {

@@ -52,6 +52,8 @@ type AppSettings struct {
 	VersionMaxPerPath      int                `json:"version_max_per_path"`
 	FullRescanIntervalDays int                `json:"full_rescan_interval_days"`
 	SyncFoldersPerRemote   int                `json:"sync_folders_per_remote"`
+	AuditIntervalDays      int                `json:"audit_interval_days"`
+	StrictHashVerification bool               `json:"strict_hash_verification"`
 	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
 	AutoCheckUpdates       bool               `json:"auto_check_updates"`
 }
@@ -63,6 +65,19 @@ func (s AppSettings) EffectiveFullRescanInterval() time.Duration {
 	if days < 1 {
 		days = DefaultFullRescanIntervalDays
 	} else if days > 365 {
+		days = 365
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
+// EffectiveAuditInterval returns the scheduled full content-hash audit cadence.
+// Zero disables scheduled audits.
+func (s AppSettings) EffectiveAuditInterval() time.Duration {
+	days := s.AuditIntervalDays
+	if days <= 0 {
+		return 0
+	}
+	if days > 365 {
 		days = 365
 	}
 	return time.Duration(days) * 24 * time.Hour
@@ -110,6 +125,8 @@ func DefaultAppSettings() AppSettings {
 		VersionMaxPerPath:      15,
 		FullRescanIntervalDays: DefaultFullRescanIntervalDays,
 		SyncFoldersPerRemote:   DefaultSyncFoldersPerRemote,
+		AuditIntervalDays:      0,
+		StrictHashVerification: false,
 		EnableBetaBidiSync:     true,
 		AutoCheckUpdates:       true,
 	}
