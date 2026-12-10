@@ -82,14 +82,12 @@ func NewClient(opts provider.AliyunDriveOptions) (*Client, error) {
 	refreshToken := strings.TrimSpace(opts.RefreshToken)
 	oauthTokenURL := strings.TrimSpace(opts.OAuthTokenURL)
 
-	hasSelfOAuth := clientID != "" && clientSecret != ""
-	hasOnlineOAuth := oauthTokenURL != ""
-	if accessToken == "" {
-		if refreshToken == "" {
-			return nil, errors.New("aliyundrive requires access_token or refresh_token")
-		}
-		if !hasSelfOAuth && !hasOnlineOAuth {
-			return nil, errors.New("aliyundrive requires client_id + client_secret or oauth_token_url when access_token is empty")
+	if err := validateCredentials(accessToken, refreshToken, clientID, clientSecret, oauthTokenURL); err != nil {
+		return nil, err
+	}
+	if oauthTokenURL != "" {
+		if err := validateHTTPURL(oauthTokenURL, "oauth_token_url"); err != nil {
+			return nil, err
 		}
 	}
 
