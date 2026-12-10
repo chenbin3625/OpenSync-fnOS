@@ -478,8 +478,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			return nil, err
 		}
 	}
-	var openers rcloneOpeners
-	openers.nutstore = nutstore
+	openers := rcloneOpeners{pacer: pacer, nutstore: nutstore}
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener

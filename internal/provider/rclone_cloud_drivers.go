@@ -625,7 +625,8 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 }
 
 func newAliyunDriveFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).aliyundrive
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.aliyundrive
 	if opener == nil {
 		opener = GetAliyunDriveOpener()
 	}
@@ -662,6 +663,7 @@ func newAliyunDriveFs(ctx context.Context, name, root string, m configmap.Mapper
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
+		Pacer:              openers.pacer,
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		OAuthBaseURL:       strings.TrimSpace(get("oauth_base_url")),
 		OnCredentialUpdate: func(changes map[string]string) {

@@ -146,7 +146,7 @@ func (e *APIError) isRateLimitError() bool {
 	if e == nil {
 		return false
 	}
-	if e.HTTPStatus == http.StatusTooManyRequests || e.HTTPStatus == http.StatusServiceUnavailable {
+	if isRateLimitStatus(e.HTTPStatus) {
 		return true
 	}
 	return isRateLimitText(e.Code+" "+e.Message)
@@ -404,6 +404,16 @@ func normalizeDriveType(raw string) (string, error) {
 	}
 }
 
+// ResolveOAuthTokenURL returns the configured renewal endpoint. The explicit
+// oauth_token_url wins; api_url_address remains a compatibility alias for
+// existing third-party renewal configurations.
+func ResolveOAuthTokenURL(oauthTokenURL, apiURLAddress string) string {
+	if value := strings.TrimSpace(oauthTokenURL); value != "" {
+		return value
+	}
+	return strings.TrimSpace(apiURLAddress)
+}
+
 // ValidateConfig validates the credential and Aliyun-specific metadata fields
 // without contacting the remote API. oauth_token_url is preferred when both
 // endpoint names are present, while api_url_address remains a compatibility
@@ -423,7 +433,7 @@ func ValidateConfig(config map[string]string) error {
 	refreshToken := strings.TrimSpace(config["refresh_token"])
 	clientID := strings.TrimSpace(config["client_id"])
 	clientSecret := strings.TrimSpace(config["client_secret"])
-	oauthURL := resolveOAuthTokenURL(config["oauth_token_url"], config["api_url_address"])
+	oauthURL := ResolveOAuthTokenURL(config["oauth_token_url"], config["api_url_address"])
 	if err := validateCredentials(accessToken, refreshToken, clientID, clientSecret, oauthURL); err != nil {
 		return err
 	}
@@ -440,13 +450,6 @@ func ValidateConfig(config map[string]string) error {
 		}
 	}
 	return nil
-}
-
-func resolveOAuthTokenURL(primary, legacy string) string {
-	if value := strings.TrimSpace(primary); value != "" {
-		return value
-	}
-	return strings.TrimSpace(legacy)
 }
 
 func validateCredentials(accessToken, refreshToken, clientID, clientSecret, oauthURL string) error {
@@ -497,6 +500,10 @@ func isRateLimitText(raw string) bool {
 		}
 	}
 	return false
+}
+
+func isRateLimitStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
 }
 
 func normalizeRemoveWay(raw string) (string, error) {

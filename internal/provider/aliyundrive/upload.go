@@ -711,9 +711,15 @@ func (c *Client) uploadPartWithRetry(
 		}
 
 		// Rate limited on OSS upload endpoint.
-		if statusCode == http.StatusTooManyRequests {
-			if c.pacer != nil {
-				c.pacer.OnRateLimit(0)
+		var rateLimitErr *provider.RateLimitError
+		if errors.As(putErr, &rateLimitErr) || isRateLimitStatus(statusCode) {
+			retryAfter := time.Duration(0)
+			if rateLimitErr != nil {
+				retryAfter = rateLimitErr.RetryAfter
+			}
+			c.recordRateLimit(retryAfter)
+			if rateLimitErr != nil {
+				return rateLimitErr
 			}
 			return &provider.RateLimitError{Message: putErr.Error()}
 		}
@@ -757,6 +763,10 @@ func (c *Client) uploadSinglePart(
 		req.Header.Set("Content-Type", pi.ContentType)
 	}
 
+	if err := c.waitPacer(ctx); err != nil {
+		pr.rollback()
+		return 0, err
+	}
 	resp, err := c.streamClient.Do(req)
 	if err != nil {
 		pr.rollback()
@@ -773,11 +783,18 @@ func (c *Client) uploadSinglePart(
 				addProgress(remaining)
 			}
 		}
+		c.recordSuccess()
 		return resp.StatusCode, nil
 	}
 
 	pr.rollback()
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if isRateLimitStatus(resp.StatusCode) {
+		return resp.StatusCode, &provider.RateLimitError{
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Message:    fmt.Sprintf("upload part %d rate limited (http %d): %s", pi.PartNumber, resp.StatusCode, scrubSecrets(strings.TrimSpace(string(snippet)))),
+		}
+	}
 	return resp.StatusCode, fmt.Errorf("upload part %d returned http %d: %s", pi.PartNumber, resp.StatusCode, scrubSecrets(strings.TrimSpace(string(snippet))))
 }
 
