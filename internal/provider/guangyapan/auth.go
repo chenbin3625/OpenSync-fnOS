@@ -161,8 +161,9 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 		nextExpiresAt = now.Add(time.Duration(token.ExpiresIn) * time.Second)
 	}
 	changes := map[string]string{
-		"access_token":  nextAccessToken,
-		"refresh_token": nextRefreshToken,
+		"access_token":     nextAccessToken,
+		"refresh_token":    nextRefreshToken,
+		"token_expires_at": "",
 	}
 	if !nextExpiresAt.IsZero() {
 		changes["token_expires_at"] = nextExpiresAt.Format(time.RFC3339)
@@ -331,19 +332,19 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return c.CheckRoot(ctx)
 }
 
-// CheckRoot verifies that the configured RootPath exists and is a directory.
-// It is a no-op when the connection uses the drive root or RootFolderID.
+// CheckRoot verifies that the effective root exists and is accessible.
+// RootFolderID takes precedence over RootPath, matching ensureRoot; it is a
+// no-op when the connection uses the drive root.
 func (c *Client) CheckRoot(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
-	if strings.TrimSpace(c.rootPath) != "" {
-		_, err := c.ensureRoot(ctx)
-		return err
+	if strings.TrimSpace(c.rootFolderID) != "" {
+		return c.verifyFolder(ctx, c.rootFolderID)
 	}
-	if strings.TrimSpace(c.rootFolderID) == "" {
+	if strings.TrimSpace(c.rootPath) == "" {
 		return nil
 	}
-	_, err := c.listFolder(ctx, c.rootFolderID, "")
+	_, err := c.ensureRoot(ctx)
 	return err
 }

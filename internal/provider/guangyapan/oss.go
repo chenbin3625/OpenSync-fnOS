@@ -40,7 +40,13 @@ type ossRateLimitTransport struct {
 
 func (t *ossRateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
-	if err != nil || resp == nil {
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, err
+	}
+	if resp == nil {
 		return resp, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -259,8 +265,13 @@ func (u *aliyunOSSUploader) classifyError(err error) error {
 	if errors.As(err, &serviceErr) {
 		status = serviceErr.StatusCode
 	}
+	var serviceErrPtr *oss.ServiceError
+	if status == 0 && errors.As(err, &serviceErrPtr) && serviceErrPtr != nil {
+		status = serviceErrPtr.StatusCode
+	}
 	if status == 0 {
-		if statusErr, ok := err.(interface{ Got() int }); ok {
+		var statusErr interface{ Got() int }
+		if errors.As(err, &statusErr) {
 			status = statusErr.Got()
 		}
 	}

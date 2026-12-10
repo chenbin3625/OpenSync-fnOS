@@ -612,6 +612,12 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		deltaClient,
 		cleanup,
 	)
+	if spec.Driver == DriverGuangYaPan {
+		// The clean-room GuangYaPan client paces every API, presigned download,
+		// and OSS request through the same shared pacer, so don't pace the outer
+		// crypt/compress operation a second time.
+		rb.httpPaced = true
+	}
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()
@@ -1857,8 +1863,12 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		if insecureSkipVerify {
 			vals["insecure_skip_verify"] = "true"
 		}
-		if spec.SkipCredentialRefresh && spec.Driver == DriverGuangYaPan {
-			vals["skip_credential_refresh"] = "true"
+		if spec.Driver == DriverGuangYaPan {
+			if spec.SkipCredentialRefresh {
+				vals["skip_credential_refresh"] = "true"
+			} else {
+				delete(vals, "skip_credential_refresh")
+			}
 		}
 
 	case DriverSFTP:

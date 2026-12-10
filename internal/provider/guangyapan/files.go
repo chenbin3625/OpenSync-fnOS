@@ -196,6 +196,21 @@ func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([
 	return entries, nil
 }
 
+// verifyFolder checks that parentID is listable without walking the whole tree.
+func (c *Client) verifyFolder(ctx context.Context, parentID string) error {
+	env, err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/get_file_list", map[string]any{
+		"parentId": parentID,
+		"page":     0,
+		"pageSize": 1,
+		"orderBy":  3,
+		"sortType": 1,
+	})
+	if err != nil {
+		return err
+	}
+	return c.checkOK(env, "verify root folder")
+}
+
 func (c *Client) findChild(ctx context.Context, parentID, parentPath, name string, fresh bool) (provider.RemoteEntry, bool, error) {
 	if !validObjectName(name) {
 		return provider.RemoteEntry{}, false, fmt.Errorf("无效的光鸭云盘名称: %q", name)
