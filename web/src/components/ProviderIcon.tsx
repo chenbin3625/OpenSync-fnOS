@@ -9,16 +9,24 @@ import baidupanIcon from '../assets/providers/baidupan.png';
 import cloud139Icon from '../assets/providers/cloud139.png';
 import cloud189Icon from '../assets/providers/cloud189.png';
 import ctfileIcon from '../assets/providers/ctfile.png';
+import dropboxIcon from '../assets/providers/dropbox.png';
 import gdriveIcon from '../assets/providers/gdrive.svg';
+import guangyapanIcon from '../assets/providers/guangyapan.png';
 import huaweidriveIcon from '../assets/providers/huaweidrive.png';
+import iclouddriveIcon from '../assets/providers/icloud.png';
+import megaIcon from '../assets/providers/mega.png';
 import nutstoreIcon from '../assets/providers/nutstore.png';
 import onedriveIcon from '../assets/providers/onedrive.svg';
 import pan115Icon from '../assets/providers/pan115.svg';
 import pan123Icon from '../assets/providers/pan123.png';
+import pcloudIcon from '../assets/providers/pcloud.png';
+import pikpakIcon from '../assets/providers/pikpak.png';
 import quarkIcon from '../assets/providers/quark.png';
 import s3Icon from '../assets/providers/s3.svg';
 import ucIcon from '../assets/providers/uc.png';
 import wopanIcon from '../assets/providers/wopan.png';
+import wpsIcon from '../assets/providers/wps.png';
+import xunleiIcon from '../assets/providers/xunlei.png';
 
 export interface ProviderIconProps {
   driver: DriverKey;
@@ -52,6 +60,14 @@ const BRAND_ICON_SRC: Partial<Record<DriverKey, string>> = {
   wopan: wopanIcon,
   ctfile: ctfileIcon,
   huaweidrive: huaweidriveIcon,
+  wps: wpsIcon,
+  xunlei: xunleiIcon,
+  guangyapan: guangyapanIcon,
+  pikpak: pikpakIcon,
+  dropbox: dropboxIcon,
+  mega: megaIcon,
+  pcloud: pcloudIcon,
+  iclouddrive: iclouddriveIcon,
 };
 
 function ProtocolGlyph({

@@ -144,6 +144,8 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
   };
 }
 
+type SettingsTabKey = 'bandwidth' | 'sync' | 'retention' | 'network' | 'system';
+
 export default function GlobalSettingsModal({
   visible,
   onCancel,
@@ -151,7 +153,7 @@ export default function GlobalSettingsModal({
 }: GlobalSettingsModalProps) {
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
-  const [activeTab, setActiveTab] = useState<'general' | 'network' | 'system'>('general');
+  const [activeTab, setActiveTab] = useState<SettingsTabKey>('bandwidth');
   const [form, setForm] = useState<AppSettings>(() => normalizeSettings());
   const { result: proxyTest, testing: testingProxy, run: runProxyTest } = useConnectivityTest<
     Awaited<ReturnType<typeof api.testProxy>>
@@ -491,6 +493,9 @@ export default function GlobalSettingsModal({
     return `每日 ${startLabel} 至 ${endLabel} 生效（覆盖基础全局限速）`;
   }, [schedule.start_hour, schedule.end_hour]);
 
+  const cardHeaderStyle = { padding: isMobile ? '10px 12px' : '12px 16px' };
+  const cardBodyStyle = { padding: isMobile ? '12px' : '16px' };
+
   return (
     <SideSheet
       visible={visible}
@@ -551,93 +556,99 @@ export default function GlobalSettingsModal({
         <Tabs
           type="line"
           activeKey={activeTab}
-          onChange={(k) => setActiveTab(k as 'general' | 'network' | 'system')}
+          onChange={(k) => setActiveTab(k as SettingsTabKey)}
         >
-          {/* Tab 1: General */}
-          <TabPane itemKey="general" tab="常规">
-            <div className="cs-modal-tab-body">
-              <Row gutter={[16, 12]}>
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <div className="cs-field-header">
-                      <label className="cs-field-label">全局上传限速（KB/s）</label>
-                      <Text size="small" type="tertiary" className="cs-mono">
-                        {formatSpeedLimitHint(form.bandwidth_up_kbps)}
-                      </Text>
-                    </div>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={0}
-                      step={256}
-                      value={form.bandwidth_up_kbps}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          bandwidth_up_kbps: Math.max(0, Number(val) || 0),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      0 表示不限制；作为所有云端连接与任务的全局总上限。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <div className="cs-field-header">
-                      <label className="cs-field-label">全局下载限速（KB/s）</label>
-                      <Text size="small" type="tertiary" className="cs-mono">
-                        {formatSpeedLimitHint(form.bandwidth_down_kbps)}
-                      </Text>
-                    </div>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={0}
-                      step={256}
-                      value={form.bandwidth_down_kbps}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          bandwidth_down_kbps: Math.max(0, Number(val) || 0),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      0 表示不限制；按需预留局域网影音与日常浏览带宽。
-                    </Text>
-                  </div>
-                </Col>
-              </Row>
-
-              {/* Scheduled Bandwidth Window */}
+          {/* Tab 1: Bandwidth */}
+          <TabPane itemKey="bandwidth" tab="带宽限速">
+            <div className="cs-modal-tab-body" style={{ gap: 16 }}>
               <Card
-                bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 12 }}
-                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                title="全局速率上限"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={cardBodyStyle}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                  <div>
-                    <Space spacing={6}>
-                      <IconClock size="small" style={{ color: 'var(--semi-color-text-1)' }} />
-                      <Text strong>定时限速</Text>
-                      <Tag size="small" color={schedule.enabled ? 'blue' : 'grey'} type="light">
-                        {schedule.enabled ? '已启用' : '未启用'}
-                      </Tag>
-                    </Space>
-                    <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
-                      {schedule.enabled
-                        ? scheduleWindowDesc
-                        : '在指定时段内自动启用独立的上传/下载速率上限（支持跨午夜时段）。'}
-                    </Text>
-                  </div>
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <div className="cs-field-header">
+                        <label className="cs-field-label">全局上传限速（KB/s）</label>
+                        <Text size="small" type="tertiary" className="cs-mono">
+                          {formatSpeedLimitHint(form.bandwidth_up_kbps)}
+                        </Text>
+                      </div>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={0}
+                        step={256}
+                        value={form.bandwidth_up_kbps}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            bandwidth_up_kbps: Math.max(0, Number(val) || 0),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        0 表示不限制；作为所有云端连接与任务的全局总上限。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <div className="cs-field-header">
+                        <label className="cs-field-label">全局下载限速（KB/s）</label>
+                        <Text size="small" type="tertiary" className="cs-mono">
+                          {formatSpeedLimitHint(form.bandwidth_down_kbps)}
+                        </Text>
+                      </div>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={0}
+                        step={256}
+                        value={form.bandwidth_down_kbps}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            bandwidth_down_kbps: Math.max(0, Number(val) || 0),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        0 表示不限制；按需预留局域网影音与日常浏览带宽。
+                      </Text>
+                    </div>
+                  </Col>
+                </Row>
+              </Card>
+
+              <Card
+                title={
+                  <Space spacing={6}>
+                    <IconClock size="small" style={{ color: 'var(--semi-color-text-1)' }} />
+                    <span>定时限速</span>
+                    <Tag size="small" color={schedule.enabled ? 'blue' : 'grey'} type="light">
+                      {schedule.enabled ? '已启用' : '未启用'}
+                    </Tag>
+                  </Space>
+                }
+                headerExtraContent={
                   <Switch
                     checked={schedule.enabled}
                     onChange={(checked) => updateSchedule({ enabled: checked })}
+                    style={{ flexShrink: 0 }}
                   />
-                </div>
+                }
+                headerStyle={cardHeaderStyle}
+                bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
+              >
+                <Text size="small" type="tertiary">
+                  {schedule.enabled
+                    ? scheduleWindowDesc
+                    : '在指定时段内自动启用独立的上传/下载速率上限（支持跨午夜时段）。'}
+                </Text>
 
                 {schedule.enabled && (
-                  <Row gutter={[16, 12]}>
+                  <Row gutter={[16, 16]}>
                     <Col xs={24} sm={12}>
                       <div className="cs-field">
                         <label className="cs-field-label">开始时间</label>
@@ -701,242 +712,291 @@ export default function GlobalSettingsModal({
                   </Row>
                 )}
               </Card>
+            </div>
+          </TabPane>
 
-              <Row gutter={[16, 12]}>
-                <Col xs={24}>
-                  <div className="cs-field">
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                      <div>
-                        <label className="cs-field-label" style={{ marginBottom: 2 }}>
-                          文件版本历史
-                        </label>
-                        <Text size="small" type="tertiary">
-                          覆盖、删除或恢复前先归档旧文件到应用数据目录，可随时回滚；默认开启。
-                        </Text>
-                      </div>
-                      <Switch
-                        checked={form.version_history_enabled}
-                        onChange={(checked) =>
-                          setForm((prev) => ({ ...prev, version_history_enabled: checked }))
+          {/* Tab 2: Sync & Verification */}
+          <TabPane itemKey="sync" tab="同步与校验">
+            <div className="cs-modal-tab-body" style={{ gap: 16 }}>
+              <Card
+                title="一致性与哈希校验"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={cardBodyStyle}
+              >
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">目录树全量重扫周期（天）</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={365}
+                        value={form.full_rescan_interval_days}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 3)),
+                          }))
                         }
                       />
+                      <Text size="small" type="tertiary">
+                        平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 3 天）。
+                      </Text>
                     </div>
-                  </div>
-                </Col>
+                  </Col>
 
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">版本历史保留天数</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={1}
-                      max={3650}
-                      disabled={!form.version_history_enabled}
-                      value={form.version_retention_days}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          version_retention_days: Math.max(1, Math.min(3650, Number(val) || 30)),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      超期版本会在维护清理时删除存档文件与数据库记录。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">每个文件最多保留版本数</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={1}
-                      max={100}
-                      disabled={!form.version_history_enabled}
-                      value={form.version_max_per_path}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          version_max_per_path: Math.max(1, Math.min(100, Number(val) || 15)),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      本地侧与云端侧分别计算，单文件最多 1–100 份。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">传输日志保留天数</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={1}
-                      max={365}
-                      value={form.log_retention_days}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          log_retention_days: Math.max(1, Number(val) || 30),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      超期传输明细与批次记录自动清理，控制本地数据库体积。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">传输日志最多保留条数</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={5}
-                      max={100000}
-                      step={1000}
-                      value={form.log_retention_max_entries}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          log_retention_max_entries: Math.max(5, Math.min(100000, Number(val) || 100000)),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      即使未超过保留天数，也会裁剪最旧记录，范围 5–100000 条。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">本地回收站保留天数</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={1}
-                      max={365}
-                      value={form.trash_retention_days}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          trash_retention_days: Math.max(1, Number(val) || 14),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      适用于移入 <Text code size="small">.opensync_trash/</Text> 的本地删除文件。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">目录树全量重扫周期（天）</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={1}
-                      max={365}
-                      value={form.full_rescan_interval_days}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 3)),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 3 天）。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">定时哈希校验周期（天）</label>
-                    <InputNumber
-                      style={{ width: '100%' }}
-                      min={0}
-                      max={365}
-                      value={form.audit_interval_days}
-                      onChange={(val) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          audit_interval_days: Math.max(0, Math.min(365, Number(val) || 0)),
-                        }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      0 表示关闭。开启后会按周期完整读取本地文件内容做哈希校验，并核对云端哈希/ETag，占用较多磁盘 IO 与 CPU。
-                    </Text>
-                  </div>
-                </Col>
-
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">严格哈希校验</label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 32 }}>
-                      <Switch
-                        checked={form.strict_hash_verification}
-                        onChange={(checked) =>
-                          setForm((prev) => ({ ...prev, strict_hash_verification: checked }))
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">定时哈希校验周期（天）</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={0}
+                        max={365}
+                        value={form.audit_interval_days}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            audit_interval_days: Math.max(0, Math.min(365, Number(val) || 0)),
+                          }))
                         }
                       />
+                      <Text size="small" type="tertiary">
+                        0 表示关闭。开启后会按周期完整读取本地文件内容做哈希校验，并核对云端哈希/ETag，占用较多磁盘 IO 与 CPU。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24}>
+                    <div className="cs-field">
+                      <div className="cs-field-header" style={{ minHeight: 32 }}>
+                        <label className="cs-field-label">严格哈希校验</label>
+                        <Switch
+                          checked={form.strict_hash_verification}
+                          onChange={(checked) =>
+                            setForm((prev) => ({ ...prev, strict_hash_verification: checked }))
+                          }
+                          style={{ flexShrink: 0 }}
+                        />
+                      </div>
                       <Text size="small" type="tertiary">
                         开启后，无哈希的云端不适合用「大小 + 修改时间」判断首次同名文件相同，会按冲突策略处理。
                       </Text>
                     </div>
-                  </div>
-                </Col>
+                  </Col>
+                </Row>
+              </Card>
 
-                <Col xs={24} sm={12}>
-                  <div className="cs-field">
-                    <label className="cs-field-label">同一存储的并行同步文件夹数</label>
-                    <Select
-                      aria-label="同一存储的并行同步文件夹数"
-                      style={{ width: '100%' }}
-                      value={form.sync_folders_per_remote}
-                      optionList={[1, 2, 3].map((value) => ({ value, label: String(value) }))}
-                      onChange={(value) =>
-                        setForm((prev) => ({ ...prev, sync_folders_per_remote: Number(value) }))
-                      }
-                    />
-                    <Text size="small" type="tertiary">
-                      每个存储连接单独计算，达到上限的任务会排队等待。
-                    </Text>
-                  </div>
-                </Col>
-              </Row>
+              <Card
+                title="并发调度"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={cardBodyStyle}
+              >
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">同一存储的并行同步文件夹数</label>
+                      <Select
+                        aria-label="同一存储的并行同步文件夹数"
+                        style={{ width: '100%' }}
+                        value={form.sync_folders_per_remote}
+                        optionList={[1, 2, 3].map((value) => ({ value, label: String(value) }))}
+                        onChange={(value) =>
+                          setForm((prev) => ({ ...prev, sync_folders_per_remote: Number(value) }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        每个存储连接单独计算，达到上限的任务会排队等待。
+                      </Text>
+                    </div>
+                  </Col>
+                </Row>
+              </Card>
             </div>
           </TabPane>
 
-          {/* Tab 2: Network & Proxy */}
-          <TabPane itemKey="network" tab="网络与代理">
-            <div className="cs-modal-tab-body">
-              <div className="cs-field">
-                <label className="cs-field-label">全局代理（HTTP / HTTPS / SOCKS5）</label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Input
-                    className="cs-mono"
-                    style={{ flex: '1 1 200px', minWidth: 0 }}
-                    value={form.proxy_url}
-                    onChange={(val) => setForm((prev) => ({ ...prev, proxy_url: val }))}
-                    placeholder="direct 强制直连，留空继承环境代理"
-                    showClear
+          {/* Tab 3: History & Retention */}
+          <TabPane itemKey="retention" tab="历史与保留">
+            <div className="cs-modal-tab-body" style={{ gap: 16 }}>
+              <Card
+                title={
+                  <Space spacing={6}>
+                    <span>文件版本历史</span>
+                    <Tag size="small" color={form.version_history_enabled ? 'blue' : 'grey'} type="light">
+                      {form.version_history_enabled ? '已启用' : '未启用'}
+                    </Tag>
+                  </Space>
+                }
+                headerExtraContent={
+                  <Switch
+                    checked={form.version_history_enabled}
+                    onChange={(checked) =>
+                      setForm((prev) => ({ ...prev, version_history_enabled: checked }))
+                    }
+                    style={{ flexShrink: 0 }}
                   />
-                  <Button
-                    type="primary"
-                    theme="light"
-                    icon={<IconBolt />}
-                    loading={testingProxy}
-                    onClick={() => void handleProxyTest()}
-                  >
-                    测试连通性
-                  </Button>
+                }
+                headerStyle={cardHeaderStyle}
+                bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
+              >
+                <Text size="small" type="tertiary">
+                  覆盖、删除或恢复前先归档旧文件到应用数据目录，可随时回滚；默认开启。
+                </Text>
+
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">版本历史保留天数</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={3650}
+                        disabled={!form.version_history_enabled}
+                        value={form.version_retention_days}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            version_retention_days: Math.max(1, Math.min(3650, Number(val) || 30)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        超期版本会在维护清理时删除存档文件与数据库记录。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">每个文件最多保留版本数</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={100}
+                        disabled={!form.version_history_enabled}
+                        value={form.version_max_per_path}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            version_max_per_path: Math.max(1, Math.min(100, Number(val) || 15)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        本地侧与云端侧分别计算，单文件最多 1–100 份。
+                      </Text>
+                    </div>
+                  </Col>
+                </Row>
+              </Card>
+
+              <Card
+                title="日志与回收站保留"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={cardBodyStyle}
+              >
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">传输日志保留天数</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={365}
+                        value={form.log_retention_days}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            log_retention_days: Math.max(1, Number(val) || 30),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        超期传输明细与批次记录自动清理，控制本地数据库体积。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">传输日志最多保留条数</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={5}
+                        max={100000}
+                        step={1000}
+                        value={form.log_retention_max_entries}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            log_retention_max_entries: Math.max(5, Math.min(100000, Number(val) || 100000)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        即使未超过保留天数，也会裁剪最旧记录，范围 5–100000 条。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">本地回收站保留天数</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={365}
+                        value={form.trash_retention_days}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            trash_retention_days: Math.max(1, Number(val) || 14),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        适用于移入 <Text code size="small">.opensync_trash/</Text> 的本地删除文件。
+                      </Text>
+                    </div>
+                  </Col>
+                </Row>
+              </Card>
+            </div>
+          </TabPane>
+
+          {/* Tab 4: Network & Proxy */}
+          <TabPane itemKey="network" tab="网络与代理">
+            <div className="cs-modal-tab-body" style={{ gap: 16 }}>
+              <Card
+                title="全局代理配置"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={cardBodyStyle}
+              >
+                <div className="cs-field">
+                  <label className="cs-field-label">全局代理（HTTP / HTTPS / SOCKS5）</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <Input
+                      className="cs-mono"
+                      style={{ flex: '1 1 200px', minWidth: 0 }}
+                      value={form.proxy_url}
+                      onChange={(val) => setForm((prev) => ({ ...prev, proxy_url: val }))}
+                      placeholder="direct 强制直连，留空继承环境代理"
+                      showClear
+                    />
+                    <Button
+                      type="primary"
+                      theme="light"
+                      icon={<IconBolt />}
+                      loading={testingProxy}
+                      onClick={() => void handleProxyTest()}
+                    >
+                      测试连通性
+                    </Button>
+                  </div>
+                  <Text size="small" type="tertiary">
+                    支持 http://、https://、socks5:// 格式；单个云端连接可在连接设置中单独覆盖。
+                  </Text>
                 </div>
-              </div>
+              </Card>
 
               {testingProxy && !proxyResults ? (
                 <Card bodyStyle={{ padding: 0 }}>
@@ -1048,64 +1108,60 @@ export default function GlobalSettingsModal({
             </div>
           </TabPane>
 
-          {/* Tab 3: System & Maintenance */}
+          {/* Tab 5: System & Maintenance */}
           <TabPane itemKey="system" tab="系统与维护">
-            <div className="cs-modal-tab-body">
+            <div className="cs-modal-tab-body" style={{ gap: 16 }}>
               {(sysInfoLoading || sysStatsLoading) && !sysInfo ? (
                 <ListSkeleton rows={5} />
               ) : (
                 <>
-                {/* fnOS Authorized Roots */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <Text strong>
-                      fnOS 已授权本地共享目录（{authorizedRoots.length}）
-                    </Text>
-                    <Space spacing={6}>
-                      {canPickFolder && (
+                  {/* fnOS Authorized Roots */}
+                  <Card
+                    title={`fnOS 已授权本地共享目录（${authorizedRoots.length}）`}
+                    headerExtraContent={
+                      <Space spacing={6}>
+                        {canPickFolder && (
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconPlus />}
+                            loading={authorizingRoot}
+                            onClick={() => void handleAuthorizeNewRoot()}
+                          >
+                            授权新目录
+                          </Button>
+                        )}
+                        {inFnOS && (
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconExternalOpen />}
+                            loading={openingSettings}
+                            onClick={() => void handleOpenAppSettings()}
+                          >
+                            打开应用设置
+                          </Button>
+                        )}
                         <Button
                           size="small"
-                          theme="light"
+                          theme="borderless"
                           type="tertiary"
-                          icon={<IconPlus />}
-                          loading={authorizingRoot}
-                          onClick={() => void handleAuthorizeNewRoot()}
-                        >
-                          授权新目录
-                        </Button>
-                      )}
-                      {inFnOS && (
-                        <Button
-                          size="small"
-                          theme="light"
-                          type="tertiary"
-                          icon={<IconExternalOpen />}
-                          loading={openingSettings}
-                          onClick={() => void handleOpenAppSettings()}
-                        >
-                          打开应用设置
-                        </Button>
-                      )}
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconRefresh />}
-                        loading={sysInfoFetching || sysStatsFetching}
-                        onClick={() => {
-                          void refetchSysInfo();
-                          void refetchSysStats();
-                        }}
-                        aria-label="刷新系统状态"
-                      />
-                    </Space>
-                  </div>
-
-                  {authorizedRoots.length === 0 ? (
-                    <Card
-                      style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
-                      bodyStyle={{ padding: '4px 12px' }}
-                    >
+                          icon={<IconRefresh />}
+                          loading={sysInfoFetching || sysStatsFetching}
+                          onClick={() => {
+                            void refetchSysInfo();
+                            void refetchSysStats();
+                          }}
+                          aria-label="刷新系统状态"
+                        />
+                      </Space>
+                    }
+                    headerStyle={cardHeaderStyle}
+                    bodyStyle={cardBodyStyle}
+                  >
+                    {authorizedRoots.length === 0 ? (
                       <EmptyState
                         variant="noAccess"
                         layout="horizontal"
@@ -1113,168 +1169,174 @@ export default function GlobalSettingsModal({
                         title="暂无已授权的 fnOS 共享目录"
                         description="请在 fnOS「应用中心 → OpenSync → 应用设置」中授权本地共享目录"
                       />
-                    </Card>
-                  ) : (
-                    <Space wrap spacing={6}>
-                      {authorizedRoots.map((root) => (
-                        <Tag
-                          key={root}
-                          size="small"
-                          color="grey"
-                          type="light"
-                          prefixIcon={<IconFolder size="small" />}
-                          style={{
-                            maxWidth: '100%',
-                            height: 'auto',
-                            whiteSpace: 'normal',
-                            wordBreak: 'break-all',
-                          }}
-                        >
-                          <span className="cs-mono">{root}</span>
-                        </Tag>
-                      ))}
-                    </Space>
-                  )}
-                </div>
-
-                {/* inotify Watch Quota */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <Text strong>
-                      实时文件监听配额（inotify watches）
-                    </Text>
-                    <Text size="small" type="secondary" className="cs-mono">
-                      {watchUsed.toLocaleString()} / {watchLimit > 0 ? watchLimit.toLocaleString() : '—'}{' '}
-                      ({watchRatioLabel})
-                    </Text>
-                  </div>
-                  <Progress
-                    percent={watchPercent}
-                    size="small"
-                    stroke={
-                      watchPercent >= 85
-                        ? 'var(--semi-color-danger)'
-                        : watchPercent >= 65
-                          ? 'var(--semi-color-warning)'
-                          : 'var(--semi-color-primary)'
-                    }
-                    aria-label="inotify watch quota"
-                  />
-                </div>
-
-                {/* Runtime Info */}
-                {sysInfo && (
-                  <Card bodyStyle={{ padding: '10px 14px' }} style={{ backgroundColor: 'var(--semi-color-fill-0)' }}>
-                    <Descriptions
-                      className="cs-desc-grid-4"
-                      row
-                      size="small"
-                      data={[
-                        { key: '应用版本', value: <span className="cs-mono">v{sysInfo.version}</span> },
-                        { key: '运行时长', value: <span className="cs-mono">{formatDuration(sysInfo.uptime_sec)}</span> },
-                        {
-                          key: '数据库',
-                          value: (
-                            <span className="cs-mono">
-                              {formatBytes(sysInfo.db.file_size_bytes)} · {sysInfo.db.journal_mode}
-                            </span>
-                          ),
-                        },
-                        {
-                          key: '运行环境',
-                          value: (
-                            <span className="cs-mono">
-                              {sysInfo.os}/{sysInfo.arch} · {sysInfo.go_version}
-                            </span>
-                          ),
-                        },
-                      ]}
-                    />
+                    ) : (
+                      <Space wrap spacing={6}>
+                        {authorizedRoots.map((root) => (
+                          <Tag
+                            key={root}
+                            size="small"
+                            color="grey"
+                            type="light"
+                            prefixIcon={<IconFolder size="small" />}
+                            style={{
+                              maxWidth: '100%',
+                              height: 'auto',
+                              whiteSpace: 'normal',
+                              wordBreak: 'break-all',
+                            }}
+                          >
+                            <span className="cs-mono">{root}</span>
+                          </Tag>
+                        ))}
+                      </Space>
+                    )}
                   </Card>
-                )}
 
-                {/* Maintenance Actions (Semi List) */}
-                <Card bodyStyle={{ padding: 0 }}>
-                  <List size="small" split>
-                    <List.Item
-                      className="cs-list-item-responsive"
-                      style={{ padding: '10px 14px' }}
-                      main={
-                        <div style={{ minWidth: 0 }}>
-                          <Text strong style={{ display: 'block' }}>
-                            清理过期日志与残留数据
-                          </Text>
-                          <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
-                            按已保存策略清理超期日志（{savedSettings?.log_retention_days ?? form.log_retention_days}{' '}
-                            天）、执行批次与本地过期回收站（{savedSettings?.trash_retention_days ?? form.trash_retention_days}{' '}
-                            天）。
-                          </Text>
-                          {lastCleanup && (
-                            <div style={{ marginTop: 6 }}>
-                              <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
-                                已清理：{lastCleanup.logs_deleted} 条日志 · {lastCleanup.runs_deleted} 条批次 ·{' '}
-                                {lastCleanup.trash_dirs_deleted} 个回收站目录
-                              </Tag>
-                            </div>
-                          )}
-                        </div>
-                      }
-                      extra={
-                        <Popconfirm
-                          title="确认立即清理过期日志与残留数据？"
-                          content="将按已保存的保留天数清理超期传输日志、执行批次及本地过期回收站目录，操作不可撤销。"
-                          okType="warning"
-                          okText="确认清理"
-                          cancelText="取消"
-                          onConfirm={async () => {
-                            try {
-                              await cleanupMutation.mutateAsync();
-                            } catch {
-                              // Error toast handled by cleanupMutation.onError
-                            }
-                          }}
-                        >
+                  {/* Runtime & Quota Info */}
+                  <Card
+                    title="运行状态与监听配额"
+                    headerStyle={cardHeaderStyle}
+                    bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <Text strong>
+                          实时文件监听配额（inotify watches）
+                        </Text>
+                        <Text size="small" type="secondary" className="cs-mono">
+                          {watchUsed.toLocaleString()} / {watchLimit > 0 ? watchLimit.toLocaleString() : '—'}{' '}
+                          ({watchRatioLabel})
+                        </Text>
+                      </div>
+                      <Progress
+                        percent={watchPercent}
+                        size="small"
+                        stroke={
+                          watchPercent >= 85
+                            ? 'var(--semi-color-danger)'
+                            : watchPercent >= 65
+                              ? 'var(--semi-color-warning)'
+                              : 'var(--semi-color-primary)'
+                        }
+                        aria-label="inotify watch quota"
+                      />
+                    </div>
+
+                    {sysInfo && (
+                      <Descriptions
+                        className="cs-desc-grid-4"
+                        row
+                        size="small"
+                        data={[
+                          { key: '应用版本', value: <span className="cs-mono">v{sysInfo.version}</span> },
+                          { key: '运行时长', value: <span className="cs-mono">{formatDuration(sysInfo.uptime_sec)}</span> },
+                          {
+                            key: '数据库',
+                            value: (
+                              <span className="cs-mono">
+                                {formatBytes(sysInfo.db.file_size_bytes)} · {sysInfo.db.journal_mode}
+                              </span>
+                            ),
+                          },
+                          {
+                            key: '运行环境',
+                            value: (
+                              <span className="cs-mono">
+                                {sysInfo.os}/{sysInfo.arch} · {sysInfo.go_version}
+                              </span>
+                            ),
+                          },
+                        ]}
+                      />
+                    )}
+                  </Card>
+
+                  {/* Maintenance Actions */}
+                  <Card
+                    title="维护工具"
+                    headerStyle={cardHeaderStyle}
+                    bodyStyle={{ padding: 0 }}
+                  >
+                    <List size="small" split>
+                      <List.Item
+                        className="cs-list-item-responsive"
+                        style={{ padding: '12px 16px' }}
+                        main={
+                          <div style={{ minWidth: 0 }}>
+                            <Text strong style={{ display: 'block' }}>
+                              清理过期日志与残留数据
+                            </Text>
+                            <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
+                              按已保存策略清理超期日志（{savedSettings?.log_retention_days ?? form.log_retention_days}{' '}
+                              天）、执行批次与本地过期回收站（{savedSettings?.trash_retention_days ?? form.trash_retention_days}{' '}
+                              天）。
+                            </Text>
+                            {lastCleanup && (
+                              <div style={{ marginTop: 6 }}>
+                                <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
+                                  已清理：{lastCleanup.logs_deleted} 条日志 · {lastCleanup.runs_deleted} 条批次 ·{' '}
+                                  {lastCleanup.trash_dirs_deleted} 个回收站目录
+                                </Tag>
+                              </div>
+                            )}
+                          </div>
+                        }
+                        extra={
+                          <Popconfirm
+                            title="确认立即清理过期日志与残留数据？"
+                            content="将按已保存的保留天数清理超期传输日志、执行批次及本地过期回收站目录，操作不可撤销。"
+                            okType="warning"
+                            okText="确认清理"
+                            cancelText="取消"
+                            onConfirm={async () => {
+                              try {
+                                await cleanupMutation.mutateAsync();
+                              } catch {
+                                // Error toast handled by cleanupMutation.onError
+                              }
+                            }}
+                          >
+                            <Button
+                              size="small"
+                              theme="light"
+                              type="warning"
+                              icon={<IconDelete />}
+                              loading={cleanupMutation.isPending}
+                            >
+                              立即清理
+                            </Button>
+                          </Popconfirm>
+                        }
+                      />
+
+                      <List.Item
+                        className="cs-list-item-responsive"
+                        style={{ padding: '12px 16px' }}
+                        main={
+                          <div style={{ minWidth: 0 }}>
+                            <Text strong style={{ display: 'block' }}>
+                              导出诊断报告（.zip）
+                            </Text>
+                            <Text size="small" type="tertiary">
+                              导出脱敏诊断包，自动抹除网盘密码、OAuth Token、Cookie 与代理凭据。
+                            </Text>
+                          </div>
+                        }
+                        extra={
                           <Button
                             size="small"
                             theme="light"
-                            type="warning"
-                            icon={<IconDelete />}
-                            loading={cleanupMutation.isPending}
+                            type="tertiary"
+                            icon={<IconDownload />}
+                            loading={downloadingDiag}
+                            onClick={() => void handleDownloadDiagnostics()}
                           >
-                            立即清理
+                            导出报告 (.zip)
                           </Button>
-                        </Popconfirm>
-                      }
-                    />
-
-                    <List.Item
-                      className="cs-list-item-responsive"
-                      style={{ padding: '10px 14px' }}
-                      main={
-                        <div style={{ minWidth: 0 }}>
-                          <Text strong style={{ display: 'block' }}>
-                            导出诊断报告（.zip）
-                          </Text>
-                          <Text size="small" type="tertiary">
-                            导出脱敏诊断包，自动抹除网盘密码、OAuth Token、Cookie 与代理凭据。
-                          </Text>
-                        </div>
-                      }
-                      extra={
-                        <Button
-                          size="small"
-                          theme="light"
-                          type="tertiary"
-                          icon={<IconDownload />}
-                          loading={downloadingDiag}
-                          onClick={() => void handleDownloadDiagnostics()}
-                        >
-                          导出报告 (.zip)
-                        </Button>
-                      }
-                    />
-                  </List>
-                </Card>
+                        }
+                      />
+                    </List>
+                  </Card>
                 </>
               )}
             </div>

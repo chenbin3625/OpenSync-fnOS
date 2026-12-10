@@ -1,7 +1,7 @@
 # 网盘品牌图标来源
 
 以下品牌图标均从官方应用商店、厂商官网或公开品牌素材下载，未使用手绘或生成式图标。
-App Store 位图仅做等比缩放至 256x256，未改动图形内容；SVG 保持原始矢量内容。
+App Store 位图仅做等比缩放至 256x256，未改动图形内容；iCloud 位图裁切自 Apple 官方页面提供的图标；SVG 保持原始矢量内容。
 商标归各厂商所有，这里仅用于标识接入的云服务。
 
 ## 品牌图标
@@ -47,6 +47,30 @@ App Store 位图仅做等比缩放至 256x256，未改动图形内容；SVG 保�
 - 坚果云 `nutstore.png`：App Store「坚果云」512px 官方图标\
   https://apps.apple.com/cn/app/id444442371\
   https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/a3/bf/39/a3bf392e-dd82-f88a-ce01-8c90298bf096/AppIconLiquid-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg
+- WPS 云盘 `wps.png`：App Store「WPS Office」512px 官方图标（WPS 云盘使用同一品牌标识）\
+  https://apps.apple.com/cn/app/id599852710\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/27/02/53/270253ee-3ad5-4c97-0eda-375f7aedd5ef/AppIcon-0-0-1x_U007epad-0-1-0-sRGB-0-0-85-220.png/512x512bb.jpg
+- 迅雷云盘 `xunlei.png`：App Store「迅雷-高速传输,网盘,4K原画」512px 官方图标\
+  https://apps.apple.com/cn/app/id1503466530\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/aa/b5/3c/aab53c93-5cab-3c31-d0c2-fd92e61dd3e9/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg
+- 光鸭云盘 `guangyapan.png`：App Store「光鸭云盘」512px 官方图标\
+  https://apps.apple.com/cn/app/id6761507080\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/bf/bd/c7/bfbdc7f5-0716-1507-73ca-9db6e1bbc99d/AppIcon-0-0-1x_U007epad-0-1-0-sRGB-85-220.png/512x512bb.jpg
+- PikPak `pikpak.png`：App Store「PikPak」512px 官方图标\
+  https://apps.apple.com/cn/app/id1616861537\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/7d/3a/48/7d3a4821-e145-633d-0967-7a660fc39d95/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg
+- Dropbox `dropbox.png`：App Store「Dropbox」512px 官方图标\
+  https://apps.apple.com/cn/app/id327630330\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/e1/9d/6d/e19d6d33-1136-9099-83b5-671a270a9bf2/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg
+- MEGA `mega.png`：App Store「MEGA: 加密云存储」512px 官方图标\
+  https://apps.apple.com/cn/app/id706857885\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/b3/e4/80/b3e48043-141a-d6f5-0d66-b28ec733d108/AppIcon-0-0-1x_U007epad-0-1-sRGB-85-220.png/512x512bb.jpg
+- pCloud `pcloud.png`：App Store「pCloud - Cloud Storage」512px 官方图标\
+  https://apps.apple.com/cn/app/id692002098\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/74/68/a5/7468a528-edca-3dde-b6f4-cf081dec2441/app_icon_classic-0-0-1x_U007epad-0-1-P3-85-220.png/512x512bb.jpg
+- iCloud Drive `icloud.png`：Apple 官方 iCloud 页面分享图像中的 iCloud 应用图标（裁切并等比缩放至 256x256）\
+  https://www.icloud.com/\
+  https://www.icloud.com/og_images/icloud.png
 
 > App Store 的 CDN 图片地址可能随应用版本更新而变化，长期以对应的 App Store 页面为准。
 > 素材获取日期：2026-12-10。
