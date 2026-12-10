@@ -1531,7 +1531,7 @@ func (s *Scheduler) executeTaskRun(
 			delay = min(defaultFailureBackoffBase<<shift, defaultFailureBackoffMax)
 		}
 		if isRateLimited && hint > delay {
-			delay = min(hint, defaultFailureBackoffMax)
+			delay = hint
 		}
 		delay = provider.JitterDuration(delay)
 		nextAt := now.Add(delay)
@@ -1607,7 +1607,9 @@ func (s *Scheduler) executeTaskRun(
 		if finishIfCanceled() {
 			return
 		}
-		finishRun(RunStatusFailed, StatusError, err.Error())
+		isRL := errors.Is(err, provider.ErrRateLimited)
+		nextAt := recordBackoff(false, isRL, provider.RateLimitRetryAfter(err))
+		finishRunWithNext(RunStatusFailed, StatusError, err.Error(), nextAt)
 		return
 	}
 	defer backend.Close()
@@ -1820,18 +1822,12 @@ func (s *Scheduler) executeTaskRun(
 		return
 	}
 	if remoteErr != nil {
-		var rlErr *provider.RateLimitError
-		var hint time.Duration
 		isRL := errors.Is(remoteErr, provider.ErrRateLimited)
-		if errors.As(remoteErr, &rlErr) {
-			hint = rlErr.RetryAfter
+		var pacer *provider.AdaptivePacer
+		if pp, ok := backend.(provider.PacerProvider); ok {
+			pacer = pp.Pacer()
 		}
-		if pp, ok := backend.(provider.PacerProvider); ok && pp.Pacer() != nil {
-			if rem := pp.Pacer().CooldownRemaining(); rem > hint {
-				hint = rem
-			}
-		}
-		nextAt := recordBackoff(false, isRL, hint)
+		nextAt := recordBackoff(false, isRL, rateLimitDelay(pacer, remoteErr))
 		finishRunWithNext(RunStatusFailed, StatusError, fmt.Sprintf("remote scan: %v", remoteErr), nextAt)
 		return
 	}

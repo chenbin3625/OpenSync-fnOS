@@ -313,11 +313,7 @@ func (s *Server) openRemoteBackendWithProxyOptions(
 	if err != nil {
 		return nil, err
 	}
-	factory := s.factory
-	if !persistCredentialRefresh && (driver == provider.DriverOneDrive || driver == provider.DriverGDrive) {
-		factory = provider.NewFactory(s.factory.Storage(), nil, nil)
-	}
-	return factory.Open(ctx, provider.RemoteSpec{
+	return s.factory.Open(ctx, provider.RemoteSpec{
 		ID:                    rem.ID,
 		Revision:              rem.Revision,
 		Driver:                driver,
@@ -384,6 +380,16 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	edit := func(existing *store.Remote) error {
+		if req.RateLimitQPS != nil && *req.RateLimitQPS != existing.RateLimitQPS {
+			if err := provider.ValidateConfiguredQPS(*req.RateLimitQPS); err != nil {
+				return err
+			}
+		}
+		if raw, ok := req.Config["rate_limit_qps"]; ok && raw != existing.Config["rate_limit_qps"] {
+			if err := validateRemoteQPS(nil, req.Config); err != nil {
+				return err
+			}
+		}
 		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
 			existing.Name = strings.TrimSpace(*req.Name)
 		}
@@ -412,7 +418,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			existing.ScheduleGrid = *scheduleGrid
 		}
 
-		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
+		oldProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
@@ -426,13 +432,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				if v == "********" {
 					continue
 				}
-				if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
-					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
-					k == "refresh_token" || k == "bearer_token" ||
-					k == "secret_access_key" || k == "session_token" || k == "session" ||
-					k == "key_pem" || k == "key_file_pass" || k == "cookies" || k == "trust_token" ||
-					k == "session_id" || k == "master_key" || k == "2fa" || k == "captcha_token") &&
-					strings.TrimSpace(v) == "" {
+				if store.IsRemoteSecretKey(k) && strings.TrimSpace(v) == "" {
 					continue
 				}
 				if existing.Config[k] != v {
@@ -441,7 +441,12 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				existing.Config[k] = v
 			}
 		}
-		newProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
+		if req.RateLimitQPS != nil && *req.RateLimitQPS == 0 {
+			if _, explicitLegacy := req.Config["rate_limit_qps"]; !explicitLegacy {
+				delete(existing.Config, "rate_limit_qps")
+			}
+		}
+		newProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		newAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		newAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		clearCredential := func(key string) {
@@ -449,6 +454,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				delete(existing.Config, key)
 				credentialsChanged = true
 			}
+		}
+		provided := func(key string) bool {
+			v := strings.TrimSpace(req.Config[key])
+			return v != "" && v != "********"
 		}
 		if existing.Driver == string(provider.DriverWopan) || existing.Driver == string(provider.DriverBaiduPan) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
@@ -477,19 +486,41 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("token_expires_at")
 			}
 		}
-		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
-			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
-				clearCredential(key)
+		if existing.Driver == string(provider.DriverPan123) && oldProtocol != newProtocol {
+			for _, key := range []string{"access_token", "token", "refresh_token", "token_expires_at"} {
+				if !provided(key) {
+					clearCredential(key)
+				}
+			}
+			if newProtocol == pan123.ProtocolWeb {
+				for _, key := range []string{"client_id", "client_secret", "direct_link_key"} {
+					clearCredential(key)
+				}
+				for _, key := range []string{"web_user", "web_username", "web_password", "username", "password"} {
+					if !provided(key) {
+						clearCredential(key)
+					}
+				}
+			} else {
+				for _, key := range []string{"web_user", "web_username", "web_password", "username", "password"} {
+					clearCredential(key)
+				}
+				for _, key := range []string{"client_id", "client_secret", "direct_link_key"} {
+					if !provided(key) {
+						clearCredential(key)
+					}
+				}
 			}
 		}
-		if oldAuthFlow != "" && newAuthFlow != "" && oldAuthFlow != newAuthFlow {
-			for _, key := range []string{"token", "refresh_token"} {
-				clearCredential(key)
+		if (existing.Driver == string(provider.DriverOneDrive) && oldAuthFlow != newAuthFlow) ||
+			(existing.Driver == string(provider.DriverGDrive) && oldAuthMode != newAuthMode) {
+			if !provided("token") {
+				return errors.New("切换授权方式时，请提交新方式生成的 Token")
 			}
-		}
-		if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
-			for _, key := range []string{"token", "refresh_token"} {
-				clearCredential(key)
+			for _, key := range []string{"refresh_token", "access_token", "token_expires_at"} {
+				if !provided(key) {
+					clearCredential(key)
+				}
 			}
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
@@ -708,6 +739,12 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, runs)
 }
 
+func (s *Server) savedRemotePacer(rem store.Remote) *provider.AdaptivePacer {
+	return s.factory.PacerForSpec(provider.RemoteSpec{
+		ID: rem.ID, Driver: provider.DriverType(rem.Driver), Config: rem.Config, RateLimitQPS: rem.RateLimitQPS,
+	})
+}
+
 func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, proxyURL string, persistCredentialRefresh bool) (accountInfo map[string]any, latencyMs int64, testErr error) {
 	start := time.Now()
 	defer func() {
@@ -716,6 +753,9 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 	if !persistCredentialRefresh && rem.Driver == string(provider.DriverWopan) {
 		ctx = provider.WithoutWopanRefresh(ctx)
 	}
+	rem.RateLimitQPS = provider.EffectiveQPS(provider.RemoteSpec{
+		Driver: provider.DriverType(rem.Driver), Config: rem.Config, RateLimitQPS: rem.RateLimitQPS,
+	})
 
 	var updateCredentials func(map[string]string) error
 	if persistCredentialRefresh {
@@ -747,6 +787,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				UserAgent:      rem.Config["user_agent"],
 				HTTPClient:     httpClient,
 				RateLimitQPS:   rem.RateLimitQPS,
+				Pacer:          s.savedRemotePacer(rem),
 				OnCookieUpdate: onCookieUpdate,
 			})
 			if cerr != nil {
@@ -806,6 +847,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				ProxyURL:           proxyURL,
 				InsecureSkipVerify: insecure,
 				TPSLimit:           rem.RateLimitQPS,
+				Pacer:              s.savedRemotePacer(rem),
 				UploadConcurrency:  parseAPIPosInt(rem.Config["upload_concurrency"]),
 				OpenAPIBaseURL:     strings.TrimSpace(rem.Config["open_api_base_url"]),
 				WebLoginURL:        strings.TrimSpace(rem.Config["web_login_url"]),

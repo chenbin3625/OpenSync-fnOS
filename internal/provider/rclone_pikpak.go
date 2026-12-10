@@ -523,6 +523,7 @@ func newPikPakFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		return value
 	}
 	opts := pikPakOptionsFromConfig(get)
+	opts.Pacer = openers.pacer
 	ci := fs.GetConfig(ctx)
 	if opts.ProxyURL == "" {
 		opts.ProxyURL = ci.HTTPProxy

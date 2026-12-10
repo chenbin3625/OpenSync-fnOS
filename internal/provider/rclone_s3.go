@@ -185,7 +185,8 @@ var (
 )
 
 func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).s3
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.s3
 	if opener == nil {
 		opener = GetS3Opener()
 	}
@@ -278,6 +279,7 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 		ProxyURL:             proxyURL,
 		InsecureSkipVerify:   insecure,
 		RateLimitQPS:         qps,
+		Pacer:                openers.pacer,
 	}
 
 	backend, err := opener(ctx, opts)

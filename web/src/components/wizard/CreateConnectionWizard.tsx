@@ -85,6 +85,7 @@ import {
   defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
+  MAX_CONNECTION_QPS,
   type DriverKey,
   type SyncModeKey,
 } from '../../lib/format';
@@ -236,15 +237,6 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
 
 export function getDefaultProxyForDriver(drv: DriverKey): string {
   return isDirectByDefaultDriver(drv) ? 'direct' : '';
-}
-
-export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): number {
-  if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
-  if (drv === 'quark' || drv === 'uc') return 2.0;
-  if (drv === 'pan115') return 1.5;
-  if (drv === 'guangyapan') return 2.0;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive' || drv === 'wps' || drv === 'xunlei' || drv === 'pikpak') return 3.0;
-  return 0;
 }
 
 function isMaskedPlaceholder(value: string | undefined): boolean {
@@ -4924,7 +4916,7 @@ export default function CreateConnectionWizard({
       const defProxy = getDefaultProxyForDriver(nextDrv);
       setProxyMode(defProxy === 'direct' ? 'direct' : 'global');
       setCustomProxyUrl('');
-      setRateLimitQps(getDefaultQpsForDriver(nextDrv));
+      setRateLimitQps(0);
       setVerifiedSummary('');
       if (resetName) {
         const count = existingRemoteCountRef.current;
@@ -5089,10 +5081,6 @@ export default function CreateConnectionWizard({
         return;
       }
 
-      const defaultQps = getDefaultQpsForDriver(driver, authState.wdVendor);
-      const effectiveQps =
-        defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
-
       setStepSubmitting(true);
       try {
         let savedRemote: RemoteItem;
@@ -5117,7 +5105,7 @@ export default function CreateConnectionWizard({
             name: trimmedConnName,
             config: built.config,
             proxy_url: effectiveProxyUrl,
-            rate_limit_qps: effectiveQps,
+            rate_limit_qps: rateLimitQps,
             polling_interval_sec: Math.max(10, pollingIntervalSec),
           });
           draftRemoteRef.current = updated;
@@ -5129,7 +5117,7 @@ export default function CreateConnectionWizard({
             driver,
             config: built.config,
             proxy_url: effectiveProxyUrl,
-            rate_limit_qps: effectiveQps,
+            rate_limit_qps: rateLimitQps,
             crypt_enabled: false,
             polling_interval_sec: Math.max(10, pollingIntervalSec),
           });
@@ -5240,7 +5228,7 @@ export default function CreateConnectionWizard({
         delete_policy: deletePolicy,
         ignore_rules: composedIgnoreRules,
         watch_enabled: true,
-        concurrency: nutstore ? 1 : 3,
+        concurrency: 0,
         scan_interval_sec: 0,
         delta_interval_sec: 0,
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
@@ -5530,7 +5518,7 @@ export default function CreateConnectionWizard({
                       <InputNumber
                         style={{ width: '100%', maxWidth: 220 }}
                         min={0}
-                        max={100}
+                        max={MAX_CONNECTION_QPS}
                         step={nutstore ? 0.1 : 0.5}
                         value={rateLimitQps}
                         onChange={(val) => setRateLimitQps(Number(val) || 0)}

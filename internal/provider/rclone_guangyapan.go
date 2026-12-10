@@ -124,6 +124,7 @@ func newGuangYaPanFs(ctx context.Context, name, root string, m configmap.Mapper)
 	}
 	opts := guangYaPanOptions(get)
 	ci := fs.GetConfig(ctx)
+	opts.Pacer = openers.pacer
 	if ci != nil {
 		if opts.ProxyURL == "" {
 			opts.ProxyURL = ci.HTTPProxy

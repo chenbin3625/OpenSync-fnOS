@@ -25,7 +25,6 @@ const (
 	baselineCommitTimeout     = 10 * time.Second
 	defaultActionMaxAttempts  = 3
 	defaultRetryBaseBackoff   = 500 * time.Millisecond
-	defaultRetryMaxRateLimit  = 2 * time.Minute
 	rateLimitCircuitThreshold = 3
 )
 
@@ -662,11 +661,9 @@ func (s *execState) recordFailure(relPath string, err error) {
 	}
 	if errors.Is(err, provider.ErrRateLimited) {
 		s.consecutiveRL++
-		var rlErr *provider.RateLimitError
-		if errors.As(err, &rlErr) && rlErr.RetryAfter > s.rateLimitRetryAfter {
-			s.rateLimitRetryAfter = rlErr.RetryAfter
-		}
-		if s.consecutiveRL >= rateLimitCircuitThreshold {
+		delay := rateLimitDelay(s.pacer, err)
+		s.rateLimitRetryAfter = max(s.rateLimitRetryAfter, delay)
+		if delay > provider.MaxInlineRetryAfter || s.consecutiveRL >= rateLimitCircuitThreshold {
 			s.rateLimitTripped = true
 		}
 	} else {
@@ -1096,16 +1093,10 @@ func isNonRetryableError(err error) bool {
 }
 
 func (s *execState) retryBackoff(attempt int, err error) time.Duration {
-	var rlErr *provider.RateLimitError
-	if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 {
-		d := rlErr.RetryAfter
-		if d > defaultRetryMaxRateLimit {
-			d = defaultRetryMaxRateLimit
+	if errors.Is(err, provider.ErrRateLimited) {
+		if delay := rateLimitDelay(s.pacer, err); delay > 0 {
+			return delay
 		}
-		if s.exec.retryBaseBackoff <= 0 {
-			return provider.JitterDuration(d)
-		}
-		return d
 	}
 	base := s.exec.retryBaseBackoff
 	if base <= 0 {
@@ -1127,22 +1118,17 @@ func (s *execState) execWithRetry(fn func() error) error {
 	maxAttempts := defaultActionMaxAttempts
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			// When backed by a shared pacer and rate-limited, defer to the shared
-			// account-level cooldown so sibling workers cool down in lockstep.
-			if s.pacer != nil && errors.Is(lastErr, provider.ErrRateLimited) {
-				if err := s.pacer.Wait(s.execCtx); err != nil {
-					return err
-				}
-			} else {
-				wait := s.retryBackoff(attempt, lastErr)
-				if wait > 0 {
-					timer := time.NewTimer(wait)
-					select {
-					case <-s.execCtx.Done():
-						timer.Stop()
-						return s.execCtx.Err()
-					case <-timer.C:
-					}
+			wait := s.retryBackoff(attempt, lastErr)
+			if errors.Is(lastErr, provider.ErrRateLimited) && wait > provider.MaxInlineRetryAfter {
+				return lastErr
+			}
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-s.execCtx.Done():
+					timer.Stop()
+					return s.execCtx.Err()
+				case <-timer.C:
 				}
 			}
 		}
@@ -1160,22 +1146,19 @@ func (s *execState) execWithRetry(fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if errors.Is(err, provider.ErrRateLimited) && s.pacer != nil {
-			var rlErr *provider.RateLimitError
-			var ra time.Duration
-			if errors.As(err, &rlErr) {
-				ra = rlErr.RetryAfter
+		lastErr = s.pacer.RecordRateLimit(err)
+		if errors.Is(lastErr, provider.ErrRateLimited) {
+			if rateLimitDelay(s.pacer, lastErr) > provider.MaxInlineRetryAfter {
+				return lastErr
 			}
-			s.pacer.OnRateLimit(ra)
 			// Providers with a shared pacer already performed inner HTTP retries;
 			// cap executor-level retries on 429 to avoid multiplicative retry storms.
-			if maxAttempts > 2 {
+			if s.pacer != nil && maxAttempts > 2 {
 				maxAttempts = 2
 			}
 		}
-		if isNonRetryableError(err) || s.aborted() {
-			return err
+		if isNonRetryableError(lastErr) || s.aborted() {
+			return lastErr
 		}
 	}
 	return lastErr

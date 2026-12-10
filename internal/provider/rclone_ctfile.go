@@ -83,7 +83,11 @@ func init() {
 			if baseQPS <= 0 {
 				baseQPS = DefaultCapabilities(DriverCtFile).DefaultQPS
 			}
-			backend, err := openCtFile(ctx, values, proxy, parseBoolFlag(insecure), NewAdaptivePacer(baseQPS, 6))
+			pacer := globalStorageRouter.openersFor(name).pacer
+			if pacer == nil {
+				pacer = NewAdaptivePacer(baseQPS, 6)
+			}
+			backend, err := openCtFile(ctx, values, proxy, parseBoolFlag(insecure), pacer)
 			if err != nil {
 				return nil, err
 			}

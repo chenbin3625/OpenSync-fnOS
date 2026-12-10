@@ -166,6 +166,7 @@ func newXunleiFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		return strings.TrimSpace(value)
 	}
 	opts := xunleiOptions(get)
+	opts.Pacer = openers.pacer
 	ci := fs.GetConfig(ctx)
 	if ci != nil {
 		if opts.ProxyURL == "" {

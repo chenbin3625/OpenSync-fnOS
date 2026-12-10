@@ -99,7 +99,7 @@ func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
 	if rec := request(http.MethodPost, "/api/v1/remotes", `{"driver":"wopan","name":"沃盘"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing credentials: %d %s", rec.Code, rec.Body.String())
 	}
-	create := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","proxy_url":"direct","rate_limit_qps":1000,"config":{"refresh_token":"mock-initial-refresh-token","api_base_url":%q}}`, cloud.URL)
+	create := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","proxy_url":"direct","rate_limit_qps":100,"config":{"refresh_token":"mock-initial-refresh-token","api_base_url":%q}}`, cloud.URL)
 	rec := request(http.MethodPost, "/api/v1/remotes", create)
 	var created struct {
 		Data store.Remote `json:"data"`

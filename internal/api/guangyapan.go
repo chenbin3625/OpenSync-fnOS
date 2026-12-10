@@ -432,6 +432,7 @@ func (s *Server) testGuangYaPanRemote(ctx context.Context, rem store.Remote, pro
 		ProxyURL:              proxyURL,
 		InsecureSkipVerify:    insecure,
 		RateLimitQPS:          qps,
+		Pacer:                 s.savedRemotePacer(rem),
 		UploadConcurrency:     parseAPIPosInt(rem.Config["upload_concurrency"]),
 		OnCredentialUpdate:    updateCredentials,
 		SkipCredentialRefresh: updateCredentials == nil,

@@ -116,22 +116,50 @@ func (f *Factory) PacerFor(remoteID string) *AdaptivePacer {
 	return f.pacers[strings.TrimSpace(remoteID)]
 }
 
-func resolveEffectiveQPS(spec RemoteSpec) float64 {
+// EffectiveQPS applies the connection override, legacy config, and driver default in order.
+func EffectiveQPS(spec RemoteSpec) float64 {
 	qps := spec.RateLimitQPS
-	if qps <= 0 {
+	if qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0) {
+		qps = 0
 		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
-			if parsed, err := strconv.ParseFloat(raw, 64); err == nil && parsed > 0 {
+			if parsed, err := strconv.ParseFloat(raw, 64); err == nil && parsed > 0 && !math.IsInf(parsed, 0) {
 				qps = parsed
 			}
 		}
 	}
-	if isNutstoreWebDAV(spec) && (qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0)) {
+	if isNutstoreWebDAV(spec) && qps <= 0 {
 		return nutstoreDefaultQPS
 	}
 	if qps <= 0 {
 		qps = DefaultCapabilities(spec.Driver).DefaultQPS
 	}
 	return qps
+}
+
+func resolveEffectiveQPS(spec RemoteSpec) float64 { return EffectiveQPS(spec) }
+
+// ValidateConfiguredQPS checks user input. Zero selects the driver default.
+func ValidateConfiguredQPS(qps float64) error {
+	if qps < 0 || qps > 100 || math.IsNaN(qps) {
+		return errors.New("请求频率必须在 0 到 100 之间")
+	}
+	return nil
+}
+
+// DefaultRemoteConcurrency is the task default for the configured driver or preset.
+func DefaultRemoteConcurrency(driver DriverType, cfg map[string]string) int {
+	if isNutstoreWebDAV(RemoteSpec{Driver: driver, Config: cfg}) {
+		return 1
+	}
+	return DefaultCapabilities(driver).DefaultConcurrency
+}
+
+// PacerForSpec shares the running connection's budget with its saved-connection tests.
+func (f *Factory) PacerForSpec(spec RemoteSpec) *AdaptivePacer {
+	if f == nil {
+		return NewAdaptivePacer(EffectiveQPS(spec), 0)
+	}
+	return f.getOrCreatePacer(spec)
 }
 
 func (f *Factory) getOrCreatePacer(spec RemoteSpec) *AdaptivePacer {
@@ -191,7 +219,7 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 	case DriverMega:
 		keys = []string{"session_id", "master_key"}
 	case DriverICloudDrive:
-		keys = []string{"trust_token", "cookies"}
+		keys = []string{"trust_token", "cookies", "region"}
 	}
 	expected := cloneStringMap(spec.Config)
 	var mu sync.Mutex
@@ -341,7 +369,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 
 	var persistFn ConfigPersistFunc
 	var persistUpdate func(map[string]string) error
-	if f.onConfigPersist != nil {
+	if f.onConfigPersist != nil && !spec.SkipCredentialRefresh {
 		persistUpdate = NewCredentialUpdater(spec, f.onConfigPersist)
 		persistFn = func(_ string, updated map[string]string) error {
 			return persistUpdate(updated)
@@ -477,9 +505,19 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		if err != nil {
 			return nil, err
 		}
+		if spec.SkipCredentialRefresh {
+			baseValues["skip_credential_refresh"] = "true"
+			if spec.Driver == DriverOneDrive || spec.Driver == DriverGDrive || spec.Driver == DriverDropbox {
+				var token OAuthToken
+				if json.Unmarshal([]byte(baseValues["token"]), &token) == nil {
+					token.RefreshToken = ""
+					raw, _ := json.Marshal(token)
+					baseValues["token"] = string(raw)
+				}
+			}
+		}
 	}
-	var openers rcloneOpeners
-	openers.nutstore = nutstore
+	openers := rcloneOpeners{pacer: pacer, nutstore: nutstore}
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
@@ -576,7 +614,14 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	effectiveQPS := resolveEffectiveQPS(spec)
-	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
+	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
+	if nutstore == nil && usesRcloneHTTP(spec.Driver) {
+		rcloneCtx = withRcloneHTTPPacer(rcloneCtx, spec.Driver, pacer)
+	} else if spec.Driver == DriverSFTP || spec.Driver == DriverSMB {
+		if err := pacer.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var rfs fs.Fs
 	open := func() error {
 		var openErr error
@@ -609,13 +654,18 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
-		spec.RateLimitQPS,
+		effectiveQPS,
 		deltaClient,
 		cleanup,
 	)
+	rb.httpPaced = spec.Driver != DriverSFTP && spec.Driver != DriverSMB
 	if nutstore != nil {
-		rb.httpPaced = true
+		rb.nutstore = true
 		rb.caps = nutstore.Capabilities()
+		rb.caps.CompressionEnabled = compressionEnabled
+		if spec.CryptEnabled {
+			rb.caps.PreferredHash = HashNone
+		}
 	}
 	rb.SetPacer(pacer)
 	return rb, nil

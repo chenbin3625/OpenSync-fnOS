@@ -222,7 +222,8 @@ var (
 )
 
 func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).pan123
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.pan123
 	if opener == nil {
 		opener = GetPan123Opener()
 	}
@@ -323,6 +324,7 @@ func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       qps,
+		Pacer:              openers.pacer,
 		UploadConcurrency:  uploadConc,
 		OpenAPIBaseURL:     strings.TrimSpace(openAPIBaseURL),
 		WebLoginURL:        strings.TrimSpace(webLoginURL),

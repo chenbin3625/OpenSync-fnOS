@@ -389,3 +389,11 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
   return '0 表示使用默认速率（不额外限制 API 请求频率）';
 }
+
+export const MAX_CONNECTION_QPS = 100;
+
+export function defaultTaskConcurrency(driver?: DriverKey, vendor?: string): number {
+  if (driver === 'webdav' && vendor === 'nutstore') return 1;
+  if (driver && ['mega', 'quark', 'uc', 'cloud139', 'pan115', 'wopan', 'aliyundrive', 'huaweidrive', 'wps'].includes(driver)) return 2;
+  return 3;
+}

@@ -24,7 +24,6 @@ const (
 	nutstoreDAVURL        = "https://dav.jianguoyun.com/dav/"
 	nutstoreDefaultQPS    = 0.3 // 540 requests per 30 minutes, below the free-account quota of 600.
 	nutstoreRetryFallback = time.Minute
-	nutstoreRetryMaxWait  = 75 * time.Second
 	nutstoreRcloneName    = "opensync-nutstore"
 )
 
@@ -181,12 +180,12 @@ func (b *nutstoreBackend) request(ctx context.Context, method string, target *ur
 		if retryAfter <= 0 {
 			retryAfter = nutstoreRetryFallback
 		}
-		b.pacer.onRateLimit(retryAfter, 0)
+		limited := b.pacer.RecordRateLimit(&RateLimitError{RetryAfter: retryAfter, Message: fmt.Sprintf("nutstore %s HTTP %d", method, resp.StatusCode)})
 		wait := b.pacer.CooldownRemaining()
 		deadline, hasDeadline := ctx.Deadline()
 		if attempt >= 3 || (method != "PROPFIND" && method != http.MethodGet) ||
-			wait > nutstoreRetryMaxWait || (hasDeadline && time.Until(deadline) <= wait) {
-			return nil, &RateLimitError{RetryAfter: wait, Message: fmt.Sprintf("nutstore %s HTTP %d", method, resp.StatusCode)}
+			wait > MaxInlineRetryAfter || (hasDeadline && time.Until(deadline) <= wait) {
+			return nil, limited
 		}
 	}
 }

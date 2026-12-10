@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 )
 
 // TreeBaselineRow maps directly to a row in the tree_baseline table.
@@ -578,6 +579,27 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 			}
 		}
 	}
+	if driver == "cloud139" {
+		if previous["authorization"] != next["authorization"] {
+			oldAuth, oldErr := cloud139.ParseAuthorization(previous["authorization"])
+			newAuth, newErr := cloud139.ParseAuthorization(next["authorization"])
+			if oldErr != nil || newErr != nil || oldAuth.Account != newAuth.Account || oldAuth.Prefix != newAuth.Prefix {
+				return false
+			}
+		}
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "authorization")
+			delete(scope, "token_expires_at")
+			if root := strings.TrimSpace(scope["root_folder_id"]); root == "" || root == "/" {
+				delete(scope, "root_folder_id")
+			}
+			for key, defaultValue := range map[string]string{"client_type": "pc", "remove_way": "trash", "upload_concurrency": "2"} {
+				if strings.EqualFold(strings.TrimSpace(scope[key]), defaultValue) || scope[key] == "" {
+					delete(scope, key)
+				}
+			}
+		}
+	}
 	return maps.Equal(oldScope, newScope)
 }
 
@@ -611,13 +633,10 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 	for key, value := range changes {
 		switch key {
 		case "cookie", "cookies", "token", "access_token", "refresh_token", "token_expires_at",
-			"trust_token", "session_id", "master_key":
+			"trust_token", "session_id", "master_key", "session_key", "session_secret", "user_finger",
+			"authorization", "sub", "device_sign", "device_id", "region":
 			current[key] = value
 		case "drive_id", "drive_type":
-			if current[key] == "" {
-				current[key] = value
-			}
-		case "device_id":
 			if current[key] == "" {
 				current[key] = value
 			}

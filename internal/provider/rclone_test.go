@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -926,6 +927,79 @@ func TestWebDAVBackendPlainAndCrypt(t *testing.T) {
 			t.Fatalf("expected ErrNotFound after crypt delete, got %v", err)
 		}
 	})
+}
+
+func TestWebDAVPacesEveryHTTPRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	base := newMemWebDAVServer("", "", time.Now())
+	defer base.Close()
+	base.nodes["audit.txt"] = &memWebDAVNode{data: []byte("data"), modTime: time.Now()}
+	var mu sync.Mutex
+	var calls []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, time.Now())
+		mu.Unlock()
+		base.serveHTTP(w, r)
+	}))
+	defer server.Close()
+	f := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	spec := provider.RemoteSpec{ID: "paced-webdav", Driver: provider.DriverWebDAV, ProxyURL: "direct", RateLimitQPS: 1,
+		Config: map[string]string{"url": server.URL + "/dav", "vendor": "other"}}
+	for range 2 {
+		backend, err := f.Open(ctx, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer backend.Close()
+		r, err := backend.Open(ctx, "audit.txt", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(r)
+		r.Close()
+		if err != nil || string(body) != "data" {
+			t.Fatalf("body = %q, error = %v", body, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 HTTP requests, got %d", len(calls))
+	}
+	for i := 1; i < len(calls); i++ {
+		if gap := calls[i].Sub(calls[i-1]); gap < 900*time.Millisecond {
+			t.Fatalf("gap before request %d: %s", i+1, gap)
+		}
+	}
+}
+
+func TestWebDAVCryptRetainsRequestPacerAndRetryAfter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", time.Now().Add(20*time.Minute).UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	f := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	spec := provider.RemoteSpec{ID: "paced-crypt", Driver: provider.DriverWebDAV, ProxyURL: "direct", RateLimitQPS: 3,
+		Config: map[string]string{"url": server.URL, "vendor": "other"}, CryptEnabled: true, CryptConfig: map[string]string{"password": "test-only"}}
+	backend, err := f.Open(ctx, spec)
+	if err == nil {
+		defer backend.Close()
+		err = backend.TestConnection(ctx)
+	}
+	if !errors.Is(err, provider.ErrRateLimited) || provider.RateLimitRetryAfter(err) < 19*time.Minute {
+		t.Fatalf("expected HTTP-date cooldown, got %v", err)
+	}
+	p := f.PacerFor(spec.ID)
+	if requests.Load() != 1 || p.CurrentQPS() != 1.5 || p.ConsecutiveRateLimits() != 1 {
+		t.Fatalf("requests=%d QPS=%g feedback=%d", requests.Load(), p.CurrentQPS(), p.ConsecutiveRateLimits())
+	}
 }
 
 // --- 3. OneDrive Delta Client Tests ---

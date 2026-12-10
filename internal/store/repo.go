@@ -285,25 +285,9 @@ type TransferLog struct {
 
 // MaskRemoteSecrets redacts sensitive credential fields before sending to UI.
 func MaskRemoteSecrets(r Remote) Remote {
-	secretKeys := map[string]bool{
-		"pass": true, "password": true, "password2": true,
-		"token": true, "cookie": true, "client_secret": true,
-		"bearer_token": true, "refresh_token": true,
-		"access_token": true, "web_password": true, "direct_link_key": true,
-		"secret_access_key": true, "session_token": true, "session": true,
-		"session_key": true, "session_secret": true,
-		"authorization": true,
-		"key_pem":       true, "key_file_pass": true,
-		"2fa": true,
-	}
 	mask := func(key, value string) string {
-		normalized := strings.ToLower(strings.TrimSpace(key))
-		if secretKeys[normalized] || strings.Contains(normalized, "token") || strings.Contains(normalized, "secret") ||
-			strings.Contains(normalized, "password") || strings.Contains(normalized, "cookie") || strings.Contains(normalized, "api_key") ||
-			strings.Contains(normalized, "private_key") || strings.Contains(normalized, "auth") {
-			if value != "" {
-				return "********"
-			}
+		if value != "" && IsRemoteSecretKey(key) {
+			return "********"
 		}
 		return value
 	}
@@ -322,6 +306,24 @@ func MaskRemoteSecrets(r Remote) Remote {
 		r.CryptConfig = masked
 	}
 	return r
+}
+
+// IsRemoteSecretKey identifies credentials stored in a remote configuration.
+func IsRemoteSecretKey(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	switch key {
+	case "auth_flow", "auth_mode", "token_expires_at", "captcha_token_expires_at", "password_obscured":
+		return false
+	case "pass", "passwd", "direct_link_key", "session", "session_key", "session_id", "master_key",
+		"key_pem", "key_file_pass", "2fa", "user_finger", "device_sign", "sub":
+		return true
+	}
+	for _, part := range []string{"token", "secret", "password", "cookie", "api_key", "private_key", "auth"} {
+		if strings.Contains(key, part) {
+			return true
+		}
+	}
+	return false
 }
 
 const appSettingsKey = "global"

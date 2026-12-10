@@ -27,6 +27,7 @@ import {
   defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
+  MAX_CONNECTION_QPS,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { describeRemoteError } from '../../lib/remoteError';
@@ -76,7 +77,7 @@ function buildDraftFromRemote(remote: RemoteItem): SettingsDraft {
     bwDownKbps: Math.max(0, remote.bandwidth_down_kbps ?? 0),
     proxyMode,
     proxyUrl: proxyMode === 'custom' ? (remote.proxy_url ?? '').trim() : '',
-    rateLimitQps: Math.max(0, remote.rate_limit_qps ?? 0),
+    rateLimitQps: Math.max(0, remote.rate_limit_qps || Number(remote.config?.rate_limit_qps) || 0),
   };
 }
 
@@ -197,7 +198,7 @@ export default function ConnectionSettingsTab({
     }
   };
 
-  const qpsHint = getQpsHintForDriver(remote.driver);
+  const qpsHint = getQpsHintForDriver(remote.driver, remote.config?.vendor);
 
   const filenameEncLabel = useMemo(() => {
     const mode = remote.crypt_config?.filename_encryption || 'standard';
@@ -491,8 +492,8 @@ export default function ConnectionSettingsTab({
                 <label className="cs-field-label">API 速率限制（QPS）</label>
                 <InputNumber
                   min={0}
-                  max={50}
-                  step={0.5}
+                  max={MAX_CONNECTION_QPS}
+                  step={remote.driver === 'webdav' && remote.config?.vendor === 'nutstore' ? 0.1 : 0.5}
                   value={draft.rateLimitQps}
                   onChange={(val) =>
                     setDraft((prev) => ({ ...prev, rateLimitQps: Math.max(0, Number(val) || 0) }))

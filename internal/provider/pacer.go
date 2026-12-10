@@ -2,8 +2,12 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -11,12 +15,56 @@ import (
 const (
 	defaultPacerCooldownBase = 2 * time.Second
 	defaultPacerCooldownMax  = 2 * time.Minute
-	defaultPacerRetryCap     = 5 * time.Minute
 	defaultPacerMinQPS       = 0.2
 	defaultPacerRecoveryStep = 10
 	unlimitedFallbackQPS     = 2.0
 	unlimitedRecoverCeiling  = 8.0
 )
+
+// MaxInlineRetryAfter bounds the cooldown a request or sync run waits through.
+const MaxInlineRetryAfter = 5 * time.Second
+
+// ParseRetryAfter accepts HTTP delay-seconds and HTTP-date values.
+func ParseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, at.Sub(now))
+	}
+	return 0
+}
+
+// RateLimitRetryAfter extracts the hint from a classified error.
+func RateLimitRetryAfter(err error) time.Duration {
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return limited.RetryAfter
+	}
+	return 0
+}
+
+type rateLimitFeedback struct {
+	error
+	pacer *AdaptivePacer
+}
+
+func (e *rateLimitFeedback) Unwrap() error { return e.error }
+
+// RecordRateLimit counts a throttled request on this pacer. Return its result
+// so other layers can pass the same error through without counting it again.
+func (p *AdaptivePacer) RecordRateLimit(err error) error {
+	if p == nil || !errors.Is(err, ErrRateLimited) {
+		return err
+	}
+	var feedback *rateLimitFeedback
+	if errors.As(err, &feedback) && feedback.pacer == p {
+		return err
+	}
+	p.OnRateLimit(RateLimitRetryAfter(err))
+	return &rateLimitFeedback{error: err, pacer: p}
+}
 
 // PacerProvider is optionally implemented by Backend instances that are backed
 // by a shared account-level AdaptivePacer.
@@ -24,7 +72,7 @@ type PacerProvider interface {
 	Pacer() *AdaptivePacer
 }
 
-// AdaptivePacer provides account-level (per remote_id) shared QPS pacing,
+// AdaptivePacer provides shared QPS pacing,
 // cross-goroutine 429 cooldown synchronization, AIMD rate adaptation, and
 // optional concurrent transfer slot limiting.
 type AdaptivePacer struct {
@@ -90,7 +138,8 @@ func JitterDuration(d time.Duration) time.Duration {
 	if extraMax <= 0 {
 		return d
 	}
-	return d + time.Duration(rand.Int64N(int64(extraMax)+1))
+	extra := time.Duration(rand.Int64N(int64(extraMax) + 1))
+	return d + min(extra, time.Duration(math.MaxInt64)-d)
 }
 
 // UpdateBaseQPS dynamically updates the configured sustained QPS limit.
@@ -246,6 +295,9 @@ func (p *AdaptivePacer) Wait(ctx context.Context) error {
 		if p.cooldownUntil.After(now) {
 			sleepDur := p.cooldownUntil.Sub(now)
 			p.mu.Unlock()
+			if sleepDur > MaxInlineRetryAfter {
+				return &rateLimitFeedback{error: &RateLimitError{RetryAfter: sleepDur}, pacer: p}
+			}
 			if err := sleepPacer(ctx, sleepDur); err != nil {
 				return err
 			}
@@ -268,6 +320,7 @@ func (p *AdaptivePacer) Wait(ctx context.Context) error {
 		p.tokens -= 1.0
 		deficit := -p.tokens
 		waitDur := time.Duration(math.Ceil((deficit / p.currentQPS) * float64(time.Second)))
+		cooldown := p.cooldownUntil
 		p.mu.Unlock()
 
 		if waitDur <= 0 {
@@ -275,7 +328,7 @@ func (p *AdaptivePacer) Wait(ctx context.Context) error {
 		}
 		if err := sleepPacer(ctx, waitDur); err != nil {
 			p.mu.Lock()
-			if p.currentQPS > 0 {
+			if p.currentQPS > 0 && p.cooldownUntil.Equal(cooldown) {
 				p.tokens += 1.0
 				if p.tokens > p.burst {
 					p.tokens = p.burst
@@ -287,9 +340,9 @@ func (p *AdaptivePacer) Wait(ctx context.Context) error {
 
 		// Re-check whether a peer goroutine triggered a global cooldown while we waited.
 		p.mu.Lock()
-		stillCooling := p.cooldownUntil.After(p.nowFn())
+		newCooldown := !p.cooldownUntil.Equal(cooldown)
 		p.mu.Unlock()
-		if !stillCooling {
+		if !newCooldown {
 			return nil
 		}
 	}
@@ -310,10 +363,6 @@ func (p *AdaptivePacer) refillLocked(now time.Time) {
 // this remote, halving currentQPS (AIMD) and advancing the global cooldownUntil
 // deadline with random jitter. Returns the applied cooldown duration.
 func (p *AdaptivePacer) OnRateLimit(retryAfter time.Duration) time.Duration {
-	return p.onRateLimit(retryAfter, defaultPacerRetryCap)
-}
-
-func (p *AdaptivePacer) onRateLimit(retryAfter, capDelay time.Duration) time.Duration {
 	if p == nil {
 		return retryAfter
 	}
@@ -356,9 +405,6 @@ func (p *AdaptivePacer) onRateLimit(retryAfter, capDelay time.Duration) time.Dur
 	}
 	if retryAfter > delay {
 		delay = retryAfter
-	}
-	if capDelay > 0 && delay > capDelay {
-		delay = capDelay
 	}
 	if p.jitterFn != nil {
 		delay = p.jitterFn(delay)

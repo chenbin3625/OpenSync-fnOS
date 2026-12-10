@@ -37,9 +37,11 @@ var (
 	reBearerToken     = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9\-._~+/]+=*)`)
 	reCookieKV        = regexp.MustCompile(`(?i)(__puus|__pus|__kp|__kps|__ktd|__uid|b-user-id)\s*=\s*([^\s;"',}\]]+)`)
 	reCookieHeader    = regexp.MustCompile(`(?i)((?:set-)?cookie\s*[:=]\s*["']?)([^"'\r\n}]+)`)
-	reJSONSecretField = regexp.MustCompile(`(?i)(\\?"?(?:access_token|refresh_token|id_token|bearer_token|session_token|session|authorization|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\\?"?\s*:\s*\\?")((?:[^"\\]|\\[^"])+)(\\?")`)
-	reKVSecretField   = regexp.MustCompile(`(?i)(\b(?:access_token|refresh_token|id_token|bearer_token|session_token|session|authorization|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie)\s*=\s*)([^\s"',;}\]]+)`)
+	reJSONSecretField = regexp.MustCompile(`(?i)(\\?"?\b(?:` + loggedSecretFields + `)\\?"?\s*:\s*\\?")((?:[^"\\]|\\[^"])+)(\\?")`)
+	reKVSecretField   = regexp.MustCompile(`(?i)(\b(?:` + loggedSecretFields + `)\s*=\s*["']?)([^\s"',;}\]]+)`)
 )
+
+const loggedSecretFields = `access_token|refresh_token|id_token|bearer_token|session_token|session_id|session_key|session_secret|session|master_key|authorization|auth_code|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|captcha_token|trust_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie|cookies|user_finger|device_sign|sub|2fa`
 
 // RegisterPhase3Routes wires Phase 3 task editing, log search, system stats,
 // diagnostics export, and maintenance cleanup endpoints onto mux.
@@ -647,7 +649,7 @@ func sanitizeRemoteForDiagnostics(rm store.Remote) store.Remote {
 	if len(masked.Config) > 0 {
 		clean := make(map[string]string, len(masked.Config))
 		for k, v := range masked.Config {
-			if isSecretKeyName(k) && v != "" {
+			if (store.IsRemoteSecretKey(k) || isSecretKeyName(k)) && v != "" {
 				clean[k] = "********"
 			} else {
 				clean[k] = redactSecretsText(v)
@@ -658,7 +660,7 @@ func sanitizeRemoteForDiagnostics(rm store.Remote) store.Remote {
 	if len(masked.CryptConfig) > 0 {
 		clean := make(map[string]string, len(masked.CryptConfig))
 		for k, v := range masked.CryptConfig {
-			if isSecretKeyName(k) && v != "" {
+			if (store.IsRemoteSecretKey(k) || isSecretKeyName(k)) && v != "" {
 				clean[k] = "********"
 			} else {
 				clean[k] = redactSecretsText(v)
@@ -671,7 +673,10 @@ func sanitizeRemoteForDiagnostics(rm store.Remote) store.Remote {
 
 func isSecretKeyName(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
-	if k == "session" {
+	switch k {
+	case "auth_flow", "auth_mode", "token_expires_at", "captcha_token_expires_at", "password_obscured":
+		return false
+	case "session", "code", "signature":
 		return true
 	}
 	for _, needle := range []string{"pass", "secret", "token", "cookie", "auth", "key", "cred"} {
