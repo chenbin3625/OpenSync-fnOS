@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 const (
@@ -58,6 +60,43 @@ var (
 	// ErrInconsistentListing is returned if a directory listing is invalidated mid-flight.
 	ErrInconsistentListing = errors.New("pan115: directory listing invalidated during read")
 )
+
+// ValidateConfig checks the minimum persisted settings required to construct a
+// 115 Open client without contacting the service.
+func ValidateConfig(config map[string]string) error {
+	if config == nil {
+		return fmt.Errorf("%w: pan115 requires access_token or refresh_token", provider.ErrAuthExpired)
+	}
+	accessToken := strings.TrimSpace(config["access_token"])
+	refreshToken := strings.TrimSpace(config["refresh_token"])
+	if !usableCredential(accessToken) && !usableCredential(refreshToken) {
+		return fmt.Errorf("%w: pan115 requires access_token or refresh_token", provider.ErrAuthExpired)
+	}
+	if rawExpiresAt := strings.TrimSpace(config["token_expires_at"]); rawExpiresAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, rawExpiresAt); err != nil {
+			if _, errRFC3339 := time.Parse(time.RFC3339, rawExpiresAt); errRFC3339 != nil {
+				return fmt.Errorf("pan115 token_expires_at must be RFC3339: %w", err)
+			}
+		}
+	}
+	if _, err := parseRootFolderID(config["root_folder_id"]); err != nil {
+		return err
+	}
+	return nil
+}
+
+func usableCredential(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "********" {
+		return false
+	}
+	for _, r := range value {
+		if r != '*' {
+			return true
+		}
+	}
+	return false
+}
 
 // DeviceAuthStatus represents the state of a 115 QR-code device authorization session.
 type DeviceAuthStatus string

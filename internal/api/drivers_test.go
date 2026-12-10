@@ -202,6 +202,54 @@ func TestBaiduPanReauthClearsStaleAccessToken(t *testing.T) {
 	}
 }
 
+func TestPan115ConfigValidationUsesMergedConfig(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	ctx := context.Background()
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+
+	rec := request(http.MethodPost, "/api/v1/remotes",
+		`{"driver":"pan115","name":"115","config":{"access_token":"old-access","refresh_token":"old-refresh","token_expires_at":"2026-12-11T00:00:00Z"}}`)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	base := "/api/v1/remotes/" + created.Data.ID
+
+	if rec := request(http.MethodPut, base, `{"config":{"root_folder_id":"42"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("update with stored credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err := st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rem.Config["access_token"] != "old-access" || rem.Config["refresh_token"] != "old-refresh" || rem.Config["root_folder_id"] != "42" {
+		t.Fatalf("stored credentials were not preserved: %+v", rem.Config)
+	}
+
+	if rec := request(http.MethodPut, base, `{"config":{"token_expires_at":"tomorrow"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "must be RFC3339") {
+		t.Fatalf("invalid expiry should fail validation: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPost, "/api/v1/remotes",
+		`{"driver":"pan115","name":"empty","config":{"root_folder_id":"0"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PAN115_CONFIG") {
+		t.Fatalf("create without credentials should fail: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if err := st.CreateRemote(ctx, cipher, store.Remote{
+		ID: "pan115-stale", Name: "stale", Driver: "pan115", Config: map[string]string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := request(http.MethodPut, "/api/v1/remotes/pan115-stale", `{"config":{"root_folder_id":"1"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "requires access_token or refresh_token") {
+		t.Fatalf("stored invalid config should not be bypassed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	_, st, cipher, handler := newDriversTestServer(t)
 	ctx := context.Background()

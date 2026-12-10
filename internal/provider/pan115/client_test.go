@@ -107,6 +107,9 @@ type mock115Server struct {
 	downURLUAs          []string
 	downloadUAs         []string
 	downloadIgnoreRange bool
+	downloadHTTPStatus  int
+	downloadRetryAfter  string
+	refreshOmitExpires  bool
 	lastOSSCallback     string
 	lastOSSCallbackVar  string
 	lastOSSSinglePUT    bool
@@ -365,15 +368,18 @@ func (m *mock115Server) handleRefreshToken(w http.ResponseWriter, r *http.Reques
 	m.nextTokenSeq++
 	m.validAccessToken = fmt.Sprintf("access-token-refreshed-%d", m.nextTokenSeq)
 	m.validRefreshToken = fmt.Sprintf("refresh-token-refreshed-%d", m.nextTokenSeq)
+	data := map[string]any{
+		"access_token":  m.validAccessToken,
+		"refresh_token": m.validRefreshToken,
+	}
+	if !m.refreshOmitExpires {
+		data["expires_in"] = 7200
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"state":   1,
 		"code":    0,
 		"message": "",
-		"data": map[string]any{
-			"access_token":  m.validAccessToken,
-			"refresh_token": m.validRefreshToken,
-			"expires_in":    7200,
-		},
+		"data":    data,
 	})
 }
 
@@ -597,12 +603,21 @@ func (m *mock115Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	m.downloadUAs = append(m.downloadUAs, r.Header.Get("User-Agent"))
 	n, ok := m.nodes[fid]
 	ignoreRange := m.downloadIgnoreRange
+	status := m.downloadHTTPStatus
+	retryAfter := m.downloadRetryAfter
 	var data []byte
 	if ok {
 		data = append([]byte(nil), n.Data...)
 	}
 	m.mu.Unlock()
 
+	if status != 0 {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		return
+	}
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -1742,6 +1757,128 @@ func TestErrorClassification(t *testing.T) {
 			t.Fatalf("expected error for invalid root_folder_id")
 		}
 	})
+}
+
+func TestValidateConfig(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		config  map[string]string
+		wantErr bool
+	}{
+		{name: "nil", wantErr: true},
+		{name: "empty", config: map[string]string{}, wantErr: true},
+		{name: "access-only", config: map[string]string{"access_token": "tok"}},
+		{name: "refresh-only", config: map[string]string{"refresh_token": "rt"}},
+		{name: "masked-access", config: map[string]string{"access_token": "********"}, wantErr: true},
+		{name: "masked-access-real-refresh", config: map[string]string{"access_token": "********", "refresh_token": "rt"}},
+		{name: "bad-expiry", config: map[string]string{"access_token": "tok", "token_expires_at": "tomorrow"}, wantErr: true},
+		{name: "nano-expiry", config: map[string]string{"access_token": "tok", "token_expires_at": "2026-12-10T01:02:03.123456789Z"}},
+		{name: "bad-root", config: map[string]string{"access_token": "tok", "root_folder_id": "-1"}, wantErr: true},
+		{name: "default-root", config: map[string]string{"access_token": "tok", "root_folder_id": " "}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfig(tc.config)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("ValidateConfig() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestOpenDownloadRateLimitSharesPacer(t *testing.T) {
+	srv := newMock115Server(t)
+	srv.seedFile("0", "rate-limit.txt", []byte("payload"))
+	srv.downloadHTTPStatus = http.StatusTooManyRequests
+	srv.downloadRetryAfter = "5"
+	c := srv.newClient(t)
+
+	_, err := c.Open(context.Background(), "rate-limit.txt", 0)
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("expected provider.ErrRateLimited, got %v", err)
+	}
+	var rlErr *provider.RateLimitError
+	if !errors.As(err, &rlErr) || rlErr.RetryAfter != 5*time.Second {
+		t.Fatalf("expected RateLimitError with RetryAfter=5s, got %#v", err)
+	}
+	pacer := c.Pacer()
+	if pacer == nil {
+		t.Fatal("expected client pacer")
+	}
+	if pacer.ConsecutiveRateLimits() != 1 || pacer.CurrentQPS() != 500 {
+		t.Fatalf("download 429 did not update shared pacer: limits=%d qps=%v", pacer.ConsecutiveRateLimits(), pacer.CurrentQPS())
+	}
+}
+
+func TestRefreshWithoutExpiresInReportsZeroExpiry(t *testing.T) {
+	srv := newMock115Server(t)
+	srv.refreshOmitExpires = true
+	var updates int
+	var gotExpiry time.Time
+	c := srv.newClient(t, func(o *provider.Pan115Options) {
+		o.AccessToken = "stale-token"
+		o.TokenExpiresAt = time.Now().Add(time.Hour)
+		o.OnTokenUpdate = func(_, _ string, expiry time.Time) {
+			updates++
+			gotExpiry = expiry
+		}
+	})
+
+	if _, err := c.List(context.Background(), ""); err != nil {
+		t.Fatalf("List failed after refresh: %v", err)
+	}
+	if updates != 1 || !gotExpiry.IsZero() {
+		t.Fatalf("expected one token update with zero expiry, got updates=%d expiry=%v", updates, gotExpiry)
+	}
+}
+
+func TestOSSRateLimitSharesPacer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "3")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`<Error><Code>TooManyRequests</Code><Message>slow down</Message></Error>`))
+	}))
+	defer srv.Close()
+
+	pacer := provider.NewAdaptivePacer(1000, 0)
+	oss := newOSSClient(srv.Client(), srv.URL, "test-ua", pacer)
+	_, err := oss.putObject(context.Background(), ossCredentials{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+	}, "bucket", "object", strings.NewReader("x"), 1, ossCallbackHeaders{})
+
+	var ossErr *ossServiceError
+	if !errors.As(err, &ossErr) || ossErr.HTTPStatus != http.StatusTooManyRequests || ossErr.RetryAfter != 3*time.Second {
+		t.Fatalf("expected OSS 429 with RetryAfter=3s, got %#v", err)
+	}
+	if pacer.ConsecutiveRateLimits() != 1 || pacer.CurrentQPS() != 500 {
+		t.Fatalf("OSS 429 did not update shared pacer: limits=%d qps=%v", pacer.ConsecutiveRateLimits(), pacer.CurrentQPS())
+	}
+	mapped := mapError(err)
+	var rlErr *provider.RateLimitError
+	if !errors.Is(mapped, provider.ErrRateLimited) || !errors.As(mapped, &rlErr) || rlErr.RetryAfter != 3*time.Second {
+		t.Fatalf("expected mapped RateLimitError with RetryAfter=3s, got %v", mapped)
+	}
+}
+
+func TestOSSSuccessWithoutPacer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	oss := newOSSClient(srv.Client(), srv.URL, "", nil)
+	raw, err := oss.putObject(context.Background(), ossCredentials{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+	}, "bucket", "object", strings.NewReader("x"), 1, ossCallbackHeaders{})
+	if err != nil || string(raw) != "ok" {
+		t.Fatalf("putObject without pacer = %q, %v", raw, err)
+	}
 }
 
 func TestOSSURLAndSignatureHelpers(t *testing.T) {

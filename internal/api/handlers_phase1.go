@@ -24,6 +24,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -572,7 +573,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("cookies")
 			}
 		}
-		if existing.Driver == string(provider.DriverBaiduPan) {
+		if existing.Driver == string(provider.DriverBaiduPan) || existing.Driver == string(provider.DriverPan115) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
 				clearCredential("access_token")
@@ -735,6 +736,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverWebDAV) {
 			if err := provider.ValidateWebDAVConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverPan115) {
+			if err := pan115.ValidateConfig(existing.Config); err != nil {
 				return err
 			}
 		}

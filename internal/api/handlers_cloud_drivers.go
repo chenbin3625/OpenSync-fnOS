@@ -281,6 +281,7 @@ func (s *Server) testPan115Remote(
 			if refreshTok != "" {
 				changes["refresh_token"] = refreshTok
 			}
+			changes["token_expires_at"] = ""
 			if !exp.IsZero() {
 				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
 			}
@@ -604,6 +605,15 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先扫码授权或填写 115 开放平台 Access Token / Refresh Token")
 		return
 	}
+	if err := pan115.ValidateConfig(map[string]string{
+		"access_token":     strings.TrimSpace(req.AccessToken),
+		"refresh_token":    strings.TrimSpace(req.RefreshToken),
+		"token_expires_at": strings.TrimSpace(req.TokenExpiresAt),
+		"root_folder_id":   strings.TrimSpace(req.RootFolderID),
+	}); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PAN115_CONFIG", err.Error())
+		return
+	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 25*time.Second)
@@ -648,15 +658,16 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"valid":         true,
-		"user_id":       res.UserID,
-		"user_name":     res.UserName,
-		"vip_level":     res.VIPLevel,
-		"total_space":   res.TotalSpace,
-		"used_space":    res.UsedSpace,
-		"remain_space":  res.RemainSpace,
-		"access_token":  res.AccessToken,
-		"refresh_token": res.RefreshToken,
+		"valid":            true,
+		"user_id":          res.UserID,
+		"user_name":        res.UserName,
+		"vip_level":        res.VIPLevel,
+		"total_space":      res.TotalSpace,
+		"used_space":       res.UsedSpace,
+		"remain_space":     res.RemainSpace,
+		"access_token":     res.AccessToken,
+		"refresh_token":    res.RefreshToken,
+		"token_expires_at": "",
 	}
 	if !res.TokenExpiresAt.IsZero() {
 		resp["token_expires_at"] = res.TokenExpiresAt.UTC().Format(time.RFC3339)

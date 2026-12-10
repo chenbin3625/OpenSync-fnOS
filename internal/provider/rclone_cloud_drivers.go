@@ -622,6 +622,7 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 			if refreshTok != "" {
 				m.Set("refresh_token", refreshTok)
 			}
+			m.Set("token_expires_at", "")
 			if !exp.IsZero() {
 				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
 			}
