@@ -50,6 +50,7 @@ type rcloneOpeners struct {
 	baidupan        BaiduPanOpener
 	baidupanSession *BaiduPanSession
 	huaweidrive     func() (Backend, error)
+	wps             WPSOpener
 	s3              S3Opener
 }
 

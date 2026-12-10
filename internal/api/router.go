@@ -25,6 +25,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/webui"
 )
@@ -54,6 +55,7 @@ type Server struct {
 	pan115PassportBaseURL        string
 	aliyundriveVerifyOptionsHook func(*provider.AliyunDriveOptions)
 	baidupanVerifyOptionsHook    func(*provider.BaiduPanOptions)
+	wpsVerifyOptionsHook         func(*provider.WPSOptions)
 	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook          func(*s3.Options)
 	updateAPIBaseURL        string
@@ -153,6 +155,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/v1/remotes/pan115/qr/{sid}", s.handlePan115QRCancel)
 	protected.HandleFunc("POST /api/v1/remotes/aliyundrive/verify", s.handleAliyunDriveVerify)
 	protected.HandleFunc("POST /api/v1/remotes/baidupan/verify", s.handleBaiduPanVerify)
+	protected.HandleFunc("POST /api/v1/remotes/wps/verify", s.handleWPSVerify)
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
 
@@ -216,7 +219,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "wps", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -423,6 +426,11 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "城通网盘 (公共空间)"
 	case string(provider.DriverHuaweiDrive):
 		return "华为云空间 (Drive API)"
+	case string(provider.DriverWPS):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["mode"]), "business") {
+			return "WPS 365 企业云盘 (Cookie)"
+		}
+		return "WPS 云盘 (Cookie)"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -659,6 +667,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitQPS <= 0 {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverHuaweiDrive).DefaultQPS
+		}
+	case string(provider.DriverWPS):
+		if err := wps.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_WPS_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverWPS).DefaultQPS
 		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {

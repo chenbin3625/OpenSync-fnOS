@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wopan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
@@ -127,6 +129,13 @@ func NewCloud139Opener() provider.Cloud139Opener {
 func NewWopanOpener() provider.WopanOpener {
 	return func(_ context.Context, opts provider.WopanOptions) (provider.Backend, error) {
 		return wopan.NewClient(opts)
+	}
+}
+
+// NewWPSOpener returns the native WPS cloud drive client for direct and crypt connections.
+func NewWPSOpener() provider.WPSOpener {
+	return func(_ context.Context, opts provider.WPSOptions) (provider.Backend, error) {
+		return wps.NewClient(opts)
 	}
 }
 
@@ -1203,4 +1212,81 @@ func (s *Server) handleCloud139QRCancel(w http.ResponseWriter, r *http.Request) 
 	sid := strings.TrimSpace(r.PathValue("sid"))
 	s.oauthSessions.deleteCloud139QR(sid)
 	writeData(w, http.StatusOK, map[string]any{"cancelled": sid})
+}
+
+func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Cookie   string `json:"cookie"`
+		Mode     string `json:"mode"`
+		ProxyURL string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Cookie) == "" || strings.TrimSpace(req.Cookie) == "********" {
+		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先粘贴 WPS 浏览器 Cookie（至少包含 wps_sid）")
+		return
+	}
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 25*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	defer httpClient.CloseIdleConnections()
+
+	opts := provider.WPSOptions{
+		Cookie:       strings.TrimSpace(req.Cookie),
+		Mode:         strings.TrimSpace(req.Mode),
+		HTTPClient:   httpClient,
+		ProxyURL:     proxyURL,
+		RateLimitQPS: provider.DefaultCapabilities(provider.DriverWPS).DefaultQPS,
+	}
+	if s.wpsVerifyOptionsHook != nil {
+		s.wpsVerifyOptionsHook(&opts)
+	}
+	client, err := wps.NewClient(opts)
+	if err != nil {
+		status := http.StatusBadRequest
+		code := "WPS_INIT_FAILED"
+		if errors.Is(err, provider.ErrAuthExpired) {
+			status = http.StatusUnauthorized
+			code = "WPS_AUTH_FAILED"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	res, err := client.Verify(ctx)
+	if err != nil {
+		status := http.StatusBadGateway
+		code := "WPS_VERIFY_FAILED"
+		if errors.Is(err, provider.ErrAuthExpired) {
+			status = http.StatusUnauthorized
+			code = "WPS_AUTH_FAILED"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	groups := make([]map[string]any, 0, len(res.Groups))
+	for _, group := range res.Groups {
+		groups = append(groups, map[string]any{
+			"id":   strconv.FormatInt(group.ID, 10),
+			"name": group.Name,
+		})
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"valid":              true,
+		"mode":               res.Mode,
+		"personal":           res.Personal,
+		"company_id":         res.CompanyID,
+		"user_id":            res.UserID,
+		"is_company_account": res.IsCompanyAccount,
+		"is_plus":            res.IsPlus,
+		"groups":             groups,
+	})
 }
