@@ -66,21 +66,20 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 		uploadErr := c.uploadMultipart(ctx, ticket.UploadURL, staging, source, size, digest, progress)
 		if uploadErr != nil {
 			uploadErr = fmt.Errorf("上传城通网盘临时文件 %q: %w", path.Join(parent.RelPath, staging), uploadErr)
+			if errors.Is(uploadErr, provider.ErrRateLimited) || errors.Is(uploadErr, provider.ErrAuthExpired) {
+				// A 429 or expired session rejects the request before the body is accepted;
+				// do not make confirmation requests wait behind the same cooldown.
+				return provider.RemoteEntry{}, uploadErr
+			}
 			staged, err = c.waitForUpload(ctx, parent, staging)
 			if err != nil {
-				return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, errors.Join(uploadErr, err))
+				return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, uploadErr)
 			}
-		} else {
-			staged, err = c.waitForUpload(ctx, parent, staging)
-		}
-	} else {
-		staged, err = c.waitForUpload(ctx, parent, staging)
-	}
-	if err != nil {
-		if errors.Is(err, provider.ErrRecoveryRequired) {
+		} else if staged, err = c.waitForUpload(ctx, parent, staging); err != nil {
 			return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, err)
 		}
-		return provider.RemoteEntry{}, err
+	} else if staged, err = c.waitForUpload(ctx, parent, staging); err != nil {
+		return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, err)
 	}
 	if staged.IsDir || staged.Size != size || (staged.Hash != "" && staged.Hash != digest) {
 		err = fmt.Errorf("城通网盘临时文件 %q 的大小或摘要校验失败", staged.RelPath)

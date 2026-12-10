@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -299,4 +301,157 @@ func TestUploadAndMutate(t *testing.T) {
 			t.Fatalf("crypt Range read: %q %v", data, err)
 		}
 	})
+}
+
+func TestUploadFailureConfirmsServerState(t *testing.T) {
+	const content = "failed upload contents"
+	for _, tc := range []struct {
+		name         string
+		status       int
+		store        bool
+		wantRate     bool
+		wantRecovery bool
+	}{
+		{name: "rate limit", status: http.StatusTooManyRequests, wantRate: true},
+		{name: "server error", status: http.StatusInternalServerError},
+		{name: "server error with stale partial", status: http.StatusInternalServerError, store: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			objects := make(map[string]mockEntry)
+			nextID, uploadCalls := 1, 0
+			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.Path == "/upload" {
+					uploadCalls++
+					if tc.store {
+						data, err := io.ReadAll(r.Body)
+						if err != nil {
+							t.Errorf("read upload body: %v", err)
+						}
+						id := "f" + strconv.Itoa(nextID)
+						nextID++
+						objects[id] = mockEntry{name: r.URL.Query().Get("name"), parent: r.URL.Query().Get("parent"), data: string(data)}
+					}
+					w.WriteHeader(tc.status)
+					return
+				}
+				req := controlRequest(t, r)
+				parent, _ := req["folder_id"].(string)
+				switch r.URL.Path {
+				case "/v1/public/folder/list":
+					fmt.Fprint(w, `{"code":200,"results":[]}`)
+				case "/v1/public/file/list":
+					results := make([]map[string]any, 0, len(objects))
+					start, _ := req["start"].(float64)
+					if start == 0 {
+						for id, item := range objects {
+							if item.parent == parent {
+								results = append(results, map[string]any{"key": id, "name": item.name, "size": len(item.data)})
+							}
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "results": results})
+				case "/v1/public/file/upload":
+					name, _ := req["name"].(string)
+					uploadURL := "http://" + r.Host + "/upload?parent=" + url.QueryEscape(parent) + "&name=" + url.QueryEscape(name)
+					fmt.Fprintf(w, `{"code":200,"upload_url":%q}`, uploadURL)
+				case "/v1/public/file/delete":
+					id, _ := req["ids"].(string)
+					delete(objects, id)
+					fmt.Fprint(w, `{"code":200}`)
+				default:
+					t.Errorf("unexpected endpoint %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}, provider.CtFileOptions{})
+
+			if _, err := c.Put(context.Background(), "failed.txt", strings.NewReader(content), int64(len(content)), time.Now()); err == nil {
+				t.Fatal("failed upload was reported as successful")
+			} else {
+				if tc.wantRate != errors.Is(err, provider.ErrRateLimited) {
+					t.Fatalf("rate-limit classification = %v, error: %v", tc.wantRate, err)
+				}
+				if errors.Is(err, provider.ErrRecoveryRequired) != tc.wantRecovery {
+					t.Fatalf("recovery classification = %v, error: %v", tc.wantRecovery, err)
+				}
+				if tc.wantRate && (c.Pacer().ConsecutiveRateLimits() == 0 || c.Pacer().CooldownRemaining() <= 0) {
+					t.Fatalf("429 did not update the shared pacer: %v", err)
+				}
+			}
+			mu.Lock()
+			calls, remaining := uploadCalls, len(objects)
+			mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("upload attempts = %d, want 1", calls)
+			}
+			if remaining != 0 {
+				t.Fatalf("failed upload left %d server objects", remaining)
+			}
+		})
+	}
+}
+
+func TestFactoryCtFileSharesPacerAndReportsQPS(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":200,"results":[]}`)
+	}))
+	defer server.Close()
+
+	var mu sync.Mutex
+	var opened []provider.CtFileOptions
+	provider.RegisterCtFileOpener(func(ctx context.Context, opts provider.CtFileOptions) (provider.Backend, error) {
+		mu.Lock()
+		opened = append(opened, opts)
+		mu.Unlock()
+		return Open(ctx, opts)
+	})
+	t.Cleanup(func() { provider.RegisterCtFileOpener(Open) })
+
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	spec := provider.RemoteSpec{
+		ID:           "ctfile-pacer",
+		Driver:       provider.DriverCtFile,
+		ProxyURL:     "direct",
+		RateLimitQPS: 1.25,
+		Config:       map[string]string{"session": testSession, "base_url": server.URL + "/v1"},
+	}
+	direct, err := factory.Open(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	shared := factory.PacerFor(spec.ID)
+	if shared == nil || direct.(provider.PacerProvider).Pacer() != shared {
+		t.Fatalf("direct backend did not use the factory pacer")
+	}
+	if got := direct.Capabilities().DefaultQPS; got != 1.25 {
+		t.Fatalf("direct capability QPS = %v, want 1.25", got)
+	}
+
+	spec.CryptEnabled = true
+	spec.CryptConfig = map[string]string{"password": "test-only-password", "filename_encryption": "standard"}
+	encrypted, err := factory.Open(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encrypted.Close()
+	if encrypted.(provider.PacerProvider).Pacer() != shared {
+		t.Fatalf("crypt backend did not reuse the factory pacer")
+	}
+	if got := encrypted.Capabilities().DefaultQPS; got != 1.25 {
+		t.Fatalf("crypt capability QPS = %v, want 1.25", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(opened) != 2 {
+		t.Fatalf("ctfile opener calls = %d, want 2", len(opened))
+	}
+	for _, opts := range opened {
+		if opts.Pacer != shared || opts.RateLimitQPS != 1.25 {
+			t.Fatalf("opener received a different pacer or QPS: %+v", opts)
+		}
+	}
 }

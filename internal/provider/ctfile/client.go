@@ -87,14 +87,13 @@ func NewClient(opts provider.CtFileOptions) (*Client, error) {
 	// Session is sent in the control request body, so never forward that body on redirects.
 	post.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	pacer := opts.Pacer
-	qps := opts.RateLimitQPS
 	if pacer == nil {
+		caps := provider.DefaultCapabilities(provider.DriverCtFile)
+		qps := opts.RateLimitQPS
 		if qps <= 0 {
-			qps = provider.DefaultCapabilities(provider.DriverCtFile).DefaultQPS
+			qps = caps.DefaultQPS
 		}
-		pacer = provider.NewAdaptivePacer(qps, provider.DefaultCapabilities(provider.DriverCtFile).DefaultConcurrency*2)
-	} else if qps <= 0 {
-		qps = pacer.BaseQPS()
+		pacer = provider.NewAdaptivePacer(qps, caps.DefaultConcurrency*2)
 	}
 	return &Client{
 		session: strings.TrimSpace(opts.Session), namespace: space, rootID: root, apiURL: base,
