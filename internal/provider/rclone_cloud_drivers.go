@@ -60,6 +60,7 @@ type Cloud189Opener func(ctx context.Context, opts Cloud189Options) (Backend, er
 // (139 new personal cloud) backend.
 type Cloud139Options struct {
 	Authorization         string // base64("pc:<account>:<token>") with or without "Basic "
+	TokenExpiresAt        time.Time
 	RootFolderID          string // defaults to "/"
 	ClientType            string // "pc" (default, 500GB cap) or "web" (50GB cap)
 	RemoveWay             string // "trash" (default) or "delete"
@@ -72,6 +73,7 @@ type Cloud139Options struct {
 	RateLimitQPS          float64
 	Pacer                 *AdaptivePacer
 	OnAuthorizationUpdate func(authorization string, expiresAt time.Time)
+	OnAuthorizationUpdateError func(authorization string, expiresAt time.Time) error
 
 	// Optional endpoint overrides (for tests).
 	RouteBaseURL    string

@@ -231,11 +231,10 @@ func (c *Client) refreshTokenLocked(ctx context.Context) error {
 		c.lastForced = time.Time{}
 		c.forcedOK = true
 		c.forcedErr = ""
-		onUpdate := c.onAuthUpdate
 		c.authMu.Unlock()
 
-		if onUpdate != nil {
-			onUpdate(newInfo.Authorization, newInfo.ExpiresAt)
+		if err := c.persistAuthUpdate(newInfo); err != nil {
+			return fmt.Errorf("cloud139 refresh: persist refreshed Authorization: %w", err)
 		}
 		return nil
 	}
@@ -244,6 +243,17 @@ func (c *Client) refreshTokenLocked(ctx context.Context) error {
 		lastErr = fmt.Errorf("%w: cloud139 令牌续期失败", provider.ErrAuthExpired)
 	}
 	return lastErr
+}
+
+func (c *Client) persistAuthUpdate(info AuthorizationInfo) error {
+	if c.onAuthUpdateError != nil {
+		if err := c.onAuthUpdateError(info.Authorization, info.ExpiresAt); err != nil {
+			return err
+		}
+	} else if c.onAuthUpdate != nil {
+		c.onAuthUpdate(info.Authorization, info.ExpiresAt)
+	}
+	return nil
 }
 
 // forceRefreshOnce serializes on-demand token recovery across concurrent requests
