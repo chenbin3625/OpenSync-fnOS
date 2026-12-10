@@ -964,6 +964,7 @@ func (s *Server) testCloud139Remote(
 	defer httpClient.CloseIdleConnections()
 
 	var onAuthUpdate func(string, time.Time)
+	var onAuthUpdateErr func(string, time.Time) error
 	if updateCredentials != nil {
 		onAuthUpdate = func(newAuth string, exp time.Time) {
 			changes := map[string]string{}
@@ -972,31 +973,50 @@ func (s *Server) testCloud139Remote(
 			}
 			if !exp.IsZero() {
 				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				changes["token_expires_at"] = ""
 			}
 			if len(changes) > 0 {
 				_ = updateCredentials(changes)
 			}
 		}
+		onAuthUpdateErr = func(newAuth string, exp time.Time) error {
+			changes := map[string]string{}
+			if newAuth != "" {
+				changes["authorization"] = newAuth
+			}
+			if !exp.IsZero() {
+				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				changes["token_expires_at"] = ""
+			}
+			if len(changes) == 0 {
+				return nil
+			}
+			return updateCredentials(changes)
+		}
 	}
 
 	auth := firstNonEmptyTrimmed(rem.Config["authorization"], rem.Config["access_token"])
 	opts := provider.Cloud139Options{
-		Authorization:         auth,
-		RootFolderID:          strings.TrimSpace(rem.Config["root_folder_id"]),
-		ClientType:            strings.TrimSpace(rem.Config["client_type"]),
-		RemoveWay:             strings.TrimSpace(rem.Config["remove_way"]),
-		UploadConcurrency:     parseAPIPosInt(rem.Config["upload_concurrency"]),
-		UserAgent:             strings.TrimSpace(rem.Config["user_agent"]),
-		HTTPClient:            httpClient,
-		ProxyURL:              proxyURL,
-		InsecureSkipVerify:    insecure,
-		RateLimitQPS:          rem.RateLimitQPS,
-		Pacer:                 s.savedRemotePacer(rem),
-		OnAuthorizationUpdate: onAuthUpdate,
-		RouteBaseURL:          strings.TrimSpace(rem.Config["route_base_url"]),
-		PersonalBaseURL:       strings.TrimSpace(rem.Config["personal_base_url"]),
-		RefreshURL:            strings.TrimSpace(rem.Config["refresh_url"]),
-		WebOrigin:             strings.TrimSpace(rem.Config["web_origin"]),
+		Authorization:              auth,
+		TokenExpiresAt:             parseAPIRFC3339(rem.Config["token_expires_at"]),
+		RootFolderID:               strings.TrimSpace(rem.Config["root_folder_id"]),
+		ClientType:                 strings.TrimSpace(rem.Config["client_type"]),
+		RemoveWay:                  strings.TrimSpace(rem.Config["remove_way"]),
+		UploadConcurrency:          parseAPIPosInt(rem.Config["upload_concurrency"]),
+		UserAgent:                  strings.TrimSpace(rem.Config["user_agent"]),
+		HTTPClient:                 httpClient,
+		ProxyURL:                   proxyURL,
+		InsecureSkipVerify:         insecure,
+		RateLimitQPS:               rem.RateLimitQPS,
+		Pacer:                      s.savedRemotePacer(rem),
+		OnAuthorizationUpdate:      onAuthUpdate,
+		OnAuthorizationUpdateError: onAuthUpdateErr,
+		RouteBaseURL:               strings.TrimSpace(rem.Config["route_base_url"]),
+		PersonalBaseURL:            strings.TrimSpace(rem.Config["personal_base_url"]),
+		RefreshURL:                 strings.TrimSpace(rem.Config["refresh_url"]),
+		WebOrigin:                  strings.TrimSpace(rem.Config["web_origin"]),
 	}
 	if s.cloud139VerifyOptionsHook != nil {
 		s.cloud139VerifyOptionsHook(&opts)

@@ -207,6 +207,64 @@ func TestCloud139ReauthKeepsOnlySameAccountAndRoot(t *testing.T) {
 	}
 }
 
+func TestCloud139AuthorizationRefreshAndPreservedHistory(t *testing.T) {
+	ctx := context.Background()
+	st, cipher := openTestStore(t)
+
+	rem := Remote{
+		ID:     "cloud139-rem",
+		Name:   "Cloud139",
+		Driver: "cloud139",
+		Config: map[string]string{
+			"authorization":    "pc:cloud139-account:old",
+			"token_expires_at": "2026-12-01T00:00:00Z",
+		},
+		Status: "ready",
+	}
+	if err := st.CreateRemote(ctx, cipher, rem); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	current, err := st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil {
+		t.Fatalf("GetRemote: %v", err)
+	}
+
+	refresh := map[string]string{
+		"authorization":    "pc:cloud139-account:refreshed",
+		"token_expires_at": "2027-01-01T00:00:00Z",
+	}
+	if err := st.UpdateRemoteConfig(ctx, cipher, rem.ID, current.Revision, current.Config, refresh); err != nil {
+		t.Fatalf("UpdateRemoteConfig authorization refresh: %v", err)
+	}
+	refreshed, err := st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil {
+		t.Fatalf("GetRemote after refresh: %v", err)
+	}
+	if refreshed.Config["authorization"] != refresh["authorization"] || refreshed.Config["token_expires_at"] != refresh["token_expires_at"] {
+		t.Fatalf("unexpected refreshed config: %+v", refreshed.Config)
+	}
+
+	if _, err := st.EditRemote(ctx, cipher, rem.ID, true, func(r *Remote) error {
+		r.Config["authorization"] = "pc:cloud139-account:manual"
+		r.Config["token_expires_at"] = "2027-02-01T00:00:00Z"
+		return nil
+	}); err != nil {
+		t.Fatalf("preserved history should accept same-account credential update: %v", err)
+	}
+	if _, err := st.EditRemote(ctx, cipher, rem.ID, true, func(r *Remote) error {
+		r.Config["root_folder_id"] = "/"
+		return nil
+	}); err != nil {
+		t.Fatalf("root default normalization should not count as a target change: %v", err)
+	}
+	if _, err := st.EditRemote(ctx, cipher, rem.ID, true, func(r *Remote) error {
+		r.Config["root_folder_id"] = "other-root"
+		return nil
+	}); err == nil {
+		t.Fatal("preserved history accepted a changed root")
+	}
+}
+
 func TestTaskRuntimeStateScanGensAndReset(t *testing.T) {
 	ctx := context.Background()
 	st, cipher := openTestStore(t)

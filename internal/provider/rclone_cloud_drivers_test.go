@@ -396,3 +396,56 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestCloud139CryptInjectsSharedPacerAndTokenExpiry(t *testing.T) {
+	ctx := context.Background()
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+
+	var (
+		mu       sync.Mutex
+		captured provider.Cloud139Options
+		calls    int
+	)
+	factory.SetCloud139Opener(func(_ context.Context, opts provider.Cloud139Options) (provider.Backend, error) {
+		mu.Lock()
+		captured = opts
+		calls++
+		mu.Unlock()
+		return newMemCloudBackend(provider.DriverCloud139), nil
+	})
+
+	expiresAt := time.Now().Add(10 * 24 * time.Hour).UTC().Truncate(time.Second)
+	backend, err := factory.Open(ctx, provider.RemoteSpec{
+		ID:     "cloud139-crypt-pacer",
+		Driver: provider.DriverCloud139,
+		Config: map[string]string{
+			"authorization":    "cGM6YWNjb3VudDp0b2tlbg==",
+			"token_expires_at": expiresAt.Format(time.RFC3339),
+		},
+		CryptEnabled: true,
+		CryptConfig:  map[string]string{"password": "test-only-password"},
+	})
+	if err != nil {
+		t.Fatalf("Factory.Open crypt cloud139: %v", err)
+	}
+	defer backend.Close()
+
+	mu.Lock()
+	got := captured
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls == 0 {
+		t.Fatal("cloud139 opener was not called")
+	}
+	shared := factory.PacerFor("cloud139-crypt-pacer")
+	if shared == nil || got.Pacer != shared {
+		t.Fatalf("crypt inner client did not receive the shared pacer: got=%p want=%p", got.Pacer, shared)
+	}
+	if !got.TokenExpiresAt.Equal(expiresAt) {
+		t.Fatalf("token expiry not passed to crypt inner client: got=%v want=%v", got.TokenExpiresAt, expiresAt)
+	}
+	if pacerProvider, ok := backend.(provider.PacerProvider); !ok || pacerProvider.Pacer() != shared {
+		t.Fatalf("crypt backend does not expose the shared pacer")
+	}
+}

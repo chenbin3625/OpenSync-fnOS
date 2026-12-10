@@ -21,6 +21,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
@@ -495,6 +496,15 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		if existing.Driver == string(provider.DriverPan123) && req.Config != nil {
 			oldPan123 = pan123RemoteOptions(existing.Config)
 		}
+		oldAuthorization := firstNonEmptyTrimmed(existing.Config["authorization"], existing.Config["access_token"])
+		oldRootFolderID := ""
+		oldCloud139Account := ""
+		if existing.Driver == string(provider.DriverCloud139) {
+			oldRootFolderID = cloud139.NormalizeRootFolderID(existing.Config["root_folder_id"])
+			if info, err := cloud139.ParseAuthorization(oldAuthorization); err == nil {
+				oldCloud139Account = info.Account
+			}
+		}
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -618,7 +628,42 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			if err := pan123RemoteOptions(existing.Config).Validate(); err != nil {
 				return err
 			}
-		} else if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
+		}
+		if existing.Driver == string(provider.DriverCloud139) {
+			if req.Config != nil {
+				if raw, ok := req.Config["root_folder_id"]; ok {
+					existing.Config["root_folder_id"] = cloud139.NormalizeRootFolderID(raw)
+				}
+			}
+			if raw, ok := existing.Config["root_folder_id"]; ok {
+				existing.Config["root_folder_id"] = cloud139.NormalizeRootFolderID(raw)
+			}
+			newAuthorization := firstNonEmptyTrimmed(existing.Config["authorization"], existing.Config["access_token"])
+			authChanged := newAuthorization != oldAuthorization
+			tokenExpiry, expiryProvided := req.Config["token_expires_at"]
+			if authChanged || !expiryProvided || strings.TrimSpace(tokenExpiry) == "" {
+				if info, err := cloud139.ParseAuthorization(newAuthorization); err == nil && !info.ExpiresAt.IsZero() {
+					existing.Config["token_expires_at"] = info.ExpiresAt.UTC().Format(time.RFC3339)
+				} else if authChanged || expiryProvided {
+					delete(existing.Config, "token_expires_at")
+				}
+			}
+			if err := cloud139.ValidateConfig(existing.Config); err != nil {
+				return err
+			}
+			if req.PreserveSyncHistory {
+				if oldCloud139Account != "" && newAuthorization != "" {
+					if info, err := cloud139.ParseAuthorization(newAuthorization); err == nil &&
+						info.Account != "" && info.Account != oldCloud139Account {
+						return fmt.Errorf("%w: 保留同步历史时只能更新同一账号的 Authorization", cloud139.ErrInvalidConfig)
+					}
+				}
+				if cloud139.NormalizeRootFolderID(existing.Config["root_folder_id"]) != oldRootFolderID {
+					return fmt.Errorf("%w: 保留同步历史时不能更换根目录", cloud139.ErrInvalidConfig)
+				}
+			}
+		}
+		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
 			}

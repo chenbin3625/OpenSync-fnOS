@@ -105,6 +105,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		}
 
+		if err := c.waitPacer(ctx); err != nil {
+			return nil, err
+		}
 		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			return nil, err
@@ -142,6 +145,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("cloud139: download %q failed (http %d): %s", clean, resp.StatusCode, c.scrubSecrets(strings.TrimSpace(string(snippet))))
+		}
+		if c.pacer != nil {
+			c.pacer.OnSuccess()
 		}
 
 		if offset > 0 && resp.StatusCode == http.StatusOK {

@@ -625,6 +625,39 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.pikpak = f.pikpakOpener
 		openers.pikpakSession = f.pikpakSession(spec)
 	}
+	cloud139HTTPPaced := false
+	if spec.Driver == DriverCloud139 {
+		opener := openers.cloud139
+		if opener == nil {
+			opener = GetCloud139Opener()
+		}
+		if opener != nil {
+			baseOpener := opener
+			openers.cloud139 = func(openCtx context.Context, opts Cloud139Options) (Backend, error) {
+				opts.Pacer = pacer
+				if opts.RateLimitQPS <= 0 {
+					opts.RateLimitQPS = resolveEffectiveQPS(spec)
+				}
+				if persistUpdate != nil {
+					opts.OnAuthorizationUpdate = nil
+					opts.OnAuthorizationUpdateError = func(newAuth string, exp time.Time) error {
+						values := map[string]string{}
+						if newAuth != "" {
+							values["authorization"] = newAuth
+						}
+						if !exp.IsZero() {
+							values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+						} else {
+							values["token_expires_at"] = ""
+						}
+						return persistUpdate(values)
+					}
+				}
+				return baseOpener(openCtx, opts)
+			}
+			cloud139HTTPPaced = true
+		}
+	}
 	if err := f.storage.setSection(baseSection, baseValues, persistFn, openers); err != nil {
 		if nutstore != nil {
 			_ = nutstore.Close()
@@ -738,6 +771,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		if spec.CryptEnabled {
 			rb.caps.PreferredHash = HashNone
 		}
+	}
+	if cloud139HTTPPaced {
+		rb.httpPaced = true
 	}
 	rb.SetPacer(pacer)
 	if spec.Driver == DriverHuaweiDrive {
@@ -1025,6 +1061,7 @@ func (f *Factory) openDirectCloud139(
 		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
 	}
 	var onAuthUpdate func(string, time.Time)
+	var onAuthUpdateErr func(string, time.Time) error
 	if f.onConfigPersist != nil {
 		update := NewCredentialUpdater(spec, f.onConfigPersist)
 		onAuthUpdate = func(newAuth string, exp time.Time) {
@@ -1034,8 +1071,22 @@ func (f *Factory) openDirectCloud139(
 			}
 			if !exp.IsZero() {
 				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				values["token_expires_at"] = ""
 			}
 			_ = update(values)
+		}
+		onAuthUpdateErr = func(newAuth string, exp time.Time) error {
+			values := map[string]string{}
+			if newAuth != "" {
+				values["authorization"] = newAuth
+			}
+			if !exp.IsZero() {
+				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				values["token_expires_at"] = ""
+			}
+			return update(values)
 		}
 	}
 	auth := strings.TrimSpace(spec.Config["authorization"])
@@ -1043,23 +1094,25 @@ func (f *Factory) openDirectCloud139(
 		auth = strings.TrimSpace(spec.Config["access_token"])
 	}
 	backend, err := opener(ctx, Cloud139Options{
-		Authorization:         auth,
-		RootFolderID:          strings.TrimSpace(spec.Config["root_folder_id"]),
-		ClientType:            strings.TrimSpace(spec.Config["client_type"]),
-		RemoveWay:             strings.TrimSpace(spec.Config["remove_way"]),
-		CustomUploadPartSize:  parsePositiveInt64(spec.Config["custom_upload_part_size"]),
-		UploadConcurrency:     parsePositiveInt(spec.Config["upload_concurrency"]),
-		UserAgent:             strings.TrimSpace(spec.Config["user_agent"]),
-		HTTPClient:            httpClient,
-		ProxyURL:              effectiveProxy,
-		InsecureSkipVerify:    insecureSkipVerify,
-		RateLimitQPS:          qps,
-		Pacer:                 pacer,
-		OnAuthorizationUpdate: onAuthUpdate,
-		RouteBaseURL:          strings.TrimSpace(spec.Config["route_base_url"]),
-		PersonalBaseURL:       strings.TrimSpace(spec.Config["personal_base_url"]),
-		RefreshURL:            strings.TrimSpace(spec.Config["refresh_url"]),
-		WebOrigin:             strings.TrimSpace(spec.Config["web_origin"]),
+		Authorization:              auth,
+		TokenExpiresAt:             parseRFC3339Time(spec.Config["token_expires_at"]),
+		RootFolderID:               strings.TrimSpace(spec.Config["root_folder_id"]),
+		ClientType:                 strings.TrimSpace(spec.Config["client_type"]),
+		RemoveWay:                  strings.TrimSpace(spec.Config["remove_way"]),
+		CustomUploadPartSize:       parsePositiveInt64(spec.Config["custom_upload_part_size"]),
+		UploadConcurrency:          parsePositiveInt(spec.Config["upload_concurrency"]),
+		UserAgent:                  strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:                 httpClient,
+		ProxyURL:                   effectiveProxy,
+		InsecureSkipVerify:         insecureSkipVerify,
+		RateLimitQPS:               qps,
+		Pacer:                      pacer,
+		OnAuthorizationUpdate:      onAuthUpdate,
+		OnAuthorizationUpdateError: onAuthUpdateErr,
+		RouteBaseURL:               strings.TrimSpace(spec.Config["route_base_url"]),
+		PersonalBaseURL:            strings.TrimSpace(spec.Config["personal_base_url"]),
+		RefreshURL:                 strings.TrimSpace(spec.Config["refresh_url"]),
+		WebOrigin:                  strings.TrimSpace(spec.Config["web_origin"]),
 	})
 	if err != nil {
 		return nil, err
