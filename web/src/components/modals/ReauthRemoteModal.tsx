@@ -217,7 +217,11 @@ export default function ReauthRemoteModal({
       title={
         remote ? (
           <Space spacing={8} wrap>
-            <ProviderIcon driver={remote.driver} size="xs" />
+            <ProviderIcon
+              driver={remote.driver}
+              vendor={remote.config?.vendor}
+              size="xs"
+            />
             <span>编辑连接与凭据 — {remote.name}</span>
             <Tag size="small" color="grey" type="light">
               {DRIVER_META[remote.driver].label}

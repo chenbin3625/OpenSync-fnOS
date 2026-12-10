@@ -233,7 +233,11 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
       title={
         remote ? (
           <Space spacing={8} wrap>
-            <ProviderIcon driver={remote.driver} size="xs" />
+            <ProviderIcon
+              driver={remote.driver}
+              vendor={remote.config?.vendor}
+              size="xs"
+            />
             <span>rclone crypt 独立解密指南 — {remote.name}</span>
           </Space>
         ) : (

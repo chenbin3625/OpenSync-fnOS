@@ -271,7 +271,14 @@ export default function ConnectionSettingsTab({
           >
             <Card.Meta
               style={{ minWidth: 0, flex: '1 1 220px' }}
-              avatar={<ProviderIcon driver={remote.driver} size="md" framed />}
+              avatar={
+                <ProviderIcon
+                  driver={remote.driver}
+                  vendor={remote.config?.vendor}
+                  size="md"
+                  framed
+                />
+              }
               title={
                 <Space spacing={8} wrap>
                   <Text strong>{driverMeta?.label ?? remote.driver}</Text>

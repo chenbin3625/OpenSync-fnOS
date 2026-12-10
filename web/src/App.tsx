@@ -869,7 +869,14 @@ export default function App() {
                   }
                   if (inDrawer) setMobileDrawerOpen(false);
                 }}
-                header={<ProviderIcon driver={remote.driver} size="sm" framed />}
+                header={
+                  <ProviderIcon
+                    driver={remote.driver}
+                    vendor={remote.config?.vendor}
+                    size="sm"
+                    framed
+                  />
+                }
                 main={
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div
@@ -1242,7 +1249,12 @@ export default function App() {
                         <IconMenu size="small" />
                         {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
                       </span>
-                      <ProviderIcon driver={selectedRemote.driver} size="xs" framed />
+                      <ProviderIcon
+                        driver={selectedRemote.driver}
+                        vendor={selectedRemote.config?.vendor}
+                        size="xs"
+                        framed
+                      />
                       <span className="cs-mobile-conn-meta">
                         <span className="cs-mobile-conn-name">{selectedRemote.name}</span>
                         <span className="cs-mobile-conn-sub">

@@ -4925,7 +4925,12 @@ export default function CreateConnectionWizard({
                 }}
               >
                 <Space spacing={10}>
-                  <ProviderIcon driver={driver} size="md" framed />
+                  <ProviderIcon
+                    driver={driver}
+                    vendor={driver === 'webdav' ? authState.wdVendor : undefined}
+                    size="md"
+                    framed
+                  />
                   <div>
                     <Text strong className="cs-section-title" style={{ display: 'block' }}>
                       连接至 {DRIVER_META[driver].label}
@@ -5270,7 +5275,11 @@ export default function CreateConnectionWizard({
                       key: '云提供商',
                       value: (
                         <Space spacing={6}>
-                          <ProviderIcon driver={driver} size="xs" />
+                          <ProviderIcon
+                            driver={driver}
+                            vendor={driver === 'webdav' ? authState.wdVendor : undefined}
+                            size="xs"
+                          />
                           <span>
                             {DRIVER_META[driver].label}
                             {verifiedSummary ? `（${verifiedSummary}）` : ''}

@@ -1,23 +1,27 @@
 /// <reference types="vite/client" />
 import type { CSSProperties } from 'react';
 import { Avatar } from '@douyinfe/semi-ui';
-import { IconCloud } from '@douyinfe/semi-icons';
 import { DRIVER_META, type DriverKey } from '../lib/format';
 
 import aliyundriveIcon from '../assets/providers/aliyundrive.png';
 import baidupanIcon from '../assets/providers/baidupan.png';
 import cloud139Icon from '../assets/providers/cloud139.png';
 import cloud189Icon from '../assets/providers/cloud189.png';
+import ctfileIcon from '../assets/providers/ctfile.png';
 import gdriveIcon from '../assets/providers/gdrive.svg';
+import huaweidriveIcon from '../assets/providers/huaweidrive.png';
+import nutstoreIcon from '../assets/providers/nutstore.png';
 import onedriveIcon from '../assets/providers/onedrive.svg';
 import pan115Icon from '../assets/providers/pan115.svg';
 import pan123Icon from '../assets/providers/pan123.png';
 import quarkIcon from '../assets/providers/quark.png';
 import s3Icon from '../assets/providers/s3.svg';
 import ucIcon from '../assets/providers/uc.png';
+import wopanIcon from '../assets/providers/wopan.png';
 
 export interface ProviderIconProps {
   driver: DriverKey;
+  vendor?: string;
   size?: 'xs' | 'sm' | 'md' | 'lg'; // 22px | 28px | 34px | 40px container
   framed?: boolean; // default true: restrained Semi Design neutral square frame
 }
@@ -44,6 +48,9 @@ const BRAND_ICON_SRC: Partial<Record<DriverKey, string>> = {
   aliyundrive: aliyundriveIcon,
   baidupan: baidupanIcon,
   s3: s3Icon,
+  wopan: wopanIcon,
+  ctfile: ctfileIcon,
+  huaweidrive: huaweidriveIcon,
 };
 
 function ProtocolGlyph({
@@ -117,13 +124,17 @@ function ProtocolGlyph({
 
 export default function ProviderIcon({
   driver,
+  vendor,
   size = 'md',
   framed = true,
 }: ProviderIconProps): JSX.Element {
   const spec = SIZE_SPECS[size];
   const iconPx = framed ? spec.framedIcon : spec.unframedIcon;
   const label = DRIVER_META[driver]?.label ?? driver;
-  const brandSrc = BRAND_ICON_SRC[driver];
+  const brandSrc =
+    driver === 'webdav' && vendor?.trim().toLowerCase() === 'nutstore'
+      ? nutstoreIcon
+      : BRAND_ICON_SRC[driver];
 
   const avatarStyle: CSSProperties = framed
     ? {
@@ -167,8 +178,6 @@ export default function ProviderIcon({
             flexShrink: 0,
           }}
         />
-      ) : driver === 'wopan' ? (
-        <IconCloud style={{ fontSize: iconPx }} aria-hidden />
       ) : (
         <ProtocolGlyph
           driver={driver === 'sftp' || driver === 'smb' ? driver : 'webdav'}

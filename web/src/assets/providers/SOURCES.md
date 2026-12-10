@@ -35,6 +35,18 @@ App Store 位图仅做等比缩放至 256x256，未改动图形内容；SVG 保�
 - S3 `s3.svg`：AWS Architecture Icons 的 Amazon S3 图标（thesvg 镜像）\
   https://raw.githubusercontent.com/glincker/thesvg/main/public/icons/aws-amazon-simple-storage-service/default.svg\
   原始图标集：https://aws.amazon.com/architecture/icons/
+- 联通云盘 `wopan.png`：App Store「联通云盘」512px 官方图标\
+  https://apps.apple.com/cn/app/id1594994394\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/e2/7e/02/e27e02f4-86a5-241a-4de9-f0f664b0ac0e/AppIcon-0-0-1x_U007epad-0-0-0-1-0-0-85-220.png/512x512bb.jpg
+- 城通网盘 `ctfile.png`：App Store「城通网盘」512px 官方图标\
+  https://apps.apple.com/cn/app/id1383153118\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/77/f8/f3/77f8f386-b91c-5444-7f60-902380602176/AppIcon-0-0-1x_U007epad-0-1-85-220.png/512x512bb.jpg
+- 华为云空间 `huaweidrive.png`：华为官网「华为云空间」云盘云朵图标\
+  https://consumer.huawei.com/cn/mobileservices/mobilecloud/\
+  https://consumer.huawei.com/content/dam/huawei-cbg-site/cn/mkt/mobileservices/mobilecloud/imgs/section-kv/huawei-mobilecloud-kv-cloud-icon.svg
+- 坚果云 `nutstore.png`：App Store「坚果云」512px 官方图标\
+  https://apps.apple.com/cn/app/id444442371\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/a3/bf/39/a3bf392e-dd82-f88a-ce01-8c90298bf096/AppIconLiquid-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg
 
 > App Store 的 CDN 图片地址可能随应用版本更新而变化，长期以对应的 App Store 页面为准。
 > 素材获取日期：2026-12-10。
