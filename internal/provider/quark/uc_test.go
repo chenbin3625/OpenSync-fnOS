@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,5 +113,38 @@ func TestUCListPreservesRetryAfterAndRecordsOneLimit(t *testing.T) {
 				t.Errorf("pacer QPS=%v, limits=%d, want 4 and 1", pacer.CurrentQPS(), pacer.ConsecutiveRateLimits())
 			}
 		})
+	}
+}
+
+func TestUCRateLimitReturnsLongRetryAfterWithoutBlocking(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "60")
+		_, _ = io.WriteString(w, `{"status":200,"code":31023,"message":"请求过于频繁"}`)
+	}))
+	defer srv.Close()
+
+	pacer := provider.NewAdaptivePacer(8, 4)
+	client, err := NewClient(Config{
+		Provider: ProviderUC, BaseURL: srv.URL, Cookie: "__puus=test", Pacer: pacer,
+		Backoff: &BackoffConfig{Initial: time.Second, Max: time.Minute, MaxRetries: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	start := time.Now()
+	_, err = client.List(t.Context(), "")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("UC rate limit blocked for %v instead of returning the hint", elapsed)
+	}
+	var limited *provider.RateLimitError
+	if !errors.As(err, &limited) || limited.RetryAfter < 60*time.Second {
+		t.Fatalf("UC listing = %v, want the 60-second Retry-After", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("UC sent %d requests, want 1", got)
 	}
 }
