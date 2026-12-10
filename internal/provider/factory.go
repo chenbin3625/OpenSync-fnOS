@@ -54,6 +54,7 @@ type Factory struct {
 	aliyundriveOpener AliyunDriveOpener
 	baidupanOpener    BaiduPanOpener
 	wpsOpener         WPSOpener
+	xunleiOpener      XunleiOpener
 	s3Opener          S3Opener
 	huaweiEndpoints   huaweiDriveEndpoints
 	huaweiMu          sync.Mutex
@@ -159,6 +160,8 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverWPS:
 		keys = []string{"cookie"}
+	case DriverXunlei:
+		keys = []string{"access_token", "refresh_token", "token_expires_at", "device_id", "captcha_token", "captcha_token_expires_at", "user_id"}
 	case DriverOneDrive:
 		keys = []string{"token", "drive_id", "drive_type"}
 	case DriverGDrive, DriverHuaweiDrive:
@@ -246,6 +249,12 @@ func (f *Factory) SetAliyunDriveOpener(opener AliyunDriveOpener) {
 // SetBaiduPanOpener overrides the Baidu Netdisk backend opener for this Factory instance.
 func (f *Factory) SetBaiduPanOpener(opener BaiduPanOpener) {
 	f.baidupanOpener = opener
+}
+
+// SetXunleiOpener overrides the Xunlei Pan backend opener for this Factory instance.
+// When unset, Factory falls back to the globally registered RegisterXunleiOpener.
+func (f *Factory) SetXunleiOpener(opener XunleiOpener) {
+	f.xunleiOpener = opener
 }
 
 // SetS3Opener overrides the pure-Go S3 backend opener for this Factory instance.
@@ -352,6 +361,12 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	// Direct WPS cloud drive (no crypt).
 	if spec.Driver == DriverWPS && !spec.CryptEnabled {
 		return f.openDirectWPS(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+	if spec.Driver == DriverXunlei {
+		if spec.CryptEnabled {
+			return nil, errors.New("迅雷云盘暂不支持 rclone crypt 加密包装")
+		}
+		return f.openDirectXunlei(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
 		backend, err := openCtFile(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
@@ -1139,6 +1154,97 @@ func (f *Factory) openDirectS3(
 		InsecureSkipVerify:   insecureSkipVerify,
 		RateLimitQPS:         qps,
 		Pacer:                pacer,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
+func (f *Factory) openDirectXunlei(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.xunleiOpener
+	if opener == nil {
+		opener = GetXunleiOpener()
+	}
+	if opener == nil {
+		return nil, errors.New("xunlei backend opener is not registered: call provider.RegisterXunleiOpener first")
+	}
+
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure xunlei http client: %w", err)
+	}
+
+	var tokenExpiresAt time.Time
+	if rawExp := strings.TrimSpace(spec.Config["token_expires_at"]); rawExp != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, rawExp); parseErr == nil {
+			tokenExpiresAt = parsed.UTC()
+		} else if parsed, parseErr := time.Parse(time.RFC3339, rawExp); parseErr == nil {
+			tokenExpiresAt = parsed.UTC()
+		}
+	}
+
+	qps := resolveEffectiveQPS(spec)
+	uploadConcurrency := parsePositiveInt(spec.Config["upload_concurrency"])
+
+	var uploadChunkSize int64
+	if rawChunk := parsePositiveInt(spec.Config["upload_chunk_size_mb"]); rawChunk > 0 {
+		uploadChunkSize = int64(rawChunk) << 20
+	}
+
+	var onCredentialUpdate func(map[string]string) error
+	if f.onConfigPersist != nil {
+		onCredentialUpdate = NewCredentialUpdater(spec, f.onConfigPersist)
+	}
+
+	var algorithms []string
+	if raw := strings.TrimSpace(spec.Config["captcha_algorithms"]); raw != "" {
+		for _, item := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				algorithms = append(algorithms, trimmed)
+			}
+		}
+	}
+
+	backend, err := opener(ctx, XunleiOptions{
+		AccessToken:           strings.TrimSpace(spec.Config["access_token"]),
+		RefreshToken:          strings.TrimSpace(spec.Config["refresh_token"]),
+		TokenExpiresAt:        tokenExpiresAt,
+		ClientID:              strings.TrimSpace(spec.Config["client_id"]),
+		ClientSecret:          spec.Config["client_secret"],
+		ClientVersion:         strings.TrimSpace(spec.Config["client_version"]),
+		PackageName:           strings.TrimSpace(spec.Config["package_name"]),
+		DeviceID:              strings.TrimSpace(spec.Config["device_id"]),
+		UserID:                strings.TrimSpace(spec.Config["user_id"]),
+		UserAgent:             strings.TrimSpace(spec.Config["user_agent"]),
+		DownloadUserAgent:     strings.TrimSpace(spec.Config["download_user_agent"]),
+		APIBaseURL:            strings.TrimSpace(spec.Config["api_base_url"]),
+		AuthBaseURL:           strings.TrimSpace(spec.Config["auth_base_url"]),
+		RootFolderID:          strings.TrimSpace(spec.Config["root_folder_id"]),
+		Space:                 strings.TrimSpace(spec.Config["space"]),
+		CaptchaToken:          strings.TrimSpace(spec.Config["captcha_token"]),
+		CaptchaAlgorithms:     algorithms,
+		CaptchaSign:           strings.TrimSpace(spec.Config["captcha_sign"]),
+		CaptchaTimestamp:      strings.TrimSpace(spec.Config["captcha_timestamp"]),
+		HTTPClient:            httpClient,
+		ProxyURL:              effectiveProxy,
+		InsecureSkipVerify:    insecureSkipVerify,
+		RateLimitQPS:          qps,
+		Pacer:                 pacer,
+		UploadConcurrency:     uploadConcurrency,
+		UploadChunkSize:       uploadChunkSize,
+		OnCredentialUpdate:    onCredentialUpdate,
+		SkipCredentialRefresh: spec.SkipCredentialRefresh,
 	})
 	if err != nil {
 		return nil, err

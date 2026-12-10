@@ -143,6 +143,24 @@ func TestRemoteGetUpdateConfigAndStatus(t *testing.T) {
 	if afterRefresh.Config["cookie"] != "__puus=v3-refreshed" || afterRefresh.CryptConfig["password"] != "rotated-pass" {
 		t.Fatalf("unexpected remote after UpdateRemoteConfig: %+v", afterRefresh)
 	}
+	authChanges := map[string]string{
+		"device_id":                "0123456789abcdef0123456789abcdef",
+		"captcha_token":            "captcha-refreshed",
+		"captcha_token_expires_at": "2026-12-10T12:00:00Z",
+		"user_id":                  "xunlei-user-1",
+	}
+	if err := st.UpdateRemoteConfig(ctx, cipher, "rem-1", afterRefresh.Revision, afterRefresh.Config, authChanges); err != nil {
+		t.Fatalf("UpdateRemoteConfig xunlei fields: %v", err)
+	}
+	afterAuth, err := st.GetRemote(ctx, cipher, "rem-1")
+	if err != nil {
+		t.Fatalf("GetRemote after xunlei credential refresh: %v", err)
+	}
+	for key, want := range authChanges {
+		if got := afterAuth.Config[key]; got != want {
+			t.Fatalf("xunlei credential %q = %q, want %q", key, got, want)
+		}
+	}
 	if err := st.UpdateRemoteConfig(ctx, cipher, "rem-1", afterUpdate.Revision, afterUpdate.Config, refreshedCfg); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a competing refresh based on old values was accepted: %v", err)
 	}

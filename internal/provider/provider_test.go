@@ -110,6 +110,12 @@ func TestDefaultCapabilities(t *testing.T) {
 		t.Fatalf("unexpected baidupan capabilities: %+v", baidu)
 	}
 
+	xunlei := DefaultCapabilities(DriverXunlei)
+	if !xunlei.HasFileID || !xunlei.SupportsServerMove || xunlei.SupportsDelta || xunlei.SupportsSetModTime ||
+		xunlei.PreferredHash != HashNone || xunlei.DefaultQPS != 3.0 || xunlei.DefaultConcurrency != 3 {
+		t.Fatalf("unexpected xunlei capabilities: %+v", xunlei)
+	}
+
 	sftpCaps := DefaultCapabilities(DriverSFTP)
 	if sftpCaps.HasFileID || !sftpCaps.SupportsServerMove || sftpCaps.SupportsDelta || !sftpCaps.SupportsSetModTime || sftpCaps.PreferredHash != HashNone || sftpCaps.CaseInsensitive || sftpCaps.DefaultConcurrency != 3 {
 		t.Fatalf("unexpected sftp capabilities: %+v", sftpCaps)
@@ -140,6 +146,7 @@ func TestParseDriverType(t *testing.T) {
 		{" PAN115 ", DriverPan115},
 		{" AliyunDrive ", DriverAliyunDrive},
 		{" BaiduPan ", DriverBaiduPan},
+		{" XUNLEI ", DriverXunlei},
 		{"OneDrive", DriverOneDrive},
 		{"gdrive", DriverGDrive},
 		{"  SFTP ", DriverSFTP},
@@ -315,20 +322,20 @@ func TestBuildRcloneSectionValuesSFTPSMBAndS3(t *testing.T) {
 			Driver:       DriverS3,
 			RateLimitQPS: 12.5,
 			Config: map[string]string{
-				"provider":              "Minio",
-				"endpoint":              "http://127.0.0.1:9000",
-				"region":                "us-east-1",
-				"bucket":                "my-bucket",
-				"access_key_id":         "AK1",
-				"secret_access_key":     "SK1",
-				"session_token":         "ST1",
-				"force_path_style":      "true",
-				"acl":                   "private",
-				"storage_class":         "STANDARD",
+				"provider":               "Minio",
+				"endpoint":               "http://127.0.0.1:9000",
+				"region":                 "us-east-1",
+				"bucket":                 "my-bucket",
+				"access_key_id":          "AK1",
+				"secret_access_key":      "SK1",
+				"session_token":          "ST1",
+				"force_path_style":       "true",
+				"acl":                    "private",
+				"storage_class":          "STANDARD",
 				"server_side_encryption": "AES256",
-				"chunk_size":            "8MiB",
-				"upload_concurrency":    "4",
-				"directory_markers":     "true",
+				"chunk_size":             "8MiB",
+				"upload_concurrency":     "4",
+				"directory_markers":      "true",
 			},
 		}, "http://127.0.0.1:7890", true)
 		if err != nil {

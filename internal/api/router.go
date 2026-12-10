@@ -26,6 +26,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/webui"
 )
@@ -58,9 +59,9 @@ type Server struct {
 	wpsVerifyOptionsHook         func(*provider.WPSOptions)
 	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook          func(*s3.Options)
-	updateAPIBaseURL        string
-	updateVersionOverride   string
-	updateArchOverride      string
+	updateAPIBaseURL             string
+	updateVersionOverride        string
+	updateArchOverride           string
 }
 
 // NewServer constructs an HTTP API server.
@@ -156,6 +157,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/aliyundrive/verify", s.handleAliyunDriveVerify)
 	protected.HandleFunc("POST /api/v1/remotes/baidupan/verify", s.handleBaiduPanVerify)
 	protected.HandleFunc("POST /api/v1/remotes/wps/verify", s.handleWPSVerify)
+	protected.HandleFunc("POST /api/v1/remotes/xunlei/verify", s.handleXunleiVerify)
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
 
@@ -203,23 +205,23 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusOK, map[string]any{
-		"version":           config.Version,
-		"github_repo":       config.GitHubRepo,
-		"commit":            config.Commit,
-		"build_time":        config.BuildTime,
-		"go_version":       runtime.Version(),
-		"os":                runtime.GOOS,
-		"arch":              runtime.GOARCH,
-		"dev_mode":          s.devMode,
-		"uptime_sec":        int64(time.Since(s.startedAt).Seconds()),
-		"ws_clients":       s.wsHub.ClientCount(),
-		"gateway":          ExtractGatewayIdentity(r),
-		"fnos":              s.fnosMgr.Snapshot(),
-		"db":                dbStats,
+		"version":     config.Version,
+		"github_repo": config.GitHubRepo,
+		"commit":      config.Commit,
+		"build_time":  config.BuildTime,
+		"go_version":  runtime.Version(),
+		"os":          runtime.GOOS,
+		"arch":        runtime.GOARCH,
+		"dev_mode":    s.devMode,
+		"uptime_sec":  int64(time.Since(s.startedAt).Seconds()),
+		"ws_clients":  s.wsHub.ClientCount(),
+		"gateway":     ExtractGatewayIdentity(r),
+		"fnos":        s.fnosMgr.Snapshot(),
+		"db":          dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "wps", "onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "wps", "xunlei", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -431,6 +433,8 @@ func remoteTargetSummary(rem store.Remote) string {
 			return "WPS 365 企业云盘 (Cookie)"
 		}
 		return "WPS 云盘 (Cookie)"
+	case string(provider.DriverXunlei):
+		return "迅雷云盘"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -675,6 +679,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitQPS <= 0 {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverWPS).DefaultQPS
+		}
+	case string(provider.DriverXunlei):
+		if err := xunlei.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_XUNLEI_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverXunlei).DefaultQPS
 		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {

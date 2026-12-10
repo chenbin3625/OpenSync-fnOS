@@ -23,6 +23,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
@@ -361,7 +362,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
 					k == "refresh_token" || k == "bearer_token" ||
 					k == "secret_access_key" || k == "session_token" || k == "session" ||
-					k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
+					k == "key_pem" || k == "key_file_pass" || k == "captcha_token") && strings.TrimSpace(v) == "" {
 					continue
 				}
 				if existing.Config[k] != v {
@@ -388,6 +389,15 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("token_expires_at")
 			}
 		}
+		if existing.Driver == string(provider.DriverXunlei) {
+			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
+			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
+				clearCredential("access_token")
+			}
+			if refreshChanged && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
+				clearCredential("token_expires_at")
+			}
+		}
 		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
@@ -405,6 +415,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
 			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverXunlei) {
+			if err := xunlei.ValidateConfig(existing.Config); err != nil {
 				return err
 			}
 		}
