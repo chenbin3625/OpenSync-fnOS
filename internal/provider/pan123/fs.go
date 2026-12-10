@@ -36,7 +36,7 @@ func (c *Client) VerifyAccount(ctx context.Context) (AccountInfo, Quota, error) 
 	if err != nil {
 		return AccountInfo{}, Quota{}, mapError(err)
 	}
-	if _, err := c.ListDirByFID(ctx, c.rootFID); err != nil {
+	if _, err := c.ListDirByFID(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
 		return AccountInfo{}, Quota{}, mapError(err)
 	}
 	return info, q, nil
@@ -112,87 +112,40 @@ func (c *Client) StatEntry(ctx context.Context, relPath string) (Entry, error) {
 	}
 	fresh := provider.FreshMetadataRequired(ctx)
 	parts := strings.Split(clean, "/")
-
-	// When FreshMetadataRequired is requested on a nested path, resolve ancestor
-	// directory FIDs from cache and only bypass cache on the leaf's parent directory
-	// (falling back to a full root walk if the cached ancestor is stale).
-	resolve := func(freshAll bool) (Entry, error) {
-		curFID := c.rootFID
-		curRel := ""
-		for i, seg := range parts {
-			isLeaf := i == len(parts)-1
-			forceFreshStep := freshAll || (fresh && isLeaf)
-			if !forceFreshStep {
-				if child, found, ok := c.cache.getChild(curFID, seg); ok {
-					if !found {
-						return Entry{}, os.ErrNotExist
-					}
-					if isLeaf {
-						return child, nil
-					}
-					if !child.IsDir {
-						return Entry{}, os.ErrNotExist
-					}
-					curFID = child.FID
-					if curRel == "" {
-						curRel = seg
-					} else {
-						curRel += "/" + seg
-					}
-					continue
-				}
-			}
-
-			stepCtx := ctx
-			if !forceFreshStep && fresh {
-				// Avoid triggering FreshMetadataRequired for intermediate directory lookups
-				// while preserving ctx cancellation and deadlines.
-				stepCtx = provider.WithoutFreshMetadata(ctx)
-			}
-			var (
-				entries []Entry
-				err     error
-			)
-			if forceFreshStep {
-				entries, err = c.backend.ListDir(ctx, curFID)
-			} else {
-				entries, err = c.listDirByFIDWithPath(stepCtx, curFID, curRel)
-			}
+	curFID := c.rootFID
+	curRel := ""
+	for i, seg := range parts {
+		var child Entry
+		var found, cached bool
+		if !fresh {
+			child, found, cached = c.cache.getChild(curFID, seg)
+		}
+		if !cached {
+			entries, err := c.listDirByFIDWithPath(ctx, curFID, curRel)
 			if err != nil {
 				return Entry{}, err
 			}
-			var matched *Entry
-			for idx := range entries {
-				if entries[idx].Name == seg {
-					matched = &entries[idx]
+			for _, entry := range entries {
+				if entry.Name == seg {
+					child, found = entry, true
 					break
 				}
 			}
-			if matched == nil {
-				return Entry{}, os.ErrNotExist
-			}
-			if isLeaf {
-				return *matched, nil
-			}
-			if !matched.IsDir {
-				return Entry{}, os.ErrNotExist
-			}
-			curFID = matched.FID
-			if curRel == "" {
-				curRel = seg
-			} else {
-				curRel += "/" + seg
-			}
 		}
-		return Entry{}, os.ErrNotExist
+		if !found {
+			return Entry{}, os.ErrNotExist
+		}
+		if i == len(parts)-1 {
+			child.ParentFID = curFID
+			return child, nil
+		}
+		if !child.IsDir {
+			return Entry{}, os.ErrNotExist
+		}
+		curFID = child.FID
+		curRel = path.Join(curRel, seg)
 	}
-
-	entry, err := resolve(false)
-	if err != nil && fresh && len(parts) > 1 && errors.Is(err, os.ErrNotExist) {
-		// Cached ancestor may have moved/changed externally; verify from root once.
-		return resolve(true)
-	}
-	return entry, err
+	return Entry{}, os.ErrNotExist
 }
 
 // ListDir resolves relPath (must be a directory) and returns its children.
@@ -201,9 +154,11 @@ func (c *Client) ListDir(ctx context.Context, relPath string) ([]Entry, error) {
 	if clean == "" {
 		return c.listDirByFIDWithPath(ctx, c.rootFID, "")
 	}
-	if fid, ok := c.cache.getPathFID(clean); ok {
-		if entries, hit := c.cache.getDir(fid); hit {
-			return entries, nil
+	if !provider.FreshMetadataRequired(ctx) {
+		if fid, ok := c.cache.getPathFID(clean); ok {
+			if entries, hit := c.cache.getDir(fid); hit {
+				return entries, nil
+			}
 		}
 	}
 	st, err := c.StatEntry(ctx, clean)
@@ -339,6 +294,7 @@ func (c *Client) MoveWithOverwrite(ctx context.Context, srcRel, dstRel string, o
 		return fmt.Errorf("invalid 123 cloud move %q -> %q: %w", srcRel, dstRel, os.ErrInvalid)
 	}
 
+	ctx = provider.WithFreshMetadata(ctx)
 	srcEntry, err := c.StatEntry(ctx, srcClean)
 	if err != nil {
 		return err
@@ -361,14 +317,14 @@ func (c *Client) MoveWithOverwrite(ctx context.Context, srcRel, dstRel string, o
 		}
 	}
 
-	actualSource, err := c.moveLocation(ctx, srcEntry.ParentFID, srcEntry.Name)
+	actualSource, err := c.findChild(ctx, srcEntry.ParentFID, srcEntry.Name)
 	if err != nil {
 		return err
 	}
 	if actualSource.FID != srcEntry.FID {
 		return fmt.Errorf("123 cloud source %q changed: %w", srcClean, os.ErrNotExist)
 	}
-	previous, err := c.moveLocation(ctx, dstParentFID, dstName)
+	previous, err := c.findChild(ctx, dstParentFID, dstName)
 	if err != nil {
 		return err
 	}
@@ -437,16 +393,16 @@ func (c *Client) MoveWithOverwrite(ctx context.Context, srcRel, dstRel string, o
 		// Keep the previous version until a fresh listing confirms publication by FID.
 		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		published, err := c.moveLocation(checkCtx, dstParentFID, dstName)
+		published, err := c.findChild(checkCtx, dstParentFID, dstName)
 		if err != nil || published.FID != source.FID {
 			return fmt.Errorf("%w: could not confirm 123 cloud publication at %q; previous version retained as %q (listing error: %v)", provider.ErrRecoveryRequired, dstClean, backup.Name, err)
 		}
-		backupLocation, err := c.moveLocation(checkCtx, dstParentFID, backup.Name)
+		backupLocation, err := c.findChild(checkCtx, dstParentFID, backup.Name)
 		if err != nil || backupLocation.FID != backup.FID {
 			return fmt.Errorf("%w: cannot confirm 123 cloud backup %q (listing error: %v)", provider.ErrRecoveryRequired, backup.Name, err)
 		}
 		if err := c.backend.Delete(checkCtx, backupLocation); err != nil {
-			if remaining, probeErr := c.moveLocation(checkCtx, dstParentFID, backup.Name); probeErr != nil || remaining.FID == backup.FID {
+			if remaining, probeErr := c.findChild(checkCtx, dstParentFID, backup.Name); probeErr != nil || remaining.FID == backup.FID {
 				return fmt.Errorf("%w: 123 cloud move published at %q; backup %q cleanup unconfirmed: %w", provider.ErrRecoveryRequired, dstClean, backup.Name, errors.Join(err, probeErr))
 			}
 		}
@@ -454,7 +410,7 @@ func (c *Client) MoveWithOverwrite(ctx context.Context, srcRel, dstRel string, o
 	return nil
 }
 
-func (c *Client) moveLocation(ctx context.Context, parent int64, name string) (Entry, error) {
+func (c *Client) findChild(ctx context.Context, parent int64, name string) (Entry, error) {
 	entries, err := c.backend.ListDir(ctx, parent)
 	if err != nil {
 		return Entry{}, err
@@ -469,7 +425,7 @@ func (c *Client) moveLocation(ctx context.Context, parent int64, name string) (E
 }
 
 func (c *Client) changeMoveLocation(ctx context.Context, from, to Entry) error {
-	destination, err := c.moveLocation(ctx, to.ParentFID, to.Name)
+	destination, err := c.findChild(ctx, to.ParentFID, to.Name)
 	if err != nil {
 		return err
 	}
@@ -489,12 +445,12 @@ func (c *Client) changeMoveLocation(ctx context.Context, from, to Entry) error {
 	}
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	actual, probeErr := c.moveLocation(checkCtx, to.ParentFID, to.Name)
+	actual, probeErr := c.findChild(checkCtx, to.ParentFID, to.Name)
 	if probeErr == nil && actual.FID == from.FID {
 		return nil
 	}
 	if probeErr == nil {
-		stillAtSource, sourceErr := c.moveLocation(checkCtx, from.ParentFID, from.Name)
+		stillAtSource, sourceErr := c.findChild(checkCtx, from.ParentFID, from.Name)
 		if sourceErr == nil && stillAtSource.FID == from.FID {
 			return err
 		}
@@ -510,7 +466,7 @@ func (c *Client) DeleteIfExists(ctx context.Context, relPath string) error {
 	if clean == "" {
 		return os.ErrPermission
 	}
-	entry, err := c.StatEntry(ctx, clean)
+	entry, err := c.StatEntry(provider.WithFreshMetadata(ctx), clean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -554,6 +510,9 @@ func (c *Client) DownloadStream(ctx context.Context, relPath, rangeHeader, ifRan
 		forceRefresh := attempt > 0
 		dlURL, dlHeaders, err := c.resolveDownloadURL(ctx, entry, forceRefresh)
 		if err != nil {
+			if errors.Is(err, provider.ErrRateLimited) {
+				return nil, nil, http.StatusTooManyRequests, err
+			}
 			return nil, nil, 0, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
@@ -573,9 +532,16 @@ func (c *Client) DownloadStream(ctx context.Context, relPath, rangeHeader, ifRan
 			req.Header.Set("If-Range", ifRange)
 		}
 
+		if err := c.limiter.Wait(ctx, downloadEndpoint); err != nil {
+			return nil, nil, 0, err
+		}
 		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			return nil, nil, 0, err
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_ = resp.Body.Close()
+			return nil, nil, resp.StatusCode, handleRateLimit(ctx, c.pacer, 0, false, parseRetryAfter(resp.Header.Get("Retry-After")), "123云盘 CDN 下载触发限流")
 		}
 		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusGone) && attempt == 0 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -586,11 +552,9 @@ func (c *Client) DownloadStream(ctx context.Context, relPath, rangeHeader, ifRan
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusTooManyRequests {
-				return nil, nil, resp.StatusCode, ErrRateLimited
-			}
 			return nil, nil, resp.StatusCode, fmt.Errorf("123云盘下载返回 HTTP %d: %s", resp.StatusCode, scrubSecrets(strings.TrimSpace(string(snippet))))
 		}
+		c.pacer.OnSuccess()
 
 		outHeaders := make(http.Header)
 		for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
@@ -705,23 +669,25 @@ func (c *Client) UploadFile(ctx context.Context, relPath string, opt UploadFileO
 		return nil, err
 	}
 
+	ctx = provider.WithFreshMetadata(ctx)
 	parentFID, err := c.MkdirAll(ctx, parentRel)
 	if err != nil {
 		return nil, err
 	}
 
+	st, err := c.findChild(ctx, parentFID, fileName)
+	if err != nil {
+		return nil, err
+	}
 	var existing *Entry
-	if st, statErr := c.StatEntry(ctx, clean); statErr == nil {
+	if st.FID != 0 {
 		if st.IsDir {
 			return nil, fmt.Errorf("%w: 目标路径 %q 已存在同名目录", os.ErrExist, clean)
 		}
 		if !opt.Overwrite {
 			return nil, os.ErrExist
 		}
-		copied := st
-		existing = &copied
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, statErr
+		existing = &st
 	}
 
 	if opt.Concurrency <= 0 {

@@ -867,6 +867,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     cfg.auth_flow === 'device_code' || cfg.auth_flow === 'rclone_token'
       ? cfg.auth_flow
       : 'auth_code';
+  const pan123Protocol = cfg.protocol?.trim().toLowerCase();
 
   return {
     ...base,
@@ -884,12 +885,12 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     ucCookie: '',
     ucRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
 
-    p123Protocol: cfg.protocol === 'web' ? 'web' : 'open_api',
+    p123Protocol: pan123Protocol === 'web' || pan123Protocol === 'personal' ? 'web' : 'open_api',
     p123ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
     p123ClientSecret: '',
     p123HasClientSecret: Boolean(cfg.client_secret),
     p123AccessToken: '',
-    p123TokenExpiresAt: cfg.token_expires_at || '',
+    p123TokenExpiresAt: pan123Protocol === 'web' || pan123Protocol === 'personal' ? '' : (cfg.token_expires_at || ''),
     p123WebUser: isMaskedPlaceholder(cfg.web_user) ? '' : (cfg.web_user ?? ''),
     p123WebPassword: '',
     p123HasWebPassword: Boolean(cfg.web_password),
@@ -1995,8 +1996,10 @@ export function DriverAuthPanel({
       setP123VerifyResult(res);
       if (res.valid) {
         const patch: Partial<DriverAuthState> = {};
-        if (res.access_token?.trim()) patch.p123AccessToken = res.access_token.trim();
-        if (res.token_expires_at?.trim()) patch.p123TokenExpiresAt = res.token_expires_at.trim();
+        if (res.access_token?.trim()) {
+          patch.p123AccessToken = res.access_token.trim();
+          patch.p123TokenExpiresAt = res.token_expires_at?.trim() || '';
+        }
         if (Object.keys(patch).length > 0) onChange(patch);
         const label = res.nickname || (res.uid ? `UID ${res.uid}` : '123 云盘账号');
         onVerifiedSummary?.(label);
@@ -2008,7 +2011,9 @@ export function DriverAuthPanel({
         notify.error('123 云盘凭证校验未通过，请检查填写内容');
       }
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '校验 123 云盘凭证失败');
+      if (requestGeneration === requestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '校验 123 云盘凭证失败');
+      }
     } finally {
       if (requestGeneration === requestGenerationRef.current) setP123Verifying(false);
     }
@@ -2975,6 +2980,8 @@ export function DriverAuthPanel({
 
   if (driver === 'pan123') {
     const clearVerify = () => {
+      requestGenerationRef.current += 1;
+      setP123Verifying(false);
       if (p123VerifyResult) setP123VerifyResult(null);
     };
     return (
@@ -3004,7 +3011,9 @@ export function DriverAuthPanel({
             type="button"
             value={state.p123Protocol}
             onChange={(e) => {
-              onChange({ p123Protocol: e.target.value as 'open_api' | 'web' });
+              const protocol = e.target.value as 'open_api' | 'web';
+              if (protocol === state.p123Protocol) return;
+              onChange({ p123Protocol: protocol, p123AccessToken: '', p123TokenExpiresAt: '' });
               clearVerify();
             }}
           >

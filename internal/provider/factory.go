@@ -195,6 +195,21 @@ func (f *Factory) getOrCreatePacer(spec RemoteSpec) *AdaptivePacer {
 	return p
 }
 
+// ResetPacer drops a remote's cached pacer so a protocol or endpoint switch
+// does not inherit an unrelated cooldown.
+func (f *Factory) ResetPacer(id string) {
+	if f == nil {
+		return
+	}
+	rid := strings.TrimSpace(id)
+	if rid == "" {
+		return
+	}
+	f.pacerMu.Lock()
+	delete(f.pacers, rid)
+	f.pacerMu.Unlock()
+}
+
 // NewCredentialUpdater keeps refresh writes ordered and advances the expected config only after saving it.
 func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(map[string]string) error {
 	var keys []string
@@ -547,6 +562,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.quarkPacer = pacer
 	case DriverPan123:
 		openers.pan123 = f.pan123Opener
+		openers.pan123Pacer = pacer
 	case DriverCloud189:
 		openers.cloud189 = f.cloud189Opener
 	case DriverCloud139:
@@ -699,6 +715,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	opened = true
+	backendQPS := spec.RateLimitQPS
+	if spec.Driver == DriverPan123 {
+		backendQPS = effectiveQPS
+	}
 	rb := NewRcloneBackend(
 		spec.Driver,
 		rfs,
@@ -706,7 +726,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
-		effectiveQPS,
+		backendQPS,
 		deltaClient,
 		cleanup,
 	)
@@ -824,7 +844,7 @@ func (f *Factory) openDirectPan123(
 		return nil, errors.New("pan123 backend opener is not registered: call provider.RegisterPan123Opener first")
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("configure pan123 http client: %w", err)
 	}
@@ -852,15 +872,6 @@ func (f *Factory) openDirectPan123(
 		}
 	}
 
-	qps := spec.RateLimitQPS
-	if qps <= 0 {
-		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
-			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
-				qps = parsed
-			}
-		}
-	}
-
 	username := strings.TrimSpace(spec.Config["web_user"])
 	if username == "" {
 		username = strings.TrimSpace(spec.Config["web_username"])
@@ -877,7 +888,7 @@ func (f *Factory) openDirectPan123(
 	if f.onConfigPersist != nil {
 		update := NewCredentialUpdater(spec, f.onConfigPersist)
 		onTokenUpdate = func(accessToken string, expiresAt time.Time) {
-			values := map[string]string{"access_token": accessToken}
+			values := map[string]string{"access_token": accessToken, "token_expires_at": ""}
 			if !expiresAt.IsZero() {
 				values["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 			}
@@ -902,7 +913,7 @@ func (f *Factory) openDirectPan123(
 		HTTPClient:         httpClient,
 		ProxyURL:           effectiveProxy,
 		InsecureSkipVerify: insecureSkipVerify,
-		RateLimitQPS:       qps,
+		RateLimitQPS:       resolveEffectiveQPS(spec),
 		Pacer:              pacer,
 		UploadConcurrency:  uploadConc,
 		OnTokenUpdate:      onTokenUpdate,

@@ -293,6 +293,9 @@ func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 			qps = parsed
 		}
 	}
+	if openers.pan123Pacer != nil {
+		qps = openers.pan123Pacer.BaseQPS()
+	}
 
 	var uploadConc int
 	if strings.TrimSpace(concStr) != "" {
@@ -324,7 +327,7 @@ func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       qps,
-		Pacer:              openers.pacer,
+		Pacer:              openers.pan123Pacer,
 		UploadConcurrency:  uploadConc,
 		OpenAPIBaseURL:     strings.TrimSpace(openAPIBaseURL),
 		WebLoginURL:        strings.TrimSpace(webLoginURL),
@@ -335,6 +338,8 @@ func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 			m.Set("access_token", tok)
 			if !exp.IsZero() {
 				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
+			} else {
+				m.Set("token_expires_at", "")
 			}
 		},
 	}
@@ -467,11 +472,6 @@ func (f *pan123Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 		return nil, errors.New("pan123 put requires non-empty remote path")
 	}
 	target := f.fullPath(rel)
-	if parent, _ := splitRemoteParentBase(target); parent != "" {
-		if _, err := f.backend.Mkdir(ctx, parent); err != nil {
-			return nil, err
-		}
-	}
 	entry, err := f.backend.Put(ctx, target, in, src.Size(), src.ModTime(ctx))
 	if err != nil {
 		return nil, err
@@ -497,17 +497,25 @@ func (f *pan123Fs) Rmdir(ctx context.Context, dir string) error {
 	if target == "" {
 		return nil
 	}
-	entries, err := f.backend.List(ctx, target)
+	ctx = WithFreshMetadata(ctx)
+	entry, err := f.backend.Stat(ctx, target)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
 		return err
 	}
+	if !entry.IsDir {
+		return fs.ErrorDirNotFound
+	}
+	entries, err := f.backend.List(ctx, target)
+	if err != nil {
+		return err
+	}
 	if len(entries) > 0 {
 		return fs.ErrorDirectoryNotEmpty
 	}
-	if err := f.backend.Delete(ctx, target); err != nil {
+	if err := DeleteIfUnchanged(ctx, f.backend, target, entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
@@ -527,11 +535,6 @@ func (f *pan123Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.O
 	}
 	srcFull := srcObj.fs.fullPath(srcObj.remote)
 	dstFull := f.fullPath(dstRel)
-	if parent, _ := splitRemoteParentBase(dstFull); parent != "" {
-		if _, err := f.backend.Mkdir(ctx, parent); err != nil {
-			return nil, err
-		}
-	}
 	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, fs.ErrorObjectNotFound
@@ -558,15 +561,11 @@ func (f *pan123Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote 
 	if srcFull == "" || dstFull == "" {
 		return fs.ErrorCantDirMove
 	}
+	ctx = WithFreshMetadata(ctx)
 	if _, err := f.backend.Stat(ctx, dstFull); err == nil {
 		return fs.ErrorDirExists
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
-	}
-	if parent, _ := splitRemoteParentBase(dstFull); parent != "" {
-		if _, err := f.backend.Mkdir(ctx, parent); err != nil {
-			return err
-		}
 	}
 	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -672,7 +671,7 @@ func (o *pan123Object) Update(ctx context.Context, in io.Reader, src fs.ObjectIn
 }
 
 func (o *pan123Object) Remove(ctx context.Context) error {
-	err := o.fs.backend.Delete(ctx, o.fs.fullPath(o.remote))
+	err := DeleteIfUnchanged(ctx, o.fs.backend, o.fs.fullPath(o.remote), o.entry)
 	if errors.Is(err, ErrNotFound) {
 		return fs.ErrorObjectNotFound
 	}

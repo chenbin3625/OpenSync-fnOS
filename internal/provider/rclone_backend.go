@@ -490,6 +490,9 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 	if err := b.waitPacer(ctx); err != nil {
 		return err
 	}
+	if b.driver == DriverPan123 {
+		ctx = WithFreshMetadata(ctx)
+	}
 	rctx := b.withConfig(ctx)
 
 	var obj fs.Object
@@ -535,6 +538,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	}
 	if err := b.waitPacer(ctx); err != nil {
 		return err
+	}
+	if b.driver == DriverPan123 {
+		ctx = WithFreshMetadata(ctx)
 	}
 
 	rctx := b.withConfig(ctx)

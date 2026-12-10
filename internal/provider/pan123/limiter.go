@@ -75,6 +75,7 @@ func (tb *tokenBucket) Wait(ctx context.Context) error {
 type endpointLimiter struct {
 	global    *tokenBucket
 	globalTPS float64
+	pacer     *provider.AdaptivePacer
 	defaults  map[string]float64
 	fallback  float64
 
@@ -82,16 +83,20 @@ type endpointLimiter struct {
 	buckets map[string]*tokenBucket
 }
 
-const defaultPan123BaseQPS = 3.0
+const (
+	defaultPan123BaseQPS = 3.0
+	downloadEndpoint     = "download"
+)
 
-func newEndpointLimiter(globalTPS float64, defaults map[string]float64, fallback float64) *endpointLimiter {
+func newEndpointLimiter(globalTPS float64, defaults map[string]float64, fallback float64, pacer *provider.AdaptivePacer) *endpointLimiter {
 	var g *tokenBucket
-	if globalTPS > 0 {
+	if pacer == nil && globalTPS > 0 {
 		g = newTokenBucket(globalTPS)
 	}
 	return &endpointLimiter{
 		global:    g,
 		globalTPS: globalTPS,
+		pacer:     pacer,
 		defaults:  defaults,
 		fallback:  fallback,
 		buckets:   make(map[string]*tokenBucket),
@@ -123,26 +128,26 @@ func (el *endpointLimiter) effectiveEndpointRate(endpoint string) float64 {
 }
 
 func (el *endpointLimiter) Wait(ctx context.Context, endpoint string) error {
-	if el == nil {
-		return ctx.Err()
+	if err := ctx.Err(); err != nil || el == nil {
+		return err
 	}
-	if el.global != nil {
-		if err := el.global.Wait(ctx); err != nil {
+	rate := el.effectiveEndpointRate(endpoint)
+	if rate > 0 {
+		el.mu.Lock()
+		b, ok := el.buckets[endpoint]
+		if !ok {
+			b = newTokenBucket(rate)
+			el.buckets[endpoint] = b
+		}
+		el.mu.Unlock()
+		if err := b.Wait(ctx); err != nil {
 			return err
 		}
 	}
-	rate := el.effectiveEndpointRate(endpoint)
-	if rate <= 0 {
-		return ctx.Err()
+	if el.pacer != nil {
+		return el.pacer.Wait(ctx)
 	}
-	el.mu.Lock()
-	b, ok := el.buckets[endpoint]
-	if !ok {
-		b = newTokenBucket(rate)
-		el.buckets[endpoint] = b
-	}
-	el.mu.Unlock()
-	return b.Wait(ctx)
+	return el.global.Wait(ctx)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -180,13 +185,30 @@ func retryBackoffDuration(attempt int, retryAfter time.Duration) time.Duration {
 	return provider.JitterDuration(d)
 }
 
+// handleRateLimit returns nil when the caller can make another attempt.
+func handleRateLimit(ctx context.Context, pacer *provider.AdaptivePacer, attempt int, retry bool, retryAfter time.Duration, message string) error {
+	delay := max(retryAfter, retryBackoffDuration(attempt, retryAfter), pacer.OnRateLimit(retryAfter))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if retry {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > delay {
+			return sleepContext(ctx, delay)
+		}
+	}
+	if retryAfter <= 0 {
+		retryAfter = delay
+	}
+	return &provider.RateLimitError{RetryAfter: retryAfter, Message: message}
+}
+
 func parseRetryAfter(raw string) time.Duration {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseUint(s, 10, 64); err == nil && secs > 0 {
+		return time.Duration(min(secs, uint64(math.MaxInt64/time.Second))) * time.Second
 	}
 	if t, err := http.ParseTime(s); err == nil {
 		if d := time.Until(t); d > 0 {

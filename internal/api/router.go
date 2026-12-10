@@ -751,7 +751,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
 			return
 		}
-	case "quark", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive":
+	case "quark", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive":
 	case string(provider.DriverGDrive):
 		if err := provider.ValidateGDriveConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CONFIG", err.Error())
@@ -762,6 +762,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	case string(provider.DriverUC):
 		if err := quark.ValidateUCConfig(req.Config["cookie"], req.Config["root_folder_id"], req.Config["base_url"]); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_UC_CONFIG", err.Error())
+			return
+		}
+	case string(provider.DriverPan123):
+		opts := pan123RemoteOptions(req.Config)
+		if err := opts.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PAN123_CONFIG", err.Error())
 			return
 		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):

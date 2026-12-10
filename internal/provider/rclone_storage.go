@@ -43,6 +43,7 @@ type rcloneOpeners struct {
 	quark           QuarkOpener
 	quarkPacer      *AdaptivePacer
 	pan123          Pan123Opener
+	pan123Pacer     *AdaptivePacer
 	cloud189        Cloud189Opener
 	cloud139        Cloud139Opener
 	wopan           WopanOpener

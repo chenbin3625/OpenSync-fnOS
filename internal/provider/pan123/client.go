@@ -46,6 +46,7 @@ type Client struct {
 	httpClient   *http.Client
 	streamClient *http.Client
 	backend      protocolBackend
+	limiter      *endpointLimiter
 
 	cache   *dirCache
 	mkdirMu sync.Mutex
@@ -130,6 +131,7 @@ func NewClient(opts Options) (*Client, error) {
 			return nil, err
 		}
 		c.backend = b
+		c.limiter = b.limiter
 	case ProtocolWeb:
 		b, err := newWebBackend(opts, ua, conc, httpClient, streamClient)
 		if err != nil {
@@ -137,6 +139,7 @@ func NewClient(opts Options) (*Client, error) {
 			return nil, err
 		}
 		c.backend = b
+		c.limiter = b.limiter
 	}
 	return c, nil
 }

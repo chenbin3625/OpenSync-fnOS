@@ -954,6 +954,121 @@ func TestPan123VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 	_ = io.Discard
 }
 
+func TestPan123ProtocolSwitchPreservesVerifiedCredentials(t *testing.T) {
+	srv, st, cipher, handler := newDriversTestServer(t)
+	var limitListing atomic.Bool
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/sign_in":
+			var body struct{ Passport, Password string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Passport != "test-user" || body.Password != "test-password" {
+				t.Errorf("unexpected Web sign-in: %v", err)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":200,"data":{"token":"test-web-token"}}`)
+		case "/user/info":
+			if r.Header.Get("Authorization") != "Bearer test-web-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":0,"data":{"UID":81,"Nickname":"Web fixture","SpaceUsed":4,"SpacePermanent":10}}`)
+		case "/api/v1/user/info":
+			if r.Header.Get("Authorization") != "Bearer test-open-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":0,"data":{"uid":82,"nickname":"OpenAPI fixture","spaceUsed":4,"spacePermanent":10}}`)
+		case "/file/list/new", "/api/v2/file/list":
+			if r.URL.Query().Get("parentFileId") != "42" {
+				t.Errorf("configured root was not used: %q", r.URL.Query().Get("parentFileId"))
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if limitListing.Load() {
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if r.URL.Path == "/file/list/new" {
+				_, _ = io.WriteString(w, `{"code":0,"data":{"Next":"-1","Total":0,"InfoList":[]}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"code":0,"data":{"lastFileId":-1,"fileList":[]}}`)
+			}
+		default:
+			t.Errorf("unexpected 123Pan route %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloud.Close()
+	srv.pan123VerifyOptionsHook = func(opts *pan123.Options) {
+		opts.WebLoginURL, opts.WebAPIURL, opts.OpenAPIBaseURL = cloud.URL, cloud.URL, cloud.URL
+	}
+	ctx := t.Context()
+	rem := store.Remote{
+		ID: "pan123-switch", Name: "123Pan fixture", Driver: "pan123", ProxyURL: "direct", RateLimitQPS: 100,
+		Config: map[string]string{
+			"client_id": "old-id", "client_secret": "old-secret", "access_token": "old-token", "token_expires_at": "2027-01-01T00:00:00Z",
+			"root_folder_id": "42", "web_login_url": cloud.URL, "web_api_url": cloud.URL, "open_api_base_url": cloud.URL,
+		},
+	}
+	if err := st.CreateRemote(ctx, cipher, rem); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, suffix, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, method, "/api/v1/remotes/"+suffix, strings.NewReader(body)))
+		if rec.Code != status {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, suffix, rec.Code, status, rec.Body.String())
+		}
+		return rec
+	}
+	call(http.MethodPut, rem.ID, `{"config":{"protocol":"web","access_token":"********"}}`, http.StatusBadRequest)
+	stored, err := st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Config["access_token"] != "old-token" {
+		t.Fatalf("rejected switch modified stored credentials: %v", err)
+	}
+
+	webVerify := `{"protocol":"web","web_user":"test-user","web_password":"test-password","root_folder_id":"42","proxy_url":"direct"}`
+	openVerify := `{"protocol":"open_api","access_token":"test-open-token","root_folder_id":"42","proxy_url":"direct"}`
+	webResult := call(http.MethodPost, "pan123/verify", webVerify, http.StatusOK)
+	if !strings.Contains(webResult.Body.String(), `"access_token":"test-web-token"`) || strings.Contains(webResult.Body.String(), `"token_expires_at"`) {
+		t.Fatalf("unexpected Web verification result: %s", webResult.Body.String())
+	}
+	call(http.MethodPut, rem.ID, `{"config":{"protocol":"web","web_user":"test-user","web_password":"test-password","access_token":"test-web-token"}}`, http.StatusOK)
+	stored, err = st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Config["web_user"] != "test-user" || stored.Config["web_password"] != "test-password" || stored.Config["access_token"] != "test-web-token" || stored.Config["token_expires_at"] != "" || stored.Config["client_secret"] != "" {
+		t.Fatalf("Web switch did not store the new credentials and clear the old credentials: %v", err)
+	}
+	if result := call(http.MethodPost, rem.ID+"/test", "", http.StatusOK); !strings.Contains(result.Body.String(), `"uid":81`) || !strings.Contains(result.Body.String(), `"free_bytes":6`) {
+		t.Fatalf("saved Web verification: %s", result.Body.String())
+	}
+
+	limitListing.Store(true)
+	if result := call(http.MethodPost, "pan123/verify", webVerify, http.StatusTooManyRequests); result.Header().Get("Retry-After") != "30" || !strings.Contains(result.Body.String(), "PAN123_RATE_LIMITED") {
+		t.Fatalf("initial Web verification rate limit: %s %v", result.Body.String(), result.Header())
+	}
+	if result := call(http.MethodPost, rem.ID+"/test", "", http.StatusOK); result.Header().Get("Retry-After") != "30" || !strings.Contains(result.Body.String(), `"ok":false`) {
+		t.Fatalf("saved Web verification rate limit: %s %v", result.Body.String(), result.Header())
+	}
+	stored, err = st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Status != "error" || stored.Config["access_token"] != "test-web-token" {
+		t.Fatalf("saved Web status after rate limit = %q, err=%v", stored.Status, err)
+	}
+	limitListing.Store(false)
+
+	call(http.MethodPost, "pan123/verify", openVerify, http.StatusOK)
+	call(http.MethodPut, rem.ID, `{"config":{"protocol":"open_api","client_id":"new-id","client_secret":"new-secret","access_token":"test-open-token","token_expires_at":"2099-01-01T00:00:00Z"}}`, http.StatusOK)
+	stored, err = st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Config["client_id"] != "new-id" || stored.Config["client_secret"] != "new-secret" || stored.Config["access_token"] != "test-open-token" || stored.Config["token_expires_at"] != "2099-01-01T00:00:00Z" || stored.Config["web_password"] != "" {
+		t.Fatalf("OpenAPI switch did not store the new credentials and clear the old credentials: %v", err)
+	}
+	if result := call(http.MethodPost, rem.ID+"/test", "", http.StatusOK); !strings.Contains(result.Body.String(), `"uid":82`) || !strings.Contains(result.Body.String(), `"free_bytes":6`) {
+		t.Fatalf("saved OpenAPI verification: %s", result.Body.String())
+	}
+}
+
 func TestSFTPHostKeyEndpoint(t *testing.T) {
 	_, _, _, handler := newDriversTestServer(t)
 
