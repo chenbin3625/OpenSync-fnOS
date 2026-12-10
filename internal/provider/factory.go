@@ -779,6 +779,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		cleanup,
 	)
 	rb.httpPaced = spec.Driver != DriverSFTP && spec.Driver != DriverSMB
+	if spec.Driver == DriverDropbox {
+		rb.caps = applyDropboxSharedModeCapabilities(rb.caps, spec.Config, remoteRoot)
+	}
 	if nutstore != nil {
 		rb.nutstore = true
 		rb.caps = nutstore.Capabilities()

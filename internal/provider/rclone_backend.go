@@ -238,20 +238,30 @@ func (t pacedRcloneTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if err != nil {
 		return resp, err
 	}
-	retryAfter := resp.Header.Get("Retry-After")
-	limited := resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusServiceUnavailable && retryAfter != "")
+	retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	limited := resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusServiceUnavailable && retryAfter > 0)
+	if t.driver == DriverDropbox && resp.StatusCode == http.StatusTooManyRequests {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		restoreResponseBody(resp, body)
+		if hinted := dropboxRetryAfter(body); hinted > retryAfter {
+			retryAfter = hinted
+		}
+	}
+	if !limited && t.driver == DriverDropbox && resp.StatusCode == http.StatusConflict {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		restoreResponseBody(resp, body)
+		msg := strings.ToLower(string(body))
+		limited = strings.Contains(msg, "too_many_write_operations") || strings.Contains(msg, "too_many_requests")
+	}
 	if t.driver == DriverGDrive && resp.StatusCode == http.StatusForbidden {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		limited = isGoogleDriveQuotaError(body)
-		resp.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		restoreResponseBody(resp, body)
 	}
 	if limited {
 		_ = resp.Body.Close()
 		return nil, t.pacer.RecordRateLimit(&RateLimitError{
-			RetryAfter: ParseRetryAfter(retryAfter, time.Now()),
+			RetryAfter: retryAfter,
 			Message:    fmt.Sprintf("%s HTTP %d", t.driver, resp.StatusCode),
 		})
 	}
@@ -259,6 +269,25 @@ func (t pacedRcloneTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		t.pacer.OnSuccess()
 	}
 	return resp, nil
+}
+
+func restoreResponseBody(resp *http.Response, body []byte) {
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+}
+
+func dropboxRetryAfter(body []byte) time.Duration {
+	var payload struct {
+		Error struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.Error.RetryAfter <= 0 {
+		return 0
+	}
+	return time.Duration(payload.Error.RetryAfter) * time.Second
 }
 
 func isGoogleDriveQuotaError(body []byte) bool {
@@ -923,6 +952,13 @@ func ClassifyError(err error) error {
 
 	if strings.Contains(msg, "401") && (strings.Contains(msg, "unauthorized") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "status")) ||
 		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalid_access_token") ||
+		strings.Contains(msg, "expired_access_token") ||
+		strings.Contains(msg, "invalid_select_user") ||
+		strings.Contains(msg, "invalid_select_admin") ||
+		strings.Contains(msg, "user_suspended") ||
+		strings.Contains(msg, "missing_scope") ||
+		strings.Contains(msg, "route_access_denied") ||
 		strings.Contains(msg, "invalidauthenticationtoken") ||
 		strings.Contains(msg, "token has been expired or revoked") ||
 		strings.Contains(msg, "token expired") ||
@@ -934,12 +970,19 @@ func ClassifyError(err error) error {
 
 	if strings.Contains(msg, "429") ||
 		strings.Contains(msg, "too many requests") ||
+		strings.Contains(msg, "too_many_requests") ||
+		strings.Contains(msg, "too_many_write_operations") ||
+		strings.Contains(msg, "rate_limit") ||
 		strings.Contains(msg, "ratelimitexceeded") ||
 		strings.Contains(msg, "userratelimitexceeded") ||
 		strings.Contains(msg, "activitylimitreached") ||
 		strings.Contains(msg, "rate limit exceeded") ||
 		strings.Contains(msg, "throttl") {
 		return &RateLimitError{Message: err.Error()}
+	}
+
+	if strings.Contains(msg, "not supported in shared") {
+		return fmt.Errorf("%w: %v", ErrUnsupported, err)
 	}
 
 	if (strings.Contains(msg, "410") && strings.Contains(msg, "gone")) ||

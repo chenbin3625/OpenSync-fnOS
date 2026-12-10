@@ -96,3 +96,75 @@ func TestInternationalRcloneRemoteCreateValidationAndMasking(t *testing.T) {
 		})
 	}
 }
+
+func TestDropboxChunkSizeValidationAndBYOCCredentialCleanup(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+
+	token := `{\"access_token\":\"access-secret\",\"refresh_token\":\"refresh-secret\"}`
+	if rec := request(http.MethodPost, "/api/v1/remotes", `{"driver":"dropbox","name":"bad","config":{"token":"`+token+`","chunk_size":"151Mi"}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized chunk_size accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec := request(http.MethodPost, "/api/v1/remotes", `{"driver":"dropbox","name":"Dropbox","config":{"token":"`+token+`","client_id":"cid-1","client_secret":"sec-1","chunk_size":"150Mi"}}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	id := created.Data.ID
+	stored, err := st.GetRemote(t.Context(), cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Config["chunk_size"] != "150Mi" || stored.Config["client_secret"] != "sec-1" {
+		t.Fatalf("unexpected stored config: %+v", stored.Config)
+	}
+
+	if rec := request(http.MethodPut, "/api/v1/remotes/"+id, `{"config":{"chunk_size":"0"}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid chunk_size update accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(t.Context(), cipher, id)
+	if err != nil || stored.Config["chunk_size"] != "150Mi" {
+		t.Fatalf("invalid update changed stored config: %+v err=%v", stored.Config, err)
+	}
+
+	if rec := request(http.MethodPut, "/api/v1/remotes/"+id, `{"config":{"chunk_size":"96Mi"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("valid chunk_size update: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPut, "/api/v1/remotes/"+id, `{"config":{"chunk_size":"96Mi","client_id":"","client_secret":""}}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear BYOC credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(t.Context(), cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Config["client_id"] != "" || stored.Config["client_secret"] != "" {
+		t.Fatalf("BYOC credentials were not cleared: %+v", stored.Config)
+	}
+	if stored.Config["token"] == "" || stored.Config["chunk_size"] != "96Mi" {
+		t.Fatalf("unrelated config was not preserved: %+v", stored.Config)
+	}
+
+	if rec := request(http.MethodPut, "/api/v1/remotes/"+id, `{"config":{"client_id":"cid-2","client_secret":"sec-2"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("restore BYOC credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPut, "/api/v1/remotes/"+id, `{"config":{"client_id":"cid-3"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("change BYOC App Key: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(t.Context(), cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Config["client_id"] != "cid-3" || stored.Config["client_secret"] != "" {
+		t.Fatalf("stale BYOC secret survived App Key change: %+v", stored.Config)
+	}
+}

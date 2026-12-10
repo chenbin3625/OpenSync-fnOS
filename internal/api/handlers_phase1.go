@@ -597,6 +597,17 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("cookies")
 			}
 		}
+		if existing.Driver == string(provider.DriverDropbox) && req.Config != nil {
+			newClientID := strings.TrimSpace(existing.Config["client_id"])
+			if newClientID == "" {
+				clearCredential("client_id")
+				clearCredential("client_secret")
+			} else if newClientID != strings.TrimSpace(oldClientID) {
+				if raw, ok := req.Config["client_secret"]; !ok || raw == "********" || strings.TrimSpace(raw) == "" {
+					clearCredential("client_secret")
+				}
+			}
+		}
 		if existing.Driver == string(provider.DriverBaiduPan) || existing.Driver == string(provider.DriverPan115) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
