@@ -146,7 +146,7 @@ func TestBaiduPanReauthClearsStaleAccessToken(t *testing.T) {
 	}
 
 	rec := request(http.MethodPost, "/api/v1/remotes",
-		`{"driver":"baidupan","name":"百度","config":{"refresh_token":"old-refresh","access_token":"old-access","token_expires_at":"2026-01-01T00:00:00Z"}}`)
+		`{"driver":"baidupan","name":"百度","config":{"client_id":"client","client_secret":"secret","refresh_token":"old-refresh","access_token":"old-access","token_expires_at":"2026-01-01T00:00:00Z"}}`)
 	var created struct {
 		Data store.Remote `json:"data"`
 	}
