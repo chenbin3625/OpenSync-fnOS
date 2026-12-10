@@ -82,9 +82,11 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   DRIVER_META,
+  NUTSTORE_DAV_URL,
   defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
+  isNutstoreWebDAV,
   type DriverKey,
   type SyncModeKey,
 } from '../../lib/format';
@@ -170,7 +172,6 @@ const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPla
 };
 
 const WIZARD_STEP_TITLES = ['选择云提供商', '账号认证', '任务设置', '确认摘要'] as const;
-const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
 
 const SECTION_STYLE: React.CSSProperties = {
   display: 'flex',
@@ -239,7 +240,7 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
 }
 
 export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): number {
-  if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
+  if (isNutstoreWebDAV(drv, webDavVendor)) return 0.3;
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
   if (drv === 'guangyapan') return 2.0;
@@ -868,7 +869,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
   return {
     ...base,
     wdUrl: cfg.url || '',
-    wdVendor: cfg.vendor || 'standard',
+    wdVendor: isNutstoreWebDAV(rm.driver, cfg.vendor) ? 'nutstore' : cfg.vendor || 'standard',
     wdUser: cfg.user || '',
     wdPass: '',
     wdHasPass: Boolean(cfg.pass),
@@ -1121,7 +1122,7 @@ export function validateAndBuildDriverConfig(params: {
   const config: Record<string, string> = {};
 
   if (driver === 'webdav') {
-    const nutstore = state.wdVendor === 'nutstore';
+    const nutstore = isNutstoreWebDAV(driver, state.wdVendor);
     const url = state.wdUrl.trim() || (nutstore ? NUTSTORE_DAV_URL : '');
     if (!url) {
       return { error: '请填写 WebDAV 服务地址 (URL)' };
@@ -1130,12 +1131,17 @@ export function validateAndBuildDriverConfig(params: {
       if (!/^https:\/\//i.test(url)) {
         return { error: '请填写坚果云的 HTTPS WebDAV 地址' };
       }
-      if (!state.wdUser.trim() || (!state.wdPass.trim() && !(isEdit && state.wdHasPass))) {
-        return { error: '请填写坚果云账号和第三方应用密码' };
+      const user = state.wdUser.trim();
+      const pass = state.wdPass.trim();
+      if (
+        !user || user.includes(':') || user === '********' ||
+        pass === '********' || (!pass && !(isEdit && state.wdHasPass))
+      ) {
+        return { error: '请填写有效的坚果云账号和第三方应用密码' };
       }
     }
     config.url = url;
-    config.vendor = state.wdVendor || 'standard';
+    config.vendor = nutstore ? 'nutstore' : state.wdVendor || 'standard';
     if (isEdit || state.wdUser.trim()) {
       config.user = state.wdUser.trim();
     }

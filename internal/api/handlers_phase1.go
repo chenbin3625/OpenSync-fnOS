@@ -515,6 +515,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if req.Config != nil && provider.IsNutstoreWebDAV(provider.DriverType(existing.Driver), existing.Config["vendor"]) {
+			if err := provider.ValidateNutstoreConfig(existing.Config); err != nil {
+				return err
+			}
+		}
 		if req.CryptConfig != nil {
 			if existing.CryptConfig == nil {
 				existing.CryptConfig = map[string]string{}

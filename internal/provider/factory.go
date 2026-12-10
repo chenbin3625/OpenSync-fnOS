@@ -71,8 +71,9 @@ type Factory struct {
 	rcloneOpen         func(context.Context, string) (fs.Fs, error)
 	pcloudTokenFetcher func(context.Context, string, string, string, string, bool) (string, error)
 
-	pacerMu sync.Mutex
-	pacers  map[string]*AdaptivePacer
+	pacerMu        sync.Mutex
+	pacers         map[string]remotePacer
+	nutstorePacers map[nutstoreAccount]*nutstoreAccountPacer
 
 	wopanMu       sync.Mutex
 	wopanSessions map[string]wopanRemoteSession
@@ -82,6 +83,11 @@ type Factory struct {
 
 	pikpakMu       sync.Mutex
 	pikpakSessions map[string]pikpakRemoteSession
+}
+
+type remotePacer struct {
+	pacer    *AdaptivePacer
+	nutstore bool
 }
 
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
@@ -100,7 +106,7 @@ func NewFactory(
 		storage:            storage,
 		globalProxyFunc:    globalProxyFunc,
 		onConfigPersist:    onConfigPersist,
-		pacers:             make(map[string]*AdaptivePacer),
+		pacers:             make(map[string]remotePacer),
 		rcloneOpen:         fs.NewFs,
 		pcloudTokenFetcher: fetchPCloudAuthToken,
 	}
@@ -113,7 +119,7 @@ func (f *Factory) PacerFor(remoteID string) *AdaptivePacer {
 	}
 	f.pacerMu.Lock()
 	defer f.pacerMu.Unlock()
-	return f.pacers[strings.TrimSpace(remoteID)]
+	return f.pacers[strings.TrimSpace(remoteID)].pacer
 }
 
 func resolveEffectiveQPS(spec RemoteSpec) float64 {
@@ -125,7 +131,7 @@ func resolveEffectiveQPS(spec RemoteSpec) float64 {
 			}
 		}
 	}
-	if isNutstoreWebDAV(spec) && (qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0)) {
+	if IsNutstoreWebDAV(spec.Driver, spec.Config["vendor"]) && (qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0)) {
 		return nutstoreDefaultQPS
 	}
 	if qps <= 0 {
@@ -143,15 +149,15 @@ func (f *Factory) getOrCreatePacer(spec RemoteSpec) *AdaptivePacer {
 	f.pacerMu.Lock()
 	defer f.pacerMu.Unlock()
 	if f.pacers == nil {
-		f.pacers = make(map[string]*AdaptivePacer)
+		f.pacers = make(map[string]remotePacer)
 	}
-	if p, ok := f.pacers[rid]; ok && p != nil {
-		p.UpdateBaseQPS(qps)
-		return p
+	if entry := f.pacers[rid]; entry.pacer != nil && !entry.nutstore {
+		entry.pacer.UpdateBaseQPS(qps)
+		return entry.pacer
 	}
 	p := NewAdaptivePacer(qps, maxSlots)
 	if rid != "" {
-		f.pacers[rid] = p
+		f.pacers[rid] = remotePacer{pacer: p}
 	}
 	return p
 }
@@ -348,23 +354,25 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	}
 
-	pacer := f.getOrCreatePacer(spec)
-	if spec.Driver == DriverHuaweiDrive && !spec.CryptEnabled && !compressionEnabled {
-		return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer, persistUpdate)
-	}
+	var pacer *AdaptivePacer
 	var nutstore *nutstoreBackend
-	if isNutstoreWebDAV(spec) {
-		var err error
-		nutstore, err = newNutstoreBackend(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
+	if IsNutstoreWebDAV(spec.Driver, spec.Config["vendor"]) {
+		nutstore, err = f.openNutstore(ctx, spec, effectiveProxy, insecureSkipVerify)
 		if err != nil {
 			return nil, err
 		}
+		pacer = nutstore.Pacer()
 		if !spec.CryptEnabled && !compressionEnabled {
 			if remoteRoot != "" {
 				return &rootScopedBackend{inner: nutstore, root: remoteRoot}, nil
 			}
 			return nutstore, nil
 		}
+	} else {
+		pacer = f.getOrCreatePacer(spec)
+	}
+	if spec.Driver == DriverHuaweiDrive && !spec.CryptEnabled && !compressionEnabled {
+		return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer, persistUpdate)
 	}
 
 	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
@@ -616,6 +624,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()
+		rb.caps.CompressionEnabled = compressionEnabled
 	}
 	rb.SetPacer(pacer)
 	return rb, nil

@@ -27,6 +27,7 @@ import {
   defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
+  isNutstoreWebDAV,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { describeRemoteError } from '../../lib/remoteError';
@@ -197,7 +198,8 @@ export default function ConnectionSettingsTab({
     }
   };
 
-  const qpsHint = getQpsHintForDriver(remote.driver);
+  const qpsHint = getQpsHintForDriver(remote.driver, remote.config?.vendor);
+  const nutstore = isNutstoreWebDAV(remote.driver, remote.config?.vendor);
 
   const filenameEncLabel = useMemo(() => {
     const mode = remote.crypt_config?.filename_encryption || 'standard';
@@ -492,7 +494,7 @@ export default function ConnectionSettingsTab({
                 <InputNumber
                   min={0}
                   max={50}
-                  step={0.5}
+                  step={nutstore ? 0.1 : 0.5}
                   value={draft.rateLimitQps}
                   onChange={(val) =>
                     setDraft((prev) => ({ ...prev, rateLimitQps: Math.max(0, Number(val) || 0) }))
