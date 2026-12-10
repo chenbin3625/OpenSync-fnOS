@@ -774,6 +774,50 @@ func (s *execState) setLocalSnapEntry(e LocalEntry) {
 	s.localSnap[e.RelPath] = e
 }
 
+func (s *execState) actualLocalPath(rel string) string {
+	if entry, ok, _ := s.lookupLocalSnap(rel); ok {
+		return entry.ActualPath()
+	}
+	ancs := AncestorDirs(rel)
+	for i := len(ancs) - 1; i >= 0; i-- {
+		anc := ancs[i]
+		if entry, ok, _ := s.lookupLocalSnap(anc); ok && entry.RawRelPath != "" {
+			return entry.RawRelPath + strings.TrimPrefix(rel, anc)
+		}
+	}
+	return rel
+}
+
+func (s *execState) actualLocalTargetPath(dst string) string {
+	parent := ParentPath(dst)
+	if parent == "" {
+		return dst
+	}
+	return s.actualLocalPath(parent) + "/" + path.Base(dst)
+}
+
+func (s *execState) actualRemotePath(rel string) string {
+	if entry, ok := s.lookupRemoteSnap(rel); ok {
+		return entry.ActualPath()
+	}
+	ancs := AncestorDirs(rel)
+	for i := len(ancs) - 1; i >= 0; i-- {
+		anc := ancs[i]
+		if entry, ok := s.lookupRemoteSnap(anc); ok && entry.RawRelPath != "" {
+			return entry.RawRelPath + strings.TrimPrefix(rel, anc)
+		}
+	}
+	return rel
+}
+
+func (s *execState) actualRemoteTargetPath(dst string) string {
+	parent := ParentPath(dst)
+	if parent == "" {
+		return dst
+	}
+	return s.actualRemotePath(parent) + "/" + path.Base(dst)
+}
+
 func (s *execState) ensureLocalSnapAncestors(rel string) {
 	ancs := AncestorDirs(rel)
 	if len(ancs) == 0 {
@@ -783,14 +827,16 @@ func (s *execState) ensureLocalSnapAncestors(rel string) {
 		if _, exists, hasSnap := s.lookupLocalSnap(anc); !hasSnap || exists {
 			continue
 		}
-		if fi, err := s.localRoot.Stat(filepath.FromSlash(anc)); err == nil && fi.IsDir() {
+		ancActual := s.actualLocalPath(anc)
+		if fi, err := s.localRoot.Stat(filepath.FromSlash(ancActual)); err == nil && fi.IsDir() {
 			dev, ino := extractDevIno(fi)
 			s.setLocalSnapEntry(LocalEntry{
-				RelPath:   anc,
-				EntryType: EntryDir,
-				ModTimeNs: fi.ModTime().UnixNano(),
-				Dev:       dev,
-				Ino:       ino,
+				RelPath:    anc,
+				RawRelPath: rawPathIfDiff(ancActual, anc),
+				EntryType:  EntryDir,
+				ModTimeNs:  fi.ModTime().UnixNano(),
+				Dev:        dev,
+				Ino:        ino,
 			})
 		}
 	}
@@ -809,7 +855,7 @@ func (s *execState) deleteLocalSnapEntry(rel string) {
 	delete(s.localSnap, rel)
 }
 
-func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool) {
+func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool, srcActual, dstActual string) {
 	s.localSnapMu.Lock()
 	defer s.localSnapMu.Unlock()
 	s.localMutated = true
@@ -823,6 +869,7 @@ func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool) {
 	if entry, ok := s.localSnap[src]; ok {
 		delete(s.localSnap, src)
 		entry.RelPath = dst
+		entry.RawRelPath = rawPathIfDiff(dstActual, dst)
 		s.localSnap[dst] = entry
 	}
 	if isDir {
@@ -839,7 +886,9 @@ func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool) {
 		}
 		for _, child := range moved {
 			newPath := dst + strings.TrimPrefix(child.RelPath, src)
+			newActual := dstActual + strings.TrimPrefix(child.ActualPath(), srcActual)
 			child.RelPath = newPath
+			child.RawRelPath = rawPathIfDiff(newActual, newPath)
 			s.localSnap[newPath] = child
 			if s.localDirtyPaths != nil {
 				s.localDirtyPaths[newPath] = struct{}{}
@@ -894,7 +943,7 @@ func (s *execState) deleteRemoteSnapEntry(rel string) {
 	delete(s.remoteSnap, rel)
 }
 
-func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool) {
+func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool, srcActual, dstActual string) {
 	s.remoteSnapMu.Lock()
 	defer s.remoteSnapMu.Unlock()
 	s.remoteMutated = true
@@ -908,6 +957,7 @@ func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool) {
 	if entry, ok := s.remoteSnap[src]; ok {
 		delete(s.remoteSnap, src)
 		entry.RelPath = dst
+		entry.RawRelPath = rawPathIfDiff(dstActual, dst)
 		s.remoteSnap[dst] = entry
 	}
 	if isDir {
@@ -924,7 +974,9 @@ func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool) {
 		}
 		for _, child := range moved {
 			newPath := dst + strings.TrimPrefix(child.RelPath, src)
+			newActual := dstActual + strings.TrimPrefix(child.ActualPath(), srcActual)
 			child.RelPath = newPath
+			child.RawRelPath = rawPathIfDiff(newActual, newPath)
 			s.remoteSnap[newPath] = child
 			if s.remoteDirtyPaths != nil {
 				s.remoteDirtyPaths[newPath] = struct{}{}
@@ -958,18 +1010,24 @@ func (s *execState) commitBaseline(upsert *BaselineEntry, deletePath string, log
 	return nil
 }
 
-func (s *execState) captureLocalVersion(relPath string, sourceAction ActionType) error {
+func (s *execState) captureLocalVersion(relPath, actualRelPath string, sourceAction ActionType) error {
 	if s.versions == nil {
 		return nil
 	}
-	return s.versions.CaptureLocal(s.execCtx, s.task, s.localRoot, relPath, string(sourceAction), s.run.ID)
+	if apvm, ok := s.versions.(ActualPathVersionManager); ok {
+		return apvm.CaptureLocalPath(s.execCtx, s.task, s.localRoot, relPath, actualRelPath, string(sourceAction), s.run.ID)
+	}
+	return s.versions.CaptureLocal(s.execCtx, s.task, s.localRoot, actualRelPath, string(sourceAction), s.run.ID)
 }
 
-func (s *execState) captureRemoteVersion(relPath string, sourceAction ActionType) error {
+func (s *execState) captureRemoteVersion(relPath, actualRelPath string, sourceAction ActionType) error {
 	if s.versions == nil {
 		return nil
 	}
-	return s.versions.CaptureRemote(s.execCtx, s.task, s.backend, relPath, string(sourceAction), s.run.ID)
+	if apvm, ok := s.versions.(ActualPathVersionManager); ok {
+		return apvm.CaptureRemotePath(s.execCtx, s.task, s.backend, relPath, actualRelPath, string(sourceAction), s.run.ID)
+	}
+	return s.versions.CaptureRemote(s.execCtx, s.task, s.backend, actualRelPath, string(sourceAction), s.run.ID)
 }
 
 func (s *execState) logFailure(a Action, started time.Time, err error) {
@@ -1195,7 +1253,8 @@ func (s *execState) verifyLocalVersion(rel string, allowMissing, expectEmpty boo
 		return nil
 	}
 	exists = exists && !expectEmpty
-	name := filepath.FromSlash(rel)
+	actualRel := s.actualLocalPath(rel)
+	name := filepath.FromSlash(actualRel)
 	info, err := s.localRoot.Lstat(name)
 	if err != nil {
 		if os.IsNotExist(err) && (!exists || allowMissing) {
@@ -1238,19 +1297,21 @@ func (s *execState) verifyRemoteVersion(rel string) error {
 	if !hasSnap {
 		return nil
 	}
+	actualRel := s.actualRemotePath(rel)
 	if ok {
 		if entry.Skipped {
 			return fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, rel)
 		}
 		version := observedRemoteVersion(entry)
-		return provider.CheckRemoteVersion(s.execCtx, s.backend, rel, &version)
+		return provider.CheckRemoteVersion(s.execCtx, s.backend, actualRel, &version)
 	}
-	return provider.CheckRemoteVersion(s.execCtx, s.backend, rel, nil)
+	return provider.CheckRemoteVersion(s.execCtx, s.backend, actualRel, nil)
 }
 
 func (s *execState) execMkdirLocal(a Action, started time.Time) error {
-	absPath := localAbsPath(s.task.LocalPath, a.RelPath)
-	name := filepath.FromSlash(a.RelPath)
+	actualRel := s.actualLocalTargetPath(a.RelPath)
+	absPath := localAbsPath(s.task.LocalPath, actualRel)
+	name := filepath.FromSlash(actualRel)
 	s.suppress(absPath)
 	s.suppress(filepath.Dir(absPath))
 
@@ -1281,11 +1342,12 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 	}
 	s.ensureLocalSnapAncestors(a.RelPath)
 	s.setLocalSnapEntry(LocalEntry{
-		RelPath:   a.RelPath,
-		EntryType: EntryDir,
-		ModTimeNs: fi.ModTime().UnixNano(),
-		Dev:       dev,
-		Ino:       ino,
+		RelPath:    a.RelPath,
+		RawRelPath: rawPathIfDiff(actualRel, a.RelPath),
+		EntryType:  EntryDir,
+		ModTimeNs:  fi.ModTime().UnixNano(),
+		Dev:        dev,
+		Ino:        ino,
 	})
 	return s.commitBaseline(&be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
@@ -1302,10 +1364,11 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 	if err := s.validateOneDrivePath(a.RelPath); err != nil {
 		return err
 	}
+	actualRel := s.actualRemoteTargetPath(a.RelPath)
 	var remEntry provider.RemoteEntry
 	if applied == nil || !*applied {
 		var err error
-		remEntry, err = s.backend.Mkdir(s.execCtx, a.RelPath)
+		remEntry, err = s.backend.Mkdir(s.execCtx, actualRel)
 		if err != nil {
 			return fmt.Errorf("mkdir remote %q: %w", a.RelPath, err)
 		}
@@ -1314,7 +1377,7 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 		}
 	} else {
 		var err error
-		remEntry, err = s.backend.Stat(s.execCtx, a.RelPath)
+		remEntry, err = s.backend.Stat(s.execCtx, actualRel)
 		if err != nil || !remEntry.IsDir {
 			if err == nil {
 				err = provider.ErrNotFound
@@ -1325,7 +1388,7 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 
 	var locMod int64
 	var dev, ino uint64
-	if fi, statErr := s.localRoot.Stat(filepath.FromSlash(a.RelPath)); statErr == nil {
+	if fi, statErr := s.localRoot.Stat(filepath.FromSlash(s.actualLocalPath(a.RelPath))); statErr == nil {
 		locMod = fi.ModTime().UnixNano()
 		dev, ino = extractDevIno(fi)
 	}
@@ -1354,6 +1417,7 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 	}
 	s.setRemoteSnapEntry(RemoteEntry{
 		RelPath:        a.RelPath,
+		RawRelPath:     rawPathIfDiff(actualRel, a.RelPath),
 		EntryType:      EntryDir,
 		RemoteID:       remEntry.RemoteID,
 		RemoteParentID: remEntry.ParentID,
@@ -1364,10 +1428,12 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 }
 
 func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool, applied *bool) error {
-	srcAbs := localAbsPath(s.task.LocalPath, a.RelPath)
-	dstAbs := localAbsPath(s.task.LocalPath, a.TargetPath)
-	srcName := filepath.FromSlash(a.RelPath)
-	dstName := filepath.FromSlash(a.TargetPath)
+	srcActual := s.actualLocalPath(a.RelPath)
+	dstActual := s.actualLocalTargetPath(a.TargetPath)
+	srcAbs := localAbsPath(s.task.LocalPath, srcActual)
+	dstAbs := localAbsPath(s.task.LocalPath, dstActual)
+	srcName := filepath.FromSlash(srcActual)
+	dstName := filepath.FromSlash(dstActual)
 
 	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(dstName), 0o755); err != nil {
 		return wrapPermissionHint("prepare move local parent", a.TargetPath, err)
@@ -1400,7 +1466,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			*applied = true
 		}
 		s.ensureLocalSnapAncestors(a.TargetPath)
-		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir)
+		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -1527,6 +1593,8 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 	if err := s.validateOneDrivePath(a.TargetPath); err != nil {
 		return err
 	}
+	srcActual := s.actualRemotePath(a.RelPath)
+	dstActual := s.actualRemoteTargetPath(a.TargetPath)
 	performed := applied == nil || !*applied
 	if performed {
 		if err := s.verifyRemoteVersion(a.RelPath); err != nil {
@@ -1535,19 +1603,19 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		if err := s.verifyRemoteVersion(a.TargetPath); err != nil {
 			return err
 		}
-		if err := s.backend.Move(provider.WithFreshMetadata(s.execCtx), a.RelPath, a.TargetPath); err != nil {
+		if err := s.backend.Move(provider.WithFreshMetadata(s.execCtx), srcActual, dstActual); err != nil {
 			return fmt.Errorf("move remote %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
 		if applied != nil {
 			*applied = true
 		}
-		s.moveRemoteSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir)
+		s.moveRemoteSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
 	if a.IsTempMove {
 		if entry, ok := s.lookupRemoteSnap(a.TargetPath); ok {
-			current, err := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), a.TargetPath)
+			current, err := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), entry.ActualPath())
 			if err != nil {
 				return fmt.Errorf("stat staged remote move %q: %w", a.TargetPath, err)
 			}
@@ -1586,7 +1654,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 
 	// Stat remote destination to capture updated ETag / ModTime / RemoteID.
 	var remEntry provider.RemoteEntry
-	remStat, statErr := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), a.TargetPath)
+	remStat, statErr := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), dstActual)
 	if statErr != nil {
 		if s.handleAuthError(statErr) {
 			return statErr
@@ -1606,7 +1674,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		remEntry = remStat
 	}
 
-	fi, locErr := s.localRoot.Stat(filepath.FromSlash(a.TargetPath))
+	fi, locErr := s.localRoot.Stat(filepath.FromSlash(s.actualLocalPath(a.TargetPath)))
 	var locSize, locMtime int64
 	var dev, ino uint64
 	if locErr == nil {
@@ -1666,6 +1734,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 	}
 	s.setRemoteSnapEntry(RemoteEntry{
 		RelPath:        a.TargetPath,
+		RawRelPath:     rawPathIfDiff(dstActual, a.TargetPath),
 		EntryType:      a.EntryType,
 		RemoteID:       remEntry.RemoteID,
 		RemoteParentID: remEntry.ParentID,
@@ -1716,7 +1785,9 @@ func (s *execState) execUpload(a Action, started time.Time, result *transferResu
 }
 
 func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction ActionType) (BaselineEntry, int64, error) {
-	f, err := s.localRoot.Open(filepath.FromSlash(relPath))
+	localActual := s.actualLocalPath(relPath)
+	remoteActual := s.actualRemotePath(relPath)
+	f, err := s.localRoot.Open(filepath.FromSlash(localActual))
 	if err != nil {
 		return BaselineEntry{}, 0, wrapPermissionHint("open local file for upload", relPath, err)
 	}
@@ -1772,7 +1843,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	}
 	exists, known := s.remoteSnapshotExists(relPath)
 	if !known || exists {
-		if err := s.captureRemoteVersion(relPath, sourceAction); err != nil {
+		if err := s.captureRemoteVersion(relPath, remoteActual, sourceAction); err != nil {
 			return BaselineEntry{}, 0, err
 		}
 	}
@@ -1791,7 +1862,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 		}
 	}
 
-	remEntry, err := s.backend.Put(putCtx, relPath, reader, size, modTime)
+	remEntry, err := s.backend.Put(putCtx, remoteActual, reader, size, modTime)
 	if err != nil {
 		if resumePath != "" &&
 			isNonRetryableError(err) &&
@@ -1812,7 +1883,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	// Capture authoritative remote metadata (especially real remote mtime/ETag/ciphertext size)
 	// via Stat if Put omitted them.
 	if remEntry.ModTime.IsZero() || (remEntry.Size == 0 && (size > 0 || s.task.CryptEnabled || s.task.CompressionEnabled)) {
-		if stEntry, stErr := s.backend.Stat(s.execCtx, relPath); stErr == nil {
+		if stEntry, stErr := s.backend.Stat(s.execCtx, remoteActual); stErr == nil {
 			remEntry = stEntry
 		} else if errors.Is(stErr, provider.ErrAuthExpired) {
 			return BaselineEntry{}, 0, stErr
@@ -1866,6 +1937,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	}
 	s.setRemoteSnapEntry(RemoteEntry{
 		RelPath:        relPath,
+		RawRelPath:     rawPathIfDiff(remoteActual, relPath),
 		EntryType:      EntryFile,
 		RemoteID:       remEntry.RemoteID,
 		RemoteParentID: remEntry.ParentID,
@@ -1915,9 +1987,11 @@ func downloadTempPath(dirPath, taskID, relPath, hashAlgo, hash string) string {
 }
 
 func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (BaselineEntry, int64, error) {
-	absPath := localAbsPath(s.task.LocalPath, relPath)
+	remoteActual := s.actualRemotePath(relPath)
+	localActual := s.actualLocalPath(relPath)
+	absPath := localAbsPath(s.task.LocalPath, localActual)
 	dirPath := filepath.Dir(absPath)
-	name := filepath.FromSlash(relPath)
+	name := filepath.FromSlash(localActual)
 	dirName := filepath.Dir(name)
 
 	s.suppress(dirPath)
@@ -1927,16 +2001,17 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 
 	remMeta, hasRem := s.lookupRemoteSnap(relPath)
 	if !hasRem {
-		if stEntry, stErr := s.backend.Stat(s.execCtx, relPath); stErr == nil {
+		if stEntry, stErr := s.backend.Stat(s.execCtx, remoteActual); stErr == nil {
 			remMeta = RemoteEntry{
-				RelPath:   relPath,
-				EntryType: EntryFile,
-				RemoteID:  stEntry.RemoteID,
-				Size:      stEntry.Size,
-				ModTimeNs: timeToUnixNano(stEntry.ModTime),
-				HashAlgo:  normalizeHashAlgo(stEntry.HashAlgo),
-				Hash:      stEntry.Hash,
-				ETag:      stEntry.ETag,
+				RelPath:    relPath,
+				RawRelPath: rawPathIfDiff(remoteActual, relPath),
+				EntryType:  EntryFile,
+				RemoteID:   stEntry.RemoteID,
+				Size:       stEntry.Size,
+				ModTimeNs:  timeToUnixNano(stEntry.ModTime),
+				HashAlgo:   normalizeHashAlgo(stEntry.HashAlgo),
+				Hash:       stEntry.Hash,
+				ETag:       stEntry.ETag,
 			}
 			hasRem = true
 		} else if errors.Is(stErr, provider.ErrAuthExpired) {
@@ -1970,13 +2045,13 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	txID := s.exec.progress.StartTransfer(s.task.ID, relPath, "download", remMeta.Size)
 	defer s.exec.progress.FinishTransfer(txID)
 
-	rc, err := s.backend.Open(s.execCtx, relPath, offset)
+	rc, err := s.backend.Open(s.execCtx, remoteActual, offset)
 	if err != nil {
 		if offset > 0 && errors.Is(err, provider.ErrUnsupported) {
 			// Fallback cleanly to full re-download from offset 0.
 			_ = s.localRoot.Remove(tmpName)
 			offset = 0
-			rc, err = s.backend.Open(s.execCtx, relPath, 0)
+			rc, err = s.backend.Open(s.execCtx, remoteActual, 0)
 		}
 		if err != nil {
 			if isNonRetryableError(err) {
@@ -2085,7 +2160,7 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		return BaselineEntry{}, 0, err
 	}
 	if info, statErr := s.localRoot.Lstat(name); statErr == nil && info.Mode().IsRegular() {
-		if err := s.captureLocalVersion(relPath, ActionDownload); err != nil {
+		if err := s.captureLocalVersion(relPath, localActual, ActionDownload); err != nil {
 			_ = s.localRoot.Remove(tmpName)
 			return BaselineEntry{}, 0, err
 		}
@@ -2129,14 +2204,15 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	}
 	s.ensureLocalSnapAncestors(relPath)
 	s.setLocalSnapEntry(LocalEntry{
-		RelPath:   relPath,
-		EntryType: EntryFile,
-		Size:      fi.Size(),
-		ModTimeNs: fi.ModTime().UnixNano(),
-		Dev:       dev,
-		Ino:       ino,
-		HashAlgo:  localHashAlgo,
-		Hash:      localHash,
+		RelPath:    relPath,
+		RawRelPath: rawPathIfDiff(localActual, relPath),
+		EntryType:  EntryFile,
+		Size:       fi.Size(),
+		ModTimeNs:  fi.ModTime().UnixNano(),
+		Dev:        dev,
+		Ino:        ino,
+		HashAlgo:   localHashAlgo,
+		Hash:       localHash,
 	})
 	return be, totalWritten, nil
 }
@@ -2146,16 +2222,17 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 		return &nonRetryableError{err: fmt.Errorf("skip rmdir local %q: descendant action failed", a.RelPath)}
 	}
 
-	absPath := localAbsPath(s.task.LocalPath, a.RelPath)
+	localActual := s.actualLocalPath(a.RelPath)
+	absPath := localAbsPath(s.task.LocalPath, localActual)
 	s.suppress(absPath)
 	s.suppress(filepath.Dir(absPath))
 
 	if a.EntryType == EntryFile {
-		if err := s.captureLocalVersion(a.RelPath, ActionDeleteLocal); err != nil {
+		if err := s.captureLocalVersion(a.RelPath, localActual, ActionDeleteLocal); err != nil {
 			return err
 		}
 	}
-	if err := s.localRoot.Remove(filepath.FromSlash(a.RelPath)); err != nil && !os.IsNotExist(err) {
+	if err := s.localRoot.Remove(filepath.FromSlash(localActual)); err != nil && !os.IsNotExist(err) {
 		return wrapPermissionHint("delete local", a.RelPath, err)
 	}
 	s.deleteLocalSnapEntry(a.RelPath)
@@ -2180,7 +2257,8 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 }
 
 func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetryState) error {
-	absPath := localAbsPath(s.task.LocalPath, a.RelPath)
+	localActual := s.actualLocalPath(a.RelPath)
+	absPath := localAbsPath(s.task.LocalPath, localActual)
 	trashRel := state.trashRel
 	if trashRel == "" {
 		stamp := time.Now().UTC().Format("20060102-150405")
@@ -2204,11 +2282,11 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 	s.suppress(localAbsPath(s.task.LocalPath, trashRel))
 
 	if !state.moved {
-		if err := s.captureLocalVersion(a.RelPath, ActionTrashLocal); err != nil {
+		if err := s.captureLocalVersion(a.RelPath, localActual, ActionTrashLocal); err != nil {
 			return err
 		}
-		if err := moveFileSafe(s.localRoot, filepath.FromSlash(a.RelPath), trashName); err != nil {
-			if _, sourceErr := s.localRoot.Lstat(filepath.FromSlash(a.RelPath)); sourceErr == nil {
+		if err := moveFileSafe(s.localRoot, filepath.FromSlash(localActual), trashName); err != nil {
+			if _, sourceErr := s.localRoot.Lstat(filepath.FromSlash(localActual)); sourceErr == nil {
 				return fmt.Errorf("trash local %q -> %q: %w", a.RelPath, trashRel, err)
 			}
 		}
@@ -2244,8 +2322,9 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	if a.EntryType == EntryDir && s.hasFailedDescendant(a.RelPath) {
 		return &nonRetryableError{err: fmt.Errorf("skip rmdir remote %q: descendant action failed", a.RelPath)}
 	}
+	remoteActual := s.actualRemotePath(a.RelPath)
 	if a.EntryType == EntryFile {
-		if err := s.captureRemoteVersion(a.RelPath, ActionDeleteRemote); err != nil {
+		if err := s.captureRemoteVersion(a.RelPath, remoteActual, ActionDeleteRemote); err != nil {
 			return err
 		}
 	}
@@ -2258,11 +2337,11 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 		if expected.Skipped {
 			return fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, a.RelPath)
 		}
-		deleteErr = provider.DeleteIfUnchanged(s.execCtx, s.backend, a.RelPath, observedRemoteVersion(expected))
+		deleteErr = provider.DeleteIfUnchanged(s.execCtx, s.backend, remoteActual, observedRemoteVersion(expected))
 	} else if !hasRemoteSnap {
 		ctx := provider.WithFreshMetadata(s.execCtx)
 		if a.EntryType == EntryDir {
-			entries, err := s.backend.List(ctx, a.RelPath)
+			entries, err := s.backend.List(ctx, remoteActual)
 			if err != nil && !errors.Is(err, provider.ErrNotFound) {
 				return fmt.Errorf("verify remote directory %q is empty: %w", a.RelPath, err)
 			}
@@ -2270,7 +2349,7 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 				return fmt.Errorf("%w: directory %q is no longer empty", provider.ErrRemoteChanged, a.RelPath)
 			}
 		}
-		deleteErr = s.backend.Delete(ctx, a.RelPath)
+		deleteErr = s.backend.Delete(ctx, remoteActual)
 	} else {
 		return fmt.Errorf("%w: %q has no observed version", provider.ErrRemoteChanged, a.RelPath)
 	}
@@ -2303,10 +2382,12 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		return err
 	}
 
-	srcAbs := localAbsPath(s.task.LocalPath, a.RelPath)
-	copyAbs := localAbsPath(s.task.LocalPath, a.TargetPath)
-	srcName := filepath.FromSlash(a.RelPath)
-	copyName := filepath.FromSlash(a.TargetPath)
+	srcActual := s.actualLocalPath(a.RelPath)
+	copyActual := s.actualLocalTargetPath(a.TargetPath)
+	srcAbs := localAbsPath(s.task.LocalPath, srcActual)
+	copyAbs := localAbsPath(s.task.LocalPath, copyActual)
+	srcName := filepath.FromSlash(srcActual)
+	copyName := filepath.FromSlash(copyActual)
 
 	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(copyName), 0o755); err != nil {
 		return wrapPermissionHint("prepare conflict copy parent", a.TargetPath, err)
@@ -2333,7 +2414,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		}
 		state.renamed = true
 		s.ensureLocalSnapAncestors(a.TargetPath)
-		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.LocalSideEntryType == EntryDir)
+		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.LocalSideEntryType == EntryDir, srcActual, copyActual)
 		if a.LocalSideEntryType == EntryDir {
 			if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
 				return err
@@ -2374,14 +2455,17 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 
 	// Step 3: Materialize remote's original at RelPath and commit its baseline.
 	if a.RemoteSideEntryType == EntryDir {
-		s.suppress(srcAbs)
-		if err := mkdirAllInheritOwner(s.localRoot, srcName, 0o755); err != nil {
+		targetDirActual := s.actualLocalTargetPath(a.RelPath)
+		targetDirAbs := localAbsPath(s.task.LocalPath, targetDirActual)
+		targetDirName := filepath.FromSlash(targetDirActual)
+		s.suppress(targetDirAbs)
+		if err := mkdirAllInheritOwner(s.localRoot, targetDirName, 0o755); err != nil {
 			return wrapPermissionHint("conflict mkdir local", a.RelPath, err)
 		}
 		if s.exec.watcher != nil {
-			s.exec.watcher.WatchDir(s.task.ID, srcAbs)
+			s.exec.watcher.WatchDir(s.task.ID, targetDirAbs)
 		}
-		fi, _ := s.localRoot.Stat(srcName)
+		fi, _ := s.localRoot.Stat(targetDirName)
 		dev, ino := extractDevIno(fi)
 		var mtimeNs int64
 		if fi != nil {
@@ -2401,11 +2485,12 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		}
 		s.ensureLocalSnapAncestors(a.RelPath)
 		s.setLocalSnapEntry(LocalEntry{
-			RelPath:   a.RelPath,
-			EntryType: EntryDir,
-			ModTimeNs: mtimeNs,
-			Dev:       dev,
-			Ino:       ino,
+			RelPath:    a.RelPath,
+			RawRelPath: rawPathIfDiff(targetDirActual, a.RelPath),
+			EntryType:  EntryDir,
+			ModTimeNs:  mtimeNs,
+			Dev:        dev,
+			Ino:        ino,
 		})
 		return s.commitBaseline(&be, "", TransferLogEntry{
 			TaskID:     s.task.ID,

@@ -98,6 +98,17 @@ func (m *FileVersionManager) CaptureLocal(
 	root *os.Root,
 	relPath, sourceAction, runID string,
 ) error {
+	return m.CaptureLocalPath(ctx, task, root, relPath, relPath, sourceAction, runID)
+}
+
+// CaptureLocalPath archives an existing regular local file from actualRelPath
+// while indexing the version under logical relPath.
+func (m *FileVersionManager) CaptureLocalPath(
+	ctx context.Context,
+	task engine.TaskSpec,
+	root *os.Root,
+	relPath, actualRelPath, sourceAction, runID string,
+) error {
 	enabled, _, _, err := m.settings(ctx)
 	if err != nil {
 		return err
@@ -112,7 +123,11 @@ func (m *FileVersionManager) CaptureLocal(
 	if err != nil {
 		return err
 	}
-	name := filepath.FromSlash(clean)
+	cleanActual, err := cleanVersionRelPath(actualRelPath)
+	if err != nil {
+		return err
+	}
+	name := filepath.FromSlash(cleanActual)
 	before, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -207,6 +222,17 @@ func (m *FileVersionManager) CaptureRemote(
 	backend provider.Backend,
 	relPath, sourceAction, runID string,
 ) error {
+	return m.CaptureRemotePath(ctx, task, backend, relPath, relPath, sourceAction, runID)
+}
+
+// CaptureRemotePath streams and archives the current remote regular file from
+// actualRelPath while indexing the version under logical relPath.
+func (m *FileVersionManager) CaptureRemotePath(
+	ctx context.Context,
+	task engine.TaskSpec,
+	backend provider.Backend,
+	relPath, actualRelPath, sourceAction, runID string,
+) error {
 	enabled, _, _, err := m.settings(ctx)
 	if err != nil {
 		return err
@@ -221,7 +247,11 @@ func (m *FileVersionManager) CaptureRemote(
 	if err != nil {
 		return err
 	}
-	before, err := backend.Stat(ctx, clean)
+	cleanActual, err := cleanVersionRelPath(actualRelPath)
+	if err != nil {
+		return err
+	}
+	before, err := backend.Stat(ctx, cleanActual)
 	if errors.Is(err, provider.ErrNotFound) {
 		return nil
 	}
@@ -232,7 +262,7 @@ func (m *FileVersionManager) CaptureRemote(
 		return nil
 	}
 
-	src, err := backend.Open(ctx, clean, 0)
+	src, err := backend.Open(ctx, cleanActual, 0)
 	if err != nil {
 		return fmt.Errorf("open remote version source %q: %w", clean, err)
 	}
@@ -254,7 +284,7 @@ func (m *FileVersionManager) CaptureRemote(
 		_ = tmp.Close()
 		return fmt.Errorf("archive remote version %q: %w", clean, err)
 	}
-	after, statErr := backend.Stat(ctx, clean)
+	after, statErr := backend.Stat(ctx, cleanActual)
 	if statErr != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("revalidate remote version source %q: %w", clean, statErr)

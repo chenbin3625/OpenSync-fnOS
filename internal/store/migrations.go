@@ -384,6 +384,15 @@ ALTER TABLE sync_tasks ADD COLUMN compression_level INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE sync_tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';
 `,
 	},
+	{
+		version: 15,
+		name:    "task_normalize_nfc",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN normalize_nfc INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

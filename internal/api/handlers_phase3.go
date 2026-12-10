@@ -83,6 +83,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		CompressionEnabled  *bool     `json:"compression_enabled"`
 		CompressionMode     *string   `json:"compression_mode"`
 		CompressionLevel    *int      `json:"compression_level"`
+		NormalizeNFC        *bool     `json:"normalize_nfc"`
 		Enabled             *bool     `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -246,6 +247,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.CompressionLevel != nil {
 		existing.CompressionLevel = *req.CompressionLevel
+	}
+	if req.NormalizeNFC != nil {
+		existing.NormalizeNFC = *req.NormalizeNFC
 	}
 	if err := s.validateTaskCompression(r.Context(), existing.RemoteID, existing.CompressionEnabled); err != nil {
 		writeError(w, http.StatusBadRequest, "COMPRESSION_UNSUPPORTED", err.Error())

@@ -4873,6 +4873,7 @@ export default function CreateConnectionWizard({
   const [compressionEnabled, setCompressionEnabled] = useState(false);
   const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
   const [compressionLevel, setCompressionLevel] = useState(0);
+  const [normalizeNFC, setNormalizeNFC] = useState(false);
 
   // Step 2 bottom-left Advanced Settings sub-modal
   const [advOpen, setAdvOpen] = useState(false);
@@ -5249,6 +5250,7 @@ export default function CreateConnectionWizard({
         compression_enabled: compressionEnabled,
         compression_mode: compressionEnabled ? compressionMode : '',
         compression_level: compressionEnabled ? compressionLevel : 0,
+        normalize_nfc: normalizeNFC,
       });
 
       // Mark completed before any further calls so modal close never deletes the remote
@@ -5817,6 +5819,23 @@ export default function CreateConnectionWizard({
                     </div>
                   </div>
                 )}
+              </Card>
+
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6 }}
+              >
+                <div style={FIELD_HEADER_STYLE}>
+                  <Checkbox
+                    checked={normalizeNFC}
+                    onChange={(e) => setNormalizeNFC(Boolean(e.target.checked))}
+                  >
+                    <Text strong>NFD 文件名规范化为 NFC</Text>
+                  </Checkbox>
+                  <Text size="small" type="tertiary">
+                    将 macOS 等系统产生的 NFD 分解文件名统一规范化为 NFC 进行比对与新文件写入，并兼容已有原始路径。
+                  </Text>
+                </div>
               </Card>
             </>
           )}

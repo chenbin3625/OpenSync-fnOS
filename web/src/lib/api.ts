@@ -676,6 +676,7 @@ export interface SyncTaskItem {
   compression_enabled?: boolean;
   compression_mode?: 'gzip' | 'zstd' | '';
   compression_level?: number;
+  normalize_nfc?: boolean;
   mass_delete_threshold?: number;
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;

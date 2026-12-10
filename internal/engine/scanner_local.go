@@ -204,13 +204,17 @@ func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, ba
 }
 
 func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, sizeFilter FileSizeFilter) (map[string]LocalEntry, LocalScanReport, error) {
+	return scanLocalRootWithNFC(ctx, root, ignore, baseline, preferredHash, sizeFilter, false)
+}
+
+func scanLocalRootWithNFC(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, sizeFilter FileSizeFilter, normalizeNFC bool) (map[string]LocalEntry, LocalScanReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LocalScanReport{}, err
 	}
 	entries := make(map[string]LocalEntry)
 	var report LocalScanReport
 
-	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, sizeFilter); err != nil {
+	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, sizeFilter, normalizeNFC); err != nil {
 		return nil, report, err
 	}
 	if err := verifyOpenedLocalRoot(root); err != nil {
@@ -230,13 +234,15 @@ func walkLocalSubtree(
 	report *LocalScanReport,
 	preferredHash provider.HashAlgo,
 	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
 ) error {
-	return fs.WalkDir(root.FS(), startRel, func(relPath string, d fs.DirEntry, err error) error {
+	return fs.WalkDir(root.FS(), startRel, func(rawRelPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		relPath := NormalizeRelPathNFC(rawRelPath, normalizeNFC)
 		if err != nil {
-			if relPath == "." {
+			if rawRelPath == "." {
 				return wrapPermissionHint("scan local root", root.Name(), err)
 			}
 			// Skip vanished entries gracefully during concurrent local mutations.
@@ -245,7 +251,7 @@ func walkLocalSubtree(
 			}
 			if isPermissionError(err) {
 				isDir := d == nil || d.IsDir()
-				base := path.Base(relPath)
+				base := path.Base(rawRelPath)
 				if isReservedLocalName(base) || (ignore != nil && ignore.Match(relPath, isDir)) {
 					if d != nil && d.IsDir() {
 						return filepath.SkipDir
@@ -254,6 +260,10 @@ func walkLocalSubtree(
 				}
 				report.recordPermissionDenied(relPath)
 				preserveSkippedBaselineEntries(entries, baseline, relPath, isDir)
+				if entry, ok := entries[relPath]; ok && rawRelPath != relPath {
+					entry.RawRelPath = rawRelPath
+					entries[relPath] = entry
+				}
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -261,7 +271,7 @@ func walkLocalSubtree(
 			}
 			return err
 		}
-		if relPath == "." {
+		if rawRelPath == "." {
 			return nil
 		}
 		base := d.Name()
@@ -283,7 +293,8 @@ func walkLocalSubtree(
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
 			if baseEntry, ok := baseline[relPath]; ok {
 				entries[relPath] = LocalEntry{
-					RelPath: relPath, EntryType: baseEntry.EntryType, Size: baseEntry.Size,
+					RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath),
+					EntryType: baseEntry.EntryType, Size: baseEntry.Size,
 					ModTimeNs: baseEntry.LocalModTimeNs, Dev: baseEntry.LocalDev, Ino: baseEntry.LocalIno,
 					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
 					Skipped: true,
@@ -298,8 +309,13 @@ func walkLocalSubtree(
 			}
 			return nil
 		}
-		if !provider.ValidRelativePath(relPath) {
+		if !provider.ValidRelativePath(rawRelPath) || !provider.ValidRelativePath(relPath) {
 			return fmt.Errorf("local path %q cannot be represented without changing its name", relPath)
+		}
+		if prev, exists := entries[relPath]; exists && prev.ActualPath() != rawRelPath {
+			if _, statErr := root.Lstat(filepath.FromSlash(prev.ActualPath())); statErr == nil {
+				return fmt.Errorf("NFC 文件名冲突: 本地存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRelPath, relPath)
+			}
 		}
 
 		info, err := d.Info()
@@ -310,6 +326,10 @@ func walkLocalSubtree(
 			if isPermissionError(err) {
 				report.recordPermissionDenied(relPath)
 				preserveSkippedBaselineEntries(entries, baseline, relPath, isDir)
+				if entry, ok := entries[relPath]; ok && rawRelPath != relPath {
+					entry.RawRelPath = rawRelPath
+					entries[relPath] = entry
+				}
 				if isDir {
 					return filepath.SkipDir
 				}
@@ -318,7 +338,7 @@ func walkLocalSubtree(
 			return err
 		}
 
-		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, cached, report, preferredHash, sizeFilter)
+		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, rawRelPath, relPath, info, baseline, cached, report, preferredHash, sizeFilter)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -332,6 +352,7 @@ func walkLocalSubtree(
 func buildLocalEntryFromInfo(
 	ctx context.Context,
 	root *os.Root,
+	rawRelPath string,
 	relPath string,
 	info os.FileInfo,
 	baseline map[string]BaselineEntry,
@@ -343,10 +364,11 @@ func buildLocalEntryFromInfo(
 	isDir := info.IsDir()
 	dev, ino := extractDevIno(info)
 	entry := LocalEntry{
-		RelPath:   relPath,
-		ModTimeNs: info.ModTime().UnixNano(),
-		Dev:       dev,
-		Ino:       ino,
+		RelPath:    relPath,
+		RawRelPath: rawPathIfDiff(rawRelPath, relPath),
+		ModTimeNs:  info.ModTime().UnixNano(),
+		Dev:        dev,
+		Ino:        ino,
 	}
 	if isDir {
 		entry.EntryType = EntryDir
@@ -381,7 +403,7 @@ func buildLocalEntryFromInfo(
 			if entry.ModTimeNs != baseEntry.LocalModTimeNs || (baseEntry.LocalIno != 0 && ino != 0 && (dev != baseEntry.LocalDev || ino != baseEntry.LocalIno)) {
 				algo := selectLocalHashAlgo(preferredHash, baseEntry.LocalHashAlgo)
 				if algo != provider.HashNone && (entry.Hash == "" || !strings.EqualFold(entry.HashAlgo, string(algo))) {
-					sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(relPath), algo, entry.Size, entry.ModTimeNs)
+					sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(rawRelPath), algo, entry.Size, entry.ModTimeNs)
 					if hashErr != nil {
 						if os.IsNotExist(hashErr) {
 							return LocalEntry{}, true, nil
@@ -391,18 +413,19 @@ func buildLocalEntryFromInfo(
 							preserveSkippedBaselineEntries(map[string]LocalEntry{}, baseline, relPath, false)
 							if base, hasBase := baseline[relPath]; hasBase {
 								return LocalEntry{
-									RelPath:   relPath,
-									EntryType: base.EntryType,
-									Size:      base.Size,
-									ModTimeNs: base.LocalModTimeNs,
-									Dev:       base.LocalDev,
-									Ino:       base.LocalIno,
-									HashAlgo:  base.LocalHashAlgo,
-									Hash:      base.LocalHash,
-									Skipped:   true,
+									RelPath:    relPath,
+									RawRelPath: rawPathIfDiff(rawRelPath, relPath),
+									EntryType:  base.EntryType,
+									Size:       base.Size,
+									ModTimeNs:  base.LocalModTimeNs,
+									Dev:        base.LocalDev,
+									Ino:        base.LocalIno,
+									HashAlgo:   base.LocalHashAlgo,
+									Hash:       base.LocalHash,
+									Skipped:    true,
 								}, false, nil
 							}
-							return LocalEntry{RelPath: relPath, EntryType: EntryFile, Skipped: true}, false, nil
+							return LocalEntry{RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath), EntryType: EntryFile, Skipped: true}, false, nil
 						}
 						return LocalEntry{}, true, hashErr
 					}
@@ -484,6 +507,20 @@ func scanLocalPartialPaths(
 	preferredHash provider.HashAlgo,
 	sizeFilter FileSizeFilter,
 ) (map[string]LocalEntry, LocalScanReport, bool /* needFull */, error) {
+	return scanLocalPartialPathsWithNFC(ctx, root, ignore, baseline, existing, dirtyPaths, preferredHash, sizeFilter, false)
+}
+
+func scanLocalPartialPathsWithNFC(
+	ctx context.Context,
+	root *os.Root,
+	ignore *IgnoreMatcher,
+	baseline map[string]BaselineEntry,
+	existing map[string]LocalEntry,
+	dirtyPaths []string,
+	preferredHash provider.HashAlgo,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+) (map[string]LocalEntry, LocalScanReport, bool /* needFull */, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LocalScanReport{}, false, err
 	}
@@ -515,20 +552,25 @@ func scanLocalPartialPaths(
 		return false
 	}
 
-	for _, relPath := range unique {
+	for _, rawRelPath := range unique {
 		if err := ctx.Err(); err != nil {
 			return nil, report, false, err
 		}
+		relPath := NormalizeRelPathNFC(rawRelPath, normalizeNFC)
 		if isCoveredByWalkedDir(relPath) {
 			continue
 		}
 
-		base := path.Base(relPath)
-		name := filepath.FromSlash(relPath)
+		base := path.Base(rawRelPath)
+		name := filepath.FromSlash(rawRelPath)
 		info, statErr := root.Lstat(name)
 		if statErr != nil {
 			if os.IsNotExist(statErr) {
-				pruneLocalEntrySubtree(out, relPath)
+				if prev, ok := out[relPath]; !ok || prev.ActualPath() == rawRelPath {
+					pruneLocalEntrySubtree(out, relPath)
+				} else if _, prevErr := root.Lstat(filepath.FromSlash(prev.ActualPath())); os.IsNotExist(prevErr) {
+					pruneLocalEntrySubtree(out, relPath)
+				}
 				continue
 			}
 			if isPermissionError(statErr) {
@@ -541,6 +583,10 @@ func scanLocalPartialPaths(
 				}
 				report.recordPermissionDenied(relPath)
 				preserveSkippedBaselineEntries(out, baseline, relPath, isDir)
+				if entry, ok := out[relPath]; ok && rawRelPath != relPath {
+					entry.RawRelPath = rawRelPath
+					out[relPath] = entry
+				}
 				continue
 			}
 			return nil, report, false, statErr
@@ -554,8 +600,13 @@ func scanLocalPartialPaths(
 			pruneLocalEntrySubtree(out, relPath)
 			continue
 		}
-		if !provider.ValidRelativePath(relPath) {
+		if !provider.ValidRelativePath(rawRelPath) || !provider.ValidRelativePath(relPath) {
 			return nil, report, false, fmt.Errorf("local path %q cannot be represented without changing its name", relPath)
+		}
+		if prev, exists := out[relPath]; exists && prev.ActualPath() != rawRelPath {
+			if _, prevErr := root.Lstat(filepath.FromSlash(prev.ActualPath())); prevErr == nil {
+				return nil, report, false, fmt.Errorf("NFC 文件名冲突: 本地存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRelPath, relPath)
+			}
 		}
 
 		modeType := info.Mode().Type()
@@ -563,7 +614,8 @@ func scanLocalPartialPaths(
 			pruneLocalEntrySubtree(out, relPath)
 			if baseEntry, ok := baseline[relPath]; ok {
 				out[relPath] = LocalEntry{
-					RelPath: relPath, EntryType: baseEntry.EntryType, Size: baseEntry.Size,
+					RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath),
+					EntryType: baseEntry.EntryType, Size: baseEntry.Size,
 					ModTimeNs: baseEntry.LocalModTimeNs, Dev: baseEntry.LocalDev, Ino: baseEntry.LocalIno,
 					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
 					Skipped: true,
@@ -573,18 +625,20 @@ func scanLocalPartialPaths(
 		}
 
 		// Ensure ancestor directory records exist in out for newly created nested paths.
-		for _, anc := range AncestorDirs(relPath) {
+		for _, rawAnc := range AncestorDirs(rawRelPath) {
+			anc := NormalizeRelPathNFC(rawAnc, normalizeNFC)
 			if _, ok := out[anc]; ok {
 				continue
 			}
-			if ancInfo, aerr := root.Lstat(filepath.FromSlash(anc)); aerr == nil && ancInfo.IsDir() {
+			if ancInfo, aerr := root.Lstat(filepath.FromSlash(rawAnc)); aerr == nil && ancInfo.IsDir() {
 				dev, ino := extractDevIno(ancInfo)
 				out[anc] = LocalEntry{
-					RelPath:   anc,
-					EntryType: EntryDir,
-					ModTimeNs: ancInfo.ModTime().UnixNano(),
-					Dev:       dev,
-					Ino:       ino,
+					RelPath:    anc,
+					RawRelPath: rawPathIfDiff(rawAnc, anc),
+					EntryType:  EntryDir,
+					ModTimeNs:  ancInfo.ModTime().UnixNano(),
+					Dev:        dev,
+					Ino:        ino,
 				}
 			}
 		}
@@ -592,7 +646,7 @@ func scanLocalPartialPaths(
 		if isDir {
 			walkedDirs[relPath] = true
 			pruneLocalEntrySubtree(out, relPath)
-			if err := walkLocalSubtree(ctx, root, relPath, ignore, baseline, existing, out, &report, preferredHash, sizeFilter); err != nil {
+			if err := walkLocalSubtree(ctx, root, rawRelPath, ignore, baseline, existing, out, &report, preferredHash, sizeFilter, normalizeNFC); err != nil {
 				return nil, report, false, err
 			}
 			continue
@@ -602,7 +656,7 @@ func scanLocalPartialPaths(
 		if prev, ok := out[relPath]; ok && prev.EntryType == EntryDir {
 			pruneLocalEntrySubtree(out, relPath)
 		}
-		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, existing, &report, preferredHash, sizeFilter)
+		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, rawRelPath, relPath, info, baseline, existing, &report, preferredHash, sizeFilter)
 		if buildErr != nil {
 			return nil, report, false, buildErr
 		}
@@ -736,7 +790,7 @@ func populateCrossSideLocalHashes(
 			}
 		}
 
-		sum, okMatch, err := computeVerifiedFileHash(ctx, root, filepath.FromSlash(p), remAlgo, loc.Size, loc.ModTimeNs)
+		sum, okMatch, err := computeVerifiedFileHash(ctx, root, filepath.FromSlash(loc.ActualPath()), remAlgo, loc.Size, loc.ModTimeNs)
 		if err != nil {
 			if os.IsNotExist(err) {
 				delete(localSnap, p)

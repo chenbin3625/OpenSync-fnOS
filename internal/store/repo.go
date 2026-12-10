@@ -198,6 +198,7 @@ type SyncTask struct {
 	CompressionEnabled  bool     `json:"compression_enabled"`
 	CompressionMode     string   `json:"compression_mode"`
 	CompressionLevel    int      `json:"compression_level"`
+	NormalizeNFC        bool     `json:"normalize_nfc"`
 	Enabled             bool     `json:"enabled"`
 	Status              string   `json:"status"`
 	LastError           string   `json:"last_error"`
@@ -660,15 +661,15 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 			priority, conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-			compression_enabled, compression_mode, compression_level,
+			compression_enabled, compression_mode, compression_level, normalize_nfc,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
-		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel,
+		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC),
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
 	if err != nil {
@@ -684,7 +685,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-		       compression_enabled, compression_mode, compression_level,
+		       compression_enabled, compression_mode, compression_level, normalize_nfc,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
 	`)
@@ -697,13 +698,13 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	for rows.Next() {
 		var t SyncTask
 		var rulesRaw string
-		var watchFlag, enabledFlag, compressionFlag int
+		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag int
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
-			&compressionFlag, &t.CompressionMode, &t.CompressionLevel,
+			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -711,6 +712,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		t.WatchEnabled = watchFlag == 1
 		t.Enabled = enabledFlag == 1
 		t.CompressionEnabled = compressionFlag == 1
+		t.NormalizeNFC = normalizeNFCFlag == 1
 		if err := json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules); err != nil {
 			return nil, fmt.Errorf("decode task %s ignore rules: %w", t.ID, err)
 		}

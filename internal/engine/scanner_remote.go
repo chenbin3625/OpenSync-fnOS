@@ -124,6 +124,20 @@ func scanRemote(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
+	return scanRemoteWithNFC(ctx, backend, ignore, existing, cursor, allowMissingRoot, baseline, sizeFilter, false)
+}
+
+func scanRemoteWithNFC(
+	ctx context.Context,
+	backend provider.Backend,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	cursor string,
+	allowMissingRoot bool,
+	baseline map[string]BaselineEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", false, err
 	}
@@ -149,7 +163,7 @@ func scanRemote(
 			resetRequired = true
 		}
 		if !resetRequired {
-			merged, needFull := applyDeltaChanges(existing, changes, ignore, sizeFilter)
+			merged, needFull := applyDeltaChanges(existing, changes, ignore, sizeFilter, normalizeNFC)
 			if !needFull {
 				if deltaNext == "" {
 					deltaNext = cursor
@@ -180,7 +194,7 @@ func scanRemote(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -201,26 +215,43 @@ func scanRemotePartialDirs(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 ) (map[string]RemoteEntry, error) {
+	return scanRemotePartialDirsWithNFC(ctx, backend, caps, ignore, existing, dirtyDirs, baseline, sizeFilter, false)
+}
+
+func scanRemotePartialDirsWithNFC(
+	ctx context.Context,
+	backend provider.Backend,
+	caps provider.Capabilities,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	dirtyDirs []string,
+	baseline map[string]BaselineEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+) (map[string]RemoteEntry, error) {
 	out := applyRemoteSizeLimit(existing, sizeFilter)
 
 	checked := make(map[string]bool, len(dirtyDirs))
-	for _, rawDir := range dirtyDirs {
-		dir := NormalizeRelPath(rawDir)
+	for _, rawDirArg := range dirtyDirs {
+		dir := NormalizeRelPathNFC(NormalizeRelPath(rawDirArg), normalizeNFC)
 		if checked[dir] {
 			continue
 		}
 		checked[dir] = true
+		rawDir := ""
 		if dir != "" {
-			if _, known := out[dir]; !known {
+			dirEntry, known := out[dir]
+			if !known {
 				// Directory is not yet on remote; no remote listing needed.
 				continue
 			}
+			rawDir = dirEntry.ActualPath()
 		}
 
 		var rawItems []provider.RemoteEntry
 		err := scanRemoteRetry(ctx, backend, func() error {
 			var lerr error
-			rawItems, lerr = backend.List(ctx, dir)
+			rawItems, lerr = backend.List(ctx, rawDir)
 			return lerr
 		})
 		if err != nil {
@@ -234,14 +265,14 @@ func scanRemotePartialDirs(
 				}
 				continue
 			}
-			return nil, fmt.Errorf("list remote %q: %w", dir, err)
+			return nil, fmt.Errorf("list remote %q: %w", rawDir, err)
 		}
 
-		filtered, err := normalizeListedItems(dir, rawItems, caps)
+		filtered, err := normalizeListedItems(rawDir, rawItems, caps)
 		if err != nil {
 			return nil, err
 		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, sizeFilter)
+		resolved, err := recoverRemoteSwaps(ctx, backend, rawDir, dir, filtered, baseline, out, sizeFilter, normalizeNFC)
 		if err != nil {
 			return nil, err
 		}
@@ -254,10 +285,12 @@ func scanRemotePartialDirs(
 			}
 		}
 		seenNow := make(map[string]bool, len(filtered))
+		seenRaw := make(map[string]string, len(filtered))
 		for _, it := range filtered {
-			rel := it.RelPath
-			if strings.HasPrefix(path.Base(rel), swapTempPrefix) {
-				if _, ok := resolved[rel]; ok {
+			rawRel := it.RelPath
+			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
+			if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
+				if _, ok := resolved[rawRel]; ok {
 					continue
 				}
 				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
@@ -268,8 +301,12 @@ func scanRemotePartialDirs(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
+			if prevRaw, dup := seenRaw[rel]; dup && prevRaw != rawRel {
+				return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prevRaw, rawRel, rel)
+			}
+			seenRaw[rel] = rawRel
 			seenNow[rel] = true
-			out[rel] = remoteEntryFromListed(rel, it, sizeFilter)
+			out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
 		}
 		for _, target := range resolved {
 			if target != "" {
@@ -325,6 +362,7 @@ func applyDeltaChanges(
 	changes []provider.DeltaChange,
 	ignore *IgnoreMatcher,
 	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
 ) (map[string]RemoteEntry, bool /* needFullRescan */) {
 	out := make(map[string]RemoteEntry, len(existing))
 	idToPath := make(map[string]string, len(existing))
@@ -381,56 +419,70 @@ func applyDeltaChanges(
 		delete(rootParentIDs, id)
 	}
 
-	resolveParentJoin := func(parentID, name string) (string, bool) {
-		if name == "" || parentID == "" {
-			return "", false
+	resolveParentJoin := func(parentID, rawName string) (string, string, bool) {
+		if rawName == "" || parentID == "" {
+			return "", "", false
 		}
+		normName := NormalizeRelPathNFC(rawName, normalizeNFC)
 		if parentRel, ok := idToPath[parentID]; ok && parentRel != "" {
-			return parentRel + "/" + name, true
+			parentRaw := parentRel
+			if pe, hasParent := out[parentRel]; hasParent {
+				parentRaw = pe.ActualPath()
+			}
+			return parentRel + "/" + normName, parentRaw + "/" + rawName, true
 		}
 		if parentRel, ok := ignoredIDToPath[parentID]; ok && parentRel != "" {
-			return parentRel + "/" + name, true
+			return parentRel + "/" + normName, parentRel + "/" + rawName, true
 		}
 		if rootParentIDs[parentID] {
-			return name, true
+			return normName, rawName, true
 		}
-		return "", false
+		return "", "", false
 	}
 
-	resolveChangePath := func(ch provider.DeltaChange) string {
+	resolveChangePath := func(ch provider.DeltaChange) (string, string) {
 		if ch.RelPath != "" {
-			return ch.RelPath
+			rawRel := ch.RelPath
+			return NormalizeRelPathNFC(rawRel, normalizeNFC), rawRel
 		}
 		if ch.Deleted {
 			if ch.RemoteID != "" {
 				if p, ok := idToPath[ch.RemoteID]; ok && p != "" {
-					return p
+					raw := p
+					if existingEntry, has := out[p]; has {
+						raw = existingEntry.ActualPath()
+					}
+					return p, raw
 				}
 				if p, ok := ignoredIDToPath[ch.RemoteID]; ok && p != "" {
-					return p
+					return p, p
 				}
 			}
-			if rel, ok := resolveParentJoin(ch.ParentID, ch.Name); ok {
-				return rel
+			if rel, raw, ok := resolveParentJoin(ch.ParentID, ch.Name); ok {
+				return rel, raw
 			}
-			return ""
+			return "", ""
 		}
 		if ch.ParentID != "" && ch.Name != "" {
-			if rel, ok := resolveParentJoin(ch.ParentID, ch.Name); ok {
-				return rel
+			if rel, raw, ok := resolveParentJoin(ch.ParentID, ch.Name); ok {
+				return rel, raw
 			}
 			// Defer to subsequent pass so a parent dir created in the same batch can register first.
-			return ""
+			return "", ""
 		}
 		if ch.RemoteID != "" {
 			if p, ok := idToPath[ch.RemoteID]; ok && p != "" {
-				return p
+				raw := p
+				if existingEntry, has := out[p]; has {
+					raw = existingEntry.ActualPath()
+				}
+				return p, raw
 			}
 			if p, ok := ignoredIDToPath[ch.RemoteID]; ok && p != "" {
-				return p
+				return p, p
 			}
 		}
-		return ""
+		return "", ""
 	}
 
 	applied := make([]bool, len(changes))
@@ -450,7 +502,7 @@ func applyDeltaChanges(
 				return nil, true
 			}
 
-			rel := resolveChangePath(ch)
+			rel, rawRel := resolveChangePath(ch)
 			if rel == "" {
 				if ch.RemoteID != "" {
 					blockedID[ch.RemoteID] = true
@@ -507,6 +559,9 @@ func applyDeltaChanges(
 				if existingAtRel.RemoteID != "" && ch.RemoteID != "" && existingAtRel.RemoteID != ch.RemoteID {
 					return nil, true
 				}
+				if ch.RemoteID == "" && existingAtRel.ActualPath() != rawRel {
+					return nil, true
+				}
 				prevParentID = existingAtRel.RemoteParentID
 			}
 
@@ -514,6 +569,10 @@ func applyDeltaChanges(
 			if ch.RemoteID != "" {
 				if oldPath, existed := idToPath[ch.RemoteID]; existed && oldPath != rel {
 					oldEntry, hasOld := out[oldPath]
+					oldRaw := oldPath
+					if hasOld {
+						oldRaw = oldEntry.ActualPath()
+					}
 					if hasOld && ParentPath(oldPath) == ParentPath(rel) && prevParentID == "" {
 						prevParentID = oldEntry.RemoteParentID
 					}
@@ -529,7 +588,9 @@ func applyDeltaChanges(
 						}
 						for _, child := range movedChildren {
 							newChildPath := rel + strings.TrimPrefix(child.RelPath, oldPath)
+							newChildRaw := rawRel + strings.TrimPrefix(child.ActualPath(), oldRaw)
 							child.RelPath = newChildPath
+							child.RawRelPath = rawPathIfDiff(newChildRaw, newChildPath)
 							if !isReservedRemotePath(newChildPath) && (ignore == nil || !ignore.Match(newChildPath, child.EntryType == EntryDir)) {
 								out[newChildPath] = child
 								if child.RemoteID != "" {
@@ -555,11 +616,18 @@ func applyDeltaChanges(
 			}
 
 			// Ensure ancestor directory records exist for newly introduced nested paths.
-			for _, anc := range AncestorDirs(rel) {
+			ancs := AncestorDirs(rel)
+			rawAncs := AncestorDirs(rawRel)
+			for idx, anc := range ancs {
 				if _, ok := out[anc]; !ok {
+					rawAnc := anc
+					if idx < len(rawAncs) {
+						rawAnc = rawAncs[idx]
+					}
 					out[anc] = RemoteEntry{
-						RelPath:   anc,
-						EntryType: EntryDir,
+						RelPath:    anc,
+						RawRelPath: rawPathIfDiff(rawAnc, anc),
+						EntryType:  EntryDir,
 					}
 				}
 			}
@@ -574,6 +642,7 @@ func applyDeltaChanges(
 			}
 			out[rel] = RemoteEntry{
 				RelPath:        rel,
+				RawRelPath:     rawPathIfDiff(rawRel, rel),
 				EntryType:      etype,
 				RemoteID:       ch.RemoteID,
 				RemoteParentID: remoteParentID,
@@ -621,6 +690,11 @@ func applyDeltaChanges(
 	return out, false
 }
 
+type bfsRemoteDir struct {
+	rawDir     string
+	logicalDir string
+}
+
 func scanRemoteFullBFS(
 	ctx context.Context,
 	backend provider.Backend,
@@ -629,47 +703,52 @@ func scanRemoteFullBFS(
 	allowMissingRoot bool,
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
 ) (map[string]RemoteEntry, error) {
 	out := make(map[string]RemoteEntry)
-	queue := []string{""}
+	queue := []bfsRemoteDir{{rawDir: "", logicalDir: ""}}
 	visited := map[string]bool{"": true}
 
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		dir := queue[0]
+		cur := queue[0]
 		queue = queue[1:]
 
 		var rawItems []provider.RemoteEntry
 		err := scanRemoteRetry(ctx, backend, func() error {
 			var lerr error
-			rawItems, lerr = backend.List(ctx, dir)
+			rawItems, lerr = backend.List(ctx, cur.rawDir)
 			return lerr
 		})
 		if err != nil {
-			if dir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
+			if cur.rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
 				return out, nil
 			}
-			return nil, fmt.Errorf("list remote %q: %w", dir, err)
+			return nil, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
 		}
 
-		filtered, err := normalizeListedItems(dir, rawItems, caps)
+		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps)
 		if err != nil {
 			return nil, err
 		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, sizeFilter)
+		resolved, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, it := range filtered {
-			rel := it.RelPath
-			if _, exists := out[rel]; exists {
+			rawRel := it.RelPath
+			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
+			if prev, exists := out[rel]; exists {
+				if prev.ActualPath() != rawRel {
+					return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
+				}
 				return nil, fmt.Errorf("duplicate remote path %q", rel)
 			}
-			if strings.HasPrefix(path.Base(rel), swapTempPrefix) {
-				if _, ok := resolved[rel]; ok {
+			if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
+				if _, ok := resolved[rawRel]; ok {
 					continue
 				}
 				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
@@ -680,11 +759,11 @@ func scanRemoteFullBFS(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			out[rel] = remoteEntryFromListed(rel, it, sizeFilter)
+			out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
 
 			if it.IsDir && !visited[rel] {
 				visited[rel] = true
-				queue = append(queue, rel)
+				queue = append(queue, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
 			}
 		}
 	}
@@ -708,11 +787,13 @@ func scanRemoteFullBFS(
 func recoverRemoteSwaps(
 	ctx context.Context,
 	backend provider.Backend,
-	dir string,
+	rawDir string,
+	logicalDir string,
 	listed []provider.RemoteEntry,
 	baseline map[string]BaselineEntry,
 	out map[string]RemoteEntry,
 	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
 ) (map[string]string, error) {
 	swaps := make([]provider.RemoteEntry, 0, 1)
 	current := make(map[string]bool, len(listed))
@@ -721,7 +802,7 @@ func recoverRemoteSwaps(
 			swaps = append(swaps, it)
 			continue
 		}
-		current[it.RelPath] = true
+		current[NormalizeRelPathNFC(it.RelPath, normalizeNFC)] = true
 	}
 	if len(swaps) == 0 {
 		return nil, nil
@@ -730,7 +811,7 @@ func recoverRemoteSwaps(
 	baselineByFID := make(map[string]BaselineEntry)
 	baselineInDir := 0
 	for p, b := range baseline {
-		if ParentPath(p) != dir || b.EntryType != EntryFile {
+		if ParentPath(p) != logicalDir || b.EntryType != EntryFile {
 			continue
 		}
 		baselineInDir++
@@ -743,10 +824,11 @@ func recoverRemoteSwaps(
 	var unmatched []provider.RemoteEntry
 	for _, it := range swaps {
 		b, ok := baselineByFID[it.RemoteID]
-		if !ok || ParentPath(b.RelPath) != dir {
+		if !ok || ParentPath(b.RelPath) != logicalDir {
 			unmatched = append(unmatched, it)
 			continue
 		}
+		delete(out, b.RelPath)
 		delete(out, it.RelPath)
 		if current[b.RelPath] {
 			if err := scanRemoteRetry(ctx, backend, func() error {
@@ -758,12 +840,16 @@ func recoverRemoteSwaps(
 			slog.Info("removed leftover remote swap", "path", it.RelPath, "replacement", b.RelPath)
 			continue
 		}
-		if err := scanRemoteRetry(ctx, backend, func() error {
-			return backend.Move(ctx, it.RelPath, b.RelPath)
-		}); err != nil {
-			return nil, fmt.Errorf("restore remote swap %q to %q: %w", it.RelPath, b.RelPath, err)
+		targetRaw := path.Base(b.RelPath)
+		if rawDir != "" {
+			targetRaw = rawDir + "/" + targetRaw
 		}
-		out[b.RelPath] = remoteEntryFromListed(b.RelPath, it, sizeFilter)
+		if err := scanRemoteRetry(ctx, backend, func() error {
+			return backend.Move(ctx, it.RelPath, targetRaw)
+		}); err != nil {
+			return nil, fmt.Errorf("restore remote swap %q to %q: %w", it.RelPath, targetRaw, err)
+		}
+		out[b.RelPath] = remoteEntryFromListed(b.RelPath, targetRaw, it, sizeFilter)
 		current[b.RelPath] = true
 		resolved[it.RelPath] = b.RelPath
 		slog.Warn("restored interrupted remote overwrite", "path", b.RelPath, "swap", it.RelPath)
@@ -774,7 +860,7 @@ func recoverRemoteSwaps(
 
 	missing := 0
 	for p, b := range baseline {
-		if ParentPath(p) != dir || b.EntryType != EntryFile {
+		if ParentPath(p) != logicalDir || b.EntryType != EntryFile {
 			continue
 		}
 		if !current[p] {
@@ -797,7 +883,7 @@ func recoverRemoteSwaps(
 	return resolved, nil
 }
 
-func remoteEntryFromListed(rel string, it provider.RemoteEntry, sizeFilter FileSizeFilter) RemoteEntry {
+func remoteEntryFromListed(rel, rawRel string, it provider.RemoteEntry, sizeFilter FileSizeFilter) RemoteEntry {
 	etype := EntryFile
 	sz := it.Size
 	if it.IsDir {
@@ -806,6 +892,7 @@ func remoteEntryFromListed(rel string, it provider.RemoteEntry, sizeFilter FileS
 	}
 	return RemoteEntry{
 		RelPath:        rel,
+		RawRelPath:     rawPathIfDiff(rawRel, rel),
 		EntryType:      etype,
 		RemoteID:       it.RemoteID,
 		RemoteParentID: it.ParentID,

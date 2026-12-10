@@ -402,7 +402,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	go func() {
 		defer wg.Done()
 		var discovered, processed int
-		localSnap, localErr = scanLocalForAudit(scanCtx, localRoot, ignore, sizeFilter, algo, func() {
+		localSnap, localErr = scanLocalForAudit(scanCtx, localRoot, ignore, sizeFilter, algo, spec.NormalizeNFC, func() {
 			discovered++
 			processed++
 			progress.setScanned(discovered, processed)
@@ -414,7 +414,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	go func() {
 		defer wg.Done()
 		allowMissingRoot := len(baseline) == 0 && spec.Mode != ModeDownloadOnly
-		remoteSnap, remoteErr = scanRemoteForAudit(scanCtx, backend, caps, ignore, allowMissingRoot)
+		remoteSnap, remoteErr = scanRemoteForAudit(scanCtx, backend, caps, ignore, allowMissingRoot, spec.NormalizeNFC)
 		if remoteErr != nil {
 			cancelScan()
 		}
@@ -520,18 +520,21 @@ func scanLocalForAudit(
 	ignore *IgnoreMatcher,
 	sizeFilter FileSizeFilter,
 	algo provider.HashAlgo,
+	normalizeNFC bool,
 	afterFile func(),
 ) (map[string]*auditLocalEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	out := make(map[string]*auditLocalEntry)
-	err := fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, walkErr error) error {
+	rawByLogical := make(map[string]string)
+	err := fs.WalkDir(root.FS(), ".", func(rawRelPath string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		relPath := NormalizeRelPathNFC(rawRelPath, normalizeNFC)
 		if walkErr != nil {
-			if relPath == "." {
+			if rawRelPath == "." {
 				return wrapPermissionHint("audit local root", root.Name(), walkErr)
 			}
 			if isPermissionError(walkErr) || os.IsNotExist(walkErr) {
@@ -543,7 +546,7 @@ func scanLocalForAudit(
 			}
 			return walkErr
 		}
-		if relPath == "." {
+		if rawRelPath == "." {
 			return nil
 		}
 		base := d.Name()
@@ -567,10 +570,14 @@ func scanLocalForAudit(
 			}
 			return nil
 		}
+		if prevRaw, exists := rawByLogical[relPath]; exists && prevRaw != rawRelPath {
+			return fmt.Errorf("NFC 文件名冲突: 本地存在 %q 与 %q（规范化后均为 %q）", prevRaw, rawRelPath, relPath)
+		}
+		rawByLogical[relPath] = rawRelPath
 		if isDir {
 			return nil
 		}
-		if !provider.ValidRelativePath(relPath) {
+		if !provider.ValidRelativePath(rawRelPath) || !provider.ValidRelativePath(relPath) {
 			out[relPath] = &auditLocalEntry{RelPath: relPath, ErrMsg: "本地路径包含无法表示的字符"}
 			afterFile()
 			return nil
@@ -592,7 +599,7 @@ func scanLocalForAudit(
 			afterFile()
 			return nil
 		}
-		sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(relPath), algo, info.Size(), info.ModTime().UnixNano())
+		sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(rawRelPath), algo, info.Size(), info.ModTime().UnixNano())
 		if hashErr != nil {
 			entry.ErrMsg = hashErr.Error()
 		} else if !matches {
@@ -622,48 +629,53 @@ func scanRemoteForAudit(
 	caps provider.Capabilities,
 	ignore *IgnoreMatcher,
 	allowMissingRoot bool,
+	normalizeNFC bool,
 ) (map[string]RemoteEntry, error) {
 	out := make(map[string]RemoteEntry)
-	queue := []string{""}
+	queue := []bfsRemoteDir{{rawDir: "", logicalDir: ""}}
 	visited := map[string]bool{"": true}
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		dir := queue[0]
+		cur := queue[0]
 		queue = queue[1:]
 
 		var rawItems []provider.RemoteEntry
 		err := scanRemoteRetry(ctx, backend, func() error {
 			var lerr error
-			rawItems, lerr = backend.List(ctx, dir)
+			rawItems, lerr = backend.List(ctx, cur.rawDir)
 			return lerr
 		})
 		if err != nil {
-			if dir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
+			if cur.rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
 				return out, nil
 			}
-			return nil, fmt.Errorf("list remote %q: %w", dir, err)
+			return nil, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
 		}
-		filtered, err := normalizeListedItems(dir, rawItems, caps)
+		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps)
 		if err != nil {
 			return nil, err
 		}
 		for _, it := range filtered {
-			rel := it.RelPath
-			if isReservedRemotePath(rel) || strings.HasPrefix(strings.ToLower(pathBase(rel)), strings.ToLower(swapTempPrefix)) {
+			rawRel := it.RelPath
+			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
+			if isReservedRemotePath(rel) || strings.HasPrefix(strings.ToLower(pathBase(rawRel)), strings.ToLower(swapTempPrefix)) {
 				continue
 			}
-			if _, exists := out[rel]; exists {
+			if prev, exists := out[rel]; exists {
+				if prev.ActualPath() != rawRel {
+					return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
+				}
 				return nil, fmt.Errorf("duplicate remote path %q", rel)
 			}
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			out[rel] = remoteEntryFromListed(rel, it, FileSizeFilter{})
+			out[rel] = remoteEntryFromListed(rel, rawRel, it, FileSizeFilter{})
 			if it.IsDir && !visited[rel] {
 				visited[rel] = true
-				queue = append(queue, rel)
+				queue = append(queue, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
 			}
 		}
 	}

@@ -4,6 +4,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // EntryType distinguishes regular files from directories.
@@ -124,20 +126,31 @@ type BaselineEntry struct {
 
 // LocalEntry represents the currently scanned state of a local path.
 type LocalEntry struct {
-	RelPath   string    `json:"rel_path"`
-	EntryType EntryType `json:"entry_type"`
-	Size      int64     `json:"size"`
-	ModTimeNs int64     `json:"mtime_ns"`
-	Dev       uint64    `json:"dev"`
-	Ino       uint64    `json:"ino"`
-	HashAlgo  string    `json:"hash_algo,omitempty"`
-	Hash      string    `json:"hash,omitempty"`
-	Skipped   bool      `json:"-"`
+	RelPath    string    `json:"rel_path"`
+	RawRelPath string    `json:"raw_rel_path,omitempty"`
+	EntryType  EntryType `json:"entry_type"`
+	Size       int64     `json:"size"`
+	ModTimeNs  int64     `json:"mtime_ns"`
+	Dev        uint64    `json:"dev"`
+	Ino        uint64    `json:"ino"`
+	HashAlgo   string    `json:"hash_algo,omitempty"`
+	Hash       string    `json:"hash,omitempty"`
+	Skipped    bool      `json:"-"`
+}
+
+// ActualPath returns the raw filesystem relative path when it differs from the
+// NFC-normalized logical RelPath.
+func (e LocalEntry) ActualPath() string {
+	if e.RawRelPath != "" {
+		return e.RawRelPath
+	}
+	return e.RelPath
 }
 
 // RemoteEntry represents the currently scanned state of a remote path.
 type RemoteEntry struct {
 	RelPath        string    `json:"rel_path"`
+	RawRelPath     string    `json:"raw_rel_path,omitempty"`
 	EntryType      EntryType `json:"entry_type"`
 	RemoteID       string    `json:"remote_id,omitempty"`
 	RemoteParentID string    `json:"remote_parent_id,omitempty"`
@@ -147,6 +160,15 @@ type RemoteEntry struct {
 	Hash           string    `json:"hash,omitempty"`
 	ETag           string    `json:"etag,omitempty"`
 	Skipped        bool      `json:"-"`
+}
+
+// ActualPath returns the raw remote relative path when it differs from the
+// NFC-normalized logical RelPath.
+func (e RemoteEntry) ActualPath() string {
+	if e.RawRelPath != "" {
+		return e.RawRelPath
+	}
+	return e.RelPath
 }
 
 // ProviderCaps describes the storage backend capabilities relevant to diffing.
@@ -283,6 +305,21 @@ func NormalizeRelPath(p string) string {
 		return ""
 	}
 	return cleaned
+}
+
+// NormalizeRelPathNFC converts relPath to Unicode NFC when normalizeNFC is true.
+func NormalizeRelPathNFC(relPath string, normalizeNFC bool) string {
+	if !normalizeNFC || relPath == "" || norm.NFC.IsNormalString(relPath) {
+		return relPath
+	}
+	return norm.NFC.String(relPath)
+}
+
+func rawPathIfDiff(rawRelPath, logicalRelPath string) string {
+	if rawRelPath != "" && rawRelPath != logicalRelPath {
+		return rawRelPath
+	}
+	return ""
 }
 
 // ParentPath returns the POSIX parent relative path, or "" for root-level entries.

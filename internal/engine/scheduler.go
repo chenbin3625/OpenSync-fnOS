@@ -468,7 +468,8 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 		} else {
 			ignoreChanged = !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules)
 			if ignoreChanged || tr.spec.MinFileSizeBytes != spec.MinFileSizeBytes ||
-				tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes || tr.spec.LocalPath != spec.LocalPath {
+				tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes || tr.spec.LocalPath != spec.LocalPath ||
+				tr.spec.NormalizeNFC != spec.NormalizeNFC {
 				tr.localWatchSynced = false
 			}
 			tr.spec = spec
@@ -841,7 +842,8 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
 		tr.spec.MinFileSizeBytes != spec.MinFileSizeBytes ||
 		tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes ||
-		tr.spec.LocalPath != spec.LocalPath {
+		tr.spec.LocalPath != spec.LocalPath ||
+		tr.spec.NormalizeNFC != spec.NormalizeNFC {
 		tr.localWatchSynced = false
 	}
 	tr.spec = spec
@@ -1635,8 +1637,8 @@ func (s *Scheduler) executeTaskRun(
 				return
 			}
 			if len(dirtyPaths) <= maxPartialLocalPaths {
-				partialSnap, partialReport, needFull, partialErr := scanLocalPartialPaths(
-					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, sizeFilter,
+				partialSnap, partialReport, needFull, partialErr := scanLocalPartialPathsWithNFC(
+					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, sizeFilter, spec.NormalizeNFC,
 				)
 				if partialErr != nil {
 					localReport = partialReport
@@ -1652,7 +1654,7 @@ func (s *Scheduler) executeTaskRun(
 				}
 			}
 		}
-		localSnap, localReport, localErr = scanLocalRootWithReport(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter)
+		localSnap, localReport, localErr = scanLocalRootWithNFC(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
 		localFull = true
 		if localErr != nil {
 			cancelScan()
@@ -1668,14 +1670,14 @@ func (s *Scheduler) executeTaskRun(
 				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 				remoteFull = false
 			case len(changedDirs) <= maxPartialWatchDirs:
-				remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter)
+				remoteSnap, remoteErr = scanRemotePartialDirsWithNFC(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC)
 				remoteFull = false
 			case spec.ConflictPolicy == ConflictLocalWins:
 				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 				remoteFull = false
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-				remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter)
+				remoteSnap, nextCursor, remoteFull, remoteErr = scanRemoteWithNFC(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
 			}
 		}
 	} else {
@@ -1691,9 +1693,9 @@ func (s *Scheduler) executeTaskRun(
 			// parent directories (or reusing the cached remote tree under upload_only+local_wins).
 			if triggerType == TriggerWatch && !forceFullScan && !caps.SupportsDelta &&
 				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
-				dirtyDirs := collectDirtyParentDirs(dirtyPaths)
+				dirtyDirs := collectDirtyParentDirs(dirtyPaths, spec.NormalizeNFC)
 				if !dirtyOverflow && len(dirtyDirs) > 0 && len(dirtyDirs) <= maxPartialWatchDirs {
-					remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter)
+					remoteSnap, remoteErr = scanRemotePartialDirsWithNFC(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC)
 					remoteFull = false
 					if remoteErr != nil {
 						cancelScan()
@@ -1707,7 +1709,7 @@ func (s *Scheduler) executeTaskRun(
 				}
 			}
 			allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter)
+			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemoteWithNFC(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
 			if remoteErr != nil {
 				cancelScan()
 			}
@@ -1778,7 +1780,7 @@ func (s *Scheduler) executeTaskRun(
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && (!remoteFull || !localFull) {
 		if !localFull {
-			localSnap, localReport, localErr = scanLocalRootWithReport(runCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter)
+			localSnap, localReport, localErr = scanLocalRootWithNFC(runCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
 			if localErr != nil {
 				if finishIfCanceled() {
 					return
@@ -1789,7 +1791,7 @@ func (s *Scheduler) executeTaskRun(
 			localFull = true
 		}
 		if !remoteFull {
-			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter)
+			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemoteWithNFC(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC)
 			if remoteErr != nil {
 				if finishIfCanceled() {
 					return
@@ -2123,14 +2125,14 @@ func buildTaskIgnoreMatcher(userRules []string) *IgnoreMatcher {
 	return NewIgnoreMatcher(combined)
 }
 
-func collectDirtyParentDirs(dirtyPaths []string) []string {
+func collectDirtyParentDirs(dirtyPaths []string, normalizeNFC bool) []string {
 	if len(dirtyPaths) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(dirtyPaths))
 	dirs := make([]string, 0, len(dirtyPaths))
 	for _, p := range dirtyPaths {
-		norm := NormalizeRelPath(p)
+		norm := NormalizeRelPathNFC(NormalizeRelPath(p), normalizeNFC)
 		parent := ParentPath(norm)
 		if _, ok := seen[parent]; !ok {
 			seen[parent] = struct{}{}
@@ -2141,7 +2143,8 @@ func collectDirtyParentDirs(dirtyPaths []string) []string {
 }
 
 func localPersistedEqual(a, b LocalEntry) bool {
-	return a.EntryType == b.EntryType &&
+	return a.RawRelPath == b.RawRelPath &&
+		a.EntryType == b.EntryType &&
 		a.Size == b.Size &&
 		a.ModTimeNs == b.ModTimeNs &&
 		a.Dev == b.Dev &&
@@ -2151,7 +2154,8 @@ func localPersistedEqual(a, b LocalEntry) bool {
 }
 
 func remotePersistedEqual(a, b RemoteEntry) bool {
-	return a.EntryType == b.EntryType &&
+	return a.RawRelPath == b.RawRelPath &&
+		a.EntryType == b.EntryType &&
 		a.RemoteID == b.RemoteID &&
 		a.RemoteParentID == b.RemoteParentID &&
 		a.Size == b.Size &&

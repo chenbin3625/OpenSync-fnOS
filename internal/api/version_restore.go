@@ -101,6 +101,7 @@ func (s *Server) handleVersionTargets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
 		return
 	}
+	localActualRel, remoteActualRel := s.resolveVersionActualPaths(r.Context(), runtime.Task, relPath)
 	resp := versionTargetsResponse{}
 	if side == restoreSideLocal || side == restoreSideBoth {
 		root, err := s.openTaskLocalRoot(runtime)
@@ -108,7 +109,7 @@ func (s *Server) handleVersionTargets(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "TASK_ROOT_FAILED", err.Error())
 			return
 		}
-		target, err := localVersionTarget(root, relPath)
+		target, err := localVersionTarget(root, localActualRel)
 		_ = root.Close()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "VERSION_TARGET_LOCAL_FAILED", err.Error())
@@ -124,7 +125,7 @@ func (s *Server) handleVersionTargets(w http.ResponseWriter, r *http.Request) {
 		}
 		defer backend.Close()
 		_ = rem
-		target, err := remoteVersionTarget(r.Context(), backend, relPath)
+		target, err := remoteVersionTarget(r.Context(), backend, remoteActualRel)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "VERSION_TARGET_REMOTE_FAILED", err.Error())
 			return
@@ -235,13 +236,15 @@ func (s *Server) handleRestoreFileVersion(w http.ResponseWriter, r *http.Request
 		CompressionEnabled: runtime.Task.CompressionEnabled,
 		CompressionMode:    runtime.Task.CompressionMode,
 		CompressionLevel:   runtime.Task.CompressionLevel,
+		NormalizeNFC:       runtime.Task.NormalizeNFC,
 	}
+	localActualRel, remoteActualRel := s.resolveVersionActualPaths(ctx, runtime.Task, version.RelPath)
 	var (
 		localResult  *versionTarget
 		remoteResult *versionTarget
 	)
 	if side == restoreSideLocal || side == restoreSideBoth {
-		target, restoreErr := restoreLocalVersion(ctx, s.versions, taskSpec, localRoot, version,
+		target, restoreErr := restoreLocalVersion(ctx, s.versions, taskSpec, localRoot, version, localActualRel,
 			req.ExpectedLocal, req.ConfirmOverwrite)
 		if restoreErr != nil {
 			writeVersionRestoreError(w, restoreErr)
@@ -250,7 +253,7 @@ func (s *Server) handleRestoreFileVersion(w http.ResponseWriter, r *http.Request
 		localResult = &target
 	}
 	if side == restoreSideRemote || side == restoreSideBoth {
-		target, restoreErr := restoreRemoteVersion(ctx, s.versions, taskSpec, backend, version,
+		target, restoreErr := restoreRemoteVersion(ctx, s.versions, taskSpec, backend, version, remoteActualRel,
 			req.ExpectedRemote, req.ConfirmOverwrite)
 		if restoreErr != nil {
 			if localResult != nil {
@@ -510,19 +513,58 @@ func openVerifiedVersionArchive(manager *FileVersionManager, version store.FileV
 	return f, nil
 }
 
+func (s *Server) resolveVersionActualPaths(ctx context.Context, task store.SyncTask, logicalRel string) (localActual, remoteActual string) {
+	localActual = logicalRel
+	remoteActual = logicalRel
+	if !task.NormalizeNFC || s == nil || s.store == nil || logicalRel == "" {
+		return localActual, remoteActual
+	}
+	if localTree, err := s.store.LoadLocalTree(ctx, task.ID); err == nil {
+		if row, ok := localTree[logicalRel]; ok && row.RawRelPath != "" {
+			localActual = row.RawRelPath
+		} else {
+			ancs := engine.AncestorDirs(logicalRel)
+			for i := len(ancs) - 1; i >= 0; i-- {
+				if row, ok := localTree[ancs[i]]; ok && row.RawRelPath != "" {
+					localActual = row.RawRelPath + strings.TrimPrefix(logicalRel, ancs[i])
+					break
+				}
+			}
+		}
+	}
+	if remoteTree, err := s.store.LoadRemoteTree(ctx, task.ID); err == nil {
+		if row, ok := remoteTree[logicalRel]; ok && row.RawRelPath != "" {
+			remoteActual = row.RawRelPath
+		} else {
+			ancs := engine.AncestorDirs(logicalRel)
+			for i := len(ancs) - 1; i >= 0; i-- {
+				if row, ok := remoteTree[ancs[i]]; ok && row.RawRelPath != "" {
+					remoteActual = row.RawRelPath + strings.TrimPrefix(logicalRel, ancs[i])
+					break
+				}
+			}
+		}
+	}
+	return localActual, remoteActual
+}
+
 func restoreLocalVersion(
 	ctx context.Context,
 	manager *FileVersionManager,
 	task engine.TaskSpec,
 	root *os.Root,
 	version store.FileVersion,
+	actualRelPath string,
 	expected *versionTarget,
 	confirmOverwrite bool,
 ) (versionTarget, error) {
 	if root == nil {
 		return versionTarget{}, errors.New("local restore root is not open")
 	}
-	relPath := version.RelPath
+	relPath := actualRelPath
+	if relPath == "" {
+		relPath = version.RelPath
+	}
 	current, err := localVersionTarget(root, relPath)
 	if err != nil {
 		return versionTarget{}, err
@@ -590,7 +632,7 @@ func restoreLocalVersion(
 		return versionTarget{}, errVersionTargetChanged
 	}
 	if manager != nil {
-		if err := manager.CaptureLocal(ctx, task, root, relPath, "restore", version.ID); err != nil {
+		if err := manager.CaptureLocalPath(ctx, task, root, version.RelPath, relPath, "restore", version.ID); err != nil {
 			return versionTarget{}, fmt.Errorf("capture current local version before restore: %w", err)
 		}
 	}
@@ -622,13 +664,17 @@ func restoreRemoteVersion(
 	task engine.TaskSpec,
 	backend provider.Backend,
 	version store.FileVersion,
+	actualRelPath string,
 	expected *versionTarget,
 	confirmOverwrite bool,
 ) (versionTarget, error) {
 	if backend == nil {
 		return versionTarget{}, errors.New("remote restore backend is nil")
 	}
-	relPath := version.RelPath
+	relPath := actualRelPath
+	if relPath == "" {
+		relPath = version.RelPath
+	}
 	current, err := remoteVersionTarget(ctx, backend, relPath)
 	if err != nil {
 		return versionTarget{}, err
@@ -654,7 +700,7 @@ func restoreRemoteVersion(
 	defer archive.Close()
 
 	if manager != nil && current.Present {
-		if err := manager.CaptureRemote(ctx, task, backend, relPath, "restore", version.ID); err != nil {
+		if err := manager.CaptureRemotePath(ctx, task, backend, version.RelPath, relPath, "restore", version.ID); err != nil {
 			return versionTarget{}, fmt.Errorf("capture current remote version before restore: %w", err)
 		}
 	}

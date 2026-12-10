@@ -80,6 +80,7 @@ type TaskSpec struct {
 	CompressionEnabled  bool           `json:"compression_enabled"`
 	CompressionMode     string         `json:"compression_mode"`
 	CompressionLevel    int            `json:"compression_level"`
+	NormalizeNFC        bool           `json:"normalize_nfc"`
 	SupportsDelta       bool           `json:"-"`
 	RemoteCursor        string         `json:"remote_cursor"`
 	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
@@ -189,6 +190,13 @@ type ConflictBatchStore interface {
 type VersionManager interface {
 	CaptureLocal(ctx context.Context, task TaskSpec, root *os.Root, relPath, sourceAction, runID string) error
 	CaptureRemote(ctx context.Context, task TaskSpec, backend provider.Backend, relPath, sourceAction, runID string) error
+}
+
+// ActualPathVersionManager optionally accepts both the logical (NFC) RelPath
+// for indexing and the raw on-disk/remote path for reading bytes.
+type ActualPathVersionManager interface {
+	CaptureLocalPath(ctx context.Context, task TaskSpec, root *os.Root, relPath, actualRelPath, sourceAction, runID string) error
+	CaptureRemotePath(ctx context.Context, task TaskSpec, backend provider.Backend, relPath, actualRelPath, sourceAction, runID string) error
 }
 
 // StateStore abstracts SQLite persistence for the sync engine so internal/engine

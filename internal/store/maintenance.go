@@ -121,13 +121,13 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	defer tx.Rollback()
 	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules, oldCompressionMode string
 	var oldMinFileSizeBytes, oldMaxFileSizeBytes, lastSyncAt int64
-	var oldCompressionEnabled, oldCompressionLevel int
+	var oldCompressionEnabled, oldCompressionLevel, oldNormalizeNFC int
 	err = tx.QueryRowContext(ctx, `
 		SELECT remote_id, local_path, remote_path, ignore_rules_json, min_file_size_bytes, max_file_size_bytes,
-		       compression_enabled, compression_mode, compression_level, last_sync_at
+		       compression_enabled, compression_mode, compression_level, normalize_nfc, last_sync_at
 		FROM sync_tasks WHERE id = ?`, t.ID).
 		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes,
-			&oldCompressionEnabled, &oldCompressionMode, &oldCompressionLevel, &lastSyncAt)
+			&oldCompressionEnabled, &oldCompressionMode, &oldCompressionLevel, &oldNormalizeNFC, &lastSyncAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -176,6 +176,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    compression_enabled = ?,
 		    compression_mode = ?,
 		    compression_level = ?,
+		    normalize_nfc = ?,
 		    enabled = ?,
 		    updated_at = ?
 		WHERE id = ?;
@@ -199,6 +200,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		boolToInt(t.CompressionEnabled),
 		t.CompressionMode,
 		t.CompressionLevel,
+		boolToInt(t.NormalizeNFC),
 		boolToInt(t.Enabled),
 		now,
 		t.ID,
@@ -213,7 +215,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		}
 	}
 	if rootChanged || layoutChanged || oldIgnoreRules != string(rulesJSON) ||
-		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes {
+		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes ||
+		(oldNormalizeNFC == 1) != t.NormalizeNFC {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
 			return err
 		}

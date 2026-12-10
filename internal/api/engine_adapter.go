@@ -274,6 +274,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		CompressionEnabled:     t.CompressionEnabled,
 		CompressionMode:        t.CompressionMode,
 		CompressionLevel:       t.CompressionLevel,
+		NormalizeNFC:           t.NormalizeNFC,
 		SupportsDelta:          supportsDelta,
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,
@@ -383,14 +384,15 @@ func (a *StoreEngineAdapter) LoadLocalTree(ctx context.Context, taskID string) (
 	out := make(map[string]engine.LocalEntry, len(rows))
 	for k, r := range rows {
 		out[k] = engine.LocalEntry{
-			RelPath:   r.RelPath,
-			EntryType: engine.EntryType(r.EntryType),
-			Size:      r.Size,
-			ModTimeNs: r.ModTimeNs,
-			Dev:       r.Dev,
-			Ino:       r.Ino,
-			HashAlgo:  r.HashAlgo,
-			Hash:      r.Hash,
+			RelPath:    r.RelPath,
+			RawRelPath: r.RawRelPath,
+			EntryType:  engine.EntryType(r.EntryType),
+			Size:       r.Size,
+			ModTimeNs:  r.ModTimeNs,
+			Dev:        r.Dev,
+			Ino:        r.Ino,
+			HashAlgo:   r.HashAlgo,
+			Hash:       r.Hash,
 		}
 	}
 	return out, nil
@@ -406,6 +408,7 @@ func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string
 		rows = append(rows, store.TreeLocalRow{
 			TaskID:     taskID,
 			RelPath:    e.RelPath,
+			RawRelPath: e.RawRelPath,
 			ParentPath: engine.ParentPath(e.RelPath),
 			EntryType:  string(e.EntryType),
 			Size:       e.Size,
@@ -433,6 +436,7 @@ func (a *StoreEngineAdapter) ApplyLocalTreeDelta(ctx context.Context, taskID str
 		rows = append(rows, store.TreeLocalRow{
 			TaskID:     taskID,
 			RelPath:    e.RelPath,
+			RawRelPath: e.RawRelPath,
 			ParentPath: engine.ParentPath(e.RelPath),
 			EntryType:  string(e.EntryType),
 			Size:       e.Size,
@@ -456,6 +460,7 @@ func (a *StoreEngineAdapter) LoadRemoteTree(ctx context.Context, taskID string) 
 	for k, r := range rows {
 		out[k] = engine.RemoteEntry{
 			RelPath:        r.RelPath,
+			RawRelPath:     r.RawRelPath,
 			EntryType:      engine.EntryType(r.EntryType),
 			RemoteID:       r.RemoteID,
 			RemoteParentID: r.RemoteParentID,
@@ -479,6 +484,7 @@ func (a *StoreEngineAdapter) ReplaceRemoteTree(ctx context.Context, taskID strin
 		rows = append(rows, store.TreeRemoteRow{
 			TaskID:         taskID,
 			RelPath:        e.RelPath,
+			RawRelPath:     e.RawRelPath,
 			ParentPath:     engine.ParentPath(e.RelPath),
 			EntryType:      string(e.EntryType),
 			RemoteID:       e.RemoteID,
@@ -507,6 +513,7 @@ func (a *StoreEngineAdapter) ApplyRemoteTreeDelta(ctx context.Context, taskID st
 		rows = append(rows, store.TreeRemoteRow{
 			TaskID:         taskID,
 			RelPath:        e.RelPath,
+			RawRelPath:     e.RawRelPath,
 			ParentPath:     engine.ParentPath(e.RelPath),
 			EntryType:      string(e.EntryType),
 			RemoteID:       e.RemoteID,

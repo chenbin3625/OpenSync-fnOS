@@ -284,6 +284,7 @@ export default function TaskEditModal({
   const [compressionEnabled, setCompressionEnabled] = useState<boolean>(false);
   const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
   const [compressionLevel, setCompressionLevel] = useState<number>(0);
+  const [normalizeNFC, setNormalizeNFC] = useState<boolean>(false);
   const [bwUpKbps, setBwUpKbps] = useState<number>(0);
   const [bwDownKbps, setBwDownKbps] = useState<number>(0);
   const [massDeletePct, setMassDeletePct] = useState<number>(50);
@@ -328,6 +329,7 @@ export default function TaskEditModal({
       setCompressionEnabled(Boolean(task.compression_enabled));
       setCompressionMode(task.compression_mode === 'zstd' ? 'zstd' : 'gzip');
       setCompressionLevel(Number(task.compression_level) || 0);
+      setNormalizeNFC(Boolean(task.normalize_nfc));
       setBwUpKbps(Math.max(0, task.bandwidth_up_kbps ?? 0));
       setBwDownKbps(Math.max(0, task.bandwidth_down_kbps ?? 0));
       setMassDeletePct(parseMassDeletePct(task.mass_delete_threshold));
@@ -357,6 +359,7 @@ export default function TaskEditModal({
       setCompressionEnabled(false);
       setCompressionMode('gzip');
       setCompressionLevel(0);
+      setNormalizeNFC(false);
       setBwUpKbps(0);
       setBwDownKbps(0);
       setMassDeletePct(50);
@@ -618,6 +621,7 @@ export default function TaskEditModal({
       compression_enabled: compressionEnabled,
       compression_mode: compressionEnabled ? compressionMode : '',
       compression_level: compressionEnabled ? Math.round(compressionLevel) : 0,
+      normalize_nfc: normalizeNFC,
       bandwidth_up_kbps: Math.max(0, Math.round(bwUpKbps)),
       bandwidth_down_kbps: Math.max(0, Math.round(bwDownKbps)),
       min_file_size_bytes: minFileSizeBytes,
@@ -1275,6 +1279,20 @@ export default function TaskEditModal({
             </Col>
           </Row>
         )}
+      </div>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
+          <label className="cs-field-label">NFD 文件名规范化为 NFC</label>
+          <Switch
+            size="small"
+            checked={normalizeNFC}
+            onChange={setNormalizeNFC}
+          />
+        </div>
+        <Text size="small" type="tertiary">
+          将 macOS 等系统产生的 NFD 分解字符路径规范化为 NFC 逻辑路径用于比对、去重与新文件写入，同时保留现有本地/远端原始路径的读写兼容；若同目录同时存在仅 NFC/NFD 编码不同的同名文件将报错拦截。
+        </Text>
       </div>
 
       <div className="cs-field">

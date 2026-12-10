@@ -509,14 +509,20 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		return false, err
 	}
 
+	relLocalActual, relRemoteActual := s.resolveVersionActualPaths(opCtx, task, relClean)
+	copyLocalActual, copyRemoteActual := relClean, relClean
+	if copyClean != "" {
+		copyLocalActual, copyRemoteActual = s.resolveVersionActualPaths(opCtx, task, copyClean)
+	}
+
 	if copyClean == "" {
 		// A skipped conflict has no generated copy. Read the main path's observed version.
-		fi, err := localRoot.Lstat(filepath.FromSlash(relClean))
+		fi, err := localRoot.Lstat(filepath.FromSlash(relLocalActual))
 		if err != nil {
 			return false, err
 		}
 		if fi.IsDir() {
-			if _, err := backend.Mkdir(opCtx, relClean); err != nil {
+			if _, err := backend.Mkdir(opCtx, relRemoteActual); err != nil {
 				return false, fmt.Errorf("mkdir remote %q: %w", relClean, err)
 			}
 			return true, nil
@@ -537,21 +543,23 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 			})
 			expected = &observed
 		}
-		if err := provider.CheckRemoteVersion(opCtx, backend, relClean, expected); err != nil {
+		if err := provider.CheckRemoteVersion(opCtx, backend, relRemoteActual, expected); err != nil {
 			return false, err
 		}
-		winner, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, relClean, relClean, fi)
+		winner, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, relLocalActual, relRemoteActual, fi)
 		if err != nil {
 			return false, err
 		}
+		winner.RelPath = relClean
+		winner.ParentPath = engine.ParentPath(relClean)
 		return false, commitBaseline([]store.TreeBaselineRow{winner}, nil)
 	}
 
-	copyInfo, err := conflictLocalFile(localRoot, copyClean, versions.Copy)
+	copyInfo, err := conflictLocalFile(localRoot, copyLocalActual, versions.Copy)
 	if err != nil {
 		return false, err
 	}
-	remoteCopy, err := backend.Stat(provider.WithFreshMetadata(opCtx), copyClean)
+	remoteCopy, err := backend.Stat(provider.WithFreshMetadata(opCtx), copyRemoteActual)
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return false, fmt.Errorf("inspect remote conflict copy %q: %w", copyClean, err)
 	}
@@ -563,15 +571,15 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 
 	if action == "delete_copy" || action == "keep_remote" {
 		if remoteCopyExists {
-			if err := provider.DeleteIfUnchanged(opCtx, backend, copyClean, conflictRemoteVersion(*versions.Copy)); err != nil && !errors.Is(err, provider.ErrNotFound) {
+			if err := provider.DeleteIfUnchanged(opCtx, backend, copyRemoteActual, conflictRemoteVersion(*versions.Copy)); err != nil && !errors.Is(err, provider.ErrNotFound) {
 				return false, fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
 			}
 		}
-		if copyInfo, err = conflictLocalFile(localRoot, copyClean, versions.Copy); err != nil {
+		if copyInfo, err = conflictLocalFile(localRoot, copyLocalActual, versions.Copy); err != nil {
 			return false, err
 		}
 		if copyInfo != nil {
-			if err := localRoot.Remove(filepath.FromSlash(copyClean)); err != nil {
+			if err := localRoot.Remove(filepath.FromSlash(copyLocalActual)); err != nil {
 				return false, fmt.Errorf("remove local conflict copy %q: %w", copyClean, err)
 			}
 		}
@@ -583,7 +591,7 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 	}
 	winner := versions.Winner
 	if winner == nil {
-		mainInfo, err := conflictLocalFile(localRoot, relClean, versions.Main)
+		mainInfo, err := conflictLocalFile(localRoot, relLocalActual, versions.Main)
 		if err != nil {
 			return false, err
 		}
@@ -591,13 +599,15 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 			return false, fmt.Errorf("%w: 本地主文件或冲突副本已移走", errConflictVersionChanged)
 		}
 		expectedMain := conflictRemoteVersion(*versions.Main)
-		if err := provider.CheckRemoteVersion(opCtx, backend, relClean, &expectedMain); err != nil {
+		if err := provider.CheckRemoteVersion(opCtx, backend, relRemoteActual, &expectedMain); err != nil {
 			return false, fmt.Errorf("verify remote conflict main file: %w", err)
 		}
-		published, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, copyClean, relClean, copyInfo)
+		published, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, copyLocalActual, relRemoteActual, copyInfo)
 		if err != nil {
 			return false, fmt.Errorf("publish local conflict winner %q: %w", relClean, err)
 		}
+		published.RelPath = relClean
+		published.ParentPath = engine.ParentPath(relClean)
 		published.LocalDev, published.LocalIno = versions.Copy.LocalDev, versions.Copy.LocalIno
 		checkpointCtx, cancelCheckpoint := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancelCheckpoint()
@@ -607,33 +617,33 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		winner = &published
 	}
 	expectedWinner := conflictRemoteVersion(*winner)
-	if err := provider.CheckRemoteVersion(opCtx, backend, relClean, &expectedWinner); err != nil {
+	if err := provider.CheckRemoteVersion(opCtx, backend, relRemoteActual, &expectedWinner); err != nil {
 		return false, fmt.Errorf("verify published conflict winner: %w", err)
 	}
 
 	// A checkpointed retry may find that the local rename already completed.
-	if copyInfo, err = conflictLocalFile(localRoot, copyClean, versions.Copy); err != nil {
+	if copyInfo, err = conflictLocalFile(localRoot, copyLocalActual, versions.Copy); err != nil {
 		return false, err
 	}
 	if copyInfo != nil {
-		mainInfo, err := conflictLocalFile(localRoot, relClean, versions.Main)
+		mainInfo, err := conflictLocalFile(localRoot, relLocalActual, versions.Main)
 		if err != nil {
 			return false, err
 		}
 		if mainInfo == nil {
 			return false, fmt.Errorf("%w: 本地主文件已移走", errConflictVersionChanged)
 		}
-		if err := localRoot.Rename(filepath.FromSlash(copyClean), filepath.FromSlash(relClean)); err != nil {
+		if err := localRoot.Rename(filepath.FromSlash(copyLocalActual), filepath.FromSlash(relLocalActual)); err != nil {
 			return false, fmt.Errorf("promote local conflict copy %q: %w", copyClean, err)
 		}
 	}
-	if fi, err := conflictLocalFile(localRoot, relClean, winner); err != nil {
+	if fi, err := conflictLocalFile(localRoot, relLocalActual, winner); err != nil {
 		return false, err
 	} else if fi == nil {
 		return false, fmt.Errorf("%w: 已发布的本地主文件不存在", errConflictVersionChanged)
 	}
 	if remoteCopyExists {
-		if err := provider.DeleteIfUnchanged(opCtx, backend, copyClean, conflictRemoteVersion(*versions.Copy)); err != nil && !errors.Is(err, provider.ErrNotFound) {
+		if err := provider.DeleteIfUnchanged(opCtx, backend, copyRemoteActual, conflictRemoteVersion(*versions.Copy)); err != nil && !errors.Is(err, provider.ErrNotFound) {
 			return false, fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
 		}
 	}
