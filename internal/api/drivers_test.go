@@ -379,6 +379,62 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 		t.Fatalf("sftp secrets were not preserved on update: %+v", storedSFTP.Config)
 	}
 
+	// Invalid fingerprints, missing required fields, and inconsistent auth must
+	// be rejected instead of silently degrading to an unpinned connection.
+	for _, upd := range []string{
+		`{"config":{"host_keys":"SHA256:invalid-fingerprint"}}`,
+		`{"config":{"host":""}}`,
+		`{"config":{"user":""}}`,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(upd)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid SFTP update %s, got %d %s", upd, rec.Code, rec.Body.String())
+		}
+	}
+	storedSFTP, err = st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil || storedSFTP.Config["pass"] != "sftp-pw" || storedSFTP.Config["key_pem"] == "" {
+		t.Fatalf("invalid update changed stored SFTP config: %+v err=%v", storedSFTP.Config, err)
+	}
+
+	// Switching to password-only auth must remove stale key material so the
+	// stored config matches what the user selected and what test/run will use.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(`{"config":{"auth_mode":"password"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch sftp auth mode failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSFTP, err = st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil {
+		t.Fatalf("GetRemote sftp after auth switch: %v", err)
+	}
+	if storedSFTP.Config["auth_mode"] != "password" || storedSFTP.Config["pass"] != "sftp-pw" ||
+		storedSFTP.Config["key_pem"] != "" || storedSFTP.Config["key_file_pass"] != "" {
+		t.Fatalf("sftp password auth mode left stale key material: %+v", storedSFTP.Config)
+	}
+
+	// Clearing host_keys explicitly keeps the remote unpinned.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(`{"config":{"host_keys":""}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear sftp host_keys failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSFTP, err = st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil || strings.TrimSpace(storedSFTP.Config["host_keys"]) != "" {
+		t.Fatalf("expected explicit empty host_keys, got %+v err=%v", storedSFTP.Config, err)
+	}
+
+	for _, payload := range []string{
+		`{"name":"Bad SFTP Auth","driver":"sftp","config":{"host":"nas.local","user":"alice","auth_mode":"password"}}`,
+		`{"name":"Bad SFTP Pin","driver":"sftp","config":{"host":"nas.local","user":"alice","pass":"pw","host_keys":"SHA256:invalid-fingerprint"}}`,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(payload)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid SFTP create %s, got %d %s", payload, rec.Code, rec.Body.String())
+		}
+	}
+
 	// 6. SMB validation, masking, and secret preservation on update.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad SMB","driver":"smb","config":{"user":"guest"}}`)))
@@ -851,6 +907,11 @@ func TestSFTPHostKeyEndpoint(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_SFTP_HOST") {
 			t.Fatalf("expected 400 INVALID_SFTP_HOST for %s, got %d %s", bad, rec.Code, rec.Body.String())
 		}
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/sftp/hostkey", strings.NewReader(`{"host":"127.0.0.1","port":"22","proxy_url":"ftp://127.0.0.1:21"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PROXY_URL") {
+		t.Fatalf("expected 400 INVALID_PROXY_URL, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Unreachable port -> 502 SFTP_HOSTKEY_FETCH_FAILED.

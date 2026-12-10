@@ -298,9 +298,9 @@ func MaskRemoteSecrets(r Remote) Remote {
 	}
 	mask := func(key, value string) string {
 		normalized := strings.ToLower(strings.TrimSpace(key))
-		if secretKeys[normalized] || strings.Contains(normalized, "token") || strings.Contains(normalized, "secret") ||
+		if normalized != "auth_mode" && (secretKeys[normalized] || strings.Contains(normalized, "token") || strings.Contains(normalized, "secret") ||
 			strings.Contains(normalized, "password") || strings.Contains(normalized, "cookie") || strings.Contains(normalized, "api_key") ||
-			strings.Contains(normalized, "private_key") || strings.Contains(normalized, "auth") {
+			strings.Contains(normalized, "private_key") || strings.Contains(normalized, "auth")) {
 			if value != "" {
 				return "********"
 			}

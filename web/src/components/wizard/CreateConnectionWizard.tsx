@@ -859,6 +859,14 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
   const base = createDefaultDriverAuthState();
   const sftpHasPass = Boolean(cfg.pass);
   const sftpHasKey = Boolean(cfg.key_pem);
+  const sftpAuthMode: 'password' | 'key' | 'both' =
+    cfg.auth_mode === 'password' || cfg.auth_mode === 'key' || cfg.auth_mode === 'both'
+      ? cfg.auth_mode
+      : sftpHasPass && sftpHasKey
+        ? 'both'
+        : sftpHasKey
+          ? 'key'
+          : 'password';
   const odFlow =
     cfg.auth_flow === 'device_code' || cfg.auth_flow === 'rclone_token'
       ? cfg.auth_flow
@@ -1014,7 +1022,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     sftpHost: cfg.host || '',
     sftpPort: cfg.port || '22',
     sftpUser: isMaskedPlaceholder(cfg.user) ? '' : (cfg.user ?? ''),
-    sftpAuthMode: sftpHasPass && sftpHasKey ? 'both' : sftpHasKey ? 'key' : 'password',
+    sftpAuthMode,
     sftpPass: '',
     sftpHasPass,
     sftpKeyPem: '',
@@ -1434,20 +1442,21 @@ export function validateAndBuildDriverConfig(params: {
     if (!host) return { error: '请填写 SFTP 主机地址' };
     if (!isValidPortString(port)) return { error: 'SFTP 端口必须为 1~65535 之间的整数' };
     if (!user) return { error: '请填写 SFTP 用户名' };
-    if (!isEdit) {
-      if (state.sftpAuthMode === 'password' && !state.sftpPass) {
-        return { error: '请填写 SSH 登录密码' };
-      }
-      if (state.sftpAuthMode === 'key' && !state.sftpKeyPem.trim()) {
-        return { error: '请粘贴 PEM 格式私钥' };
-      }
-      if (state.sftpAuthMode === 'both' && !state.sftpPass && !state.sftpKeyPem.trim()) {
-        return { error: '请至少填写 SSH 密码或 PEM 私钥之一' };
-      }
+    const authHasPass = Boolean(state.sftpPass) || (isEdit && state.sftpHasPass);
+    const authHasKey = Boolean(state.sftpKeyPem.trim()) || (isEdit && state.sftpHasKeyPem);
+    if (state.sftpAuthMode === 'password' && !authHasPass) {
+      return { error: '请填写 SSH 登录密码' };
+    }
+    if (state.sftpAuthMode === 'key' && !authHasKey) {
+      return { error: '请粘贴 PEM 格式私钥' };
+    }
+    if (state.sftpAuthMode === 'both' && (!authHasPass || !authHasKey)) {
+      return { error: '密码 + 私钥模式请同时配置 SSH 密码与 PEM 私钥' };
     }
     config.host = host;
     config.port = port;
     config.user = user;
+    config.auth_mode = state.sftpAuthMode;
     const usePass = state.sftpAuthMode === 'password' || state.sftpAuthMode === 'both';
     const useKey = state.sftpAuthMode === 'key' || state.sftpAuthMode === 'both';
     if (usePass && state.sftpPass) config.pass = state.sftpPass;
@@ -2180,7 +2189,7 @@ export function DriverAuthPanel({
     }
     setSftpHostKeyLoading(true);
     try {
-      const res = await api.fetchSFTPHostKey({ host, port });
+      const res = await api.fetchSFTPHostKey({ host, port, proxy_url: proxyUrl || undefined });
       if (requestGeneration !== requestGenerationRef.current) return;
       onChange({ sftpHostKeys: res.known_host_line || res.host_key });
       setSftpHostKeyInfo(res);

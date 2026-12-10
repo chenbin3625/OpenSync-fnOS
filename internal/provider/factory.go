@@ -1869,6 +1869,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			return nil, err
 		}
 		vals["type"] = "sftp"
+		delete(vals, "auth_mode")
 		if host := strings.TrimSpace(spec.Config["host"]); host != "" {
 			vals["host"] = host
 		} else {

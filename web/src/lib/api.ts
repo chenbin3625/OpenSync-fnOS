@@ -1185,7 +1185,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  fetchSFTPHostKey: (payload: { host: string; port?: string }) =>
+  fetchSFTPHostKey: (payload: { host: string; port?: string; proxy_url?: string }) =>
     request<SFTPHostKeyResult>('api/v1/remotes/sftp/hostkey', {
       method: 'POST',
       body: JSON.stringify(payload),

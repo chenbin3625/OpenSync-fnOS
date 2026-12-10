@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	rcloneProxy "github.com/rclone/rclone/lib/proxy"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -30,6 +32,14 @@ type SFTPHostKeyResult struct {
 // FetchSFTPHostKey connects to host:port and captures the remote SSH server's public host key
 // during the initial key exchange before any credentials are sent.
 func FetchSFTPHostKey(ctx context.Context, host, port string) (SFTPHostKeyResult, error) {
+	return FetchSFTPHostKeyWithProxy(ctx, host, port, "")
+}
+
+// FetchSFTPHostKeyWithProxy is FetchSFTPHostKey with an optional connection
+// proxy. It uses the same proxy semantics as the SFTP runtime path so the
+// TOFU fingerprint can be captured for hosts that are only reachable through
+// an HTTP CONNECT or SOCKS5 proxy.
+func FetchSFTPHostKeyWithProxy(ctx context.Context, host, port, proxyURL string) (SFTPHostKeyResult, error) {
 	cleanHost, cleanPort, err := normalizeSFTPHostPort(host, port)
 	if err != nil {
 		return SFTPHostKeyResult{}, err
@@ -42,7 +52,17 @@ func FetchSFTPHostKey(ctx context.Context, host, port string) (SFTPHostKeyResult
 	dialCtx, cancel := context.WithTimeout(ctx, sftpHostKeyDialTimeout)
 	defer cancel()
 
-	conn, err := (&net.Dialer{Timeout: sftpHostKeyDialTimeout}).DialContext(dialCtx, "tcp", addr)
+	dialer := &net.Dialer{Timeout: sftpHostKeyDialTimeout}
+	proxySetting, err := parseProxySetting(proxyURL)
+	if err != nil {
+		return SFTPHostKeyResult{}, err
+	}
+	var conn net.Conn
+	if proxySetting == nil {
+		conn, err = dialer.DialContext(dialCtx, "tcp", addr)
+	} else {
+		conn, err = dialSFTPThroughProxy(dialer, proxySetting, addr)
+	}
 	if err != nil {
 		return SFTPHostKeyResult{}, fmt.Errorf("dial SFTP host %s: %w", addr, err)
 	}
@@ -86,6 +106,25 @@ func FetchSFTPHostKey(ctx context.Context, host, port string) (SFTPHostKeyResult
 	}, nil
 }
 
+func dialSFTPThroughProxy(dialer *net.Dialer, proxyURL *url.URL, addr string) (net.Conn, error) {
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "http", "https":
+		return rcloneProxy.HTTPConnectDial("tcp", addr, proxyURL, dialer)
+	case "socks5", "socks5h":
+		socksProxy := proxyURL.Host
+		if proxyURL.User != nil {
+			credentials := proxyURL.User.Username()
+			if password, ok := proxyURL.User.Password(); ok {
+				credentials += ":" + password
+			}
+			socksProxy = credentials + "@" + socksProxy
+		}
+		return rcloneProxy.SOCKS5Dial("tcp", addr, socksProxy, dialer)
+	default:
+		return nil, fmt.Errorf("unsupported SFTP proxy scheme %q", proxyURL.Scheme)
+	}
+}
+
 // ValidateSFTPConfig validates the fields shared by the create, update, test,
 // and runtime paths. Empty host_keys is valid and keeps the caller's explicit
 // unpinned or pin_host_key mode intact.
@@ -109,6 +148,48 @@ func ValidateSFTPConfig(config map[string]string) error {
 			return err
 		}
 	}
+	return validateSFTPAuth(config)
+}
+
+// NormalizeSFTPAuthMode canonicalizes the SFTP authentication mode.
+func NormalizeSFTPAuthMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "password":
+		return "password", nil
+	case "key":
+		return "key", nil
+	case "both":
+		return "both", nil
+	default:
+		return "", fmt.Errorf("invalid SFTP auth_mode %q: must be password, key, or both", raw)
+	}
+}
+
+func validateSFTPAuth(config map[string]string) error {
+	mode, err := NormalizeSFTPAuthMode(config["auth_mode"])
+	if err != nil {
+		return err
+	}
+	hasPassword := strings.TrimSpace(config["pass"]) != ""
+	hasKey := strings.TrimSpace(config["key_pem"]) != "" || strings.TrimSpace(config["key_file"]) != ""
+	switch mode {
+	case "":
+		return nil
+	case "password":
+		if !hasPassword {
+			return errors.New("SFTP auth_mode=password requires a password")
+		}
+	case "key":
+		if !hasKey {
+			return errors.New("SFTP auth_mode=key requires key_pem or key_file")
+		}
+	case "both":
+		if !hasPassword || !hasKey {
+			return errors.New("SFTP auth_mode=both requires both a password and a key")
+		}
+	}
 	return nil
 }
 
@@ -122,6 +203,27 @@ func NormalizeSFTPConfig(config map[string]string) error {
 	config["host"] = host
 	config["port"] = port
 	config["user"] = strings.TrimSpace(config["user"])
+	if mode, ok := config["auth_mode"]; ok {
+		normalized, err := NormalizeSFTPAuthMode(mode)
+		if err != nil {
+			return err
+		}
+		if normalized == "" {
+			delete(config, "auth_mode")
+		} else {
+			config["auth_mode"] = normalized
+			switch normalized {
+			case "password":
+				delete(config, "key_pem")
+				delete(config, "key_file")
+				delete(config, "key_file_pass")
+				delete(config, "pubkey")
+				delete(config, "pubkey_file")
+			case "key":
+				delete(config, "pass")
+			}
+		}
+	}
 	return nil
 }
 
@@ -147,6 +249,12 @@ func normalizeSFTPHostPort(host, port string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid SFTP port %q: must be 1..65535", port)
 	}
 	return cleanHost, strconv.FormatUint(portNum, 10), nil
+}
+
+// NormalizeSFTPHostPort validates and canonicalizes the host and port shared by
+// the SFTP create, update, host-key fetch, test, and runtime paths.
+func NormalizeSFTPHostPort(host, port string) (string, string, error) {
+	return normalizeSFTPHostPort(host, port)
 }
 
 // NormalizeSFTPHostKeys parses newline- or comma-separated SSH host keys, accepting both
@@ -215,7 +323,10 @@ func NormalizeSFTPHostKeysStrict(raw string) (string, error) {
 
 		entries := make([]string, 0, 1)
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && isSSHKeyAlgorithm(fields[0]) && strings.Contains(line, ",") {
+		if len(fields) >= 2 && isSSHKeyAlgorithm(fields[0]) {
+			// Bare "algo base64" entry. rclone's host_keys option uses commas
+			// between entries, so split here while leaving known_hosts lines
+			// alone because their host field may also contain commas.
 			for _, part := range strings.Split(line, ",") {
 				part = strings.TrimSpace(part)
 				if part == "" {
