@@ -27,3 +27,29 @@ func TestRemoteDeltaCapability(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectiveTaskIntervals(t *testing.T) {
+	cases := []struct {
+		name      string
+		scan      int
+		delta     int
+		polling   int
+		wantScan  int
+		wantDelta int
+	}{
+		{name: "no connection polling keeps task values", scan: 1800, delta: 120, wantScan: 1800, wantDelta: 120},
+		{name: "connection polling caps the task scan", scan: 1800, delta: 120, polling: 180, wantScan: 180, wantDelta: 120},
+		{name: "connection polling caps both intervals", scan: 1800, delta: 120, polling: 90, wantScan: 90, wantDelta: 90},
+		{name: "more frequent task interval wins", scan: 60, delta: 30, polling: 120, wantScan: 60, wantDelta: 30},
+		{name: "unset task interval uses connection polling", scan: 0, delta: 0, polling: 120, wantScan: 120, wantDelta: 120},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotScan, gotDelta := effectiveTaskIntervals(tc.scan, tc.delta, tc.polling)
+			if gotScan != tc.wantScan || gotDelta != tc.wantDelta {
+				t.Fatalf("effectiveTaskIntervals(%d, %d, %d) = (%d, %d), want (%d, %d)",
+					tc.scan, tc.delta, tc.polling, gotScan, gotDelta, tc.wantScan, tc.wantDelta)
+			}
+		})
+	}
+}

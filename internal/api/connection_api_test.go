@@ -146,6 +146,9 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		!spec.ScheduleEnabled || len(spec.ScheduleGrid) != 7 || spec.MaxFileSizeMB != 50 {
 		t.Fatalf("unexpected inherited TaskSpec: %+v", spec)
 	}
+	if spec.ScanIntervalSec != 180 || spec.DeltaIntervalSec != 120 {
+		t.Fatalf("connection polling should cap task scan interval: %+v", spec)
+	}
 
 	// 7. PUT remote validation & live update.
 	rec = httptest.NewRecorder()
@@ -175,6 +178,9 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 	}
 	if spec2.BandwidthUpKBps != 800 || spec2.BandwidthDownKBps != 0 || spec2.ScheduleEnabled {
 		t.Fatalf("expected updated TaskSpec after PUT remote, got %+v", spec2)
+	}
+	if spec2.ScanIntervalSec != 90 || spec2.DeltaIntervalSec != 90 {
+		t.Fatalf("updated connection polling should cap task intervals: %+v", spec2)
 	}
 }
 

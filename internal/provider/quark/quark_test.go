@@ -2074,7 +2074,24 @@ func TestQuarkAuthExpiredAndRateLimit429(t *testing.T) {
 		t.Fatalf("expected provider.ErrAuthExpired on business code 31001, got %v", err)
 	}
 
-	// Case C: Transient HTTP 429 recovers via exponential backoff.
+	// Case C: HTTP 403 without an auth payload is a transient API/WAF failure,
+	// not an expired cookie.
+	srv403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("Forbidden"))
+	}))
+	defer srv403.Close()
+
+	c403, _ := NewClient(Config{BaseURL: srv403.URL, Cookie: "__puus=dead", RateLimitQPS: 100})
+	err = c403.TestConnection(ctx)
+	if err == nil || errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("expected non-auth HTTP 403 error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected HTTP 403 in error, got %v", err)
+	}
+
+	// Case D: Transient HTTP 429 recovers via exponential backoff.
 	var attempts int32
 	srv429Recover := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&attempts, 1)
@@ -2104,7 +2121,7 @@ func TestQuarkAuthExpiredAndRateLimit429(t *testing.T) {
 		t.Fatalf("expected recovery after 2x 429, got info=%+v err=%v attempts=%d", info, err, attempts)
 	}
 
-	// Case D: Persistent HTTP 429 returns provider.ErrRateLimited after exhausting retries.
+	// Case E: Persistent HTTP 429 returns provider.ErrRateLimited after exhausting retries.
 	var persistentAttempts int32
 	srv429Always := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&persistentAttempts, 1)
@@ -2135,6 +2152,73 @@ func TestQuarkAuthExpiredAndRateLimit429(t *testing.T) {
 	// DeltaList remains unsupported.
 	if _, _, _, err := cAlways.DeltaList(ctx, ""); !errors.Is(err, provider.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported from DeltaList, got %v", err)
+	}
+}
+
+func TestQuarkCDN403DoesNotMarkCredentialsExpired(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/1/clouddrive/file/download":
+			writeTestJSON(w, 200, map[string]any{
+				"status": 200,
+				"code":   0,
+				"data": []map[string]any{{
+					"fid": "fid-403", "file_name": "blocked.bin", "size": 4,
+					"download_url": srv.URL + "/cdn/fid-403",
+				}},
+			})
+		case "/cdn/fid-403":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{BaseURL: srv.URL, Cookie: "__puus=ok", RateLimitQPS: 100})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	if _, err := client.Download(context.Background(), "fid-403", 0); err == nil {
+		t.Fatal("expected CDN 403 to fail the download")
+	} else if errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("CDN 403 must not be reported as ErrAuthExpired: %v", err)
+	} else if !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected HTTP 403 in error, got %v", err)
+	}
+}
+
+func TestQuarkRetriesOnceAfterUnauthorizedCookieRotation(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		if !strings.Contains(r.Header.Get("Cookie"), "__puus=fresh") {
+			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "fresh", Path: "/"})
+			writeTestJSON(w, http.StatusUnauthorized, map[string]any{"status": 401, "code": 31001, "message": "not login"})
+			return
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{
+			"status": 200,
+			"code":   0,
+			"data":   map[string]any{"nickname": "Recovered"},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{BaseURL: srv.URL, Cookie: "__puus=stale", RateLimitQPS: 100})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	info, err := client.VerifyAccount(context.Background())
+	if err != nil {
+		t.Fatalf("VerifyAccount failed after cookie rotation: %v", err)
+	}
+	if info.Nickname != "Recovered" || atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("unexpected retry result: info=%+v calls=%d", info, calls)
+	}
+	if got, ok := client.Cookies().Get("__puus"); !ok || got != "fresh" {
+		t.Fatalf("expected rotated __puus cookie, got %q (ok=%v)", got, ok)
 	}
 }
 

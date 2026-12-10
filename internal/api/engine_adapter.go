@@ -222,6 +222,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		}
 	}
 	supportsDelta := remoteDeltaCapability(rem)
+	scanInterval, deltaInterval := effectiveTaskIntervals(t.ScanIntervalSec, t.DeltaIntervalSec, rem.PollingIntervalSec)
 	return engine.TaskSpec{
 		ID:                  t.ID,
 		RemoteID:            t.RemoteID,
@@ -235,8 +236,8 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		DeletePolicy:        engine.DeletePolicy(t.DeletePolicy),
 		IgnoreRules:         t.IgnoreRules,
 		WatchEnabled:        t.WatchEnabled,
-		ScanIntervalSec:     t.ScanIntervalSec,
-		DeltaIntervalSec:    t.DeltaIntervalSec,
+		ScanIntervalSec:     scanInterval,
+		DeltaIntervalSec:    deltaInterval,
 		Concurrency:         t.Concurrency,
 		BandwidthUpKBps:     bwUp,
 		BandwidthDownKBps:   bwDown,
@@ -265,6 +266,23 @@ func remoteDeltaCapability(rem store.Remote) bool {
 		return false
 	}
 	return provider.DefaultCapabilities(driver).SupportsDelta
+}
+
+// effectiveTaskIntervals treats the connection-level polling interval as an
+// upper bound for both task intervals. Non-delta providers poll with
+// ScanIntervalSec, while delta providers use DeltaIntervalSec; clamping both
+// keeps existing tasks responsive after the connection interval changes.
+func effectiveTaskIntervals(scan, delta, connectionPolling int) (int, int) {
+	clamp := func(value int) int {
+		if connectionPolling <= 0 {
+			return value
+		}
+		if value <= 0 || connectionPolling < value {
+			return connectionPolling
+		}
+		return value
+	}
+	return clamp(scan), clamp(delta)
 }
 
 func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error {

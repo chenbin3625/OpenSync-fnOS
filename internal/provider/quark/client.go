@@ -322,6 +322,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
+	authRetried := false
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := c.waitRateLimit(ctx); err != nil {
@@ -347,7 +348,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		}
 
 		// Always capture cookie rotations (e.g., __puus) regardless of status code.
-		c.cookies.UpdateFromResponse(resp)
+		cookieChanged, _ := c.cookies.UpdateFromResponse(resp)
 
 		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		_ = resp.Body.Close()
@@ -384,7 +385,19 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 			}
 		}
 
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// Quark's API also uses 403 for WAF/anti-bot and transient
+		// authorization failures that have nothing to do with the saved
+		// cookie. Let the JSON classifier inspect those responses; treating
+		// every 403 as an expired credential incorrectly halts all tasks for
+		// the connection.
+		if resp.StatusCode == http.StatusUnauthorized {
+			// A stale drive session (__puus) can be refreshed by the same
+			// response that rejected it. Retry once with the rotated cookie
+			// before reporting the connection credential as expired.
+			if !authRetried && cookieChanged {
+				authRetried = true
+				continue
+			}
 			return nil, fmt.Errorf("%w: HTTP %d on %s", provider.ErrAuthExpired, resp.StatusCode, endpoint)
 		}
 		if resp.StatusCode == http.StatusNotFound {

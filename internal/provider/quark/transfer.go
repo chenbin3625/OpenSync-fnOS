@@ -1441,7 +1441,13 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			if attempt == 0 {
 				continue
 			}
-			return nil, fmt.Errorf("%w: download HTTP %d", provider.ErrAuthExpired, resp.StatusCode)
+			// The download URL was obtained through an authenticated API
+			// call, so a CDN 401/403 means the link itself was rejected
+			// (expired signature, hotlink protection, IP mismatch, etc.),
+			// not that the saved cookie expired. Returning ErrAuthExpired
+			// here would mark the whole connection as expired and stop every
+			// task until the user manually tests it again.
+			return nil, fmt.Errorf("quark download failed with HTTP %d after refreshing the link", resp.StatusCode)
 		case http.StatusTooManyRequests:
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1461,7 +1467,7 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			return nil, fmt.Errorf("quark download failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 	}
-	return nil, fmt.Errorf("%w: download authorization failed", provider.ErrAuthExpired)
+	return nil, errors.New("quark download failed after refreshing the link")
 }
 
 // Open implements provider.Backend by resolving remotePath to its FID and streaming from offset.
