@@ -648,9 +648,82 @@ func ComputeDiff(
 				res.RemoteDeleteCount, res.BaselineFileCount, remoteRatio*100, opts.MassDeleteThreshold*100,
 			)
 		}
+		if !res.CircuitOpen {
+			if dir, side, n, ok := wholeDirDeleteTrip(baseMap, delFileActs, opts.DirDeleteMinCount); ok {
+				res.CircuitOpen = true
+				res.CircuitReason = fmt.Sprintf(
+					"整目录删除保护：本次将删除%s目录 %q 下全部 %d 个文件（阈值 %d）",
+					side, dir, n, opts.DirDeleteMinCount,
+				)
+			}
+		}
 	}
 
 	return res
+}
+
+// wholeDirDeleteTrip reports the shallowest non-root directory whose baseline
+// files (counted recursively) would all be deleted on one side by this run,
+// provided it holds at least minCount files. Ties break by path order so the
+// reason is deterministic.
+func wholeDirDeleteTrip(baseMap map[string]BaselineEntry, delFileActs []Action, minCount int) (dir, side string, count int, ok bool) {
+	if len(delFileActs) < minCount {
+		return "", "", 0, false
+	}
+	baseCount := make(map[string]int)
+	for p, e := range baseMap {
+		if e.EntryType != EntryFile {
+			continue
+		}
+		for d := ParentPath(p); d != ""; d = ParentPath(d) {
+			baseCount[d]++
+		}
+	}
+	if len(baseCount) == 0 {
+		return "", "", 0, false
+	}
+	localDel := make(map[string]int)
+	remoteDel := make(map[string]int)
+	for _, a := range delFileActs {
+		if a.EntryType != EntryFile {
+			continue
+		}
+		if e, has := baseMap[a.RelPath]; !has || e.EntryType != EntryFile {
+			continue
+		}
+		var counts map[string]int
+		switch a.Type {
+		case ActionDeleteLocal, ActionTrashLocal:
+			counts = localDel
+		case ActionDeleteRemote:
+			counts = remoteDel
+		default:
+			continue
+		}
+		for d := ParentPath(a.RelPath); d != ""; d = ParentPath(d) {
+			counts[d]++
+		}
+	}
+	better := func(d string) bool {
+		if !ok {
+			return true
+		}
+		if PathDepth(d) != PathDepth(dir) {
+			return PathDepth(d) < PathDepth(dir)
+		}
+		return d < dir
+	}
+	for d, total := range baseCount {
+		if total < minCount || !better(d) {
+			continue
+		}
+		if localDel[d] == total {
+			dir, side, count, ok = d, "本地", total, true
+		} else if remoteDel[d] == total {
+			dir, side, count, ok = d, "远端", total, true
+		}
+	}
+	return dir, side, count, ok
 }
 
 func normalizeDiffOptions(opts DiffOptions) DiffOptions {
@@ -668,6 +741,9 @@ func normalizeDiffOptions(opts DiffOptions) DiffOptions {
 	}
 	if opts.MassDeleteThreshold <= 0 {
 		opts.MassDeleteThreshold = 0.5
+	}
+	if opts.DirDeleteMinCount <= 0 {
+		opts.DirDeleteMinCount = 10
 	}
 	if opts.Ignore == nil {
 		opts.Ignore = NewIgnoreMatcher(DefaultIgnoreRules())

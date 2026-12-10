@@ -288,6 +288,8 @@ export default function TaskEditModal({
   const [bwUpKbps, setBwUpKbps] = useState<number>(0);
   const [bwDownKbps, setBwDownKbps] = useState<number>(0);
   const [massDeletePct, setMassDeletePct] = useState<number>(50);
+  const [massDeleteMinCount, setMassDeleteMinCount] = useState<number>(50);
+  const [dirDeleteMinCount, setDirDeleteMinCount] = useState<number>(10);
   const [enabled, setEnabled] = useState<boolean>(true);
 
   useEffect(() => {
@@ -333,6 +335,8 @@ export default function TaskEditModal({
       setBwUpKbps(Math.max(0, task.bandwidth_up_kbps ?? 0));
       setBwDownKbps(Math.max(0, task.bandwidth_down_kbps ?? 0));
       setMassDeletePct(parseMassDeletePct(task.mass_delete_threshold));
+      setMassDeleteMinCount(task.mass_delete_min_count && task.mass_delete_min_count > 0 ? task.mass_delete_min_count : 50);
+      setDirDeleteMinCount(task.dir_delete_min_count && task.dir_delete_min_count > 0 ? task.dir_delete_min_count : 10);
       setEnabled(task.enabled ?? true);
     } else {
       setLocalPath('');
@@ -363,6 +367,8 @@ export default function TaskEditModal({
       setBwUpKbps(0);
       setBwDownKbps(0);
       setMassDeletePct(50);
+      setMassDeleteMinCount(50);
+      setDirDeleteMinCount(10);
       setEnabled(true);
     }
   }, [visible, task]);
@@ -628,6 +634,8 @@ export default function TaskEditModal({
       max_file_size_bytes: maxFileSizeBytes,
       mass_delete_threshold:
         massDeletePct > 0 ? Number((Math.min(100, massDeletePct) / 100).toFixed(2)) : 0,
+      mass_delete_min_count: Math.max(1, Math.round(massDeleteMinCount) || 50),
+      dir_delete_min_count: Math.max(1, Math.round(dirDeleteMinCount) || 10),
     };
 
     setSaving(true);
@@ -1301,7 +1309,7 @@ export default function TaskEditModal({
           <Text size="small" type="tertiary">
             {massDeletePct === 0
               ? '0（将使用默认 50% 保护阈值）'
-              : `计划删除超过 ${massDeletePct}% 文件时触发熔断拦截`}
+              : `计划删除至少 ${massDeleteMinCount} 个且超过 ${massDeletePct}% 文件时触发熔断拦截`}
           </Text>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -1325,6 +1333,44 @@ export default function TaskEditModal({
             suffix="%"
           />
         </div>
+      </div>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
+          <label className="cs-field-label">熔断最小删除数量</label>
+          <InputNumber
+            size="small"
+            min={1}
+            max={100000}
+            step={10}
+            value={massDeleteMinCount}
+            onChange={(v) => setMassDeleteMinCount(Math.max(1, Math.round(Number(v) || 50)))}
+            style={{ width: 120 }}
+            suffix="个"
+          />
+        </div>
+        <Text size="small" type="tertiary">
+          一次同步计划删除的文件数达到该数量且比例超过上方阈值时才触发熔断，默认 50。
+        </Text>
+      </div>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
+          <label className="cs-field-label">整目录删除保护（文件数）</label>
+          <InputNumber
+            size="small"
+            min={1}
+            max={100000}
+            step={1}
+            value={dirDeleteMinCount}
+            onChange={(v) => setDirDeleteMinCount(Math.max(1, Math.round(Number(v) || 10)))}
+            style={{ width: 120 }}
+            suffix="个"
+          />
+        </div>
+        <Text size="small" type="tertiary">
+          一次同步将删除某个子目录下的全部文件，且该目录文件数不少于此值时触发熔断，需确认后才执行，默认 10。
+        </Text>
       </div>
     </>
   );

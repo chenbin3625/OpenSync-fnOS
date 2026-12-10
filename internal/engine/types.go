@@ -201,6 +201,7 @@ type DiffOptions struct {
 	Ignore                *IgnoreMatcher
 	MassDeleteMinCount    int     // default 50
 	MassDeleteThreshold   float64 // default 0.5
+	DirDeleteMinCount     int     // default 10; see wholeDirDeleteTrip
 	BypassMassDeleteGuard bool    // set true only after explicit admin approval
 
 	// StrictHashVerification disables the hashless create-create size+mtime

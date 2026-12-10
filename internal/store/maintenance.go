@@ -106,6 +106,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if t.MassDeleteThreshold <= 0 {
 		t.MassDeleteThreshold = 0.5
 	}
+	normalizeTaskDeleteGuard(&t)
 	if t.IgnoreRules == nil {
 		t.IgnoreRules = []string{}
 	}
@@ -173,6 +174,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    min_file_size_bytes = ?,
 		    max_file_size_bytes = ?,
 		    mass_delete_threshold = ?,
+		    mass_delete_min_count = ?,
+		    dir_delete_min_count = ?,
 		    compression_enabled = ?,
 		    compression_mode = ?,
 		    compression_level = ?,
@@ -197,6 +200,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.MinFileSizeBytes,
 		t.MaxFileSizeBytes,
 		t.MassDeleteThreshold,
+		t.MassDeleteMinCount,
+		t.DirDeleteMinCount,
 		boolToInt(t.CompressionEnabled),
 		t.CompressionMode,
 		t.CompressionLevel,

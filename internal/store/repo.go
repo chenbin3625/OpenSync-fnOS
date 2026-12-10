@@ -38,6 +38,24 @@ func NormalizeTaskPriority(priority string) (string, error) {
 	}
 }
 
+const (
+	// DefaultMassDeleteMinCount is the minimum deleted-file count for the
+	// ratio-based mass delete guard.
+	DefaultMassDeleteMinCount = 50
+	// DefaultDirDeleteMinCount is the minimum file count of a directory whose
+	// baseline files are all deleted in one run before the guard trips.
+	DefaultDirDeleteMinCount = 10
+)
+
+func normalizeTaskDeleteGuard(t *SyncTask) {
+	if t.MassDeleteMinCount <= 0 {
+		t.MassDeleteMinCount = DefaultMassDeleteMinCount
+	}
+	if t.DirDeleteMinCount <= 0 {
+		t.DirDeleteMinCount = DefaultDirDeleteMinCount
+	}
+}
+
 // LocalPathConflictKind identifies how a candidate task local_path conflicts with an existing task.
 type LocalPathConflictKind string
 
@@ -195,6 +213,8 @@ type SyncTask struct {
 	MinFileSizeBytes    int64    `json:"min_file_size_bytes"`
 	MaxFileSizeBytes    int64    `json:"max_file_size_bytes"`
 	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
+	MassDeleteMinCount  int      `json:"mass_delete_min_count"`
+	DirDeleteMinCount   int      `json:"dir_delete_min_count"`
 	CompressionEnabled  bool     `json:"compression_enabled"`
 	CompressionMode     string   `json:"compression_mode"`
 	CompressionLevel    int      `json:"compression_level"`
@@ -630,6 +650,7 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	if t.MassDeleteThreshold <= 0 {
 		t.MassDeleteThreshold = 0.5
 	}
+	normalizeTaskDeleteGuard(&t)
 	if t.IgnoreRules == nil {
 		t.IgnoreRules = []string{}
 	}
@@ -661,14 +682,16 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 			priority, conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
+			mass_delete_min_count, dir_delete_min_count,
 			compression_enabled, compression_mode, compression_level, normalize_nfc,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
+		t.MassDeleteMinCount, t.DirDeleteMinCount,
 		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC),
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
@@ -685,6 +708,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
+		       mass_delete_min_count, dir_delete_min_count,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
@@ -704,6 +728,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
+			&t.MassDeleteMinCount, &t.DirDeleteMinCount,
 			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {

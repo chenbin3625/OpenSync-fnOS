@@ -80,6 +80,8 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		MinFileSizeBytes    *int64    `json:"min_file_size_bytes"`
 		MaxFileSizeBytes    *int64    `json:"max_file_size_bytes"`
 		MassDeleteThreshold *float64  `json:"mass_delete_threshold"`
+		MassDeleteMinCount  *int      `json:"mass_delete_min_count"`
+		DirDeleteMinCount   *int      `json:"dir_delete_min_count"`
 		CompressionEnabled  *bool     `json:"compression_enabled"`
 		CompressionMode     *string   `json:"compression_mode"`
 		CompressionLevel    *int      `json:"compression_level"`
@@ -238,6 +240,20 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			th = 1.0
 		}
 		existing.MassDeleteThreshold = th
+	}
+	if req.MassDeleteMinCount != nil {
+		if *req.MassDeleteMinCount < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_TASK", "批量删除熔断最小数量不能为负数")
+			return
+		}
+		existing.MassDeleteMinCount = *req.MassDeleteMinCount
+	}
+	if req.DirDeleteMinCount != nil {
+		if *req.DirDeleteMinCount < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_TASK", "整目录删除保护最小文件数不能为负数")
+			return
+		}
+		existing.DirDeleteMinCount = *req.DirDeleteMinCount
 	}
 	if req.CompressionEnabled != nil {
 		existing.CompressionEnabled = *req.CompressionEnabled
