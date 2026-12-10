@@ -479,6 +479,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	}
 	var openers rcloneOpeners
+	openers.pacer = pacer
 	openers.nutstore = nutstore
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
@@ -576,7 +577,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	effectiveQPS := resolveEffectiveQPS(spec)
-	rcloneCtx := withPacerContext(buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS), pacer)
+	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
 	var rfs fs.Fs
 	open := func() error {
 		var openErr error

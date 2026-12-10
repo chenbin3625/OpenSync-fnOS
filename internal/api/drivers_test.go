@@ -196,7 +196,7 @@ func TestPan115ConfigValidationUsesMergedConfig(t *testing.T) {
 		t.Fatalf("stored credentials were not preserved: %+v", rem.Config)
 	}
 
-	if rec := request(http.MethodPut, base, `{"config":{"token_expires_at":"tomorrow"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PAN115_CONFIG") {
+	if rec := request(http.MethodPut, base, `{"config":{"token_expires_at":"tomorrow"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "must be RFC3339") {
 		t.Fatalf("invalid expiry should fail validation: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := request(http.MethodPost, "/api/v1/remotes",
@@ -209,7 +209,7 @@ func TestPan115ConfigValidationUsesMergedConfig(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if rec := request(http.MethodPut, "/api/v1/remotes/pan115-stale", `{"config":{"root_folder_id":"1"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PAN115_CONFIG") {
+	if rec := request(http.MethodPut, "/api/v1/remotes/pan115-stale", `{"config":{"root_folder_id":"1"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "requires access_token or refresh_token") {
 		t.Fatalf("stored invalid config should not be bypassed: %d %s", rec.Code, rec.Body.String())
 	}
 }

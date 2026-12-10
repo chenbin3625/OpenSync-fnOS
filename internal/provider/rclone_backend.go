@@ -49,23 +49,6 @@ type RcloneBackend struct {
 	onClose            func() error
 }
 
-type pacerContextKey struct{}
-
-func withPacerContext(ctx context.Context, pacer *AdaptivePacer) context.Context {
-	if pacer == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, pacerContextKey{}, pacer)
-}
-
-func pacerFromContext(ctx context.Context) *AdaptivePacer {
-	if ctx == nil {
-		return nil
-	}
-	pacer, _ := ctx.Value(pacerContextKey{}).(*AdaptivePacer)
-	return pacer
-}
-
 // Compile-time checks that *RcloneBackend implements Backend and PacerProvider.
 var (
 	_ Backend       = (*RcloneBackend)(nil)

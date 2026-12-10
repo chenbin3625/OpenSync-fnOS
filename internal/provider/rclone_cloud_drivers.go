@@ -601,7 +601,7 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
-		Pacer:              pacerFromContext(ctx),
+		Pacer:              globalStorageRouter.openersFor(name).pacer,
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		PassportBaseURL:    strings.TrimSpace(get("passport_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
@@ -984,13 +984,13 @@ func (f *providerFs) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (o *providerObject) Fs() fs.Info                           { return o.fs }
-func (o *providerObject) String() string                        { return o.remote }
-func (o *providerObject) Remote() string                        { return o.remote }
+func (o *providerObject) Fs() fs.Info                   { return o.fs }
+func (o *providerObject) String() string                { return o.remote }
+func (o *providerObject) Remote() string                { return o.remote }
 func (o *providerObject) ModTime(ctx context.Context) time.Time { return o.entry.ModTime }
-func (o *providerObject) Size() int64                           { return o.entry.Size }
-func (o *providerObject) ID() string                            { return o.entry.RemoteID }
-func (o *providerObject) Storable() bool                        { return true }
+func (o *providerObject) Size() int64                   { return o.entry.Size }
+func (o *providerObject) ID() string                    { return o.entry.RemoteID }
+func (o *providerObject) Storable() bool                { return true }
 func (o *providerObject) SetModTime(ctx context.Context, t time.Time) error {
 	return fs.ErrorCantSetModTime
 }

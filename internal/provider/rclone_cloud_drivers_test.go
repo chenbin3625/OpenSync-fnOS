@@ -396,3 +396,59 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestPan115FactorySharesPacerForDirectAndCrypt(t *testing.T) {
+	ctx := context.Background()
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+
+	var (
+		mu   sync.Mutex
+		seen []*provider.AdaptivePacer
+	)
+	factory.SetPan115Opener(func(_ context.Context, opts provider.Pan115Options) (provider.Backend, error) {
+		mu.Lock()
+		seen = append(seen, opts.Pacer)
+		mu.Unlock()
+		return newMemCloudBackend(provider.DriverPan115), nil
+	})
+
+	spec := provider.RemoteSpec{
+		ID:           "pan115-shared-pacer",
+		Driver:       provider.DriverPan115,
+		ProxyURL:     "direct",
+		RateLimitQPS: 2,
+		Config:       map[string]string{"access_token": "tok"},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatalf("open direct pan115: %v", err)
+	}
+	defer direct.Close()
+
+	shared := factory.PacerFor(spec.ID)
+	if shared == nil {
+		t.Fatal("expected factory pacer")
+	}
+
+	cryptSpec := spec
+	cryptSpec.CryptEnabled = true
+	cryptSpec.CryptConfig = map[string]string{"password": "pan115 pacer test password"}
+	crypt, err := factory.Open(ctx, cryptSpec)
+	if err != nil {
+		t.Fatalf("open crypt pan115: %v", err)
+	}
+	defer crypt.Close()
+
+	mu.Lock()
+	got := append([]*provider.AdaptivePacer(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("pan115 opener called %d times, want 2 (direct + crypt)", len(got))
+	}
+	for i, pacer := range got {
+		if pacer == nil || pacer != shared {
+			t.Fatalf("opener call %d got pacer %p, want shared %p", i, pacer, shared)
+		}
+	}
+}
