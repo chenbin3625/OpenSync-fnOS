@@ -232,16 +232,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	return tx.Commit()
 }
 
-// SearchTransferLogs performs server-side filtered, cursor-paginated queries over transfer_logs.
-func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchPage, error) {
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 500 {
-		limit = 500
-	}
-
+func (f LogFilter) whereClause() (string, []any) {
 	var whereBuilder strings.Builder
 	whereBuilder.WriteString(" WHERE 1=1")
 	baseArgs := make([]any, 0, 6)
@@ -268,8 +259,20 @@ func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchP
 		baseArgs = append(baseArgs, pattern, pattern, pattern)
 	}
 
-	whereClause := whereBuilder.String()
+	return whereBuilder.String(), baseArgs
+}
 
+// SearchTransferLogs performs server-side filtered, cursor-paginated queries over transfer_logs.
+func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchPage, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	whereClause, baseArgs := f.whereClause()
 	page := LogSearchPage{
 		Items: make([]TransferLog, 0),
 	}
@@ -421,6 +424,38 @@ func (s *Store) GetRemotesSummary(ctx context.Context) (RemotesSummary, error) {
 		}
 	}
 	return summary, rows.Err()
+}
+
+// ClearTransferLogs deletes matching logs, including standalone logs, while preserving
+// logs belonging to in-flight sync runs.
+func (s *Store) ClearTransferLogs(ctx context.Context, filter LogFilter) (int64, error) {
+	where, args := filter.whereClause()
+	res, err := s.writeDB.ExecContext(ctx, `DELETE FROM transfer_logs`+where+`
+		AND NOT EXISTS (SELECT 1 FROM sync_runs WHERE id = transfer_logs.run_id AND status = 'running');
+	`, args...)
+	if err != nil {
+		return 0, fmt.Errorf("clear transfer logs: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// ClearSyncRuns deletes historical runs and their associated actions via ON DELETE CASCADE.
+func (s *Store) ClearSyncRuns(ctx context.Context, taskID, remoteID string) (int64, error) {
+	query := `DELETE FROM sync_runs WHERE status != 'running'`
+	args := make([]any, 0, 2)
+	if taskID != "" {
+		query += ` AND task_id = ?`
+		args = append(args, taskID)
+	}
+	if remoteID != "" {
+		query += ` AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`
+		args = append(args, remoteID)
+	}
+	res, err := s.writeDB.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("clear sync runs: %w", err)
+	}
+	return res.RowsAffected()
 }
 
 // CleanupOldRecords purges transfer_logs and finished sync_runs older than

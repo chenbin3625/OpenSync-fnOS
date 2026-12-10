@@ -256,8 +256,8 @@ export default function GlobalSettingsModal({
       );
       queryClient.invalidateQueries({ queryKey: ['system-info'] });
       queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-      queryClient.invalidateQueries({ queryKey: ['global-logs-search'] });
-      queryClient.invalidateQueries({ queryKey: ['global-runs'] });
+      queryClient.invalidateQueries({ queryKey: ['transfer-logs'] });
+      queryClient.invalidateQueries({ queryKey: ['sync-runs'] });
     },
     onError: (err) => {
       notify.error(err instanceof Error ? err.message : '执行数据清理失败');

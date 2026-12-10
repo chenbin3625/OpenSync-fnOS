@@ -765,6 +765,143 @@ func TestPhase3MaintenanceCleanup(t *testing.T) {
 	}
 }
 
+func TestPhase3ClearHistory(t *testing.T) {
+	srv, _, st, cipher, allowed := newPhase3TestHarness(t)
+	srv.devMode = false
+	handler := srv.Handler()
+	ctx := t.Context()
+
+	for _, id := range []string{"remote-a", "remote-b"} {
+		if err := st.CreateRemote(ctx, cipher, store.Remote{ID: id, Name: id, Driver: "webdav"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, remoteID := range map[string]string{"a1": "remote-a", "a2": "remote-a", "b1": "remote-b"} {
+		if err := st.CreateTask(ctx, store.SyncTask{
+			ID: id, RemoteID: remoteID, LocalPath: filepath.Join(allowed, id), Mode: "bidirectional", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Unix()
+	for _, run := range []store.SyncRun{
+		{ID: "done", TaskID: "a1", Status: "success", FinishedAt: now},
+		{ID: "legacy", TaskID: "a1", Status: "failed"},
+		{ID: "active-a", TaskID: "a1", Status: "running"},
+		{ID: "sibling", TaskID: "a2", Status: "cancelled", FinishedAt: now},
+		{ID: "other", TaskID: "b1", Status: "partial", FinishedAt: now},
+		{ID: "active-b", TaskID: "b1", Status: "running"},
+	} {
+		if err := st.CreateSyncRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.InsertSyncActions(ctx, run.ID, run.TaskID, []store.SyncActionRow{
+			{Phase: 20, ActionType: "upload", RelPath: "file.txt", State: "pending"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, log := range []store.TransferLog{
+		{TaskID: "a1", RunID: "done", ActionType: "upload", Status: "failed", RelPath: "Report_1.txt"},
+		{TaskID: "a1", ActionType: "upload", Status: "failed", RelPath: "report_2.txt"},
+		{TaskID: "a1", RunID: "active-a", ActionType: "upload", Status: "failed", RelPath: "report_active.txt"},
+		{TaskID: "a1", RunID: "done", ActionType: "upload", Status: "failed", RelPath: "reportX.txt"},
+		{TaskID: "a1", RunID: "done", ActionType: "upload", Status: "ok", RelPath: "report_ok.txt"},
+		{TaskID: "a1", RunID: "done", ActionType: "download", Status: "failed", RelPath: "report_download.txt"},
+		{TaskID: "a2", RunID: "sibling", ActionType: "upload", Status: "failed", RelPath: "report_sibling.txt"},
+		{TaskID: "b1", RunID: "other", ActionType: "upload", Status: "failed", RelPath: "report_other.txt"},
+		{TaskID: "b1", RunID: "active-b", ActionType: "upload", Status: "ok", RelPath: "other_active.txt"},
+		{TaskID: "deleted-task", RunID: "deleted-run", ActionType: "upload", Status: "ok", RelPath: "orphan.txt"},
+	} {
+		if err := st.InsertTransferLog(ctx, log); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.InsertConflict(ctx, store.ConflictRecord{ID: "conflict", TaskID: "a1", RunID: "done", RelPath: "file.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertFileVersion(ctx, store.FileVersion{
+		ID: "version", TaskID: "a1", RunID: "done", RelPath: "file.txt", Side: "local", StorageKey: "archive-key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAuditRun(ctx, store.AuditRun{ID: "audit", TaskID: "a1", Status: "running", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	clear := func(body string, admin bool, wantStatus int, wantDeleted int64) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/app/opensync/api/v1/history/clear", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if admin {
+			req.Header.Set("X-Trim-Isadmin", "1")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != wantStatus {
+			t.Fatalf("clear history %s: got HTTP %d, want %d, body %s", body, rec.Code, wantStatus, rec.Body.String())
+		}
+		if wantStatus == http.StatusOK {
+			var resp struct {
+				Data struct {
+					Deleted int64 `json:"deleted"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Data.Deleted != wantDeleted {
+				t.Fatalf("clear history %s: got %s, want %d deleted, err=%v", body, rec.Body.String(), wantDeleted, err)
+			}
+		}
+	}
+	clear(`{"kind":"logs"}`, false, http.StatusForbidden, 0)
+	for _, body := range []string{
+		`{}`, `{"kind":"conflicts"}`, `{"kind":"logs","remote":"remote-a"}`,
+		`{"kind":"logs"}{}`, `{"kind":"runs","status":"failed"}`,
+	} {
+		clear(body, true, http.StatusBadRequest, 0)
+	}
+	clear(`{"kind":"logs","remote_id":"remote-b","task_id":"a1"}`, true, http.StatusOK, 0)
+	clear(`{"kind":"logs","remote_id":"remote-a","task_id":"a1","action_type":"upload","status":"failed","q":"report_"}`, true, http.StatusOK, 2)
+	page, err := st.SearchTransferLogs(ctx, store.LogFilter{TaskID: "a1", ActionType: "upload", Status: "failed", Query: "report_"})
+	if err != nil || len(page.Items) != 1 || page.Items[0].RunID != "active-a" {
+		t.Fatalf("filtered logs after clear = %+v, %v", page, err)
+	}
+	if runs, err := st.ListSyncRuns(ctx, "a1", 10); err != nil || len(runs) != 3 {
+		t.Fatalf("runs after clearing logs = %+v, %v", runs, err)
+	}
+
+	clear(`{"kind":"runs","remote_id":"remote-a","task_id":"a1"}`, true, http.StatusOK, 2)
+	clear(`{"kind":"runs","remote_id":"remote-a"}`, true, http.StatusOK, 1)
+	clear(`{"kind":"runs"}`, true, http.StatusOK, 1)
+	clear(`{"kind":"runs"}`, true, http.StatusOK, 0)
+	runs, err := st.ListRecentRunsAll(ctx, 10)
+	if err != nil || len(runs) != 2 || runs[0].Status != "running" || runs[1].Status != "running" {
+		t.Fatalf("remaining runs = %+v, %v", runs, err)
+	}
+	actions, err := st.ListTaskActions(ctx, "a1", 10)
+	if err != nil || len(actions) != 1 || actions[0].RunID != "active-a" || actions[0].State != "pending" {
+		t.Fatalf("remaining actions = %+v, %v", actions, err)
+	}
+	clear(`{"kind":"logs"}`, true, http.StatusOK, 6)
+	clear(`{"kind":"logs"}`, true, http.StatusOK, 0)
+	if stats, err := st.TodayTransferStats(ctx); err != nil || stats.UploadedCnt != 1 || stats.FailedCnt != 1 {
+		t.Fatalf("stats after clearing logs = %+v, %v", stats, err)
+	}
+	if _, err := st.GetConflict(ctx, "conflict"); err != nil {
+		t.Fatalf("read conflict after clear: %v", err)
+	}
+	if _, err := st.GetFileVersion(ctx, "version"); err != nil {
+		t.Fatalf("read version after clear: %v", err)
+	}
+	if _, err := st.GetAuditRun(ctx, "audit"); err != nil {
+		t.Fatalf("read audit after clear: %v", err)
+	}
+	if ok, err := st.FinalizeSyncRun(ctx, store.SyncRun{
+		ID: "active-a", TaskID: "a1", Status: "success", FinishedAt: now,
+	}, "idle", "", 0); err != nil || !ok {
+		t.Fatalf("finalize active run after clearing history = %v, %v", ok, err)
+	}
+}
+
 func TestPhase3OpenAPIUnixSocketDiscovery(t *testing.T) {
 	// Use short /tmp dir to stay well under macOS 104-byte Unix socket sun_path limit.
 	sockDir, err := os.MkdirTemp("/tmp", "fnos-openapi-*")

@@ -67,6 +67,7 @@ import {
   TableSkeleton,
   type StatusTone,
 } from '../SemiFeedback';
+import ClearHistoryButton from '../ClearHistoryButton';
 import TrimAclHint from '../TrimAclHint';
 
 const { Text } = Typography;
@@ -228,6 +229,14 @@ export default function GlobalHistoryModal({
     [],
   );
 
+  const logFilters = {
+    remote_id: logRemoteFilter === 'all' ? undefined : logRemoteFilter,
+    task_id: logTaskFilter === 'all' ? undefined : logTaskFilter,
+    action_type: logActionFilter === 'all' ? undefined : logActionFilter,
+    status: logStatusFilter === 'all' ? undefined : logStatusFilter,
+    q: debouncedLogKeyword || undefined,
+  };
+
   // Tab 1: Logs infinite query
   const {
     data: logsPages,
@@ -238,26 +247,15 @@ export default function GlobalHistoryModal({
     fetchNextPage: fetchMoreLogs,
     refetch: refetchLogs,
   } = useInfiniteQuery({
-    queryKey: [
-      'global-logs-search',
-      logRemoteFilter,
-      logTaskFilter,
-      logActionFilter,
-      logStatusFilter,
-      debouncedLogKeyword,
-    ],
+    queryKey: ['transfer-logs', 'global', logFilters],
     enabled: visible && activeTab === 'logs',
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       api.searchLogs({
-        remote_id: logRemoteFilter,
-        task_id: logTaskFilter,
-        action_type: logActionFilter,
-        status: logStatusFilter,
-        q: debouncedLogKeyword,
+        ...logFilters,
         limit: 50,
         before_id: pageParam > 0 ? pageParam : undefined,
-      }),
+      }, signal),
     getNextPageParam: (lastPage) =>
       lastPage.has_more && lastPage.next_before_id > 0 ? lastPage.next_before_id : undefined,
   });
@@ -368,6 +366,8 @@ export default function GlobalHistoryModal({
     },
   });
 
+  const runFilters = { remote_id: runRemoteFilter === 'all' ? undefined : runRemoteFilter };
+
   // Tab 3: Runs query
   const {
     data: runs = [],
@@ -375,9 +375,9 @@ export default function GlobalHistoryModal({
     isFetching: runsFetching,
     refetch: refetchRuns,
   } = useQuery({
-    queryKey: ['global-runs', runRemoteFilter],
+    queryKey: ['sync-runs', 'global', runFilters],
     enabled: visible && activeTab === 'runs',
-    queryFn: () => api.listRuns({ remote_id: runRemoteFilter, limit: 80 }),
+    queryFn: ({ signal }) => api.listRuns({ ...runFilters, limit: 80 }, signal),
   });
 
   const handleCopy = async (text: string, label: string) => {
@@ -1007,17 +1007,24 @@ export default function GlobalHistoryModal({
                 />
               </div>
 
-              <Button
-                size="small"
-                theme="light"
-                type="tertiary"
-                icon={<IconDownload />}
-                disabled={visibleLogs.length === 0}
-                onClick={handleExportCsv}
-                style={isMobile ? { width: '100%' } : undefined}
-              >
-                导出 CSV
-              </Button>
+              <Space spacing={8} wrap style={isMobile ? { width: '100%', justifyContent: 'flex-end' } : undefined}>
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconDownload />}
+                  disabled={visibleLogs.length === 0}
+                  onClick={handleExportCsv}
+                >
+                  导出 CSV
+                </Button>
+                <ClearHistoryButton
+                  filters={{ kind: 'logs', ...logFilters }}
+                  remoteName={logFilters.remote_id && (remoteMap.get(logFilters.remote_id)?.name ?? logFilters.remote_id)}
+                  taskPath={logFilters.task_id && (taskMap.get(logFilters.task_id)?.local_path ?? logFilters.task_id)}
+                  disabled={totalMatchedLogs === 0 || logKeyword.trim() !== debouncedLogKeyword}
+                />
+              </Space>
             </div>
 
             {logsLoading && visibleLogs.length === 0 ? (
@@ -1385,9 +1392,16 @@ export default function GlobalHistoryModal({
                 onChange={(v) => setRunRemoteFilter(String(v ?? 'all'))}
                 optionList={remoteOptions}
               />
-              <Text size="small" type="tertiary">
-                最近 <span className="cs-mono">{runs.length}</span> 次执行批次
-              </Text>
+              <Space spacing={8} wrap>
+                <Text size="small" type="tertiary">
+                  最近 <span className="cs-mono">{runs.length}</span> 次执行批次
+                </Text>
+                <ClearHistoryButton
+                  filters={{ kind: 'runs', ...runFilters }}
+                  remoteName={runFilters.remote_id && (remoteMap.get(runFilters.remote_id)?.name ?? runFilters.remote_id)}
+                  disabled={runs.length === 0}
+                />
+              </Space>
             </div>
 
             {runsLoading && runs.length === 0 ? (
