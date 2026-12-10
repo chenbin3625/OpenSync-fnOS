@@ -267,7 +267,8 @@ func MaskRemoteSecrets(r Remote) Remote {
 		"secret_access_key": true, "session_token": true, "session": true,
 		"session_key": true, "session_secret": true,
 		"authorization": true,
-		"key_pem": true, "key_file_pass": true,
+		"key_pem":       true, "key_file_pass": true,
+		"2fa": true,
 	}
 	mask := func(key, value string) string {
 		normalized := strings.ToLower(strings.TrimSpace(key))

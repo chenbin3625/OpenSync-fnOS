@@ -362,7 +362,9 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
 					k == "refresh_token" || k == "bearer_token" ||
 					k == "secret_access_key" || k == "session_token" || k == "session" ||
-					k == "key_pem" || k == "key_file_pass" || k == "captcha_token") && strings.TrimSpace(v) == "" {
+					k == "key_pem" || k == "key_file_pass" || k == "cookies" || k == "trust_token" ||
+					k == "session_id" || k == "master_key" || k == "2fa" || k == "captcha_token") &&
+					strings.TrimSpace(v) == "" {
 					continue
 				}
 				if existing.Config[k] != v {
@@ -421,6 +423,14 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		if req.Config != nil && existing.Driver == string(provider.DriverXunlei) {
 			if err := xunlei.ValidateConfig(existing.Config); err != nil {
 				return err
+			}
+		}
+		if req.Config != nil {
+			switch provider.DriverType(existing.Driver) {
+			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
+				if err := provider.ValidateInternationalRcloneConfig(provider.DriverType(existing.Driver), existing.Config); err != nil {
+					return err
+				}
 			}
 		}
 		if req.CryptConfig != nil {

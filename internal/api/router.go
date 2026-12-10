@@ -223,7 +223,8 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "wps", "xunlei", "pikpak", "onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "wps", "xunlei", "pikpak", "onedrive", "gdrive",
+			"dropbox", "mega", "pcloud", "iclouddrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -449,6 +450,24 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "Microsoft Graph (Global)"
 	case string(provider.DriverGDrive):
 		return "Google Drive API"
+	case string(provider.DriverDropbox):
+		return "Dropbox API"
+	case string(provider.DriverMega):
+		return "MEGA"
+	case string(provider.DriverPCloud):
+		region := "US"
+		if provider.NormalizePCloudHostname(rem.Config["hostname"]) == "eapi.pcloud.com" {
+			region = "EU"
+		}
+		if root := strings.TrimSpace(rem.Config["root_folder_id"]); root != "" && root != "d0" && root != "0" {
+			return fmt.Sprintf("pCloud (%s) · %s", region, root)
+		}
+		return fmt.Sprintf("pCloud (%s)", region)
+	case string(provider.DriverICloudDrive):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "china") {
+			return "iCloud Drive (China)"
+		}
+		return "iCloud Drive (Global)"
 	default:
 		return rem.Driver
 	}
@@ -656,6 +675,15 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Driver {
 	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
+		driver := provider.DriverType(req.Driver)
+		if err := provider.ValidateInternationalRcloneConfig(driver, req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_RCLONE_DRIVER_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(driver).DefaultQPS
+		}
 	case string(provider.DriverWopan):
 		refresh := strings.TrimSpace(req.Config["refresh_token"])
 		access := strings.TrimSpace(req.Config["access_token"])

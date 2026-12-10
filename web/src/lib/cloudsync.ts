@@ -35,6 +35,10 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   baidupan: 'cloud',
   ctfile: 'cloud',
   huaweidrive: 'cloud',
+  dropbox: 'cloud',
+  mega: 'cloud',
+  pcloud: 'cloud',
+  iclouddrive: 'cloud',
   webdav: 'protocol',
   s3: 'protocol',
   sftp: 'protocol',
@@ -271,6 +275,17 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
     }
     case 'gdrive':
       return cfg.team_drive ? `共享云端硬盘 (${cfg.team_drive})` : 'Google 云端硬盘';
+    case 'dropbox':
+      return 'Dropbox';
+    case 'mega':
+      return 'MEGA（非官方接口）';
+    case 'pcloud': {
+      const region = cfg.hostname === 'eapi.pcloud.com' ? '欧洲' : '美国';
+      const root = (cfg.root_folder_id || '').trim();
+      return `pCloud ${region}${root && root !== 'd0' && root !== '0' ? ` · ${root}` : ''}`;
+    }
+    case 'iclouddrive':
+      return cfg.region === 'china' ? 'iCloud Drive（中国区）' : 'iCloud Drive（全球）';
     case 'quark':
       return cfg.root_folder_id ? `根目录 ID: ${cfg.root_folder_id}` : '夸克个人网盘';
     case 'uc':

@@ -15,6 +15,10 @@ export type DriverKey =
   | 'huaweidrive'
   | 'onedrive'
   | 'gdrive'
+  | 'dropbox'
+  | 'mega'
+  | 'pcloud'
+  | 'iclouddrive'
   | 'sftp'
   | 'smb'
   | 's3';
@@ -107,6 +111,30 @@ export const DRIVER_META: Record<
     shortLabel: 'GDrive',
     color: 'green',
     subtitle: 'OAuth / rclone Token',
+  },
+  dropbox: {
+    label: 'Dropbox',
+    shortLabel: 'Dropbox',
+    color: 'blue',
+    subtitle: 'rclone Token / DropboxHash',
+  },
+  mega: {
+    label: 'MEGA',
+    shortLabel: 'MEGA',
+    color: 'red',
+    subtitle: '账号密码 / 2FA · 非官方接口',
+  },
+  pcloud: {
+    label: 'pCloud',
+    shortLabel: 'pCloud',
+    color: 'green',
+    subtitle: '美国 / 欧洲区域 · Token / 账号密码',
+  },
+  iclouddrive: {
+    label: 'iCloud Drive',
+    shortLabel: 'iCloud',
+    color: 'light-blue',
+    subtitle: 'Apple ID / 2FA · 仅 Drive',
   },
   sftp: {
     label: 'SFTP',
@@ -308,6 +336,10 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'ctfile') return '城通网盘 OpenAPI 默认 3.0 QPS';
   if (drv === 'huaweidrive') return '华为云空间默认 3.0 QPS';
+  if (drv === 'dropbox') return '0 使用 rclone 自适应退避；Dropbox 建议控制并发并启用批处理';
+  if (drv === 'mega') return '0 表示不额外限频；MEGA 连续登录或高频操作可能临时封禁';
+  if (drv === 'pcloud') return '0 表示按 rclone 默认节流；请确认账号属于美国或欧洲区域';
+  if (drv === 'iclouddrive') return '0 表示按 rclone 默认节流；trust token 约 30 天后需重新授权';
   if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
   if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';

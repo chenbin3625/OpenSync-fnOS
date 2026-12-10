@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/rclone/rclone/backend/dropbox/dbhash"
 )
 
 const (
@@ -820,7 +821,7 @@ func computeVerifiedFileHash(
 
 func isSupportedHashAlgo(algo provider.HashAlgo) bool {
 	switch algo {
-	case provider.HashMD5, provider.HashSHA1, provider.HashSHA256, provider.HashQuickXor:
+	case provider.HashMD5, provider.HashSHA1, provider.HashSHA256, provider.HashQuickXor, provider.HashDropbox:
 		return true
 	default:
 		return false
@@ -837,6 +838,8 @@ func newContentHasher(algo provider.HashAlgo) hash.Hash {
 		return sha256.New()
 	case provider.HashQuickXor:
 		return newQuickXorHash()
+	case provider.HashDropbox:
+		return dbhash.New()
 	default:
 		return nil
 	}
