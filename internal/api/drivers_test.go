@@ -1678,3 +1678,111 @@ func TestCloud139ReauthPreservesHistoryButRejectsAccountOrRootChange(t *testing.
 		t.Fatalf("empty token expiry should be re-derived from Authorization: %+v", stored.Config)
 	}
 }
+
+func TestCloud189CredentialRefreshPersistsRotatedFields(t *testing.T) {
+	_, st, cipher, _ := newDriversTestServer(t)
+	ctx := context.Background()
+	const id = "rem-cloud189-refresh"
+	if err := st.CreateRemote(ctx, cipher, store.Remote{
+		ID:     id,
+		Name:   "天翼续期",
+		Driver: "cloud189",
+		Config: map[string]string{
+			"access_token":   "old-access",
+			"refresh_token":  "old-refresh",
+			"device_id":      "old-device",
+			"user_finger":    "old-finger",
+			"session_key":    "old-session",
+			"session_secret": "old-secret",
+		},
+	}); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	initial, err := st.GetRemote(ctx, cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := provider.NewCredentialUpdater(provider.RemoteSpec{
+		ID:       id,
+		Revision: initial.Revision,
+		Driver:   provider.DriverCloud189,
+		Config:   initial.Config,
+	}, func(remoteID string, revision int64, expected, changes map[string]string) error {
+		return st.UpdateRemoteConfig(ctx, cipher, remoteID, revision, expected, changes)
+	})
+	if err := update(map[string]string{
+		"access_token":  "new-access",
+		"refresh_token": "new-refresh",
+	}); err != nil {
+		t.Fatalf("token refresh persistence: %v", err)
+	}
+	rotated := map[string]string{
+		"user_finger":    "new-finger",
+		"session_key":    "new-session",
+		"session_secret": "new-secret",
+	}
+	if err := update(rotated); err != nil {
+		t.Fatalf("session refresh persistence: %v", err)
+	}
+	stored, err := st.GetRemote(ctx, cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range rotated {
+		if got := stored.Config[key]; got != want {
+			t.Fatalf("stored %s = %q, want %q", key, got, want)
+		}
+	}
+	if stored.Config["access_token"] != "new-access" || stored.Config["refresh_token"] != "new-refresh" {
+		t.Fatalf("token refresh was not retained: %+v", stored.Config)
+	}
+}
+
+func TestCloud189CreateEditValidationAndRootClear(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	ctx := context.Background()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes",
+		strings.NewReader(`{"name":"空天翼","driver":"cloud189","config":{}}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_CLOUD189_CONFIG") {
+		t.Fatalf("empty cloud189 config accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes",
+		strings.NewReader(`{"name":"天翼根目录","driver":"cloud189","config":{"type":"personal","username":"user","password":"pass","root_folder_id":"custom-root"}}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create cloud189: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Data.Config["root_folder_id"] != "custom-root" {
+		t.Fatalf("unexpected created root: %+v", created.Data.Config)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID,
+		strings.NewReader(`{"config":{"type":"bogus"}}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "unsupported space type") {
+		t.Fatalf("invalid cloud189 edit accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID,
+		strings.NewReader(`{"config":{"root_folder_id":"-11"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear cloud189 root: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Config["root_folder_id"] != "-11" {
+		t.Fatalf("root_folder_id = %q, want cleared default -11", stored.Config["root_folder_id"])
+	}
+}

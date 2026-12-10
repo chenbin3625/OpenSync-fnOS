@@ -127,6 +127,7 @@ import GuangYaPanAuthFields, {
   type GuangYaPanAuthValues,
 } from './GuangYaPanAuthFields';
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
+import { buildCloud189Config } from './cloud189Config';
 
 const { Text } = Typography;
 
@@ -1255,28 +1256,7 @@ export function validateAndBuildDriverConfig(params: {
       Math.min(8, Math.max(1, Math.round(state.p123UploadConcurrency || 3))),
     );
   } else if (driver === 'cloud189') {
-    const hasCreds =
-      Boolean(state.c189Username.trim() && state.c189Password) ||
-      Boolean(state.c189RefreshToken.trim()) ||
-      Boolean(state.c189AccessToken.trim()) ||
-      Boolean(state.c189SessionKey.trim() && state.c189SessionSecret.trim());
-    if (!isEdit && !hasCreds) {
-      return { error: '请填写天翼云盘账号与密码，或先填写 Refresh Token' };
-    }
-    config.type = state.c189Type;
-    if (state.c189Username.trim()) config.username = state.c189Username.trim();
-    if (state.c189Password) config.password = state.c189Password;
-    if (state.c189SmsCode.trim()) config.sms_code = state.c189SmsCode.trim();
-    if (state.c189AccessToken.trim()) config.access_token = state.c189AccessToken.trim();
-    if (state.c189RefreshToken.trim()) config.refresh_token = state.c189RefreshToken.trim();
-    if (state.c189SessionKey.trim()) config.session_key = state.c189SessionKey.trim();
-    if (state.c189SessionSecret.trim()) config.session_secret = state.c189SessionSecret.trim();
-    if (state.c189DeviceId.trim()) config.device_id = state.c189DeviceId.trim();
-    if (state.c189UserFinger.trim()) config.user_finger = state.c189UserFinger.trim();
-    if (state.c189FamilyId.trim()) config.family_id = state.c189FamilyId.trim();
-    if (state.c189RootFolderId.trim()) config.root_folder_id = state.c189RootFolderId.trim();
-    config.rapid_upload = state.c189RapidUpload ? 'true' : 'false';
-    config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
+    return buildCloud189Config(state, mode, existingConfig?.root_folder_id);
   } else if (driver === 'cloud139') {
     return buildCloud139Config(state, mode, existingConfig?.root_folder_id);
   } else if (driver === 'wps') {

@@ -539,3 +539,56 @@ func TestAliyunDriveCryptSharesFactoryPacer(t *testing.T) {
 		t.Fatalf("crypt AliyunDrive backend does not expose the shared factory pacer")
 	}
 }
+func TestCloud189DirectAndCryptShareConnectionPacer(t *testing.T) {
+	ctx := context.Background()
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	var (
+		mu   sync.Mutex
+		seen []*provider.AdaptivePacer
+	)
+	factory.SetCloud189Opener(func(_ context.Context, opts provider.Cloud189Options) (provider.Backend, error) {
+		mu.Lock()
+		seen = append(seen, opts.Pacer)
+		mu.Unlock()
+		return newMemCloudBackend(provider.DriverCloud189), nil
+	})
+
+	spec := provider.RemoteSpec{
+		ID:     "rem-cloud189-pacer",
+		Driver: provider.DriverCloud189,
+		Config: map[string]string{},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatalf("open direct: %v", err)
+	}
+	_ = direct.Close()
+
+	cryptSpec := spec
+	cryptSpec.CryptEnabled = true
+	cryptSpec.CryptConfig = map[string]string{
+		"password":            "pacer-secret",
+		"password2":           "pacer-salt",
+		"filename_encryption": "standard",
+	}
+	crypt, err := factory.Open(ctx, cryptSpec)
+	if err != nil {
+		t.Fatalf("open crypt: %v", err)
+	}
+	_ = crypt.Close()
+
+	shared := factory.PacerFor(spec.ID)
+	if shared == nil {
+		t.Fatal("factory did not keep a pacer for the connection")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) < 2 {
+		t.Fatalf("opener saw %d clients, want direct and crypt", len(seen))
+	}
+	for i, pacer := range seen {
+		if pacer != shared {
+			t.Fatalf("client %d got pacer %p, want shared %p", i, pacer, shared)
+		}
+	}
+}

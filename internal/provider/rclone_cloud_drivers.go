@@ -45,7 +45,7 @@ type Cloud189Options struct {
 	InsecureSkipVerify bool
 	RateLimitQPS       float64
 	Pacer              *AdaptivePacer
-	OnCredentialUpdate func(changes map[string]string)
+	OnCredentialUpdate func(changes map[string]string) error
 
 	// Optional endpoint overrides (for tests).
 	APIBaseURL    string
@@ -508,12 +508,13 @@ func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		AuthBaseURL:        strings.TrimSpace(get("auth_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
-		OnCredentialUpdate: func(changes map[string]string) {
+		OnCredentialUpdate: func(changes map[string]string) error {
 			for k, v := range changes {
 				if v != "" {
 					m.Set(k, v)
 				}
 			}
+			return nil
 		},
 	}
 

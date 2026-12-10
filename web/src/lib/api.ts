@@ -355,6 +355,7 @@ export interface Cloud189VerifyPayload {
   session_key?: string;
   session_secret?: string;
   device_id?: string;
+  user_finger?: string;
   type?: 'personal' | 'family';
   family_id?: string;
   root_folder_id?: string;

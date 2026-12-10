@@ -1008,11 +1008,11 @@ func (f *Factory) openDirectCloud189(
 	if qps <= 0 {
 		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
 	}
-	var onCredUpdate func(map[string]string)
+	var onCredUpdate func(map[string]string) error
 	if f.onConfigPersist != nil {
 		update := NewCredentialUpdater(spec, f.onConfigPersist)
-		onCredUpdate = func(changes map[string]string) {
-			_ = update(changes)
+		onCredUpdate = func(changes map[string]string) error {
+			return update(changes)
 		}
 	}
 	backend, err := opener(ctx, Cloud189Options{

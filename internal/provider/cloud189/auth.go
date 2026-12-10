@@ -58,16 +58,17 @@ func (c *Client) credentialsSnapshotLocked() map[string]string {
 	return out
 }
 
-func (c *Client) notifyCredentials() {
+func (c *Client) notifyCredentials() error {
 	if c.onCredentialUpdate == nil {
-		return
+		return nil
 	}
 	c.authMu.RLock()
 	snapshot := c.credentialsSnapshotLocked()
 	c.authMu.RUnlock()
 	if len(snapshot) > 0 {
-		c.onCredentialUpdate(snapshot)
+		return c.onCredentialUpdate(snapshot)
 	}
+	return nil
 }
 
 func (c *Client) activeSessionLocked(isFamily bool) (sessionKey, sessionSecret string) {
@@ -103,16 +104,15 @@ func (c *Client) getLoginName() string {
 
 func (c *Client) getOrCreateUserFinger() string {
 	c.authMu.Lock()
-	if c.userFinger != "" {
-		uf := c.userFinger
-		c.authMu.Unlock()
-		return uf
+	defer c.authMu.Unlock()
+	if c.userFinger == "" {
+		c.userFinger = newUserFinger()
 	}
-	c.userFinger = fmt.Sprint(mathrand.Int64N(9e9) + 1e9)
-	uf := c.userFinger
-	c.authMu.Unlock()
-	c.notifyCredentials()
-	return uf
+	return c.userFinger
+}
+
+func newUserFinger() string {
+	return fmt.Sprint(mathrand.Int64N(9e9) + 1e9)
 }
 
 func (c *Client) deviceParams() map[string]string {
@@ -162,7 +162,7 @@ func (c *Client) applyDeviceID(jar http.CookieJar) {
 	jar.SetCookies(authURL, []*http.Cookie{cookie})
 }
 
-func (c *Client) saveDeviceIDFromCookies(cookies []*http.Cookie) {
+func (c *Client) saveDeviceIDFromCookies(cookies []*http.Cookie) error {
 	for _, ck := range cookies {
 		if ck.Name == deviceIDCookie && ck.Value != "" {
 			c.authMu.Lock()
@@ -170,11 +170,12 @@ func (c *Client) saveDeviceIDFromCookies(cookies []*http.Cookie) {
 			c.deviceID = ck.Value
 			c.authMu.Unlock()
 			if changed {
-				c.notifyCredentials()
+				return c.notifyCredentials()
 			}
-			return
+			return nil
 		}
 	}
+	return nil
 }
 
 // ensureSession guarantees that the client holds a valid PC session key/secret
@@ -297,8 +298,7 @@ func (c *Client) refreshSessionLocked(ctx context.Context, retryCount int) error
 	}
 
 	c.storeUserSession(session)
-	c.notifyCredentials()
-	return nil
+	return c.notifyCredentials()
 }
 
 func (c *Client) refreshTokenLocked(ctx context.Context, retryCount int) error {
@@ -353,7 +353,9 @@ func (c *Client) refreshTokenLocked(ctx context.Context, retryCount int) error {
 		c.refreshToken = resp.RefreshToken
 	}
 	c.authMu.Unlock()
-	c.notifyCredentials()
+	if err := c.notifyCredentials(); err != nil {
+		return err
+	}
 
 	return c.refreshSessionLocked(ctx, retryCount+1)
 }
@@ -412,7 +414,9 @@ func (c *Client) loginByPasswordLocked(ctx context.Context) error {
 	if err != nil {
 		return mapError(err)
 	}
-	c.saveDeviceIDFromCookies(resp.Cookies())
+	if err := c.saveDeviceIDFromCookies(resp.Cookies()); err != nil {
+		return err
+	}
 
 	var loginResp loginSubmitResp
 	if err := json.Unmarshal(body, &loginResp); err != nil {
@@ -467,7 +471,9 @@ func (c *Client) handleSecondDeviceAuth(ctx context.Context, loginClient *http.C
 		if err != nil {
 			return mapError(err)
 		}
-		c.saveDeviceIDFromCookies(resp.Cookies())
+		if err := c.saveDeviceIDFromCookies(resp.Cookies()); err != nil {
+			return err
+		}
 
 		var authResp loginSubmitResp
 		if err := json.Unmarshal(body, &authResp); err != nil {
@@ -649,8 +655,7 @@ func (c *Client) getSessionByRedirectURL(ctx context.Context, loginClient *http.
 	c.storeUserSessionLocked(appSess.userSessionResp)
 	c.authMu.Unlock()
 
-	c.notifyCredentials()
-	return nil
+	return c.notifyCredentials()
 }
 
 func (c *Client) storeUserSession(s userSessionResp) {
@@ -705,8 +710,7 @@ func (c *Client) resolveFamilyID(ctx context.Context) error {
 	c.authMu.Lock()
 	c.familyID = chosen
 	c.authMu.Unlock()
-	c.notifyCredentials()
-	return nil
+	return c.notifyCredentials()
 }
 
 func parseBaseParamFromRedirect(finalURL *url.URL) (*baseLoginParam, error) {

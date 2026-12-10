@@ -86,14 +86,16 @@ type mock189Server struct {
 	issuedDeviceID           string
 
 	// Injected behaviors
-	failNextSessionCount int
-	invalidOpenTokenOnce bool
-	rateLimitNextHTTP429 bool
-	rateLimitRetryAfter  string
-	dayFlowOverLimitOnce bool
-	ignoreRangeOnce      bool
-	conflictOnNextMove   bool
-	batchPollsBeforeDone int
+	failNextSessionCount  int
+	invalidOpenTokenOnce  bool
+	rateLimitNextHTTP429  bool
+	rateLimitNextPartPut  bool
+	rateLimitNextDownload bool
+	rateLimitRetryAfter   string
+	dayFlowOverLimitOnce  bool
+	ignoreRangeOnce       bool
+	conflictOnNextMove    bool
+	batchPollsBeforeDone  int
 
 	// Counters
 	listCalls          atomic.Int32
@@ -281,6 +283,28 @@ func decodeQueryKV(s string) map[string]string {
 
 func (m *mock189Server) handle(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
+	if m.rateLimitNextPartPut && strings.HasPrefix(r.URL.Path, "/upload-part/") {
+		m.rateLimitNextPartPut = false
+		ra := m.rateLimitRetryAfter
+		m.mu.Unlock()
+		if ra != "" {
+			w.Header().Set("Retry-After", ra)
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"TooManyRequests","msg":"part rate limited"}`))
+		return
+	}
+	if m.rateLimitNextDownload && strings.HasPrefix(r.URL.Path, "/cdn-file/") {
+		m.rateLimitNextDownload = false
+		ra := m.rateLimitRetryAfter
+		m.mu.Unlock()
+		if ra != "" {
+			w.Header().Set("Retry-After", ra)
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"TooManyRequests","msg":"download rate limited"}`))
+		return
+	}
 	if m.rateLimitNextHTTP429 {
 		m.rateLimitNextHTTP429 = false
 		ra := m.rateLimitRetryAfter
@@ -1197,13 +1221,14 @@ func TestPasswordLoginVerifyAndCredentialPersistence(t *testing.T) {
 		APIBaseURL:    m.url(),
 		AuthBaseURL:   m.url(),
 		UploadBaseURL: m.url(),
-		OnCredentialUpdate: func(changes map[string]string) {
+		OnCredentialUpdate: func(changes map[string]string) error {
 			cbMu.Lock()
 			cbCount++
 			for k, v := range changes {
 				persisted[k] = v
 			}
 			cbMu.Unlock()
+			return nil
 		},
 	})
 	if err != nil {
@@ -1317,10 +1342,11 @@ func TestAutoRefreshSessionAndTokenOnExpiry(t *testing.T) {
 		lastCreds map[string]string
 	)
 	c := newTestClient(t, m, func(o *provider.Cloud189Options) {
-		o.OnCredentialUpdate = func(changes map[string]string) {
+		o.OnCredentialUpdate = func(changes map[string]string) error {
 			cbMu.Lock()
 			lastCreds = changes
 			cbMu.Unlock()
+			return nil
 		}
 	})
 
@@ -1820,6 +1846,9 @@ func TestErrorClassificationAndPacer(t *testing.T) {
 	if !errors.Is(err, provider.ErrRateLimited) {
 		t.Fatalf("expected ErrRateLimited on UserDayFlowOverLimited, got %v", err)
 	}
+	if !isRateLimitError(&RespErr{ResCode: "429"}) {
+		t.Fatal("expected JSON res_code=429 to classify as rate limited")
+	}
 
 	// 4. Auth expired when session cannot be refreshed -> ErrAuthExpired.
 	cExpired := newTestClient(t, m, func(o *provider.Cloud189Options) {
@@ -1880,5 +1909,176 @@ func TestConcurrentOperationsRaceFree(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateConfigMatchesNewClient(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  map[string]string
+	}{
+		{"password", map[string]string{"type": "personal", "username": "u", "password": "p"}},
+		{"refresh token", map[string]string{"refresh_token": "rt"}},
+		{"session pair", map[string]string{"session_key": "sk", "session_secret": "ss"}},
+		{"empty", map[string]string{}},
+		{"bad type", map[string]string{"type": "bogus", "access_token": "at"}},
+		{"bad login type", map[string]string{"login_type": "bogus", "access_token": "at"}},
+		{"masked password", map[string]string{"username": "u", "password": "********"}},
+		{"half session", map[string]string{"session_key": "sk"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configErr := ValidateConfig(tc.cfg)
+			opts := provider.Cloud189Options{
+				LoginType:     tc.cfg["login_type"],
+				Username:      tc.cfg["username"],
+				Password:      tc.cfg["password"],
+				AccessToken:   tc.cfg["access_token"],
+				RefreshToken:  tc.cfg["refresh_token"],
+				SessionKey:    tc.cfg["session_key"],
+				SessionSecret: tc.cfg["session_secret"],
+				Type:          tc.cfg["type"],
+			}
+			c, clientErr := NewClient(opts)
+			if c != nil {
+				_ = c.Close()
+			}
+			if (configErr == nil) != (clientErr == nil) {
+				t.Fatalf("ValidateConfig err=%v, NewClient err=%v", configErr, clientErr)
+			}
+		})
+	}
+}
+
+func TestNewClientPersistsGeneratedUserFingerAndPropagatesErrors(t *testing.T) {
+	var saved map[string]string
+	c, err := NewClient(provider.Cloud189Options{
+		AccessToken:  "at",
+		RefreshToken: "rt",
+		RateLimitQPS: 1000,
+		OnCredentialUpdate: func(changes map[string]string) error {
+			saved = changes
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+	if saved["user_finger"] == "" {
+		t.Fatalf("expected generated user_finger to be persisted, got %v", saved)
+	}
+
+	persistErr := errors.New("credential store unavailable")
+	_, err = NewClient(provider.Cloud189Options{
+		AccessToken: "at",
+		OnCredentialUpdate: func(map[string]string) error {
+			return persistErr
+		},
+	})
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("expected user_finger persist error, got %v", err)
+	}
+}
+
+func TestRefreshCredentialCallbackErrorIsReturned(t *testing.T) {
+	m := newMock189Server(t)
+	persistErr := errors.New("credential store unavailable")
+	c := newTestClient(t, m, func(o *provider.Cloud189Options) {
+		o.UserFinger = "existing-finger"
+		o.OnCredentialUpdate = func(map[string]string) error {
+			return persistErr
+		}
+	})
+	m.mu.Lock()
+	m.failNextSessionCount = 1
+	m.mu.Unlock()
+
+	_, err := c.List(context.Background(), "")
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("expected refresh persist error to propagate, got %v", err)
+	}
+}
+
+func TestFreshMetadataResolvesReplacedParentAndProtectsDelete(t *testing.T) {
+	m := newMock189Server(t)
+	oldDir := m.addFolder(DefaultPersonalRootID, "docs")
+	oldFile := m.addFile(oldDir, "report.txt", []byte("old"), "")
+	c := newTestClient(t, m)
+
+	expected, err := c.Stat(context.Background(), "docs/report.txt")
+	if err != nil {
+		t.Fatalf("warm Stat: %v", err)
+	}
+
+	m.mu.Lock()
+	m.nodes[oldDir].Name = "docs-archive"
+	newDir := m.nextNodeID()
+	m.nodes[newDir] = &mockNode{
+		ID: newDir, ParentID: DefaultPersonalRootID, Name: "docs", IsDir: true, ModTime: "2026-08-11 10:37:18",
+	}
+	newFile := m.nextNodeID()
+	m.nodes[newFile] = &mockNode{
+		ID: newFile, ParentID: newDir, Name: "report.txt", Data: []byte("brand-new"), MD5: "UNUSED", ModTime: "2026-08-11 10:37:18",
+	}
+	m.mu.Unlock()
+
+	fresh, err := c.Stat(provider.WithFreshMetadata(context.Background()), "docs/report.txt")
+	if err != nil {
+		t.Fatalf("fresh Stat: %v", err)
+	}
+	if fresh.RemoteID != newFile || fresh.Size != int64(len("brand-new")) {
+		t.Fatalf("fresh Stat resolved stale parent: %+v (want id=%s)", fresh, newFile)
+	}
+
+	if err := c.DeleteIfUnchanged(context.Background(), "docs/report.txt", expected); !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("expected ErrRemoteChanged for replaced parent, got %v", err)
+	}
+	m.mu.Lock()
+	_, oldExists := m.nodes[oldFile]
+	_, newExists := m.nodes[newFile]
+	m.mu.Unlock()
+	if !oldExists || !newExists {
+		t.Fatalf("conditional delete removed the wrong file: old=%v new=%v", oldExists, newExists)
+	}
+}
+
+func TestPartAndDownloadRateLimitFeedSharedPacer(t *testing.T) {
+	m := newMock189Server(t)
+	m.addFile(DefaultPersonalRootID, "payload.bin", bytes.Repeat([]byte("0123456789abcdef"), 12), "")
+
+	uploadPacer := provider.NewAdaptivePacer(1000, 4)
+	uploadClient := newTestClient(t, m, func(o *provider.Cloud189Options) {
+		o.Pacer = uploadPacer
+		o.UploadConcurrency = 1
+	})
+	uploadClient.sliceSizeOverride = 64
+
+	m.mu.Lock()
+	m.rateLimitNextPartPut = true
+	m.rateLimitRetryAfter = "2"
+	m.mu.Unlock()
+	_, err := uploadClient.Put(context.Background(), "blocked.bin", bytes.NewReader(bytes.Repeat([]byte("0123456789abcdef"), 12)), 192, time.Now())
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("part upload expected ErrRateLimited, got %v", err)
+	}
+	if uploadPacer.ConsecutiveRateLimits() < 1 {
+		t.Fatalf("part upload did not record 429 on shared pacer")
+	}
+
+	downloadPacer := provider.NewAdaptivePacer(1000, 4)
+	downloadClient := newTestClient(t, m, func(o *provider.Cloud189Options) {
+		o.Pacer = downloadPacer
+	})
+	m.mu.Lock()
+	m.rateLimitNextDownload = true
+	m.rateLimitRetryAfter = "2"
+	m.mu.Unlock()
+	_, err = downloadClient.Open(context.Background(), "payload.bin", 0)
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("download expected ErrRateLimited, got %v", err)
+	}
+	if downloadPacer.ConsecutiveRateLimits() < 1 {
+		t.Fatalf("download did not record 429 on shared pacer")
 	}
 }

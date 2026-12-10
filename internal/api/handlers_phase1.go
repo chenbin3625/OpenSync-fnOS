@@ -23,6 +23,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/aliyundrive"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud189"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
@@ -807,6 +808,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				}
 			case provider.DriverBaiduPan:
 				if err := provider.ValidateBaiduPanConfig(existing.Config); err != nil {
+					return err
+				}
+			case provider.DriverCloud189:
+				if err := cloud189.ValidateConfig(existing.Config); err != nil {
 					return err
 				}
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
