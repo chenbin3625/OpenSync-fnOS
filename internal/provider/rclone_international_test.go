@@ -210,6 +210,11 @@ func TestValidateInternationalRcloneConfig(t *testing.T) {
 		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass"}},
 		{DriverPCloud, map[string]string{"token": token, "hostname": "eu"}},
 		{DriverPCloud, map[string]string{"username": "user@example.com", "password": "pass", "hostname": "us"}},
+		{DriverPCloud, map[string]string{"token": token, "auth_mode": "token", "hostname": "us"}},
+		{DriverPCloud, map[string]string{
+			"token": token, "auth_mode": "token", "username": "user@example.com", "password": "pass",
+		}},
+		{DriverPCloud, map[string]string{"username": "user@example.com", "password": "pass", "auth_mode": "password"}},
 		{DriverICloudDrive, map[string]string{
 			"apple_id": "user@example.com", "password": "pass", "trust_token": "trust", "service": "drive",
 		}},
@@ -229,6 +234,9 @@ func TestValidateInternationalRcloneConfig(t *testing.T) {
 		{DriverMega, map[string]string{"user": "user@example.com"}},
 		{DriverPCloud, map[string]string{"token": token, "hostname": "invalid.example.com"}},
 		{DriverPCloud, map[string]string{"token": token, "username": "cleanup-only"}},
+		{DriverPCloud, map[string]string{"auth_mode": "token"}},
+		{DriverPCloud, map[string]string{"auth_mode": "password", "username": "user@example.com"}},
+		{DriverPCloud, map[string]string{"token": token, "auth_mode": "unknown"}},
 		{DriverICloudDrive, map[string]string{"apple_id": "user@example.com", "password": "pass"}},
 		{DriverICloudDrive, map[string]string{
 			"apple_id": "user@example.com", "password": "pass", "trust_token": "trust", "service": "photos",
@@ -375,6 +383,24 @@ func TestFetchPCloudAuthTokenAt(t *testing.T) {
 	redacted := redactPCloudLoginError("failed for user@example.com with pass", "user@example.com", "pass")
 	if containsAny(redacted, "user@example.com", "pass") {
 		t.Fatalf("pcloud credentials were not redacted: %q", redacted)
+	}
+}
+
+func TestFetchPCloudAuthTokenAtRateLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 4000, "error": "Too many login attempts"})
+	}))
+	defer server.Close()
+
+	_, err := fetchPCloudAuthTokenAt(context.Background(), server.URL, "user@example.com", "pass", "", false)
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected rate limit error, got %v", err)
+	}
+	var rateLimit *RateLimitError
+	if !errors.As(err, &rateLimit) || rateLimit.RetryAfter != 7*time.Second {
+		t.Fatalf("expected Retry-After=7s, got %+v", rateLimit)
 	}
 }
 

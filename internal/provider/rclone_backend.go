@@ -738,6 +738,11 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 			return algo, h
 		}
 	case DriverPCloud:
+		if tagged, ok := obj.(interface{ ETag() string }); ok && tagged.ETag() != "" {
+			// pCloud list/upload metadata already carries a content hash.
+			// Expose it as ETag and skip per-file checksumfile calls.
+			return HashNone, ""
+		}
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
 		}
@@ -844,6 +849,18 @@ func ClassifyError(err error) error {
 	}
 	if errors.Is(err, fs.ErrorCantMove) || errors.Is(err, fs.ErrorCantDirMove) || errors.Is(err, fs.ErrorNotImplemented) {
 		return fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+
+	// pCloud reports failures as numeric API result codes: 4xxx is throttling,
+	// 5xxx is a transient server error, and 1000/2000/2094/2095 are auth errors.
+	var resultCoder interface{ ResultCode() int }
+	if errors.As(err, &resultCoder) {
+		switch code := resultCoder.ResultCode(); {
+		case code == 429 || code/1000 == 4:
+			return &RateLimitError{Message: err.Error()}
+		case code == 1000 || code == 2000 || code == 2094 || code == 2095:
+			return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+		}
 	}
 
 	msg := strings.ToLower(err.Error())

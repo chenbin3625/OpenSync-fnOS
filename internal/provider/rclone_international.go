@@ -95,8 +95,12 @@ func ValidateInternationalRcloneConfig(driver DriverType, cfg map[string]string)
 			return errors.New("mega: pass is required")
 		}
 	case DriverPCloud:
-		if strings.TrimSpace(cfg["token"]) != "" {
-			if err := validateRcloneOAuthToken(cfg["token"]); err != nil {
+		token := strings.TrimSpace(cfg["token"])
+		username := strings.TrimSpace(cfg["username"])
+		password := cfg["password"]
+		authMode := strings.ToLower(strings.TrimSpace(cfg["auth_mode"]))
+		if token != "" {
+			if err := validateRcloneOAuthToken(token); err != nil {
 				return fmt.Errorf("pcloud: %w", err)
 			}
 		}
@@ -104,10 +108,23 @@ func ValidateInternationalRcloneConfig(driver DriverType, cfg map[string]string)
 		if host != pCloudHostUS && host != pCloudHostEU {
 			return fmt.Errorf("pcloud: hostname must be %s or %s", pCloudHostUS, pCloudHostEU)
 		}
-		if strings.TrimSpace(cfg["token"]) == "" && (strings.TrimSpace(cfg["username"]) == "" || cfg["password"] == "") {
-			return errors.New("pcloud: token or username/password is required")
+		switch authMode {
+		case "token":
+			if token == "" {
+				return errors.New("pcloud: token is required in token mode")
+			}
+		case "password":
+			if username == "" || password == "" {
+				return errors.New("pcloud: username and password are required in password mode")
+			}
+		case "":
+			if token == "" && (username == "" || password == "") {
+				return errors.New("pcloud: token or username/password is required")
+			}
+		default:
+			return fmt.Errorf("pcloud: unsupported auth_mode %q", authMode)
 		}
-		if (strings.TrimSpace(cfg["username"]) == "") != (cfg["password"] == "") {
+		if (username == "") != (password == "") {
 			return errors.New("pcloud: username and password must be provided together")
 		}
 	case DriverICloudDrive:
@@ -198,10 +215,26 @@ func fetchPCloudAuthTokenAt(
 	}
 	defer resp.Body.Close()
 
-	limited := io.LimitReader(resp.Body, 1<<20)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read pcloud login response: HTTP %d: %w", resp.StatusCode, err)
+	}
 	var result pCloudUserInfoResponse
-	if err := json.NewDecoder(limited).Decode(&result); err != nil {
+	if err := json.Unmarshal(body, &result); err != nil {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "", classifyPCloudLoginStatus(resp)
+		}
+		if resp.StatusCode >= 500 {
+			return "", fmt.Errorf("pcloud login temporarily unavailable: HTTP %d: %w", resp.StatusCode, err)
+		}
 		return "", fmt.Errorf("decode pcloud login response: HTTP %d: %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || result.Result/1000 == 4 {
+		return "", classifyPCloudLoginStatus(resp)
+	}
+	if resp.StatusCode >= 500 || result.Result/1000 == 5 {
+		return "", fmt.Errorf("pcloud login temporarily unavailable: HTTP %d: %s",
+			resp.StatusCode, redactPCloudLoginError(strings.TrimSpace(string(body)), username, password))
 	}
 	if resp.StatusCode != http.StatusOK || result.Result != 0 {
 		message := strings.TrimSpace(result.ErrorString)
@@ -221,6 +254,13 @@ func fetchPCloudAuthTokenAt(
 		return "", fmt.Errorf("encode pcloud token: %w", err)
 	}
 	return string(token), nil
+}
+
+func classifyPCloudLoginStatus(resp *http.Response) error {
+	return &RateLimitError{
+		RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+		Message:    "pcloud login rate limited: " + strings.TrimSpace(resp.Status),
+	}
 }
 
 func redactPCloudLoginError(message, username, password string) string {

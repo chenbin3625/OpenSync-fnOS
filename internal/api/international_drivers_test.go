@@ -96,3 +96,63 @@ func TestInternationalRcloneRemoteCreateValidationAndMasking(t *testing.T) {
 		})
 	}
 }
+
+func TestPCloudAuthModeUpdateClearsStaleCredentials(t *testing.T) {
+	_, _, _, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	token := `{\"access_token\":\"access-secret\"}`
+	rec := request(http.MethodPost, "/api/v1/remotes",
+		`{"driver":"pcloud","name":"pCloud","config":{"auth_mode":"token","token":"`+token+`","hostname":"api.pcloud.com"}}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+
+	update := func(body string) store.Remote {
+		rec := request(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("update: %d %s", rec.Code, rec.Body.String())
+		}
+		var response struct {
+			Data store.Remote `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode update: %v", err)
+		}
+		return response.Data
+	}
+
+	// Toggling to password mode must drop the old token so OpenSync performs a fresh login.
+	updated := update(`{"name":"pCloud","config":{"auth_mode":"password","username":"user@example.com","password":"pcloud-secret"}}`)
+	if updated.Config["token"] != "" {
+		t.Fatalf("expected token to be cleared in password mode, got %+v", updated.Config)
+	}
+	if updated.Config["password"] != "********" {
+		t.Fatalf("expected password to be stored and masked, got %+v", updated.Config)
+	}
+
+	// Toggling back to token mode must keep the newly supplied token and drop cleanup credentials.
+	updated = update(`{"name":"pCloud","config":{"auth_mode":"token","token":"` + token + `"}}`)
+	if updated.Config["username"] != "" || updated.Config["password"] != "" {
+		t.Fatalf("expected cleanup credentials to be cleared in token mode, got %+v", updated.Config)
+	}
+	if updated.Config["token"] != "********" {
+		t.Fatalf("expected supplied token to be stored and masked, got %+v", updated.Config)
+	}
+
+	// Changing regions invalidates region-bound credentials.
+	euToken := `{\"access_token\":\"eu-secret\"}`
+	updated = update(`{"name":"pCloud","config":{"auth_mode":"token","token":"` + euToken + `","hostname":"eapi.pcloud.com"}}`)
+	if updated.Config["token"] != "********" || updated.Config["password"] != "" {
+		t.Fatalf("expected new region token to be kept and stale password cleared, got %+v", updated.Config)
+	}
+}
