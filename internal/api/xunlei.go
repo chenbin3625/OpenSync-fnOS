@@ -50,6 +50,7 @@ func NewXunleiOpener() provider.XunleiOpener {
 }
 
 func (s *Server) handleXunleiVerify(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
 		AccessToken        string `json:"access_token"`
 		RefreshToken       string `json:"refresh_token"`
@@ -78,17 +79,10 @@ func (s *Server) handleXunleiVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var expiresAt time.Time
-	if raw := strings.TrimSpace(req.TokenExpiresAt); raw != "" {
-		parsed, err := time.Parse(time.RFC3339, raw)
-		if err != nil {
-			parsed, err = time.Parse(time.RFC3339Nano, raw)
-		}
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "XUNLEI_CONFIG_INVALID", "token_expires_at 必须为 RFC3339 时间")
-			return
-		}
-		expiresAt = parsed.UTC()
+	expiresAt, err := provider.ParseXunleiTokenExpiry(req.TokenExpiresAt)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "XUNLEI_CONFIG_INVALID", err.Error())
+		return
 	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
@@ -103,6 +97,7 @@ func (s *Server) handleXunleiVerify(w http.ResponseWriter, r *http.Request) {
 			algorithms = append(algorithms, trimmed)
 		}
 	}
+	result := map[string]any{"valid": false}
 	client, err := xunlei.NewClient(xunlei.Options{
 		AccessToken:        strings.TrimSpace(req.AccessToken),
 		RefreshToken:       strings.TrimSpace(req.RefreshToken),
@@ -126,27 +121,46 @@ func (s *Server) handleXunleiVerify(w http.ResponseWriter, r *http.Request) {
 		HTTPClient:         httpClient,
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: req.InsecureSkipVerify,
+		OnCredentialUpdate: func(changes map[string]string) error {
+			for key, value := range changes {
+				result[key] = value
+			}
+			return nil
+		},
 	})
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		writeError(w, http.StatusBadRequest, "XUNLEI_CONFIG_INVALID", err.Error())
 		return
 	}
 	defer client.Close()
-
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	if err := client.TestConnection(ctx); err != nil {
+		status, code := http.StatusBadGateway, "XUNLEI_VERIFY_FAILED"
 		switch {
 		case errors.Is(err, provider.ErrAuthExpired):
-			writeError(w, http.StatusUnauthorized, "XUNLEI_AUTH_EXPIRED", err.Error())
+			status, code = http.StatusUnauthorized, "XUNLEI_AUTH_EXPIRED"
 		case errors.Is(err, provider.ErrRateLimited):
-			writeError(w, http.StatusTooManyRequests, "XUNLEI_RATE_LIMITED", err.Error())
+			status, code = http.StatusTooManyRequests, "XUNLEI_RATE_LIMITED"
+		case errors.Is(err, xunlei.ErrRootNotFound):
+			status, code = http.StatusBadRequest, "XUNLEI_ROOT_NOT_FOUND"
 		case errors.Is(err, provider.ErrRecoveryRequired):
-			writeError(w, http.StatusConflict, "XUNLEI_RECOVERY_REQUIRED", err.Error())
-		default:
-			writeError(w, http.StatusBadGateway, "XUNLEI_VERIFY_FAILED", err.Error())
+			status, code = http.StatusConflict, "XUNLEI_RECOVERY_REQUIRED"
 		}
+		if result["access_token"] == nil && result["captcha_token"] == nil {
+			writeError(w, status, code, err.Error())
+			return
+		}
+		// A later probe can fail after the provider has already rotated the refresh token.
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":  result,
+			"error": map[string]string{"code": code, "message": err.Error()},
+		})
 		return
 	}
-	writeData(w, http.StatusOK, map[string]any{"valid": true})
+	result["valid"] = true
+	writeData(w, http.StatusOK, result)
 }

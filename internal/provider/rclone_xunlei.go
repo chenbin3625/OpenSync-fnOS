@@ -109,7 +109,24 @@ func init() {
 	})
 }
 
-func xunleiOptions(get func(string) string) XunleiOptions {
+// ParseXunleiTokenExpiry parses the optional access token expiry used by Xunlei connections.
+func ParseXunleiTokenExpiry(value string) (time.Time, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, nil
+	}
+	expiresAt, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, errors.New("迅雷云盘 token_expires_at 必须为 RFC3339 时间")
+	}
+	return expiresAt.UTC(), nil
+}
+
+func xunleiOptions(get func(string) string) (XunleiOptions, error) {
+	expiresAt, err := ParseXunleiTokenExpiry(get("token_expires_at"))
+	if err != nil {
+		return XunleiOptions{}, err
+	}
 	var algorithms []string
 	for _, item := range strings.Split(get("captcha_algorithms"), ",") {
 		if trimmed := strings.TrimSpace(item); trimmed != "" {
@@ -127,7 +144,7 @@ func xunleiOptions(get func(string) string) XunleiOptions {
 	return XunleiOptions{
 		AccessToken:           strings.TrimSpace(get("access_token")),
 		RefreshToken:          strings.TrimSpace(get("refresh_token")),
-		TokenExpiresAt:        parseRFC3339Time(get("token_expires_at")),
+		TokenExpiresAt:        expiresAt,
 		ClientID:              strings.TrimSpace(get("client_id")),
 		ClientSecret:          get("client_secret"),
 		ClientVersion:         strings.TrimSpace(get("client_version")),
@@ -144,12 +161,14 @@ func xunleiOptions(get func(string) string) XunleiOptions {
 		CaptchaAlgorithms:     algorithms,
 		CaptchaSign:           strings.TrimSpace(get("captcha_sign")),
 		CaptchaTimestamp:      strings.TrimSpace(get("captcha_timestamp")),
+		ProxyURL:              strings.TrimSpace(get("proxy_url")),
+		InsecureSkipVerify:    parseBoolFlag(get("insecure_skip_verify")),
 		RateLimitQPS:          parsePositiveFloat(get("rate_limit_qps")),
 		UploadConcurrency:     parsePositiveInt(get("upload_concurrency")),
 		UploadChunkSize:       chunkSize,
 		UploadMinPartSize:     minPartSize,
 		SkipCredentialRefresh: parseBoolFlag(get("skip_credential_refresh")),
-	}
+	}, nil
 }
 
 func newXunleiFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
@@ -163,9 +182,12 @@ func newXunleiFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 	}
 	get := func(key string) string {
 		value, _ := m.Get(key)
-		return strings.TrimSpace(value)
+		return value
 	}
-	opts := xunleiOptions(get)
+	opts, err := xunleiOptions(get)
+	if err != nil {
+		return nil, err
+	}
 	ci := fs.GetConfig(ctx)
 	if ci != nil {
 		if opts.ProxyURL == "" {

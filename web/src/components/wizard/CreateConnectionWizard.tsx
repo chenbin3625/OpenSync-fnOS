@@ -64,6 +64,7 @@ import {
   type S3VerifyResult,
   type SFTPHostKeyResult,
   type SyncTaskItem,
+  type XunleiVerifyResult,
 } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import {
@@ -2369,7 +2370,22 @@ export function DriverAuthPanel({
           for (const key of ['access_token', 'refresh_token', 'client_secret', 'captcha_token']) {
             if (verifyPayload[key] && isMaskedPlaceholder(verifyPayload[key])) delete verifyPayload[key];
           }
-          await api.verifyXunlei({ ...verifyPayload, proxy_url: proxyUrl.trim() || undefined });
+          if (!verifyPayload.access_token && !verifyPayload.refresh_token) {
+            throw new Error('请填写迅雷云盘 Refresh Token 或 Access Token');
+          }
+          const applyCredentials = (result: XunleiVerifyResult) => {
+            const patch: Partial<XunleiAuthValues> = {};
+            if (result.access_token) patch.accessToken = result.access_token;
+            if (result.refresh_token) patch.refreshToken = result.refresh_token;
+            if (result.token_expires_at !== undefined) patch.tokenExpiresAt = result.token_expires_at;
+            if (result.device_id) patch.deviceId = result.device_id;
+            if (result.user_id) patch.userId = result.user_id;
+            if (result.captcha_token) patch.captchaToken = result.captcha_token;
+            if (result.captcha_token_expires_at !== undefined) patch.captchaTokenExpiresAt = result.captcha_token_expires_at;
+            if (Object.keys(patch).length > 0) onChange({ xunlei: { ...state.xunlei, ...patch } });
+          };
+          const result = await api.verifyXunlei({ ...verifyPayload, proxy_url: proxyUrl.trim() || undefined }, applyCredentials);
+          applyCredentials(result);
           onVerifiedSummary?.('迅雷云盘凭据验证成功');
         }}
       />

@@ -505,9 +505,25 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			openers.wps = GetWPSOpener()
 		}
 	case DriverXunlei:
-		openers.xunlei = f.xunleiOpener
-		if openers.xunlei == nil {
-			openers.xunlei = GetXunleiOpener()
+		if apiBaseURL := spec.Config["api_base_url"]; apiBaseURL != "" {
+			baseValues["api_base_url"] = apiBaseURL
+		}
+		opener := f.xunleiOpener
+		if opener == nil {
+			opener = GetXunleiOpener()
+		}
+		if opener != nil {
+			openers.xunlei = func(ctx context.Context, opts XunleiOptions) (Backend, error) {
+				opts.ProxyURL = effectiveProxy
+				opts.InsecureSkipVerify = insecureSkipVerify
+				opts.RateLimitQPS = pacer.BaseQPS()
+				opts.Pacer = pacer
+				opts.SkipCredentialRefresh = opts.SkipCredentialRefresh || spec.SkipCredentialRefresh
+				if persistUpdate != nil {
+					opts.OnCredentialUpdate = persistUpdate
+				}
+				return opener(ctx, opts)
+			}
 		}
 	case DriverGuangYaPan:
 		openers.guangyapan = f.guangyapanOpener
@@ -616,6 +632,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()
+	}
+	if spec.Driver == DriverXunlei {
+		rb.httpPaced = true
+		rb.caps.DefaultQPS = effectiveQPS
 	}
 	rb.SetPacer(pacer)
 	return rb, nil
@@ -1305,77 +1325,24 @@ func (f *Factory) openDirectXunlei(
 		return nil, errors.New("xunlei backend opener is not registered: call provider.RegisterXunleiOpener first")
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	opts, err := xunleiOptions(func(key string) string { return spec.Config[key] })
+	if err != nil {
+		return nil, err
+	}
+	opts.HTTPClient, err = NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure xunlei http client: %w", err)
 	}
-
-	var tokenExpiresAt time.Time
-	if rawExp := strings.TrimSpace(spec.Config["token_expires_at"]); rawExp != "" {
-		if parsed, parseErr := time.Parse(time.RFC3339Nano, rawExp); parseErr == nil {
-			tokenExpiresAt = parsed.UTC()
-		} else if parsed, parseErr := time.Parse(time.RFC3339, rawExp); parseErr == nil {
-			tokenExpiresAt = parsed.UTC()
-		}
-	}
-
-	qps := resolveEffectiveQPS(spec)
-	uploadConcurrency := parsePositiveInt(spec.Config["upload_concurrency"])
-
-	var uploadChunkSize int64
-	if rawChunk := parsePositiveInt(spec.Config["upload_chunk_size_mb"]); rawChunk > 0 {
-		uploadChunkSize = int64(rawChunk) << 20
-	}
-	var uploadMinPartSize int64
-	if rawMin := parsePositiveInt(spec.Config["upload_min_part_size_mb"]); rawMin > 0 {
-		uploadMinPartSize = int64(rawMin) << 20
-	}
-
-	var onCredentialUpdate func(map[string]string) error
+	opts.ProxyURL = effectiveProxy
+	opts.InsecureSkipVerify = insecureSkipVerify
+	opts.RateLimitQPS = pacer.BaseQPS()
+	opts.Pacer = pacer
+	opts.SkipCredentialRefresh = opts.SkipCredentialRefresh || spec.SkipCredentialRefresh
 	if f.onConfigPersist != nil {
-		onCredentialUpdate = NewCredentialUpdater(spec, f.onConfigPersist)
+		opts.OnCredentialUpdate = NewCredentialUpdater(spec, f.onConfigPersist)
 	}
 
-	var algorithms []string
-	if raw := strings.TrimSpace(spec.Config["captcha_algorithms"]); raw != "" {
-		for _, item := range strings.Split(raw, ",") {
-			if trimmed := strings.TrimSpace(item); trimmed != "" {
-				algorithms = append(algorithms, trimmed)
-			}
-		}
-	}
-
-	backend, err := opener(ctx, XunleiOptions{
-		AccessToken:           strings.TrimSpace(spec.Config["access_token"]),
-		RefreshToken:          strings.TrimSpace(spec.Config["refresh_token"]),
-		TokenExpiresAt:        tokenExpiresAt,
-		ClientID:              strings.TrimSpace(spec.Config["client_id"]),
-		ClientSecret:          spec.Config["client_secret"],
-		ClientVersion:         strings.TrimSpace(spec.Config["client_version"]),
-		PackageName:           strings.TrimSpace(spec.Config["package_name"]),
-		DeviceID:              strings.TrimSpace(spec.Config["device_id"]),
-		UserID:                strings.TrimSpace(spec.Config["user_id"]),
-		UserAgent:             strings.TrimSpace(spec.Config["user_agent"]),
-		DownloadUserAgent:     strings.TrimSpace(spec.Config["download_user_agent"]),
-		APIBaseURL:            strings.TrimSpace(spec.Config["api_base_url"]),
-		AuthBaseURL:           strings.TrimSpace(spec.Config["auth_base_url"]),
-		RootFolderID:          strings.TrimSpace(spec.Config["root_folder_id"]),
-		Space:                 strings.TrimSpace(spec.Config["space"]),
-		CaptchaToken:          strings.TrimSpace(spec.Config["captcha_token"]),
-		CaptchaAlgorithms:     algorithms,
-		CaptchaSign:           strings.TrimSpace(spec.Config["captcha_sign"]),
-		CaptchaTimestamp:      strings.TrimSpace(spec.Config["captcha_timestamp"]),
-		HTTPClient:            httpClient,
-		ProxyURL:              effectiveProxy,
-		InsecureSkipVerify:    insecureSkipVerify,
-		RateLimitQPS:          qps,
-		Pacer:                 pacer,
-		UploadConcurrency:     uploadConcurrency,
-		UploadChunkSize:       uploadChunkSize,
-		UploadMinPartSize:     uploadMinPartSize,
-		OnCredentialUpdate:    onCredentialUpdate,
-		SkipCredentialRefresh: spec.SkipCredentialRefresh,
-	})
+	backend, err := opener(ctx, opts)
 	if err != nil {
 		return nil, err
 	}

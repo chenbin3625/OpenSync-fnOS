@@ -41,7 +41,7 @@ export function wsUrl(path: string): string {
   return `${proto}//${window.location.host}${apiUrl(path)}`;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, onErrorData?: (data: T) => void): Promise<T> {
   const resp = await fetch(apiUrl(path), {
     ...init,
     headers: {
@@ -52,6 +52,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = (await resp.json().catch(() => ({}))) as ApiEnvelope<T>;
   init?.signal?.throwIfAborted();
   if (!resp.ok || body.error) {
+    if (body.data !== undefined) onErrorData?.(body.data);
     const msg = body.error?.message || `HTTP ${resp.status}`;
     throw new Error(msg);
   }
@@ -578,11 +579,13 @@ export interface WPSVerifyResult {
 export interface XunleiVerifyPayload {
   access_token?: string;
   refresh_token?: string;
+  token_expires_at?: string;
   client_id?: string;
   client_secret?: string;
   client_version?: string;
   package_name?: string;
   device_id?: string;
+  user_id?: string;
   captcha_token?: string;
   root_folder_id?: string;
   space?: string;
@@ -594,6 +597,13 @@ export interface XunleiVerifyPayload {
 
 export interface XunleiVerifyResult {
   valid: boolean;
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  device_id?: string;
+  user_id?: string;
+  captcha_token?: string;
+  captcha_token_expires_at?: string;
 }
 
 export interface GuangYaPanVerifyPayload {
@@ -1200,11 +1210,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  verifyXunlei: (payload: XunleiVerifyPayload) =>
+  verifyXunlei: (payload: XunleiVerifyPayload, onErrorData?: (data: XunleiVerifyResult) => void) =>
     request<XunleiVerifyResult>('api/v1/remotes/xunlei/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    }, onErrorData),
   verifyGuangYaPan: (payload: GuangYaPanVerifyPayload) =>
     request<GuangYaPanVerifyResult>('api/v1/remotes/guangyapan/verify', {
       method: 'POST',

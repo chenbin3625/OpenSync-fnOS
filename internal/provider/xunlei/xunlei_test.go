@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -487,6 +488,10 @@ func TestUploadMultipart(t *testing.T) {
 				return
 			}
 			http.NotFound(w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v1/files/f-up":
+			writeJSON(t, w, http.StatusOK, map[string]any{
+				"kind": kindFile, "id": "f-up", "parent_id": "", "name": "big.bin", "size": fmt.Sprint(len(content)), "phase": "PHASE_TYPE_COMPLETE",
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -503,7 +508,7 @@ func TestUploadMultipart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if entry.RelPath != "big.bin" || entry.Size != int64(len(content)) {
+	if entry.RemoteID != "f-up" || entry.RelPath != "big.bin" || entry.Size != int64(len(content)) {
 		t.Fatalf("unexpected entry: %+v", entry)
 	}
 	mu.Lock()
@@ -522,6 +527,119 @@ func TestUploadMultipart(t *testing.T) {
 	}
 	if !bytes.Equal(combined, content) {
 		t.Fatalf("uploaded content = %q", combined)
+	}
+}
+
+func TestUploadConfirmationFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"missing", http.StatusNotFound, `{"error":"not found"}`, provider.ErrNotFound},
+		{"empty", http.StatusOK, "", provider.ErrRecoveryRequired},
+		{"processing failed", http.StatusOK, `{"id":"upload-id","phase":"PHASE_TYPE_ERROR"}`, provider.ErrRecoveryRequired},
+		{"canceled", http.StatusOK, `{"id":"upload-id","phase":"PHASE_TYPE_PENDING"}`, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var uploads, confirmations atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/drive/v1/files":
+					fmt.Fprintf(w, `{"upload_type":"UPLOAD_TYPE_RESUMABLE","resumable":{"params":{"endpoint":%q,"key":"obj","bucket":"bucket","access_key_id":"mock-id","access_key_secret":"mock-secret"}},"file":{"id":"upload-id","name":"one.txt","kind":"drive#file","phase":"PHASE_TYPE_PENDING"}}`, srvURL(r))
+				case r.Method == http.MethodPut && r.URL.Path == "/bucket/obj":
+					uploads.Add(1)
+					w.Header().Set("ETag", `"ok"`)
+				case r.Method == http.MethodGet && r.URL.Path == "/drive/v1/files/upload-id":
+					confirmations.Add(1)
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			client := newTestClient(t, srv, Options{})
+			entry, err := client.Put(ctx, "one.txt", strings.NewReader("x"), 1, time.Time{})
+			if !errors.Is(err, tc.want) || entry.RemoteID != "" || uploads.Load() != 1 || confirmations.Load() != 1 {
+				t.Fatalf("Put = %+v, %v; uploads=%d confirmations=%d", entry, err, uploads.Load(), confirmations.Load())
+			}
+			if _, cached := client.cachedEntry("one.txt", false); cached {
+				t.Fatal("unconfirmed upload was cached")
+			}
+		})
+	}
+}
+
+func TestRequestRateLimitsSharePacer(t *testing.T) {
+	for name, throttledPath := range map[string]string{
+		"drive": "/drive/v1/files", "refresh": "/v1/auth/token", "captcha": "/v1/shield/captcha/init",
+		"download": "/download", "oss": "/bucket/obj",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls, throttled atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path == throttledPath {
+					throttled.Add(1)
+					w.Header().Set("Retry-After", "12")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				switch {
+				case name == "captcha" && r.URL.Path == "/drive/v1/files":
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":"captcha_required","error_code":9}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/drive/v1/files":
+					fmt.Fprintf(w, `{"upload_type":"UPLOAD_TYPE_RESUMABLE","resumable":{"params":{"endpoint":%q,"key":"obj","bucket":"bucket","access_key_id":"mock-id","access_key_secret":"mock-secret"}},"file":{"id":"upload-id"}}`, srvURL(r))
+				case r.URL.Path == "/drive/v1/files":
+					fmt.Fprint(w, `{"files":[{"kind":"drive#file","id":"download-id","name":"one.txt"}]}`)
+				case r.URL.Path == "/drive/v1/files/download-id":
+					fmt.Fprintf(w, `{"kind":"drive#file","id":"download-id","name":"one.txt","web_content_link":%q}`, srvURL(r)+"/download")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			opts := Options{}
+			if name == "refresh" {
+				opts.RefreshToken = "refresh-only"
+			}
+			client := newTestClient(t, srv, opts)
+			var err error
+			switch name {
+			case "oss":
+				_, err = client.Put(t.Context(), "one.txt", strings.NewReader("x"), 1, time.Time{})
+			case "download":
+				var reader io.ReadCloser
+				reader, err = client.Open(t.Context(), "one.txt", 0)
+				if reader != nil {
+					reader.Close()
+				}
+			default:
+				_, err = client.List(t.Context(), "")
+			}
+			var rateErr *provider.RateLimitError
+			if !errors.As(err, &rateErr) || rateErr.RetryAfter != 12*time.Second || throttled.Load() != 1 {
+				t.Fatalf("throttled request = %v, calls=%d", err, throttled.Load())
+			}
+			pacer := client.Pacer()
+			if pacer.CooldownRemaining() <= 0 || pacer.ConsecutiveRateLimits() != 1 || pacer.CurrentQPS() >= pacer.BaseQPS() {
+				t.Fatalf("429 did not update shared Pacer once: cooldown=%v count=%d QPS=%v", pacer.CooldownRemaining(), pacer.ConsecutiveRateLimits(), pacer.CurrentQPS())
+			}
+			before := calls.Load()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			if _, err := client.List(ctx, ""); !errors.Is(err, context.DeadlineExceeded) || calls.Load() != before {
+				t.Fatalf("List during cooldown = %v; requests before=%d after=%d", err, before, calls.Load())
+			}
+		})
 	}
 }
 

@@ -464,7 +464,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
 				clearCredential("access_token")
 			}
-			if refreshChanged && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
+			if (refreshChanged || existing.Config["access_token"] != oldAccessToken) && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
 				clearCredential("token_expires_at")
 			}
 		}
