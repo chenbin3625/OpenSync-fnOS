@@ -738,6 +738,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	if req.Config == nil {
 		req.Config = map[string]string{}
 	}
+	if provider.IsNutstoreWebDAV(provider.DriverType(req.Driver), req.Config["vendor"]) {
+		if err := provider.ValidateNutstoreConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_NUTSTORE_CONFIG", err.Error())
+			return
+		}
+	}
 	switch req.Driver {
 	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
@@ -1053,12 +1059,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if req.MaxFileSizeBytes > 0 && req.MinFileSizeBytes > req.MaxFileSizeBytes {
 		req.MinFileSizeBytes = req.MaxFileSizeBytes
 	}
-	req.LocalPath = validLocal
-	if req.Concurrency == 0 {
-		if remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID); err == nil {
-			req.Concurrency = provider.DefaultRemoteConcurrency(provider.DriverType(remote.Driver), remote.Config)
+	if req.Concurrency <= 0 {
+		remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "TASK_CREATE_FAILED", err.Error())
+			return
 		}
+		req.Concurrency = provider.DefaultRemoteConcurrency(provider.DriverType(remote.Driver), remote.Config)
 	}
+	req.LocalPath = validLocal
 	req.ID = ulid.Make().String()
 	req.Enabled = true
 	if err := s.store.CreateTask(r.Context(), req); err != nil {

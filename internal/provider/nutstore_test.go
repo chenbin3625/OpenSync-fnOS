@@ -154,12 +154,15 @@ func TestNutstoreAuthenticationAndSharedCooldown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unauthorized.Close()
+	t.Cleanup(func() { _ = unauthorized.Close() })
 	if err := unauthorized.TestConnection(t.Context()); !errors.Is(err, provider.ErrAuthExpired) || calls.Load() != 1 {
 		t.Fatalf("invalid application password: %v, calls %d", err, calls.Load())
 	}
 	if caps := unauthorized.Capabilities(); caps.DefaultQPS != 0.3 || caps.DefaultConcurrency != 1 {
 		t.Fatalf("Nutstore capabilities = %+v", caps)
+	}
+	if err := unauthorized.Close(); err != nil {
+		t.Fatal(err)
 	}
 	spec.Config["pass"] = nutstoreTestPassword
 	spec.RateLimitQPS = 1000
@@ -170,17 +173,54 @@ func TestNutstoreAuthenticationAndSharedCooldown(t *testing.T) {
 	defer b.Close()
 	err = b.TestConnection(t.Context())
 	var rateLimit *provider.RateLimitError
-	if !errors.As(err, &rateLimit) || rateLimit.RetryAfter < 1199*time.Second || calls.Load() != 2 {
-		t.Fatalf("503 retry hint: %v, calls %d", err, calls.Load())
+	pacer := b.(provider.PacerProvider).Pacer()
+	if !errors.As(err, &rateLimit) || rateLimit.RetryAfter < 1199*time.Second || calls.Load() != 2 || pacer.ConsecutiveRateLimits() != 1 {
+		t.Fatalf("503 retry hint: %v, calls %d, rate limits %d", err, calls.Load(), pacer.ConsecutiveRateLimits())
 	}
+	spec.ID = "nutstore-sibling"
 	spec.RemoteRoot = "/photos"
+	spec.Config["pass"] = "another-application-password"
 	sibling, err := factory.Open(t.Context(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sibling.Close()
-	if wait := sibling.(provider.PacerProvider).Pacer().CooldownRemaining(); wait < 1199*time.Second {
-		t.Fatalf("another backend for the same connection lost shared cooldown: %s", wait)
+	if shared := sibling.(provider.PacerProvider).Pacer(); shared != pacer || shared.CooldownRemaining() < 1199*time.Second {
+		t.Fatalf("another connection for the same account lost shared cooldown: %s", shared.CooldownRemaining())
+	}
+}
+
+func TestNutstoreAccountPacerUsesLowestOpenRate(t *testing.T) {
+	factory := provider.NewFactory(nil, nil, nil)
+	open := func(id, endpoint, user, password string, qps float64) provider.Backend {
+		t.Helper()
+		b, err := factory.Open(t.Context(), provider.RemoteSpec{
+			ID: id, Driver: provider.DriverWebDAV, ProxyURL: "direct", RateLimitQPS: qps,
+			Config: map[string]string{"vendor": " Nutstore ", "url": endpoint, "user": user, "pass": password},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		return b
+	}
+	fast := open("fast", "https://DAV.JIANGUOYUN.COM:443/dav/photos/", "Test@Example.com", nutstoreTestPassword, 0.7)
+	slow := open("slow", "", " test@example.com ", "different-app-password", 0)
+	otherAccount := open("other", "", "other@example.com", nutstoreTestPassword, 0.5)
+	otherService := open("service", "https://dav.example.test/dav/", "test@example.com", nutstoreTestPassword, 0.6)
+	pacer := factory.PacerFor("fast")
+	if factory.PacerFor("slow") != pacer || fast.Capabilities().DefaultQPS != 0.3 || slow.Capabilities().DefaultQPS != 0.3 {
+		t.Fatalf("shared QPS = %v/%v, want 0.3", fast.Capabilities().DefaultQPS, slow.Capabilities().DefaultQPS)
+	}
+	if factory.PacerFor("other") == pacer || factory.PacerFor("service") == pacer ||
+		otherAccount.Capabilities().DefaultQPS != 0.5 || otherService.Capabilities().DefaultQPS != 0.6 {
+		t.Fatal("different accounts or services shared the same account limit")
+	}
+	if err := slow.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if qps := fast.Capabilities().DefaultQPS; qps != 0.7 {
+		t.Fatalf("QPS after closing slower connection = %v, want 0.7", qps)
 	}
 }
 
@@ -237,8 +277,16 @@ func TestNutstoreRangedDownloadRejectsFullBodyAfterRedirect(t *testing.T) {
 }
 
 func TestNutstoreFileOperations(t *testing.T) {
-	for _, encrypted := range []bool{false, true} {
-		t.Run(fmt.Sprintf("crypt=%t", encrypted), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		encrypted, compressed bool
+	}{
+		{name: "plain"},
+		{name: "crypt", encrypted: true},
+		{name: "compressed", compressed: true},
+		{name: "crypt+compressed", encrypted: true, compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			mtime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 			dav := &memWebDAVServer{
 				user: "test@example.com", pass: nutstoreTestPassword, fixedMod: mtime,
@@ -276,13 +324,20 @@ func TestNutstoreFileOperations(t *testing.T) {
 			}))
 			defer srv.Close()
 			spec := nutstoreTestSpec(srv)
-			spec.CryptEnabled = encrypted
+			spec.CryptEnabled = tc.encrypted
 			spec.CryptConfig = map[string]string{"password": "test-vault-secret", "filename_encryption": "standard"}
+			spec.CompressionEnabled = tc.compressed
+			spec.CompressionMode = "gzip"
 			b, err := provider.NewFactory(nil, nil, nil).Open(t.Context(), spec)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer b.Close()
+			if caps := b.Capabilities(); caps.CompressionEnabled != tc.compressed || caps.SupportsDelta ||
+				!caps.SupportsServerMove || caps.SupportsSetModTime || caps.PreferredHash != provider.HashNone ||
+				caps.DefaultConcurrency != 1 || caps.DefaultQPS != spec.RateLimitQPS {
+				t.Fatalf("Nutstore capabilities = %+v", caps)
+			}
 			ctx := t.Context()
 			if err := b.TestConnection(ctx); err != nil {
 				t.Fatal(err)
@@ -323,8 +378,10 @@ func TestNutstoreFileOperations(t *testing.T) {
 			if _, err := b.Put(ctx, src, strings.NewReader(content), int64(len(content)), mtime); err != nil {
 				t.Fatal(err)
 			}
-			if err := b.Move(ctx, src, dst); !errors.Is(err, provider.ErrRemoteChanged) {
-				t.Fatalf("MOVE onto existing file: %v", err)
+			if !tc.compressed {
+				if err := b.Move(ctx, src, dst); !errors.Is(err, provider.ErrRemoteChanged) {
+					t.Fatalf("MOVE onto existing file: %v", err)
+				}
 			}
 			if err := b.Delete(ctx, dst); err != nil {
 				t.Fatal(err)
