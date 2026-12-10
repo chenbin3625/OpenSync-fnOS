@@ -206,3 +206,21 @@ func TestSFTPNormalizeHostKeys(t *testing.T) {
 		t.Fatalf("expected empty string, got %q", gotEmpty)
 	}
 }
+
+func TestSFTPStrictHostKeysRejectInvalidFingerprint(t *testing.T) {
+	pub := generateTestEd25519PubKey(t)
+	valid := pub.Type() + " " + base64.StdEncoding.EncodeToString(pub.Marshal())
+
+	if got, err := NormalizeSFTPHostKeysStrict(valid); err != nil || got != valid {
+		t.Fatalf("valid strict host key = %q, %v", got, err)
+	}
+	for _, raw := range []string{
+		"SHA256:invalid-fingerprint",
+		"# comment only",
+		"@revoked 192.0.2.1 " + valid,
+	} {
+		if got, err := NormalizeSFTPHostKeysStrict(raw); err == nil {
+			t.Fatalf("expected strict host key rejection for %q, got %q", raw, got)
+		}
+	}
+}

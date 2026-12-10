@@ -30,27 +30,10 @@ type SFTPHostKeyResult struct {
 // FetchSFTPHostKey connects to host:port and captures the remote SSH server's public host key
 // during the initial key exchange before any credentials are sent.
 func FetchSFTPHostKey(ctx context.Context, host, port string) (SFTPHostKeyResult, error) {
-	rawHost := strings.TrimSpace(host)
-	if rawHost == "" || strings.ContainsAny(rawHost, "/\\ \t\r\n") {
-		return SFTPHostKeyResult{}, errors.New("invalid SFTP host")
+	cleanHost, cleanPort, err := normalizeSFTPHostPort(host, port)
+	if err != nil {
+		return SFTPHostKeyResult{}, err
 	}
-	if strings.HasPrefix(rawHost, "[") != strings.HasSuffix(rawHost, "]") {
-		return SFTPHostKeyResult{}, errors.New("invalid SFTP host brackets")
-	}
-	cleanHost := strings.TrimSpace(strings.Trim(rawHost, "[]"))
-	if cleanHost == "" || strings.ContainsAny(cleanHost, "/\\ \t\r\n[]") {
-		return SFTPHostKeyResult{}, errors.New("invalid SFTP host")
-	}
-
-	rawPort := strings.TrimSpace(port)
-	if rawPort == "" {
-		rawPort = "22"
-	}
-	portNum, err := strconv.ParseUint(rawPort, 10, 16)
-	if err != nil || portNum == 0 {
-		return SFTPHostKeyResult{}, fmt.Errorf("invalid SFTP port %q: must be 1..65535", port)
-	}
-	cleanPort := strconv.FormatUint(portNum, 10)
 	addr := net.JoinHostPort(cleanHost, cleanPort)
 
 	if ctx == nil {
@@ -103,6 +86,69 @@ func FetchSFTPHostKey(ctx context.Context, host, port string) (SFTPHostKeyResult
 	}, nil
 }
 
+// ValidateSFTPConfig validates the fields shared by the create, update, test,
+// and runtime paths. Empty host_keys is valid and keeps the caller's explicit
+// unpinned or pin_host_key mode intact.
+func ValidateSFTPConfig(config map[string]string) error {
+	if config == nil {
+		return errors.New("SFTP configuration is missing")
+	}
+	if _, _, err := normalizeSFTPHostPort(config["host"], config["port"]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(config["user"]) == "" {
+		return errors.New("SFTP user is required")
+	}
+
+	combinedHostKeys := strings.TrimSpace(strings.Join([]string{
+		config["host_keys"],
+		config["known_hosts"],
+	}, "\n"))
+	if combinedHostKeys != "" {
+		if _, err := NormalizeSFTPHostKeysStrict(combinedHostKeys); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NormalizeSFTPConfig applies the canonical values used by the API storage
+// representation after validating the shared SFTP fields.
+func NormalizeSFTPConfig(config map[string]string) error {
+	if err := ValidateSFTPConfig(config); err != nil {
+		return err
+	}
+	host, port, _ := normalizeSFTPHostPort(config["host"], config["port"])
+	config["host"] = host
+	config["port"] = port
+	config["user"] = strings.TrimSpace(config["user"])
+	return nil
+}
+
+func normalizeSFTPHostPort(host, port string) (string, string, error) {
+	rawHost := strings.TrimSpace(host)
+	if rawHost == "" || strings.ContainsAny(rawHost, "/\\ \t\r\n") {
+		return "", "", errors.New("invalid SFTP host")
+	}
+	if strings.HasPrefix(rawHost, "[") != strings.HasSuffix(rawHost, "]") {
+		return "", "", errors.New("invalid SFTP host brackets")
+	}
+	cleanHost := strings.TrimSpace(strings.Trim(rawHost, "[]"))
+	if cleanHost == "" || strings.ContainsAny(cleanHost, "/\\ \t\r\n[]") {
+		return "", "", errors.New("invalid SFTP host")
+	}
+
+	rawPort := strings.TrimSpace(port)
+	if rawPort == "" {
+		rawPort = "22"
+	}
+	portNum, err := strconv.ParseUint(rawPort, 10, 16)
+	if err != nil || portNum == 0 {
+		return "", "", fmt.Errorf("invalid SFTP port %q: must be 1..65535", port)
+	}
+	return cleanHost, strconv.FormatUint(portNum, 10), nil
+}
+
 // NormalizeSFTPHostKeys parses newline- or comma-separated SSH host keys, accepting both
 // full OpenSSH known_hosts lines ("host algo base64 [comment]") and bare "algo base64"
 // entries. Blank lines and "#" comments are skipped, entries are deduplicated, and the
@@ -142,6 +188,80 @@ func NormalizeSFTPHostKeys(raw string) string {
 	}
 
 	return strings.Join(out, ",")
+}
+
+// NormalizeSFTPHostKeysStrict normalizes host keys and rejects every non-empty
+// entry that cannot be parsed as a real SSH public key. This prevents a bad
+// fingerprint or malformed known_hosts value from silently selecting the
+// unpinned path.
+func NormalizeSFTPHostKeysStrict(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for lineNo, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "@revoked ") || strings.HasPrefix(lower, "@revoked\t") ||
+			strings.HasPrefix(lower, "@cert-authority ") || strings.HasPrefix(lower, "@cert-authority\t") {
+			return "", fmt.Errorf("invalid SFTP host_keys entry on line %d: marker entries are not supported", lineNo+1)
+		}
+
+		entries := make([]string, 0, 1)
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && isSSHKeyAlgorithm(fields[0]) && strings.Contains(line, ",") {
+			for _, part := range strings.Split(line, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					return "", fmt.Errorf("invalid SFTP host_keys entry on line %d: empty comma-separated entry", lineNo+1)
+				}
+				normalized, ok := extractStrictSFTPHostKeyEntry(part)
+				if !ok {
+					return "", fmt.Errorf("invalid SFTP host_keys entry on line %d: %q", lineNo+1, part)
+				}
+				entries = append(entries, normalized)
+			}
+		} else if normalized, ok := extractStrictSFTPHostKeyEntry(line); ok {
+			entries = append(entries, normalized)
+		} else {
+			return "", fmt.Errorf("invalid SFTP host_keys entry on line %d: %q", lineNo+1, line)
+		}
+
+		for _, normalized := range entries {
+			if _, dup := seen[normalized]; dup {
+				continue
+			}
+			seen[normalized] = struct{}{}
+			out = append(out, normalized)
+		}
+	}
+
+	if len(out) == 0 {
+		return "", errors.New("invalid SFTP host_keys: no usable SSH public key entries")
+	}
+	return strings.Join(out, ","), nil
+}
+
+func extractStrictSFTPHostKeyEntry(raw string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) < 2 {
+		return "", false
+	}
+	if normalized, ok := parseSSHPublicKeyPair(fields[0], fields[1]); ok {
+		return normalized, true
+	}
+	if len(fields) >= 3 {
+		if normalized, ok := parseSSHPublicKeyPair(fields[1], fields[2]); ok {
+			return normalized, true
+		}
+	}
+	return "", false
 }
 
 func extractSFTPHostKeyEntry(raw string) (string, bool) {

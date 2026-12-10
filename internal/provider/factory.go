@@ -377,6 +377,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if err := ValidateProxySetting(effectiveProxy); err != nil {
 		return nil, err
 	}
+	if spec.Driver == DriverSFTP {
+		if err := ValidateSFTPConfig(spec.Config); err != nil {
+			return nil, err
+		}
+	}
 	insecureSkipVerify := parseBoolFlag(spec.Config["insecure_skip_verify"])
 	if !ValidTaskRoot(spec.RemoteRoot) {
 		return nil, fmt.Errorf("invalid remote root %q", spec.RemoteRoot)
@@ -1920,6 +1925,9 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		}
 
 	case DriverSFTP:
+		if err := ValidateSFTPConfig(spec.Config); err != nil {
+			return nil, err
+		}
 		vals["type"] = "sftp"
 		if host := strings.TrimSpace(spec.Config["host"]); host != "" {
 			vals["host"] = host
@@ -1974,7 +1982,11 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			spec.Config["host_keys"],
 			spec.Config["known_hosts"],
 		}, "\n"))
-		if normalized := NormalizeSFTPHostKeys(combinedHostKeys); normalized != "" {
+		normalized, err := NormalizeSFTPHostKeysStrict(combinedHostKeys)
+		if err != nil {
+			return nil, err
+		}
+		if normalized != "" {
 			vals["host_keys"] = normalized
 			if strings.EqualFold(vals["known_hosts_file"], "none") {
 				delete(vals, "known_hosts_file")
@@ -1995,6 +2007,34 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 				vals[k] = v
 			} else {
 				delete(vals, k)
+			}
+		}
+
+		delete(vals, "proxy_url")
+		delete(vals, "http_proxy")
+		delete(vals, "socks_proxy")
+		sftpProxy := strings.TrimSpace(effectiveProxy)
+		if sftpProxy == "" {
+			sftpProxy = strings.TrimSpace(spec.Config["proxy_url"])
+		}
+		if sftpProxy != "" && !strings.EqualFold(sftpProxy, "direct") {
+			proxyURL, err := parseProxySetting(sftpProxy)
+			if err != nil {
+				return nil, err
+			}
+			switch strings.ToLower(proxyURL.Scheme) {
+			case "http", "https":
+				vals["http_proxy"] = sftpProxy
+			case "socks5", "socks5h":
+				socksProxy := proxyURL.Host
+				if proxyURL.User != nil {
+					credentials := proxyURL.User.Username()
+					if password, ok := proxyURL.User.Password(); ok {
+						credentials += ":" + password
+					}
+					socksProxy = credentials + "@" + socksProxy
+				}
+				vals["socks_proxy"] = socksProxy
 			}
 		}
 
