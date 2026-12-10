@@ -82,6 +82,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   bandwidth_down_kbps: 0,
   bandwidth_schedule: DEFAULT_SCHEDULE,
   log_retention_days: 30,
+  log_retention_max_entries: 100000,
   trash_retention_days: 14,
   version_history_enabled: true,
   version_retention_days: 30,
@@ -120,6 +121,10 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
         }
       : { ...DEFAULT_SCHEDULE },
     log_retention_days: raw.log_retention_days ?? 30,
+    log_retention_max_entries:
+      raw.log_retention_max_entries === undefined
+        ? 100000
+        : Math.max(5, Math.min(100000, raw.log_retention_max_entries)),
     trash_retention_days: raw.trash_retention_days ?? 14,
     version_history_enabled: raw.version_history_enabled ?? true,
     version_retention_days: raw.version_retention_days ?? 30,
@@ -780,6 +785,28 @@ export default function GlobalSettingsModal({
                     />
                     <Text size="small" type="tertiary">
                       超期传输明细与批次记录自动清理，控制本地数据库体积。
+                    </Text>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">传输日志最多保留条数</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={5}
+                      max={100000}
+                      step={1000}
+                      value={form.log_retention_max_entries}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          log_retention_max_entries: Math.max(5, Math.min(100000, Number(val) || 100000)),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      即使未超过保留天数，也会裁剪最旧记录，范围 5–100000 条。
                     </Text>
                   </div>
                 </Col>

@@ -253,6 +253,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		LocalRootIno:           rt.LocalRootIno,
 		RemotePath:             t.RemotePath,
 		Mode:                   engine.SyncMode(t.Mode),
+		Priority:               t.Priority,
 		ConflictPolicy:         engine.ConflictPolicy(t.ConflictPolicy),
 		DeletePolicy:           engine.DeletePolicy(t.DeletePolicy),
 		IgnoreRules:            t.IgnoreRules,

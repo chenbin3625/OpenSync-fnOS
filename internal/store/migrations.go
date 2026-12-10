@@ -377,6 +377,13 @@ ALTER TABLE sync_tasks ADD COLUMN compression_mode TEXT NOT NULL DEFAULT '';
 ALTER TABLE sync_tasks ADD COLUMN compression_level INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 14,
+		name:    "task_priority",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

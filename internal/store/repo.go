@@ -10,15 +10,33 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 )
 
 var (
-	ErrNotFound                 = errors.New("record not found")
-	ErrConflict                 = errors.New("record conflict or in use")
-	ErrCompressionLayoutLocked  = errors.New("compression layout cannot be changed after the task has synced")
+	ErrNotFound                = errors.New("record not found")
+	ErrConflict                = errors.New("record conflict or in use")
+	ErrCompressionLayoutLocked = errors.New("compression layout cannot be changed after the task has synced")
 )
+
+const (
+	TaskPriorityHigh   = "high"
+	TaskPriorityMedium = "medium"
+	TaskPriorityLow    = "low"
+)
+
+// NormalizeTaskPriority validates a task priority and defaults it to medium.
+func NormalizeTaskPriority(priority string) (string, error) {
+	switch p := strings.ToLower(strings.TrimSpace(priority)); p {
+	case "":
+		return TaskPriorityMedium, nil
+	case TaskPriorityHigh, TaskPriorityMedium, TaskPriorityLow:
+		return p, nil
+	default:
+		return "", fmt.Errorf("invalid task priority %q: supported values are high, medium, low", priority)
+	}
+}
 
 // LocalPathConflictKind identifies how a candidate task local_path conflicts with an existing task.
 type LocalPathConflictKind string
@@ -163,6 +181,7 @@ type SyncTask struct {
 	RemoteID            string   `json:"remote_id"`
 	LocalPath           string   `json:"local_path"`
 	RemotePath          string   `json:"remote_path"`
+	Priority            string   `json:"priority"`
 	Mode                string   `json:"mode"` // upload_only | download_only | bidirectional
 	ConflictPolicy      string   `json:"conflict_policy"`
 	DeletePolicy        string   `json:"delete_policy"`
@@ -324,6 +343,11 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays
 	} else if settings.FullRescanIntervalDays > 365 {
 		settings.FullRescanIntervalDays = 365
+	}
+	if settings.LogRetentionMaxEntries < 5 {
+		settings.LogRetentionMaxEntries = 100000
+	} else if settings.LogRetentionMaxEntries > 100000 {
+		settings.LogRetentionMaxEntries = 100000
 	}
 	if settings.VersionRetentionDays < 1 {
 		settings.VersionRetentionDays = 30
@@ -549,6 +573,11 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	if t.LocalPath == "" {
 		return errors.New("源目录不能为空")
 	}
+	priority, err := NormalizeTaskPriority(t.Priority)
+	if err != nil {
+		return err
+	}
+	t.Priority = priority
 	compressionMode, compressionLevel, err := compression.Normalize(t.CompressionEnabled, t.CompressionMode, t.CompressionLevel)
 	if err != nil {
 		return err
@@ -628,15 +657,15 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sync_tasks(
 			id, remote_id, local_path, remote_path, mode,
-			conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
+			priority, conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 			compression_enabled, compression_mode, compression_level,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
-		t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
+		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
 		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel,
@@ -651,7 +680,7 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 // ListTasks returns all sync tasks.
 func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, remote_id, local_path, remote_path, mode,
+			SELECT id, remote_id, local_path, remote_path, priority, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
@@ -670,7 +699,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		var rulesRaw string
 		var watchFlag, enabledFlag, compressionFlag int
 		if err := rows.Scan(
-			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
+			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,

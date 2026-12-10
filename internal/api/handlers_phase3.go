@@ -67,6 +67,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		LocalPath           *string   `json:"local_path"`
 		RemotePath          *string   `json:"remote_path"`
 		Mode                *string   `json:"mode"`
+		Priority            *string   `json:"priority"`
 		ConflictPolicy      *string   `json:"conflict_policy"`
 		DeletePolicy        *string   `json:"delete_policy"`
 		IgnoreRules         *[]string `json:"ignore_rules"`
@@ -106,6 +107,14 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
 			return
 		}
+	}
+	if req.Priority != nil {
+		priority, perr := store.NormalizeTaskPriority(*req.Priority)
+		if perr != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PRIORITY", perr.Error())
+			return
+		}
+		existing.Priority = priority
 	}
 	if req.ConflictPolicy != nil {
 		cp := strings.TrimSpace(*req.ConflictPolicy)
@@ -549,8 +558,13 @@ func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, 
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
 	}
+	if settings.LogRetentionMaxEntries < 5 {
+		settings.LogRetentionMaxEntries = 100000
+	} else if settings.LogRetentionMaxEntries > 100000 {
+		settings.LogRetentionMaxEntries = 100000
+	}
 
-	logsDeleted, runsDeleted, err = s.store.CleanupOldRecords(ctx, settings.LogRetentionDays)
+	logsDeleted, runsDeleted, err = s.store.CleanupOldRecords(ctx, settings.LogRetentionDays, settings.LogRetentionMaxEntries)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}

@@ -64,6 +64,11 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 	t.CompressionMode, t.CompressionLevel = compressionMode, compressionLevel
+	priority, err := NormalizeTaskPriority(t.Priority)
+	if err != nil {
+		return err
+	}
+	t.Priority = priority
 	if t.ConflictPolicy == "" {
 		t.ConflictPolicy = "keep_both_rename_local"
 	}
@@ -155,6 +160,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		SET local_path = ?,
 		    remote_path = ?,
 		    mode = ?,
+		    priority = ?,
 		    conflict_policy = ?,
 		    delete_policy = ?,
 		    ignore_rules_json = ?,
@@ -177,6 +183,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.LocalPath,
 		t.RemotePath,
 		t.Mode,
+		t.Priority,
 		t.ConflictPolicy,
 		t.DeletePolicy,
 		string(rulesJSON),
@@ -413,11 +420,17 @@ func (s *Store) GetRemotesSummary(ctx context.Context) (RemotesSummary, error) {
 	return summary, rows.Err()
 }
 
-// CleanupOldRecords purges transfer_logs and finished sync_runs older than logRetentionDays.
+// CleanupOldRecords purges transfer_logs and finished sync_runs older than
+// logRetentionDays, then trims each table to maxEntries newest rows.
 // In-flight sync_runs (status = 'running') are never deleted.
-func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays int) (logsDeleted int64, runsDeleted int64, err error) {
+func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntries int) (logsDeleted int64, runsDeleted int64, err error) {
 	if logRetentionDays < 1 {
 		logRetentionDays = 30
+	}
+	if maxEntries < 5 {
+		maxEntries = 100000
+	} else if maxEntries > 100000 {
+		maxEntries = 100000
 	}
 	cutoff := time.Now().Unix() - int64(logRetentionDays)*86400
 
@@ -432,6 +445,20 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays int) (lo
 		return 0, 0, fmt.Errorf("cleanup old transfer_logs: %w", err)
 	}
 	logsDeleted, _ = logRes.RowsAffected()
+	trimLogs, err := tx.ExecContext(ctx, `
+		DELETE FROM transfer_logs
+		WHERE id IN (
+			SELECT id FROM transfer_logs
+			ORDER BY created_at DESC, id DESC
+			LIMIT -1 OFFSET ?
+		);
+	`, maxEntries)
+	if err != nil {
+		return 0, 0, fmt.Errorf("trim transfer_logs: %w", err)
+	}
+	if trimmed, _ := trimLogs.RowsAffected(); trimmed > 0 {
+		logsDeleted += trimmed
+	}
 
 	runRes, err := tx.ExecContext(ctx, `
 		DELETE FROM sync_runs
@@ -442,6 +469,22 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays int) (lo
 		return 0, 0, fmt.Errorf("cleanup old sync_runs: %w", err)
 	}
 	runsDeleted, _ = runRes.RowsAffected()
+	trimRuns, err := tx.ExecContext(ctx, `
+		DELETE FROM sync_runs
+		WHERE status != 'running'
+		  AND id IN (
+			SELECT id FROM sync_runs
+			WHERE status != 'running'
+			ORDER BY started_at DESC, id DESC
+			LIMIT -1 OFFSET ?
+		  );
+	`, maxEntries)
+	if err != nil {
+		return 0, 0, fmt.Errorf("trim sync_runs: %w", err)
+	}
+	if trimmed, _ := trimRuns.RowsAffected(); trimmed > 0 {
+		runsDeleted += trimmed
+	}
 
 	if err := tx.Commit(); err != nil {
 		return 0, 0, fmt.Errorf("commit cleanup old records: %w", err)

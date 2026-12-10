@@ -138,6 +138,7 @@ export interface AppSettings {
   bandwidth_down_kbps: number;
   bandwidth_schedule?: BandwidthSchedule;
   log_retention_days: number;
+  log_retention_max_entries: number;
   trash_retention_days: number;
   version_history_enabled: boolean;
   version_retention_days: number;
@@ -661,6 +662,7 @@ export interface SyncTaskItem {
   remote_id: string;
   local_path: string;
   remote_path: string;
+  priority?: 'high' | 'medium' | 'low';
   mode: 'upload_only' | 'download_only' | 'bidirectional';
   conflict_policy: string;
   delete_policy: string;

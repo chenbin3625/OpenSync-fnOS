@@ -274,6 +274,7 @@ export default function TaskEditModal({
 
   // Tab 3: Task settings
   const [mode, setMode] = useState<SyncModeKey>('upload_only');
+  const [priority, setPriority] = useState<'high' | 'medium' | 'low'>('medium');
   const [deletePolicy, setDeletePolicy] = useState<string>('propagate');
   const [conflictPolicy, setConflictPolicy] = useState<string>('local_wins');
   const [watchEnabled, setWatchEnabled] = useState<boolean>(true);
@@ -317,6 +318,7 @@ export default function TaskEditModal({
       setMaxFileSize(loadedMaxSize.value);
       setMaxFileSizeUnit(loadedMaxSize.unit);
       setMode(task.mode);
+      setPriority(task.priority === 'high' || task.priority === 'low' ? task.priority : 'medium');
       setDeletePolicy(task.delete_policy || 'trash_local');
       setConflictPolicy(task.conflict_policy || 'keep_both_rename_local');
       setWatchEnabled(Boolean(task.watch_enabled));
@@ -345,6 +347,7 @@ export default function TaskEditModal({
       setMaxFileSize(0);
       setMaxFileSizeUnit('MB');
       setMode('upload_only');
+      setPriority('medium');
       setDeletePolicy('propagate');
       setConflictPolicy('local_wins');
       setWatchEnabled(true);
@@ -604,6 +607,7 @@ export default function TaskEditModal({
       local_path: trimmedLocal,
       remote_path: normalizedRemotePath,
       mode,
+      priority,
       delete_policy: deletePolicy,
       conflict_policy: conflictPolicy,
       ignore_rules: compiledIgnoreRules,
@@ -1146,6 +1150,23 @@ export default function TaskEditModal({
           </Row>
         </Collapse.Panel>
       </Collapse>
+
+      <div className="cs-field">
+        <label className="cs-field-label">任务优先级</label>
+        <RadioGroup
+          type="button"
+          buttonSize="small"
+          value={priority}
+          onChange={(e) => setPriority(e.target.value as 'high' | 'medium' | 'low')}
+        >
+          <Radio value="high">高</Radio>
+          <Radio value="medium">中</Radio>
+          <Radio value="low">低</Radio>
+        </RadioGroup>
+        <Text size="small" type="tertiary">
+          同一存储连接达到并行任务上限时，高优先级任务会先于中、低优先级获得执行槽位；同优先级保持先到先执行。
+        </Text>
+      </div>
 
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={12}>

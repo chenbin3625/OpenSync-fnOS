@@ -46,6 +46,7 @@ type AppSettings struct {
 	BandwidthDownKBps      int                `json:"bandwidth_down_kbps"`
 	BandwidthSchedule      *BandwidthSchedule `json:"bandwidth_schedule,omitempty"`
 	LogRetentionDays       int                `json:"log_retention_days"`
+	LogRetentionMaxEntries int                `json:"log_retention_max_entries"`
 	TrashRetentionDays     int                `json:"trash_retention_days"`
 	VersionHistoryEnabled  bool               `json:"version_history_enabled"`
 	VersionRetentionDays   int                `json:"version_retention_days"`
@@ -119,6 +120,7 @@ func DefaultAppSettings() AppSettings {
 		BandwidthUpKBps:        0,
 		BandwidthDownKBps:      0,
 		LogRetentionDays:       30,
+		LogRetentionMaxEntries: 100000,
 		TrashRetentionDays:     14,
 		VersionHistoryEnabled:  true,
 		VersionRetentionDays:   30,

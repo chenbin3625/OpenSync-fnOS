@@ -705,7 +705,7 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 		queue = &remoteRunQueue{}
 		s.remoteRuns[spec.RemoteID] = queue
 	}
-	queue.waiting = append(queue.waiting, tr)
+	enqueueRemoteRunLocked(queue, tr)
 	s.dispatchRemoteRunsLocked(queue)
 
 	executor := s.executor
@@ -741,6 +741,28 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 	}()
 
 	return nil
+}
+
+func taskPriorityRank(priority string) int {
+	switch strings.ToLower(strings.TrimSpace(priority)) {
+	case "high":
+		return 0
+	case "low":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func enqueueRemoteRunLocked(queue *remoteRunQueue, tr *taskRuntime) {
+	rank := taskPriorityRank(tr.spec.Priority)
+	index := len(queue.waiting)
+	for index > 0 && taskPriorityRank(queue.waiting[index-1].spec.Priority) > rank {
+		index--
+	}
+	queue.waiting = append(queue.waiting, nil)
+	copy(queue.waiting[index+1:], queue.waiting[index:])
+	queue.waiting[index] = tr
 }
 
 func (s *Scheduler) dispatchRemoteRunsLocked(queue *remoteRunQueue) {

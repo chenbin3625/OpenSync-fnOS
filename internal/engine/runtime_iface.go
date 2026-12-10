@@ -59,6 +59,7 @@ type TaskSpec struct {
 	LocalRootIno        uint64         `json:"-"`
 	RemotePath          string         `json:"remote_path"`
 	Mode                SyncMode       `json:"mode"`
+	Priority            string         `json:"priority"`
 	ConflictPolicy      ConflictPolicy `json:"conflict_policy"`
 	DeletePolicy        DeletePolicy   `json:"delete_policy"`
 	IgnoreRules         []string       `json:"ignore_rules"`

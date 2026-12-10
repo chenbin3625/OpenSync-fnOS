@@ -899,3 +899,79 @@ func TestPhase3OpenAPIUnixSocketDiscovery(t *testing.T) {
 	srv.StartMaintenanceLoop(loopCtx)
 	loopCancel()
 }
+
+func TestTaskPriorityAndLogRetentionAPI(t *testing.T) {
+	srv, _, st, cipher, rootDir := newPhase3TestHarness(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	taskDir := filepath.Join(rootDir, "priority-task")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRemote(ctx, cipher, store.Remote{
+		ID:     "rem-prio",
+		Name:   "Priority Remote",
+		Driver: "webdav",
+		Config: map[string]string{"url": "http://127.0.0.1:9999"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject invalid priority on POST /api/v1/tasks
+	badCreate := httptest.NewRecorder()
+	h.ServeHTTP(badCreate, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(fmt.Sprintf(
+		`{"remote_id":"rem-prio","local_path":%q,"remote_path":"/prio","mode":"upload_only","priority":"urgent"}`, taskDir))))
+	if badCreate.Code != http.StatusBadRequest || !strings.Contains(badCreate.Body.String(), "INVALID_PRIORITY") {
+		t.Fatalf("expected INVALID_PRIORITY on create, got %d: %s", badCreate.Code, badCreate.Body.String())
+	}
+
+	// Create task with high priority
+	goodCreate := httptest.NewRecorder()
+	h.ServeHTTP(goodCreate, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(fmt.Sprintf(
+		`{"remote_id":"rem-prio","local_path":%q,"remote_path":"/prio","mode":"upload_only","priority":"high"}`, taskDir))))
+	if goodCreate.Code != http.StatusCreated {
+		t.Fatalf("create task with priority failed: %d %s", goodCreate.Code, goodCreate.Body.String())
+	}
+	var createResp struct {
+		Data store.SyncTask `json:"data"`
+	}
+	if err := json.Unmarshal(goodCreate.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create task: %v", err)
+	}
+	if createResp.Data.Priority != store.TaskPriorityHigh {
+		t.Fatalf("created task priority = %q, want high", createResp.Data.Priority)
+	}
+
+	// Update priority to low and reject invalid priority
+	badUpdate := httptest.NewRecorder()
+	h.ServeHTTP(badUpdate, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+createResp.Data.ID, strings.NewReader(`{"priority":"urgent"}`)))
+	if badUpdate.Code != http.StatusBadRequest || !strings.Contains(badUpdate.Body.String(), "INVALID_PRIORITY") {
+		t.Fatalf("expected INVALID_PRIORITY on update, got %d: %s", badUpdate.Code, badUpdate.Body.String())
+	}
+	goodUpdate := httptest.NewRecorder()
+	h.ServeHTTP(goodUpdate, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+createResp.Data.ID, strings.NewReader(`{"priority":"low"}`)))
+	if goodUpdate.Code != http.StatusOK {
+		t.Fatalf("update task priority failed: %d %s", goodUpdate.Code, goodUpdate.Body.String())
+	}
+	gotTask, err := st.GetTask(ctx, createResp.Data.ID)
+	if err != nil || gotTask.Priority != store.TaskPriorityLow {
+		t.Fatalf("persisted priority = %q, err=%v", gotTask.Priority, err)
+	}
+
+	// Validate log_retention_max_entries bounds on PUT /api/v1/system/settings
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{"log_retention_max_entries":4}`, http.StatusBadRequest},
+		{`{"log_retention_max_entries":100001}`, http.StatusBadRequest},
+		{`{"log_retention_max_entries":5}`, http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(tc.body)))
+		if rec.Code != tc.code {
+			t.Fatalf("PUT settings %s: got %d, want %d (%s)", tc.body, rec.Code, tc.code, rec.Body.String())
+		}
+	}
+}

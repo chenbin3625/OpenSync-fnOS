@@ -330,6 +330,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if settings.LogRetentionDays < 1 {
 		settings.LogRetentionDays = 30
 	}
+	if settings.LogRetentionMaxEntries < 5 || settings.LogRetentionMaxEntries > 100000 {
+		writeError(w, http.StatusBadRequest, "INVALID_LOG_RETENTION_MAX", "日志条数上限必须在 5 到 100000 之间")
+		return
+	}
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
 	}
@@ -1031,6 +1035,12 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
 		return
 	}
+	priority, err := store.NormalizeTaskPriority(req.Priority)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PRIORITY", err.Error())
+		return
+	}
+	req.Priority = priority
 	validLocal, err := s.fnosMgr.ValidatePath(req.LocalPath)
 	if err != nil {
 		code := http.StatusBadRequest

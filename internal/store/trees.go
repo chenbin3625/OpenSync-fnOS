@@ -713,7 +713,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	var watchFlag, enabledFlag, compressionFlag int
 	var rootDev, rootIno int64
 	err := s.readDB.QueryRowContext(ctx, `
-		SELECT id, remote_id, local_path, remote_path, mode,
+		SELECT id, remote_id, local_path, remote_path, priority, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
@@ -723,7 +723,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		       last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks WHERE id = ?;
 	`, id).Scan(
-		&rt.Task.ID, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Mode,
+		&rt.Task.ID, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Priority, &rt.Task.Mode,
 		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &watchFlag,
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MinFileSizeBytes, &rt.Task.MaxFileSizeBytes, &rt.Task.MassDeleteThreshold,
