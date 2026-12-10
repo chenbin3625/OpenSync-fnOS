@@ -275,6 +275,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		CompressionMode:        t.CompressionMode,
 		CompressionLevel:       t.CompressionLevel,
 		NormalizeNFC:           t.NormalizeNFC,
+		RestorePending:         t.RestorePending,
 		SupportsDelta:          supportsDelta,
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,
@@ -540,6 +541,10 @@ func (a *StoreEngineAdapter) GlobalFullRescanInterval(ctx context.Context) time.
 func (a *StoreEngineAdapter) GlobalSyncFoldersPerRemote(ctx context.Context) (int, error) {
 	settings, err := a.store.GetSettings(ctx)
 	return settings.SyncFoldersPerRemote, err
+}
+
+func (a *StoreEngineAdapter) ClearTaskRestorePending(ctx context.Context, taskID string) error {
+	return a.store.ClearTaskRestorePending(ctx, taskID)
 }
 
 func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {

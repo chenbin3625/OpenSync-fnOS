@@ -791,7 +791,8 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			s.mu.Unlock()
 			return
 		}
-		forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.fullScanDue(now, fullInterval)
+		forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.spec.RestorePending ||
+			tr.fullScanDue(now, fullInterval)
 		if forceFullScan || spec.RemoteCursor == "" {
 			tr.lastFullAttemptAt = now
 		}
@@ -1895,6 +1896,14 @@ func (s *Scheduler) executeTaskRun(
 		diffRes.CircuitOpen = true
 		diffRes.CircuitReason = "当前本地目录为空，尚未验证它是原同步目录，请确认远端删除计划"
 	}
+	// Imported tasks start without a baseline, so the ratio-based mass delete guard
+	// cannot fire. Until the first clean full sync, require confirmation for any deletion.
+	if spec.RestorePending && !diffRes.CircuitOpen {
+		if n := countDeleteActions(diffRes.Actions); n > 0 {
+			diffRes.CircuitOpen = true
+			diffRes.CircuitReason = fmt.Sprintf("该任务从配置备份导入，首次全量扫描计划删除 %d 个条目，请确认删除计划后再执行", n)
+		}
+	}
 	run.FilesScanned = len(localSnap) + len(remoteSnap)
 
 	if err := s.persistLocalTreeDiff(runCtx, spec.ID, existingLocal, localSnap, hasLocalTreeLoad); err != nil {
@@ -2101,7 +2110,26 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusPartial, StatusIdle, permSummary)
 		return
 	}
+	if spec.RestorePending && localFull && remoteFull {
+		if rs, ok := s.store.(RestorePendingStore); ok {
+			if err := rs.ClearTaskRestorePending(runCtx, spec.ID); err != nil {
+				slog.Warn("could not clear task restore_pending", "task_id", spec.ID, "error", err)
+			}
+		}
+	}
 	finishRun(RunStatusSuccess, StatusIdle, "")
+}
+
+// countDeleteActions returns how many planned actions remove a local or remote entry.
+func countDeleteActions(actions []Action) int {
+	n := 0
+	for _, a := range actions {
+		switch a.Type {
+		case ActionDeleteLocal, ActionTrashLocal, ActionDeleteRemote:
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Scheduler) persistActiveStatus(ctx context.Context, tr *taskRuntime, taskID, status, lastErr string, run *RunRecord) error {

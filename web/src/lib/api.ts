@@ -677,6 +677,8 @@ export interface SyncTaskItem {
   compression_mode?: 'gzip' | 'zstd' | '';
   compression_level?: number;
   normalize_nfc?: boolean;
+  /** Imported from a config backup; the first sync full-scans and any deletion needs confirmation. */
+  restore_pending?: boolean;
   mass_delete_threshold?: number;
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;
@@ -687,6 +689,54 @@ export interface SyncTaskItem {
   audit_running?: boolean;
   last_sync_at: number;
   created_at: number;
+}
+
+export interface ConfigImportRemotePlan {
+  source_id: string;
+  name: string;
+  original_name: string;
+  driver: string;
+  renamed: boolean;
+  crypt_enabled: boolean;
+  id?: string;
+}
+
+export type ConfigImportTaskStatus =
+  | 'ready'
+  | 'conflict'
+  | 'missing_path'
+  | 'invalid'
+  | 'skipped';
+
+export interface ConfigImportTaskPlan {
+  source_id: string;
+  remote_source_id: string;
+  remote_name: string;
+  original_local_path: string;
+  local_path: string;
+  remote_path: string;
+  mode: SyncTaskItem['mode'];
+  status: ConfigImportTaskStatus;
+  message?: string;
+  id?: string;
+}
+
+export interface ConfigImportPlan {
+  app_version: string;
+  exported_at: number;
+  remotes: ConfigImportRemotePlan[];
+  tasks: ConfigImportTaskPlan[];
+  has_settings: boolean;
+  settings_imported: boolean;
+}
+
+export interface ConfigImportPayload {
+  backup: string;
+  passphrase: string;
+  remote_ids?: string[];
+  task_ids?: string[];
+  local_path_overrides?: Record<string, string>;
+  import_settings?: boolean;
 }
 
 export type AuditItemStatus = 'match' | 'mismatch' | 'unverifiable' | 'skipped' | 'error';
@@ -1394,6 +1444,17 @@ export const api = {
       method: 'POST',
     }),
   diagnosticsDownloadUrl: () => apiUrl('api/v1/system/diagnostics'),
+  configExportUrl: () => apiUrl('api/v1/system/config/export'),
+  previewConfigImport: (payload: ConfigImportPayload) =>
+    request<ConfigImportPlan>('api/v1/system/config/import/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  importConfig: (payload: ConfigImportPayload) =>
+    request<ConfigImportPlan>('api/v1/system/config/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   checkUpdate: (force = false) =>
     request<UpdateCheckResult>(`api/v1/system/update${force ? '?force=true' : ''}`, {
       cache: 'no-store',

@@ -175,7 +175,13 @@ export default function TaskListTab({
     const tag = <StatusTag label={label} color={STATUS_TONE_TAG_COLOR[tone]} />;
     if (task.status !== 'paused' || !task.enabled) return tag;
     return (
-      <Tooltip content="任务已启用，但当前处于暂停状态；点击恢复继续调度">
+      <Tooltip
+        content={
+          task.restore_pending
+            ? '该任务从配置备份导入，确认本地目录无误后点击恢复；首次同步会全量扫描重建基线，计划删除文件时需先确认'
+            : '任务已启用，但当前处于暂停状态；点击恢复继续调度'
+        }
+      >
         <span style={{ display: 'inline-flex' }}>{tag}</span>
       </Tooltip>
     );

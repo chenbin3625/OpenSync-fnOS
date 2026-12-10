@@ -81,9 +81,13 @@ type TaskSpec struct {
 	CompressionMode     string         `json:"compression_mode"`
 	CompressionLevel    int            `json:"compression_level"`
 	NormalizeNFC        bool           `json:"normalize_nfc"`
-	SupportsDelta       bool           `json:"-"`
-	RemoteCursor        string         `json:"remote_cursor"`
-	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
+	// RestorePending marks a task imported from a configuration backup that has not yet
+	// completed a clean full sync. Its runs always full-scan and any planned deletion
+	// opens the circuit breaker until the user confirms the delete plan.
+	RestorePending bool   `json:"restore_pending"`
+	SupportsDelta  bool   `json:"-"`
+	RemoteCursor   string `json:"remote_cursor"`
+	LastFullScanAt int64  `json:"last_full_scan_at,omitempty"`
 
 	// StrictHashVerification is resolved from global settings and disables the
 	// hashless create-create size+mtime fallback for this task.
@@ -167,6 +171,12 @@ type TreeDeltaStore interface {
 type FullRescanStore interface {
 	GlobalFullRescanInterval(ctx context.Context) time.Duration
 	UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error
+}
+
+// RestorePendingStore is an optional extension of StateStore that clears a task's
+// restore_pending flag after its first clean full sync following a config import.
+type RestorePendingStore interface {
+	ClearTaskRestorePending(ctx context.Context, taskID string) error
 }
 
 // SyncFolderLimitStore loads the saved per-remote limit when the scheduler is initialized.

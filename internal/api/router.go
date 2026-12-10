@@ -221,6 +221,9 @@ func (s *Server) Handler() http.Handler {
 	// P1 endpoints (task action history, Google Drive web OAuth callback)
 	s.RegisterP1Routes(protected)
 
+	// Encrypted configuration backup export/import (connections, tasks, global settings)
+	s.RegisterConfigBackupRoutes(protected)
+
 	// Real-time WebSocket stream
 	protected.Handle("GET /api/v1/ws", s.wsHub)
 
@@ -300,25 +303,24 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, settings)
 }
 
-func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
-	settings := config.DefaultAppSettings()
-	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
+type settingsValidationError struct {
+	code    string
+	message string
+}
+
+// normalizeAppSettings validates user-supplied global settings and clamps optional fields in place.
+func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError {
 	settings.ProxyURL = strings.TrimSpace(settings.ProxyURL)
 	if strings.EqualFold(settings.ProxyURL, "direct") {
 		settings.ProxyURL = "direct"
 	}
 	if err := provider.ValidateProxySetting(settings.ProxyURL); err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct")
-		return
+		return &settingsValidationError{code: "INVALID_PROXY_URL", message: "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct"}
 	}
 	if settings.BandwidthSchedule != nil {
 		if settings.BandwidthSchedule.StartHour < 0 || settings.BandwidthSchedule.StartHour > 23 ||
 			settings.BandwidthSchedule.EndHour < 0 || settings.BandwidthSchedule.EndHour > 23 {
-			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH_SCHEDULE", "定时限速时间段的小时数必须在 0-23 之间")
-			return
+			return &settingsValidationError{code: "INVALID_BANDWIDTH_SCHEDULE", message: "定时限速时间段的小时数必须在 0-23 之间"}
 		}
 		if settings.BandwidthSchedule.UpKBps < 0 {
 			settings.BandwidthSchedule.UpKBps = 0
@@ -331,19 +333,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		settings.LogRetentionDays = 30
 	}
 	if settings.LogRetentionMaxEntries < 5 || settings.LogRetentionMaxEntries > 100000 {
-		writeError(w, http.StatusBadRequest, "INVALID_LOG_RETENTION_MAX", "日志条数上限必须在 5 到 100000 之间")
-		return
+		return &settingsValidationError{code: "INVALID_LOG_RETENTION_MAX", message: "日志条数上限必须在 5 到 100000 之间"}
 	}
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
 	}
 	if settings.VersionRetentionDays < 1 || settings.VersionRetentionDays > 3650 {
-		writeError(w, http.StatusBadRequest, "INVALID_VERSION_RETENTION_DAYS", "版本历史保留天数必须在 1 到 3650 天之间")
-		return
+		return &settingsValidationError{code: "INVALID_VERSION_RETENTION_DAYS", message: "版本历史保留天数必须在 1 到 3650 天之间"}
 	}
 	if settings.VersionMaxPerPath < 1 || settings.VersionMaxPerPath > 100 {
-		writeError(w, http.StatusBadRequest, "INVALID_VERSION_MAX_PER_PATH", "每个文件保留的版本数必须在 1 到 100 之间")
-		return
+		return &settingsValidationError{code: "INVALID_VERSION_MAX_PER_PATH", message: "每个文件保留的版本数必须在 1 到 100 之间"}
 	}
 	if settings.FullRescanIntervalDays < 1 {
 		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays
@@ -351,16 +350,27 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		settings.FullRescanIntervalDays = 365
 	}
 	if settings.SyncFoldersPerRemote < 1 || settings.SyncFoldersPerRemote > config.MaxSyncFoldersPerRemote {
-		writeError(w, http.StatusBadRequest, "INVALID_SYNC_FOLDERS_PER_REMOTE", "同一存储的并行同步文件夹数必须为 1 到 3")
-		return
+		return &settingsValidationError{code: "INVALID_SYNC_FOLDERS_PER_REMOTE", message: "同一存储的并行同步文件夹数必须为 1 到 3"}
 	}
 	if settings.AuditIntervalDays < 0 {
 		settings.AuditIntervalDays = 0
 	} else if settings.AuditIntervalDays > 365 {
-		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_INTERVAL", "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验")
-		return
+		return &settingsValidationError{code: "INVALID_AUDIT_INTERVAL", message: "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验"}
 	}
 	settings.EnableBetaBidiSync = true
+	return nil
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	settings := config.DefaultAppSettings()
+	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if verr := normalizeAppSettings(&settings); verr != nil {
+		writeError(w, http.StatusBadRequest, verr.code, verr.message)
+		return
+	}
 	save := func() error { return s.store.SaveSettings(r.Context(), settings) }
 	var err error
 	if s.scheduler != nil {

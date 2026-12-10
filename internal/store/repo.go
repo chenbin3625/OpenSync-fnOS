@@ -199,13 +199,16 @@ type SyncTask struct {
 	CompressionMode     string   `json:"compression_mode"`
 	CompressionLevel    int      `json:"compression_level"`
 	NormalizeNFC        bool     `json:"normalize_nfc"`
-	Enabled             bool     `json:"enabled"`
-	Status              string   `json:"status"`
-	LastError           string   `json:"last_error"`
-	LastSyncAt          int64    `json:"last_sync_at"`
-	NextSyncAt          int64    `json:"next_sync_at"`
-	CreatedAt           int64    `json:"created_at"`
-	UpdatedAt           int64    `json:"updated_at"`
+	// RestorePending marks a task imported from a configuration backup that has not yet
+	// completed its first clean full sync; deletions in that run require confirmation.
+	RestorePending bool   `json:"restore_pending"`
+	Enabled        bool   `json:"enabled"`
+	Status         string `json:"status"`
+	LastError      string `json:"last_error"`
+	LastSyncAt     int64  `json:"last_sync_at"`
+	NextSyncAt     int64  `json:"next_sync_at"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
 }
 
 // ValidateScheduleGrid validates that a schedule grid is a 7x24 boolean matrix
@@ -371,19 +374,31 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 
 // SaveSettings persists global settings.
 func (s *Store) SaveSettings(ctx context.Context, settings config.AppSettings) error {
+	return saveSettings(ctx, s.writeDB, settings)
+}
+
+func saveSettings(ctx context.Context, db sqlExecer, settings config.AppSettings) error {
 	raw, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
-	_, err = s.writeDB.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;
 	`, appSettingsKey, string(raw), time.Now().Unix())
 	return err
 }
 
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // CreateRemote encrypts sensitive config fields and stores a remote.
 func (s *Store) CreateRemote(ctx context.Context, cipher *config.Cipher, r Remote) error {
+	return insertRemote(ctx, s.writeDB, cipher, r)
+}
+
+func insertRemote(ctx context.Context, db sqlExecer, cipher *config.Cipher, r Remote) error {
 	now := time.Now().Unix()
 	if r.CreatedAt == 0 {
 		r.CreatedAt = now
@@ -436,7 +451,7 @@ func (s *Store) CreateRemote(ctx context.Context, cipher *config.Cipher, r Remot
 		schedFlag = 1
 	}
 
-	_, err = s.writeDB.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO remotes(
 			id, name, driver, config_enc, proxy_url, crypt_enabled, crypt_config_enc,
 			rate_limit_qps, polling_interval_sec, bandwidth_up_kbps, bandwidth_down_kbps,
@@ -566,6 +581,19 @@ func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
 
 // CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting within the same remote.
 func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := insertTaskTx(ctx, tx, t); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// insertTaskTx normalizes t, validates its local path against tasks of the same remote, and inserts it.
+func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 	t.RemoteID = strings.TrimSpace(t.RemoteID)
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
 	if t.RemoteID == "" {
@@ -645,12 +673,6 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 		enabledFlag = 1
 	}
 
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	if err := ValidateTaskLocalPathTx(ctx, tx, t.RemoteID, t.LocalPath, ""); err != nil {
 		return err
 	}
@@ -661,21 +683,47 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 			priority, conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-			compression_enabled, compression_mode, compression_level, normalize_nfc,
+			compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
-		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC),
+		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC), boolToInt(t.RestorePending),
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
+	return err
+}
+
+// ImportConfig inserts restored remotes and tasks, and optionally replaces global settings,
+// in a single transaction so a failed import leaves no partial configuration behind.
+func (s *Store) ImportConfig(ctx context.Context, cipher *config.Cipher, remotes []Remote, tasks []SyncTask, settings *config.AppSettings) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin config import: %w", err)
 	}
-	return tx.Commit()
+	defer func() { _ = tx.Rollback() }()
+	for _, r := range remotes {
+		if err := insertRemote(ctx, tx, cipher, r); err != nil {
+			return fmt.Errorf("import remote %q: %w", r.Name, err)
+		}
+	}
+	for _, t := range tasks {
+		if err := insertTaskTx(ctx, tx, t); err != nil {
+			return fmt.Errorf("import task %q: %w", t.LocalPath, err)
+		}
+	}
+	if settings != nil {
+		if err := saveSettings(ctx, tx, *settings); err != nil {
+			return fmt.Errorf("import settings: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit config import: %w", err)
+	}
+	return nil
 }
 
 // ListTasks returns all sync tasks.
@@ -685,7 +733,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-		       compression_enabled, compression_mode, compression_level, normalize_nfc,
+		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
 	`)
@@ -698,13 +746,13 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	for rows.Next() {
 		var t SyncTask
 		var rulesRaw string
-		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag int
+		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag int
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
-			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag,
+			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag, &restoreFlag,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -713,6 +761,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		t.Enabled = enabledFlag == 1
 		t.CompressionEnabled = compressionFlag == 1
 		t.NormalizeNFC = normalizeNFCFlag == 1
+		t.RestorePending = restoreFlag == 1
 		if err := json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules); err != nil {
 			return nil, fmt.Errorf("decode task %s ignore rules: %w", t.ID, err)
 		}
