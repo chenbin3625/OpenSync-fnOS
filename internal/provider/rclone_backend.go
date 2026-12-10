@@ -15,7 +15,6 @@ import (
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
 	_ "github.com/rclone/rclone/backend/compress"
 	_ "github.com/rclone/rclone/backend/crypt"
-	_ "github.com/rclone/rclone/backend/drive"
 	_ "github.com/rclone/rclone/backend/dropbox"
 	_ "github.com/rclone/rclone/backend/iclouddrive"
 	_ "github.com/rclone/rclone/backend/mega"
@@ -29,6 +28,7 @@ import (
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
+	"google.golang.org/api/googleapi"
 )
 
 // DeltaProvider supplies incremental change listings for backends that support Delta/Changes APIs.
@@ -693,6 +693,10 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 			remoteID = ider.ID()
 		}
 	}
+	var parentID string
+	if p, ok := rawObj.(interface{ ParentID() string }); ok {
+		parentID = p.ParentID()
+	}
 
 	hashTarget := obj
 	if (b.cryptEnabled || b.compressionEnabled) && rawObj != nil {
@@ -706,6 +710,7 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 
 	return RemoteEntry{
 		RemoteID: remoteID,
+		ParentID: parentID,
 		Name:     name,
 		RelPath:  rel,
 		IsDir:    false,
@@ -876,6 +881,19 @@ func ClassifyError(err error) error {
 	}
 	if errors.Is(err, fs.ErrorCantMove) || errors.Is(err, fs.ErrorCantDirMove) || errors.Is(err, fs.ErrorNotImplemented) {
 		return fmt.Errorf("%w: %v", ErrUnsupported, err)
+	}
+	var googleErr *googleapi.Error
+	if errors.As(err, &googleErr) {
+		if limit := gdriveRateLimitError(googleErr); limit != nil {
+			return limit
+		}
+		switch googleErr.Code {
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %v", ErrNotFound, err)
+		}
+		return err
 	}
 
 	msg := strings.ToLower(err.Error())

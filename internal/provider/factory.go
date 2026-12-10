@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/rclone/rclone/backend/drive"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 )
@@ -675,7 +677,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
 	}
 
-	deltaClient, err := f.buildDeltaClient(spec, baseSection, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	deltaClient, err := f.buildDeltaClient(spec, baseSection, effectiveProxy, insecureSkipVerify, remoteRoot, pacer, rfs)
 	if err != nil {
 		return nil, err
 	}
@@ -1483,6 +1485,7 @@ func (f *Factory) buildDeltaClient(
 	insecureSkipVerify bool,
 	remoteRoot string,
 	pacer *AdaptivePacer,
+	rfs fs.Fs,
 ) (DeltaProvider, error) {
 	if spec.CryptEnabled || spec.CompressionEnabled {
 		return nil, nil
@@ -1508,13 +1511,15 @@ func (f *Factory) buildDeltaClient(
 		if err != nil {
 			return nil, fmt.Errorf("configure gdrive delta http client: %w", err)
 		}
-		return NewGDriveDeltaClient(GDriveDeltaConfig{
+		client := NewGDriveDeltaClient(GDriveDeltaConfig{
 			BaseURL:     strings.TrimSpace(spec.Config["api_base_url"]),
 			TeamDriveID: strings.TrimSpace(spec.Config["team_drive"]),
 			HTTPClient:  httpClient,
-			TokenFunc:   f.oauthTokenFunc(spec, baseSection, httpClient),
 			Pacer:       pacer,
-		}), nil
+		})
+		client.tokenFunc = f.oauthTokenFunc(spec, baseSection, client.httpClient)
+		client.rootFS, _ = rfs.(*drive.Fs)
+		return client, nil
 
 	default:
 		return nil, nil
@@ -1533,6 +1538,11 @@ func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *ht
 	}
 	clientID := strings.TrimSpace(spec.Config["client_id"])
 	clientSecret := strings.TrimSpace(spec.Config["client_secret"])
+	var gdriveTokenURL string
+	if driver == DriverGDrive {
+		values, _ := f.storage.GetSection(section)
+		clientID, clientSecret, gdriveTokenURL = drive.OAuthClientCredentials(configmap.Simple(values))
+	}
 
 	readToken := func() (*OAuthToken, error) {
 		raw, ok := f.storage.GetValue(section, "token")
@@ -1597,7 +1607,7 @@ func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *ht
 		case DriverOneDrive:
 			refreshed, err = RefreshOneDriveToken(ctx, httpClient, region, tenant, clientID, clientSecret, refresh)
 		case DriverGDrive:
-			refreshed, err = RefreshGDriveToken(ctx, httpClient, clientID, clientSecret, refresh)
+			refreshed, err = refreshGDriveToken(ctx, httpClient, gdriveTokenURL, clientID, clientSecret, refresh)
 		default:
 			return "", fmt.Errorf("%w: unsupported oauth refresh driver %q in section %q", ErrAuthExpired, driver, section)
 		}
@@ -1757,6 +1767,14 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 
 	case DriverGDrive:
 		vals["type"] = "drive"
+		for _, key := range []string{"client_id", "client_secret", "team_drive", "root_folder_id", "token_url"} {
+			vals[key] = strings.TrimSpace(vals[key])
+		}
+		if vals["token_url"] == "" {
+			if endpoint := resolveGDriveTokenEndpoint(); endpoint != GDriveTokenEndpoint {
+				vals["token_url"] = endpoint
+			}
+		}
 		if strings.TrimSpace(vals["skip_gdocs"]) == "" {
 			vals["skip_gdocs"] = "true"
 		}

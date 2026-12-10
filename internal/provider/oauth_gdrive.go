@@ -21,7 +21,36 @@ const (
 	GDriveAuthEndpoint        = "https://accounts.google.com/o/oauth2/v2/auth"
 	GDriveTokenEndpoint       = "https://oauth2.googleapis.com/token"
 	GDriveDefaultScope        = "https://www.googleapis.com/auth/drive"
+	GDriveAuthModeBYOC        = "byoc_desktop"
+	GDriveAuthModeRclone      = "rclone_token"
 )
+
+// ValidateGDriveConfig checks credentials before saving a Drive connection.
+func ValidateGDriveConfig(cfg map[string]string) error {
+	mode := strings.ToLower(strings.TrimSpace(cfg["auth_mode"]))
+	switch mode {
+	case "":
+		if parseBoolFlag(cfg["env_auth"]) || parseBoolFlag(cfg["client_credentials"]) ||
+			strings.TrimSpace(cfg["service_account_file"]) != "" || strings.TrimSpace(cfg["service_account_credentials"]) != "" {
+			return nil
+		}
+	case GDriveAuthModeBYOC:
+		if strings.TrimSpace(cfg["client_id"]) == "" || strings.TrimSpace(cfg["client_secret"]) == "" {
+			return errors.New("请填写 Google OAuth Client ID 与 Client Secret")
+		}
+	case GDriveAuthModeRclone:
+	default:
+		return errors.New("无效的 Google Drive 授权方式")
+	}
+
+	var tok OAuthToken
+	if err := json.Unmarshal([]byte(cfg["token"]), &tok); err != nil ||
+		(strings.TrimSpace(tok.RefreshToken) == "" &&
+			(strings.TrimSpace(tok.AccessToken) == "" || (!tok.Expiry.IsZero() && !tok.Expiry.After(time.Now())))) {
+		return errors.New("请先换取有效的 Google Drive Token，或导入有效的 rclone Token JSON")
+	}
+	return nil
+}
 
 // PKCEPair holds an RFC 7636 PKCE verifier and its S256 challenge.
 type PKCEPair struct {
@@ -176,7 +205,7 @@ func ExchangeAuthCode(ctx context.Context, client *http.Client, clientID, client
 	}
 	form.Set("redirect_uri", redirectURI)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, GDriveTokenEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, resolveGDriveTokenEndpoint(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("build gdrive token exchange request: %w", err)
 	}
@@ -210,7 +239,7 @@ func ExchangeAuthCode(ctx context.Context, client *http.Client, clientID, client
 	if err := json.Unmarshal(body, &tok); err != nil {
 		return nil, fmt.Errorf("decode gdrive token response: %w", err)
 	}
-	if tok.AccessToken == "" {
+	if strings.TrimSpace(tok.AccessToken) == "" {
 		return nil, errors.New("gdrive token response missing access_token")
 	}
 	if tok.Expiry.IsZero() && tok.ExpiresIn > 0 {

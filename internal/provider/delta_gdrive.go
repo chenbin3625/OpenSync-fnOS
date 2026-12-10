@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,11 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rclone/rclone/backend/drive"
+	"google.golang.org/api/googleapi"
 )
 
 const (
 	defaultGDriveAPIBase = "https://www.googleapis.com/drive/v3"
-	gdriveChangeFields   = "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,md5Checksum,size,modifiedTime,trashed))"
+	gdriveChangeFields   = "nextPageToken,newStartPageToken,changes(changeType,driveId,fileId,removed,file(id,name,mimeType,parents,md5Checksum,size,modifiedTime,trashed))"
 )
 
 // GDriveDeltaConfig configures a Google Drive API v3 Changes client.
@@ -35,7 +39,7 @@ type GDriveDeltaClient struct {
 	httpClient  *http.Client
 	accessToken string
 	tokenFunc   func(ctx context.Context) (string, error)
-	pacer       *AdaptivePacer
+	rootFS      *drive.Fs
 }
 
 var _ DeltaProvider = (*GDriveDeltaClient)(nil)
@@ -50,13 +54,21 @@ func NewGDriveDeltaClient(cfg GDriveDeltaConfig) *GDriveDeltaClient {
 	if client == nil {
 		client = http.DefaultClient
 	}
+	if cfg.Pacer != nil {
+		paced := *client
+		base := paced.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		paced.Transport = gdrivePacedTransport{base: base, pacer: cfg.Pacer}
+		client = &paced
+	}
 	return &GDriveDeltaClient{
 		baseURL:     baseURL,
 		teamDriveID: strings.TrimSpace(cfg.TeamDriveID),
 		httpClient:  client,
 		accessToken: strings.TrimSpace(cfg.AccessToken),
 		tokenFunc:   cfg.TokenFunc,
-		pacer:       cfg.Pacer,
 	}
 }
 
@@ -71,9 +83,11 @@ type gdriveChangesResp struct {
 }
 
 type gdriveChange struct {
-	FileID  string      `json:"fileId"`
-	Removed bool        `json:"removed"`
-	File    *gdriveFile `json:"file"`
+	ChangeType string      `json:"changeType"`
+	DriveID    string      `json:"driveId"`
+	FileID     string      `json:"fileId"`
+	Removed    bool        `json:"removed"`
+	File       *gdriveFile `json:"file"`
 }
 
 type gdriveFile struct {
@@ -146,10 +160,13 @@ func (c *GDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]Del
 			return nil, "", false, err
 		}
 		if status == http.StatusGone {
+			if c.rootFS != nil {
+				c.rootFS.DirCacheFlush()
+			}
 			return nil, "", true, nil
 		}
 		if status != http.StatusOK {
-			return nil, "", false, parseHTTPStatusError(resp, body, "gdrive changes")
+			return nil, "", false, gdriveHTTPStatusError(resp, body, "gdrive changes")
 		}
 
 		var payload gdriveChangesResp
@@ -158,6 +175,12 @@ func (c *GDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]Del
 		}
 
 		for _, item := range payload.Changes {
+			if item.ChangeType == "drive" {
+				if c.teamDriveID != "" && item.DriveID == c.teamDriveID && item.Removed {
+					return nil, "", false, fmt.Errorf("%w: Google Shared Drive is no longer accessible", ErrNotFound)
+				}
+				continue
+			}
 			ch, include := mapGDriveChange(item)
 			if include {
 				changes = append(changes, ch)
@@ -168,6 +191,12 @@ func (c *GDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]Del
 			pageToken = payload.NextPageToken
 			continue
 		}
+		if c.rootFS != nil {
+			reset, err := c.checkDeltaRoot(ctx, changes)
+			if err != nil || reset {
+				return nil, "", reset, err
+			}
+		}
 		nextCursor := payload.NewStartPageToken
 		if nextCursor == "" {
 			nextCursor = pageToken
@@ -176,6 +205,35 @@ func (c *GDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]Del
 	}
 
 	return nil, "", false, errors.New("gdrive changes pagination exceeded safety limit")
+}
+
+func (c *GDriveDeltaClient) checkDeltaRoot(ctx context.Context, changes []DeltaChange) (bool, error) {
+	rootID, err := c.rootFS.RootID(ctx)
+	if err != nil {
+		classified := ClassifyError(err)
+		if errors.Is(classified, ErrNotFound) {
+			return true, nil
+		}
+		return false, classified
+	}
+	recheckPath := false
+	for _, change := range changes {
+		if change.RemoteID == rootID && change.Deleted {
+			c.rootFS.DirCacheFlush()
+			return true, nil
+		}
+		recheckPath = recheckPath || change.EntryType == "dir" || change.Deleted
+	}
+	if recheckPath && c.rootFS.Root() != "" {
+		// A folder change can affect any ancestor of the configured path.
+		liveRootID, err := c.rootFS.RefreshRootID(ctx)
+		classified := ClassifyError(err)
+		if errors.Is(classified, ErrNotFound) {
+			return true, nil
+		}
+		return liveRootID != rootID && classified == nil, classified
+	}
+	return false, nil
 }
 
 func (c *GDriveDeltaClient) fetchStartPageToken(ctx context.Context, token string) (string, error) {
@@ -190,7 +248,7 @@ func (c *GDriveDeltaClient) fetchStartPageToken(ctx context.Context, token strin
 		return "", err
 	}
 	if status != http.StatusOK {
-		return "", parseHTTPStatusError(resp, body, "gdrive startPageToken")
+		return "", gdriveHTTPStatusError(resp, body, "gdrive startPageToken")
 	}
 	var out gdriveStartPageTokenResp
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -203,11 +261,6 @@ func (c *GDriveDeltaClient) fetchStartPageToken(ctx context.Context, token strin
 }
 
 func (c *GDriveDeltaClient) doGET(ctx context.Context, endpoint, token string) ([]byte, int, *http.Response, error) {
-	if c.pacer != nil {
-		if err := c.pacer.Wait(ctx); err != nil {
-			return nil, 0, nil, err
-		}
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("build gdrive request: %w", err)
@@ -224,14 +277,76 @@ func (c *GDriveDeltaClient) doGET(ctx context.Context, endpoint, token string) (
 	if readErr != nil {
 		return nil, resp.StatusCode, resp, fmt.Errorf("read gdrive response: %w", readErr)
 	}
-	if c.pacer != nil {
-		if resp.StatusCode == http.StatusTooManyRequests {
-			c.pacer.OnRateLimit(parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()))
-		} else if resp.StatusCode >= 200 && resp.StatusCode < 400 || resp.StatusCode == http.StatusGone {
-			c.pacer.OnSuccess()
+	return body, resp.StatusCode, resp, nil
+}
+
+// gdrivePacedTransport applies the account limit to real requests, including rclone pagination and retries.
+type gdrivePacedTransport struct {
+	base  http.RoundTripper
+	pacer *AdaptivePacer
+}
+
+func (t gdrivePacedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.pacer.Wait(req.Context()); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	var body []byte
+	if resp.StatusCode == http.StatusForbidden {
+		// Preserve the original response for the Google SDK and rclone's retry logic.
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	}
+	if limit := gdriveResponseRateLimit(resp, body); limit != nil {
+		t.pacer.OnRateLimit(limit.RetryAfter)
+	} else if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		t.pacer.OnSuccess()
+	}
+	return resp, nil
+}
+
+func gdriveHTTPStatusError(resp *http.Response, body []byte, op string) error {
+	if limit := gdriveResponseRateLimit(resp, body); limit != nil {
+		limit.Message = op + ": " + limit.Message
+		return limit
+	}
+	return parseHTTPStatusError(resp, body, op)
+}
+
+func gdriveResponseRateLimit(resp *http.Response, body []byte) *RateLimitError {
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusForbidden:
+		var apiErr *googleapi.Error
+		if errors.As(googleapi.CheckResponseWithBody(resp, body), &apiErr) {
+			return gdriveRateLimitError(apiErr)
 		}
 	}
-	return body, resp.StatusCode, resp, nil
+	return nil
+}
+
+func gdriveRateLimitError(err *googleapi.Error) *RateLimitError {
+	if err.Code == http.StatusForbidden {
+		for _, item := range err.Errors {
+			switch item.Reason {
+			case "rateLimitExceeded", "userRateLimitExceeded", "sharingRateLimitExceeded", "downloadQuotaExceeded",
+				"quotaExceeded", "dailyLimitExceeded", "projectRateLimitExceeded":
+				return &RateLimitError{RetryAfter: parseRetryAfterHeader(err.Header.Get("Retry-After"), time.Now()), Message: err.Error()}
+			}
+		}
+	}
+	if err.Code == http.StatusTooManyRequests {
+		return &RateLimitError{RetryAfter: parseRetryAfterHeader(err.Header.Get("Retry-After"), time.Now()), Message: err.Error()}
+	}
+	return nil
 }
 
 func mapGDriveChange(ch gdriveChange) (DeltaChange, bool) {

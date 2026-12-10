@@ -24,7 +24,7 @@ var (
 )
 
 // SetOAuthTokenEndpointOverrides overrides the OneDrive and Google Drive OAuth token
-// refresh endpoints (intended for tests) and returns a restore callback.
+// token endpoints (intended for tests) and returns a restore callback.
 // Empty strings leave the production Microsoft/Google endpoints active.
 func SetOAuthTokenEndpointOverrides(oneDriveEndpoint, gdriveEndpoint string) func() {
 	oauthTokenEndpointMu.Lock()
@@ -211,6 +211,14 @@ func RefreshGDriveToken(
 	client *http.Client,
 	clientID, clientSecret, refreshToken string,
 ) (*OAuthToken, error) {
+	return refreshGDriveToken(ctx, client, resolveGDriveTokenEndpoint(), clientID, clientSecret, refreshToken)
+}
+
+func refreshGDriveToken(
+	ctx context.Context,
+	client *http.Client,
+	endpoint, clientID, clientSecret, refreshToken string,
+) (*OAuthToken, error) {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return nil, fmt.Errorf("%w: gdrive refresh_token must not be empty", ErrAuthExpired)
@@ -218,7 +226,6 @@ func RefreshGDriveToken(
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 
-	endpoint := resolveGDriveTokenEndpoint()
 	if client == nil {
 		client = http.DefaultClient
 	}
