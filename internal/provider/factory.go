@@ -637,14 +637,19 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	}()
 
-	fsSpec := formatRemoteSpec(baseSection, remoteRoot)
+	baseRemoteRoot := remoteRoot
+	cryptRemoteRoot := ""
+	if spec.Driver == DriverSMB && spec.CryptEnabled {
+		baseRemoteRoot, cryptRemoteRoot = splitSMBRemoteRoot(remoteRoot)
+	}
+	fsSpec := formatRemoteSpec(baseSection, baseRemoteRoot)
 	if spec.CryptEnabled {
 		name := "crypt_" + instanceID
 		if err := f.storage.RegisterCryptSection(name, fsSpec, spec.CryptConfig); err != nil {
 			return nil, fmt.Errorf("configure crypt for remote %q: %w", spec.ID, err)
 		}
 		cryptSection = name
-		fsSpec = cryptSection + ":"
+		fsSpec = formatRemoteSpec(cryptSection, cryptRemoteRoot)
 	}
 	if compressionEnabled {
 		name := "compress_" + instanceID
@@ -2152,6 +2157,18 @@ func formatRemoteSpec(section, remoteRoot string) string {
 		return section + ":"
 	}
 	return section + ":" + remoteRoot
+}
+
+// splitSMBRemoteRoot keeps the share name outside the crypt namespace. SMB
+// exposes shares at the root, so encrypting the first segment would turn a
+// real share name into an unusable share lookup.
+func splitSMBRemoteRoot(remoteRoot string) (shareRoot, cryptRoot string) {
+	clean := strings.Trim(strings.TrimSpace(remoteRoot), "/")
+	if clean == "" {
+		return "", ""
+	}
+	shareRoot, cryptRoot, _ = strings.Cut(clean, "/")
+	return shareRoot, strings.Trim(cryptRoot, "/")
 }
 
 // rootScopedBackend prefixes all paths with root for direct (non-rclone) backends like Quark Pan.
