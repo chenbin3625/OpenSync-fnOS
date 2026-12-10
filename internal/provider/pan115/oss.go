@@ -133,6 +133,9 @@ func (o *ossClient) waitPacer(ctx context.Context) error {
 
 func (o *ossClient) recordResponse(resp *http.Response) time.Duration {
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	if o.pacer == nil {
+		return retryAfter
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		o.pacer.OnRateLimit(retryAfter)
 	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {

@@ -654,15 +654,15 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"valid":         true,
-		"user_id":       res.UserID,
-		"user_name":     res.UserName,
-		"vip_level":     res.VIPLevel,
-		"total_space":   res.TotalSpace,
-		"used_space":    res.UsedSpace,
-		"remain_space":  res.RemainSpace,
-		"access_token":  res.AccessToken,
-		"refresh_token": res.RefreshToken,
+		"valid":            true,
+		"user_id":          res.UserID,
+		"user_name":        res.UserName,
+		"vip_level":        res.VIPLevel,
+		"total_space":      res.TotalSpace,
+		"used_space":       res.UsedSpace,
+		"remain_space":     res.RemainSpace,
+		"access_token":     res.AccessToken,
+		"refresh_token":    res.RefreshToken,
 		"token_expires_at": "",
 	}
 	if !res.TokenExpiresAt.IsZero() {
