@@ -116,7 +116,7 @@ func postHuaweiDriveToken(ctx context.Context, client *http.Client, endpoint str
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, &RateLimitError{
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    "huaweidrive " + operation + " HTTP 429",
 		}
 	}

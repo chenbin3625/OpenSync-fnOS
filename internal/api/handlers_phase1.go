@@ -746,9 +746,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			clearCredential("auth_code")
 		}
 		if updateHuaweiConfig {
-			secret := strings.TrimSpace(req.Config["client_secret"])
-			if strings.TrimSpace(oldHuaweiConfig["client_id"]) != strings.TrimSpace(existing.Config["client_id"]) &&
-				(secret == "" || secret == "********") {
+			if strings.TrimSpace(oldHuaweiConfig["client_id"]) != strings.TrimSpace(existing.Config["client_id"]) && !provided("client_secret") {
 				return errors.New("更新华为云空间 Client ID 时，请同时填写该应用的 Client Secret")
 			}
 			if err := provider.ValidateHuaweiDriveConfigUpdate(oldHuaweiConfig, existing.Config); err != nil {

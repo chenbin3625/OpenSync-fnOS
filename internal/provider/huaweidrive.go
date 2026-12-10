@@ -195,11 +195,7 @@ func (b *huaweiDriveBackend) accessToken(ctx context.Context, rejected string) (
 		updated, err := postHuaweiDriveToken(refreshCtx, b.http, b.endpoints.token, form, auth.token.RefreshToken)
 		cancel()
 		if err != nil {
-			var limited *RateLimitError
-			if errors.As(err, &limited) {
-				b.pacer.OnRateLimit(limited.RetryAfter)
-			}
-			return "", err
+			return "", b.pacer.RecordRateLimit(err)
 		}
 		b.pacer.OnSuccess()
 		auth.token = *updated
@@ -267,10 +263,11 @@ func (b *huaweiDriveBackend) request(ctx context.Context, method, endpoint strin
 		}
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
-			retryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
-			b.pacer.OnRateLimit(retryAfter)
 			resp.Body.Close()
-			return nil, &RateLimitError{RetryAfter: retryAfter, Message: "华为云空间 HTTP 429"}
+			return nil, b.pacer.RecordRateLimit(&RateLimitError{
+				RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+				Message:    "华为云空间 HTTP 429",
+			})
 		case resp.StatusCode < 300 || resp.StatusCode == http.StatusPermanentRedirect:
 			b.pacer.OnSuccess()
 		}

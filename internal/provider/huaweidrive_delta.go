@@ -153,8 +153,11 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 		if file.isDir() || file.Size == nil {
 			return nil, "", true, nil
 		}
-		if parentID == accountRoot.ID && b.rootID == huaweiDriveRoot && b.rootPath == "" {
-			parentID = huaweiDriveRoot
+		if parentID == huaweiDriveRoot || parentID == accountRoot.ID {
+			parentID = accountRoot.ID
+			if b.rootID == huaweiDriveRoot && b.rootPath == "" {
+				parentID = huaweiDriveRoot
+			}
 		}
 		e, err := file.entry(path.Join(parentPath, file.Name), parentID)
 		if err != nil {

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -180,15 +179,16 @@ func TestHuaweiDrive429SharesCooldown(t *testing.T) {
 			pacer.jitterFn = nil
 			pacer.mu.Unlock()
 			var limited *RateLimitError
-			if _, err := b.List(t.Context(), ""); !errors.As(err, &limited) || limited.RetryAfter != 30*time.Second {
+			_, err := b.List(t.Context(), "")
+			if !errors.As(err, &limited) || limited.RetryAfter != 30*time.Second {
 				t.Fatalf("429 = %v", err)
 			}
+			// The engine also observes rate limits. It must not charge the same response twice.
+			pacer.RecordRateLimit(err)
 			if pacer.CurrentQPS() != spec.RateLimitQPS/2 || pacer.ConsecutiveRateLimits() != 1 || pacer.CooldownRemaining() < 29*time.Second {
 				t.Fatalf("pacer QPS = %v, 429 count = %d, cooldown = %v", pacer.CurrentQPS(), pacer.ConsecutiveRateLimits(), pacer.CooldownRemaining())
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-			defer cancel()
-			if err := direct.TestConnection(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			if err := direct.TestConnection(t.Context()); !errors.Is(err, ErrRateLimited) || RateLimitRetryAfter(err) < 29*time.Second {
 				t.Fatalf("shared cooldown = %v", err)
 			}
 			wantRefresh := int32(0)
@@ -311,6 +311,9 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 		case "/drive/v1/files/sub":
 			fmt.Fprintf(w, `{"id":"sub","fileName":"子目录","mimeType":"%s","parentFolder":["scope"]}`, huaweiDriveFolder)
 		case "/drive/v1/changes/getStartCursor":
+			if q.Get("containers") != "" {
+				t.Errorf("unsupported start cursor parameter: %v", q)
+			}
 			fmt.Fprint(w, `{"startCursor":"start"}`)
 		case "/drive/v1/changes":
 			if q.Get("includeDeleted") != "true" || q.Get("containers") != "drive" {
@@ -331,6 +334,9 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 				w.WriteHeader(http.StatusGone)
 			case "missing":
 				w.WriteHeader(http.StatusNotFound)
+			case "invalid":
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"code":21004002,"message":"参数校验失败"}}`)
 			default:
 				t.Errorf("unexpected cursor: %v", q)
 				w.WriteHeader(http.StatusBadRequest)
@@ -359,6 +365,7 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 		next,
 		`{"accountRoot":"account","root":"scope","cursor":"expired"}`,
 		`{"accountRoot":"account","root":"scope","cursor":"missing"}`,
+		`{"accountRoot":"account","root":"scope","cursor":"invalid"}`,
 		`{"accountRoot":"other-account","root":"scope","cursor":"start"}`,
 		`{"root":"scope","cursor":"start"}`,
 	} {
