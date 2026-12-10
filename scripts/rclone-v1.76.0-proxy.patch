@@ -78,3 +78,368 @@
 -	return nil
 +	// The destination can still hold an existing revision after a failed PUT.
 +	return err
+
+--- a/backend/mega/mega.go
++++ b/backend/mega/mega.go
+@@ -19,0 +20 @@
++	"crypto/sha256"
+@@ -55,2 +56,3 @@
+-	megaCacheMu sync.Mutex                // mutex for the below
+-	megaCache   = map[string]*mega.Mega{} // cache logged in Mega's by user
++	megaCacheMu sync.Mutex                      // mutex for the below
++	megaCache   = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
++	megaPacers  = map[megaCacheKey]*fs.Pacer{}  // pace requests per cached client
+@@ -157,0 +160,24 @@
++// megaCacheKey identifies a Mega client and the settings captured by its
++// HTTP transport.  Keeping these values in the key prevents one remote from
++// reusing another remote's credentials, proxy, TLS, or retry configuration
++// while preserving the shared in-memory node tree for identical remotes.
++type megaCacheKey struct {
++	user                  string
++	auth                  string
++	httpProxy             string
++	insecureSkipVerify    bool
++	useHTTPS              bool
++	lowLevelRetries       int
++	maxConnections        int
++	debug                 bool
++	tpsLimit              float64
++	tpsLimitBurst         int
++	connectTimeout        time.Duration
++	timeout               time.Duration
++	expectContinueTimeout time.Duration
++	disableHTTP2          bool
++	disableHTTPKeepAlive  bool
++	noGzip                bool
++	userAgent             string
++}
++
+@@ -198,0 +225,126 @@
++func validateMegaOptions(opt *Options) error {
++	if opt == nil {
++		return errors.New("mega options are required")
++	}
++	opt.User = strings.TrimSpace(opt.User)
++	if opt.User == "" {
++		return errors.New("mega user is required")
++	}
++
++	hasSessionID := strings.TrimSpace(opt.SessionID) != ""
++	hasMasterKey := strings.TrimSpace(opt.MasterKey) != ""
++	if hasSessionID != hasMasterKey {
++		return errors.New("mega session_id and master_key must be provided together")
++	}
++	if hasMasterKey {
++		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
++		if err != nil {
++			return fmt.Errorf("couldn't decode master key: %w", err)
++		}
++		if len(decoded) == 0 {
++			return errors.New("mega master_key must not be empty")
++		}
++	}
++	if !hasSessionID && opt.Pass == "" {
++		return errors.New("mega pass is required when session_id and master_key are not set")
++	}
++	return nil
++}
++
++func makeMegaCacheKey(opt Options, ci *fs.ConfigInfo) megaCacheKey {
++	key := megaCacheKey{
++		user:     strings.ToLower(strings.TrimSpace(opt.User)),
++		auth:     megaAuthFingerprint(opt),
++		useHTTPS: opt.UseHTTPS,
++		debug:    opt.Debug,
++	}
++	if ci != nil {
++		key.httpProxy = strings.TrimSpace(ci.HTTPProxy)
++		key.insecureSkipVerify = ci.InsecureSkipVerify
++		key.lowLevelRetries = ci.LowLevelRetries
++		key.maxConnections = ci.MaxConnections
++		key.tpsLimit = ci.TPSLimit
++		key.tpsLimitBurst = ci.TPSLimitBurst
++		key.connectTimeout = time.Duration(ci.ConnectTimeout)
++		key.timeout = time.Duration(ci.Timeout)
++		key.expectContinueTimeout = time.Duration(ci.ExpectContinueTimeout)
++		key.disableHTTP2 = ci.DisableHTTP2
++		key.disableHTTPKeepAlive = ci.DisableHTTPKeepAlives
++		key.noGzip = ci.NoGzip
++		key.userAgent = ci.UserAgent
++	}
++	return key
++}
++
++func megaAuthFingerprint(opt Options) string {
++	if sessionID := strings.TrimSpace(opt.SessionID); sessionID != "" {
++		masterKey := strings.TrimSpace(opt.MasterKey)
++		if decoded, err := base64.StdEncoding.DecodeString(masterKey); err == nil {
++			masterKey = base64.StdEncoding.EncodeToString(decoded)
++		}
++		return megaFingerprint("session", sessionID, masterKey)
++	}
++	return megaFingerprint("password", opt.Pass, opt.TwoFA)
++}
++
++func megaSessionFingerprint(sessionID string, masterKey []byte) string {
++	return megaFingerprint("session", strings.TrimSpace(sessionID), base64.StdEncoding.EncodeToString(masterKey))
++}
++
++func megaFingerprint(kind, first, second string) string {
++	sum := sha256.Sum256([]byte(kind + "\x00" + first + "\x00" + second))
++	return fmt.Sprintf("%x", sum[:])
++}
++
++func isMegaAuthError(err error) bool {
++	return errors.Is(err, mega.ESID) || errors.Is(err, mega.EMFAREQUIRED)
++}
++
++func classifyMegaError(err error) error {
++	if err == nil {
++		return nil
++	}
++	switch {
++	case isMegaAuthError(err):
++		return fmt.Errorf("mega authentication expired: %w", err)
++	case errors.Is(err, mega.ERATELIMIT):
++		return fmt.Errorf("mega rate limit reached: %w", err)
++	default:
++		return err
++	}
++}
++
++func classifyMegaLoginError(operation string, err error) error {
++	if err == nil {
++		return nil
++	}
++	return fmt.Errorf("%s: %w", operation, classifyMegaError(err))
++}
++
++// invalidateCache removes a client whose session is no longer usable so the
++// next NewFs performs a fresh login.
++func (f *Fs) invalidateCache() {
++	if f == nil || f.srv == nil {
++		return
++	}
++	megaCacheMu.Lock()
++	defer megaCacheMu.Unlock()
++	for key, srv := range megaCache {
++		if srv == f.srv {
++			delete(megaCache, key)
++		}
++	}
++	for key, pacer := range megaPacers {
++		if pacer == f.pacer {
++			delete(megaPacers, key)
++		}
++	}
++}
++
++func (f *Fs) classifyError(err error) error {
++	if isMegaAuthError(err) {
++		f.invalidateCache()
++	}
++	return classifyMegaError(err)
++}
++
+@@ -201 +353 @@
+-func shouldRetry(ctx context.Context, err error) (bool, error) {
++func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
+@@ -206 +358 @@
+-	return false, err
++	return false, f.classifyError(err)
+@@ -217,0 +370,17 @@
++func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) *mega.Mega {
++	srv := mega.New().SetClient(fshttp.NewClient(ctx))
++	if ci != nil {
++		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
++	}
++	srv.SetHTTPS(opt.UseHTTPS)
++	srv.SetLogger(func(format string, v ...any) {
++		fs.Infof("*go-mega*", format, v...)
++	})
++	if opt.Debug {
++		srv.SetDebugger(func(format string, v ...any) {
++			fs.Debugf("*go-mega*", format, v...)
++		})
++	}
++	return srv
++}
++
+@@ -232,0 +402,3 @@
++	if err := validateMegaOptions(opt); err != nil {
++		return nil, err
++	}
+@@ -233,0 +406 @@
++	cacheKey := makeMegaCacheKey(*opt, ci)
+@@ -238,4 +411,3 @@
+-		name:  name,
+-		root:  root,
+-		opt:   *opt,
+-		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
++		name: name,
++		root: root,
++		opt:  *opt,
+@@ -248 +420,3 @@
+-	// cache *mega.Mega on username so we can reuse and share
++	// Cache *mega.Mega on the normalized account, authentication material,
++	// and transport settings so identical remotes share their in-memory tree
++	// without crossing credential or network boundaries.
+@@ -253,34 +427,41 @@
+-	megaCacheMu.Lock()
+-	defer megaCacheMu.Unlock()
+-	srv := megaCache[opt.User]
+-	if srv == nil {
+-		srv = mega.New().SetClient(fshttp.NewClient(ctx))
+-		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
+-		srv.SetHTTPS(opt.UseHTTPS)
+-		srv.SetLogger(func(format string, v ...any) {
+-			fs.Infof("*go-mega*", format, v...)
+-		})
+-		if opt.Debug {
+-			srv.SetDebugger(func(format string, v ...any) {
+-				fs.Debugf("*go-mega*", format, v...)
+-			})
+-		}
+-
+-		if opt.SessionID == "" {
+-			fs.Debugf(f, "Using username and password to initialize the Mega API")
+-			err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
+-			if err != nil {
+-				return nil, fmt.Errorf("couldn't login: %w", err)
+-			}
+-			m.Set(sessionIDConfigKey, srv.GetSessionID())
+-			encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
+-			m.Set(masterKeyConfigKey, encodedMasterKey)
+-		} else {
+-			fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
+-			decodedMasterKey, err := base64.StdEncoding.DecodeString(opt.MasterKey)
+-			if err != nil {
+-				return nil, fmt.Errorf("couldn't decode master key: %w", err)
+-			}
+-			err = srv.LoginWithKeys(opt.SessionID, decodedMasterKey)
+-			if err != nil {
+-				return nil, fmt.Errorf("login with previous auth keys failed: %w", err)
++	var srv *mega.Mega
++	var sharedPacer *fs.Pacer
++	cacheErr := func() error {
++		megaCacheMu.Lock()
++		defer megaCacheMu.Unlock()
++		sharedPacer = megaPacers[cacheKey]
++		if sharedPacer == nil {
++			sharedPacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
++			megaPacers[cacheKey] = sharedPacer
++		}
++		srv = megaCache[cacheKey]
++		if srv == nil {
++			srv = newMegaClient(ctx, *opt, ci)
++			if strings.TrimSpace(opt.SessionID) == "" {
++				fs.Debugf(f, "Using username and password to initialize the Mega API")
++				err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
++				if err != nil {
++					return classifyMegaLoginError("couldn't login", err)
++				}
++				m.Set(sessionIDConfigKey, srv.GetSessionID())
++				encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
++				m.Set(masterKeyConfigKey, encodedMasterKey)
++			} else {
++				fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
++				decodedMasterKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
++				if err != nil {
++					return fmt.Errorf("couldn't decode master key: %w", err)
++				}
++				err = srv.LoginWithKeys(strings.TrimSpace(opt.SessionID), decodedMasterKey)
++				if err != nil {
++					if opt.Pass == "" || !isMegaAuthError(err) {
++						return classifyMegaLoginError("login with previous auth keys failed", err)
++					}
++					fs.Debugf(f, "Stored Mega session is no longer valid, retrying with username and password: %v", err)
++					srv = newMegaClient(ctx, *opt, ci)
++					if err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
++						return classifyMegaLoginError("couldn't login", err)
++					}
++					m.Set(sessionIDConfigKey, srv.GetSessionID())
++					m.Set(masterKeyConfigKey, base64.StdEncoding.EncodeToString(srv.GetMasterKey()))
++				}
+@@ -287,0 +469,10 @@
++			// Cache the session so all Fs instances with the same authentication
++			// and transport settings share it. The session-key alias lets a
++			// persisted session reuse the client created by a password login.
++			megaCache[cacheKey] = srv
++		}
++		persistedKey := cacheKey
++		persistedKey.auth = megaSessionFingerprint(srv.GetSessionID(), srv.GetMasterKey())
++		if persistedKey != cacheKey {
++			megaCache[persistedKey] = srv
++			megaPacers[persistedKey] = sharedPacer
+@@ -289,4 +480,4 @@
+-		// Cache the session so all Fs instances of this user share
+-		// it - the move code relies on all objects being in the same
+-		// in-memory tree.
+-		megaCache[opt.User] = srv
++		return nil
++	}()
++	if cacheErr != nil {
++		return nil, cacheErr
+@@ -294,0 +486 @@
++	f.pacer = sharedPacer
+@@ -337 +529 @@
+-		return nil, err
++		return nil, f.classifyError(err)
+@@ -418 +610 @@
+-			return shouldRetry(ctx, err)
++			return f.shouldRetry(ctx, err)
+@@ -493 +685 @@
+-			return shouldRetry(ctx, err)
++			return f.shouldRetry(ctx, err)
+@@ -545 +737 @@
+-		return false, fmt.Errorf("list failed: %w", err)
++		return false, fmt.Errorf("list failed: %w", f.classifyError(err))
+@@ -672 +864 @@
+-		return shouldRetry(ctx, err)
++		return f.shouldRetry(ctx, err)
+@@ -695 +887 @@
+-			return fmt.Errorf("purgeCheck GetChildren failed: %w", err)
++			return fmt.Errorf("purgeCheck GetChildren failed: %w", f.classifyError(err))
+@@ -783 +975 @@
+-			return shouldRetry(ctx, err)
++			return f.shouldRetry(ctx, err)
+@@ -795 +987 @@
+-			return shouldRetry(ctx, err)
++			return f.shouldRetry(ctx, err)
+@@ -824,0 +1017,4 @@
++	if srcObj.fs.srv != f.srv {
++		fs.Debugf(src, "Can't move - different Mega session")
++		return nil, fs.ErrorCantMove
++	}
+@@ -855,0 +1052,4 @@
++	if srcFs.srv != f.srv {
++		fs.Debugf(srcFs, "Can't move directory - different Mega session")
++		return fs.ErrorCantDirMove
++	}
+@@ -908 +1108 @@
+-		return "", fmt.Errorf("PublicLink failed to create link: %w", err)
++		return "", fmt.Errorf("PublicLink failed to create link: %w", f.classifyError(err))
+@@ -946 +1146 @@
+-				return shouldRetry(ctx, err)
++				return f.shouldRetry(ctx, err)
+@@ -968 +1168 @@
+-		return shouldRetry(ctx, err)
++		return f.shouldRetry(ctx, err)
+@@ -1075 +1275 @@
+-		return shouldRetry(ctx, err)
++		return oo.o.fs.shouldRetry(ctx, err)
+@@ -1128 +1328 @@
+-		return shouldRetry(oo.ctx, err)
++		return oo.o.fs.shouldRetry(oo.ctx, err)
+@@ -1156 +1356 @@
+-		return shouldRetry(ctx, err)
++		return o.fs.shouldRetry(ctx, err)
+@@ -1194 +1394 @@
+-		return shouldRetry(ctx, err)
++		return o.fs.shouldRetry(ctx, err)
+@@ -1215 +1415 @@
+-			return shouldRetry(ctx, err)
++			return o.fs.shouldRetry(ctx, err)
+@@ -1228 +1428 @@
+-		return shouldRetry(ctx, err)
++		return o.fs.shouldRetry(ctx, err)

@@ -416,6 +416,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		oldMegaUser, oldMegaPass, oldMegaTwoFA := existing.Config["user"], existing.Config["pass"], existing.Config["2fa"]
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -490,6 +491,17 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
 			for _, key := range []string{"token", "refresh_token"} {
 				clearCredential(key)
+			}
+		}
+		if existing.Driver == string(provider.DriverMega) {
+			userChanged := !strings.EqualFold(strings.TrimSpace(existing.Config["user"]), strings.TrimSpace(oldMegaUser))
+			if userChanged || existing.Config["pass"] != oldMegaPass || existing.Config["2fa"] != oldMegaTwoFA {
+				sessionID := strings.TrimSpace(req.Config["session_id"])
+				masterKey := strings.TrimSpace(req.Config["master_key"])
+				if (sessionID == "" || sessionID == "********") && (masterKey == "" || masterKey == "********") {
+					clearCredential("session_id")
+					clearCredential("master_key")
+				}
 			}
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {

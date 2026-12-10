@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,8 +92,22 @@ func ValidateInternationalRcloneConfig(driver DriverType, cfg map[string]string)
 		if strings.TrimSpace(cfg["user"]) == "" {
 			return errors.New("mega: user is required")
 		}
-		if cfg["pass"] == "" {
-			return errors.New("mega: pass is required")
+		sessionID := strings.TrimSpace(cfg["session_id"])
+		masterKey := strings.TrimSpace(cfg["master_key"])
+		if (sessionID == "") != (masterKey == "") {
+			return errors.New("mega: session_id and master_key must be provided together")
+		}
+		if masterKey != "" {
+			decoded, err := base64.StdEncoding.DecodeString(masterKey)
+			if err != nil {
+				return fmt.Errorf("mega: master_key must be valid base64: %w", err)
+			}
+			if len(decoded) == 0 {
+				return errors.New("mega: master_key must not be empty")
+			}
+		}
+		if sessionID == "" && cfg["pass"] == "" {
+			return errors.New("mega: pass is required when session_id and master_key are not set")
 		}
 	case DriverPCloud:
 		if strings.TrimSpace(cfg["token"]) != "" {

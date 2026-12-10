@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -110,12 +111,15 @@ func TestBuildRcloneSectionValuesInternational(t *testing.T) {
 	})
 
 	t.Run("mega", func(t *testing.T) {
+		masterKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 		values, err := buildRcloneSectionValues(RemoteSpec{
 			Driver: DriverMega,
 			Config: map[string]string{
 				"user":        "user@example.com",
 				"pass":        "mega-password",
 				"2fa":         "123456",
+				"session_id":  "  session-id  ",
+				"master_key":  "  " + masterKey + "  ",
 				"hard_delete": "true",
 				"use_https":   "true",
 			},
@@ -124,7 +128,8 @@ func TestBuildRcloneSectionValuesInternational(t *testing.T) {
 			t.Fatal(err)
 		}
 		if values["type"] != "mega" || values["user"] != "user@example.com" ||
-			values["2fa"] != "123456" || values["hard_delete"] != "true" || values["use_https"] != "true" {
+			values["2fa"] != "123456" || values["session_id"] != "session-id" ||
+			values["master_key"] != masterKey || values["hard_delete"] != "true" || values["use_https"] != "true" {
 			t.Fatalf("unexpected mega values: %+v", values)
 		}
 		revealed, err := obscure.Reveal(values["pass"])
@@ -202,12 +207,14 @@ func TestBuildRcloneSectionValuesInternational(t *testing.T) {
 
 func TestValidateInternationalRcloneConfig(t *testing.T) {
 	token := `{"access_token":"token"}`
+	masterKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 	valid := []struct {
 		driver DriverType
 		cfg    map[string]string
 	}{
 		{DriverDropbox, map[string]string{"token": token}},
 		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "session_id": "sid", "master_key": masterKey}},
 		{DriverPCloud, map[string]string{"token": token, "hostname": "eu"}},
 		{DriverPCloud, map[string]string{"username": "user@example.com", "password": "pass", "hostname": "us"}},
 		{DriverICloudDrive, map[string]string{
@@ -227,6 +234,10 @@ func TestValidateInternationalRcloneConfig(t *testing.T) {
 		{DriverDropbox, map[string]string{}},
 		{DriverDropbox, map[string]string{"token": `{"refresh_token":""}`}},
 		{DriverMega, map[string]string{"user": "user@example.com"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "session_id": "sid"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "master_key": masterKey}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "session_id": "sid", "master_key": "not-base64!"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "session_id": "sid", "master_key": base64.StdEncoding.EncodeToString(nil)}},
 		{DriverPCloud, map[string]string{"token": token, "hostname": "invalid.example.com"}},
 		{DriverPCloud, map[string]string{"token": token, "username": "cleanup-only"}},
 		{DriverICloudDrive, map[string]string{"apple_id": "user@example.com", "password": "pass"}},

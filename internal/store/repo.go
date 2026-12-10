@@ -292,6 +292,7 @@ func MaskRemoteSecrets(r Remote) Remote {
 		"access_token": true, "web_password": true, "direct_link_key": true,
 		"secret_access_key": true, "session_token": true, "session": true,
 		"session_key": true, "session_secret": true,
+		"session_id": true, "master_key": true,
 		"authorization": true,
 		"key_pem":       true, "key_file_pass": true,
 		"2fa": true,
