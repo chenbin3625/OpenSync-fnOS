@@ -381,6 +381,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			inlineRetry := retryAfter <= provider.MaxInlineRetryAfter
 			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
 			if c.backoff.Max > 0 && delay > c.backoff.Max {
 				delay = c.backoff.Max
@@ -391,7 +392,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 					delay = pacerDelay
 				}
 			}
-			if attempt < maxAttempts-1 {
+			if attempt < maxAttempts-1 && inlineRetry {
 				if err := SleepBackoff(ctx, delay); err != nil {
 					return nil, err
 				}
@@ -441,6 +442,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 				if rlErr, ok := apiErr.(*provider.RateLimitError); ok && retryAfter > rlErr.RetryAfter {
 					rlErr.RetryAfter = retryAfter
 				}
+				inlineRetry := retryAfter <= provider.MaxInlineRetryAfter
 				delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
 				if c.backoff.Max > 0 && delay > c.backoff.Max {
 					delay = c.backoff.Max
@@ -451,7 +453,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 						delay = pacerDelay
 					}
 				}
-				if attempt < maxAttempts-1 {
+				if attempt < maxAttempts-1 && inlineRetry {
 					if err := SleepBackoff(ctx, delay); err != nil {
 						return nil, err
 					}
