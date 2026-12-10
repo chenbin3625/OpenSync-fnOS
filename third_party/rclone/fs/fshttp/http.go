@@ -210,6 +210,14 @@ func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err 
 	return cert, nil
 }
 
+// WithTransportWrapper applies a wrapper to the wire transport of clients
+// created from ctx, including clients used for OAuth and backend retries.
+func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
+	ctx, ci := fs.AddConfig(ctx)
+	ci.HTTPTransportWrapper = wrap
+	return ctx
+}
+
 // NewTransportCustom returns an http.RoundTripper with the correct timeouts.
 // The customize function is called if set to give the caller an opportunity to
 // customize any defaults in the Transport.
@@ -297,11 +305,18 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 	}
 
 	// Wrap that http.Transport in our own transport
-	return newTransport(ci, t)
+	transport := newTransport(ci, t)
+	if wrap := ci.HTTPTransportWrapper; wrap != nil {
+		transport.wire = wrap(t)
+	}
+	return transport
 }
 
 // NewTransport returns an http.RoundTripper with the correct timeouts
 func NewTransport(ctx context.Context) *Transport {
+	if fs.GetConfig(ctx).HTTPTransportWrapper != nil {
+		return NewTransportCustom(ctx, nil)
+	}
 	(*noTransport).Do(func() {
 		transport = NewTransportCustom(ctx, nil)
 	})
@@ -343,6 +358,7 @@ func NewClientWithUnixSocket(ctx context.Context, path string) *http.Client {
 // * Updates metrics
 type Transport struct {
 	*http.Transport
+	wire          http.RoundTripper
 	ci            *fs.ConfigInfo
 	dump          fs.DumpFlags
 	filterRequest func(req *http.Request)
@@ -358,6 +374,7 @@ type Transport struct {
 func newTransport(ci *fs.ConfigInfo, transport *http.Transport) *Transport {
 	return &Transport{
 		Transport: transport,
+		wire:      transport,
 		ci:        ci,
 		dump:      ci.Dump,
 		userAgent: ci.UserAgent,
@@ -730,7 +747,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	// Do round trip unless a fault is being injected
 	resp, err = injectFault(traceReq)
 	if resp == nil && err == nil {
-		resp, err = t.Transport.RoundTrip(traceReq)
+		resp, err = t.wire.RoundTrip(traceReq)
 	}
 	// Dump response, and the request too if we deferred it for --dump errors
 	if wantDump && (!onError || isRetryableResponse(resp, err)) {

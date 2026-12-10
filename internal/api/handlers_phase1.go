@@ -415,6 +415,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		oldClientID := existing.Config["client_id"]
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
 		credentialsChanged := false
 		if req.Config != nil {
@@ -448,6 +449,17 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			if _, ok := existing.Config[key]; ok {
 				delete(existing.Config, key)
 				credentialsChanged = true
+			}
+		}
+		if existing.Driver == string(provider.DriverDropbox) && req.Config != nil {
+			newClientID := strings.TrimSpace(existing.Config["client_id"])
+			if newClientID == "" {
+				clearCredential("client_id")
+				clearCredential("client_secret")
+			} else if newClientID != strings.TrimSpace(oldClientID) {
+				if raw, ok := req.Config["client_secret"]; !ok || raw == "********" || strings.TrimSpace(raw) == "" {
+					clearCredential("client_secret")
+				}
 			}
 		}
 		if existing.Driver == string(provider.DriverWopan) || existing.Driver == string(provider.DriverBaiduPan) {

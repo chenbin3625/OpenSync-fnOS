@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +26,7 @@ import (
 	_ "github.com/rclone/rclone/backend/webdav"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 )
@@ -189,6 +192,13 @@ func (b *RcloneBackend) Capabilities() Capabilities {
 }
 
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
+	if b.httpPaced && b.driver == DriverDropbox {
+		return withRcloneHTTPPacer(
+			buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify),
+			b.driver,
+			b.pacer,
+		)
+	}
 	if b.httpPaced {
 		return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
 	}
@@ -199,6 +209,82 @@ func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
 		}
 	}
 	return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify, qps)
+}
+
+type pacedRcloneTransport struct {
+	base   http.RoundTripper
+	driver DriverType
+	pacer  *AdaptivePacer
+}
+
+func withRcloneHTTPPacer(ctx context.Context, driver DriverType, pacer *AdaptivePacer) context.Context {
+	if pacer == nil {
+		return ctx
+	}
+	return fshttp.WithTransportWrapper(ctx, func(base http.RoundTripper) http.RoundTripper {
+		return pacedRcloneTransport{base: base, driver: driver, pacer: pacer}
+	})
+}
+
+func (t pacedRcloneTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.pacer.Wait(req.Context()); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+
+	retryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+	limited := resp.StatusCode == http.StatusTooManyRequests ||
+		(resp.StatusCode == http.StatusServiceUnavailable && retryAfter > 0)
+	if t.driver == DriverDropbox && resp.StatusCode == http.StatusTooManyRequests {
+		if body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<10)); readErr == nil {
+			if hinted := dropboxRetryAfter(body); hinted > retryAfter {
+				retryAfter = hinted
+			}
+		}
+	}
+	if !limited && t.driver == DriverDropbox && resp.StatusCode == http.StatusConflict {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		if readErr == nil {
+			msg := strings.ToLower(string(body))
+			limited = strings.Contains(msg, "too_many_write_operations") ||
+				strings.Contains(msg, "too_many_requests")
+			t.restoreBody(resp, body)
+		}
+	}
+	if limited {
+		_ = resp.Body.Close()
+		message := fmt.Sprintf("%s HTTP %d", t.driver, resp.StatusCode)
+		return nil, t.pacer.RecordRateLimit(&RateLimitError{RetryAfter: retryAfter, Message: message})
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		t.pacer.OnSuccess()
+	}
+	return resp, nil
+}
+
+func dropboxRetryAfter(body []byte) time.Duration {
+	var payload struct {
+		Error struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.Error.RetryAfter <= 0 {
+		return 0
+	}
+	return time.Duration(payload.Error.RetryAfter) * time.Second
+}
+
+func (t pacedRcloneTransport) restoreBody(resp *http.Response, body []byte) {
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
 }
 
 // buildRcloneContext returns a derived context carrying an isolated *fs.ConfigInfo configured
@@ -850,6 +936,13 @@ func ClassifyError(err error) error {
 
 	if strings.Contains(msg, "401") && (strings.Contains(msg, "unauthorized") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "status")) ||
 		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalid_access_token") ||
+		strings.Contains(msg, "expired_access_token") ||
+		strings.Contains(msg, "invalid_select_user") ||
+		strings.Contains(msg, "invalid_select_admin") ||
+		strings.Contains(msg, "user_suspended") ||
+		strings.Contains(msg, "missing_scope") ||
+		strings.Contains(msg, "route_access_denied") ||
 		strings.Contains(msg, "invalidauthenticationtoken") ||
 		strings.Contains(msg, "token has been expired or revoked") ||
 		strings.Contains(msg, "token expired") ||
@@ -860,11 +953,18 @@ func ClassifyError(err error) error {
 
 	if strings.Contains(msg, "429") ||
 		strings.Contains(msg, "too many requests") ||
+		strings.Contains(msg, "too_many_requests") ||
+		strings.Contains(msg, "too_many_write_operations") ||
+		strings.Contains(msg, "rate_limit") ||
 		strings.Contains(msg, "ratelimitexceeded") ||
 		strings.Contains(msg, "userratelimitexceeded") ||
 		strings.Contains(msg, "activitylimitreached") ||
 		strings.Contains(msg, "throttl") {
 		return &RateLimitError{Message: err.Error()}
+	}
+
+	if strings.Contains(msg, "not supported in shared") {
+		return fmt.Errorf("%w: %v", ErrUnsupported, err)
 	}
 
 	if (strings.Contains(msg, "410") && strings.Contains(msg, "gone")) ||

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"sync"
@@ -17,6 +18,40 @@ const (
 	unlimitedFallbackQPS     = 2.0
 	unlimitedRecoverCeiling  = 8.0
 )
+
+// MaxInlineRetryAfter bounds how long a request waits inside the shared pacer
+// before surfacing ErrRateLimited so the sync run can defer to a later pass.
+const MaxInlineRetryAfter = 5 * time.Second
+
+// RateLimitRetryAfter extracts the Retry-After hint from a classified error.
+func RateLimitRetryAfter(err error) time.Duration {
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return limited.RetryAfter
+	}
+	return 0
+}
+
+type rateLimitFeedback struct {
+	error
+	pacer *AdaptivePacer
+}
+
+func (e *rateLimitFeedback) Unwrap() error { return e.error }
+
+// RecordRateLimit applies one rate-limit event to this pacer. The returned
+// error is marked so upper layers can propagate it without counting again.
+func (p *AdaptivePacer) RecordRateLimit(err error) error {
+	if p == nil || !errors.Is(err, ErrRateLimited) {
+		return err
+	}
+	var feedback *rateLimitFeedback
+	if errors.As(err, &feedback) && feedback.pacer == p {
+		return err
+	}
+	p.OnRateLimit(RateLimitRetryAfter(err))
+	return &rateLimitFeedback{error: err, pacer: p}
+}
 
 // PacerProvider is optionally implemented by Backend instances that are backed
 // by a shared account-level AdaptivePacer.
@@ -246,6 +281,9 @@ func (p *AdaptivePacer) Wait(ctx context.Context) error {
 		if p.cooldownUntil.After(now) {
 			sleepDur := p.cooldownUntil.Sub(now)
 			p.mu.Unlock()
+			if sleepDur > MaxInlineRetryAfter {
+				return &RateLimitError{RetryAfter: sleepDur, Message: "shared pacer cooldown"}
+			}
 			if err := sleepPacer(ctx, sleepDur); err != nil {
 				return err
 			}

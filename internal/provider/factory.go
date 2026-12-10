@@ -576,7 +576,16 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	effectiveQPS := resolveEffectiveQPS(spec)
-	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
+	var rcloneCtx context.Context
+	if spec.Driver == DriverDropbox {
+		rcloneCtx = withRcloneHTTPPacer(
+			buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify),
+			spec.Driver,
+			pacer,
+		)
+	} else {
+		rcloneCtx = buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
+	}
 	var rfs fs.Fs
 	open := func() error {
 		var openErr error
@@ -609,10 +618,14 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
-		spec.RateLimitQPS,
+		effectiveQPS,
 		deltaClient,
 		cleanup,
 	)
+	if spec.Driver == DriverDropbox {
+		rb.httpPaced = true
+		rb.caps = applyDropboxSharedModeCapabilities(rb.caps, spec.Config, remoteRoot)
+	}
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()

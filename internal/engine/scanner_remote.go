@@ -98,15 +98,7 @@ func scanRemoteRetry(ctx context.Context, backend provider.Backend, fn func() er
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if pacer != nil && errors.Is(err, provider.ErrRateLimited) {
-			var rlErr *provider.RateLimitError
-			var ra time.Duration
-			if errors.As(err, &rlErr) {
-				ra = rlErr.RetryAfter
-			}
-			pacer.OnRateLimit(ra)
-		}
+		lastErr = pacer.RecordRateLimit(err)
 		if !isScanRetryableError(err) {
 			return err
 		}

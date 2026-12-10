@@ -39,6 +39,19 @@ func validateDropboxChunkSize(raw string) error {
 	return nil
 }
 
+// applyDropboxSharedModeCapabilities reflects rclone's read-only shared modes.
+// shared_files is always read-only; shared_folders is only writable after a
+// named shared folder has been mounted, so an empty root stays read-only.
+func applyDropboxSharedModeCapabilities(caps Capabilities, cfg map[string]string, remoteRoot string) Capabilities {
+	sharedFiles := parseBoolFlag(cfg["shared_files"])
+	sharedFoldersWithoutRoot := parseBoolFlag(cfg["shared_folders"]) && normalizeRemotePath(remoteRoot) == ""
+	if sharedFiles || sharedFoldersWithoutRoot {
+		caps.SupportsServerMove = false
+		caps.SupportsSetModTime = false
+	}
+	return caps
+}
+
 // NormalizePCloudHostname maps user-facing region aliases to pCloud API hosts.
 func NormalizePCloudHostname(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {

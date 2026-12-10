@@ -1160,22 +1160,16 @@ func (s *execState) execWithRetry(fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if errors.Is(err, provider.ErrRateLimited) && s.pacer != nil {
-			var rlErr *provider.RateLimitError
-			var ra time.Duration
-			if errors.As(err, &rlErr) {
-				ra = rlErr.RetryAfter
-			}
-			s.pacer.OnRateLimit(ra)
+		lastErr = s.pacer.RecordRateLimit(err)
+		if errors.Is(lastErr, provider.ErrRateLimited) {
 			// Providers with a shared pacer already performed inner HTTP retries;
 			// cap executor-level retries on 429 to avoid multiplicative retry storms.
-			if maxAttempts > 2 {
+			if s.pacer != nil && maxAttempts > 2 {
 				maxAttempts = 2
 			}
 		}
-		if isNonRetryableError(err) || s.aborted() {
-			return err
+		if isNonRetryableError(lastErr) || s.aborted() {
+			return lastErr
 		}
 	}
 	return lastErr

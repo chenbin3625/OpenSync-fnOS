@@ -1,17 +1,17 @@
 --- a/fs/fshttp/http.go
 +++ b/fs/fshttp/http.go
-@@ -26,7 +26,6 @@
- 	"github.com/rclone/rclone/fs/accounting"
- 	"github.com/rclone/rclone/fs/config/obscure"
- 	"github.com/rclone/rclone/lib/rest"
+@@ -29 +28,0 @@
 -	"github.com/rclone/rclone/lib/structs"
- 	"github.com/youmark/pkcs8"
- 	"golang.org/x/net/publicsuffix"
- 	"moul.io/http2curl/v2"
-@@ -216,11 +215,12 @@
- // customize any defaults in the Transport.
- func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *Transport {
- 	ci := fs.GetConfig(ctx)
+@@ -213,0 +213,8 @@
++// WithTransportWrapper applies a wrapper to the wire transport of clients
++// created from ctx, including clients used for OAuth and backend retries.
++func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
++	ctx, ci := fs.AddConfig(ctx)
++	ci.HTTPTransportWrapper = wrap
++	return ctx
++}
++
+@@ -219,5 +226,6 @@
 -	// Start with a sensible set of defaults then override.
 -	// This also means we get new stuff when it gets added to go
 -	t := new(http.Transport)
@@ -23,47 +23,50 @@
 +	case strings.EqualFold(ci.HTTPProxy, "direct"):
 +		t.Proxy = nil
 +	case ci.HTTPProxy != "":
- 		proxyURL, err := url.Parse(ci.HTTPProxy)
- 		if err != nil {
- 			t.Proxy = func(*http.Request) (*url.URL, error) {
-@@ -229,7 +229,7 @@
- 		} else {
- 			t.Proxy = http.ProxyURL(proxyURL)
- 		}
+@@ -232 +240 @@
 -	} else {
 +	default:
- 		t.Proxy = http.ProxyFromEnvironment
- 	}
- 	t.MaxIdleConnsPerHost = 2 * (ci.Checkers + ci.Transfers + 1)
+@@ -300 +308,5 @@
+-	return newTransport(ci, t)
++	transport := newTransport(ci, t)
++	if wrap := ci.HTTPTransportWrapper; wrap != nil {
++		transport.wire = wrap(t)
++	}
++	return transport
+@@ -304,0 +317,3 @@
++	if fs.GetConfig(ctx).HTTPTransportWrapper != nil {
++		return NewTransportCustom(ctx, nil)
++	}
+@@ -345,0 +361 @@
++	wire          http.RoundTripper
+@@ -360,0 +377 @@
++		wire:      transport,
+@@ -733 +750 @@
+-		resp, err = t.Transport.RoundTrip(traceReq)
++		resp, err = t.wire.RoundTrip(traceReq)
 --- a/backend/drive/drive.go
 +++ b/backend/drive/drive.go
-@@ -1320,7 +1320,7 @@
- 		}
- 	} else if opt.EnvAuth {
- 		scopes := driveScopes(opt.Scope)
+@@ -1323 +1323 @@
 -		oAuthClient, err = google.DefaultClient(ctx, scopes...)
 +		oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, getClient(ctx, opt)), scopes...)
- 		if err != nil {
- 			return nil, fmt.Errorf("failed to create client from environment: %w", err)
- 		}
 --- a/backend/onedrive/onedrive.go
 +++ b/backend/onedrive/onedrive.go
-@@ -887,0 +888 @@ type Object struct {
+@@ -887,0 +888 @@
 +	etag          string    // Version tag of the object
-@@ -2521,0 +2523,4 @@ func (o *Object) setMetaData(info *api.Item) (err error) {
+@@ -2521,0 +2523,4 @@
 +	o.etag = info.ETag
 +	if o.etag == "" {
 +		o.etag = info.CTag
 +	}
-@@ -3152,0 +3158,5 @@ func (o *Object) ID() string {
+@@ -3150,0 +3156,5 @@
++}
++
 +// ETag returns the Graph version tag for the observed object.
 +func (o *Object) ETag() string {
 +	return o.etag
-+}
-+
 --- a/backend/webdav/webdav.go
 +++ b/backend/webdav/webdav.go
-@@ -1796,12 +1796,2 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
+@@ -1796,12 +1796,2 @@
 -	if err != nil {
 -		// Give the WebDAV server a chance to get its internal state in order after the
 -		// error.  The error may have been local in which case we closed the connection.
@@ -78,3 +81,10 @@
 -	return nil
 +	// The destination can still hold an existing revision after a failed PUT.
 +	return err
+--- a/fs/config.go
++++ b/fs/config.go
+@@ -7,0 +8 @@
++	"net/http"
+@@ -704,0 +706,2 @@
++
++	HTTPTransportWrapper func(http.RoundTripper) http.RoundTripper `config:"-" json:"-"`

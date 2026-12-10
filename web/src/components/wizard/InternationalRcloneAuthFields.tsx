@@ -138,23 +138,28 @@ function extractTokenJSON(raw: string): string | null {
 
 function parseDropboxChunkSizeBytes(raw: string): number | null {
   const trimmed = raw.trim();
-  const match = /^(\d+(?:\.\d+)?)([KMGTP]i?)?$/i.exec(trimmed);
+  const match = /^(\d+(?:\.\d+)?)([KMGTPE](?:iB?)?|B)?$/i.exec(trimmed);
   if (!match) return null;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value <= 0) return null;
   const suffix = (match[2] ?? '').toLowerCase();
+  const unit = suffix.replace(/ib$/, '').replace(/i$/, '');
   const multiplier =
-    suffix === ''
-      ? 1024
-      : suffix === 'k' || suffix === 'ki'
+    unit === 'b'
+      ? 1
+      : unit === ''
         ? 1024
-        : suffix === 'm' || suffix === 'mi'
-          ? 1024 ** 2
-          : suffix === 'g' || suffix === 'gi'
-            ? 1024 ** 3
-            : suffix === 't' || suffix === 'ti'
-              ? 1024 ** 4
-              : 1024 ** 5;
+        : unit === 'k'
+          ? 1024
+          : unit === 'm'
+            ? 1024 ** 2
+            : unit === 'g'
+              ? 1024 ** 3
+              : unit === 't'
+                ? 1024 ** 4
+                : unit === 'p'
+                  ? 1024 ** 5
+                  : 1024 ** 6;
   return value * multiplier;
 }
 
@@ -190,10 +195,20 @@ export function buildInternationalRcloneConfig(
       shared_folders: state.dropboxSharedFolders ? 'true' : 'false',
     };
     if (state.dropboxToken.trim()) config.token = token;
-    if (state.dropboxClientId.trim()) config.client_id = state.dropboxClientId.trim();
-    if (state.dropboxClientSecret.trim()) config.client_secret = state.dropboxClientSecret.trim();
-    if (!state.dropboxClientId.trim() && existingConfig.client_id) config.client_id = '';
-    if (!state.dropboxClientId.trim() && existingConfig.client_secret) config.client_secret = '';
+    const clientId = state.dropboxClientId.trim();
+    const clientSecret = state.dropboxClientSecret.trim();
+    const existingClientId = (existingConfig.client_id || '').trim();
+    if (clientId) {
+      config.client_id = clientId;
+      if (clientSecret && clientSecret !== '********') config.client_secret = clientSecret;
+      if (clientId !== existingClientId && !clientSecret) config.client_secret = '';
+    } else {
+      if (clientSecret) {
+        return { error: '填写 BYOC App Secret 前请先填写 App Key' };
+      }
+      if (existingClientId) config.client_id = '';
+      if (existingConfig.client_secret) config.client_secret = '';
+    }
     return { config };
   }
 
