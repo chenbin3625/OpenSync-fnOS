@@ -1738,6 +1738,9 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		}
 
 	case DriverDropbox:
+		if err := validateDropboxChunkSize(spec.Config["chunk_size"]); err != nil {
+			return nil, err
+		}
 		vals["type"] = "dropbox"
 		vals["token"] = strings.TrimSpace(spec.Config["token"])
 		for _, key := range []string{"client_id", "client_secret", "chunk_size"} {
@@ -1748,7 +1751,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			}
 		}
 		if strings.TrimSpace(vals["chunk_size"]) == "" {
-			vals["chunk_size"] = "48Mi"
+			vals["chunk_size"] = fs.SizeSuffix(dropboxDefaultChunkSize).String()
 		}
 		for _, key := range []string{"shared_files", "shared_folders", "skip_shared_folders", "skip_unowned_folders"} {
 			if value := strings.TrimSpace(spec.Config[key]); value != "" {
