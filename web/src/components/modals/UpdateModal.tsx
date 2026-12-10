@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import {
   Banner,
   Button,
@@ -296,19 +298,29 @@ export default function UpdateModal({
               }}
               style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
             >
-              <pre
-                style={{
-                  margin: 0,
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                  fontFamily: 'inherit',
-                  fontSize: 'var(--fn-font-xs)',
-                  lineHeight: 1.6,
-                  color: 'var(--semi-color-text-1)',
-                }}
-              >
-                {updateInfo.release_notes}
-              </pre>
+              <div className="cs-update-release-notes">
+                <Markdown
+                  remarkPlugins={[remarkGfm]}
+                  skipHtml
+                  components={{
+                    a: ({ node: _node, href, ...props }) => (
+                      <a
+                        {...props}
+                        href={href || undefined}
+                        target={href && !href.startsWith('#') ? '_blank' : undefined}
+                        rel="noopener noreferrer"
+                      />
+                    ),
+                    table: ({ node: _node, ...props }) => (
+                      <div className="cs-update-release-notes-table">
+                        <table {...props} />
+                      </div>
+                    ),
+                  }}
+                >
+                  {updateInfo.release_notes}
+                </Markdown>
+              </div>
             </Card>
           </div>
         )}

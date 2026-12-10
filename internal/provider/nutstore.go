@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rclone/rclone/backend/overview"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fshttp"
@@ -42,7 +43,9 @@ var (
 
 func init() {
 	fs.Register(&fs.RegInfo{
-		Name: nutstoreRcloneName, Description: "Nutstore WebDAV",
+		Name:        nutstoreRcloneName,
+		Description: "Nutstore WebDAV",
+		Overview:    &overview.BackendConfig{},
 		NewFs: func(ctx context.Context, name, root string, _ configmap.Mapper) (fs.Fs, error) {
 			backend := globalStorageRouter.openersFor(name).nutstore
 			if backend == nil {

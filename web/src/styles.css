@@ -1008,6 +1008,92 @@ h4.semi-typography.cs-kpi-value {
   background-color: var(--semi-color-bg-1);
 }
 
+.cs-update-release-notes {
+  color: var(--semi-color-text-1);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.cs-update-release-notes :where(h1, h2, h3, h4, h5, h6, p, ul, ol, blockquote, pre) {
+  margin: 8px 0;
+}
+
+.cs-update-release-notes > :first-child {
+  margin-top: 0;
+}
+
+.cs-update-release-notes > :last-child {
+  margin-bottom: 0;
+}
+
+.cs-update-release-notes :where(h1, h2, h3, h4, h5, h6) {
+  color: var(--semi-color-text-0);
+  font-size: var(--fn-font-md);
+  line-height: 1.4;
+}
+
+.cs-update-release-notes :where(h1, h2) {
+  font-size: var(--fn-font-lg);
+}
+
+.cs-update-release-notes :where(ul, ol) {
+  padding-inline-start: 20px;
+}
+
+.cs-update-release-notes blockquote {
+  padding-inline-start: 10px;
+  border-inline-start: 3px solid var(--semi-color-border);
+  color: var(--semi-color-text-2);
+}
+
+.cs-update-release-notes a[href] {
+  color: var(--semi-color-link);
+}
+
+.cs-update-release-notes img {
+  max-width: 100%;
+  height: auto;
+}
+
+.cs-update-release-notes pre {
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: var(--fn-radius-sm);
+  background-color: var(--semi-color-fill-1);
+}
+
+.cs-update-release-notes code {
+  font-family: var(--fn-font-mono);
+  font-size: var(--fn-font-xs);
+}
+
+.cs-update-release-notes :not(pre) > code {
+  padding: 1px 4px;
+  border-radius: var(--fn-radius-sm);
+  background-color: var(--semi-color-fill-1);
+}
+
+.cs-update-release-notes-table {
+  margin: 8px 0;
+  overflow-x: auto;
+}
+
+.cs-update-release-notes-table table {
+  border-collapse: collapse;
+}
+
+.cs-update-release-notes-table :where(th, td) {
+  padding: 5px 8px;
+  border: 1px solid var(--semi-color-border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.cs-update-release-notes-table th {
+  background-color: var(--semi-color-fill-1);
+  font-weight: 600;
+}
+
 @media (max-width: 767px) {
   .cs-global-history-drawer .semi-sidesheet-header {
     padding: 8px 14px;
