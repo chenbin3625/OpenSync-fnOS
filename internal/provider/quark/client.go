@@ -77,6 +77,11 @@ var (
 // directory TTL + singleflight caching, download URL caching, and path LRU cache.
 func NewClient(cfg Config) (*Client, error) {
 	profile := ProfileFor(cfg.Provider)
+	if profile.Name == ProviderUC {
+		if err := ValidateUCConfig(cfg.Cookie, cfg.RootFolderID, cfg.BaseURL); err != nil {
+			return nil, err
+		}
+	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {
@@ -231,6 +236,11 @@ func (c *Client) Close() error {
 func (c *Client) TestConnection(ctx context.Context) error {
 	if _, err := c.VerifyAccount(ctx); err != nil {
 		return err
+	}
+	if c.profile.Name == ProviderUC {
+		// VerifyAccount already lists the configured root; UC has no path lookup
+		// API that verifyRootFolder could use for a non-root FID.
+		return nil
 	}
 	if err := c.verifyRootFolder(ctx); err != nil {
 		return err
@@ -611,6 +621,13 @@ func (c *Client) VerifyAccount(ctx context.Context) (*AccountInfo, error) {
 			if prof.Avatar != "" {
 				info.Avatar = prof.Avatar
 			}
+		}
+	}
+	// UC has no path lookup API, so listing the configured root is the only way
+	// to prove the FID is accessible before saving or running tasks.
+	if c.profile.Name == ProviderUC {
+		if _, err := c.ListDir(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
+			return nil, fmt.Errorf("verify UC root folder %q: %w", c.rootFID, err)
 		}
 	}
 	return info, nil

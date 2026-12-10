@@ -767,7 +767,7 @@ func (f *Factory) openDirectQuark(
 	}
 
 	providerName := strings.TrimSpace(spec.Config["provider"])
-	if providerName == "" {
+	if providerName == "" || spec.Driver == DriverUC {
 		providerName = string(spec.Driver)
 	}
 

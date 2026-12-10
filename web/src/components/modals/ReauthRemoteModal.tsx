@@ -404,6 +404,7 @@ export default function ReauthRemoteModal({
               state={authState}
               existingConfig={remote?.config}
               proxyUrl={effectiveProxyUrl}
+              rateLimitQps={rateLimitQps}
               onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
             />
 
