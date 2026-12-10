@@ -33,6 +33,9 @@ func newTestClient(t *testing.T, handler http.HandlerFunc, options provider.CtFi
 	t.Cleanup(server.Close)
 	options.Session, options.APIBaseURL = testSession, server.URL+"/v1"
 	options.HTTPClient = server.Client()
+	if options.RateLimitQPS <= 0 {
+		options.RateLimitQPS = 1000
+	}
 	c, err := NewClient(options)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +146,7 @@ func TestControlErrorsAndSessionRedirect(t *testing.T) {
 		want       error
 	}{
 		{"expired", `{"code":401,"message":"` + testSession + `"}`, 200, provider.ErrAuthExpired},
+		{"expired forbidden", `{"code":403,"message":"Session invalid"}`, 200, provider.ErrAuthExpired},
 		{"rate limit", `{"code":429}`, 200, provider.ErrRateLimited},
 		{"redirect", "", 307, nil},
 	} {
@@ -170,5 +174,26 @@ func TestControlErrorsAndSessionRedirect(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDefaultPacerAndCapabilities(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":200}`)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(provider.CtFileOptions{
+		Session: testSession, APIBaseURL: server.URL + "/v1", HTTPClient: server.Client(), RateLimitQPS: 1.25,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if client.Pacer() == nil || client.Pacer().BaseQPS() != 1.25 {
+		t.Fatalf("default client pacer QPS = %v", client.Pacer())
+	}
+	if got := client.Capabilities().DefaultQPS; got != 1.25 {
+		t.Fatalf("capability QPS = %v, want 1.25", got)
 	}
 }

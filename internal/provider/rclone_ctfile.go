@@ -17,25 +17,39 @@ type CtFileOptions struct {
 	CloudType    string
 	RootFolderID string
 	APIBaseURL   string
+	RateLimitQPS float64
 	HTTPClient   *http.Client
 	Pacer        *AdaptivePacer
 }
 
+type CtFileOpener func(context.Context, CtFileOptions) (Backend, error)
+
 var ctFileRegistration struct {
 	sync.RWMutex
-	open func(context.Context, CtFileOptions) (Backend, error)
+	open CtFileOpener
 }
 
-func RegisterCtFileOpener(open func(context.Context, CtFileOptions) (Backend, error)) {
+func RegisterCtFileOpener(open CtFileOpener) {
 	ctFileRegistration.Lock()
 	defer ctFileRegistration.Unlock()
 	ctFileRegistration.open = open
 }
 
-func openCtFile(ctx context.Context, config map[string]string, proxy string, insecure bool, pacer *AdaptivePacer) (Backend, error) {
+func getCtFileOpener() CtFileOpener {
 	ctFileRegistration.RLock()
-	open := ctFileRegistration.open
-	ctFileRegistration.RUnlock()
+	defer ctFileRegistration.RUnlock()
+	return ctFileRegistration.open
+}
+
+func openCtFile(ctx context.Context, config map[string]string, proxy string, insecure bool, pacer *AdaptivePacer) (Backend, error) {
+	open := getCtFileOpener()
+	if open == nil {
+		return nil, errors.New("ctfile backend opener is not registered")
+	}
+	return openCtFileWithOpener(ctx, config, proxy, insecure, pacer, open)
+}
+
+func openCtFileWithOpener(ctx context.Context, config map[string]string, proxy string, insecure bool, pacer *AdaptivePacer, open CtFileOpener) (Backend, error) {
 	if open == nil {
 		return nil, errors.New("ctfile backend opener is not registered")
 	}
@@ -43,12 +57,17 @@ func openCtFile(ctx context.Context, config map[string]string, proxy string, ins
 	if err != nil {
 		return nil, err
 	}
+	qps := 0.0
+	if pacer != nil {
+		qps = pacer.BaseQPS()
+	}
 	backend, err := open(ctx, CtFileOptions{
 		Session:      config["session"],
 		CloudType:    config["cloud_type"],
 		RootFolderID: config["root_folder_id"],
 		APIBaseURL:   config["base_url"],
 		HTTPClient:   httpClient,
+		RateLimitQPS: qps,
 		Pacer:        pacer,
 	})
 	if err != nil {
@@ -83,7 +102,11 @@ func init() {
 			if baseQPS <= 0 {
 				baseQPS = DefaultCapabilities(DriverCtFile).DefaultQPS
 			}
-			backend, err := openCtFile(ctx, values, proxy, parseBoolFlag(insecure), NewAdaptivePacer(baseQPS, 6))
+			open := globalStorageRouter.openersFor(name).ctfile
+			if open == nil {
+				open = getCtFileOpener()
+			}
+			backend, err := openCtFileWithOpener(ctx, values, proxy, parseBoolFlag(insecure), NewAdaptivePacer(baseQPS, 6), open)
 			if err != nil {
 				return nil, err
 			}

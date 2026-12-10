@@ -96,6 +96,9 @@ func (b *RcloneBackend) SetPacer(pacer *AdaptivePacer) {
 		return
 	}
 	b.pacer = pacer
+	if pacer != nil {
+		b.caps.DefaultQPS = pacer.BaseQPS()
+	}
 }
 
 // Pacer returns the AdaptivePacer governing this backend, if any.

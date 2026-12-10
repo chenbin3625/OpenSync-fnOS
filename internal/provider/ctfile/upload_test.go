@@ -42,7 +42,7 @@ func TestUploadAndMutate(t *testing.T) {
 	var mu sync.Mutex
 	objects := map[string]mockEntry{"f1": {"报告.txt", "d0", "old"}}
 	nextID, postedFiles := 2, 0
-	rejectNextPublication, loseNextRenameResponse := false, false
+	rejectNextPublication, loseNextRenameResponse, loseNextUploadResponse := false, false, false
 	newObject := func(prefix string, entry mockEntry) string {
 		id := prefix + strconv.Itoa(nextID)
 		nextID++
@@ -87,6 +87,11 @@ func TestUploadAndMutate(t *testing.T) {
 				return
 			}
 			newObject("f", mockEntry{name, r.URL.Query().Get("parent"), string(data)})
+			if loseNextUploadResponse {
+				loseNextUploadResponse = false
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			fmt.Fprint(w, `{"code":200}`)
 			return
 		}
@@ -195,11 +200,18 @@ func TestUploadAndMutate(t *testing.T) {
 	if source.throttled != source.Size() || source.reported != source.Size() {
 		t.Fatalf("upload accounting: throttled=%d reported=%d size=%d", source.throttled, source.reported, source.Size())
 	}
+	mu.Lock()
+	loseNextUploadResponse = true
+	mu.Unlock()
+	recovered, err := c.Put(ctx, "recovered.txt", strings.NewReader(content), int64(len(content)), time.Now())
+	if err != nil || recovered.Name != "recovered.txt" {
+		t.Fatalf("ambiguous upload response was not recovered: %+v %v", recovered, err)
+	}
 	if _, err := c.Put(ctx, "目录/快速.bin", io.LimitReader(strings.NewReader(rapidContent), int64(len(rapidContent))), -1, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	if postedFiles != 2 || objects["f1"].name != "" {
+	if postedFiles != 3 || objects["f1"].name != "" {
 		t.Errorf("rapid reuse or old file cleanup failed: %d %v", postedFiles, objects)
 	}
 	loseNextRenameResponse = true

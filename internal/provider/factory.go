@@ -480,6 +480,17 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 	var openers rcloneOpeners
 	openers.nutstore = nutstore
+	if spec.Driver == DriverCtFile {
+		openers.ctfile = func(openCtx context.Context, opts CtFileOptions) (Backend, error) {
+			opener := getCtFileOpener()
+			if opener == nil {
+				return nil, errors.New("ctfile backend opener is not registered")
+			}
+			opts.Pacer = pacer
+			opts.RateLimitQPS = pacer.BaseQPS()
+			return opener(openCtx, opts)
+		}
+	}
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
@@ -609,7 +620,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
-		spec.RateLimitQPS,
+		effectiveQPS,
 		deltaClient,
 		cleanup,
 	)
