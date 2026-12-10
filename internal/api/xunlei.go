@@ -42,6 +42,7 @@ func NewXunleiOpener() provider.XunleiOpener {
 			Pacer:                 opts.Pacer,
 			UploadConcurrency:     opts.UploadConcurrency,
 			UploadChunkSize:       opts.UploadChunkSize,
+			UploadMinPartSize:     opts.UploadMinPartSize,
 			OnCredentialUpdate:    opts.OnCredentialUpdate,
 			SkipCredentialRefresh: opts.SkipCredentialRefresh,
 		})

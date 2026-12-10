@@ -7,6 +7,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"path"
 	"sort"
@@ -25,6 +26,41 @@ type memCloudBackend struct {
 	driver provider.DriverType
 	dirs   map[string]time.Time
 	files  map[string]memCloudFile
+}
+
+func TestXunleiFactoryCryptWrapping(t *testing.T) {
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+	backend := newMemCloudBackend(provider.DriverXunlei)
+	factory.SetXunleiOpener(func(context.Context, provider.XunleiOptions) (provider.Backend, error) {
+		return backend, nil
+	})
+
+	spec := provider.RemoteSpec{
+		ID:           "xunlei-crypt",
+		Driver:       provider.DriverXunlei,
+		CryptEnabled: true,
+		ProxyURL:     "direct",
+		Config:       map[string]string{"refresh_token": "test-refresh-token"},
+		CryptConfig:  map[string]string{"password": "xunlei crypt test password"},
+	}
+	crypt, err := factory.Open(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("open encrypted Xunlei backend: %v", err)
+	}
+	t.Cleanup(func() { _ = crypt.Close() })
+	if caps := crypt.Capabilities(); caps.SupportsDelta || caps.PreferredHash != provider.HashNone {
+		t.Fatalf("unexpected encrypted Xunlei capabilities: %+v", caps)
+	}
+	if _, err := crypt.Put(context.Background(), "private.txt", strings.NewReader("private"), 7, time.Now()); err != nil {
+		t.Fatalf("encrypted Xunlei upload: %v", err)
+	}
+	if _, err := crypt.Stat(context.Background(), "private.txt"); err != nil {
+		t.Fatalf("encrypted Xunlei stat: %v", err)
+	}
+	if _, err := backend.Stat(context.Background(), "private.txt"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("plaintext filename should not be visible in Xunlei backend: %v", err)
+	}
 }
 
 type memCloudFile struct {
@@ -245,7 +281,7 @@ func (m *memCloudBackend) DeltaList(context.Context, string) ([]provider.DeltaCh
 }
 
 func (m *memCloudBackend) TestConnection(context.Context) error { return nil }
-func (m *memCloudBackend) Close() error                          { return nil }
+func (m *memCloudBackend) Close() error                         { return nil }
 
 func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 	ctx := context.Background()

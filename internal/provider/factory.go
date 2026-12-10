@@ -362,10 +362,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if spec.Driver == DriverWPS && !spec.CryptEnabled {
 		return f.openDirectWPS(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
-	if spec.Driver == DriverXunlei {
-		if spec.CryptEnabled {
-			return nil, errors.New("迅雷云盘暂不支持 rclone crypt 加密包装")
-		}
+	if spec.Driver == DriverXunlei && !spec.CryptEnabled {
 		return f.openDirectXunlei(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
@@ -428,6 +425,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.wps = f.wpsOpener
 		if openers.wps == nil {
 			openers.wps = GetWPSOpener()
+		}
+	case DriverXunlei:
+		openers.xunlei = f.xunleiOpener
+		if openers.xunlei == nil {
+			openers.xunlei = GetXunleiOpener()
 		}
 	case DriverHuaweiDrive:
 		openers.huaweidrive = func() (Backend, error) {
@@ -1201,6 +1203,10 @@ func (f *Factory) openDirectXunlei(
 	if rawChunk := parsePositiveInt(spec.Config["upload_chunk_size_mb"]); rawChunk > 0 {
 		uploadChunkSize = int64(rawChunk) << 20
 	}
+	var uploadMinPartSize int64
+	if rawMin := parsePositiveInt(spec.Config["upload_min_part_size_mb"]); rawMin > 0 {
+		uploadMinPartSize = int64(rawMin) << 20
+	}
 
 	var onCredentialUpdate func(map[string]string) error
 	if f.onConfigPersist != nil {
@@ -1243,6 +1249,7 @@ func (f *Factory) openDirectXunlei(
 		Pacer:                 pacer,
 		UploadConcurrency:     uploadConcurrency,
 		UploadChunkSize:       uploadChunkSize,
+		UploadMinPartSize:     uploadMinPartSize,
 		OnCredentialUpdate:    onCredentialUpdate,
 		SkipCredentialRefresh: spec.SkipCredentialRefresh,
 	})
@@ -1562,7 +1569,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS, DriverXunlei:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
