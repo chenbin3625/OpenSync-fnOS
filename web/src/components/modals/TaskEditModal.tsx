@@ -35,6 +35,7 @@ import { api, type RemoteItem, type SyncTaskItem } from '../../lib/api';
 import {
   FILE_TYPE_GROUPS,
   SYNOLOGY_MODE_LABELS,
+  PERSONAL_VAULT_FOLDERS,
   composeIgnoreRules,
   decomposeIgnoreRules,
   findLocalPathConflict,
@@ -47,6 +48,7 @@ import {
   type SyncModeKey,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
 import { EmptyState, ListSkeleton } from '../SemiFeedback';
@@ -219,6 +221,7 @@ export default function TaskEditModal({
   // Tab 1: Folder & selective sync
   const [localPath, setLocalPath] = useState<string>('');
   const [remotePath, setRemotePath] = useState<string>('/');
+  const [excludePersonalVault, setExcludePersonalVault] = useState(true);
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [subdirTree, setSubdirTree] = useState<SubdirNode[]>([]);
   const [treeLoading, setTreeLoading] = useState<boolean>(false);
@@ -249,6 +252,7 @@ export default function TaskEditModal({
     if (!visible) return;
     setActiveTab('folder');
     setCreateStep(0);
+    setExcludePersonalVault(true);
     setPickerMode(null);
     setExpandedTreeKeys([]);
 
@@ -454,6 +458,11 @@ export default function TaskEditModal({
     setExcludedFolders(Array.from(new Set([...preserved, ...nextTreeExcluded])));
   };
 
+  const vaultFilter = usePersonalVaultFilter(
+    visible && !isEditing ? remote : null, remotePath,
+  );
+  const skipVault = vaultFilter.available && excludePersonalVault;
+
   const compiledIgnoreRules = useMemo(() => {
     const advLines = advancedPatternsText
       .split('\n')
@@ -461,11 +470,11 @@ export default function TaskEditModal({
       .filter(Boolean);
     const normExts = customExts.map(normalizeExtensionTag).filter(Boolean);
     return composeIgnoreRules({
-      excludedFolders,
+      excludedFolders: skipVault ? [...excludedFolders, ...PERSONAL_VAULT_FOLDERS] : excludedFolders,
       excludedTypes,
       customIgnores: [...normExts, ...advLines],
     });
-  }, [excludedFolders, excludedTypes, customExts, advancedPatternsText]);
+  }, [excludedFolders, excludedTypes, customExts, advancedPatternsText, skipVault]);
 
   const localPathConflict = useMemo(
     () => findLocalPathConflict(localPath, allTasks, targetRemoteId, task?.id),
@@ -668,6 +677,16 @@ export default function TaskEditModal({
           closeIcon={null}
           description={formatLocalPathConflictMessage(localPathConflict, localPath)}
         />
+      )}
+
+      {vaultFilter.unknown && <Text type="tertiary">未能识别 OneDrive 类型，可在文件过滤中手动排除个人保管库。</Text>}
+      {vaultFilter.available && (
+        <Checkbox
+          checked={excludePersonalVault}
+          onChange={(e) => setExcludePersonalVault(Boolean(e.target.checked))}
+        >
+          跳过个人保管库（按根目录名称匹配：{PERSONAL_VAULT_FOLDERS.join('、')}）
+        </Checkbox>
       )}
 
       {/* Selective Sync Subdirectory Tree */}
@@ -1115,6 +1134,7 @@ export default function TaskEditModal({
           <Button
             theme="solid"
             type="primary"
+            loading={createStep === 0 && vaultFilter.loading}
             disabled={createStep === 0 && Boolean(localPathConflict)}
             onClick={handleNextStep}
           >
