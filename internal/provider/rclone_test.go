@@ -1011,7 +1011,7 @@ func TestOneDriveDeltaPreservesScopeAndIdentity(t *testing.T) {
 			{"id":"moved","name":"moved.txt","parentReference":{"id":"other","path":"/drive/root:/Other"}},
 			{"id":"nested","name":"nested.txt","parentReference":{"id":"sub"}},
 			{"id":"inside","name":"inside.txt","parentReference":{"id":"root","path":"/drive/root:/PHOTOS"}},
-			{"id":"deleted","deleted":{"state":"deleted"}}
+			{"id":"deleted","parentReference":{"id":"root"},"deleted":{"state":"deleted"}}
 		],"@odata.deltaLink":"next"}`)
 	}))
 	defer server.Close()

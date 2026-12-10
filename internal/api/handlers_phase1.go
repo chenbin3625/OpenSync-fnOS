@@ -37,6 +37,7 @@ type oneDriveDeviceSession struct {
 	Region     string
 	TenantID   string
 	ClientID   string
+	DriveID    string
 	DeviceCode string
 	ProxyURL   string
 	ExpiresAt  time.Time
@@ -47,6 +48,7 @@ type oneDrivePKCESession struct {
 	TenantID     string
 	ClientID     string
 	ClientSecret string
+	DriveID      string
 	RedirectURI  string
 	State        string
 	Verifier     string
@@ -1073,6 +1075,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		Region   string `json:"region"`
 		TenantID string `json:"tenant_id"`
 		ClientID string `json:"client_id"`
+		DriveID  string `json:"drive_id"`
 		ProxyURL string `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1112,6 +1115,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		Region:     req.Region,
 		TenantID:   req.TenantID,
 		ClientID:   req.ClientID,
+		DriveID:    strings.TrimSpace(req.DriveID),
 		DeviceCode: dc.DeviceCode,
 		ProxyURL:   proxyURL,
 		ExpiresAt:  time.Now().Add(time.Duration(expSec) * time.Second),
@@ -1166,24 +1170,9 @@ func (s *Server) handleOneDrivePollDevice(w http.ResponseWriter, r *http.Request
 		if !res.Token.Expiry.IsZero() {
 			out["expiry"] = res.Token.Expiry.UTC().Format(time.RFC3339)
 		}
-		if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", res.Token.AccessToken); derr == nil && driveInfo != nil {
-			out["drive_id"] = driveInfo.DriveID
-			out["drive_type"] = driveInfo.DriveType
-			if driveInfo.DriveName != "" {
-				out["drive_name"] = driveInfo.DriveName
-			}
-			if driveInfo.OwnerName != "" {
-				out["owner_name"] = driveInfo.OwnerName
-			}
-			if driveInfo.TotalBytes > 0 {
-				out["used_bytes"] = driveInfo.UsedBytes
-				out["total_bytes"] = driveInfo.TotalBytes
-			}
-		}
-		s.oauthSessions.mu.Lock()
-		delete(s.oauthSessions.onedrive, sid)
-		s.oauthSessions.mu.Unlock()
-	} else if res.Status == provider.DevicePollExpired || res.Status == provider.DevicePollDenied {
+		addOneDriveDriveInfo(r.Context(), httpClient, sess.Region, sess.DriveID, res.Token.AccessToken, out)
+	}
+	if res.Status == provider.DevicePollAuthorized || res.Status == provider.DevicePollExpired || res.Status == provider.DevicePollDenied {
 		s.oauthSessions.mu.Lock()
 		delete(s.oauthSessions.onedrive, sid)
 		s.oauthSessions.mu.Unlock()
@@ -1197,6 +1186,7 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		TenantID     string `json:"tenant_id"`
 		ClientID     string `json:"client_id"`
 		ClientSecret string `json:"client_secret"`
+		DriveID      string `json:"drive_id"`
 		RedirectURI  string `json:"redirect_uri"`
 		ProxyURL     string `json:"proxy_url"`
 	}
@@ -1240,6 +1230,7 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		TenantID:     req.TenantID,
 		ClientID:     req.ClientID,
 		ClientSecret: req.ClientSecret,
+		DriveID:      strings.TrimSpace(req.DriveID),
 		RedirectURI:  redirectURI,
 		State:        state,
 		Verifier:     pkce.Verifier,
@@ -1321,21 +1312,27 @@ func (s *Server) handleOneDriveExchange(w http.ResponseWriter, r *http.Request) 
 		"token_json": string(raw),
 		"expiry":     expiry,
 	}
-	if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", tok.AccessToken); derr == nil && driveInfo != nil {
-		resp["drive_id"] = driveInfo.DriveID
-		resp["drive_type"] = driveInfo.DriveType
-		if driveInfo.DriveName != "" {
-			resp["drive_name"] = driveInfo.DriveName
-		}
-		if driveInfo.OwnerName != "" {
-			resp["owner_name"] = driveInfo.OwnerName
-		}
-		if driveInfo.TotalBytes > 0 {
-			resp["used_bytes"] = driveInfo.UsedBytes
-			resp["total_bytes"] = driveInfo.TotalBytes
-		}
-	}
+	addOneDriveDriveInfo(r.Context(), httpClient, sess.Region, sess.DriveID, tok.AccessToken, resp)
 	writeData(w, http.StatusOK, resp)
+}
+
+func addOneDriveDriveInfo(ctx context.Context, client *http.Client, region, driveID, accessToken string, out map[string]any) {
+	info, err := provider.DiscoverOneDriveDriveByID(ctx, client, region, "", driveID, accessToken)
+	if err != nil {
+		return
+	}
+	out["drive_id"] = info.DriveID
+	out["drive_type"] = info.DriveType
+	if info.DriveName != "" {
+		out["drive_name"] = info.DriveName
+	}
+	if info.OwnerName != "" {
+		out["owner_name"] = info.OwnerName
+	}
+	if info.TotalBytes > 0 {
+		out["used_bytes"] = info.UsedBytes
+		out["total_bytes"] = info.TotalBytes
+	}
 }
 
 func (s *Server) handleGDriveAuthURL(w http.ResponseWriter, r *http.Request) {

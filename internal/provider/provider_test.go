@@ -640,10 +640,10 @@ func TestOneDriveDeviceCodeFlowMock(t *testing.T) {
 	if res.Token.AccessToken != "od-access-xyz" || res.Token.RefreshToken != "od-refresh-abc" || res.Token.Expiry.IsZero() {
 		t.Fatalf("unexpected token: %+v", res.Token)
 	}
-	// Step 5: declined -> ErrAuthExpired
+	// Step 5: declined terminates the device session.
 	res, err = PollDeviceToken(ctx, client, OneDriveRegionGlobal, "my-azure-app", dc.DeviceCode)
-	if !errors.Is(err, ErrAuthExpired) || res.Status != DevicePollDenied {
-		t.Fatalf("expected denied + ErrAuthExpired, got res=%+v err=%v", res, err)
+	if err != nil || res.Status != DevicePollDenied {
+		t.Fatalf("expected denied, got res=%+v err=%v", res, err)
 	}
 }
 

@@ -180,20 +180,7 @@ func (s *Server) handleOneDriveWebCallback(w http.ResponseWriter, r *http.Reques
 	if !tok.Expiry.IsZero() {
 		payload["expiry"] = tok.Expiry.UTC().Format(time.RFC3339)
 	}
-	if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", tok.AccessToken); derr == nil && driveInfo != nil {
-		payload["drive_id"] = driveInfo.DriveID
-		payload["drive_type"] = driveInfo.DriveType
-		if driveInfo.DriveName != "" {
-			payload["drive_name"] = driveInfo.DriveName
-		}
-		if driveInfo.OwnerName != "" {
-			payload["owner_name"] = driveInfo.OwnerName
-		}
-		if driveInfo.TotalBytes > 0 {
-			payload["used_bytes"] = driveInfo.UsedBytes
-			payload["total_bytes"] = driveInfo.TotalBytes
-		}
-	}
+	addOneDriveDriveInfo(r.Context(), httpClient, sess.Region, sess.DriveID, tok.AccessToken, payload)
 
 	renderOneDriveCallbackSuccessHTML(w, string(rawToken), payload)
 }

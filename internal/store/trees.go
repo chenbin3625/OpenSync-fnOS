@@ -600,6 +600,18 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 			}
 		}
 	}
+	if driver == "onedrive" && oldScope["drive_id"] != "" && oldScope["drive_id"] == newScope["drive_id"] {
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "auth_flow")
+			delete(scope, "redirect_uri")
+			delete(scope, "client_id")
+			delete(scope, "token_expires_at")
+		}
+		if oldScope["drive_type"] == "" {
+			delete(oldScope, "drive_type")
+			delete(newScope, "drive_type")
+		}
+	}
 	return maps.Equal(oldScope, newScope)
 }
 
