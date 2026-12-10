@@ -74,6 +74,7 @@ type TaskSpec struct {
 	Enabled             bool           `json:"enabled"`
 	Status              string         `json:"status"`
 	CryptEnabled        bool           `json:"crypt_enabled"`
+	SupportsDelta       bool           `json:"-"`
 	RemoteCursor        string         `json:"remote_cursor"`
 	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
 }

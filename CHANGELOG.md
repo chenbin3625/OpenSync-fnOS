@@ -4,6 +4,18 @@
 
 ---
 
+## [v0.17.3] - 2026-12-10
+
+### 修正（Fixed）
+
+- **Delta 网盘任务重启后不自动排程**：进程启动时任务运行态缺少 Delta 能力，`upload_only + watch` 的 Google Drive / OneDrive 任务会一直等到手动运行或 watch 事件才恢复。现在加载任务时会根据网盘驱动能力预置 `supportsDelta`（rclone crypt 仍强制关闭），首次运行后再以实际后端能力校准。
+
+### 测试（Tests）
+
+- 新增重启后按任务规格自动触发 Delta 运行、以及驱动能力映射（含 crypt 禁用）的回归测试。
+
+---
+
 ## [v0.17.2] - 2026-12-10
 
 ### 修正（Fixed）

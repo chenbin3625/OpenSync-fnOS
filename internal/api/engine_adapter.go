@@ -221,6 +221,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 			bwDown = rem.BandwidthDownKBps
 		}
 	}
+	supportsDelta := remoteDeltaCapability(rem)
 	return engine.TaskSpec{
 		ID:                  t.ID,
 		RemoteID:            t.RemoteID,
@@ -246,9 +247,24 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		Enabled:             t.Enabled,
 		Status:              t.Status,
 		CryptEnabled:        cryptEnabled,
+		SupportsDelta:       supportsDelta,
 		RemoteCursor:        rt.RemoteCursor,
 		LastFullScanAt:      rt.LastFullScanAt,
 	}, nil
+}
+
+// remoteDeltaCapability seeds the scheduler with the provider's baseline delta
+// support before the first run opens the backend. The runtime is corrected from
+// the actual backend capabilities when that run starts.
+func remoteDeltaCapability(rem store.Remote) bool {
+	if rem.CryptEnabled {
+		return false
+	}
+	driver, err := provider.ParseDriverType(rem.Driver)
+	if err != nil {
+		return false
+	}
+	return provider.DefaultCapabilities(driver).SupportsDelta
 }
 
 func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error {
