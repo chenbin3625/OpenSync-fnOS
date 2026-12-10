@@ -92,6 +92,7 @@ import { notify } from '../../lib/notify';
 import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
+import DecryptDocSheet from '../modals/DecryptDocSheet';
 import ProviderIcon from '../ProviderIcon';
 import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
 import CloudDriversAuthFields from './CloudDriversAuthFields';
@@ -4870,6 +4871,7 @@ export default function CreateConnectionWizard({
   const [cryptFilenameEnc, setCryptFilenameEnc] = useState('standard');
   const [cryptDirNameEnc, setCryptDirNameEnc] = useState(true);
   const [cryptAck, setCryptAck] = useState(false);
+  const [decryptDocOpen, setDecryptDocOpen] = useState(false);
   const [compressionEnabled, setCompressionEnabled] = useState(false);
   const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
   const [compressionLevel, setCompressionLevel] = useState(0);
@@ -5695,6 +5697,19 @@ export default function CreateConnectionWizard({
                       description="一旦启用数据加密，此连接创建后将无法停用加密或更改密码，系统亦无法找回明文密码。遗失密码与盐值将导致云端密文永久无法解密，请务必妥善离线备份。"
                     />
 
+                    <Text size="small" type="tertiary">
+                      加密格式与官方 rclone crypt 完全兼容，脱离 OpenSync 也能用 rclone 挂载或解密云端数据。
+                      <Button
+                        theme="borderless"
+                        size="small"
+                        icon={<IconLink />}
+                        style={{ padding: '0 4px', height: 'auto' }}
+                        onClick={() => setDecryptDocOpen(true)}
+                      >
+                        查看离线解密说明
+                      </Button>
+                    </Text>
+
                     <div className="cs-grid-2">
                       <div style={FIELD_STYLE}>
                         <label style={LABEL_STYLE}>加密密码 (password) *</label>
@@ -5926,6 +5941,8 @@ export default function CreateConnectionWizard({
           </div>
         </Spin>
       </SideSheet>
+
+      <DecryptDocSheet visible={decryptDocOpen} zIndex={1004} onClose={() => setDecryptDocOpen(false)} />
 
       {/* Advanced Settings Nested Drawer (Synology Cloud Sync style) */}
       <SideSheet

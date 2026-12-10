@@ -5,7 +5,38 @@
 即使未来卸载 `opensync`、NAS 硬件损坏或更换操作系统，只要你妥善保管了自己设置的 **加密密码（`password`）** 和 **盐值密码（`password2`，如已配置）**，随时都可以在任意 Linux / macOS / Windows 电脑上使用官方开源 `rclone` CLI 独立列出、校验并完整解密恢复全部云端文件。
 
 > [!TIP]
-> 在 `opensync` 界面中，任意开启了客户端加密的网盘卡片上都有一个 **「解密指南」** 按钮（**网盘管理 → 点击「解密指南」**），会自动根据该网盘的底层驱动、`filename_encryption`、`directory_name_encryption` 与是否启用盐值生成定制化的 `rclone.conf` 模板和一键复制命令。
+> 最省事的方式是在 OpenSync 中直接**导出 rclone 配置**：进入 **网盘管理 → 选择加密连接 → 连接设置 → 「查看 rclone 解密指南」→「导出 rclone 配置」**，再次输入 fnOS 管理员密码后，即可得到已填好 `password` / `password2`（rclone obscure 格式）、`filename_encryption`、`directory_name_encryption`、各同步任务远端目录以及客户端压缩层的完整 `rclone.conf` 片段。详见下文「一键导出 rclone 配置」一节。
+
+---
+
+## 一键导出 rclone 配置（推荐）
+
+导出接口为 `POST /api/v1/remotes/{id}/crypt-export`，界面入口见上方提示。导出规则：
+
+- **需要二次验证**：必须再次输入当前登录 fnOS 的管理员账号密码（由系统 `unix_chkpwd` 校验）。连续输错 5 次会锁定 1 分钟。
+- **按同步任务生成**：该连接下每个同步任务对应一个 `opensync-xxxxxx-taskN` 远端，`remote =` 已精确指向任务的远端目录；S3 自动加上 Bucket 前缀。连接下还没有任务时，会生成一个指向网盘根目录的模板，需要手动改成实际目录。
+- **自动叠加压缩层**：任务开启了客户端压缩时，会额外生成 `type = compress` 段，并把加密段改名为 `…-crypt`。**始终使用不带 `-crypt` 后缀的那个远端名**访问明文。
+- **不导出网盘账号凭证**：WebDAV / SFTP / SMB 密码、S3 Secret、OAuth Token 等不会写入导出内容。文件中以注释给出需要补全的项（例如 `pass = <用 rclone obscure 生成的 WebDAV 密码>`），请自行补全。
+- **两种模式**：
+  - **在线直连**（`remote`）：底层段为官方 rclone 原生驱动（WebDAV、SFTP、SMB、S3、OneDrive、Google Drive、Dropbox、MEGA、pCloud、iCloud Drive），补全凭证后可直接在线列举、下载或挂载。
+  - **离线解密**（`local`）：底层段为 `type = local`，指向当前目录下的 `./opensync-encrypted/`。先用网盘客户端或网页把加密目录**按原路径**下载到 `./opensync-encrypted/` 下（例如任务远端目录为 `/NAS-Sync/Photos`，下载后应为 `./opensync-encrypted/NAS-Sync/Photos/…`），再在 `opensync-encrypted` 的上级目录运行 rclone。夸克、UC、123、天翼、115、阿里云盘、百度网盘等官方 rclone 未内置的网盘只能使用此模式。
+
+> [!WARNING]
+> `rclone obscure` 只是可逆的混淆，**不是加密**。任何拿到导出文件的人都能还原出加密密码与盐值。请像对待密码本身一样保管导出的 `rclone.conf`，用完后可删除。
+
+导出后的使用示例（离线模式）：
+
+```bash
+# 1. 保存导出内容
+mkdir -p ~/opensync-restore && cd ~/opensync-restore
+# 把导出的内容粘贴进 rclone.conf，或在界面中点击「下载」
+
+# 2. 把云端加密目录按原路径下载到 ./opensync-encrypted/ 下
+
+# 3. 列出、解密恢复（远端名以导出内容为准）
+rclone --config ./rclone.conf lsf -R opensync-abc123-task1:
+rclone --config ./rclone.conf copy opensync-abc123-task1: ./decrypted/ --progress
+```
 
 ---
 
@@ -243,6 +274,44 @@ directory_name_encryption = true
 password = <OBSCURED_PASSWORD>
 password2 = <OBSCURED_PASSWORD2>
 ```
+
+---
+
+## 叠加客户端压缩（compress）时的配置
+
+如果同步任务开启了**客户端压缩**，OpenSync 的写入顺序是「先压缩、再加密」：明文 → `compress`（gzip / zstd）→ `crypt` → 网盘。因此恢复时需要在 `crypt` 段**外面**再套一层 `compress` 段，从最外层的 `compress` 远端读取：
+
+```ini
+[myremote]
+type = webdav
+# ……底层存储段同上……
+
+# 内层：解密（remote 指向同步任务的远端目录）
+[myremote-crypt]
+type = crypt
+remote = myremote:NAS-Sync/Photos
+filename_encryption = standard
+directory_name_encryption = true
+password = <OBSCURED_PASSWORD>
+password2 = <OBSCURED_PASSWORD2>
+
+# 外层：解压（remote 指向上面的加密段）
+[myremote-plain]
+type = compress
+remote = myremote-crypt:
+# 与任务设置一致：gzip 或 zstd
+mode = gzip
+# gzip 默认 -1，zstd 默认 2；只影响新写入的文件，读取时不需要完全一致
+level = -1
+```
+
+然后对 `myremote-plain:` 执行 `rclone ls` / `rclone copy` / `rclone mount` 即可得到原始文件。
+
+注意事项：
+
+- **zstd 模式需要 rclone v1.72.0 及以上版本**；gzip 模式从 v1.54 起即可使用。
+- 压缩层在加密层内部，`crypt` 解出的文件名形如 `photo.jpg.AAAAAAABLmE.gz` / `.zst`，另带一个同名 `.json` 元数据文件。不要直接对 `myremote-crypt:` 做 `copy`，否则得到的是压缩包加元数据，而不是原始文件。
+- 同一连接下，有的任务压缩、有的不压缩，需要为每个任务分别配置；导出功能会自动处理这一点。
 
 ---
 

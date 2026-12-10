@@ -252,13 +252,24 @@ func (s *SQLiteConfigStorage) RegisterCryptSection(cryptSection, targetRemoteSpe
 	if cryptSection == "" {
 		return errors.New("crypt section name must not be empty")
 	}
+	vals, err := CryptSectionValues(targetRemoteSpec, cryptCfg)
+	if err != nil {
+		return err
+	}
+	return s.SetSection(cryptSection, vals, nil)
+}
+
+// CryptSectionValues builds the exact rclone crypt section OpenSync uses for
+// targetRemoteSpec. Plaintext password/password2 values are obscured, so the
+// result can be written verbatim into an official rclone.conf.
+func CryptSectionValues(targetRemoteSpec string, cryptCfg map[string]string) (map[string]string, error) {
 	if targetRemoteSpec == "" {
-		return errors.New("crypt target remote spec must not be empty")
+		return nil, errors.New("crypt target remote spec must not be empty")
 	}
 
 	rawPass := cryptCfg["password"]
 	if rawPass == "" {
-		return errors.New("crypt config requires non-empty password")
+		return nil, errors.New("crypt config requires non-empty password")
 	}
 
 	alreadyObscured := strings.EqualFold(strings.TrimSpace(cryptCfg["password_obscured"]), "true")
@@ -269,7 +280,7 @@ func (s *SQLiteConfigStorage) RegisterCryptSection(cryptSection, targetRemoteSpe
 	} else {
 		obscuredPass, err = EnsureObscured(rawPass)
 		if err != nil {
-			return fmt.Errorf("obscure crypt password: %w", err)
+			return nil, fmt.Errorf("obscure crypt password: %w", err)
 		}
 	}
 
@@ -287,7 +298,7 @@ func (s *SQLiteConfigStorage) RegisterCryptSection(cryptSection, targetRemoteSpe
 		} else {
 			obscuredPass2, err := EnsureObscured(rawPass2)
 			if err != nil {
-				return fmt.Errorf("obscure crypt password2: %w", err)
+				return nil, fmt.Errorf("obscure crypt password2: %w", err)
 			}
 			vals["password2"] = obscuredPass2
 		}
@@ -303,8 +314,7 @@ func (s *SQLiteConfigStorage) RegisterCryptSection(cryptSection, targetRemoteSpe
 			}
 		}
 	}
-
-	return s.SetSection(cryptSection, vals, nil)
+	return vals, nil
 }
 
 // GetSectionList implements config.Storage.

@@ -49,6 +49,8 @@ export default defineConfig(({ command }) => ({
   },
   server: {
     port: 5173,
+    // The in-app decryption guide imports ../docs/RCLONE_CRYPT_DECRYPT.md.
+    fs: { allow: [path.resolve(__dirname, '..')] },
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8080',
