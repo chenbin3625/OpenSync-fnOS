@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -608,10 +609,63 @@ func (s *Scheduler) TaskQueued(taskID string) bool {
 	return tr != nil && tr.waitingForSlot != nil && !tr.paused
 }
 
+type batchRunRequest struct {
+	taskID      string
+	triggerType string
+	forceFull   bool
+}
+
 // RunNow submits an asynchronous sync pass for taskID. Returns ErrTaskAlreadyRunning
 // if a queued run, active run or conflict resolution still holds the task.
 func (s *Scheduler) RunNow(ctx context.Context, taskID, triggerType string) error {
 	return s.runNow(ctx, taskID, triggerType, "", triggerType == TriggerSchedule)
+}
+
+// RunNowBatch submits asynchronous sync passes for taskIDs together so all
+// eligible tasks are inserted into each storage connection's priority queue
+// before any run slot is dispatched. Returns the number of newly queued runs.
+func (s *Scheduler) RunNowBatch(ctx context.Context, taskIDs []string, triggerType string) int {
+	if len(taskIDs) == 0 {
+		return 0
+	}
+	forceFull := triggerType == TriggerSchedule
+	reqs := make([]batchRunRequest, 0, len(taskIDs))
+	for _, taskID := range taskIDs {
+		reqs = append(reqs, batchRunRequest{
+			taskID:      taskID,
+			triggerType: triggerType,
+			forceFull:   forceFull,
+		})
+	}
+	return s.runBatch(ctx, reqs)
+}
+
+func (s *Scheduler) runBatch(ctx context.Context, reqs []batchRunRequest) int {
+	if len(reqs) == 0 {
+		return 0
+	}
+	fullInterval := s.effectiveFullRescanInterval(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	triggered := 0
+	touched := make([]*remoteRunQueue, 0, len(reqs))
+	seen := make(map[*remoteRunQueue]struct{}, len(reqs))
+	for _, req := range reqs {
+		queue, err := s.enqueueRunLocked(ctx, req.taskID, req.triggerType, "", req.forceFull, fullInterval)
+		if err != nil || queue == nil {
+			continue
+		}
+		triggered++
+		if _, ok := seen[queue]; !ok {
+			seen[queue] = struct{}{}
+			touched = append(touched, queue)
+		}
+	}
+	for _, queue := range touched {
+		s.dispatchRemoteRunsLocked(queue)
+	}
+	return triggered
 }
 
 func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID string, forceFull bool) error {
@@ -637,15 +691,24 @@ func (s *Scheduler) effectiveFullRescanInterval(ctx context.Context) time.Durati
 }
 
 func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planID string, forceFull bool, fullInterval time.Duration) error {
+	queue, err := s.enqueueRunLocked(ctx, taskID, triggerType, planID, forceFull, fullInterval)
+	if err != nil || queue == nil {
+		return err
+	}
+	s.dispatchRemoteRunsLocked(queue)
+	return nil
+}
+
+func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, planID string, forceFull bool, fullInterval time.Duration) (*remoteRunQueue, error) {
 	if triggerType == "" {
 		triggerType = TriggerManual
 	}
 	if s.stopped || s.ctx.Err() != nil {
-		return context.Canceled
+		return nil, context.Canceled
 	}
 	tr, err := s.loadTaskLocked(ctx, taskID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	spec := tr.spec
 
@@ -653,16 +716,16 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
-		return ErrTaskAlreadyRunning
+		return nil, ErrTaskAlreadyRunning
 	}
 	if tr.auditRunning {
-		return ErrTaskAlreadyRunning
+		return nil, ErrTaskAlreadyRunning
 	}
 
 	var approved *deletePlan
 	if planID != "" {
 		if !tr.circuitOpen || tr.deletePlan == nil || tr.deletePlan.id != planID || tr.paused {
-			return ErrDeletePlanChanged
+			return nil, ErrDeletePlanChanged
 		}
 		approved = tr.deletePlan
 	}
@@ -674,16 +737,16 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 		tr.consecutiveFailures = 0
 		tr.partialRetryPending = false
 	} else if tr.paused {
-		return ErrTaskPaused
+		return nil, ErrTaskPaused
 	} else if !spec.Enabled || tr.circuitOpen || tr.authExpired {
-		return nil
+		return nil, nil
 	} else if !tr.retryAfter.IsZero() && time.Now().Before(tr.retryAfter) {
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
-		return nil
+		return nil, nil
 	} else if !IsScheduleAllowed(spec.ScheduleEnabled, spec.ScheduleGrid, time.Now()) {
-		return nil
+		return nil, nil
 	}
 
 	baseCtx := s.ctx
@@ -707,7 +770,6 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 		s.remoteRuns[spec.RemoteID] = queue
 	}
 	enqueueRemoteRunLocked(queue, tr)
-	s.dispatchRemoteRunsLocked(queue)
 
 	executor := s.executor
 	s.wg.Add(1)
@@ -741,7 +803,7 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, fullInterval, executor)
 	}()
 
-	return nil
+	return queue, nil
 }
 
 func taskPriorityRank(priority string) int {
@@ -1174,8 +1236,13 @@ func (s *Scheduler) repairRootWatches() {
 func (s *Scheduler) triggerDueTasks(now time.Time) {
 	type dueJob struct {
 		taskID    string
+		priority  string
 		trigger   string
 		forceFull bool
+	}
+	type dueAudit struct {
+		taskID   string
+		priority string
 	}
 	var jobs []dueJob
 	var toCancel []context.CancelFunc
@@ -1212,15 +1279,15 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			continue
 		}
 		if tr.conflictScanPending || tr.fullScanDue(now, fullInterval) {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule, forceFull: true})
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: true})
 			continue
 		}
 		if tr.partialRetryPending {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerWatch})
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerWatch})
 			continue
 		}
 		if tr.pendingWatch {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerWatch})
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerWatch})
 			continue
 		}
 		deltaSec := tr.spec.DeltaIntervalSec
@@ -1230,7 +1297,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 
 		if tr.supportsDelta {
 			if now.Sub(tr.lastDeltaAt) >= time.Duration(deltaSec)*time.Second {
-				jobs = append(jobs, dueJob{taskID: id, trigger: TriggerDelta})
+				jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerDelta})
 			}
 			continue
 		}
@@ -1239,10 +1306,10 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		// (download_only / bidirectional) or when local watch coverage is disabled/incomplete.
 		watchComplete := tr.spec.WatchEnabled && completeWatches[id]
 		if (tr.spec.Mode != ModeUploadOnly || !watchComplete) && tr.pollDue(now) {
-			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerSchedule, forceFull: false})
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: false})
 		}
 	}
-	var dueAudits []string
+	var dueAudits []dueAudit
 	if auditInterval > 0 {
 		scheduledSync := make(map[string]bool, len(jobs))
 		for _, job := range jobs {
@@ -1262,7 +1329,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 				continue
 			}
 			if tr.lastAuditAt.IsZero() || now.Sub(tr.lastAuditAt) >= auditInterval {
-				dueAudits = append(dueAudits, id)
+				dueAudits = append(dueAudits, dueAudit{taskID: id, priority: tr.spec.Priority})
 			}
 		}
 	}
@@ -1272,12 +1339,34 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		cancel()
 	}
 
-	for _, job := range jobs {
-		_ = s.runNow(ctx, job.taskID, job.trigger, "", job.forceFull)
+	if len(jobs) > 0 {
+		slices.SortFunc(jobs, func(a, b dueJob) int {
+			if d := cmp.Compare(taskPriorityRank(a.priority), taskPriorityRank(b.priority)); d != 0 {
+				return d
+			}
+			return cmp.Compare(a.taskID, b.taskID)
+		})
+		reqs := make([]batchRunRequest, 0, len(jobs))
+		for _, job := range jobs {
+			reqs = append(reqs, batchRunRequest{
+				taskID:      job.taskID,
+				triggerType: job.trigger,
+				forceFull:   job.forceFull,
+			})
+		}
+		s.runBatch(ctx, reqs)
 	}
-	for _, taskID := range dueAudits {
-		if _, err := s.StartAudit(ctx, taskID, TriggerSchedule); err != nil && !errors.Is(err, ErrTaskAlreadyRunning) {
-			slog.Warn("could not start scheduled hash audit", "task_id", taskID, "error", err)
+	if len(dueAudits) > 0 {
+		slices.SortFunc(dueAudits, func(a, b dueAudit) int {
+			if d := cmp.Compare(taskPriorityRank(a.priority), taskPriorityRank(b.priority)); d != 0 {
+				return d
+			}
+			return cmp.Compare(a.taskID, b.taskID)
+		})
+		for _, audit := range dueAudits {
+			if _, err := s.StartAudit(ctx, audit.taskID, TriggerSchedule); err != nil && !errors.Is(err, ErrTaskAlreadyRunning) {
+				slog.Warn("could not start scheduled hash audit", "task_id", audit.taskID, "error", err)
+			}
 		}
 	}
 	if len(toFinalize) != 0 {

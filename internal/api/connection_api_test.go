@@ -584,3 +584,150 @@ func TestTaskNoNameUniqueLocalPathAndNoNesting(t *testing.T) {
 		t.Fatalf("POST Photos/2026 after same-remote parent deletion expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+type priorityTestOpener struct {
+	openFn func(ctx context.Context, remotePath string) (provider.Backend, bool, error)
+}
+
+func (o *priorityTestOpener) OpenBackend(ctx context.Context, _ string, remotePath string) (provider.Backend, bool, error) {
+	return o.openFn(ctx, remotePath)
+}
+
+func TestRunAndResumeRemoteHonorTaskPriority(t *testing.T) {
+	srv, localRoot := setupTestServer(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{
+		ID: "rem-prio-batch", Name: "BatchPriority", Driver: "webdav",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create tasks with high/medium earlier and low-priority tasks newest so
+	// ListTasks (ORDER BY created_at DESC) returns low-priority tasks first.
+	specs := []struct {
+		id         string
+		remotePath string
+		priority   string
+		createdAt  int64
+	}{
+		{id: "t-high", remotePath: "/photos", priority: store.TaskPriorityHigh, createdAt: 100},
+		{id: "t-med", remotePath: "/docs", priority: store.TaskPriorityMedium, createdAt: 200},
+		{id: "t-low-1", remotePath: "/comics", priority: store.TaskPriorityLow, createdAt: 300},
+		{id: "t-low-2", remotePath: "/eagle", priority: store.TaskPriorityLow, createdAt: 400},
+	}
+	for _, tc := range specs {
+		localPath := filepath.Join(localRoot, tc.id)
+		if err := os.Mkdir(localPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.store.CreateTask(ctx, store.SyncTask{
+			ID:         tc.id,
+			RemoteID:   "rem-prio-batch",
+			LocalPath:  localPath,
+			RemotePath: tc.remotePath,
+			Priority:   tc.priority,
+			Mode:       string(engine.ModeUploadOnly),
+			Enabled:    true,
+			CreatedAt:  tc.createdAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	started := make(chan string, 8)
+	var gateMu = make(chan chan struct{}, 1)
+	gate1 := make(chan struct{})
+	gateMu <- gate1
+
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
+	opener := &priorityTestOpener{openFn: func(runCtx context.Context, remotePath string) (provider.Backend, bool, error) {
+		started <- remotePath
+		g := <-gateMu
+		gateMu <- g
+		select {
+		case <-g:
+		case <-runCtx.Done():
+			return nil, false, runCtx.Err()
+		}
+		return nil, false, context.Canceled
+	}}
+	sched := engine.NewScheduler(adapter, opener, srv.WSHub(), engine.WithTickInterval(time.Hour))
+	defer sched.Stop()
+	if err := sched.UpdateSyncFolderLimit(2, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetRuntime(nil, sched)
+	handler := srv.Handler()
+
+	// 1. POST /api/v1/remotes/{id}/run ("全部立即同步") must dispatch high & medium first,
+	// even though low-priority tasks are newest in ListTasks.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/rem-prio-batch/run", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /remotes/run failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var runResp struct {
+		Data struct {
+			Triggered int `json:"triggered"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &runResp); err != nil {
+		t.Fatal(err)
+	}
+	if runResp.Data.Triggered != 4 {
+		t.Fatalf("triggered = %d, want 4", runResp.Data.Triggered)
+	}
+
+	gotFirst := []string{<-started, <-started}
+	if !((gotFirst[0] == "/photos" && gotFirst[1] == "/docs") || (gotFirst[0] == "/docs" && gotFirst[1] == "/photos")) {
+		t.Fatalf("initial /run batch dispatched %v, want [/photos /docs]", gotFirst)
+	}
+	if !sched.TaskQueued("t-low-1") || !sched.TaskQueued("t-low-2") {
+		t.Fatalf("expected low-priority tasks to be queued while high/medium run")
+	}
+
+	close(gate1)
+	gotNext := []string{<-started, <-started}
+	if !((gotNext[0] == "/comics" && gotNext[1] == "/eagle") || (gotNext[0] == "/eagle" && gotNext[1] == "/comics")) {
+		t.Fatalf("subsequent /run batch dispatched %v, want [/comics /eagle]", gotNext)
+	}
+	for _, tc := range specs {
+		if err := sched.WaitTaskIdle(ctx, tc.id); err != nil {
+			t.Fatalf("WaitTaskIdle(%s): %v", tc.id, err)
+		}
+	}
+
+	// 2. Pause all tasks on the remote, then POST /api/v1/remotes/{id}/resume must also
+	// dispatch high & medium first before low-priority tasks.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/rem-prio-batch/pause", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /remotes/pause failed: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range specs {
+		if err := sched.WaitTaskIdle(ctx, tc.id); err != nil {
+			t.Fatalf("WaitTaskIdle after pause (%s): %v", tc.id, err)
+		}
+	}
+
+	<-gateMu
+	gate2 := make(chan struct{})
+	gateMu <- gate2
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/rem-prio-batch/resume", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /remotes/resume failed: %d %s", rec.Code, rec.Body.String())
+	}
+	gotResumeFirst := []string{<-started, <-started}
+	if !((gotResumeFirst[0] == "/photos" && gotResumeFirst[1] == "/docs") || (gotResumeFirst[0] == "/docs" && gotResumeFirst[1] == "/photos")) {
+		t.Fatalf("initial /resume batch dispatched %v, want [/photos /docs]", gotResumeFirst)
+	}
+	close(gate2)
+	gotResumeNext := []string{<-started, <-started}
+	if !((gotResumeNext[0] == "/comics" && gotResumeNext[1] == "/eagle") || (gotResumeNext[0] == "/eagle" && gotResumeNext[1] == "/comics")) {
+		t.Fatalf("subsequent /resume batch dispatched %v, want [/comics /eagle]", gotResumeNext)
+	}
+}

@@ -626,15 +626,19 @@ func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	affected := 0
+	var toRun []string
 	for _, t := range tasks {
 		if t.RemoteID != id || t.Status != engine.StatusPaused {
 			continue
 		}
 		if s.scheduler != nil {
 			resumeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			err := s.scheduler.Resume(resumeCtx, t.ID)
+			err := s.scheduler.Unpause(resumeCtx, t.ID)
 			cancel()
-			if err == nil || errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			if err == nil {
+				affected++
+				toRun = append(toRun, t.ID)
+			} else if errors.Is(err, engine.ErrTaskAlreadyRunning) {
 				affected++
 			}
 		} else {
@@ -645,6 +649,9 @@ func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	if s.scheduler != nil && len(toRun) > 0 {
+		s.scheduler.RunNowBatch(context.Background(), toRun, engine.TriggerManual)
 	}
 
 	writeData(w, http.StatusOK, map[string]any{
@@ -669,16 +676,17 @@ func (s *Server) handleRunRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	triggered := 0
+	var taskIDs []string
 	for _, t := range tasks {
 		if t.RemoteID != id || !t.Enabled || t.Status == engine.StatusCircuitOpen {
 			continue
 		}
-		if s.scheduler != nil {
-			if err := s.scheduler.RunNow(context.Background(), t.ID, engine.TriggerManual); err == nil {
-				triggered++
-			}
-		}
+		taskIDs = append(taskIDs, t.ID)
+	}
+
+	triggered := 0
+	if s.scheduler != nil && len(taskIDs) > 0 {
+		triggered = s.scheduler.RunNowBatch(context.Background(), taskIDs, engine.TriggerManual)
 	}
 
 	writeData(w, http.StatusOK, map[string]any{
