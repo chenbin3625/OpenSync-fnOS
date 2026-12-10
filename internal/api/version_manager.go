@@ -263,7 +263,7 @@ func (m *FileVersionManager) CaptureRemote(
 		_ = tmp.Close()
 		return fmt.Errorf("remote version source %q changed during capture", clean)
 	}
-	if !task.CryptEnabled && before.Size > 0 && size != before.Size {
+	if !task.CryptEnabled && !task.CompressionEnabled && before.Size > 0 && size != before.Size {
 		_ = tmp.Close()
 		return fmt.Errorf("remote version source %q size changed during capture: got %d, want %d", clean, size, before.Size)
 	}

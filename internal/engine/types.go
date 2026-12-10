@@ -157,6 +157,7 @@ type ProviderCaps struct {
 	ModTimeWindowSec   int64 `json:"mod_time_window_sec"`
 	CaseInsensitive    bool  `json:"case_insensitive"`
 	CryptEnabled       bool  `json:"crypt_enabled"`
+	CompressionEnabled bool  `json:"compression_enabled"`
 }
 
 // ExecutorConfig configures optional runtime behavior for Executor.

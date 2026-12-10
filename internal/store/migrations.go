@@ -368,6 +368,15 @@ CREATE INDEX IF NOT EXISTS idx_audit_items_run_status_path ON audit_items(run_id
 CREATE INDEX IF NOT EXISTS idx_audit_items_run_path ON audit_items(run_id, rel_path);
 `,
 	},
+	{
+		version: 13,
+		name:    "task_client_side_compression",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN compression_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_tasks ADD COLUMN compression_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE sync_tasks ADD COLUMN compression_level INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

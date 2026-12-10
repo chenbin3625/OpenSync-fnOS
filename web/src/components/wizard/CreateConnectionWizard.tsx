@@ -4870,6 +4870,9 @@ export default function CreateConnectionWizard({
   const [cryptFilenameEnc, setCryptFilenameEnc] = useState('standard');
   const [cryptDirNameEnc, setCryptDirNameEnc] = useState(true);
   const [cryptAck, setCryptAck] = useState(false);
+  const [compressionEnabled, setCompressionEnabled] = useState(false);
+  const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
+  const [compressionLevel, setCompressionLevel] = useState(0);
 
   // Step 2 bottom-left Advanced Settings sub-modal
   const [advOpen, setAdvOpen] = useState(false);
@@ -5243,6 +5246,9 @@ export default function CreateConnectionWizard({
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
         max_file_size_bytes: Math.max(0, Math.round(maxFileSizeMB)) * 1024 * 1024,
         mass_delete_threshold: Math.min(1, Math.max(0.1, massDeleteThresholdPct / 100)),
+        compression_enabled: compressionEnabled,
+        compression_mode: compressionEnabled ? compressionMode : '',
+        compression_level: compressionEnabled ? compressionLevel : 0,
       });
 
       // Mark completed before any further calls so modal close never deletes the remote
@@ -5759,6 +5765,59 @@ export default function CreateConnectionWizard({
                   </>
                 )}
               </Card>
+
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                <div style={FIELD_HEADER_STYLE}>
+                  <Checkbox
+                    checked={compressionEnabled}
+                    onChange={(e) => setCompressionEnabled(Boolean(e.target.checked))}
+                  >
+                    <Text strong>客户端压缩（rclone compress）</Text>
+                  </Checkbox>
+                  <Text size="small" type="tertiary">
+                    云端使用可被上游 rclone 读取的压缩布局；首次同步后不能切换布局。
+                  </Text>
+                </div>
+                {compressionEnabled && (
+                  <div className="cs-grid-2">
+                    <div style={FIELD_STYLE}>
+                      <label style={LABEL_STYLE}>压缩算法</label>
+                      <Select
+                        value={compressionMode}
+                        style={{ width: '100%' }}
+                        optionList={[
+                          { value: 'gzip', label: 'gzip（兼容性优先）' },
+                          { value: 'zstd', label: 'zstd（速度与压缩率更均衡）' },
+                        ]}
+                        onChange={(value) => {
+                          setCompressionMode(value === 'zstd' ? 'zstd' : 'gzip');
+                          setCompressionLevel(0);
+                        }}
+                      />
+                    </div>
+                    <div style={FIELD_STYLE}>
+                      <label style={LABEL_STYLE}>压缩级别（0=默认）</label>
+                      <InputNumber
+                        value={compressionLevel}
+                        min={compressionMode === 'zstd' ? 0 : -2}
+                        max={compressionMode === 'zstd' ? 4 : 9}
+                        style={{ width: '100%' }}
+                        onChange={(value) => {
+                          const next = Number(value) || 0;
+                          setCompressionLevel(
+                            compressionMode === 'zstd'
+                              ? Math.max(0, Math.min(4, next))
+                              : Math.max(-2, Math.min(9, next)),
+                          );
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </Card>
             </>
           )}
 
@@ -5818,6 +5877,12 @@ export default function CreateConnectionWizard({
                       value: cryptEnabled
                         ? `已启用 (rclone crypt · ${cryptFilenameEnc}${cryptFilenameEnc !== 'off' && cryptDirNameEnc ? ' · 含目录名加密' : ''}${cryptPassword2 ? ' · 含盐值' : ''})`
                         : '未启用（明文传输）',
+                    },
+                    {
+                      key: '客户端压缩',
+                      value: compressionEnabled
+                        ? `已启用 (${compressionMode} · level ${compressionLevel || '自动'})`
+                        : '未启用',
                     },
                     {
                       key: '文件过滤',

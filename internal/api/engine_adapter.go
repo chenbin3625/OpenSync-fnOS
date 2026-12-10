@@ -136,6 +136,7 @@ var (
 	_ engine.ConflictBatchStore   = (*StoreEngineAdapter)(nil)
 	_ engine.AuditStore           = (*StoreEngineAdapter)(nil)
 	_ engine.BackendOpener        = (*StoreEngineAdapter)(nil)
+	_ engine.TaskBackendOpener    = (*StoreEngineAdapter)(nil)
 )
 
 // NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
@@ -148,6 +149,18 @@ func NewStoreEngineAdapter(st *store.Store, cipher *config.Cipher, factory *prov
 }
 
 func (a *StoreEngineAdapter) OpenBackend(ctx context.Context, remoteID, remotePath string) (provider.Backend, bool, error) {
+	return a.OpenTaskBackend(ctx, remoteID, remotePath, false, "", 0)
+}
+
+// OpenTaskBackend opens a backend with the task's client-side compression
+// settings so the rclone section chain matches the engine's metadata model.
+func (a *StoreEngineAdapter) OpenTaskBackend(
+	ctx context.Context,
+	remoteID, remotePath string,
+	compressionEnabled bool,
+	compressionMode string,
+	compressionLevel int,
+) (provider.Backend, bool, error) {
 	rem, err := a.store.GetRemote(ctx, a.cipher, remoteID)
 	if err != nil {
 		return nil, false, err
@@ -157,15 +170,18 @@ func (a *StoreEngineAdapter) OpenBackend(ctx context.Context, remoteID, remotePa
 		return nil, false, err
 	}
 	b, err := a.factory.Open(ctx, provider.RemoteSpec{
-		ID:           rem.ID,
-		Revision:     rem.Revision,
-		Driver:       driver,
-		Config:       rem.Config,
-		ProxyURL:     rem.ProxyURL,
-		CryptEnabled: rem.CryptEnabled,
-		CryptConfig:  rem.CryptConfig,
-		RateLimitQPS: rem.RateLimitQPS,
-		RemoteRoot:   remotePath,
+		ID:                 rem.ID,
+		Revision:           rem.Revision,
+		Driver:             driver,
+		Config:             rem.Config,
+		ProxyURL:           rem.ProxyURL,
+		CryptEnabled:       rem.CryptEnabled,
+		CryptConfig:        rem.CryptConfig,
+		CompressionEnabled: compressionEnabled,
+		CompressionMode:    compressionMode,
+		CompressionLevel:   compressionLevel,
+		RateLimitQPS:       rem.RateLimitQPS,
+		RemoteRoot:         remotePath,
 	})
 	if err != nil {
 		return nil, rem.CryptEnabled, err
@@ -222,7 +238,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 			bwDown = rem.BandwidthDownKBps
 		}
 	}
-	supportsDelta := remoteDeltaCapability(rem)
+	supportsDelta := !t.CompressionEnabled && remoteDeltaCapability(rem)
 	scanInterval, deltaInterval := effectiveTaskIntervals(t.ScanIntervalSec, t.DeltaIntervalSec, rem.PollingIntervalSec)
 	strictHashVerification := false
 	if settings, serr := a.store.GetSettings(ctx); serr == nil {
@@ -254,6 +270,9 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		Enabled:                t.Enabled,
 		Status:                 t.Status,
 		CryptEnabled:           cryptEnabled,
+		CompressionEnabled:     t.CompressionEnabled,
+		CompressionMode:        t.CompressionMode,
+		CompressionLevel:       t.CompressionLevel,
 		SupportsDelta:          supportsDelta,
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,

@@ -76,6 +76,9 @@ type TaskSpec struct {
 	Enabled             bool           `json:"enabled"`
 	Status              string         `json:"status"`
 	CryptEnabled        bool           `json:"crypt_enabled"`
+	CompressionEnabled  bool           `json:"compression_enabled"`
+	CompressionMode     string         `json:"compression_mode"`
+	CompressionLevel    int            `json:"compression_level"`
 	SupportsDelta       bool           `json:"-"`
 	RemoteCursor        string         `json:"remote_cursor"`
 	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
@@ -214,6 +217,13 @@ type BackendOpener interface {
 	OpenBackend(ctx context.Context, remoteID, remotePath string) (provider.Backend, bool /* cryptEnabled */, error)
 }
 
+// TaskBackendOpener optionally receives task-level compression settings when
+// opening a backend. Implementations that do not support compression can keep
+// implementing only BackendOpener.
+type TaskBackendOpener interface {
+	OpenTaskBackend(ctx context.Context, remoteID, remotePath string, compressionEnabled bool, compressionMode string, compressionLevel int) (provider.Backend, bool /* cryptEnabled */, error)
+}
+
 // EventSink broadcasts live sync events (transfer.snapshot, task.state, conflict.new,
 // remote.alert, system.alert) to connected WebSocket clients.
 type EventSink interface {
@@ -261,5 +271,6 @@ func ProviderCapsFromBackend(caps provider.Capabilities, cryptEnabled bool) Prov
 		ModTimeWindowSec:   1,
 		CaseInsensitive:    caps.CaseInsensitive,
 		CryptEnabled:       cryptEnabled,
+		CompressionEnabled: caps.CompressionEnabled,
 	}
 }

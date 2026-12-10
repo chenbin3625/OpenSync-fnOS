@@ -128,6 +128,10 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 
 在连接的 **设置 → 数据加密** 中开启 `rclone crypt` 后，云端文件名与内容均为密文。该格式不绑定本应用，随时可以按 [rclone crypt 独立解密恢复指南](docs/RCLONE_CRYPT_DECRYPT.md) 使用官方 `rclone` 恢复数据。
 
+### 压缩
+
+任务设置中可开启 **客户端压缩**，选择 `gzip` 或 `zstd`。云端使用标准 `rclone compress` 布局，可与 `rclone crypt` 叠加；首次同步后不能切换压缩布局或算法，只能调整压缩级别。恢复时可使用官方 `rclone` 的 `compress` remote 读取，任务级压缩与加密都不会绑定本应用。
+
 ### 网络代理
 
 全局设置中可配置 HTTP / HTTPS / SOCKS5 代理，并允许单个云盘强制直连或使用独立代理。适合国内直连夸克、UC、123 云盘，同时通过代理访问 OneDrive、Google Drive 的场景。

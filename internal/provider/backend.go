@@ -124,6 +124,7 @@ type Capabilities struct {
 	AllowsDuplicateName bool     `json:"allows_duplicate_name"`
 	DefaultConcurrency  int      `json:"default_concurrency"`
 	DefaultQPS          float64  `json:"default_qps"`
+	CompressionEnabled  bool     `json:"compression_enabled"`
 }
 
 // DefaultCapabilities returns the baseline capabilities for a given driver.

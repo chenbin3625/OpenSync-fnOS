@@ -11,6 +11,7 @@ import (
 	"time"
 
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
+	_ "github.com/rclone/rclone/backend/compress"
 	_ "github.com/rclone/rclone/backend/crypt"
 	_ "github.com/rclone/rclone/backend/drive"
 	_ "github.com/rclone/rclone/backend/dropbox"
@@ -37,6 +38,7 @@ type RcloneBackend struct {
 	driver             DriverType
 	rfs                fs.Fs
 	cryptEnabled       bool
+	compressionEnabled bool
 	proxyURL           string
 	insecureSkipVerify bool
 	rateLimitQPS       float64
@@ -58,14 +60,15 @@ func NewRcloneBackend(
 	driver DriverType,
 	rfs fs.Fs,
 	cryptEnabled bool,
+	compressionEnabled bool,
 	proxyURL string,
 	insecureSkipVerify bool,
 	rateLimitQPS float64,
 	delta DeltaProvider,
 	onClose func() error,
 ) *RcloneBackend {
-	caps := computeCapabilities(driver, rfs, cryptEnabled, rateLimitQPS)
-	if cryptEnabled {
+	caps := computeCapabilities(driver, rfs, cryptEnabled, compressionEnabled, rateLimitQPS)
+	if cryptEnabled || compressionEnabled {
 		delta = nil
 	}
 	var pacer *AdaptivePacer
@@ -76,6 +79,7 @@ func NewRcloneBackend(
 		driver:             driver,
 		rfs:                rfs,
 		cryptEnabled:       cryptEnabled,
+		compressionEnabled: compressionEnabled,
 		proxyURL:           strings.TrimSpace(proxyURL),
 		insecureSkipVerify: insecureSkipVerify,
 		rateLimitQPS:       rateLimitQPS,
@@ -125,7 +129,7 @@ func (b *RcloneBackend) recordPacerOutcome(err error) {
 	}
 }
 
-func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled bool, rateLimitQPS float64) Capabilities {
+func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled, compressionEnabled bool, rateLimitQPS float64) Capabilities {
 	caps := DefaultCapabilities(driver)
 
 	if rfs != nil {
@@ -154,10 +158,19 @@ func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled bool, rateLi
 	}
 
 	if cryptEnabled {
-		// Drive delta clients return the underlying ciphertext namespace.
+		// Crypt exposes a transformed namespace. Delta clients return the
+		// underlying raw namespace, and local plaintext hashes must never be
+		// compared with the remote ciphertext representation.
 		caps.PreferredHash = HashNone
 		caps.SupportsDelta = false
 	}
+	if compressionEnabled {
+		// Compression exposes a transformed remote representation but local
+		// hashing still uses the provider's preferred plaintext algorithm.
+		caps.SupportsDelta = false
+	}
+
+	caps.CompressionEnabled = compressionEnabled
 
 	if rateLimitQPS > 0 {
 		caps.DefaultQPS = rateLimitQPS
@@ -633,9 +646,9 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 	rawObj := unwrapObject(obj)
 
 	size := obj.Size()
-	if b.cryptEnabled && rawObj != nil {
-		// Record the remote ciphertext size so tree_baseline tracks remote ciphertext metadata
-		// independently from local plaintext size (see DESIGN.md §3.3).
+	if (b.cryptEnabled || b.compressionEnabled) && rawObj != nil {
+		// Record the remote storage size (compressed and/or encrypted) so
+		// tree_baseline keeps it independent from the local plaintext size.
 		size = rawObj.Size()
 	}
 
@@ -650,7 +663,7 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 	}
 
 	hashTarget := obj
-	if b.cryptEnabled && rawObj != nil {
+	if (b.cryptEnabled || b.compressionEnabled) && rawObj != nil {
 		hashTarget = rawObj
 	}
 	hashAlgo, hashVal := extractObjectHash(ctx, hashTarget, b.driver)

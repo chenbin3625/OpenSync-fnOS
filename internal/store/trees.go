@@ -710,13 +710,14 @@ func (s *Store) GetTask(ctx context.Context, id string) (SyncTask, error) {
 func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState, error) {
 	var rt TaskRuntimeState
 	var rulesRaw string
-	var watchFlag, enabledFlag int
+	var watchFlag, enabledFlag, compressionFlag int
 	var rootDev, rootIno int64
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
+		       compression_enabled, compression_mode, compression_level,
 		       enabled, status, last_error,
 		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, last_full_scan_at, local_root_dev, local_root_ino,
 		       last_sync_at, next_sync_at, created_at, updated_at
@@ -726,6 +727,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &watchFlag,
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MinFileSizeBytes, &rt.Task.MaxFileSizeBytes, &rt.Task.MassDeleteThreshold,
+		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
 		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rt.LastFullScanAt, &rootDev, &rootIno,
 		&rt.Task.LastSyncAt, &rt.Task.NextSyncAt, &rt.Task.CreatedAt, &rt.Task.UpdatedAt,
@@ -738,6 +740,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	}
 	rt.Task.WatchEnabled = watchFlag == 1
 	rt.Task.Enabled = enabledFlag == 1
+	rt.Task.CompressionEnabled = compressionFlag == 1
 	rt.LocalRootDev, rt.LocalRootIno = uint64(rootDev), uint64(rootIno)
 	if err := json.Unmarshal([]byte(rulesRaw), &rt.Task.IgnoreRules); err != nil {
 		return TaskRuntimeState{}, fmt.Errorf("decode task %s ignore rules: %w", id, err)

@@ -1021,6 +1021,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的路径分隔符或目录段")
 		return
 	}
+	if err := s.validateTaskCompression(r.Context(), req.RemoteID, req.CompressionEnabled); err != nil {
+		writeError(w, http.StatusBadRequest, "COMPRESSION_UNSUPPORTED", err.Error())
+		return
+	}
 	switch req.Mode {
 	case "upload_only", "download_only", "bidirectional":
 	default:
@@ -1072,6 +1076,24 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusCreated, created)
+}
+
+func (s *Server) validateTaskCompression(ctx context.Context, remoteID string, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	rem, err := s.store.GetRemote(ctx, s.cipher, remoteID)
+	if err != nil {
+		return fmt.Errorf("load remote for compression validation: %w", err)
+	}
+	driver, err := provider.ParseDriverType(rem.Driver)
+	if err != nil {
+		return err
+	}
+	if !provider.CompressionSupported(driver) {
+		return fmt.Errorf("当前连接类型 %s 不支持客户端压缩", rem.Driver)
+	}
+	return nil
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {

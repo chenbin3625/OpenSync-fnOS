@@ -494,11 +494,7 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 
 	opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	rem, err := s.store.GetRemote(opCtx, s.cipher, task.RemoteID)
-	if err != nil {
-		return false, fmt.Errorf("load remote %s: %w", task.RemoteID, err)
-	}
-	backend, err := s.openRemoteBackend(opCtx, rem, task.RemotePath)
+	rem, backend, err := s.openTaskBackend(opCtx, task)
 	if err != nil {
 		return false, fmt.Errorf("open remote backend: %w", err)
 	}

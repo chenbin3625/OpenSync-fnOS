@@ -281,15 +281,31 @@ func (s *Server) remoteProxySnapshot(ctx context.Context, rem store.Remote) (res
 	return strings.TrimSpace(settings.ProxyURL), &settings.ProxyURL, nil
 }
 
-func (s *Server) openRemoteBackend(ctx context.Context, rem store.Remote, remotePath string) (provider.Backend, error) {
-	return s.openRemoteBackendWithProxy(ctx, rem, remotePath, nil)
+func (s *Server) openRemoteBackend(
+	ctx context.Context,
+	rem store.Remote,
+	remotePath string,
+	compressionEnabled bool,
+	compressionMode string,
+	compressionLevel int,
+) (provider.Backend, error) {
+	return s.openRemoteBackendWithProxyOptions(ctx, rem, remotePath, nil, true, compressionEnabled, compressionMode, compressionLevel)
 }
 
 func (s *Server) openRemoteBackendWithProxy(ctx context.Context, rem store.Remote, remotePath string, resolvedProxyURL *string) (provider.Backend, error) {
-	return s.openRemoteBackendWithProxyOptions(ctx, rem, remotePath, resolvedProxyURL, true)
+	return s.openRemoteBackendWithProxyOptions(ctx, rem, remotePath, resolvedProxyURL, true, false, "", 0)
 }
 
-func (s *Server) openRemoteBackendWithProxyOptions(ctx context.Context, rem store.Remote, remotePath string, resolvedProxyURL *string, persistCredentialRefresh bool) (provider.Backend, error) {
+func (s *Server) openRemoteBackendWithProxyOptions(
+	ctx context.Context,
+	rem store.Remote,
+	remotePath string,
+	resolvedProxyURL *string,
+	persistCredentialRefresh bool,
+	compressionEnabled bool,
+	compressionMode string,
+	compressionLevel int,
+) (provider.Backend, error) {
 	if s.factory == nil {
 		return nil, errors.New("storage provider factory is not initialized")
 	}
@@ -310,6 +326,9 @@ func (s *Server) openRemoteBackendWithProxyOptions(ctx context.Context, rem stor
 		ResolvedProxyURL:      resolvedProxyURL,
 		CryptEnabled:          rem.CryptEnabled,
 		CryptConfig:           rem.CryptConfig,
+		CompressionEnabled:    compressionEnabled,
+		CompressionMode:       compressionMode,
+		CompressionLevel:      compressionLevel,
 		RateLimitQPS:          rem.RateLimitQPS,
 		RemoteRoot:            remotePath,
 		SkipCredentialRefresh: !persistCredentialRefresh,
@@ -816,7 +835,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 	case string(provider.DriverBaiduPan):
 		accountInfo, testErr = s.testBaiduPanRemote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverS3):
-		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh)
+		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh, false, "", 0)
 		if oerr != nil {
 			testErr = oerr
 		} else {
@@ -841,7 +860,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 			}
 		}
 	default:
-		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh)
+		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh, false, "", 0)
 		if oerr != nil {
 			testErr = oerr
 		} else {

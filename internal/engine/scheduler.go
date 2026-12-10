@@ -1473,7 +1473,18 @@ func (s *Scheduler) executeTaskRun(
 		return
 	}
 
-	backend, cryptEnabled, err := s.opener.OpenBackend(runCtx, spec.RemoteID, spec.RemotePath)
+	var (
+		backend      provider.Backend
+		cryptEnabled bool
+	)
+	if taskOpener, ok := s.opener.(TaskBackendOpener); ok {
+		backend, cryptEnabled, err = taskOpener.OpenTaskBackend(
+			runCtx, spec.RemoteID, spec.RemotePath,
+			spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel,
+		)
+	} else {
+		backend, cryptEnabled, err = s.opener.OpenBackend(runCtx, spec.RemoteID, spec.RemotePath)
+	}
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
 			s.markAuthExpired(runCtx, tr, spec, err)
@@ -1491,6 +1502,8 @@ func (s *Scheduler) executeTaskRun(
 
 	spec.CryptEnabled = spec.CryptEnabled || cryptEnabled
 	caps := backend.Capabilities()
+	compressionEnabled := spec.CompressionEnabled || caps.CompressionEnabled
+	spec.CompressionEnabled = compressionEnabled
 
 	s.mu.Lock()
 	tr.supportsDelta = caps.SupportsDelta
@@ -1711,7 +1724,8 @@ func (s *Scheduler) executeTaskRun(
 	}
 
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled)
-	if !spec.CryptEnabled {
+	diffCaps.CompressionEnabled = compressionEnabled
+	if !spec.CryptEnabled && !compressionEnabled {
 		var loadPrevLocal func() map[string]LocalEntry
 		if hasLocalTreeLoad {
 			loadPrevLocal = func() map[string]LocalEntry {

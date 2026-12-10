@@ -1629,7 +1629,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 	remSize := remEntry.Size
 	if a.EntryType == EntryDir {
 		remSize = 0
-	} else if remSize == 0 && !s.task.CryptEnabled {
+	} else if remSize == 0 && !s.task.CryptEnabled && !s.task.CompressionEnabled {
 		remSize = locSize
 	}
 
@@ -1780,7 +1780,10 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	// in-run provider caches instead of re-enumerating every ancestor per file.
 	putCtx := s.execCtx
 	var resumePath string
-	if s.exec.uploadResumeDir != "" && !s.task.CryptEnabled {
+	// Compressed remotes are wrapped by rclone compress, which streams a
+	// transformed representation and cannot reuse native plaintext multipart
+	// upload state. Degrade to a full retry instead of resuming unsafely.
+	if s.exec.uploadResumeDir != "" && !s.task.CryptEnabled && !s.task.CompressionEnabled {
 		if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
 			sum := sha256.Sum256([]byte(relPath))
 			resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
@@ -1808,7 +1811,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 
 	// Capture authoritative remote metadata (especially real remote mtime/ETag/ciphertext size)
 	// via Stat if Put omitted them.
-	if remEntry.ModTime.IsZero() || (remEntry.Size == 0 && (size > 0 || s.task.CryptEnabled)) {
+	if remEntry.ModTime.IsZero() || (remEntry.Size == 0 && (size > 0 || s.task.CryptEnabled || s.task.CompressionEnabled)) {
 		if stEntry, stErr := s.backend.Stat(s.execCtx, relPath); stErr == nil {
 			remEntry = stEntry
 		} else if errors.Is(stErr, provider.ErrAuthExpired) {
@@ -1823,7 +1826,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 			localHash = sumHex
 		}
 	}
-	if localHash == "" && !s.task.CryptEnabled && remEntry.Hash != "" &&
+	if localHash == "" && !s.task.CryptEnabled && !s.task.CompressionEnabled && remEntry.Hash != "" &&
 		hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {
 		localHashAlgo = normalizeHashAlgo(remEntry.HashAlgo)
 		localHash = strings.ToLower(strings.TrimSpace(remEntry.Hash))
@@ -1840,7 +1843,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	}
 
 	remSize := remEntry.Size
-	if remSize == 0 && !s.task.CryptEnabled {
+	if remSize == 0 && !s.task.CryptEnabled && !s.task.CompressionEnabled {
 		remSize = size
 	}
 
@@ -1943,7 +1946,8 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 
 	remoteHashAlgo := provider.HashAlgo(normalizeHashAlgo(provider.HashAlgo(remMeta.HashAlgo)))
 	remoteHash := strings.ToLower(strings.TrimSpace(remMeta.Hash))
-	verifyHash := !s.task.CryptEnabled && isSupportedHashAlgo(remoteHashAlgo) && remoteHash != ""
+	verifyHash := !s.task.CryptEnabled && !s.task.CompressionEnabled &&
+		isSupportedHashAlgo(remoteHashAlgo) && remoteHash != ""
 	tmpName := downloadTempPath(dirName, s.task.ID, relPath, string(remoteHashAlgo), remoteHash)
 	tmpPath := localAbsPath(s.task.LocalPath, tmpName)
 	s.suppress(tmpPath)
@@ -2037,8 +2041,9 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		return BaselineEntry{}, 0, fmt.Errorf("close temp file %q: %w", relPath, closeErr)
 	}
 
-	// Verify plaintext byte length when known (skipped for crypt where RemoteEntry.Size is ciphertext).
-	if !s.task.CryptEnabled && hasRem && remMeta.Size >= 0 && totalWritten != remMeta.Size {
+	// Verify plaintext byte length when known. Crypt/compression expose a remote
+	// representation size, so plaintext byte counts cannot be compared to it.
+	if !s.task.CryptEnabled && !s.task.CompressionEnabled && hasRem && remMeta.Size >= 0 && totalWritten != remMeta.Size {
 		_ = s.localRoot.Remove(tmpName)
 		return BaselineEntry{}, 0, fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, remMeta.Size)
 	}

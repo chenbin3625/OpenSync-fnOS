@@ -661,7 +661,7 @@ func populateCrossSideLocalHashes(
 	caps ProviderCaps,
 	report *LocalScanReport,
 ) error {
-	if caps.CryptEnabled || root == nil || len(localSnap) == 0 || len(remoteSnap) == 0 {
+	if caps.CryptEnabled || caps.CompressionEnabled || root == nil || len(localSnap) == 0 || len(remoteSnap) == 0 {
 		return nil
 	}
 

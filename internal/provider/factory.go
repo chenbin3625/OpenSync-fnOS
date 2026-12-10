@@ -16,6 +16,8 @@ import (
 
 	"github.com/oklog/ulid/v2"
 	"github.com/rclone/rclone/fs"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 )
 
 // RemoteSpec describes everything needed to open a configured cloud storage Backend,
@@ -28,8 +30,13 @@ type RemoteSpec struct {
 	ProxyURL     string
 	CryptEnabled bool
 	CryptConfig  map[string]string
-	RateLimitQPS float64
-	RemoteRoot   string // task-specific remote path prefix, e.g. "/Photos"
+	// CompressionEnabled wraps the remote with rclone's compress backend after
+	// any crypt wrapper so plaintext is compressed before it is encrypted.
+	CompressionEnabled bool
+	CompressionMode    string
+	CompressionLevel   int
+	RateLimitQPS       float64
+	RemoteRoot         string // task-specific remote path prefix, e.g. "/Photos"
 	// ResolvedProxyURL fixes the effective proxy for this operation, including an empty value.
 	ResolvedProxyURL *string
 	// SkipCredentialRefresh lets a read-only connectivity probe use the current Huawei token.
@@ -307,6 +314,15 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if strings.TrimSpace(spec.ID) == "" {
 		return nil, errors.New("remote spec ID must not be empty")
 	}
+	compressionMode, compressionLevel, err := compression.Normalize(spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel)
+	if err != nil {
+		return nil, err
+	}
+	spec.CompressionMode, spec.CompressionLevel = compressionMode, compressionLevel
+	compressionEnabled := spec.CompressionEnabled
+	if compressionEnabled && !CompressionSupported(spec.Driver) {
+		return nil, fmt.Errorf("%w: client-side compression is not available for driver %q", ErrUnsupported, spec.Driver)
+	}
 
 	var effectiveProxy string
 	if spec.ResolvedProxyURL != nil {
@@ -333,7 +349,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	pacer := f.getOrCreatePacer(spec)
-	if spec.Driver == DriverHuaweiDrive && !spec.CryptEnabled {
+	if spec.Driver == DriverHuaweiDrive && !spec.CryptEnabled && !compressionEnabled {
 		return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer, persistUpdate)
 	}
 	var nutstore *nutstoreBackend
@@ -343,7 +359,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !spec.CryptEnabled {
+		if !spec.CryptEnabled && !compressionEnabled {
 			if remoteRoot != "" {
 				return &rootScopedBackend{inner: nutstore, root: remoteRoot}, nil
 			}
@@ -352,53 +368,53 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
-	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled {
+	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectQuark(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct 123Pan (no crypt): use the dual-protocol 123Pan client directly without rclone overhead.
-	if spec.Driver == DriverPan123 && !spec.CryptEnabled {
+	if spec.Driver == DriverPan123 && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectPan123(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct Tianyi Cloud 189PC (no crypt).
-	if spec.Driver == DriverCloud189 && !spec.CryptEnabled {
+	if spec.Driver == DriverCloud189 && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectCloud189(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct China Mobile Cloud Drive 139 (no crypt).
-	if spec.Driver == DriverCloud139 && !spec.CryptEnabled {
+	if spec.Driver == DriverCloud139 && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectCloud139(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
-	if spec.Driver == DriverWopan && !spec.CryptEnabled {
+	if spec.Driver == DriverWopan && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectWopan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct 115 Open (no crypt).
-	if spec.Driver == DriverPan115 && !spec.CryptEnabled {
+	if spec.Driver == DriverPan115 && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectPan115(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct AliyunDrive Open (no crypt).
-	if spec.Driver == DriverAliyunDrive && !spec.CryptEnabled {
+	if spec.Driver == DriverAliyunDrive && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectAliyunDrive(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct Baidu Netdisk (no crypt).
-	if spec.Driver == DriverBaiduPan && !spec.CryptEnabled {
+	if spec.Driver == DriverBaiduPan && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectBaiduPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 	// Direct WPS cloud drive (no crypt).
-	if spec.Driver == DriverWPS && !spec.CryptEnabled {
+	if spec.Driver == DriverWPS && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectWPS(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
-	if spec.Driver == DriverXunlei && !spec.CryptEnabled {
+	if spec.Driver == DriverXunlei && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectXunlei(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
-	if spec.Driver == DriverGuangYaPan && !spec.CryptEnabled {
+	if spec.Driver == DriverGuangYaPan && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectGuangYaPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
-	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
+	if spec.Driver == DriverCtFile && !spec.CryptEnabled && !compressionEnabled {
 		backend, err := openCtFile(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
 		if err != nil || remoteRoot == "" {
 			return backend, err
@@ -409,12 +425,12 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	// Direct S3 (no crypt): use the pure-Go S3 client directly without rclone overhead.
-	if spec.Driver == DriverS3 && !spec.CryptEnabled {
+	if spec.Driver == DriverS3 && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectS3(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
 	// Direct PikPak (no crypt): use the native REST + OSS multipart client.
-	if spec.Driver == DriverPikPak && !spec.CryptEnabled {
+	if spec.Driver == DriverPikPak && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectPikPak(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
@@ -454,7 +470,6 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	instanceID := ulid.Make().String()
 	baseSection := sanitizeSectionName(fmt.Sprintf("%s_%s_%s", spec.Driver, spec.ID, instanceID))
 	var baseValues map[string]string
-	var err error
 	if nutstore != nil {
 		baseValues = map[string]string{"type": nutstoreRcloneName}
 	} else {
@@ -516,7 +531,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return nil, fmt.Errorf("configure rclone for remote %q: %w", spec.ID, err)
 	}
 	cryptSection := ""
+	compressSection := ""
 	cleanup := func() error {
+		if compressSection != "" {
+			f.storage.DeleteSection(compressSection)
+		}
 		if cryptSection != "" {
 			f.storage.DeleteSection(cryptSection)
 		}
@@ -541,6 +560,19 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 		cryptSection = name
 		fsSpec = cryptSection + ":"
+	}
+	if compressionEnabled {
+		name := "compress_" + instanceID
+		if err := f.storage.SetSection(name, map[string]string{
+			"type":   "compress",
+			"remote": fsSpec,
+			"mode":   spec.CompressionMode,
+			"level":  strconv.Itoa(compression.EffectiveLevel(spec.CompressionMode, spec.CompressionLevel)),
+		}, nil); err != nil {
+			return nil, fmt.Errorf("configure compression for remote %q: %w", spec.ID, err)
+		}
+		compressSection = name
+		fsSpec = compressSection + ":"
 	}
 
 	effectiveQPS := resolveEffectiveQPS(spec)
@@ -574,6 +606,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		spec.Driver,
 		rfs,
 		spec.CryptEnabled,
+		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
 		spec.RateLimitQPS,
@@ -586,6 +619,21 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 	rb.SetPacer(pacer)
 	return rb, nil
+}
+
+// CompressionSupported reports whether driver has an rclone backend available
+// for the compress wrapper. Unknown or unregistered drivers must fail closed
+// instead of silently falling back to an uncompressed namespace.
+func CompressionSupported(driver DriverType) bool {
+	if !driver.Valid() {
+		return false
+	}
+	name := string(driver)
+	if driver == DriverGDrive {
+		name = "drive"
+	}
+	_, err := fs.Find(name)
+	return err == nil
 }
 
 func (f *Factory) openDirectQuark(
@@ -1412,7 +1460,7 @@ func (f *Factory) buildDeltaClient(
 	remoteRoot string,
 	pacer *AdaptivePacer,
 ) (DeltaProvider, error) {
-	if spec.CryptEnabled {
+	if spec.CryptEnabled || spec.CompressionEnabled {
 		return nil, nil
 	}
 	switch spec.Driver {

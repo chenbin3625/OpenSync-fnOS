@@ -741,9 +741,9 @@ func classifyRemoteFile(rem RemoteEntry, base BaselineEntry, caps ProviderCaps) 
 	expHash := base.RemoteHash
 	expAlgo := base.RemoteHashAlgo
 
-	// When CryptEnabled is true, NEVER cross-read local plaintext fields (Size,
-	// LocalModTimeNs, LocalHash) to evaluate the remote ciphertext side.
-	if !caps.CryptEnabled {
+	// Under client-side crypt/compression, NEVER cross-read local plaintext
+	// fields (Size, LocalModTimeNs, LocalHash) to evaluate the remote side.
+	if !caps.CryptEnabled && !caps.CompressionEnabled {
 		if expSize == 0 && base.Size > 0 && base.RemoteModTimeNs == 0 && base.RemoteETag == "" && base.RemoteHash == "" {
 			expSize = base.Size
 		}
@@ -790,9 +790,10 @@ func classifyRemoteFile(rem RemoteEntry, base BaselineEntry, caps ProviderCaps) 
 }
 
 func sameFileContent(loc LocalEntry, rem RemoteEntry, caps ProviderCaps) bool {
-	// Under client-side encryption, plaintext size/hash and ciphertext size/hash
-	// live in completely different spaces and MUST NEVER be cross-compared.
-	if caps.CryptEnabled {
+	// Under client-side encryption/compression, plaintext size/hash and remote
+	// representation size/hash live in different spaces and MUST NEVER be
+	// cross-compared.
+	if caps.CryptEnabled || caps.CompressionEnabled {
 		return false
 	}
 	if loc.EntryType != EntryFile || rem.EntryType != EntryFile {
@@ -818,7 +819,7 @@ func sameFileBySizeAndModTime(loc LocalEntry, rem RemoteEntry, caps ProviderCaps
 	if strict {
 		return false
 	}
-	if caps.CryptEnabled {
+	if caps.CryptEnabled || caps.CompressionEnabled {
 		return false
 	}
 	if loc.EntryType != EntryFile || rem.EntryType != EntryFile {

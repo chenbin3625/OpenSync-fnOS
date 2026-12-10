@@ -216,7 +216,8 @@ func (s *Server) handleRestoreFileVersion(w http.ResponseWriter, r *http.Request
 	}
 	var backend provider.Backend
 	if side == restoreSideRemote || side == restoreSideBoth {
-		backend, err = s.openRemoteBackend(ctx, rem, runtime.Task.RemotePath)
+		backend, err = s.openRemoteBackend(ctx, rem, runtime.Task.RemotePath,
+			runtime.Task.CompressionEnabled, runtime.Task.CompressionMode, runtime.Task.CompressionLevel)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "REMOTE_OPEN_FAILED", err.Error())
 			return
@@ -225,12 +226,15 @@ func (s *Server) handleRestoreFileVersion(w http.ResponseWriter, r *http.Request
 	}
 
 	taskSpec := engine.TaskSpec{
-		ID:           runtime.Task.ID,
-		RemoteID:     runtime.Task.RemoteID,
-		LocalPath:    runtime.Task.LocalPath,
-		RemotePath:   runtime.Task.RemotePath,
-		Mode:         engine.SyncMode(runtime.Task.Mode),
-		CryptEnabled: rem.CryptEnabled,
+		ID:                 runtime.Task.ID,
+		RemoteID:           runtime.Task.RemoteID,
+		LocalPath:          runtime.Task.LocalPath,
+		RemotePath:         runtime.Task.RemotePath,
+		Mode:               engine.SyncMode(runtime.Task.Mode),
+		CryptEnabled:       rem.CryptEnabled,
+		CompressionEnabled: runtime.Task.CompressionEnabled,
+		CompressionMode:    runtime.Task.CompressionMode,
+		CompressionLevel:   runtime.Task.CompressionLevel,
 	}
 	var (
 		localResult  *versionTarget
@@ -338,7 +342,8 @@ func (s *Server) openTaskBackend(ctx context.Context, task store.SyncTask) (stor
 	if err != nil {
 		return store.Remote{}, nil, fmt.Errorf("load remote: %w", err)
 	}
-	backend, err := s.openRemoteBackend(ctx, rem, task.RemotePath)
+	backend, err := s.openRemoteBackend(ctx, rem, task.RemotePath,
+		task.CompressionEnabled, task.CompressionMode, task.CompressionLevel)
 	if err != nil {
 		return store.Remote{}, nil, fmt.Errorf("open remote backend: %w", err)
 	}
@@ -712,7 +717,8 @@ func (s *Server) updateBaselineAfterRestore(
 	}
 	remote := remoteResult
 	if remote == nil {
-		backend, err := s.openRemoteBackend(ctx, rem, runtime.Task.RemotePath)
+		backend, err := s.openRemoteBackend(ctx, rem, runtime.Task.RemotePath,
+			runtime.Task.CompressionEnabled, runtime.Task.CompressionMode, runtime.Task.CompressionLevel)
 		if err != nil {
 			return false, err
 		}

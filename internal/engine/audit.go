@@ -351,7 +351,18 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		return
 	}
 
-	backend, cryptEnabled, err := s.opener.OpenBackend(runCtx, spec.RemoteID, spec.RemotePath)
+	var (
+		backend      provider.Backend
+		cryptEnabled bool
+	)
+	if taskOpener, ok := s.opener.(TaskBackendOpener); ok {
+		backend, cryptEnabled, err = taskOpener.OpenTaskBackend(
+			runCtx, spec.RemoteID, spec.RemotePath,
+			spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel,
+		)
+	} else {
+		backend, cryptEnabled, err = s.opener.OpenBackend(runCtx, spec.RemoteID, spec.RemotePath)
+	}
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
 			if markOK := s.markRemoteAuthExpiredForAudit(runCtx, spec, err); markOK {

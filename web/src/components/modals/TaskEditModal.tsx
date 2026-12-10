@@ -280,6 +280,9 @@ export default function TaskEditModal({
   const [scanIntervalSec, setScanIntervalSec] = useState<number>(0);
   const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(0);
   const [concurrency, setConcurrency] = useState<number>(3);
+  const [compressionEnabled, setCompressionEnabled] = useState<boolean>(false);
+  const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
+  const [compressionLevel, setCompressionLevel] = useState<number>(0);
   const [bwUpKbps, setBwUpKbps] = useState<number>(0);
   const [bwDownKbps, setBwDownKbps] = useState<number>(0);
   const [massDeletePct, setMassDeletePct] = useState<number>(50);
@@ -320,6 +323,9 @@ export default function TaskEditModal({
       setScanIntervalSec(Math.max(0, task.scan_interval_sec ?? 0));
       setDeltaIntervalSec(Math.max(0, task.delta_interval_sec ?? 0));
       setConcurrency(task.concurrency > 0 ? task.concurrency : 3);
+      setCompressionEnabled(Boolean(task.compression_enabled));
+      setCompressionMode(task.compression_mode === 'zstd' ? 'zstd' : 'gzip');
+      setCompressionLevel(Number(task.compression_level) || 0);
       setBwUpKbps(Math.max(0, task.bandwidth_up_kbps ?? 0));
       setBwDownKbps(Math.max(0, task.bandwidth_down_kbps ?? 0));
       setMassDeletePct(parseMassDeletePct(task.mass_delete_threshold));
@@ -345,6 +351,9 @@ export default function TaskEditModal({
       setScanIntervalSec(0);
       setDeltaIntervalSec(0);
       setConcurrency(3);
+      setCompressionEnabled(false);
+      setCompressionMode('gzip');
+      setCompressionLevel(0);
       setBwUpKbps(0);
       setBwDownKbps(0);
       setMassDeletePct(50);
@@ -602,6 +611,9 @@ export default function TaskEditModal({
       scan_interval_sec: Math.max(0, Math.round(scanIntervalSec)),
       delta_interval_sec: Math.max(0, Math.round(deltaIntervalSec)),
       concurrency: Math.max(1, Math.min(16, Math.round(concurrency))),
+      compression_enabled: compressionEnabled,
+      compression_mode: compressionEnabled ? compressionMode : '',
+      compression_level: compressionEnabled ? Math.round(compressionLevel) : 0,
       bandwidth_up_kbps: Math.max(0, Math.round(bwUpKbps)),
       bandwidth_down_kbps: Math.max(0, Math.round(bwDownKbps)),
       min_file_size_bytes: minFileSizeBytes,
@@ -1182,6 +1194,67 @@ export default function TaskEditModal({
           </div>
         </Col>
       </Row>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
+          <label className="cs-field-label">客户端压缩</label>
+          <Switch
+            size="small"
+            checked={compressionEnabled}
+            disabled={Boolean(task?.last_sync_at)}
+            onChange={setCompressionEnabled}
+          />
+        </div>
+        <Text size="small" type="tertiary">
+          使用上游 rclone compress 布局压缩上传内容，可与客户端加密叠加。任务首次同步后不能切换压缩布局或模式，只能调整压缩级别。
+        </Text>
+        {compressionEnabled && (
+          <Row gutter={[12, 12]} style={{ marginTop: 10 }}>
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">压缩算法</label>
+                <Select
+                  style={{ width: '100%' }}
+                  value={compressionMode}
+                  disabled={Boolean(task?.last_sync_at)}
+                  optionList={[
+                    { value: 'gzip', label: 'gzip（兼容性优先）' },
+                    { value: 'zstd', label: 'zstd（速度与压缩率更均衡）' },
+                  ]}
+                  onChange={(value) => {
+                    const mode = value === 'zstd' ? 'zstd' : 'gzip';
+                    setCompressionMode(mode);
+                    setCompressionLevel(0);
+                  }}
+                />
+              </div>
+            </Col>
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">压缩级别</label>
+                <InputNumber
+                  style={{ width: '100%' }}
+                  value={compressionLevel}
+                  min={compressionMode === 'zstd' ? 0 : -2}
+                  max={compressionMode === 'zstd' ? 4 : 9}
+                  step={1}
+                  onChange={(value) => {
+                    const next = Number(value) || 0;
+                    setCompressionLevel(
+                      compressionMode === 'zstd'
+                        ? Math.max(0, Math.min(4, next))
+                        : Math.max(-2, Math.min(9, next)),
+                    );
+                  }}
+                />
+                <Text size="small" type="tertiary">
+                  0 表示使用算法默认级别。gzip 可用 -2、-1、0–9；zstd 可用 0–4。
+                </Text>
+              </div>
+            </Col>
+          </Row>
+        )}
+      </div>
 
       <div className="cs-field">
         <div className="cs-field-header">

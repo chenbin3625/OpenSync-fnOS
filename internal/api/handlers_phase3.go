@@ -79,6 +79,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		MinFileSizeBytes    *int64    `json:"min_file_size_bytes"`
 		MaxFileSizeBytes    *int64    `json:"max_file_size_bytes"`
 		MassDeleteThreshold *float64  `json:"mass_delete_threshold"`
+		CompressionEnabled  *bool     `json:"compression_enabled"`
+		CompressionMode     *string   `json:"compression_mode"`
+		CompressionLevel    *int      `json:"compression_level"`
 		Enabled             *bool     `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -226,6 +229,19 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		existing.MassDeleteThreshold = th
 	}
+	if req.CompressionEnabled != nil {
+		existing.CompressionEnabled = *req.CompressionEnabled
+	}
+	if req.CompressionMode != nil {
+		existing.CompressionMode = strings.TrimSpace(*req.CompressionMode)
+	}
+	if req.CompressionLevel != nil {
+		existing.CompressionLevel = *req.CompressionLevel
+	}
+	if err := s.validateTaskCompression(r.Context(), existing.RemoteID, existing.CompressionEnabled); err != nil {
+		writeError(w, http.StatusBadRequest, "COMPRESSION_UNSUPPORTED", err.Error())
+		return
+	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
 	}
@@ -239,6 +255,10 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, engine.ErrTaskAlreadyRunning) {
 			writeError(w, http.StatusConflict, "TASK_ALREADY_RUNNING", "请等待当前同步结束后再编辑任务")
+			return
+		}
+		if errors.Is(err, store.ErrCompressionLayoutLocked) {
+			writeError(w, http.StatusConflict, "COMPRESSION_LAYOUT_LOCKED", "任务已经同步过，不能在压缩与非压缩布局之间切换；请新建任务")
 			return
 		}
 		if isNotFound(err) {

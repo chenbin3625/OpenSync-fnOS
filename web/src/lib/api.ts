@@ -671,6 +671,9 @@ export interface SyncTaskItem {
   concurrency: number;
   bandwidth_up_kbps: number;
   bandwidth_down_kbps: number;
+  compression_enabled?: boolean;
+  compression_mode?: 'gzip' | 'zstd' | '';
+  compression_level?: number;
   mass_delete_threshold?: number;
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;

@@ -966,7 +966,7 @@ func TestCryptBackendDoesNotExposeRawDelta(t *testing.T) {
 	for _, driver := range []provider.DriverType{provider.DriverOneDrive, provider.DriverGDrive} {
 		t.Run(string(driver), func(t *testing.T) {
 			raw := provider.NewOneDriveDeltaClient(provider.OneDriveDeltaConfig{})
-			backend := provider.NewRcloneBackend(driver, nil, true, "", false, 0, raw, nil)
+			backend := provider.NewRcloneBackend(driver, nil, true, false, "", false, 0, raw, nil)
 			if backend.Capabilities().SupportsDelta {
 				t.Fatal("crypt backend advertises raw provider delta")
 			}

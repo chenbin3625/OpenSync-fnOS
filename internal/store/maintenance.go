@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 )
 
 // LogFilter defines server-side filtering and cursor pagination options for transfer logs.
@@ -57,6 +59,11 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if t.LocalPath == "" {
 		return errors.New("源目录不能为空")
 	}
+	compressionMode, compressionLevel, err := compression.Normalize(t.CompressionEnabled, t.CompressionMode, t.CompressionLevel)
+	if err != nil {
+		return err
+	}
+	t.CompressionMode, t.CompressionLevel = compressionMode, compressionLevel
 	if t.ConflictPolicy == "" {
 		t.ConflictPolicy = "keep_both_rename_local"
 	}
@@ -107,10 +114,15 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 	defer tx.Rollback()
-	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules string
-	var oldMinFileSizeBytes, oldMaxFileSizeBytes int64
-	err = tx.QueryRowContext(ctx, `SELECT remote_id, local_path, remote_path, ignore_rules_json, min_file_size_bytes, max_file_size_bytes FROM sync_tasks WHERE id = ?`, t.ID).
-		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes)
+	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules, oldCompressionMode string
+	var oldMinFileSizeBytes, oldMaxFileSizeBytes, lastSyncAt int64
+	var oldCompressionEnabled, oldCompressionLevel int
+	err = tx.QueryRowContext(ctx, `
+		SELECT remote_id, local_path, remote_path, ignore_rules_json, min_file_size_bytes, max_file_size_bytes,
+		       compression_enabled, compression_mode, compression_level, last_sync_at
+		FROM sync_tasks WHERE id = ?`, t.ID).
+		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes,
+			&oldCompressionEnabled, &oldCompressionMode, &oldCompressionLevel, &lastSyncAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -120,6 +132,21 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 
 	if err := ValidateTaskLocalPathTx(ctx, tx, remoteID, t.LocalPath, t.ID); err != nil {
 		return err
+	}
+
+	layoutChanged := (oldCompressionEnabled == 1) != t.CompressionEnabled ||
+		(t.CompressionEnabled && oldCompressionMode != t.CompressionMode)
+	if layoutChanged {
+		if lastSyncAt > 0 {
+			return ErrCompressionLayoutLocked
+		}
+		var baselineCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tree_baseline WHERE task_id = ?`, t.ID).Scan(&baselineCount); err != nil {
+			return fmt.Errorf("count baseline for %s: %w", t.ID, err)
+		}
+		if baselineCount > 0 {
+			return ErrCompressionLayoutLocked
+		}
 	}
 
 	now := time.Now().Unix()
@@ -140,6 +167,9 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    min_file_size_bytes = ?,
 		    max_file_size_bytes = ?,
 		    mass_delete_threshold = ?,
+		    compression_enabled = ?,
+		    compression_mode = ?,
+		    compression_level = ?,
 		    enabled = ?,
 		    updated_at = ?
 		WHERE id = ?;
@@ -159,6 +189,9 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.MinFileSizeBytes,
 		t.MaxFileSizeBytes,
 		t.MassDeleteThreshold,
+		boolToInt(t.CompressionEnabled),
+		t.CompressionMode,
+		t.CompressionLevel,
 		boolToInt(t.Enabled),
 		now,
 		t.ID,
@@ -172,13 +205,13 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 			return fmt.Errorf("clear local root binding for %s: %w", t.ID, err)
 		}
 	}
-	if rootChanged || oldIgnoreRules != string(rulesJSON) ||
+	if rootChanged || layoutChanged || oldIgnoreRules != string(rulesJSON) ||
 		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
 			return err
 		}
 	}
-	if rootChanged {
+	if rootChanged || layoutChanged {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM tree_baseline WHERE task_id = ?`, t.ID); err != nil {
 			return fmt.Errorf("clear baseline for %s: %w", t.ID, err)
 		}

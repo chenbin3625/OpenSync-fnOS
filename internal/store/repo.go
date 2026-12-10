@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 )
 
 var (
-	ErrNotFound = errors.New("record not found")
-	ErrConflict = errors.New("record conflict or in use")
+	ErrNotFound                 = errors.New("record not found")
+	ErrConflict                 = errors.New("record conflict or in use")
+	ErrCompressionLayoutLocked  = errors.New("compression layout cannot be changed after the task has synced")
 )
 
 // LocalPathConflictKind identifies how a candidate task local_path conflicts with an existing task.
@@ -174,6 +176,9 @@ type SyncTask struct {
 	MinFileSizeBytes    int64    `json:"min_file_size_bytes"`
 	MaxFileSizeBytes    int64    `json:"max_file_size_bytes"`
 	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
+	CompressionEnabled  bool     `json:"compression_enabled"`
+	CompressionMode     string   `json:"compression_mode"`
+	CompressionLevel    int      `json:"compression_level"`
 	Enabled             bool     `json:"enabled"`
 	Status              string   `json:"status"`
 	LastError           string   `json:"last_error"`
@@ -544,6 +549,11 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	if t.LocalPath == "" {
 		return errors.New("源目录不能为空")
 	}
+	compressionMode, compressionLevel, err := compression.Normalize(t.CompressionEnabled, t.CompressionMode, t.CompressionLevel)
+	if err != nil {
+		return err
+	}
+	t.CompressionMode, t.CompressionLevel = compressionMode, compressionLevel
 	now := time.Now().Unix()
 	if t.CreatedAt == 0 {
 		t.CreatedAt = now
@@ -621,13 +631,15 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 			conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
+			compression_enabled, compression_mode, compression_level,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
+		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel,
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
 	if err != nil {
@@ -643,6 +655,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
+		       compression_enabled, compression_mode, compression_level,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
 	`)
@@ -655,18 +668,20 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	for rows.Next() {
 		var t SyncTask
 		var rulesRaw string
-		var watchFlag, enabledFlag int
+		var watchFlag, enabledFlag, compressionFlag int
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
+			&compressionFlag, &t.CompressionMode, &t.CompressionLevel,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		t.WatchEnabled = watchFlag == 1
 		t.Enabled = enabledFlag == 1
+		t.CompressionEnabled = compressionFlag == 1
 		if err := json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules); err != nil {
 			return nil, fmt.Errorf("decode task %s ignore rules: %w", t.ID, err)
 		}
