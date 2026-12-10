@@ -100,6 +100,8 @@ func TestNutstoreRejectsIncompletePagination(t *testing.T) {
 		`</dav/>; rel="next"`,
 		`<https://another.example.com/dav/>; rel="next"`,
 		`</dav/another/>; rel="next"`,
+		`<?c=prev>; rel="prev", <?c=next; rel="next"`,
+		`<?c=next; rel="next", <?c=prev>; rel="prev"`,
 		`<?broken=1>; rel="next"`,
 		`<?expired=1>; rel="next"`,
 	} {

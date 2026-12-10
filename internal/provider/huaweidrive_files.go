@@ -260,11 +260,14 @@ func (b *huaweiDriveBackend) TestConnection(ctx context.Context) error {
 	return nil
 }
 
+const huaweiRejectDuplicate = 3
+
 type huaweiWriteMetadata struct {
-	Name     string   `json:"fileName,omitempty"`
-	MimeType string   `json:"mimeType,omitempty"`
-	Parents  []string `json:"parentFolder,omitempty"`
-	Recycled bool     `json:"recycled,omitempty"`
+	Name       string   `json:"fileName,omitempty"`
+	MimeType   string   `json:"mimeType,omitempty"`
+	Parents    []string `json:"parentFolder,omitempty"`
+	Recycled   bool     `json:"recycled,omitempty"`
+	AutoRename int      `json:"autoRename,omitempty"`
 }
 
 func huaweiNameAvailable(name string) error {
@@ -278,14 +281,12 @@ func (b *huaweiDriveBackend) createDir(ctx context.Context, parentID, name strin
 	if err := huaweiNameAvailable(name); err != nil {
 		return huaweiDriveFile{}, err
 	}
-	metadata := huaweiWriteMetadata{Name: name, MimeType: huaweiDriveFolder}
+	metadata := huaweiWriteMetadata{Name: name, MimeType: huaweiDriveFolder, AutoRename: huaweiRejectDuplicate}
 	if parentID != huaweiDriveRoot {
 		metadata.Parents = []string{parentID}
 	}
-	query := huaweiFields()
-	query.Set("autoRename", "false")
 	var file huaweiDriveFile
-	err := b.jsonRequest(ctx, http.MethodPost, huaweiFileURL(b.endpoints.api, "", query), metadata, &file)
+	err := b.jsonRequest(ctx, http.MethodPost, huaweiFileURL(b.endpoints.api, "", huaweiFields()), metadata, &file)
 	if err == nil && validHuaweiID(file.ID) && file.Name == name && file.isDir() && !file.Recycled &&
 		((parentID == huaweiDriveRoot && len(file.Parents) <= 1) || (len(file.Parents) == 1 && file.Parents[0] == parentID)) {
 		file.Parents = []string{parentID}
@@ -394,7 +395,6 @@ func (b *huaweiDriveBackend) Move(ctx context.Context, srcPath, dstPath string) 
 		return fmt.Errorf("%w: 华为云空间目标 %q 已存在", ErrRemoteChanged, dst)
 	}
 	query := huaweiFields()
-	query.Set("autoRename", "false")
 	if oldParent := source.Parents[0]; oldParent != parent.ID {
 		query.Set("addParentFolder", parent.ID)
 		query.Set("removeParentFolder", oldParent)
@@ -425,7 +425,8 @@ func (b *huaweiDriveBackend) Open(ctx context.Context, remotePath string, offset
 	if entry.IsDir || offset < 0 || offset > entry.Size {
 		return nil, fmt.Errorf("%w: 华为云空间下载位置无效", ErrUnsupported)
 	}
-	if offset == entry.Size {
+	// A list response can omit size. Confirm a zero-length download with the media endpoint.
+	if offset > 0 && offset == entry.Size {
 		return http.NoBody, nil
 	}
 	headers := make(http.Header)

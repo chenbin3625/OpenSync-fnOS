@@ -186,16 +186,15 @@ func (b *nutstoreBackend) List(ctx context.Context, dir string) ([]RemoteEntry, 
 }
 
 // Match each link and its parameters, retaining commas inside URI references or quoted values.
-var nutstoreLinkValue = regexp.MustCompile(`(?:^|,)\s*<([^>]*)>\s*((?:[^",]|"(?:\\.|[^"\\])*")*)`)
+var nutstoreLinkValue = regexp.MustCompile(`(?:^|,)\s*<([^<>]*)>\s*((?:[^",]|"(?:\\.|[^"\\])*")*)`)
 
 func nutstoreNextPage(resp *http.Response, directory *url.URL) (*url.URL, error) {
 	var next *url.URL
 	for _, header := range resp.Header.Values("Link") {
-		links := nutstoreLinkValue.FindAllStringSubmatch(header, -1)
-		if len(links) == 0 && strings.TrimSpace(header) != "" {
-			return nil, fmt.Errorf("invalid Nutstore pagination Link")
-		}
-		for _, link := range links {
+		header = strings.TrimSpace(header)
+		parsed := 0
+		for _, link := range nutstoreLinkValue.FindAllStringSubmatch(header, -1) {
+			parsed += len(link[0])
 			_, params, err := mime.ParseMediaType("link" + link[2])
 			if err != nil {
 				return nil, fmt.Errorf("invalid Nutstore pagination Link parameters")
@@ -210,6 +209,9 @@ func nutstoreNextPage(resp *http.Response, directory *url.URL) (*url.URL, error)
 				return nil, fmt.Errorf("Nutstore pagination Link does not uniquely address the listed directory")
 			}
 			next = u
+		}
+		if parsed != len(header) {
+			return nil, fmt.Errorf("invalid Nutstore pagination Link")
 		}
 	}
 	return next, nil

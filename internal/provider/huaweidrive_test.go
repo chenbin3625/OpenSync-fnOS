@@ -109,7 +109,7 @@ func TestHuaweiDriveRefreshAndPersist(t *testing.T) {
 func TestHuaweiDriveDirectoryPaginationAndRange(t *testing.T) {
 	const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	const record = `{"id":"f2","fileName":"第二.txt","mimeType":"text/plain","parentFolder":["root"],"size":"6","sha256":"` + hash + `","etag":"\"v2\""}`
-	var badRange, repeatedCursor atomic.Bool
+	var badRange, repeatedCursor, unexpectedContent atomic.Bool
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch r.URL.Path {
@@ -131,6 +131,15 @@ func TestHuaweiDriveDirectoryPaginationAndRange(t *testing.T) {
 			default:
 				t.Errorf("unknown list cursor: %v", q)
 				w.WriteHeader(http.StatusBadRequest)
+			}
+		case "/drive/v1/files/f1":
+			if q.Get("form") != "content" || r.Header.Get("Range") != "" {
+				t.Errorf("wrong content request for a file without size: %v %v", q, r.Header)
+			}
+			if unexpectedContent.Load() {
+				fmt.Fprint(w, "content")
+			} else {
+				w.WriteHeader(http.StatusOK)
 			}
 		case "/drive/v1/files/f2":
 			if q.Get("form") != "content" || r.Header.Get("Range") != "bytes=2-" || r.Header.Get("If-Match") != `"v2"` {
@@ -154,11 +163,27 @@ func TestHuaweiDriveDirectoryPaginationAndRange(t *testing.T) {
 	if err != nil || len(entries) != 2 || entries[1].RelPath != "第二.txt" || entries[1].Hash != hash || entries[1].Size != 6 {
 		t.Fatalf("list = %+v, err = %v", entries, err)
 	}
+	empty, err := b.Open(t.Context(), "第一.txt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(empty)
+	empty.Close()
+	if err != nil || len(data) != 0 {
+		t.Fatalf("empty download = %q, %v", data, err)
+	}
+	unexpectedContent.Store(true)
+	if body, err := b.Open(t.Context(), "第一.txt", 0); !errors.Is(err, ErrRemoteChanged) {
+		if body != nil {
+			body.Close()
+		}
+		t.Fatalf("download without size in metadata = %v", err)
+	}
 	rc, err := b.Open(t.Context(), "第二.txt", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := io.ReadAll(rc)
+	data, err = io.ReadAll(rc)
 	rc.Close()
 	if err != nil || string(data) != "cdef" {
 		t.Fatalf("download = %q, err = %v", data, err)
@@ -254,8 +279,9 @@ func TestHuaweiDriveResumesConfirmedSlicesAfterReopen(t *testing.T) {
 			fmt.Fprint(w, `{"files":[]}`)
 		case "/upload/drive/v1/files":
 			initCalls.Add(1)
+			var metadata huaweiWriteMetadata
 			if r.Method != http.MethodPost || r.Header.Get("X-Upload-Content-Length") != strconv.Itoa(size) ||
-				r.URL.Query().Get("autoRename") != "false" || r.URL.Query().Get("uploadType") != "resume" {
+				r.URL.Query().Get("uploadType") != "resume" || json.NewDecoder(r.Body).Decode(&metadata) != nil || metadata.AutoRename != 3 {
 				t.Errorf("incorrect resume init: %s %s %v", r.Method, r.URL, r.Header)
 			}
 			w.Header().Set("Location", "/session/first")
@@ -334,8 +360,7 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 		id := strings.TrimPrefix(r.URL.Path, "/drive/v1/files/")
 		if strings.HasPrefix(r.URL.Path, "/upload/drive/v1/files") {
 			typ, fields, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-			if err != nil || typ != "multipart/related" || q.Get("uploadType") != "multipart" ||
-				(r.Method == http.MethodPost && q.Get("autoRename") != "false") {
+			if err != nil || typ != "multipart/related" || q.Get("uploadType") != "multipart" {
 				t.Errorf("bad multipart request: %v %s %s", err, typ, r.URL)
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -347,6 +372,9 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 				t.Error("missing multipart metadata")
 				w.WriteHeader(http.StatusBadRequest)
 				return
+			}
+			if (r.Method == http.MethodPost && meta.AutoRename != 3) || (r.Method == http.MethodPatch && meta.AutoRename != 0) {
+				t.Errorf("wrong duplicate policy for %s: %d", r.Method, meta.AutoRename)
 			}
 			contentPart, err := reader.NextPart()
 			if err != nil {
@@ -398,8 +426,8 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 			}
 		case http.MethodPost:
-			if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil || q.Get("autoRename") != "false" {
-				t.Errorf("invalid folder creation: %v %s", err, r.URL)
+			if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil || metadata.AutoRename != 3 {
+				t.Errorf("invalid creation: %v %s, duplicate policy %d", err, r.URL, metadata.AutoRename)
 			}
 			if len(metadata.Parents) == 0 {
 				metadata.Parents = []string{"root"}
@@ -436,6 +464,9 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 	b := huaweiTestOpen(t, factory, spec)
 	if dir, err := b.Mkdir(t.Context(), "备份/子目录"); err != nil || !dir.IsDir {
 		t.Fatalf("mkdir = %+v, %v", dir, err)
+	}
+	if empty, err := b.Put(t.Context(), "备份/子目录/空文件.txt", strings.NewReader(""), 0, time.Time{}); err != nil || empty.Size != 0 {
+		t.Fatalf("create empty file = %+v, %v", empty, err)
 	}
 	entry, err := b.Put(t.Context(), "备份/子目录/文件.txt", strings.NewReader("first"), 5, time.Time{})
 	if err != nil || entry.Size != 5 || entry.ParentID == "root" {

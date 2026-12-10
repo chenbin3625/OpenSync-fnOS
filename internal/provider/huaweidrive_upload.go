@@ -84,8 +84,11 @@ func (t huaweiUploadTarget) metadata() huaweiWriteMetadata {
 		mimeType = huaweiContentType
 	}
 	meta := huaweiWriteMetadata{Name: t.Name, MimeType: mimeType}
-	if t.FileID == "" && t.ParentID != huaweiDriveRoot {
-		meta.Parents = []string{t.ParentID}
+	if t.FileID == "" {
+		meta.AutoRename = huaweiRejectDuplicate
+		if t.ParentID != huaweiDriveRoot {
+			meta.Parents = []string{t.ParentID}
+		}
 	}
 	return meta
 }
@@ -96,7 +99,6 @@ func (t huaweiUploadTarget) endpoint(base, kind string) (string, string) {
 	if t.FileID != "" {
 		return http.MethodPatch, huaweiFileURL(base, t.FileID, query)
 	}
-	query.Set("autoRename", "false")
 	return http.MethodPost, huaweiFileURL(base, "", query)
 }
 
@@ -124,10 +126,8 @@ func (b *huaweiDriveBackend) putMultipart(ctx context.Context, rel string, targe
 	checksum := hex.EncodeToString(digest.Sum(nil))
 	if target.Size == 0 && target.FileID == "" {
 		// Files:create can create an empty file without a media part.
-		query := huaweiFields()
-		query.Set("autoRename", "false")
 		var file huaweiDriveFile
-		err := b.jsonRequest(ctx, http.MethodPost, huaweiFileURL(b.endpoints.api, "", query), target.metadata(), &file)
+		err := b.jsonRequest(ctx, http.MethodPost, huaweiFileURL(b.endpoints.api, "", huaweiFields()), target.metadata(), &file)
 		if err != nil {
 			return RemoteEntry{}, err
 		}
