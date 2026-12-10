@@ -51,6 +51,8 @@ type rcloneOpeners struct {
 	baidupanSession *BaiduPanSession
 	huaweidrive     func() (Backend, error)
 	s3              S3Opener
+	pikpak          PikPakOpener
+	pikpakSession   *PikPakSession
 }
 
 // Compile-time check that *SQLiteConfigStorage satisfies rclone's config.Storage.

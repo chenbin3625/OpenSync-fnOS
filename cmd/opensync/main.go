@@ -124,6 +124,7 @@ func main() {
 	provider.RegisterPan115Opener(api.NewPan115Opener())
 	provider.RegisterAliyunDriveOpener(api.NewAliyunDriveOpener())
 	provider.RegisterBaiduPanOpener(api.NewBaiduPanOpener())
+	provider.RegisterPikPakOpener(api.NewPikPakOpener())
 	provider.RegisterCtFileOpener(ctfile.Open)
 	provider.RegisterS3Opener(api.NewS3Opener())
 

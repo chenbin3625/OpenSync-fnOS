@@ -185,7 +185,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
 		"cloud189": true, "cloud139": true, "wopan": true, "pan115": true, "aliyundrive": true, "baidupan": true, "ctfile": true,
-		"huaweidrive": true, "onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
+		"huaweidrive": true, "pikpak": true, "onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
 		t.Fatalf("unexpected supported_drivers: %v", sysInfo.Data.SupportedDrivers)
