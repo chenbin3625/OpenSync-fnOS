@@ -756,6 +756,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				if err := quark.ValidateUCConfig(existing.Config["cookie"], existing.Config["root_folder_id"], existing.Config["base_url"]); err != nil {
 					return err
 				}
+			case provider.DriverBaiduPan:
+				if err := provider.ValidateBaiduPanConfig(existing.Config); err != nil {
+					return err
+				}
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
 				if err := provider.ValidateInternationalRcloneConfig(provider.DriverType(existing.Driver), existing.Config); err != nil {
 					return err

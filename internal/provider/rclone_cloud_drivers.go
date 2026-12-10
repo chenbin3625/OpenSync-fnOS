@@ -750,11 +750,11 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 		ProxyURL:             proxyURL,
 		InsecureSkipVerify:   insecure,
 		RateLimitQPS:         parsePositiveFloat(get("rate_limit_qps")),
-		Pacer:                openers.pacer,
 		APIBaseURL:           strings.TrimSpace(get("api_base_url")),
 		OAuthBaseURL:         strings.TrimSpace(get("oauth_base_url")),
 		UploadBaseURL:        strings.TrimSpace(get("upload_base_url")),
 		Session:              session,
+		Pacer:                openers.baidupanPacer,
 	}
 
 	backend, err := opener(ctx, opts)

@@ -753,7 +753,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
 			return
 		}
-	case "quark", "cloud189", "baidupan", "onedrive":
+	case "quark", "cloud189", "onedrive":
 	case string(provider.DriverGDrive):
 		if err := provider.ValidateGDriveConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CONFIG", err.Error())
@@ -788,6 +788,11 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	case string(provider.DriverAliyunDrive):
 		if err := aliyundrive.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_ALIYUNDRIVE_CONFIG", err.Error())
+			return
+		}
+	case "baidupan":
+		if err := provider.ValidateBaiduPanConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_BAIDUPAN_CONFIG", err.Error())
 			return
 		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):

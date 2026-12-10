@@ -149,6 +149,15 @@ func EffectiveQPS(spec RemoteSpec) float64 {
 
 func resolveEffectiveQPS(spec RemoteSpec) float64 { return EffectiveQPS(spec) }
 
+// PacerForRemote returns the shared account-level pacer for spec, creating it
+// when a connection probe runs before the first backend open.
+func (f *Factory) PacerForRemote(spec RemoteSpec) *AdaptivePacer {
+	if f == nil {
+		return nil
+	}
+	return f.getOrCreatePacer(spec)
+}
+
 // ValidateConfiguredQPS checks user input. Zero selects the driver default.
 func ValidateConfiguredQPS(qps float64) error {
 	if qps < 0 || qps > 100 || math.IsNaN(qps) {
@@ -577,6 +586,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	case DriverBaiduPan:
 		openers.baidupan = f.baidupanOpener
 		openers.baidupanSession = f.baidupanSession(spec)
+		openers.baidupanPacer = pacer
 	case DriverWPS:
 		opener := f.wpsOpener
 		if opener == nil {

@@ -1732,10 +1732,13 @@ func TestErrorClassificationAndPacerRateLimit(t *testing.T) {
 			status:     http.StatusTooManyRequests,
 			retryAfter: "3",
 			body:       `too many requests`,
-			check: func(t *testing.T, err error, _ *provider.AdaptivePacer) {
+			check: func(t *testing.T, err error, pacer *provider.AdaptivePacer) {
 				var rl *provider.RateLimitError
 				if !errors.As(err, &rl) || rl.RetryAfter != 3*time.Second {
 					t.Fatalf("got %v, want RateLimitError(3s)", err)
+				}
+				if pacer.ConsecutiveRateLimits() != 1 {
+					t.Fatalf("pacer ConsecutiveRateLimits = %d, want 1", pacer.ConsecutiveRateLimits())
 				}
 			},
 		},
