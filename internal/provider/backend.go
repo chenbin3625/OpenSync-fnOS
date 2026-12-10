@@ -469,8 +469,7 @@ func ValidTaskRoot(p string) bool {
 }
 
 // ValidSMBTaskRoot requires the first path segment to name an SMB share.
-// The share is checked by the SMB operation when the task connects, so an
-// incomplete connection can still be saved and edited before it is tested.
+// The share's existence is verified separately against the server.
 func ValidSMBTaskRoot(p string) bool {
 	if !ValidTaskRoot(p) {
 		return false

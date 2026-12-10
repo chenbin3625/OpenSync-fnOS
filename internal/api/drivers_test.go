@@ -525,6 +525,11 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for SMB without host, got %d %s", rec.Code, rec.Body.String())
 	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad SMB Port","driver":"smb","config":{"host":"192.168.1.30","port":"70000"}}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "1~65535") {
+		t.Fatalf("expected 400 for SMB invalid port, got %d %s", rec.Code, rec.Body.String())
+	}
 
 	smbPayload := `{"name":"局域网 SMB","driver":"smb","proxy_url":"direct","config":{"host":"192.168.1.30","user":"nas","pass":"smb-pw","domain":"WORKGROUP"}}`
 	rec = httptest.NewRecorder()
@@ -544,9 +549,26 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update smb remote failed: %d %s", rec.Code, rec.Body.String())
 	}
+	for _, badConfig := range []string{
+		`{"config":{"host":""}}`,
+		`{"config":{"host":"192.168.1.30","port":"smb"}}`,
+		`{"config":{"host":"smb://192.168.1.30"}}`,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+smbResp.Data.ID, strings.NewReader(badConfig)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for SMB update %s, got %d %s", badConfig, rec.Code, rec.Body.String())
+		}
+	}
 	storedSMB, err := st.GetRemote(ctx, cipher, smbResp.Data.ID)
 	if err != nil || storedSMB.Config["pass"] != "smb-pw" {
 		t.Fatalf("smb pass was not preserved on update: %+v err=%v", storedSMB.Config, err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(
+		`{"remote_id":"`+smbResp.Data.ID+`","local_path":"/tmp/smb-task","remote_path":"/"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "共享名称") {
+		t.Fatalf("expected 400 for SMB task root without share, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 7. S3 validation, masking, and secret preservation on update.
