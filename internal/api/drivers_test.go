@@ -47,6 +47,7 @@ func newDriversTestServer(t *testing.T) (*Server, *store.Store, *config.Cipher, 
 	provider.RegisterQuarkOpener(NewQuarkOpener())
 	provider.RegisterPan123Opener(NewPan123Opener())
 	provider.RegisterCloud139Opener(NewCloud139Opener())
+	provider.RegisterWPSOpener(NewWPSOpener())
 	provider.RegisterS3Opener(NewS3Opener())
 	factory := provider.NewFactory(provider.GlobalConfigStorage(), nil, func(remoteID string, revision int64, expected, changes map[string]string) error {
 		return st.UpdateRemoteConfig(context.Background(), cipher, remoteID, revision, expected, changes)
@@ -185,7 +186,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
 		"cloud189": true, "cloud139": true, "wopan": true, "pan115": true, "aliyundrive": true, "baidupan": true, "ctfile": true,
-		"huaweidrive": true, "onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
+		"huaweidrive": true, "wps": true, "onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
 		t.Fatalf("unexpected supported_drivers: %v", sysInfo.Data.SupportedDrivers)

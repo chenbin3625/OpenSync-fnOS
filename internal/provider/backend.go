@@ -29,6 +29,7 @@ const (
 	DriverBaiduPan    DriverType = "baidupan"
 	DriverCtFile      DriverType = "ctfile"
 	DriverHuaweiDrive DriverType = "huaweidrive"
+	DriverWPS         DriverType = "wps"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
 	DriverSFTP        DriverType = "sftp"
@@ -41,7 +42,7 @@ func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
 		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
-		DriverHuaweiDrive, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+		DriverHuaweiDrive, DriverWPS, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
 		return false
@@ -253,6 +254,18 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			PreferredHash:      HashSHA256,
 			DefaultConcurrency: 2,
 			DefaultQPS:         3.0,
+		}
+	case DriverWPS:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  2,
+			DefaultQPS:          3.0,
 		}
 	case DriverSFTP:
 		return Capabilities{

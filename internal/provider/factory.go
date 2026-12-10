@@ -53,6 +53,7 @@ type Factory struct {
 	pan115Opener      Pan115Opener
 	aliyundriveOpener AliyunDriveOpener
 	baidupanOpener    BaiduPanOpener
+	wpsOpener         WPSOpener
 	s3Opener          S3Opener
 	huaweiEndpoints   huaweiDriveEndpoints
 	huaweiMu          sync.Mutex
@@ -156,6 +157,8 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "refresh_token", "token_expires_at", "drive_id"}
 	case DriverBaiduPan:
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
+	case DriverWPS:
+		keys = []string{"cookie"}
 	case DriverOneDrive:
 		keys = []string{"token", "drive_id", "drive_type"}
 	case DriverGDrive, DriverHuaweiDrive:
@@ -251,6 +254,12 @@ func (f *Factory) SetS3Opener(opener S3Opener) {
 	f.s3Opener = opener
 }
 
+// SetWPSOpener overrides the WPS cloud drive backend opener for this Factory.
+// When unset, Factory falls back to the globally registered RegisterWPSOpener.
+func (f *Factory) SetWPSOpener(opener WPSOpener) {
+	f.wpsOpener = opener
+}
+
 // Open instantiates a ready-to-use Backend for spec.
 func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if !spec.Driver.Valid() {
@@ -340,6 +349,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if spec.Driver == DriverBaiduPan && !spec.CryptEnabled {
 		return f.openDirectBaiduPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
+	// Direct WPS cloud drive (no crypt).
+	if spec.Driver == DriverWPS && !spec.CryptEnabled {
+		return f.openDirectWPS(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
 	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
 		backend, err := openCtFile(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
 		if err != nil || remoteRoot == "" {
@@ -396,6 +409,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	case DriverBaiduPan:
 		openers.baidupan = f.baidupanOpener
 		openers.baidupanSession = f.baidupanSession(spec)
+	case DriverWPS:
+		openers.wps = f.wpsOpener
+		if openers.wps == nil {
+			openers.wps = GetWPSOpener()
+		}
 	case DriverHuaweiDrive:
 		openers.huaweidrive = func() (Backend, error) {
 			return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, "", pacer, persistUpdate)
@@ -992,6 +1010,55 @@ func (f *Factory) openDirectBaiduPan(
 	return backend, nil
 }
 
+func (f *Factory) openDirectWPS(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.wpsOpener
+	if opener == nil {
+		opener = GetWPSOpener()
+	}
+	if opener == nil {
+		return nil, errors.New("wps backend opener is not registered: call provider.RegisterWPSOpener first")
+	}
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure wps http client: %w", err)
+	}
+	var onCookieUpdate func(string)
+	if f.onConfigPersist != nil {
+		update := NewCredentialUpdater(spec, f.onConfigPersist)
+		onCookieUpdate = func(newCookie string) {
+			_ = update(map[string]string{"cookie": newCookie})
+		}
+	}
+	backend, err := opener(ctx, WPSOptions{
+		Cookie:             spec.Config["cookie"],
+		Mode:               strings.TrimSpace(spec.Config["mode"]),
+		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:         httpClient,
+		ProxyURL:           effectiveProxy,
+		InsecureSkipVerify: insecureSkipVerify,
+		RateLimitQPS:       resolveEffectiveQPS(spec),
+		Pacer:              pacer,
+		LoginBaseURL:       strings.TrimSpace(spec.Config["login_base_url"]),
+		PersonalBaseURL:    strings.TrimSpace(spec.Config["personal_base_url"]),
+		BusinessBaseURL:    strings.TrimSpace(spec.Config["business_base_url"]),
+		OnCookieUpdate:     onCookieUpdate,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
 func (f *Factory) openDirectS3(
 	ctx context.Context,
 	spec RemoteSpec,
@@ -1389,7 +1456,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
@@ -1692,6 +1759,14 @@ func (b *rootScopedBackend) DeleteIfUnchanged(ctx context.Context, remotePath st
 
 func (b *rootScopedBackend) Move(ctx context.Context, srcPath, dstPath string) error {
 	return b.inner.Move(ctx, b.prefix(srcPath), b.prefix(dstPath))
+}
+
+func (b *rootScopedBackend) Copy(ctx context.Context, srcPath, dstDir string) error {
+	copier, ok := b.inner.(DirectoryCopier)
+	if !ok {
+		return ErrUnsupported
+	}
+	return copier.Copy(ctx, b.prefix(srcPath), b.prefix(dstDir))
 }
 
 func (b *rootScopedBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaChange, string, bool, error) {
