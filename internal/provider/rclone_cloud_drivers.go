@@ -59,20 +59,20 @@ type Cloud189Opener func(ctx context.Context, opts Cloud189Options) (Backend, er
 // Cloud139Options carries all settings required to construct a China Mobile Cloud Drive
 // (139 new personal cloud) backend.
 type Cloud139Options struct {
-	Authorization         string // base64("pc:<account>:<token>") with or without "Basic "
-	TokenExpiresAt        time.Time
-	RootFolderID          string // defaults to "/"
-	ClientType            string // "pc" (default, 500GB cap) or "web" (50GB cap)
-	RemoveWay             string // "trash" (default) or "delete"
-	CustomUploadPartSize  int64
-	UploadConcurrency     int
-	UserAgent             string
-	HTTPClient            *http.Client
-	ProxyURL              string
-	InsecureSkipVerify    bool
-	RateLimitQPS          float64
-	Pacer                 *AdaptivePacer
-	OnAuthorizationUpdate func(authorization string, expiresAt time.Time)
+	Authorization              string // base64("pc:<account>:<token>") with or without "Basic "
+	TokenExpiresAt             time.Time
+	RootFolderID               string // defaults to "/"
+	ClientType                 string // "pc" (default, 500GB cap) or "web" (50GB cap)
+	RemoveWay                  string // "trash" (default) or "delete"
+	CustomUploadPartSize       int64
+	UploadConcurrency          int
+	UserAgent                  string
+	HTTPClient                 *http.Client
+	ProxyURL                   string
+	InsecureSkipVerify         bool
+	RateLimitQPS               float64
+	Pacer                      *AdaptivePacer
+	OnAuthorizationUpdate      func(authorization string, expiresAt time.Time)
 	OnAuthorizationUpdateError func(authorization string, expiresAt time.Time) error
 
 	// Optional endpoint overrides (for tests).
@@ -543,6 +543,7 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 	}
 	opts := Cloud139Options{
 		Authorization:        auth,
+		TokenExpiresAt:       parseRFC3339Time(get("token_expires_at")),
 		RootFolderID:         strings.TrimSpace(get("root_folder_id")),
 		ClientType:           strings.TrimSpace(get("client_type")),
 		RemoveWay:            strings.TrimSpace(get("remove_way")),
@@ -563,6 +564,8 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 			}
 			if !exp.IsZero() {
 				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
+			} else {
+				m.Set("token_expires_at", "")
 			}
 		},
 	}
@@ -984,13 +987,13 @@ func (f *providerFs) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (o *providerObject) Fs() fs.Info                   { return o.fs }
-func (o *providerObject) String() string                { return o.remote }
-func (o *providerObject) Remote() string                { return o.remote }
+func (o *providerObject) Fs() fs.Info                           { return o.fs }
+func (o *providerObject) String() string                        { return o.remote }
+func (o *providerObject) Remote() string                        { return o.remote }
 func (o *providerObject) ModTime(ctx context.Context) time.Time { return o.entry.ModTime }
-func (o *providerObject) Size() int64                   { return o.entry.Size }
-func (o *providerObject) ID() string                    { return o.entry.RemoteID }
-func (o *providerObject) Storable() bool                { return true }
+func (o *providerObject) Size() int64                           { return o.entry.Size }
+func (o *providerObject) ID() string                            { return o.entry.RemoteID }
+func (o *providerObject) Storable() bool                        { return true }
 func (o *providerObject) SetModTime(ctx context.Context, t time.Time) error {
 	return fs.ErrorCantSetModTime
 }

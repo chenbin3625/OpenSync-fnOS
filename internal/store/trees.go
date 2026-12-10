@@ -559,7 +559,8 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 func sameRemoteTargetConfig(driver string, previous, next map[string]string) bool {
 	oldScope, newScope := maps.Clone(previous), maps.Clone(next)
 	for _, key := range []string{
-		"cookie", "token", "refresh_token", "access_token", "bearer_token", "session_token", "session", "expires_at",
+		"cookie", "token", "refresh_token", "access_token", "authorization", "bearer_token", "session_token", "session",
+		"expires_at", "token_expires_at",
 		"pass", "password", "web_password", "client_secret", "access_key_id", "secret_access_key",
 		"key_pem", "key_file_pass", "direct_link_key", "cookies", "trust_token", "session_id", "master_key", "2fa",
 	} {
@@ -568,13 +569,20 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 	}
 	if driver == "wopan" {
 		for _, scope := range []map[string]string{oldScope, newScope} {
-			delete(scope, "token_expires_at")
 			delete(scope, "user_agent")
 			if scope["root_folder_id"] == "0" || scope["root_folder_id"] == "" {
 				delete(scope, "root_folder_id")
 			}
 			if scope["family_id"] == "" {
 				delete(scope, "family_id")
+			}
+		}
+	}
+	if driver == "cloud139" {
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "user_agent")
+			if strings.TrimSpace(scope["root_folder_id"]) == "" || strings.TrimSpace(scope["root_folder_id"]) == "/" {
+				delete(scope, "root_folder_id")
 			}
 		}
 	}
@@ -610,7 +618,7 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 	}
 	for key, value := range changes {
 		switch key {
-		case "cookie", "cookies", "token", "access_token", "refresh_token", "token_expires_at",
+		case "cookie", "cookies", "token", "access_token", "refresh_token", "authorization", "token_expires_at",
 			"trust_token", "session_id", "master_key":
 			current[key] = value
 		case "drive_id", "drive_type":

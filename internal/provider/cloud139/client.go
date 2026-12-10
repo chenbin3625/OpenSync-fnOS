@@ -36,15 +36,15 @@ type Client struct {
 	rateLimitQPS      float64
 	pacer             *provider.AdaptivePacer
 
-	authMu       sync.RWMutex
-	auth         AuthorizationInfo
-	personalHost string
-	userDomainID string
-	lastRefresh  time.Time
-	lastForced   time.Time
-	forcedOK     bool
-	forcedErr    string
-	onAuthUpdate func(authorization string, expiresAt time.Time)
+	authMu            sync.RWMutex
+	auth              AuthorizationInfo
+	personalHost      string
+	userDomainID      string
+	lastRefresh       time.Time
+	lastForced        time.Time
+	forcedOK          bool
+	forcedErr         string
+	onAuthUpdate      func(authorization string, expiresAt time.Time)
 	onAuthUpdateError func(authorization string, expiresAt time.Time) error
 
 	refreshMu sync.Mutex

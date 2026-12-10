@@ -1165,3 +1165,84 @@ func TestCloud139VerifyQRAndTestRemote(t *testing.T) {
 		t.Fatalf("cloud139 authorization not preserved on update: %+v err=%v", stored.Config, err)
 	}
 }
+
+func TestCloud139ReauthPreservesHistoryButRejectsAccountOrRootChange(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	oldExpiry := time.Now().Add(5 * 24 * time.Hour).UTC().Truncate(time.Second)
+	newExpiry := time.Now().Add(20 * 24 * time.Hour).UTC().Truncate(time.Second)
+	authFor := func(account string, expiresAt time.Time) string {
+		return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("pc:%s:a|b|c|%d", account, expiresAt.UnixMilli())))
+	}
+
+	remote := store.Remote{
+		ID:     "c139-reauth",
+		Name:   "Cloud139 Reauth",
+		Driver: "cloud139",
+		Config: map[string]string{
+			"authorization":    authFor("13900139000", oldExpiry),
+			"token_expires_at": oldExpiry.Format(time.RFC3339),
+			"root_folder_id":   "custom-root",
+		},
+		Status: "ready",
+	}
+	if err := st.CreateRemote(context.Background(), cipher, remote); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	if err := st.CreateTask(context.Background(), store.SyncTask{
+		ID: "c139-task", RemoteID: remote.ID, LocalPath: t.TempDir(), RemotePath: "/",
+		Mode: "oneway", Status: "idle",
+	}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if err := st.BatchUpdateBaseline(context.Background(), "c139-task", []store.TreeBaselineRow{{RelPath: "keep.txt", EntryType: "file", Size: 4}}, nil); err != nil {
+		t.Fatalf("BatchUpdateBaseline: %v", err)
+	}
+
+	update := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+remote.ID, strings.NewReader(body)))
+		return rec
+	}
+
+	newAuth := authFor("13900139000", newExpiry)
+	rec := update(fmt.Sprintf(`{"preserve_sync_history":true,"config":{"authorization":%q}}`, newAuth))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-account reauth should preserve history: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(context.Background(), cipher, remote.ID)
+	if err != nil {
+		t.Fatalf("GetRemote: %v", err)
+	}
+	if stored.Config["authorization"] != newAuth {
+		t.Fatalf("authorization was not updated: %+v", stored.Config)
+	}
+	if want := newExpiry.Format(time.RFC3339); stored.Config["token_expires_at"] != want {
+		t.Fatalf("token expiry = %q, want %q", stored.Config["token_expires_at"], want)
+	}
+	rows, err := st.LoadBaseline(context.Background(), "c139-task")
+	if err != nil || len(rows) != 1 || rows["keep.txt"].Size != 4 {
+		t.Fatalf("baseline after reauth: %+v err=%v", rows, err)
+	}
+
+	rec = update(fmt.Sprintf(`{"preserve_sync_history":true,"config":{"authorization":%q}}`, authFor("13900139999", newExpiry)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("different account must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = update(`{"preserve_sync_history":true,"config":{"root_folder_id":"other-root"}}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("root change must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = update(`{"preserve_sync_history":true,"config":{"root_folder_id":"custom-root","token_expires_at":""}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same root update should succeed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(context.Background(), cipher, remote.ID)
+	if err != nil {
+		t.Fatalf("GetRemote after root update: %v", err)
+	}
+	if stored.Config["token_expires_at"] != newExpiry.Format(time.RFC3339) {
+		t.Fatalf("empty token expiry should be re-derived from Authorization: %+v", stored.Config)
+	}
+}

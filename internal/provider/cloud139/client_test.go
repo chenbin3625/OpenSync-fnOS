@@ -294,6 +294,98 @@ func TestOnDemandAuthRecoveryAndRegionalHostRefresh(t *testing.T) {
 	}
 }
 
+func TestDownloadAndUploadPartRateLimitsSharePacer(t *testing.T) {
+	t.Run("download 429 records shared cooldown", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/file/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"code":    "0000",
+					"data": map[string]any{
+						"items": []map[string]any{{
+							"fileId": "f1", "name": "big.bin", "type": "file", "size": 10,
+						}},
+					},
+				})
+			case "/file/getDownloadUrl":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"code":    "0000",
+					"data":    map[string]any{"cdnUrl": srv.URL + "/cdn/big.bin"},
+				})
+			case "/cdn/big.bin":
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`rate limited`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(provider.Cloud139Options{
+			Authorization:   makeTestAuth("13800138000", time.Now().Add(20*24*time.Hour)),
+			PersonalBaseURL: srv.URL,
+			RateLimitQPS:    100,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer client.Close()
+
+		_, err = client.Open(context.Background(), "big.bin", 0)
+		var rateLimit *provider.RateLimitError
+		if !errors.As(err, &rateLimit) {
+			t.Fatalf("download 429 should surface RateLimitError, got %v", err)
+		}
+		if client.Pacer().CooldownRemaining() <= 0 {
+			t.Fatal("download 429 did not update the shared pacer cooldown")
+		}
+	})
+
+	t.Run("upload part waits for shared cooldown and records 429", func(t *testing.T) {
+		var requested atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requested.Add(1)
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(provider.Cloud139Options{
+			Authorization: makeTestAuth("13800138000", time.Now().Add(20*24*time.Hour)),
+			RateLimitQPS:  100,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer client.Close()
+
+		client.Pacer().OnRateLimit(80 * time.Millisecond)
+		start := time.Now()
+		err = client.putUploadPart(context.Background(), bytes.NewReader([]byte("hello")),
+			uploadPartSpec{PartNumber: 1, PartSize: 5}, srv.URL, nil, nil)
+		elapsed := time.Since(start)
+
+		var rateLimit *provider.RateLimitError
+		if !errors.As(err, &rateLimit) {
+			t.Fatalf("upload part 429 should surface RateLimitError, got %v", err)
+		}
+		if requested.Load() != 1 {
+			t.Fatalf("unexpected upload part request count: %d", requested.Load())
+		}
+		if elapsed < 50*time.Millisecond {
+			t.Fatalf("upload part did not wait for the shared cooldown: %v", elapsed)
+		}
+		if client.Pacer().CooldownRemaining() <= 0 {
+			t.Fatal("upload part 429 did not update the shared pacer cooldown")
+		}
+	})
+}
+
 // mockCloud139FS simulates the 139 new personal cloud API in-memory for end-to-end CRUD,
 // parallel & sequential upload, resume, URL expiry renewal, and atomic overwrite tests.
 type mockCloud139FS struct {

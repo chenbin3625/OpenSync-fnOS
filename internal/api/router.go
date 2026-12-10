@@ -736,6 +736,15 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Driver {
 	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+		if req.Driver == "cloud139" {
+			if raw, ok := req.Config["root_folder_id"]; ok {
+				req.Config["root_folder_id"] = cloud139.NormalizeRootFolderID(raw)
+			}
+			if err := cloud139.ValidateConfig(req.Config); err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_CLOUD139_CONFIG", err.Error())
+				return
+			}
+		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
 		driver := provider.DriverType(req.Driver)
 		if err := provider.ValidateInternationalRcloneConfig(driver, req.Config); err != nil {
