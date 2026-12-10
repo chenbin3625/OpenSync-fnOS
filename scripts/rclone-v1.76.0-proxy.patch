@@ -88,3 +88,690 @@
 @@ -704,0 +706,2 @@
 +
 +	HTTPTransportWrapper func(http.RoundTripper) http.RoundTripper `config:"-" json:"-"`
+--- a/backend/iclouddrive/api/client.go
++++ b/backend/iclouddrive/api/client.go
+@@ -9,0 +10 @@
++	"io"
+@@ -18 +18,0 @@
+-	"github.com/rclone/rclone/fs/fshttp"
+@@ -27,0 +28,9 @@
++type endpoints struct{ base, setup, auth string }
++
++func endpointsForDomain(domain string) endpoints {
++	if strings.EqualFold(domain, "iCloud.com.cn") {
++		return endpoints{"https://www.icloud.com.cn", "https://setup.icloud.com.cn/setup/ws/1", "https://idmsa.apple.com.cn/appleauth/auth"}
++	}
++	return endpoints{baseEndpoint, setupEndpoint, authEndpoint}
++}
++
+@@ -36,0 +46,17 @@
++// ErrAuthExpired means the caller must obtain a new trust token or correct its credentials.
++var ErrAuthExpired = errors.New("iCloud authentication expired or invalid")
++
++// ResponseError retains the HTTP status and backoff hint without exposing the response body.
++type ResponseError struct {
++	StatusCode int
++	RetryAfter string
++}
++
++func (e *ResponseError) Error() string {
++	return fmt.Sprintf("iCloud HTTP %d %s", e.StatusCode, http.StatusText(e.StatusCode))
++}
++
++func responseError(resp *http.Response) error {
++	return &ResponseError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
++}
++
+@@ -48 +74 @@
+-	mu    sync.Mutex // protects drive and Authenticate
++	mu    sync.RWMutex // protects authentication state while requests are in flight
+@@ -54 +80,5 @@
+-func New(appleID, password, trustToken string, clientID string, cookies []*http.Cookie, sessionSaveCallback sessionSave, remoteName string, pcsWSKey string) (*Client, error) {
++func New(ctx context.Context, appleID, password, trustToken string, clientID string, cookies []*http.Cookie, sessionSaveCallback sessionSave, remoteName string, pcsWSKey string) *Client {
++	if remoteName != "" {
++		remoteName = filepath.Base(remoteName)
++	}
++	session := NewSession(ctx)
+@@ -58 +88 @@
+-		remoteName:          filepath.Base(remoteName),
++		remoteName:          remoteName,
+@@ -60,2 +90,2 @@
+-		srv:                 rest.NewClient(fshttp.NewClient(context.Background())),
+-		Session:             NewSession(),
++		srv:                 session.srv,
++		Session:             session,
+@@ -68 +98 @@
+-	return icloud, nil
++	return icloud
+@@ -70,0 +101,3 @@
++// CloseIdleConnections releases connections opened by this client.
++func (c *Client) CloseIdleConnections() { c.Session.httpClient.CloseIdleConnections() }
++
+@@ -86,0 +120,10 @@
++	body, seekable := opts.Body.(io.Seeker)
++	var start int64
++	if seekable {
++		start, err = body.Seek(0, io.SeekCurrent)
++		seekable = err == nil
++	}
++	c.mu.RLock()
++	// Re-read cookies after acquiring the lock in case another request refreshed them.
++	opts.ExtraHeaders = c.Session.GetHeaders(opts.ExtraHeaders)
++	opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
+@@ -87,0 +131 @@
++	c.mu.RUnlock()
+@@ -91 +135 @@
+-			err = c.Authenticate(ctx)
++			err = c.authenticate(ctx, true)
+@@ -95,0 +140,2 @@
++			c.mu.RLock()
++			defer c.mu.RUnlock()
+@@ -97 +143,17 @@
+-				return nil, errors.New("trust token expired, please reauth")
++				return nil, fmt.Errorf("%w: trust token expired, please reauthorize", ErrAuthExpired)
++			}
++			if opts.Body != nil {
++				if !seekable {
++					return nil, errors.New("iCloud session refreshed, retry the request with a new body")
++				}
++				if _, err := body.Seek(start, io.SeekStart); err != nil {
++					return nil, fmt.Errorf("rewind iCloud request after authentication: %w", err)
++				}
++			}
++			headers := c.Session.GetHeaders(nil)
++			for _, key := range []string{"Cookie", "Origin", "Referer"} {
++				opts.ExtraHeaders[key] = headers[key]
++			}
++			resp, err = c.Session.Request(ctx, opts, request, response)
++			if err != nil && resp != nil && (resp.StatusCode == 401 || resp.StatusCode == 421) {
++				return resp, fmt.Errorf("%w: %w", ErrAuthExpired, err)
+@@ -99 +160,0 @@
+-			return c.Session.Request(ctx, opts, request, response)
+@@ -106,0 +168,4 @@
++	return c.authenticate(ctx, false)
++}
++
++func (c *Client) authenticate(ctx context.Context, refresh bool) error {
+@@ -110 +175 @@
+-	if err := c.authenticateSession(ctx); err != nil {
++	if err := c.authenticateSession(ctx, refresh); err != nil {
+@@ -112,0 +178,3 @@
++	if c.Session.Requires2FA() {
++		return nil
++	}
+@@ -115 +183 @@
+-	acquired, err := c.Session.ensurePCSCookies(ctx, c.pcsWSKey)
++	_, err := c.Session.ensurePCSCookies(ctx, c.pcsWSKey)
+@@ -119 +187 @@
+-	if acquired && c.sessionSaveCallback != nil {
++	if c.sessionSaveCallback != nil {
+@@ -126 +194 @@
+-func (c *Client) authenticateSession(ctx context.Context) error {
++func (c *Client) authenticateSession(ctx context.Context, refresh bool) error {
+@@ -129 +197 @@
+-	if c.Session.Cookies != nil && len(c.Session.AccountInfo.Webservices) > 0 {
++	if !refresh && len(c.Session.Cookies) > 0 && len(c.Session.AccountInfo.Webservices) > 0 {
+@@ -134 +202 @@
+-	if c.Session.Cookies != nil && c.loadCachedWebservices() {
++	if !refresh && len(c.Session.Cookies) > 0 && c.loadCachedWebservices() {
+@@ -138,2 +206,3 @@
+-	if c.Session.Cookies != nil {
+-		if err := c.Session.ValidateSession(ctx); err == nil {
++	if len(c.Session.Cookies) > 0 {
++		err := c.Session.ValidateSession(ctx)
++		if err == nil {
+@@ -144 +213,4 @@
+-		c.Session.Cookies = nil
++		var status *ResponseError
++		if !errors.As(err, &status) || (status.StatusCode != 400 && status.StatusCode != 401 && status.StatusCode != 403 && status.StatusCode != 421) {
++			return err
++		}
+@@ -148,15 +220,16 @@
+-	err := c.Session.SignIn(ctx, c.appleID, c.password)
+-	if err != nil {
+-		return err
+-	}
+-
+-	// If 2FA is required, skip AuthWithToken - caller must complete 2FA first
+-	if c.Session.Requires2FA() {
+-		return nil
+-	}
+-
+-	err = c.Session.AuthWithToken(ctx)
+-	if err == nil {
+-		c.saveCachedWebservices()
+-		if c.sessionSaveCallback != nil {
+-			c.sessionSaveCallback(c.Session)
++	for range 2 {
++		c.Session.clearLogin()
++		if err := c.Session.SignIn(ctx, c.appleID, c.password); err != nil {
++			return err
++		}
++		// The caller completes 2FA before accountLogin.
++		if c.Session.Requires2FA() {
++			return nil
++		}
++		err := c.Session.AuthWithToken(ctx)
++		if err == nil {
++			c.saveCachedWebservices()
++			return nil
++		}
++		if !errors.Is(err, ErrDomainChanged) {
++			return err
+@@ -165 +238 @@
+-	return err
++	return errors.New("iCloud account domain changed repeatedly")
+@@ -170 +243,5 @@
+-	data, err := os.ReadFile(filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName, "webservices.json"))
++	dir := c.CacheDir()
++	if dir == "" {
++		return false
++	}
++	data, err := os.ReadFile(filepath.Join(dir, "webservices.json"))
+@@ -187,2 +264,2 @@
+-	if len(c.Session.AccountInfo.Webservices) == 0 {
+-		return
++	if dir := c.CacheDir(); dir != "" && len(c.Session.AccountInfo.Webservices) > 0 {
++		saveJSONCache(dir, "webservices.json", c.Session.AccountInfo.Webservices)
+@@ -190 +266,0 @@
+-	saveJSONCache(filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName), "webservices.json", c.Session.AccountInfo.Webservices)
+@@ -194,0 +271,3 @@
++	if c.remoteName == "" {
++		return ""
++	}
+@@ -199,0 +279,3 @@
++	if remoteName == "" {
++		return
++	}
+--- a/backend/iclouddrive/api/drive.go
++++ b/backend/iclouddrive/api/drive.go
+@@ -5,0 +6 @@
++	"errors"
+@@ -36 +37,6 @@
+-	return &DriveService{icloud: icloud, RootID: "FOLDER::com.apple.CloudDocs::root", endpoint: icloud.Session.AccountInfo.Webservices[WsDrive].URL, docsEndpoint: icloud.Session.AccountInfo.Webservices[WsDocs].URL}, nil
++	services := icloud.Session.AccountInfo.Webservices
++	drive, docs := services[WsDrive], services[WsDocs]
++	if drive == nil || drive.URL == "" || docs == nil || docs.URL == "" {
++		return nil, errors.New("iCloud account response is missing Drive service endpoints")
++	}
++	return &DriveService{icloud: icloud, RootID: "FOLDER::com.apple.CloudDocs::root", endpoint: drive.URL, docsEndpoint: docs.URL}, nil
+@@ -44,0 +51,3 @@
++	if len(items) == 0 || items[0] == nil {
++		return nil, resp, errors.New("iCloud returned no Drive details for the requested item")
++	}
+@@ -235,0 +245,3 @@
++	if filer == nil {
++		return "", resp, errors.New("iCloud returned no download URL")
++	}
+@@ -238 +250 @@
+-	} else {
++	} else if filer.PackageToken != nil {
+@@ -239,0 +252,3 @@
++	}
++	if url == "" {
++		return "", resp, errors.New("iCloud returned no download URL")
+--- a/backend/iclouddrive/api/session.go
++++ b/backend/iclouddrive/api/session.go
+@@ -8,0 +9 @@
++	"errors"
+@@ -32,0 +34 @@
++	DomainToUse    string         `json:"domain_to_use,omitempty"`
+@@ -40,3 +42,4 @@
+-	mu       sync.Mutex   `json:"-"` // protects session fields during concurrent Request calls
+-	srv      *rest.Client `json:"-"`
+-	needs2FA bool         `json:"-"` // set when SRP signin returns 409
++	mu         sync.Mutex   `json:"-"` // protects session fields during concurrent Request calls
++	srv        *rest.Client `json:"-"`
++	httpClient *http.Client `json:"-"`
++	needs2FA   bool         `json:"-"` // set when SRP signin returns 409
+@@ -44,0 +48,14 @@
++// SetDomainToUse selects the endpoints named by Apple's account login response.
++func (s *Session) SetDomainToUse(domain string) error {
++	if !strings.EqualFold(domain, "iCloud.com.cn") {
++		return fmt.Errorf("unsupported iCloud account domain %q", domain)
++	}
++	s.mu.Lock()
++	s.DomainToUse = "iCloud.com.cn"
++	s.mu.Unlock()
++	s.srv.SetRoot(s.endpoints().base)
++	return nil
++}
++
++func (s *Session) endpoints() endpoints { return endpointsForDomain(s.DomainToUse) }
++
+@@ -162 +178,0 @@
+-// Does NOT acquire s.mu - caller is responsible for locking if needed
+@@ -163,0 +180,2 @@
++	s.mu.Lock()
++	defer s.mu.Unlock()
+@@ -191 +208,0 @@
+-	s.mu.Lock()
+@@ -193 +209,0 @@
+-	s.mu.Unlock()
+@@ -207 +222,0 @@
+-	s.mu.Lock()
+@@ -209 +223,0 @@
+-	s.mu.Unlock()
+@@ -220,0 +235,8 @@
++func (s *Session) clearLogin() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.FrameID, s.Scnt, s.SessionID, s.SessionToken, s.AuthAttributes, s.AccountCountry = "", "", "", "", "", ""
++	s.Cookies = nil
++	s.AccountInfo = AccountInfo{}
++}
++
+@@ -222,0 +245 @@
++	s.needs2FA = false
+@@ -288 +311 @@
+-	params.Set("redirect_uri", "https://www.icloud.com")
++	params.Set("redirect_uri", s.endpoints().base)
+@@ -302 +325 @@
+-		RootURL:    authEndpoint,
++		RootURL:    s.endpoints().auth,
+@@ -336 +359 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -371 +394 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -411 +434 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -420 +443 @@
+-	respBody, _ := io.ReadAll(resp.Body)
++	_, _ = io.Copy(io.Discard, resp.Body)
+@@ -431 +454 @@
+-		fs.Debugf(nil, "iclouddrive: SRP sign in requires 2FA, response: %s", respBody)
++		fs.Debugf(nil, "iclouddrive: SRP sign in requires 2FA")
+@@ -439 +462 @@
+-		return fmt.Errorf("sign in failed: incorrect username or password")
++		return fmt.Errorf("%w: incorrect Apple ID or password", ErrAuthExpired)
+@@ -441 +464 @@
+-		return fmt.Errorf("sign in failed: %s: %s", resp.Status, respBody)
++		return responseError(resp)
+@@ -455 +478 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -465 +488 @@
+-		return fmt.Errorf("repair/complete returned %s", resp.Status)
++		return responseError(resp)
+@@ -474,2 +497,2 @@
+-func getAuthOrigin() string {
+-	return strings.TrimSuffix(authEndpoint, "/appleauth/auth")
++func (s *Session) getAuthOrigin() string {
++	return strings.TrimSuffix(s.endpoints().auth, "/appleauth/auth")
+@@ -481 +504 @@
+-	authOrigin := getAuthOrigin()
++	authOrigin := s.getAuthOrigin()
+@@ -491 +514 @@
+-		"X-Apple-OAuth-Redirect-URI":       "https://www.icloud.com",
++		"X-Apple-OAuth-Redirect-URI":       s.endpoints().base,
+@@ -529,2 +552,4 @@
+-		ExtraHeaders: GetCommonHeaders(map[string]string{}),
+-		RootURL:      setupEndpoint,
++		ExtraHeaders: s.getCommonHeaders(nil),
++		RootURL:      s.endpoints().setup,
++		IgnoreStatus: true,
++		NoRedirect:   true,
+@@ -533,2 +558,5 @@
+-
+-	resp, err := s.Request(ctx, opts, nil, &s.AccountInfo)
++	var login struct {
++		AccountInfo
++		DomainToUse string `json:"domainToUse"`
++	}
++	resp, err := s.srv.Call(ctx, &opts)
+@@ -538,3 +566,20 @@
+-	fs.Debugf(nil, "iclouddrive: accountLogin response cookies: %v", cookieDebugSummaries(resp.Cookies()))
+-	fs.Debugf(nil, "iclouddrive: session cookie jar after accountLogin: %v", cookieJarDebugSummaries(s.Cookies))
+-
++	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound {
++		_ = resp.Body.Close()
++		return responseError(resp)
++	}
++	if err := rest.DecodeJSON(resp, &login); err != nil {
++		return err
++	}
++	s.extractHeaders(resp)
++	switch resp.StatusCode {
++	case http.StatusOK:
++		s.AccountInfo = login.AccountInfo
++		fs.Debugf(nil, "iclouddrive: accountLogin response cookies: %v", cookieDebugSummaries(resp.Cookies()))
++		fs.Debugf(nil, "iclouddrive: session cookie jar after accountLogin: %v", cookieJarDebugSummaries(s.Cookies))
++		return nil
++	case http.StatusFound:
++		if err := s.SetDomainToUse(login.DomainToUse); err != nil {
++			return err
++		}
++		return ErrDomainChanged
++	}
+@@ -543,0 +589,3 @@
++// ErrDomainChanged indicates that Apple requires authentication on another iCloud domain.
++var ErrDomainChanged = errors.New("iCloud account domain changed")
++
+@@ -611 +659 @@
+-			RootURL:      setupEndpoint,
++			RootURL:      s.endpoints().setup,
+@@ -654 +702 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -674 +722 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -720 +768 @@
+-		RootURL:       authEndpoint,
++		RootURL:       s.endpoints().auth,
+@@ -728 +775,0 @@
+-	s.mu.Lock()
+@@ -730 +776,0 @@
+-	s.mu.Unlock()
+@@ -780 +826 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -806 +852 @@
+-		RootURL:      authEndpoint,
++		RootURL:      s.endpoints().auth,
+@@ -829 +875 @@
+-		RootURL:       authEndpoint,
++		RootURL:       s.endpoints().auth,
+@@ -848 +894 @@
+-		RootURL:       setupEndpoint,
++		RootURL:       s.endpoints().setup,
+@@ -870,2 +916,4 @@
+-	headers := GetCommonHeaders(map[string]string{})
+-	headers["Cookie"] = s.GetCookieString()
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	headers := s.getCommonHeaders(map[string]string{})
++	headers["Cookie"] = s.cookieString()
+@@ -877,0 +926,6 @@
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.cookieString()
++}
++
++func (s *Session) cookieString() string {
+@@ -895,2 +949,2 @@
+-// GetCommonHeaders generates common HTTP headers with optional overwrite
+-func GetCommonHeaders(overwrite map[string]string) map[string]string {
++// getCommonHeaders generates common HTTP headers with optional overwrite
++func (s *Session) getCommonHeaders(overwrite map[string]string) map[string]string {
+@@ -899,2 +953,2 @@
+-		"Origin":       baseEndpoint,
+-		"Referer":      fmt.Sprintf("%s/", baseEndpoint),
++		"Origin":       s.endpoints().base,
++		"Referer":      fmt.Sprintf("%s/", s.endpoints().base),
+@@ -908 +962 @@
+-func NewSession() *Session {
++func NewSession(ctx context.Context) *Session {
+@@ -912 +966,3 @@
+-	httpClient := fshttp.NewClient(context.Background())
++	httpClient := fshttp.NewClient(ctx)
++	// iCloud manages its own cookies. rclone's optional jar is process-wide.
++	httpClient.Jar = nil
+@@ -918 +974,6 @@
+-	session.srv = rest.NewClient(httpClient).SetRoot(baseEndpoint)
++	session.srv = rest.NewClient(httpClient).SetRoot(baseEndpoint).SetErrorHandler(func(resp *http.Response) error {
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
++		_ = resp.Body.Close()
++		return responseError(resp)
++	})
++	session.httpClient = httpClient
+--- a/backend/iclouddrive/icloud.go
++++ b/backend/iclouddrive/icloud.go
+@@ -37,0 +38 @@
++	DomainToUse    string     `json:"d,omitempty"`
+@@ -55,0 +57 @@
++		DomainToUse:    s.DomainToUse,
+@@ -63,0 +66 @@
++	m.Set(configCookies, s.GetCookieString())
+@@ -82 +85 @@
+-func restoreAuthSession(icloud *api.Client, st *configAuthState) {
++func restoreAuthSession(icloud *api.Client, st *configAuthState) error {
+@@ -89,0 +93,4 @@
++	if st.DomainToUse != "" {
++		return icloud.Session.SetDomainToUse(st.DomainToUse)
++	}
++	return nil
+@@ -94 +101 @@
+-func resumeConfigClient(m configmap.Mapper, appleid, password, trustToken, clientID string, cookies []*http.Cookie) (*api.Client, *configAuthState, error) {
++func resumeConfigClient(ctx context.Context, m configmap.Mapper, appleid, password, trustToken, clientID string, cookies []*http.Cookie) (*api.Client, *configAuthState, error) {
+@@ -99,2 +106,2 @@
+-	icloud, err := api.New(appleid, password, trustToken, clientID, cookies, nil, "_config", "")
+-	if err != nil {
++	icloud := api.New(ctx, appleid, password, trustToken, clientID, cookies, nil, "", "")
++	if err := restoreAuthSession(icloud, st); err != nil {
+@@ -103 +109,0 @@
+-	restoreAuthSession(icloud, st)
+@@ -110,0 +117 @@
++	saveSessionRegion(m, icloud.Session)
+@@ -115,0 +123,17 @@
++func setSessionRegion(session *api.Session, region string) error {
++	switch region {
++	case "", regionGlobal:
++		return nil
++	case regionChina:
++		return session.SetDomainToUse("iCloud.com.cn")
++	default:
++		return fmt.Errorf("unsupported iCloud region %q", region)
++	}
++}
++
++func saveSessionRegion(m configmap.Mapper, session *api.Session) {
++	if session.DomainToUse != "" {
++		m.Set(configRegion, regionChina)
++	}
++}
++
+@@ -150,0 +175,44 @@
++func finishConfigAuthentication(ctx context.Context, name string, m configmap.Mapper, icloud *api.Client) (*fs.ConfigOut, error) {
++	if icloud.Session.Requires2FA() {
++		authState, err := icloud.Session.GetAuthState(ctx)
++		var status *api.ResponseError
++		if ctx.Err() != nil || (errors.As(err, &status) && status.StatusCode == http.StatusTooManyRequests) {
++			return nil, err
++		}
++		if err == nil && authState.NoTrustedDevices && len(authState.TrustedPhoneNumbers) > 0 {
++			return triggerSMSFlow(ctx, icloud, authState.TrustedPhoneNumbers, m)
++		}
++		// Explicitly request push to trusted devices - required for iOS 26.4+
++		// where the SRP 409 no longer auto-pushes. GET /appleauth/auth above
++		// may also trigger a push (cosmetic double on pre-26.4, harmless)
++		if err := icloud.Session.RequestPushNotification(ctx); err != nil {
++			if ctx.Err() != nil || (errors.As(err, &status) && status.StatusCode == http.StatusTooManyRequests) {
++				return nil, err
++			}
++			fs.Debugf(nil, "iclouddrive: push notification request failed (SMS fallback available): %v", err)
++		} else {
++			fs.Debugf(nil, "iclouddrive: push notification requested to trusted devices")
++		}
++		// Save session state so 2fa_do can validate without re-authenticating
++		// Push codes are account-scoped so session reuse is not strictly required,
++		// but it avoids a redundant SRP roundtrip and a second push on pre-26.4
++		saveAuthSession(m, icloud.Session, nil)
++		return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
++	}
++	saveAuthCredentials(m, icloud, name)
++	return nil, nil
++}
++
++func retryConfigDomain(ctx context.Context, name string, m configmap.Mapper, previous *api.Client, appleid, password, clientID string) (*fs.ConfigOut, error) {
++	domain := previous.Session.DomainToUse
++	icloud := api.New(ctx, appleid, password, previous.Session.TrustToken, clientID, nil, nil, "", "")
++	defer icloud.CloseIdleConnections()
++	if err := icloud.Session.SetDomainToUse(domain); err != nil {
++		return nil, err
++	}
++	if err := icloud.Authenticate(ctx); err != nil {
++		return nil, err
++	}
++	return finishConfigAuthentication(ctx, name, m, icloud)
++}
++
+@@ -232,0 +301,12 @@
++			Name:     configRegion,
++			Help:     "Region for iCloud accounts. China Mainland (GCBD) accounts are normally detected automatically.",
++			Advanced: true,
++			Default:  regionGlobal,
++			Examples: []fs.OptionExample{{
++				Value: regionGlobal,
++				Help:  "Global (automatically detects China Mainland accounts).",
++			}, {
++				Value: regionChina,
++				Help:  "China Mainland (GCBD).",
++			}},
++		}, {
+@@ -244 +324,5 @@
+-			Default:  "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d",
++			Default:  defaultClientID,
++		}, {
++			Name:    "disable_webservices_cache",
++			Default: false,
++			Hide:    fs.OptionHideBoth,
+@@ -275,0 +360,4 @@
++	if clientID == "" {
++		clientID = defaultClientID
++	}
++	region, _ := m.Get(configRegion)
+@@ -283,2 +371,3 @@
+-		icloud, err := api.New(appleid, password, "", clientID, nil, nil, "_config", "")
+-		if err != nil {
++		icloud := api.New(ctx, appleid, password, "", clientID, nil, nil, "", "")
++		defer icloud.CloseIdleConnections()
++		if err := setSessionRegion(icloud.Session, region); err != nil {
+@@ -290,25 +379 @@
+-		m.Set(configCookies, icloud.Session.GetCookieString())
+-		if icloud.Session.Requires2FA() {
+-			// Check if user has no trusted devices - auto-trigger SMS if so
+-			authState, err := icloud.Session.GetAuthState(ctx)
+-			if err == nil && authState.NoTrustedDevices && len(authState.TrustedPhoneNumbers) > 0 {
+-				return triggerSMSFlow(ctx, icloud, authState.TrustedPhoneNumbers, m)
+-			}
+-			// Explicitly request push to trusted devices - required for iOS 26.4+
+-			// where the SRP 409 no longer auto-pushes. GET /appleauth/auth above
+-			// may also trigger a push (cosmetic double on pre-26.4, harmless)
+-			if err := icloud.Session.RequestPushNotification(ctx); err != nil {
+-				fs.Debugf(nil, "iclouddrive: push notification request failed (SMS fallback available): %v", err)
+-			} else {
+-				fs.Debugf(nil, "iclouddrive: push notification requested to trusted devices")
+-			}
+-			// Save session state so 2fa_do can validate without re-authenticating
+-			// Push codes are account-scoped so session reuse is not strictly required,
+-			// but it avoids a redundant SRP roundtrip and a second push on pre-26.4
+-			saveAuthSession(m, icloud.Session, nil)
+-			return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
+-		}
+-		// Auth succeeded without 2FA - save updated credentials and clear stale cache
+-		m.Set(configTrustToken, icloud.Session.TrustToken)
+-		api.ClearCacheDir(name)
+-		return nil, nil
++		return finishConfigAuthentication(ctx, name, m, icloud)
+@@ -324 +389 @@
+-		icloud, _, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
++		icloud, _, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
+@@ -327,0 +393 @@
++		defer icloud.CloseIdleConnections()
+@@ -340,0 +407,3 @@
++			if errors.Is(err, api.ErrDomainChanged) {
++				return retryConfigDomain(ctx, name, m, icloud, appleid, password, clientID)
++			}
+@@ -357 +426 @@
+-		icloud, smsState, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
++		icloud, smsState, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
+@@ -360,0 +430 @@
++		defer icloud.CloseIdleConnections()
+@@ -371 +440,0 @@
+-			m.Set(configAuthSession, "")
+@@ -394 +463 @@
+-		icloud, _, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
++		icloud, _, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
+@@ -397,0 +467 @@
++		defer icloud.CloseIdleConnections()
+@@ -400 +470,3 @@
+-			m.Set(configAuthSession, "")
++			if errors.Is(err, api.ErrDomainChanged) {
++				return retryConfigDomain(ctx, name, m, icloud, appleid, password, clientID)
++			}
+@@ -429 +501 @@
+-		return nil, nil, fmt.Errorf("missing icloud trust token: try refreshing it with \"rclone config reconnect %s:\"", name)
++		return nil, nil, fmt.Errorf("%w: missing iCloud trust token, please reauthorize", api.ErrAuthExpired)
+@@ -435 +507,12 @@
+-		m.Set(configCookies, session.GetCookieString())
++		if session.DomainToUse != "" && opt.Region != regionChina {
++			m.Set(configRegion, regionChina)
++			opt.Region = regionChina
++		}
++		if session.TrustToken != "" && session.TrustToken != opt.TrustToken {
++			m.Set(configTrustToken, session.TrustToken)
++			opt.TrustToken = session.TrustToken
++		}
++		if cookies := session.GetCookieString(); cookies != opt.Cookies {
++			m.Set(configCookies, cookies)
++			opt.Cookies = cookies
++		}
+@@ -438 +521,6 @@
+-	icloud, err := api.New(
++	cacheName := name
++	if pcsWSKey == api.WsDrive && opt.DisableWebservicesCache {
++		cacheName = ""
++	}
++	icloud := api.New(
++		ctx,
+@@ -445 +533 @@
+-		name,
++		cacheName,
+@@ -448 +536 @@
+-	if err != nil {
++	if err := setSessionRegion(icloud.Session, opt.Region); err != nil {
+@@ -452,0 +541 @@
++		icloud.CloseIdleConnections()
+@@ -457 +546,2 @@
+-		return nil, nil, errors.New("trust token expired, please reauth")
++		icloud.CloseIdleConnections()
++		return nil, nil, fmt.Errorf("%w: trust token expired, please reauthorize", api.ErrAuthExpired)
+--- a/backend/iclouddrive/iclouddrive.go
++++ b/backend/iclouddrive/iclouddrive.go
+@@ -41,0 +42 @@
++	defaultClientID  = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
+@@ -43,0 +45,3 @@
++	configRegion     = "region"
++	regionGlobal     = "global"
++	regionChina      = "china"
+@@ -52,6 +56,8 @@
+-	AppleID    string               `config:"apple_id"`
+-	Password   string               `config:"password"`
+-	TrustToken string               `config:"trust_token"`
+-	Cookies    string               `config:"cookies"`
+-	ClientID   string               `config:"client_id"`
+-	Enc        encoder.MultiEncoder `config:"encoding"`
++	AppleID                 string               `config:"apple_id"`
++	Password                string               `config:"password"`
++	TrustToken              string               `config:"trust_token"`
++	Region                  string               `config:"region"`
++	Cookies                 string               `config:"cookies"`
++	ClientID                string               `config:"client_id"`
++	DisableWebservicesCache bool                 `config:"disable_webservices_cache"`
++	Enc                     encoder.MultiEncoder `config:"encoding"`
+@@ -643 +648,0 @@
+-	429, // Rate exceeded.
+@@ -704,0 +710 @@
++		icloud.CloseIdleConnections()
+@@ -715,0 +722,4 @@
++		if !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsFile) {
++			icloud.CloseIdleConnections()
++			return nil, err
++		}
+@@ -867 +877,4 @@
+-		url, _, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
++		url, resp, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
++		if err != nil {
++			return shouldRetry(ctx, resp, err)
++		}
+@@ -1011,0 +1025,6 @@
++}
++
++// Shutdown closes idle HTTP connections owned by this filesystem.
++func (f *Fs) Shutdown(context.Context) error {
++	f.icloud.CloseIdleConnections()
++	return nil
