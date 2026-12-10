@@ -155,6 +155,8 @@ export function getStatusTagMeta(status: string): { label: string; color: TagCol
       return { label: '就绪', color: 'green' };
     case 'idle':
       return { label: '空闲', color: 'grey' };
+    case 'queued':
+      return { label: '排队中', color: 'grey' };
     case 'scanning':
       return { label: '扫描中', color: 'blue' };
     case 'diffing':

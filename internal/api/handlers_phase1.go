@@ -1776,7 +1776,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.scheduler.RunNow(context.Background(), id, engine.TriggerManual)
 	if errors.Is(err, engine.ErrTaskAlreadyRunning) {
-		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务正在同步或处理文件冲突")
+		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务已排队、正在同步或处理文件冲突")
 		return
 	}
 	if isNotFound(err) {
@@ -1787,10 +1787,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "TASK_RUN_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusAccepted, map[string]string{
-		"task_id": id,
-		"status":  "running",
-	})
+	s.writeTaskRunAccepted(w, id, engine.StatusRunning)
 }
 
 func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
@@ -1823,7 +1820,7 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "TASK_RESUME_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": "running"})
+	s.writeTaskRunAccepted(w, id, engine.StatusRunning)
 }
 
 func (s *Server) handleRescanTask(w http.ResponseWriter, r *http.Request) {
@@ -1833,13 +1830,13 @@ func (s *Server) handleRescanTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.scheduler.Rescan(context.Background(), id); errors.Is(err, engine.ErrTaskAlreadyRunning) {
-		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务正在同步或处理文件冲突")
+		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务已排队、正在同步或处理文件冲突")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusBadRequest, "TASK_RESCAN_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": "scanning"})
+	s.writeTaskRunAccepted(w, id, engine.StatusScanning)
 }
 
 func (s *Server) handleApproveCircuit(w http.ResponseWriter, r *http.Request) {
@@ -1863,7 +1860,14 @@ func (s *Server) handleApproveCircuit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "CIRCUIT_APPROVE_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": "scanning"})
+	s.writeTaskRunAccepted(w, id, engine.StatusScanning)
+}
+
+func (s *Server) writeTaskRunAccepted(w http.ResponseWriter, taskID, status string) {
+	if s.scheduler.TaskQueued(taskID) {
+		status = engine.StatusQueued
+	}
+	writeData(w, http.StatusAccepted, map[string]string{"task_id": taskID, "status": status})
 }
 
 func (s *Server) handleListTaskRuns(w http.ResponseWriter, r *http.Request) {

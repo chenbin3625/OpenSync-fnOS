@@ -202,6 +202,120 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 	}
 }
 
+func TestGlobalSyncFolderLimitSettingsAPI(t *testing.T) {
+	srv, _ := setupTestServer(t, true)
+	handler := srv.Handler()
+	for _, step := range []struct {
+		method, body  string
+		status, limit int
+	}{
+		{http.MethodGet, "", http.StatusOK, 1},
+		{http.MethodPut, `{"sync_folders_per_remote":2}`, http.StatusOK, 2},
+		{http.MethodPut, `{"sync_folders_per_remote":3}`, http.StatusOK, 3},
+		{http.MethodPut, `{"sync_folders_per_remote":4}`, http.StatusBadRequest, 0},
+		{http.MethodPut, `{"sync_folders_per_remote":0}`, http.StatusBadRequest, 0},
+		{http.MethodPut, `{"sync_folders_per_remote":1.5}`, http.StatusBadRequest, 0},
+		{http.MethodGet, "", http.StatusOK, 3},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(step.method, "/api/v1/system/settings", strings.NewReader(step.body)))
+		if rec.Code != step.status {
+			t.Fatalf("%s %s: status = %d, want %d: %s", step.method, step.body, rec.Code, step.status, rec.Body.String())
+		}
+		if step.status == http.StatusOK {
+			var resp struct {
+				Data config.AppSettings `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Data.SyncFoldersPerRemote != step.limit {
+				t.Fatalf("%s %s: expected limit %d, response %s, decode error %v", step.method, step.body, step.limit, rec.Body.String(), err)
+			}
+		}
+	}
+}
+
+func TestQueuedTaskLifecycleAPI(t *testing.T) {
+	srv, localRoot := setupTestServer(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{ID: "remote", Name: "Test", Driver: "webdav"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"active", "waiting"} {
+		localPath := filepath.Join(localRoot, id)
+		if err := os.Mkdir(localPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.store.CreateTask(ctx, store.SyncTask{
+			ID: id, RemoteID: "remote", LocalPath: localPath, RemotePath: "/" + id,
+			Mode: string(engine.ModeUploadOnly), Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := make(chan struct{}, 2)
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
+	opener := conflictTestOpener(func(runCtx context.Context) (provider.Backend, bool, error) {
+		started <- struct{}{}
+		<-runCtx.Done()
+		return nil, false, runCtx.Err()
+	})
+	sched := engine.NewScheduler(adapter, opener, srv.WSHub())
+	defer sched.Stop()
+	srv.SetRuntime(nil, sched)
+	handler := srv.Handler()
+
+	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body)))
+		if rec.Code != want {
+			t.Fatalf("%s %s: status = %d, want %d: %s", method, path, rec.Code, want, rec.Body.String())
+		}
+		return rec
+	}
+	assertWaitingTaskStatus := func(want string) {
+		t.Helper()
+		rec := request(http.MethodGet, "/api/v1/tasks", "", http.StatusOK)
+		var resp struct {
+			Data []store.SyncTask `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range resp.Data {
+			if task.ID == "waiting" && task.Status == want {
+				return
+			}
+		}
+		t.Fatalf("waiting task status should be %q: %s", want, rec.Body.String())
+	}
+	waitStarted := func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("task did not reach backend open", ctx.Err())
+		}
+	}
+
+	request(http.MethodPost, "/api/v1/tasks/active/run", "", http.StatusAccepted)
+	waitStarted()
+	rec := request(http.MethodPost, "/api/v1/tasks/waiting/rescan", "", http.StatusAccepted)
+	if !strings.Contains(rec.Body.String(), `"status":"queued"`) {
+		t.Fatalf("rescan did not report a queued task: %s", rec.Body.String())
+	}
+	assertWaitingTaskStatus(engine.StatusQueued)
+	request(http.MethodPost, "/api/v1/tasks/waiting/run", "", http.StatusConflict)
+	request(http.MethodPost, "/api/v1/tasks/waiting/pause", "", http.StatusOK)
+	assertWaitingTaskStatus(engine.StatusPaused)
+	request(http.MethodPost, "/api/v1/tasks/waiting/resume", "", http.StatusAccepted)
+	assertWaitingTaskStatus(engine.StatusQueued)
+
+	request(http.MethodPut, "/api/v1/system/settings", `{"sync_folders_per_remote":2}`, http.StatusOK)
+	waitStarted()
+	assertWaitingTaskStatus(engine.StatusScanning)
+}
+
 func TestRealConflictResolutionKeepLocalAndKeepRemote(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

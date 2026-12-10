@@ -297,8 +297,19 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	} else if settings.FullRescanIntervalDays > 365 {
 		settings.FullRescanIntervalDays = 365
 	}
+	if settings.SyncFoldersPerRemote < 1 || settings.SyncFoldersPerRemote > config.MaxSyncFoldersPerRemote {
+		writeError(w, http.StatusBadRequest, "INVALID_SYNC_FOLDERS_PER_REMOTE", "同一存储的并行同步文件夹数必须为 1 到 3")
+		return
+	}
 	settings.EnableBetaBidiSync = true
-	if err := s.store.SaveSettings(r.Context(), settings); err != nil {
+	save := func() error { return s.store.SaveSettings(r.Context(), settings) }
+	var err error
+	if s.scheduler != nil {
+		err = s.scheduler.UpdateSyncFolderLimit(settings.SyncFoldersPerRemote, save)
+	} else {
+		err = save()
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
 		return
 	}
@@ -744,7 +755,12 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	response := make([]taskResponse, len(tasks))
 	for i, task := range tasks {
 		response[i].SyncTask = task
-		if task.Status == engine.StatusCircuitOpen && s.scheduler != nil {
+		if s.scheduler == nil {
+			continue
+		}
+		if s.scheduler.TaskQueued(task.ID) {
+			response[i].Status = engine.StatusQueued
+		} else if task.Status == engine.StatusCircuitOpen {
 			response[i].DeletePlanID = s.scheduler.DeletePlanID(task.ID)
 		}
 	}

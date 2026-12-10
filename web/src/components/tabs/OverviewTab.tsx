@@ -203,8 +203,10 @@ export default function OverviewTab({
   const handleQuickRunTask = async (task: SyncTaskItem) => {
     setTriggeringTaskId(task.id);
     try {
-      await api.runTask(task.id);
-      notify.success(`已触发任务「${task.local_path}」立即同步`);
+      const result = await api.runTask(task.id);
+      notify.success(result.status === 'queued'
+        ? `任务「${task.local_path}」已排队等待同步`
+        : `已触发任务「${task.local_path}」立即同步`);
       onRefreshAll();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '触发同步失败');
@@ -1055,7 +1057,7 @@ export default function OverviewTab({
                             theme="borderless"
                             type="tertiary"
                             icon={<IconSync />}
-                            disabled={isRun}
+                            disabled={isRun || task.status === 'queued'}
                             loading={triggeringTaskId === task.id}
                             onClick={() => void handleQuickRunTask(task)}
                             aria-label="立即同步任务"

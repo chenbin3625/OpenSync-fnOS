@@ -20,6 +20,9 @@ const (
 	StatusAuthExpired = "auth_expired"
 )
 
+// StatusQueued is a transient task status while waiting for a remote run slot.
+const StatusQueued = "queued"
+
 // Run status constants aligned with sync_runs.status.
 const (
 	RunStatusRunning     = "running"
@@ -152,6 +155,11 @@ type TreeDeltaStore interface {
 type FullRescanStore interface {
 	GlobalFullRescanInterval(ctx context.Context) time.Duration
 	UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error
+}
+
+// SyncFolderLimitStore loads the saved per-remote limit when the scheduler is initialized.
+type SyncFolderLimitStore interface {
+	GlobalSyncFoldersPerRemote(ctx context.Context) (int, error)
 }
 
 type LocalRootStore interface {

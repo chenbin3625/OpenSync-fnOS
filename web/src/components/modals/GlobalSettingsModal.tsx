@@ -84,6 +84,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   log_retention_days: 30,
   trash_retention_days: 14,
   full_rescan_interval_days: 3,
+  sync_folders_per_remote: 1,
   enable_beta_bidi_sync: true,
   auto_check_updates: true,
 };
@@ -119,6 +120,7 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
       raw.full_rescan_interval_days && raw.full_rescan_interval_days >= 1
         ? raw.full_rescan_interval_days
         : 3,
+    sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
     enable_beta_bidi_sync: true,
     auto_check_updates: raw.auto_check_updates ?? true,
   };
@@ -742,6 +744,24 @@ export default function GlobalSettingsModal({
                     />
                     <Text size="small" type="tertiary">
                       平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 3 天）。
+                    </Text>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">同一存储的并行同步文件夹数</label>
+                    <Select
+                      aria-label="同一存储的并行同步文件夹数"
+                      style={{ width: '100%' }}
+                      value={form.sync_folders_per_remote}
+                      optionList={[1, 2, 3].map((value) => ({ value, label: String(value) }))}
+                      onChange={(value) =>
+                        setForm((prev) => ({ ...prev, sync_folders_per_remote: Number(value) }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      每个存储连接单独计算，达到上限的任务会排队等待。
                     </Text>
                   </div>
                 </Col>

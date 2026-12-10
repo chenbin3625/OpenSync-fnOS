@@ -5,15 +5,15 @@ import { DRIVER_META, type DriverKey } from '../lib/format';
 
 import aliyundriveIcon from '../assets/providers/aliyundrive.png';
 import baidupanIcon from '../assets/providers/baidupan.png';
-import cloud139Icon from '../assets/providers/cloud139.svg';
+import cloud139Icon from '../assets/providers/cloud139.png';
 import cloud189Icon from '../assets/providers/cloud189.png';
 import gdriveIcon from '../assets/providers/gdrive.svg';
 import onedriveIcon from '../assets/providers/onedrive.svg';
-import pan115Icon from '../assets/providers/pan115.png';
+import pan115Icon from '../assets/providers/pan115.svg';
 import pan123Icon from '../assets/providers/pan123.png';
 import quarkIcon from '../assets/providers/quark.png';
 import s3Icon from '../assets/providers/s3.svg';
-import ucIcon from '../assets/providers/uc.svg';
+import ucIcon from '../assets/providers/uc.png';
 
 export interface ProviderIconProps {
   driver: DriverKey;
@@ -161,6 +161,7 @@ export default function ProviderIcon({
             width: iconPx,
             height: iconPx,
             objectFit: 'contain',
+            borderRadius: Math.round(iconPx * 0.22),
             display: 'block',
             flexShrink: 0,
           }}

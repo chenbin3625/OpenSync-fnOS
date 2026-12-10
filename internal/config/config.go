@@ -34,6 +34,11 @@ type BandwidthSchedule struct {
 // full local+remote directory tree reconciliation rescans.
 const DefaultFullRescanIntervalDays = 3
 
+const (
+	DefaultSyncFoldersPerRemote = 1
+	MaxSyncFoldersPerRemote     = 3
+)
+
 // AppSettings represents persisted global settings in SQLite app_settings.
 type AppSettings struct {
 	ProxyURL               string             `json:"proxy_url"`
@@ -43,6 +48,7 @@ type AppSettings struct {
 	LogRetentionDays       int                `json:"log_retention_days"`
 	TrashRetentionDays     int                `json:"trash_retention_days"`
 	FullRescanIntervalDays int                `json:"full_rescan_interval_days"`
+	SyncFoldersPerRemote   int                `json:"sync_folders_per_remote"`
 	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
 	AutoCheckUpdates       bool               `json:"auto_check_updates"`
 }
@@ -97,6 +103,7 @@ func DefaultAppSettings() AppSettings {
 		LogRetentionDays:       30,
 		TrashRetentionDays:     14,
 		FullRescanIntervalDays: DefaultFullRescanIntervalDays,
+		SyncFoldersPerRemote:   DefaultSyncFoldersPerRemote,
 		EnableBetaBidiSync:     true,
 		AutoCheckUpdates:       true,
 	}

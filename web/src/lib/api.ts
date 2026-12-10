@@ -140,6 +140,7 @@ export interface AppSettings {
   log_retention_days: number;
   trash_retention_days: number;
   full_rescan_interval_days: number;
+  sync_folders_per_remote: number;
   enable_beta_bidi_sync: boolean;
   auto_check_updates?: boolean;
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
@@ -94,7 +95,8 @@ type taskRuntime struct {
 	// Serialize task status writes and their events, including pause and finalization.
 	statusMu            sync.Mutex
 	spec                TaskSpec
-	running             bool
+	running             bool // Includes runs waiting for a slot on their remote.
+	waitingForSlot      chan struct{}
 	resolvingConflict   bool
 	conflictScanPending bool
 	finalization        *runFinalization
@@ -166,6 +168,11 @@ type runFinalization struct {
 	nextSyncAt int64
 }
 
+type remoteRunQueue struct {
+	active  int
+	waiting []*taskRuntime
+}
+
 // IsScheduleAllowed reports whether automatic sync is permitted at time now
 // under a 7x24 schedule grid (Mon=0..Sun=6, hour 0..23).
 // When enabled is false or the grid is missing/malformed, it returns true.
@@ -196,14 +203,16 @@ type Scheduler struct {
 	watcher           *LocalWatcher
 	executor          *Executor
 
-	reloadMu sync.Mutex
-	mu       sync.Mutex
-	tasks    map[string]*taskRuntime
-	started  bool
-	stopped  bool
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	reloadMu             sync.Mutex
+	mu                   sync.Mutex
+	tasks                map[string]*taskRuntime
+	remoteRuns           map[string]*remoteRunQueue
+	syncFoldersPerRemote int
+	started              bool
+	stopped              bool
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	wg                   sync.WaitGroup
 }
 
 // NewScheduler constructs a Scheduler wired to store, opener, and optional event sink.
@@ -222,18 +231,26 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 	gUp := NewBandwidthLimiter(0)
 	gDown := NewBandwidthLimiter(0)
 	ctx, cancel := context.WithCancel(context.Background())
+	limit := config.DefaultSyncFoldersPerRemote
+	if settings, ok := store.(SyncFolderLimitStore); ok {
+		if saved, err := settings.GlobalSyncFoldersPerRemote(ctx); err == nil {
+			limit = min(max(1, saved), config.MaxSyncFoldersPerRemote)
+		}
+	}
 
 	s := &Scheduler{
-		store:             store,
-		opener:            opener,
-		events:            events,
-		opts:              cfg,
-		progress:          progress,
-		globalUpLimiter:   gUp,
-		globalDownLimiter: gDown,
-		tasks:             make(map[string]*taskRuntime),
-		ctx:               ctx,
-		cancel:            cancel,
+		store:                store,
+		opener:               opener,
+		events:               events,
+		opts:                 cfg,
+		progress:             progress,
+		globalUpLimiter:      gUp,
+		globalDownLimiter:    gDown,
+		tasks:                make(map[string]*taskRuntime),
+		remoteRuns:           make(map[string]*remoteRunQueue),
+		syncFoldersPerRemote: limit,
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 	s.executor = NewExecutor(store, events, nil, progress, gUp, gDown, ExecutorConfig{UploadResumeDir: cfg.uploadResumeDir})
 	return s
@@ -546,8 +563,30 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 	return nil
 }
 
-// RunNow launches an asynchronous sync pass for taskID. Returns ErrTaskAlreadyRunning
-// if a previous run or a conflict resolution still holds the task.
+// UpdateSyncFolderLimit saves the setting and applies it to queued runs while holding s.mu.
+func (s *Scheduler) UpdateSyncFolderLimit(limit int, save func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := save(); err != nil {
+		return err
+	}
+	s.syncFoldersPerRemote = min(max(1, limit), config.MaxSyncFoldersPerRemote)
+	for _, queue := range s.remoteRuns {
+		s.dispatchRemoteRunsLocked(queue)
+	}
+	return nil
+}
+
+// TaskQueued reports whether a task is waiting for its storage connection's next slot.
+func (s *Scheduler) TaskQueued(taskID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tr := s.tasks[taskID]
+	return tr != nil && tr.waitingForSlot != nil && !tr.paused
+}
+
+// RunNow submits an asynchronous sync pass for taskID. Returns ErrTaskAlreadyRunning
+// if a queued run, active run or conflict resolution still holds the task.
 func (s *Scheduler) RunNow(ctx context.Context, taskID, triggerType string) error {
 	return s.runNow(ctx, taskID, triggerType, "", triggerType == TriggerSchedule)
 }
@@ -628,26 +667,103 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 	runCtx, runCancel := context.WithCancel(baseCtx)
 	tr.running = true
 	tr.triggerType = triggerType
-	tr.pendingWatch = false
-	now := time.Now()
-	forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.fullScanDue(now, fullInterval)
-	if forceFullScan || spec.RemoteCursor == "" {
-		tr.lastFullAttemptAt = now
+	if triggerType == TriggerWatch {
+		tr.pendingWatch = true
 	}
-	tr.conflictScanPending = false
 	tr.cancel = runCancel
 	tr.idleCh = make(chan struct{})
 
+	slotReady := make(chan struct{})
+	tr.waitingForSlot = slotReady
+	queue := s.remoteRuns[spec.RemoteID]
+	if queue == nil {
+		queue = &remoteRunQueue{}
+		s.remoteRuns[spec.RemoteID] = queue
+	}
+	queue.waiting = append(queue.waiting, tr)
+	s.dispatchRemoteRunsLocked(queue)
+
 	executor := s.executor
 	s.wg.Add(1)
-
 	go func() {
 		defer s.wg.Done()
 		defer runCancel()
+		defer s.finishTaskRun(runCtx, tr, spec)
+		select {
+		case <-runCtx.Done():
+			return
+		case <-slotReady:
+		}
+
+		s.mu.Lock()
+		now := time.Now()
+		autoBlocked := triggerType != TriggerManual && (!tr.spec.Enabled || tr.circuitOpen || tr.authExpired ||
+			!IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now))
+		if runCtx.Err() != nil || tr.paused || tr.resolvingConflict || autoBlocked {
+			s.mu.Unlock()
+			return
+		}
+		forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.fullScanDue(now, fullInterval)
+		if forceFullScan || spec.RemoteCursor == "" {
+			tr.lastFullAttemptAt = now
+		}
+		tr.pendingWatch = false
+		tr.partialRetryPending = false
+		tr.conflictScanPending = false
+		s.mu.Unlock()
+
 		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, fullInterval, executor)
 	}()
 
 	return nil
+}
+
+func (s *Scheduler) dispatchRemoteRunsLocked(queue *remoteRunQueue) {
+	if s.stopped || s.ctx.Err() != nil {
+		return
+	}
+	for queue.active < s.syncFoldersPerRemote && len(queue.waiting) > 0 {
+		tr := queue.waiting[0]
+		queue.waiting[0] = nil
+		queue.waiting = queue.waiting[1:]
+		queue.active++
+		close(tr.waitingForSlot)
+		tr.waitingForSlot = nil
+	}
+}
+
+func (s *Scheduler) finishTaskRun(runCtx context.Context, tr *taskRuntime, spec TaskSpec) {
+	s.mu.Lock()
+	queue := s.remoteRuns[spec.RemoteID]
+	if tr.waitingForSlot != nil {
+		index := slices.Index(queue.waiting, tr)
+		queue.waiting = slices.Delete(queue.waiting, index, index+1)
+		tr.waitingForSlot = nil
+	} else {
+		queue.active--
+	}
+	s.dispatchRemoteRunsLocked(queue)
+	if queue.active == 0 && len(queue.waiting) == 0 {
+		delete(s.remoteRuns, spec.RemoteID)
+	}
+
+	tr.running = false
+	tr.triggerType = ""
+	tr.cancel = nil
+	if tr.finalization == nil {
+		close(tr.idleCh)
+		tr.idleCh = nil
+	}
+	now := time.Now()
+	rerunWatch := tr.pendingWatch && tr.finalization == nil && !tr.paused && !tr.circuitOpen && !tr.authExpired && !tr.resolvingConflict && !s.stopped && tr.spec.Enabled &&
+		runCtx.Err() == nil && (tr.retryAfter.IsZero() || !now.Before(tr.retryAfter)) &&
+		IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now)
+	ctx := s.ctx
+	s.mu.Unlock()
+
+	if rerunWatch {
+		_ = s.RunNow(ctx, spec.ID, TriggerWatch)
+	}
 }
 
 // loadTaskLocked refreshes the task snapshot while s.mu prevents configuration edits.
@@ -756,14 +872,17 @@ func (s *Scheduler) CancelRunsForRemoval(taskIDs ...string) error {
 		}
 	}
 	for _, id := range taskIDs {
-		if tr := s.tasks[id]; tr != nil && tr.cancel != nil {
-			tr.cancel()
+		if tr := s.tasks[id]; tr != nil {
+			tr.pendingWatch = false
+			if tr.cancel != nil {
+				tr.cancel()
+			}
 		}
 	}
 	return nil
 }
 
-// Pause cancels any active run for taskID and marks the task paused.
+// Pause cancels any queued or active run for taskID and marks the task paused.
 func (s *Scheduler) Pause(taskID string) error {
 	tr := s.taskForControl(taskID)
 	tr.statusMu.Lock()
@@ -773,10 +892,17 @@ func (s *Scheduler) Pause(taskID string) error {
 	tr.paused = true
 	tr.pendingWatch = false
 	cancel := tr.cancel
+	var queuedIdle <-chan struct{}
+	if tr.waitingForSlot != nil {
+		queuedIdle = tr.idleCh
+	}
 	s.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if queuedIdle != nil {
+		<-queuedIdle
 	}
 
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), baselineCommitTimeout)
@@ -844,22 +970,26 @@ func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) err
 	return err
 }
 
-// Rescan clears persisted sync state (baseline/cursor/cached trees) via StateStore
-// and launches a fresh full sync run for taskID.
+// Rescan clears the cursor and cached scans, then submits a full sync for taskID.
 func (s *Scheduler) Rescan(ctx context.Context, taskID string) error {
-	if err := s.UpdateTaskConfig(taskID, func() error {
-		if err := s.store.ResetTaskSyncState(ctx, taskID); err != nil {
-			return err
-		}
-		if tr := s.tasks[taskID]; tr != nil {
-			tr.hasCompletedFull = false
-			tr.localWatchSynced = false
-		}
-		return nil
-	}); err != nil {
+	fullInterval := s.effectiveFullRescanInterval(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return context.Canceled
+	}
+	tr := s.tasks[taskID]
+	if tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict) {
+		return ErrTaskAlreadyRunning
+	}
+	if err := s.store.ResetTaskSyncState(ctx, taskID); err != nil {
 		return fmt.Errorf("reset task sync state %q: %w", taskID, err)
 	}
-	return s.runNow(ctx, taskID, TriggerManual, "", true)
+	if tr != nil {
+		tr.hasCompletedFull = false
+		tr.localWatchSynced = false
+	}
+	return s.runNowLocked(ctx, taskID, TriggerManual, "", true, fullInterval)
 }
 
 // ApproveCircuit rechecks the approved plan before allowing execution.
@@ -1016,7 +1146,6 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			continue
 		}
 		if tr.partialRetryPending {
-			tr.partialRetryPending = false
 			jobs = append(jobs, dueJob{taskID: id, trigger: TriggerWatch})
 			continue
 		}
@@ -1075,30 +1204,6 @@ func (s *Scheduler) executeTaskRun(
 	fullInterval time.Duration,
 	executor *Executor,
 ) {
-	var rerunWatch bool
-
-	defer func() {
-		s.mu.Lock()
-		tr.running = false
-		tr.triggerType = ""
-		tr.cancel = nil
-		if tr.finalization == nil {
-			close(tr.idleCh)
-			tr.idleCh = nil
-		}
-		if tr.pendingWatch && tr.finalization == nil && !tr.paused && !tr.circuitOpen && !tr.authExpired && !tr.resolvingConflict && !s.stopped && tr.spec.Enabled &&
-			(tr.retryAfter.IsZero() || !time.Now().Before(tr.retryAfter)) &&
-			IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, time.Now()) {
-			tr.pendingWatch = false
-			rerunWatch = true
-		}
-		s.mu.Unlock()
-
-		if rerunWatch {
-			_ = s.RunNow(s.ctx, spec.ID, TriggerWatch)
-		}
-	}()
-
 	now := time.Now()
 	run := RunRecord{
 		ID:          ulid.Make().String(),

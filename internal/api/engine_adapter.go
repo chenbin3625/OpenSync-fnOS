@@ -127,13 +127,14 @@ type StoreEngineAdapter struct {
 }
 
 var (
-	_ engine.StateStore         = (*StoreEngineAdapter)(nil)
-	_ engine.ActionQueueStore   = (*StoreEngineAdapter)(nil)
-	_ engine.LocalTreeLoader    = (*StoreEngineAdapter)(nil)
-	_ engine.TreeDeltaStore     = (*StoreEngineAdapter)(nil)
-	_ engine.FullRescanStore    = (*StoreEngineAdapter)(nil)
-	_ engine.ConflictBatchStore = (*StoreEngineAdapter)(nil)
-	_ engine.BackendOpener      = (*StoreEngineAdapter)(nil)
+	_ engine.StateStore           = (*StoreEngineAdapter)(nil)
+	_ engine.ActionQueueStore     = (*StoreEngineAdapter)(nil)
+	_ engine.LocalTreeLoader      = (*StoreEngineAdapter)(nil)
+	_ engine.TreeDeltaStore       = (*StoreEngineAdapter)(nil)
+	_ engine.FullRescanStore      = (*StoreEngineAdapter)(nil)
+	_ engine.SyncFolderLimitStore = (*StoreEngineAdapter)(nil)
+	_ engine.ConflictBatchStore   = (*StoreEngineAdapter)(nil)
+	_ engine.BackendOpener        = (*StoreEngineAdapter)(nil)
 )
 
 // NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
@@ -467,6 +468,11 @@ func (a *StoreEngineAdapter) GlobalFullRescanInterval(ctx context.Context) time.
 		return config.DefaultAppSettings().EffectiveFullRescanInterval()
 	}
 	return settings.EffectiveFullRescanInterval()
+}
+
+func (a *StoreEngineAdapter) GlobalSyncFoldersPerRemote(ctx context.Context) (int, error) {
+	settings, err := a.store.GetSettings(ctx)
+	return settings.SyncFoldersPerRemote, err
 }
 
 func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {

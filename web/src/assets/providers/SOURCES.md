@@ -1,0 +1,45 @@
+# 网盘品牌图标来源
+
+以下品牌图标均从官方应用商店、厂商官网或公开品牌素材下载，未使用手绘或生成式图标。
+App Store 位图仅做等比缩放至 256x256，未改动图形内容；SVG 保持原始矢量内容。
+商标归各厂商所有，这里仅用于标识接入的云服务。
+
+## 品牌图标
+
+- 阿里云盘 `aliyundrive.png`：App Store「阿里云盘」512px 图标\
+  https://apps.apple.com/cn/app/id1494661473\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/63/ee/f6/63eef640-3cca-8b2a-bb42-ba927561ef80/AppIcon-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg
+- 百度网盘 `baidupan.png`：App Store「百度网盘」512px 图标\
+  https://apps.apple.com/cn/app/id547166701\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/d4/60/63/d4606315-af30-fd0c-2788-85e3319c42f2/AppIcon-0-0-1x_U007ephone-0-1-0-0-sRGB-85-220.png/512x512bb.jpg
+- 天翼云盘 `cloud189.png`：App Store「天翼云盘」512px 图标\
+  https://apps.apple.com/cn/app/id507944293\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/9f/9f/2d/9f9f2da8-723b-02c9-8bf6-92d01d9e9d8f/AppIcon-0-0-1x_U007emarketing-0-8-0-sRGB-85-220.png/512x512bb.jpg
+- 移动云盘 `cloud139.png`：中国移动云盘官网 LOGO\
+  https://yun.139.com/w/static/img/LOGO.png
+- 115 网盘 `pan115.svg`：115 官网云盘 LOGO\
+  https://w.115.com/m_r/web/static/images/icon_logo_cloud_darkblue.svg
+- 123 云盘 `pan123.png`：App Store「123云盘」512px 图标\
+  https://apps.apple.com/cn/app/id1597682672\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/cf/ce/4c/cfce4cef-ed1a-c42a-5f55-347981ebe769/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg
+- 夸克网盘 `quark.png`：App Store「夸克网盘」512px 图标\
+  https://apps.apple.com/cn/app/id6755949705\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/77/49/75/7749752b-5287-9b74-2f60-d2a75c438a06/AppIcon-0-0-1x_U007epad-0-1-0-sRGB-85-220.png/512x512bb.jpg
+- UC 网盘 `uc.png`：App Store「UC浏览器」512px 官方品牌图标（UC 网盘使用同一品牌标识）\
+  https://apps.apple.com/cn/app/id586871187\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/22/cb/c6/22cbc653-832c-5e3d-0302-c6dc918f4804/AppIcon-0-0-1x_U007emarketing-0-5-0-sRGB-85-220.png/512x512bb.jpg
+- OneDrive `onedrive.svg`：Wikimedia Commons「Microsoft OneDrive Icon (2025 - present)」\
+  https://commons.wikimedia.org/wiki/File:Microsoft_OneDrive_Icon_(2025_-_present).svg
+- Google Drive `gdrive.svg`：Wikimedia Commons「Google Drive icon (2026)」\
+  https://commons.wikimedia.org/wiki/File:Google_Drive_icon_(2026).svg
+- S3 `s3.svg`：AWS Architecture Icons 的 Amazon S3 图标（thesvg 镜像）\
+  https://raw.githubusercontent.com/glincker/thesvg/main/public/icons/aws-amazon-simple-storage-service/default.svg\
+  原始图标集：https://aws.amazon.com/architecture/icons/
+
+> App Store 的 CDN 图片地址可能随应用版本更新而变化，长期以对应的 App Store 页面为准。
+> 素材获取日期：2026-12-10。
+
+## 协议图标
+
+`webdav.svg`、`sftp.svg`、`smb.svg` 以及 `ProviderIcon.tsx` 中的协议图形是通用协议线框图标，
+不是厂商品牌 LOGO，因此没有从品牌素材站替换。

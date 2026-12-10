@@ -111,8 +111,8 @@ export default function TaskListTab({
   const isSelectedPaused = selectedTask
     ? selectedTask.status === 'paused' || !selectedTask.enabled
     : false;
-  const isSelectedRunning = selectedTask
-    ? ['running', 'scanning', 'diffing'].includes(selectedTask.status)
+  const isSelectedBusy = selectedTask
+    ? ['queued', 'running', 'scanning', 'diffing'].includes(selectedTask.status)
     : false;
 
   const activeTransferByTask = useMemo(() => {
@@ -222,8 +222,10 @@ export default function TaskListTab({
   const handleTriggerSync = async (task: SyncTaskItem) => {
     setBusyKey(`run:${task.id}`);
     try {
-      await api.runTask(task.id);
-      notify.success(`已触发任务「${task.local_path}」立即同步`);
+      const result = await api.runTask(task.id);
+      notify.success(result.status === 'queued'
+        ? `任务「${task.local_path}」已排队等待同步`
+        : `已触发任务「${task.local_path}」立即同步`);
       onRefresh();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '触发同步失败');
@@ -245,8 +247,10 @@ export default function TaskListTab({
     }
     setBusyKey(`rescan:${confirmAction.task.id}`);
     try {
-      await api.rescanTask(confirmAction.task.id);
-      notify.success(`已触发任务「${confirmAction.task.local_path}」全量重扫`);
+      const result = await api.rescanTask(confirmAction.task.id);
+      notify.success(result.status === 'queued'
+        ? `任务「${confirmAction.task.local_path}」已排队等待全量重扫`
+        : `已触发任务「${confirmAction.task.local_path}」全量重扫`);
       onRefresh();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '触发全量重扫失败');
@@ -260,8 +264,10 @@ export default function TaskListTab({
     setBusyKey(`approve:${task.id}`);
     try {
       if (task.delete_plan_id) {
-        await api.approveTaskCircuit(task.id, task.delete_plan_id);
-        notify.success(`已批准「${task.local_path}」的本次删除计划，正在恢复同步`);
+        const result = await api.approveTaskCircuit(task.id, task.delete_plan_id);
+        notify.success(result.status === 'queued'
+          ? `已批准「${task.local_path}」的本次删除计划，任务已排队`
+          : `已批准「${task.local_path}」的本次删除计划，正在恢复同步`);
       } else {
         await api.runTask(task.id);
         notify.info(`已重新检查「${task.local_path}」的删除计划`);
@@ -277,8 +283,8 @@ export default function TaskListTab({
   const handleToggleEnabled = async (task: SyncTaskItem, next: boolean) => {
     setTogglingId(task.id);
     try {
-      const isRunning = ['running', 'scanning', 'diffing'].includes(task.status);
-      if (!next && isRunning) {
+      const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(task.status);
+      if (!next && isBusy) {
         await api.pauseTask(task.id);
       }
       await api.updateTask(task.id, { enabled: next });
@@ -465,7 +471,7 @@ export default function TaskListTab({
       width: 116,
       align: 'right',
       render: (_id: string, record) => {
-        const isRunning = ['running', 'scanning', 'diffing'].includes(record.status);
+        const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(record.status);
         const isPaused = record.status === 'paused' || !record.enabled;
         return (
           <div
@@ -492,7 +498,7 @@ export default function TaskListTab({
                 <Dropdown.Menu>
                   <Dropdown.Item
                     icon={<IconSync />}
-                    disabled={isRunning}
+                    disabled={isBusy}
                     onClick={() => {
                       setSelectedId(record.id);
                       void handleTriggerSync(record);
@@ -502,7 +508,7 @@ export default function TaskListTab({
                   </Dropdown.Item>
                   <Dropdown.Item
                     icon={<IconRedo />}
-                    disabled={isRunning}
+                    disabled={isBusy}
                     onClick={() => {
                       setSelectedId(record.id);
                       handleTriggerRescan(record);
@@ -661,14 +667,14 @@ export default function TaskListTab({
             <Dropdown.Menu>
               <Dropdown.Item
                 icon={<IconSync />}
-                disabled={!selectedTask || isSelectedRunning}
+                disabled={!selectedTask || isSelectedBusy}
                 onClick={() => selectedTask && void handleTriggerSync(selectedTask)}
               >
                 立即同步此任务
               </Dropdown.Item>
               <Dropdown.Item
                 icon={<IconRedo />}
-                disabled={!selectedTask || isSelectedRunning}
+                disabled={!selectedTask || isSelectedBusy}
                 onClick={() => selectedTask && handleTriggerRescan(selectedTask)}
               >
                 全量重扫
@@ -795,6 +801,7 @@ export default function TaskListTab({
                 renderItem={(record) => {
                   const isSelected = selectedTask?.id === record.id;
                   const isRun = ['running', 'scanning', 'diffing'].includes(record.status);
+                  const isBusy = isRun || record.status === 'queued';
                   const isErr =
                     record.status === 'circuit_open' ||
                     record.status === 'error' ||
@@ -888,7 +895,7 @@ export default function TaskListTab({
                               theme="light"
                               type="primary"
                               icon={<IconSync />}
-                              disabled={isRun}
+                              disabled={isBusy}
                               loading={busyKey === `run:${record.id}`}
                               onClick={() => {
                                 setSelectedId(record.id);
@@ -932,7 +939,7 @@ export default function TaskListTab({
                                 <Dropdown.Menu>
                                   <Dropdown.Item
                                     icon={<IconRedo />}
-                                    disabled={isRun}
+                                    disabled={isBusy}
                                     onClick={() => {
                                       setSelectedId(record.id);
                                       handleTriggerRescan(record);
