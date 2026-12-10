@@ -668,6 +668,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	}
 	rb.SetPacer(pacer)
+	if spec.Driver == DriverHuaweiDrive {
+		return &huaweiDriveRcloneBackend{rb}, nil
+	}
 	return rb, nil
 }
 

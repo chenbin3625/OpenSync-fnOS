@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
 func TestDropboxOAuthEndpointsExchangeToken(t *testing.T) {
@@ -141,6 +142,64 @@ func TestHuaweiDriveOAuthEndpointsRequireSecret(t *testing.T) {
 		!strings.Contains(startResp.Data.AuthURL, "access_type=offline") ||
 		!strings.Contains(startResp.Data.AuthURL, "scope=") {
 		t.Fatalf("unexpected huawei auth-url response: %s", startResp.Data.AuthURL)
+	}
+}
+
+func TestHuaweiDriveOAuthAppUpdateRequiresNewToken(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	const base = "/api/v1/remotes"
+	const originalToken = `{"access_token":"old-access","refresh_token":"old-refresh"}`
+	rec := request(http.MethodPost, base, `{"driver":"huaweidrive","name":"华为","config":{"client_id":"app-a","client_secret":"secret-a","token":"{\"access_token\":\"old-access\",\"refresh_token\":\"old-refresh\"}"}}`)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated || created.Data.ID == "" {
+		t.Fatalf("create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	remotePath := base + "/" + created.Data.ID
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{"client ID without secret", `{"client_id":"app-b","client_secret":"********","token":"{\"refresh_token\":\"new-refresh\"}"}`},
+		{"new app with masked token", `{"client_id":"app-b","client_secret":"secret-b","token":"********"}`},
+		{"new secret with omitted token", `{"client_secret":"secret-b"}`},
+		{"repackaged old refresh token", `{"client_secret":"secret-b","token":" {\"refresh_token\":\"old-refresh\",\"expires_in\":3600}"}`},
+		{"old access token with new refresh token", `{"client_secret":"secret-b","token":"{\"access_token\":\"old-access\",\"refresh_token\":\"new-refresh\"}"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := request(http.MethodPut, remotePath, `{"config":`+tc.config+`}`)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "REMOTE_UPDATE_FAILED") {
+				t.Fatalf("invalid app update: %d %s", rec.Code, rec.Body.String())
+			}
+			current, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+			if err != nil || current.Revision != created.Data.Revision || current.Config["client_id"] != "app-a" ||
+				current.Config["client_secret"] != "secret-a" || current.Config["token"] != originalToken {
+				t.Fatalf("rejected edit modified the saved OAuth credentials: %v", err)
+			}
+		})
+	}
+	if rec := request(http.MethodPut, remotePath, `{"config":{"client_id":"app-a","client_secret":"********","token":"********","root_folder_id":"backup"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("settings-only edit: %d %s", rec.Code, rec.Body.String())
+	}
+	const newToken = `{"access_token":"new-access","refresh_token":"new-refresh"}`
+	payload, err := json.Marshal(map[string]map[string]string{"config": {"client_id": "app-b", "client_secret": "secret-b", "token": newToken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = request(http.MethodPut, remotePath, string(payload))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "new-refresh") || strings.Contains(rec.Body.String(), "secret-b") {
+		t.Fatalf("valid app update: %d %s", rec.Code, rec.Body.String())
+	}
+	current, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || current.Config["client_id"] != "app-b" || current.Config["client_secret"] != "secret-b" ||
+		current.Config["token"] != newToken || current.Config["root_folder_id"] != "backup" {
+		t.Fatalf("valid edit did not save the new OAuth credentials: %v", err)
 	}
 }
 

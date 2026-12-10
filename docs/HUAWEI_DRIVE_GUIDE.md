@@ -26,13 +26,13 @@ OpenSync 使用华为云空间的 Drive REST API，同步范围是华为账号�
 | `token` | 包含 `refresh_token` 的 OAuth Token JSON 字符串。rclone 导出的 JSON 还包含 `access_token`、`token_type` 和 `expiry` |
 | `root_folder_id` | 可选的华为目录 ID，默认 `root` |
 
-OAuth 应用需要授予 `https://www.huawei.com/auth/drive` 的读写权限。令牌撤销或刷新失败后，从连接菜单重新认证并替换 Token JSON。[rclone 授权范围](https://rclone.org/huaweidrive/#scopes)
+OAuth 应用需要授予 `https://www.huawei.com/auth/drive` 的读写权限。令牌撤销、刷新失败或更改 Client ID / Client Secret 时，重新授权并替换 Token JSON。[rclone 授权范围](https://rclone.org/huaweidrive/#scopes)
 
 ## 同步行为
 
-- 普通任务支持变更游标，过期游标、同步根目录变化或可能影响整棵子树的目录变更会触发全量扫描。
+- 普通任务支持变更游标，过期游标、同步根目录变化、可能影响整棵子树的目录变更或超过 256 页的变更会触发全量扫描。
 - 下载支持 Range。有远端 SHA-256 时，任务可以从保留的本地临时文件继续下载，并在完成后校验哈希。达到 20 MiB 的上传使用服务端指定的分片大小，普通任务可以在重试和进程重启后继续服务端仍保留的会话。
-- 删除将文件和空目录移入华为回收站。目录必须为空，同步任务会先处理其中的文件和子目录。
+- 同步删除文件时，华为会校验文件版本，然后移入回收站。缺少文件版本、删除目录或删除带独立元数据的压缩文件时，条件删除会保留远端项目并报错。[华为 Files:update](https://developer.huawei.com/consumer/cn/doc/HMSCore-References/server-api-filesupdate-0000001050153639)
 - 单文件上传上限为 50 GiB。华为记录服务端修改时间，上传使用文件大小与可用的 SHA-256 校验。华为对文件名字符和长度也有限制。[华为 Drive 后端说明](https://rclone.org/huaweidrive/#modification-times-and-hashes)
 - 客户端加密使用 OpenSync 的 rclone crypt。加密任务使用目录扫描，大文件上传需要临时空间保存待传的密文。跨进程续传适用于普通任务。
 

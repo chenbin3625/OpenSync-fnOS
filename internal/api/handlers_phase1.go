@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -422,6 +423,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
+		var oldHuaweiConfig map[string]string
+		if updateHuaweiConfig {
+			oldHuaweiConfig = maps.Clone(existing.Config)
+		}
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -523,8 +529,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
-			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
+		if updateHuaweiConfig {
+			if strings.TrimSpace(oldHuaweiConfig["client_id"]) != strings.TrimSpace(existing.Config["client_id"]) && !provided("client_secret") {
+				return errors.New("更新华为云空间 Client ID 时，请同时填写该应用的 Client Secret")
+			}
+			if err := provider.ValidateHuaweiDriveConfigUpdate(oldHuaweiConfig, existing.Config); err != nil {
 				return err
 			}
 		}
