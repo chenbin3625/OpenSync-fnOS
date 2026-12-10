@@ -32,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 7 {
-		t.Fatalf("expected schema_version 7, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 8 {
+		t.Fatalf("expected schema_version 8, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -398,8 +398,8 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 7 {
-		t.Fatalf("expected schema_version 7 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 8 {
+		t.Fatalf("expected schema_version 8 after upgrade, got %+v err=%v", stats, err)
 	}
 	task, err := st.GetTask(ctx, "t1")
 	if err != nil {
@@ -450,7 +450,7 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	if _, err := rawDB.ExecContext(ctx, `INSERT INTO remotes(id, name, driver, config_enc, created_at, updated_at) VALUES ('r1', 'Drive A', 'webdav', X'00', 1, 1), ('r2', 'Drive B', 'webdav', X'00', 1, 1);`); err != nil {
 		t.Fatalf("insert remotes: %v", err)
 	}
-	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_tasks(id, remote_id, local_path, remote_path, mode, created_at, updated_at) VALUES ('t1', 'r1', '/vol1/1000/Photos', '/Photos', 'upload_only', 1, 1);`); err != nil {
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_tasks(id, remote_id, local_path, remote_path, mode, max_file_size_mb, created_at, updated_at) VALUES ('t1', 'r1', '/vol1/1000/Photos', '/Photos', 'upload_only', 250, 1, 1);`); err != nil {
 		t.Fatalf("insert v4 task: %v", err)
 	}
 	// Confirm v4 global unique index blocks cross-remote duplicate prior to v5.
@@ -469,8 +469,16 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 7 {
-		t.Fatalf("expected schema_version 7 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 8 {
+		t.Fatalf("expected schema_version 8 after upgrade, got %+v err=%v", stats, err)
+	}
+	upgradedTask, err := st.GetTask(ctx, "t1")
+	if err != nil {
+		t.Fatalf("GetTask after v4 upgrade: %v", err)
+	}
+	if upgradedTask.MinFileSizeBytes != 0 || upgradedTask.MaxFileSizeBytes != 250*1024*1024 {
+		t.Fatalf("expected legacy max_file_size_mb migrated to bytes, got min=%d max=%d",
+			upgradedTask.MinFileSizeBytes, upgradedTask.MaxFileSizeBytes)
 	}
 
 	// Old global index must be gone, new per-remote index must exist.

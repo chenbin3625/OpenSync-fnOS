@@ -51,7 +51,7 @@ func TestScanRemoteDeletesSwapAfterPublishedOverwrite(t *testing.T) {
 			RemoteID:  oldID,
 		},
 	}
-	snap, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, 0)
+	snap, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{})
 	if err != nil {
 		t.Fatalf("scanRemote with published swap: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestScanRemoteRestoresSwapWhenPublicationMissing(t *testing.T) {
 			RemoteID:  oldID,
 		},
 	}
-	snap, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, 0)
+	snap, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{})
 	if err != nil {
 		t.Fatalf("scanRemote with interrupted publication: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestScanRemoteDeletesUnmatchedSwapWithCompleteBaseline(t *testing.T) {
 			RemoteID:  targetID,
 		},
 	}
-	snap, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, 0)
+	snap, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{})
 	if err != nil {
 		t.Fatalf("scanRemote with unmatched swap: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestScanRemoteRejectsUnmatchedSwapWithIncompleteBaseline(t *testing.T) {
 			RemoteID:  "missing-fid",
 		},
 	}
-	_, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, 0)
+	_, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{})
 	if err == nil || !strings.Contains(err.Error(), "cannot confirm its replacement was published") {
 		t.Fatalf("expected ambiguous swap error, got %v", err)
 	}
@@ -170,7 +170,7 @@ func TestScanRemotePartialDirsKeepsRestoredSwapTarget(t *testing.T) {
 			RemoteID:  oldID,
 		},
 	}
-	snap, err := scanRemotePartialDirs(ctx, backend, provider.Capabilities{}, nil, existing, []string{"dir"}, baseline, 0)
+	snap, err := scanRemotePartialDirs(ctx, backend, provider.Capabilities{}, nil, existing, []string{"dir"}, baseline, FileSizeFilter{})
 	if err != nil {
 		t.Fatalf("scanRemotePartialDirs with interrupted publication: %v", err)
 	}

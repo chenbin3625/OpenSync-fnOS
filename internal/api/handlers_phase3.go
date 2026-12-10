@@ -76,7 +76,8 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		Concurrency         *int      `json:"concurrency"`
 		BandwidthUpKBps     *int      `json:"bandwidth_up_kbps"`
 		BandwidthDownKBps   *int      `json:"bandwidth_down_kbps"`
-		MaxFileSizeMB       *int      `json:"max_file_size_mb"`
+		MinFileSizeBytes    *int64    `json:"min_file_size_bytes"`
+		MaxFileSizeBytes    *int64    `json:"max_file_size_bytes"`
 		MassDeleteThreshold *float64  `json:"mass_delete_threshold"`
 		Enabled             *bool     `json:"enabled"`
 	}
@@ -199,12 +200,22 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			existing.BandwidthDownKBps = *req.BandwidthDownKBps
 		}
 	}
-	if req.MaxFileSizeMB != nil {
-		if *req.MaxFileSizeMB < 0 {
-			existing.MaxFileSizeMB = 0
+	if req.MinFileSizeBytes != nil {
+		if *req.MinFileSizeBytes < 0 {
+			existing.MinFileSizeBytes = 0
 		} else {
-			existing.MaxFileSizeMB = *req.MaxFileSizeMB
+			existing.MinFileSizeBytes = *req.MinFileSizeBytes
 		}
+	}
+	if req.MaxFileSizeBytes != nil {
+		if *req.MaxFileSizeBytes < 0 {
+			existing.MaxFileSizeBytes = 0
+		} else {
+			existing.MaxFileSizeBytes = *req.MaxFileSizeBytes
+		}
+	}
+	if existing.MaxFileSizeBytes > 0 && existing.MinFileSizeBytes > existing.MaxFileSizeBytes {
+		existing.MinFileSizeBytes = existing.MaxFileSizeBytes
 	}
 	if req.MassDeleteThreshold != nil {
 		th := *req.MassDeleteThreshold

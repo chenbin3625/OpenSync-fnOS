@@ -146,9 +146,9 @@ func ScanLocal(
 	ignore *IgnoreMatcher,
 	baseline map[string]BaselineEntry,
 	preferredHash provider.HashAlgo,
-	maxFileSizeBytes ...int64,
+	sizeFilters ...FileSizeFilter,
 ) (map[string]LocalEntry, error) {
-	entries, _, err := ScanLocalWithReport(ctx, rootDir, ignore, baseline, preferredHash, maxFileSizeBytes...)
+	entries, _, err := ScanLocalWithReport(ctx, rootDir, ignore, baseline, preferredHash, sizeFilters...)
 	return entries, err
 }
 
@@ -161,18 +161,18 @@ func ScanLocalWithReport(
 	ignore *IgnoreMatcher,
 	baseline map[string]BaselineEntry,
 	preferredHash provider.HashAlgo,
-	maxFileSizeBytes ...int64,
+	sizeFilters ...FileSizeFilter,
 ) (map[string]LocalEntry, LocalScanReport, error) {
 	root, err := openLocalRoot(rootDir)
 	if err != nil {
 		return nil, LocalScanReport{}, err
 	}
 	defer root.Close()
-	var maxBytes int64
-	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
-		maxBytes = maxFileSizeBytes[0]
+	var sizeFilter FileSizeFilter
+	if len(sizeFilters) > 0 {
+		sizeFilter = sizeFilters[0]
 	}
-	return scanLocalRootWithReport(ctx, root, ignore, baseline, preferredHash, maxBytes)
+	return scanLocalRootWithReport(ctx, root, ignore, baseline, preferredHash, sizeFilter)
 }
 
 func openLocalRoot(dir string) (*os.Root, error) {
@@ -198,19 +198,19 @@ func openLocalRoot(dir string) (*os.Root, error) {
 	return root, nil
 }
 
-func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, maxFileSizeBytes int64) (map[string]LocalEntry, error) {
-	entries, _, err := scanLocalRootWithReport(ctx, root, ignore, baseline, preferredHash, maxFileSizeBytes)
+func scanLocalRoot(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, sizeFilter FileSizeFilter) (map[string]LocalEntry, error) {
+	entries, _, err := scanLocalRootWithReport(ctx, root, ignore, baseline, preferredHash, sizeFilter)
 	return entries, err
 }
 
-func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, maxFileSizeBytes int64) (map[string]LocalEntry, LocalScanReport, error) {
+func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, sizeFilter FileSizeFilter) (map[string]LocalEntry, LocalScanReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LocalScanReport{}, err
 	}
 	entries := make(map[string]LocalEntry)
 	var report LocalScanReport
 
-	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, maxFileSizeBytes); err != nil {
+	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, sizeFilter); err != nil {
 		return nil, report, err
 	}
 	if err := verifyOpenedLocalRoot(root); err != nil {
@@ -229,7 +229,7 @@ func walkLocalSubtree(
 	entries map[string]LocalEntry,
 	report *LocalScanReport,
 	preferredHash provider.HashAlgo,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) error {
 	return fs.WalkDir(root.FS(), startRel, func(relPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -318,7 +318,7 @@ func walkLocalSubtree(
 			return err
 		}
 
-		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, cached, report, preferredHash, maxFileSizeBytes)
+		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, cached, report, preferredHash, sizeFilter)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -338,7 +338,7 @@ func buildLocalEntryFromInfo(
 	cached map[string]LocalEntry,
 	report *LocalScanReport,
 	preferredHash provider.HashAlgo,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) (LocalEntry, bool /* skip */, error) {
 	isDir := info.IsDir()
 	dev, ino := extractDevIno(info)
@@ -355,7 +355,7 @@ func buildLocalEntryFromInfo(
 
 	entry.EntryType = EntryFile
 	entry.Size = info.Size()
-	if maxFileSizeBytes > 0 && entry.Size > maxFileSizeBytes {
+	if sizeFilter.Excludes(entry.Size) {
 		entry.Skipped = true
 		return entry, false, nil
 	}
@@ -419,16 +419,16 @@ func buildLocalEntryFromInfo(
 
 // applyLocalSizeLimit normalizes Skipped flags on cached LocalEntry maps loaded
 // from SQLite (which does not persist the transient Skipped flag).
-func applyLocalSizeLimit(entries map[string]LocalEntry, maxFileSizeBytes int64) map[string]LocalEntry {
+func applyLocalSizeLimit(entries map[string]LocalEntry, sizeFilter FileSizeFilter) map[string]LocalEntry {
 	out := maps.Clone(entries)
 	if out == nil {
 		return make(map[string]LocalEntry)
 	}
-	if maxFileSizeBytes <= 0 {
+	if sizeFilter.MinBytes <= 0 && sizeFilter.MaxBytes <= 0 {
 		return out
 	}
 	for p, e := range out {
-		if e.EntryType == EntryFile && e.Size > maxFileSizeBytes {
+		if e.EntryType == EntryFile && sizeFilter.Excludes(e.Size) {
 			e.Skipped = true
 			out[p] = e
 		}
@@ -482,7 +482,7 @@ func scanLocalPartialPaths(
 	existing map[string]LocalEntry,
 	dirtyPaths []string,
 	preferredHash provider.HashAlgo,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) (map[string]LocalEntry, LocalScanReport, bool /* needFull */, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LocalScanReport{}, false, err
@@ -502,7 +502,7 @@ func scanLocalPartialPaths(
 	}
 	sort.Strings(unique)
 
-	out := applyLocalSizeLimit(existing, maxFileSizeBytes)
+	out := applyLocalSizeLimit(existing, sizeFilter)
 	var report LocalScanReport
 	walkedDirs := make(map[string]bool)
 
@@ -592,7 +592,7 @@ func scanLocalPartialPaths(
 		if isDir {
 			walkedDirs[relPath] = true
 			pruneLocalEntrySubtree(out, relPath)
-			if err := walkLocalSubtree(ctx, root, relPath, ignore, baseline, existing, out, &report, preferredHash, maxFileSizeBytes); err != nil {
+			if err := walkLocalSubtree(ctx, root, relPath, ignore, baseline, existing, out, &report, preferredHash, sizeFilter); err != nil {
 				return nil, report, false, err
 			}
 			continue
@@ -602,7 +602,7 @@ func scanLocalPartialPaths(
 		if prev, ok := out[relPath]; ok && prev.EntryType == EntryDir {
 			pruneLocalEntrySubtree(out, relPath)
 		}
-		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, existing, &report, preferredHash, maxFileSizeBytes)
+		entry, skip, buildErr := buildLocalEntryFromInfo(ctx, root, relPath, info, baseline, existing, &report, preferredHash, sizeFilter)
 		if buildErr != nil {
 			return nil, report, false, buildErr
 		}

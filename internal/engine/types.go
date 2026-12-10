@@ -14,6 +14,22 @@ const (
 	EntryDir  EntryType = "dir"
 )
 
+// FileSizeFilter bounds file sizes in bytes. A zero bound disables that side
+// of the check, so files smaller than MinBytes (including 0-byte files when
+// MinBytes > 0) are marked skipped during scans.
+type FileSizeFilter struct {
+	MinBytes int64
+	MaxBytes int64
+}
+
+// Excludes reports whether a file of size bytes is outside the configured range.
+func (f FileSizeFilter) Excludes(size int64) bool {
+	if f.MinBytes > 0 && size < f.MinBytes {
+		return true
+	}
+	return f.MaxBytes > 0 && size > f.MaxBytes
+}
+
 // SyncMode defines the sync directionality of a task.
 type SyncMode string
 
@@ -188,6 +204,9 @@ type Action struct {
 	// TargetPath is a file or a directory tree.
 	LocalSideEntryType  EntryType `json:"local_side_entry_type,omitempty"`
 	RemoteSideEntryType EntryType `json:"remote_side_entry_type,omitempty"`
+	// RemoteSize is populated on ActionConflictKeepBoth when the remote original
+	// is materialized locally as part of the keep-both resolution.
+	RemoteSize int64 `json:"remote_size,omitempty"`
 }
 
 // EntrySnapshot captures metadata at conflict detection time.
@@ -214,7 +233,7 @@ type Conflict struct {
 
 // DiffResult is the complete, deterministic output of ComputeDiff.
 type DiffResult struct {
-	Actions []Action   `json:"actions"`
+	Actions   []Action   `json:"actions"`
 	Conflicts []Conflict `json:"conflicts"`
 
 	// BaselineUpdates and BaselineDeletes capture zero-transfer convergences
@@ -235,7 +254,7 @@ type DiffResult struct {
 
 const (
 	// TempPrefix is the reserved filename prefix for temporary downloads and swap legs.
-	TempPrefix = ".opensync.tmp."
+	TempPrefix         = ".opensync.tmp."
 	downloadTempPrefix = TempPrefix + "dl."
 	swapTempPrefix     = TempPrefix + "swap."
 	// TrashDir is the reserved local recycle directory for DeleteTrashLocal.

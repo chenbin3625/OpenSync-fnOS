@@ -115,7 +115,7 @@ func TestSizeLimitPreservesSamePath(t *testing.T) {
 			writeLocalFile(t, root, name, local)
 			backend.seedFile(name, []byte(remote), time.Now())
 			store.addTask(TaskSpec{ID: "limited", LocalPath: root, Mode: mode, Enabled: true,
-				ConflictPolicy: policy, DeletePolicy: DeleteIgnore, MaxFileSizeMB: 1})
+				ConflictPolicy: policy, DeletePolicy: DeleteIgnore, MaxFileSizeBytes: 1024 * 1024})
 			scheduler := NewScheduler(store, backend, nil)
 			defer scheduler.Stop()
 			runAndWait(t, scheduler, "limited")

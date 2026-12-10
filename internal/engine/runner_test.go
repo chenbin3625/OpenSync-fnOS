@@ -1483,6 +1483,44 @@ func TestRateLimitedReaderAndProgressTracker(t *testing.T) {
 	}
 }
 
+func TestProgressTrackerTaskBatch(t *testing.T) {
+	sink := &mockEventSink{}
+	pt := NewProgressTracker(sink, 30*time.Millisecond)
+	defer pt.Close()
+
+	pt.BeginTaskBatch("task-1", []TaskTransferBatchItem{
+		{Direction: "upload", Files: 2, Bytes: 300},
+	})
+
+	snap := pt.Snapshot()
+	if len(snap.TaskProgress) != 1 {
+		t.Fatalf("expected one task progress entry, got %+v", snap.TaskProgress)
+	}
+	if got := snap.TaskProgress[0]; got.FilesDone != 0 || got.FilesTotal != 2 || got.BytesDone != 0 || got.BytesTotal != 300 {
+		t.Fatalf("unexpected initial task progress: %+v", got)
+	}
+
+	txID := pt.StartTransfer("task-1", "first.bin", "upload", 100)
+	pt.AddBytes(txID, 40)
+	snap = pt.Snapshot()
+	if got := snap.TaskProgress[0]; got.BytesDone != 40 || got.FilesDone != 0 {
+		t.Fatalf("active bytes should be reflected before completion: %+v", got)
+	}
+
+	pt.FinishTransfer(txID)
+	pt.CompleteTaskBatch("task-1", "upload", 100)
+	snap = pt.Snapshot()
+	if got := snap.TaskProgress[0]; got.FilesDone != 1 || got.BytesDone != 100 {
+		t.Fatalf("completed task progress mismatch: %+v", got)
+	}
+
+	pt.FinishTaskBatch("task-1")
+	snap = pt.Snapshot()
+	if len(snap.TaskProgress) != 0 {
+		t.Fatalf("expected task progress to clear after FinishTaskBatch, got %+v", snap.TaskProgress)
+	}
+}
+
 // --- 10. Pause / Resume / Rescan & Watcher Quota Alert ---
 
 func TestPauseResumeRescanAndInotifyQuotaAlert(t *testing.T) {

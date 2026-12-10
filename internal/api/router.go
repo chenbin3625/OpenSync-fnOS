@@ -976,8 +976,14 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
 		return
 	}
-	if req.MaxFileSizeMB < 0 {
-		req.MaxFileSizeMB = 0
+	if req.MinFileSizeBytes < 0 {
+		req.MinFileSizeBytes = 0
+	}
+	if req.MaxFileSizeBytes < 0 {
+		req.MaxFileSizeBytes = 0
+	}
+	if req.MaxFileSizeBytes > 0 && req.MinFileSizeBytes > req.MaxFileSizeBytes {
+		req.MinFileSizeBytes = req.MaxFileSizeBytes
 	}
 	req.LocalPath = validLocal
 	req.ID = ulid.Make().String()
@@ -1089,9 +1095,10 @@ func (s *Server) handleActiveTransfers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusOK, engine.TransferSnapshot{
-		UploadBPS:   0,
-		DownloadBPS: 0,
-		Transfers:   []engine.ActiveTransfer{},
+		UploadBPS:    0,
+		DownloadBPS:  0,
+		Transfers:    []engine.ActiveTransfer{},
+		TaskProgress: []engine.TaskTransferProgress{},
 	})
 }
 

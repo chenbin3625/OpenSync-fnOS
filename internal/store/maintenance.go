@@ -78,8 +78,14 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if t.BandwidthDownKBps < 0 {
 		t.BandwidthDownKBps = 0
 	}
-	if t.MaxFileSizeMB < 0 {
-		t.MaxFileSizeMB = 0
+	if t.MinFileSizeBytes < 0 {
+		t.MinFileSizeBytes = 0
+	}
+	if t.MaxFileSizeBytes < 0 {
+		t.MaxFileSizeBytes = 0
+	}
+	if t.MaxFileSizeBytes > 0 && t.MinFileSizeBytes > t.MaxFileSizeBytes {
+		t.MinFileSizeBytes = t.MaxFileSizeBytes
 	}
 	if t.MassDeleteThreshold <= 0 {
 		t.MassDeleteThreshold = 0.5
@@ -98,9 +104,9 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	}
 	defer tx.Rollback()
 	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules string
-	var oldMaxFileSizeMB int
-	err = tx.QueryRowContext(ctx, `SELECT remote_id, local_path, remote_path, ignore_rules_json, max_file_size_mb FROM sync_tasks WHERE id = ?`, t.ID).
-		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMaxFileSizeMB)
+	var oldMinFileSizeBytes, oldMaxFileSizeBytes int64
+	err = tx.QueryRowContext(ctx, `SELECT remote_id, local_path, remote_path, ignore_rules_json, min_file_size_bytes, max_file_size_bytes FROM sync_tasks WHERE id = ?`, t.ID).
+		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -127,7 +133,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    concurrency = ?,
 		    bandwidth_up_kbps = ?,
 		    bandwidth_down_kbps = ?,
-		    max_file_size_mb = ?,
+		    min_file_size_bytes = ?,
+		    max_file_size_bytes = ?,
 		    mass_delete_threshold = ?,
 		    enabled = ?,
 		    updated_at = ?
@@ -145,7 +152,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.Concurrency,
 		t.BandwidthUpKBps,
 		t.BandwidthDownKBps,
-		t.MaxFileSizeMB,
+		t.MinFileSizeBytes,
+		t.MaxFileSizeBytes,
 		t.MassDeleteThreshold,
 		boolToInt(t.Enabled),
 		now,
@@ -160,7 +168,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 			return fmt.Errorf("clear local root binding for %s: %w", t.ID, err)
 		}
 	}
-	if rootChanged || oldIgnoreRules != string(rulesJSON) || oldMaxFileSizeMB != t.MaxFileSizeMB {
+	if rootChanged || oldIgnoreRules != string(rulesJSON) ||
+		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
 			return err
 		}

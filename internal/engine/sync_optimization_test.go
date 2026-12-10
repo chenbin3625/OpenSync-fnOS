@@ -442,7 +442,7 @@ func TestScanLocalPartialPathsIncrementalMaintenance(t *testing.T) {
 	defer root.Close()
 
 	ignore := buildTaskIgnoreMatcher([]string{"*.tmp"})
-	initial, _, err := scanLocalRootWithReport(ctx, root, ignore, nil, provider.HashMD5, 10)
+	initial, _, err := scanLocalRootWithReport(ctx, root, ignore, nil, provider.HashMD5, FileSizeFilter{MaxBytes: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +471,7 @@ func TestScanLocalPartialPathsIncrementalMaintenance(t *testing.T) {
 	updated, _, needFull, err := scanLocalPartialPaths(
 		ctx, root, ignore, nil, cached,
 		[]string{"docs/old.txt", "docs/new.txt", "docs/skip.tmp", "dirmove", "dirmoved"},
-		provider.HashMD5, 10,
+		provider.HashMD5, FileSizeFilter{MaxBytes: 10},
 	)
 	if err != nil || needFull {
 		t.Fatalf("scanLocalPartialPaths err=%v needFull=%v", err, needFull)

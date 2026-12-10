@@ -230,6 +230,13 @@ func (e *Executor) executeWithOutcome(
 		baseCopy[k] = v
 	}
 
+	if e.progress != nil {
+		if batchItems := transferBatchItems(diff.Actions); len(batchItems) > 0 {
+			e.progress.BeginTaskBatch(task.ID, batchItems)
+			defer e.progress.FinishTaskBatch(task.ID)
+		}
+	}
+
 	var actionStore ActionQueueStore
 	if aqs, ok := e.store.(ActionQueueStore); ok {
 		actionStore = aqs
@@ -240,25 +247,25 @@ func (e *Executor) executeWithOutcome(
 	}
 
 	st := &execState{
-		exec:        e,
-		actionStore: actionStore,
-		task:        task,
-		run:         run,
-		backend:     backend,
-		localRoot:   root,
-		caps:        backend.Capabilities(),
-		taskUp:      NewBandwidthLimiter(task.BandwidthUpKBps),
-		taskDown:    NewBandwidthLimiter(task.BandwidthDownKBps),
+		exec:             e,
+		actionStore:      actionStore,
+		task:             task,
+		run:              run,
+		backend:          backend,
+		localRoot:        root,
+		caps:             backend.Capabilities(),
+		taskUp:           NewBandwidthLimiter(task.BandwidthUpKBps),
+		taskDown:         NewBandwidthLimiter(task.BandwidthDownKBps),
 		localSnap:        localSnap,
 		localDirtyPaths:  make(map[string]struct{}),
 		remoteSnap:       remoteSnap,
 		remoteDirtyPaths: make(map[string]struct{}),
-		pacer:       pacer,
-		baseline:    baseCopy,
-		failedPaths: make(map[string]bool),
-		execCtx:     execCtx,
-		execCancel:  execCancel,
-		commitCtx:   context.WithoutCancel(ctx),
+		pacer:            pacer,
+		baseline:         baseCopy,
+		failedPaths:      make(map[string]bool),
+		execCtx:          execCtx,
+		execCancel:       execCancel,
+		commitCtx:        context.WithoutCancel(ctx),
 	}
 
 	// Step 0: Persist planned sync actions into sync_actions queue when store supports it.
@@ -665,6 +672,12 @@ func (s *execState) recordActionSuccess() {
 	s.runMu.Lock()
 	s.consecutiveRL = 0
 	s.runMu.Unlock()
+}
+
+func (s *execState) recordBatchCompletion(direction string, bytes int64) {
+	if s.exec.progress != nil {
+		s.exec.progress.CompleteTaskBatch(s.task.ID, direction, bytes)
+	}
 }
 
 func (s *execState) hasFailedDescendant(dir string) bool {
@@ -1668,6 +1681,7 @@ func (s *execState) execUpload(a Action, started time.Time, result *transferResu
 	s.run.UploadedCnt++
 	s.run.BytesUp += size
 	s.runMu.Unlock()
+	s.recordBatchCompletion("upload", size)
 	return nil
 }
 
@@ -1852,6 +1866,7 @@ func (s *execState) execDownload(a Action, started time.Time, result *transferRe
 	s.run.DownloadedCnt++
 	s.run.BytesDown += written
 	s.runMu.Unlock()
+	s.recordBatchCompletion("download", written)
 	return nil
 }
 
@@ -2290,6 +2305,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		s.run.UploadedCnt++
 		s.run.BytesUp += size
 		s.runMu.Unlock()
+		s.recordBatchCompletion("upload", size)
 	}
 
 	// Step 3: Materialize remote's original at RelPath and commit its baseline.
@@ -2365,6 +2381,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	s.run.DownloadedCnt++
 	s.run.BytesDown += downloadedBytes
 	s.runMu.Unlock()
+	s.recordBatchCompletion("download", downloadedBytes)
 	return nil
 }
 
@@ -2472,4 +2489,36 @@ func mkdirAllInheritOwner(root *os.Root, name string, perm os.FileMode) error {
 		inheritParentOwner(root, cur)
 	}
 	return nil
+}
+
+func transferBatchItems(actions []Action) []TaskTransferBatchItem {
+	var uploadFiles, downloadFiles int
+	var uploadBytes, downloadBytes int64
+	for _, a := range actions {
+		switch a.Type {
+		case ActionUpload:
+			uploadFiles++
+			uploadBytes += a.Size
+		case ActionDownload:
+			downloadFiles++
+			downloadBytes += a.Size
+		case ActionConflictKeepBoth:
+			if a.LocalSideEntryType != EntryDir {
+				uploadFiles++
+				uploadBytes += a.Size
+			}
+			if a.RemoteSideEntryType != EntryDir {
+				downloadFiles++
+				downloadBytes += a.RemoteSize
+			}
+		}
+	}
+	items := make([]TaskTransferBatchItem, 0, 2)
+	if uploadFiles > 0 || uploadBytes > 0 {
+		items = append(items, TaskTransferBatchItem{Direction: "upload", Files: uploadFiles, Bytes: uploadBytes})
+	}
+	if downloadFiles > 0 || downloadBytes > 0 {
+		items = append(items, TaskTransferBatchItem{Direction: "download", Files: downloadFiles, Bytes: downloadBytes})
+	}
+	return items
 }

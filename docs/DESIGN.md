@@ -624,7 +624,7 @@ func AdminOnlyMiddleware(devMode bool) func(http.Handler) http.Handler {
 | **实时推送** | `WS /api/v1/ws` | 单连接全双工事件推送（服务端心跳 30s，进度消息 500ms 合并节流） |
 
 **WebSocket 推送事件类型**：
-- `transfer.snapshot`：当前活动传输列表（`taskId`, `relPath`, `direction`, `bytesDone`, `bytesTotal`, `speedBps`, `etaSec`）+ 全局实时上下行速率；
+- `transfer.snapshot`：当前活动传输列表（`taskId`, `relPath`, `direction`, `bytesDone`, `bytesTotal`, `speedBps`, `etaSec`）+ 全局实时上下行速率 + 任务级批次进度（`taskId`, `direction`, `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal`）；
 - `task.state`：任务状态变更（`idle`/`scanning`/`running`/`circuit_open`/`error` 及汇总计数）；
 - `conflict.new`：新冲突产生（驱动顶部 Badge 红点提醒）；
 - `remote.alert`：网盘凭据过期（尤其是夸克 Cookie 失效或 GDrive 7 天测试 Token 过期）；

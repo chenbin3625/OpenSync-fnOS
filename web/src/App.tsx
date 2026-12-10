@@ -1496,6 +1496,7 @@ export default function App() {
                         stats={stats}
                         statsLoading={statsLoading}
                         activeTransfers={transferSnapshot.transfers}
+                        taskProgress={transferSnapshot.task_progress ?? []}
                         conflictCount={selectedConflictCount}
                         onRefreshAll={refreshAll}
                         onOpenReauth={(r) => setReauthRemote(r)}

@@ -447,7 +447,8 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 			s.tasks[spec.ID] = tr
 		} else {
 			ignoreChanged = !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules)
-			if ignoreChanged || tr.spec.MaxFileSizeMB != spec.MaxFileSizeMB || tr.spec.LocalPath != spec.LocalPath {
+			if ignoreChanged || tr.spec.MinFileSizeBytes != spec.MinFileSizeBytes ||
+				tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes || tr.spec.LocalPath != spec.LocalPath {
 				tr.localWatchSynced = false
 			}
 			tr.spec = spec
@@ -792,7 +793,8 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 		}
 		s.tasks[taskID] = tr
 	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
-		tr.spec.MaxFileSizeMB != spec.MaxFileSizeMB ||
+		tr.spec.MinFileSizeBytes != spec.MinFileSizeBytes ||
+		tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes ||
 		tr.spec.LocalPath != spec.LocalPath {
 		tr.localWatchSynced = false
 	}
@@ -1463,10 +1465,7 @@ func (s *Scheduler) executeTaskRun(
 		cursor = ""
 	}
 
-	var maxFileSizeBytes int64
-	if spec.MaxFileSizeMB > 0 {
-		maxFileSizeBytes = int64(spec.MaxFileSizeMB) * 1024 * 1024
-	}
+	sizeFilter := FileSizeFilter{MinBytes: spec.MinFileSizeBytes, MaxBytes: spec.MaxFileSizeBytes}
 
 	s.mu.Lock()
 	w := s.watcher
@@ -1525,13 +1524,13 @@ func (s *Scheduler) executeTaskRun(
 	runLocalScan := func() {
 		if canUseCachedLocal && triggerType != TriggerManual && !dirtyOverflow {
 			if len(dirtyPaths) == 0 {
-				localSnap = applyLocalSizeLimit(existingLocal, maxFileSizeBytes)
+				localSnap = applyLocalSizeLimit(existingLocal, sizeFilter)
 				localFull = false
 				return
 			}
 			if len(dirtyPaths) <= maxPartialLocalPaths {
 				partialSnap, partialReport, needFull, partialErr := scanLocalPartialPaths(
-					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, maxFileSizeBytes,
+					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, sizeFilter,
 				)
 				if partialErr != nil {
 					localReport = partialReport
@@ -1547,7 +1546,7 @@ func (s *Scheduler) executeTaskRun(
 				}
 			}
 		}
-		localSnap, localReport, localErr = scanLocalRootWithReport(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+		localSnap, localReport, localErr = scanLocalRootWithReport(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter)
 		localFull = true
 		if localErr != nil {
 			cancelScan()
@@ -1560,17 +1559,17 @@ func (s *Scheduler) executeTaskRun(
 			changedDirs := diffLocalChangedParentDirs(existingLocal, localSnap, baseline)
 			switch {
 			case len(changedDirs) == 0:
-				remoteSnap = applyRemoteSizeLimit(existingRemote, maxFileSizeBytes)
+				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 				remoteFull = false
 			case len(changedDirs) <= maxPartialWatchDirs:
-				remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, maxFileSizeBytes)
+				remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter)
 				remoteFull = false
 			case spec.ConflictPolicy == ConflictLocalWins:
-				remoteSnap = applyRemoteSizeLimit(existingRemote, maxFileSizeBytes)
+				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 				remoteFull = false
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-				remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, maxFileSizeBytes)
+				remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter)
 			}
 		}
 	} else {
@@ -1588,7 +1587,7 @@ func (s *Scheduler) executeTaskRun(
 				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
 				dirtyDirs := collectDirtyParentDirs(dirtyPaths)
 				if !dirtyOverflow && len(dirtyDirs) > 0 && len(dirtyDirs) <= maxPartialWatchDirs {
-					remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, maxFileSizeBytes)
+					remoteSnap, remoteErr = scanRemotePartialDirs(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter)
 					remoteFull = false
 					if remoteErr != nil {
 						cancelScan()
@@ -1596,13 +1595,13 @@ func (s *Scheduler) executeTaskRun(
 					return
 				}
 				if spec.Mode == ModeUploadOnly && spec.ConflictPolicy == ConflictLocalWins {
-					remoteSnap = applyRemoteSizeLimit(existingRemote, maxFileSizeBytes)
+					remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 					remoteFull = false
 					return
 				}
 			}
 			allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, maxFileSizeBytes)
+			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter)
 			if remoteErr != nil {
 				cancelScan()
 			}
@@ -1671,7 +1670,7 @@ func (s *Scheduler) executeTaskRun(
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && (!remoteFull || !localFull) {
 		if !localFull {
-			localSnap, localReport, localErr = scanLocalRootWithReport(runCtx, localRoot, ignore, baseline, caps.PreferredHash, maxFileSizeBytes)
+			localSnap, localReport, localErr = scanLocalRootWithReport(runCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter)
 			if localErr != nil {
 				if finishIfCanceled() {
 					return
@@ -1682,7 +1681,7 @@ func (s *Scheduler) executeTaskRun(
 			localFull = true
 		}
 		if !remoteFull {
-			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, "", false, baseline, maxFileSizeBytes)
+			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemote(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter)
 			if remoteErr != nil {
 				if finishIfCanceled() {
 					return

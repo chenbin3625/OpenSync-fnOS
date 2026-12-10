@@ -4955,7 +4955,7 @@ export default function CreateConnectionWizard({
         delta_interval_sec: Math.max(30, pollingIntervalSec),
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
-        max_file_size_mb: Math.max(0, maxFileSizeMB),
+        max_file_size_bytes: Math.max(0, Math.round(maxFileSizeMB)) * 1024 * 1024,
         mass_delete_threshold: Math.min(1, Math.max(0.1, massDeleteThresholdPct / 100)),
       });
 

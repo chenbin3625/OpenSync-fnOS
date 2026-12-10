@@ -55,7 +55,7 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 
 	// 2. Remote with explicit polling, bandwidth, and 7x24 schedule grid.
 	grid := makeTestScheduleGrid(true)
-	grid[0][2] = false // Monday 02:00 suspended
+	grid[0][2] = false  // Monday 02:00 suspended
 	grid[6][23] = false // Sunday 23:00 suspended
 	if err := st.CreateRemote(ctx, cipher, Remote{
 		ID:                 "rem-sched",
@@ -129,15 +129,16 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 		t.Fatalf("unexpected updated remote: %+v", afterUpd)
 	}
 
-	// 5. Task max_file_size_mb create, read, list, update.
+	// 5. Task file size bounds create, read, list, update.
 	if err := st.CreateTask(ctx, SyncTask{
-		ID:            "task-size",
-		RemoteID:      "rem-sched",
-		LocalPath:     "/vol1/docs",
-		RemotePath:    "/docs",
-		Mode:          "bidirectional",
-		MaxFileSizeMB: 250,
-		Enabled:       true,
+		ID:               "task-size",
+		RemoteID:         "rem-sched",
+		LocalPath:        "/vol1/docs",
+		RemotePath:       "/docs",
+		Mode:             "bidirectional",
+		MinFileSizeBytes: 1,
+		MaxFileSizeBytes: 250 * 1024 * 1024,
+		Enabled:          true,
 	}); err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
@@ -145,21 +146,22 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if gotTask.MaxFileSizeMB != 250 {
-		t.Fatalf("expected max_file_size_mb=250, got %d", gotTask.MaxFileSizeMB)
+	if gotTask.MinFileSizeBytes != 1 || gotTask.MaxFileSizeBytes != 250*1024*1024 {
+		t.Fatalf("expected file size bounds, got min=%d max=%d", gotTask.MinFileSizeBytes, gotTask.MaxFileSizeBytes)
 	}
 	tasks, err := st.ListTasks(ctx)
-	if err != nil || len(tasks) != 1 || tasks[0].MaxFileSizeMB != 250 {
-		t.Fatalf("ListTasks max_file_size_mb mismatch: %+v err=%v", tasks, err)
+	if err != nil || len(tasks) != 1 || tasks[0].MinFileSizeBytes != 1 || tasks[0].MaxFileSizeBytes != 250*1024*1024 {
+		t.Fatalf("ListTasks file size bounds mismatch: %+v err=%v", tasks, err)
 	}
 
-	gotTask.MaxFileSizeMB = 500
+	gotTask.MinFileSizeBytes = 0
+	gotTask.MaxFileSizeBytes = 500 * 1024 * 1024
 	if err := st.UpdateTask(ctx, gotTask); err != nil {
 		t.Fatalf("UpdateTask: %v", err)
 	}
 	gotTask2, err := st.GetTask(ctx, "task-size")
-	if err != nil || gotTask2.MaxFileSizeMB != 500 {
-		t.Fatalf("expected updated max_file_size_mb=500, got %+v err=%v", gotTask2, err)
+	if err != nil || gotTask2.MinFileSizeBytes != 0 || gotTask2.MaxFileSizeBytes != 500*1024*1024 {
+		t.Fatalf("expected updated file size bounds, got %+v err=%v", gotTask2, err)
 	}
 }
 

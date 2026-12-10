@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { wsUrl, type ActiveTransfer, type TransferSnapshot } from './api';
+import { wsUrl, type ActiveTransfer, type TaskTransferProgress, type TransferSnapshot } from './api';
 
 export interface WSEventFrame {
   type: string;
@@ -40,6 +40,7 @@ const EMPTY_SNAPSHOT: TransferSnapshot = {
   upload_bps: 0,
   download_bps: 0,
   transfers: [],
+  task_progress: [],
 };
 
 const MAX_SPEED_SAMPLES = 60;
@@ -95,10 +96,23 @@ function parseTransferSnapshot(payload: Record<string, unknown> | undefined): Tr
       eta_sec: Number(item.eta_sec ?? 0) || 0,
     }));
 
+  const rawTaskProgress = Array.isArray(payload.task_progress) ? payload.task_progress : [];
+  const taskProgress: TaskTransferProgress[] = rawTaskProgress
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      task_id: String(item.task_id ?? ''),
+      direction: item.direction === 'download' ? 'download' : 'upload',
+      files_done: Number(item.files_done ?? 0) || 0,
+      files_total: Number(item.files_total ?? 0) || 0,
+      bytes_done: Number(item.bytes_done ?? 0) || 0,
+      bytes_total: Number(item.bytes_total ?? 0) || 0,
+    }));
+
   return {
     upload_bps: Number(payload.upload_bps ?? 0) || 0,
     download_bps: Number(payload.download_bps ?? 0) || 0,
     transfers,
+    task_progress: taskProgress,
   };
 }
 

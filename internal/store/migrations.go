@@ -269,6 +269,15 @@ ALTER TABLE sync_tasks ADD COLUMN last_full_scan_at INTEGER NOT NULL DEFAULT 0;
 UPDATE sync_tasks SET last_full_scan_at = last_sync_at WHERE last_sync_at > 0 AND last_full_scan_at = 0;
 `,
 	},
+	{
+		version: 8,
+		name:    "task_file_size_limits_in_bytes",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN min_file_size_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_tasks ADD COLUMN max_file_size_bytes INTEGER NOT NULL DEFAULT 0;
+UPDATE sync_tasks SET max_file_size_bytes = max_file_size_mb * 1048576 WHERE max_file_size_mb > 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

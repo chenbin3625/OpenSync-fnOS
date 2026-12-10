@@ -101,13 +101,14 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		t.Fatalf("unexpected created remote: %+v", created.Data)
 	}
 
-	// 5. Create task with negative max_file_size_mb -> clamped to 0, then update to 50.
+	// 5. Create task with negative size bounds -> clamped to 0, then update them.
 	taskBody, _ := json.Marshal(map[string]any{
-		"remote_id":        created.Data.ID,
-		"local_path":       allowed,
-		"remote_path":      "/sync",
-		"mode":             "bidirectional",
-		"max_file_size_mb": -10,
+		"remote_id":           created.Data.ID,
+		"local_path":          allowed,
+		"remote_path":         "/sync",
+		"mode":                "bidirectional",
+		"min_file_size_bytes": -10,
+		"max_file_size_bytes": -10,
 	})
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader(taskBody)))
@@ -120,12 +121,13 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &createdTask); err != nil {
 		t.Fatalf("decode task: %v", err)
 	}
-	if createdTask.Data.MaxFileSizeMB != 0 {
-		t.Fatalf("expected negative max_file_size_mb clamped to 0, got %d", createdTask.Data.MaxFileSizeMB)
+	if createdTask.Data.MinFileSizeBytes != 0 || createdTask.Data.MaxFileSizeBytes != 0 {
+		t.Fatalf("expected negative size bounds clamped to 0, got min=%d max=%d",
+			createdTask.Data.MinFileSizeBytes, createdTask.Data.MaxFileSizeBytes)
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+createdTask.Data.ID, strings.NewReader(`{"max_file_size_mb":50}`)))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+createdTask.Data.ID, strings.NewReader(`{"min_file_size_bytes":1,"max_file_size_bytes":52428800}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT task failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -133,17 +135,19 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		Data store.SyncTask `json:"data"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &updTask)
-	if updTask.Data.MaxFileSizeMB != 50 {
-		t.Fatalf("expected max_file_size_mb=50, got %d", updTask.Data.MaxFileSizeMB)
+	if updTask.Data.MinFileSizeBytes != 1 || updTask.Data.MaxFileSizeBytes != 52428800 {
+		t.Fatalf("expected updated size bounds, got min=%d max=%d",
+			updTask.Data.MinFileSizeBytes, updTask.Data.MaxFileSizeBytes)
 	}
 
-	// 6. Verify StoreEngineAdapter.GetTaskSpec inherits remote bandwidth & schedule + task max_file_size_mb.
+	// 6. Verify StoreEngineAdapter.GetTaskSpec inherits remote bandwidth & schedule + size bounds.
 	spec, err := adapter.GetTaskSpec(ctx, createdTask.Data.ID)
 	if err != nil {
 		t.Fatalf("GetTaskSpec: %v", err)
 	}
 	if spec.BandwidthUpKBps != 500 || spec.BandwidthDownKBps != 1500 ||
-		!spec.ScheduleEnabled || len(spec.ScheduleGrid) != 7 || spec.MaxFileSizeMB != 50 {
+		!spec.ScheduleEnabled || len(spec.ScheduleGrid) != 7 ||
+		spec.MinFileSizeBytes != 1 || spec.MaxFileSizeBytes != 52428800 {
 		t.Fatalf("unexpected inherited TaskSpec: %+v", spec)
 	}
 	if spec.ScanIntervalSec != 180 || spec.DeltaIntervalSec != 120 {

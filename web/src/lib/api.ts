@@ -589,7 +589,8 @@ export interface SyncTaskItem {
   bandwidth_up_kbps: number;
   bandwidth_down_kbps: number;
   mass_delete_threshold?: number;
-  max_file_size_mb?: number;
+  min_file_size_bytes?: number;
+  max_file_size_bytes?: number;
   enabled: boolean;
   status: string;
   last_error: string;
@@ -709,10 +710,20 @@ export interface ActiveTransfer {
   eta_sec: number;
 }
 
+export interface TaskTransferProgress {
+  task_id: string;
+  direction: 'upload' | 'download';
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+}
+
 export interface TransferSnapshot {
   upload_bps: number;
   download_bps: number;
   transfers: ActiveTransfer[];
+  task_progress: TaskTransferProgress[];
 }
 
 export const api = {

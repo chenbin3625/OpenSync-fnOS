@@ -80,7 +80,7 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	}
 
 	// With maxFileSizeBytes = 1024: large.bin must be skipped; sub dir, small.bin, exact.bin kept.
-	localEntries, err := ScanLocal(ctx, root, nil, nil, provider.HashNone, 1024)
+	localEntries, err := ScanLocal(ctx, root, nil, nil, provider.HashNone, FileSizeFilter{MaxBytes: 1024})
 	if err != nil {
 		t.Fatalf("ScanLocal: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 		},
 	}
 
-	remSnap, cur, err := ScanRemote(ctx, backend, nil, nil, "", false, 1024)
+	remSnap, cur, err := ScanRemote(ctx, backend, nil, nil, "", false, FileSizeFilter{MaxBytes: 1024})
 	if err != nil {
 		t.Fatalf("ScanRemote BFS: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	}
 
 	// Delta pass with maxFileSizeBytes=1024
-	remSnap2, _, err := ScanRemote(ctx, backend, nil, remSnap, cur, false, 1024)
+	remSnap2, _, err := ScanRemote(ctx, backend, nil, remSnap, cur, false, FileSizeFilter{MaxBytes: 1024})
 	if err != nil {
 		t.Fatalf("ScanRemote Delta: %v", err)
 	}
@@ -155,6 +155,48 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	}
 	if !remSnap2["delta_huge.bin"].Skipped {
 		t.Fatal("expected a skipped entry for delta_huge.bin in delta pass")
+	}
+}
+
+func TestScanLocalAndScanRemoteMinFileSizeFilter(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(root, "empty.bin"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "one.bin"), []byte{1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	localEntries, err := ScanLocal(ctx, root, nil, nil, provider.HashNone, FileSizeFilter{MinBytes: 1})
+	if err != nil {
+		t.Fatalf("ScanLocal: %v", err)
+	}
+	if !localEntries["empty.bin"].Skipped {
+		t.Fatal("expected empty.bin to be skipped by min size filter")
+	}
+	if localEntries["one.bin"].Skipped {
+		t.Fatal("expected one.bin to be included by min size filter")
+	}
+
+	backend := &sizeFilterMockBackend{
+		listEntries: map[string][]provider.RemoteEntry{
+			"": {
+				{Name: "empty.bin", RelPath: "empty.bin", Size: 0, RemoteID: "f0"},
+				{Name: "one.bin", RelPath: "one.bin", Size: 1, RemoteID: "f1"},
+			},
+		},
+	}
+	remSnap, _, err := ScanRemote(ctx, backend, nil, nil, "", false, FileSizeFilter{MinBytes: 1})
+	if err != nil {
+		t.Fatalf("ScanRemote: %v", err)
+	}
+	if !remSnap["empty.bin"].Skipped {
+		t.Fatal("expected remote empty.bin to be skipped by min size filter")
+	}
+	if remSnap["one.bin"].Skipped {
+		t.Fatal("expected remote one.bin to be included by min size filter")
 	}
 }
 

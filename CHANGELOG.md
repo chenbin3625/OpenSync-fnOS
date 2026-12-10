@@ -29,6 +29,8 @@
 - 新增 **Dropbox、MEGA、pCloud、iCloud Drive** 四个 rclone 驱动；Dropbox 增加 DropboxHash 本地扫描校验，pCloud 按美国 / 欧洲区域自动选择 MD5 / SHA1。
 - 前端向导接入上述 7 个驱动的认证表单、验证接口和连接摘要。
 - 支持上述驱动的 `rclone crypt` 加密包装；迅雷上传复用纯 Go S3 直传，不引入 AWS SDK。
+- 任务文件过滤支持 **最小 / 最大文件大小** 与 `B / KB / MB / GB` 单位切换；最小大小设为 `1 B` 可跳过 0B 空文件。
+- 总览页新增 **整体传输进度** 与 **每个任务的上传 / 下载批次进度**（文件数与字节数）。
 
 ### 说明（Notes）
 

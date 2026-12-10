@@ -55,10 +55,44 @@ import { EmptyState, ListSkeleton } from '../SemiFeedback';
 
 const { Text } = Typography;
 
+type FileSizeUnit = 'B' | 'KB' | 'MB' | 'GB';
+
+const FILE_SIZE_UNIT_FACTORS: Record<FileSizeUnit, number> = {
+  B: 1,
+  KB: 1024,
+  MB: 1024 * 1024,
+  GB: 1024 * 1024 * 1024,
+};
+
+const FILE_SIZE_UNIT_OPTIONS = (Object.keys(FILE_SIZE_UNIT_FACTORS) as FileSizeUnit[]).map(
+  (unit) => ({ value: unit, label: unit }),
+);
+
+function fileSizeFromBytes(
+  bytes: number,
+  defaultUnit: FileSizeUnit,
+): { value: number; unit: FileSizeUnit } {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return { value: 0, unit: defaultUnit };
+  }
+  const units: FileSizeUnit[] = ['GB', 'MB', 'KB', 'B'];
+  for (const unit of units) {
+    const factor = FILE_SIZE_UNIT_FACTORS[unit];
+    if (bytes >= factor && bytes % factor === 0) {
+      return { value: bytes / factor, unit };
+    }
+  }
+  return { value: bytes, unit: 'B' };
+}
+
+function convertFileSizeUnit(value: number, from: FileSizeUnit, to: FileSizeUnit): number {
+  return Number(((value * FILE_SIZE_UNIT_FACTORS[from]) / FILE_SIZE_UNIT_FACTORS[to]).toFixed(3));
+}
+
 const CREATE_STEPS = [
   { key: 'folder', title: '选择文件夹', hint: '选择本地源目录、远端路径与子目录范围' },
   { key: 'settings', title: '任务设置', hint: '配置同步方向、冲突策略与保护参数' },
-  { key: 'filter', title: '文件过滤', hint: '按需配置单文件上限、类型排除或自定义规则' },
+  { key: 'filter', title: '文件过滤', hint: '按需配置文件大小范围、类型排除或自定义规则' },
 ] as const;
 
 export interface TaskEditModalProps {
@@ -230,7 +264,10 @@ export default function TaskEditModal({
   const treeRequestSeq = useRef(0);
 
   // Tab 2: File filters
-  const [maxFileSizeMb, setMaxFileSizeMb] = useState<number>(0);
+  const [minFileSize, setMinFileSize] = useState<number>(0);
+  const [minFileSizeUnit, setMinFileSizeUnit] = useState<FileSizeUnit>('B');
+  const [maxFileSize, setMaxFileSize] = useState<number>(0);
+  const [maxFileSizeUnit, setMaxFileSizeUnit] = useState<FileSizeUnit>('MB');
   const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp', 'code']);
   const [customExts, setCustomExts] = useState<string[]>([]);
   const [advancedPatternsText, setAdvancedPatternsText] = useState<string>('');
@@ -270,7 +307,12 @@ export default function TaskEditModal({
       }
       setCustomExts(exts);
       setAdvancedPatternsText(adv.join('\n'));
-      setMaxFileSizeMb(Math.max(0, task.max_file_size_mb ?? 0));
+      const loadedMinSize = fileSizeFromBytes(task.min_file_size_bytes ?? 0, 'B');
+      setMinFileSize(loadedMinSize.value);
+      setMinFileSizeUnit(loadedMinSize.unit);
+      const loadedMaxSize = fileSizeFromBytes(task.max_file_size_bytes ?? 0, 'MB');
+      setMaxFileSize(loadedMaxSize.value);
+      setMaxFileSizeUnit(loadedMaxSize.unit);
       setMode(task.mode);
       setDeletePolicy(task.delete_policy || 'trash_local');
       setConflictPolicy(task.conflict_policy || 'keep_both_rename_local');
@@ -292,7 +334,10 @@ export default function TaskEditModal({
       setExcludedTypes(['temp', 'code']);
       setCustomExts([]);
       setAdvancedPatternsText('');
-      setMaxFileSizeMb(0);
+      setMinFileSize(0);
+      setMinFileSizeUnit('B');
+      setMaxFileSize(0);
+      setMaxFileSizeUnit('MB');
       setMode('upload_only');
       setDeletePolicy('propagate');
       setConflictPolicy('local_wins');
@@ -531,6 +576,21 @@ export default function TaskEditModal({
       ? trimmedRemote
       : `/${trimmedRemote}`;
 
+    const minFileSizeBytes = Math.max(
+      0,
+      Math.round(minFileSize * FILE_SIZE_UNIT_FACTORS[minFileSizeUnit]),
+    );
+    const maxFileSizeBytes = Math.max(
+      0,
+      Math.round(maxFileSize * FILE_SIZE_UNIT_FACTORS[maxFileSizeUnit]),
+    );
+    if (maxFileSizeBytes > 0 && minFileSizeBytes > maxFileSizeBytes) {
+      notify.error('最小文件大小不能大于最大文件大小');
+      if (isEditing) setActiveTab('filter');
+      else setCreateStep(2);
+      return;
+    }
+
     const payload: Partial<SyncTaskItem> = {
       local_path: trimmedLocal,
       remote_path: normalizedRemotePath,
@@ -544,7 +604,8 @@ export default function TaskEditModal({
       concurrency: Math.max(1, Math.min(16, Math.round(concurrency))),
       bandwidth_up_kbps: Math.max(0, Math.round(bwUpKbps)),
       bandwidth_down_kbps: Math.max(0, Math.round(bwDownKbps)),
-      max_file_size_mb: Math.max(0, Math.round(maxFileSizeMb)),
+      min_file_size_bytes: minFileSizeBytes,
+      max_file_size_bytes: maxFileSizeBytes,
       mass_delete_threshold:
         massDeletePct > 0 ? Number((Math.min(100, massDeletePct) / 100).toFixed(2)) : 0,
     };
@@ -825,17 +886,53 @@ export default function TaskEditModal({
   const filterSection = (
     <>
       <div className="cs-field">
-        <label className="cs-field-label">单文件最大限制（MB）</label>
+        <label className="cs-field-label">单文件最小大小</label>
         <Space spacing={10} wrap>
           <InputNumber
             min={0}
-            step={64}
-            value={maxFileSizeMb}
-            onChange={(v) => setMaxFileSizeMb(Math.max(0, Number(v) || 0))}
+            step={1}
+            value={minFileSize}
+            onChange={(v) => setMinFileSize(Math.max(0, Number(v) || 0))}
             style={{ width: 160 }}
           />
+          <Select
+            value={minFileSizeUnit}
+            onChange={(v) => {
+              const nextUnit = String(v) as FileSizeUnit;
+              setMinFileSize((value) => convertFileSizeUnit(value, minFileSizeUnit, nextUnit));
+              setMinFileSizeUnit(nextUnit);
+            }}
+            optionList={FILE_SIZE_UNIT_OPTIONS}
+            style={{ width: 90 }}
+          />
           <Text size="small" type="tertiary">
-            MB（0 表示不限制，超过此大小的文件将被跳过）
+            0 表示不限制；设为 1 B 可跳过 0B 空文件
+          </Text>
+        </Space>
+      </div>
+
+      <div className="cs-field">
+        <label className="cs-field-label">单文件最大限制</label>
+        <Space spacing={10} wrap>
+          <InputNumber
+            min={0}
+            step={1}
+            value={maxFileSize}
+            onChange={(v) => setMaxFileSize(Math.max(0, Number(v) || 0))}
+            style={{ width: 160 }}
+          />
+          <Select
+            value={maxFileSizeUnit}
+            onChange={(v) => {
+              const nextUnit = String(v) as FileSizeUnit;
+              setMaxFileSize((value) => convertFileSizeUnit(value, maxFileSizeUnit, nextUnit));
+              setMaxFileSizeUnit(nextUnit);
+            }}
+            optionList={FILE_SIZE_UNIT_OPTIONS}
+            style={{ width: 90 }}
+          />
+          <Text size="small" type="tertiary">
+            0 表示不限制，超过此大小的文件将被跳过
           </Text>
         </Space>
       </div>

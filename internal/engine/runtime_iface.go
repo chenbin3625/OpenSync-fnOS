@@ -69,7 +69,8 @@ type TaskSpec struct {
 	BandwidthDownKBps   int            `json:"bandwidth_down_kbps"`
 	ScheduleEnabled     bool           `json:"schedule_enabled"`
 	ScheduleGrid        [][]bool       `json:"schedule_grid,omitempty"`
-	MaxFileSizeMB       int            `json:"max_file_size_mb"`
+	MinFileSizeBytes    int64          `json:"min_file_size_bytes"`
+	MaxFileSizeBytes    int64          `json:"max_file_size_bytes"`
 	MassDeleteThreshold float64        `json:"mass_delete_threshold"`
 	Enabled             bool           `json:"enabled"`
 	Status              string         `json:"status"`
@@ -217,12 +218,25 @@ type ActiveTransfer struct {
 	ETASec     int64  `json:"eta_sec"`
 }
 
+// TaskTransferProgress aggregates the planned and completed items for one
+// task/direction batch. It lets the overview show whole-task progress instead
+// of only individual in-flight files.
+type TaskTransferProgress struct {
+	TaskID     string `json:"task_id"`
+	Direction  string `json:"direction"` // "upload" | "download"
+	FilesDone  int    `json:"files_done"`
+	FilesTotal int    `json:"files_total"`
+	BytesDone  int64  `json:"bytes_done"`
+	BytesTotal int64  `json:"bytes_total"`
+}
+
 // TransferSnapshot is the aggregate live bandwidth and active transfers payload
 // served by GET /api/v1/transfers/active and pushed on WebSocket transfer.snapshot.
 type TransferSnapshot struct {
-	UploadBPS   int64            `json:"upload_bps"`
-	DownloadBPS int64            `json:"download_bps"`
-	Transfers   []ActiveTransfer `json:"transfers"`
+	UploadBPS    int64                  `json:"upload_bps"`
+	DownloadBPS  int64                  `json:"download_bps"`
+	Transfers    []ActiveTransfer       `json:"transfers"`
+	TaskProgress []TaskTransferProgress `json:"task_progress"`
 }
 
 // ProviderCapsFromBackend maps provider.Capabilities + crypt state into diff engine ProviderCaps.

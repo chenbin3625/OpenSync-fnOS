@@ -32,6 +32,7 @@ import {
   type RemoteTestResult,
   type SyncTaskItem,
   type SystemStats,
+  type TaskTransferProgress,
   type TransferLogItem,
 } from '../../lib/api';
 import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
@@ -65,6 +66,21 @@ import TrimAclHint from '../TrimAclHint';
 
 const { Text, Title } = Typography;
 
+function progressPercent(
+  filesDone: number,
+  filesTotal: number,
+  bytesDone: number,
+  bytesTotal: number,
+): number {
+  if (bytesTotal > 0) {
+    return Math.min(100, Math.max(0, Math.round((bytesDone / bytesTotal) * 100)));
+  }
+  if (filesTotal > 0) {
+    return Math.min(100, Math.max(0, Math.round((filesDone / filesTotal) * 100)));
+  }
+  return 0;
+}
+
 export interface OverviewTabProps {
   remote: RemoteItem;
   tasks: SyncTaskItem[];
@@ -72,6 +88,7 @@ export interface OverviewTabProps {
   stats: SystemStats | null;
   statsLoading?: boolean;
   activeTransfers: ActiveTransfer[];
+  taskProgress: TaskTransferProgress[];
   conflictCount: number;
   onRefreshAll: () => void;
   onOpenReauth: (remote: RemoteItem) => void;
@@ -90,6 +107,7 @@ export default function OverviewTab({
   stats,
   statsLoading = false,
   activeTransfers,
+  taskProgress,
   conflictCount,
   onRefreshAll,
   onOpenReauth,
@@ -148,6 +166,44 @@ export default function OverviewTab({
     () => activeTransfers.filter((tr) => taskIdSet.has(tr.task_id)),
     [activeTransfers, taskIdSet],
   );
+
+  const remoteTaskProgress = useMemo(
+    () => taskProgress.filter((item) => taskIdSet.has(item.task_id)),
+    [taskProgress, taskIdSet],
+  );
+
+  const taskProgressByTask = useMemo(() => {
+    const map = new Map<string, TaskTransferProgress[]>();
+    for (const item of remoteTaskProgress) {
+      const list = map.get(item.task_id);
+      if (list) {
+        list.push(item);
+      } else {
+        map.set(item.task_id, [item]);
+      }
+    }
+    return map;
+  }, [remoteTaskProgress]);
+
+  const overallProgress = useMemo(
+    () => remoteTaskProgress.reduce(
+      (acc, item) => ({
+        filesDone: acc.filesDone + item.files_done,
+        filesTotal: acc.filesTotal + item.files_total,
+        bytesDone: acc.bytesDone + item.bytes_done,
+        bytesTotal: acc.bytesTotal + item.bytes_total,
+      }),
+      { filesDone: 0, filesTotal: 0, bytesDone: 0, bytesTotal: 0 },
+    ),
+    [remoteTaskProgress],
+  );
+  const overallPercent = progressPercent(
+    overallProgress.filesDone,
+    overallProgress.filesTotal,
+    overallProgress.bytesDone,
+    overallProgress.bytesTotal,
+  );
+  const hasOverallProgress = overallProgress.filesTotal > 0 || overallProgress.bytesTotal > 0;
 
   const enabledTasks = useMemo(() => tasks.filter((t) => t.enabled), [tasks]);
   const runningTasks = useMemo(
@@ -610,8 +666,15 @@ export default function OverviewTab({
             ellipsis={{ showTooltip: true }}
             style={{ display: 'block', maxWidth: '100%' }}
           >
-            {remoteTransfers.length > 0 ? formatSpeed(combinedSpeedBps) : '当前无传输队列'}
+            {hasOverallProgress
+              ? `${overallPercent}% · ${formatBytes(overallProgress.bytesDone)} / ${formatBytes(overallProgress.bytesTotal)}`
+              : remoteTransfers.length > 0
+                ? formatSpeed(combinedSpeedBps)
+                : '当前无传输队列'}
           </Text>
+          {hasOverallProgress && (
+            <Progress percent={overallPercent} size="small" style={{ marginTop: 4 }} />
+          )}
         </Card>
 
         <div
@@ -814,6 +877,27 @@ export default function OverviewTab({
           }}
           style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
+          {hasOverallProgress && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '0 2px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <Text size="small" type="tertiary">
+                  整体进度 · {overallProgress.filesDone}/{overallProgress.filesTotal} 个文件
+                </Text>
+                <Text size="small" type="tertiary" className="cs-mono">
+                  {formatBytes(overallProgress.bytesDone)} / {formatBytes(overallProgress.bytesTotal)}
+                  {combinedSpeedBps > 0 ? ` · ${formatSpeed(combinedSpeedBps)}` : ''}
+                </Text>
+              </div>
+              <Progress percent={overallPercent} size="small" />
+            </div>
+          )}
           {remoteTransfers.length > 0 ? (
             <List
               size="small"
@@ -876,6 +960,12 @@ export default function OverviewTab({
                 );
               }}
             />
+          ) : hasOverallProgress ? (
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <Text size="small" type="tertiary">
+                当前批次仍在执行，等待下一项传输
+              </Text>
+            </div>
           ) : (
             <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <EmptyState
@@ -996,6 +1086,38 @@ export default function OverviewTab({
                         >
                           {getSyncDirectionArrow(task.mode)} {task.remote_path}
                         </Text>
+                        {(taskProgressByTask.get(task.id) ?? []).map((progress) => {
+                          const pct = progressPercent(
+                            progress.files_done,
+                            progress.files_total,
+                            progress.bytes_done,
+                            progress.bytes_total,
+                          );
+                          return (
+                            <div
+                              key={`${task.id}-${progress.direction}`}
+                              style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 6 }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                }}
+                              >
+                                <Text size="small" type="tertiary">
+                                  {progress.direction === 'upload' ? '上传' : '下载'}{' '}
+                                  {progress.files_done}/{progress.files_total} · {pct}%
+                                </Text>
+                                <Text size="small" type="tertiary" className="cs-mono">
+                                  {formatBytes(progress.bytes_done)} / {formatBytes(progress.bytes_total)}
+                                </Text>
+                              </div>
+                              <Progress percent={pct} size="small" />
+                            </div>
+                          );
+                        })}
                         <Space spacing={6} style={{ marginTop: 3 }} wrap>
                           <StatusTag
                             label={getStatusTagMeta(task.status).label}

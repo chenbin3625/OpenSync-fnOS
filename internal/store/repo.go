@@ -171,7 +171,8 @@ type SyncTask struct {
 	Concurrency         int      `json:"concurrency"`
 	BandwidthUpKBps     int      `json:"bandwidth_up_kbps"`
 	BandwidthDownKBps   int      `json:"bandwidth_down_kbps"`
-	MaxFileSizeMB       int      `json:"max_file_size_mb"`
+	MinFileSizeBytes    int64    `json:"min_file_size_bytes"`
+	MaxFileSizeBytes    int64    `json:"max_file_size_bytes"`
 	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
 	Enabled             bool     `json:"enabled"`
 	Status              string   `json:"status"`
@@ -558,8 +559,14 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	if t.Concurrency <= 0 {
 		t.Concurrency = 3
 	}
-	if t.MaxFileSizeMB < 0 {
-		t.MaxFileSizeMB = 0
+	if t.MinFileSizeBytes < 0 {
+		t.MinFileSizeBytes = 0
+	}
+	if t.MaxFileSizeBytes < 0 {
+		t.MaxFileSizeBytes = 0
+	}
+	if t.MaxFileSizeBytes > 0 && t.MinFileSizeBytes > t.MaxFileSizeBytes {
+		t.MinFileSizeBytes = t.MaxFileSizeBytes
 	}
 	if t.MassDeleteThreshold <= 0 {
 		t.MassDeleteThreshold = 0.5
@@ -594,14 +601,14 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 			id, remote_id, local_path, remote_path, mode,
 			conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, concurrency,
-			bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
+			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
-		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MaxFileSizeMB, t.MassDeleteThreshold,
+		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
 	)
 	if err != nil {
@@ -616,7 +623,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		SELECT id, remote_id, local_path, remote_path, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
-		       bandwidth_up_kbps, bandwidth_down_kbps, max_file_size_mb, mass_delete_threshold,
+		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
 	`)
@@ -634,7 +641,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
-			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MaxFileSizeMB, &t.MassDeleteThreshold,
+			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err

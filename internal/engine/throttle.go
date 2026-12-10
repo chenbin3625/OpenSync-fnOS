@@ -417,6 +417,25 @@ type activeTransferState struct {
 	samples    []progressSample
 }
 
+type taskTransferKey struct {
+	taskID    string
+	direction string
+}
+
+type taskTransferState struct {
+	filesDone  int
+	filesTotal int
+	bytesDone  int64
+	bytesTotal int64
+}
+
+// TaskTransferBatchItem describes the planned volume of one task/direction batch.
+type TaskTransferBatchItem struct {
+	Direction string
+	Files     int
+	Bytes     int64
+}
+
 const (
 	defaultProgressBroadcastInterval = 500 * time.Millisecond
 	speedRollingWindow               = 3 * time.Second
@@ -430,6 +449,7 @@ type ProgressTracker struct {
 
 	mu      sync.Mutex
 	active  map[string]*activeTransferState
+	batches map[taskTransferKey]*taskTransferState
 	running bool
 	closed  bool
 	stopCh  chan struct{}
@@ -446,6 +466,7 @@ func NewProgressTracker(events EventSink, interval ...time.Duration) *ProgressTr
 		events:   events,
 		interval: iv,
 		active:   make(map[string]*activeTransferState),
+		batches:  make(map[taskTransferKey]*taskTransferState),
 	}
 }
 
@@ -494,6 +515,78 @@ func (p *ProgressTracker) StartTransfer(taskID, relPath, direction string, total
 	}
 	p.mu.Unlock()
 	return id
+}
+
+// BeginTaskBatch registers planned file/byte totals for a task/direction. It is
+// replaced on the next run and removed by FinishTaskBatch.
+func (p *ProgressTracker) BeginTaskBatch(taskID string, items []TaskTransferBatchItem) {
+	if p == nil || taskID == "" || len(items) == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	for _, item := range items {
+		if item.Direction == "" || (item.Files <= 0 && item.Bytes <= 0) {
+			continue
+		}
+		key := taskTransferKey{taskID: taskID, direction: item.Direction}
+		p.batches[key] = &taskTransferState{
+			filesTotal: item.Files,
+			bytesTotal: item.Bytes,
+		}
+	}
+	events := p.events
+	p.mu.Unlock()
+
+	if events != nil {
+		events.Broadcast("transfer.snapshot", p.Snapshot())
+	}
+}
+
+// FinishTaskBatch removes all batch totals for taskID and broadcasts a final
+// snapshot so the UI clears completed task progress immediately.
+func (p *ProgressTracker) FinishTaskBatch(taskID string) {
+	if p == nil || taskID == "" {
+		return
+	}
+
+	p.mu.Lock()
+	for key := range p.batches {
+		if key.taskID == taskID {
+			delete(p.batches, key)
+		}
+	}
+	events := p.events
+	closed := p.closed
+	p.mu.Unlock()
+
+	if events != nil && !closed {
+		events.Broadcast("transfer.snapshot", p.Snapshot())
+	}
+}
+
+// CompleteTaskBatch records one successfully completed file for a task batch.
+func (p *ProgressTracker) CompleteTaskBatch(taskID, direction string, bytes int64) {
+	if p == nil || taskID == "" || direction == "" {
+		return
+	}
+
+	p.mu.Lock()
+	if batch := p.batches[taskTransferKey{taskID: taskID, direction: direction}]; batch != nil {
+		batch.filesDone++
+		batch.bytesDone += max(0, bytes)
+	}
+	events := p.events
+	emit := len(p.active) == 0 && !p.closed
+	p.mu.Unlock()
+
+	if emit && events != nil {
+		events.Broadcast("transfer.snapshot", p.Snapshot())
+	}
 }
 
 // AddBytes records delta bytes transferred for transferID.
@@ -548,18 +641,14 @@ func (p *ProgressTracker) FinishTransfer(transferID string) {
 	p.mu.Unlock()
 
 	if emitIdle && events != nil && !closed {
-		events.Broadcast("transfer.snapshot", TransferSnapshot{
-			UploadBPS:   0,
-			DownloadBPS: 0,
-			Transfers:   []ActiveTransfer{},
-		})
+		events.Broadcast("transfer.snapshot", p.Snapshot())
 	}
 }
 
 // Snapshot returns an immutable point-in-time TransferSnapshot with rolling SpeedBPS and ETASec.
 func (p *ProgressTracker) Snapshot() TransferSnapshot {
 	if p == nil {
-		return TransferSnapshot{Transfers: []ActiveTransfer{}}
+		return TransferSnapshot{Transfers: []ActiveTransfer{}, TaskProgress: []TaskTransferProgress{}}
 	}
 	now := time.Now()
 
@@ -568,6 +657,7 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 
 	transfers := make([]ActiveTransfer, 0, len(p.active))
 	var uploadBPS, downloadBPS int64
+	activeBatchBytes := make(map[taskTransferKey]int64)
 
 	for _, st := range p.active {
 		speed := computeRollingSpeed(st, now)
@@ -595,6 +685,7 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 		case "download":
 			downloadBPS += speed
 		}
+		activeBatchBytes[taskTransferKey{taskID: st.taskID, direction: st.direction}] += st.bytesDone
 	}
 
 	sort.Slice(transfers, func(i, j int) bool {
@@ -607,10 +698,29 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 		return transfers[i].Direction < transfers[j].Direction
 	})
 
+	taskProgress := make([]TaskTransferProgress, 0, len(p.batches))
+	for key, batch := range p.batches {
+		taskProgress = append(taskProgress, TaskTransferProgress{
+			TaskID:     key.taskID,
+			Direction:  key.direction,
+			FilesDone:  batch.filesDone,
+			FilesTotal: batch.filesTotal,
+			BytesDone:  batch.bytesDone + activeBatchBytes[key],
+			BytesTotal: batch.bytesTotal,
+		})
+	}
+	sort.Slice(taskProgress, func(i, j int) bool {
+		if taskProgress[i].TaskID != taskProgress[j].TaskID {
+			return taskProgress[i].TaskID < taskProgress[j].TaskID
+		}
+		return taskProgress[i].Direction < taskProgress[j].Direction
+	})
+
 	return TransferSnapshot{
-		UploadBPS:   uploadBPS,
-		DownloadBPS: downloadBPS,
-		Transfers:   transfers,
+		UploadBPS:    uploadBPS,
+		DownloadBPS:  downloadBPS,
+		Transfers:    transfers,
+		TaskProgress: taskProgress,
 	}
 }
 

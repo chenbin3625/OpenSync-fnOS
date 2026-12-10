@@ -26,13 +26,13 @@ func ScanRemote(
 	existing map[string]RemoteEntry,
 	cursor string,
 	allowMissingRoot bool,
-	maxFileSizeBytes ...int64,
+	sizeFilters ...FileSizeFilter,
 ) (entries map[string]RemoteEntry, nextCursor string, err error) {
-	var maxBytes int64
-	if len(maxFileSizeBytes) > 0 && maxFileSizeBytes[0] > 0 {
-		maxBytes = maxFileSizeBytes[0]
+	var sizeFilter FileSizeFilter
+	if len(sizeFilters) > 0 {
+		sizeFilter = sizeFilters[0]
 	}
-	entries, nextCursor, _, err = scanRemote(ctx, backend, ignore, existing, cursor, allowMissingRoot, nil, maxBytes)
+	entries, nextCursor, _, err = scanRemote(ctx, backend, ignore, existing, cursor, allowMissingRoot, nil, sizeFilter)
 	return entries, nextCursor, err
 }
 
@@ -122,7 +122,7 @@ func scanRemote(
 	cursor string,
 	allowMissingRoot bool,
 	baseline map[string]BaselineEntry,
-	maxBytes int64,
+	sizeFilter FileSizeFilter,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", false, err
@@ -149,7 +149,7 @@ func scanRemote(
 			resetRequired = true
 		}
 		if !resetRequired {
-			merged, needFull := applyDeltaChanges(existing, changes, ignore, maxBytes)
+			merged, needFull := applyDeltaChanges(existing, changes, ignore, sizeFilter)
 			if !needFull {
 				if deltaNext == "" {
 					deltaNext = cursor
@@ -180,7 +180,7 @@ func scanRemote(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, maxBytes)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -199,9 +199,9 @@ func scanRemotePartialDirs(
 	existing map[string]RemoteEntry,
 	dirtyDirs []string,
 	baseline map[string]BaselineEntry,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) (map[string]RemoteEntry, error) {
-	out := applyRemoteSizeLimit(existing, maxFileSizeBytes)
+	out := applyRemoteSizeLimit(existing, sizeFilter)
 
 	checked := make(map[string]bool, len(dirtyDirs))
 	for _, rawDir := range dirtyDirs {
@@ -241,7 +241,7 @@ func scanRemotePartialDirs(
 		if err != nil {
 			return nil, err
 		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, maxFileSizeBytes)
+		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, sizeFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -269,7 +269,7 @@ func scanRemotePartialDirs(
 				continue
 			}
 			seenNow[rel] = true
-			out[rel] = remoteEntryFromListed(rel, it, maxFileSizeBytes)
+			out[rel] = remoteEntryFromListed(rel, it, sizeFilter)
 		}
 		for _, target := range resolved {
 			if target != "" {
@@ -324,7 +324,7 @@ func applyDeltaChanges(
 	existing map[string]RemoteEntry,
 	changes []provider.DeltaChange,
 	ignore *IgnoreMatcher,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) (map[string]RemoteEntry, bool /* needFullRescan */) {
 	out := make(map[string]RemoteEntry, len(existing))
 	idToPath := make(map[string]string, len(existing))
@@ -352,7 +352,7 @@ func applyDeltaChanges(
 			continue
 		}
 		e.RelPath = p
-		if e.EntryType != EntryDir && maxFileSizeBytes > 0 && e.Size > maxFileSizeBytes {
+		if e.EntryType != EntryDir && sizeFilter.Excludes(e.Size) {
 			e.Skipped = true
 		}
 		out[p] = e
@@ -582,7 +582,7 @@ func applyDeltaChanges(
 				HashAlgo:       normalizeHashAlgo(ch.HashAlgo),
 				Hash:           ch.Hash,
 				ETag:           ch.ETag,
-				Skipped:        etype == EntryFile && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
+				Skipped:        etype == EntryFile && sizeFilter.Excludes(sz),
 			}
 			if ch.RemoteID != "" {
 				idToPath[ch.RemoteID] = rel
@@ -628,7 +628,7 @@ func scanRemoteFullBFS(
 	ignore *IgnoreMatcher,
 	allowMissingRoot bool,
 	baseline map[string]BaselineEntry,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) (map[string]RemoteEntry, error) {
 	out := make(map[string]RemoteEntry)
 	queue := []string{""}
@@ -658,7 +658,7 @@ func scanRemoteFullBFS(
 		if err != nil {
 			return nil, err
 		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, maxFileSizeBytes)
+		resolved, err := recoverRemoteSwaps(ctx, backend, dir, filtered, baseline, out, sizeFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -680,7 +680,7 @@ func scanRemoteFullBFS(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			out[rel] = remoteEntryFromListed(rel, it, maxFileSizeBytes)
+			out[rel] = remoteEntryFromListed(rel, it, sizeFilter)
 
 			if it.IsDir && !visited[rel] {
 				visited[rel] = true
@@ -712,7 +712,7 @@ func recoverRemoteSwaps(
 	listed []provider.RemoteEntry,
 	baseline map[string]BaselineEntry,
 	out map[string]RemoteEntry,
-	maxFileSizeBytes int64,
+	sizeFilter FileSizeFilter,
 ) (map[string]string, error) {
 	swaps := make([]provider.RemoteEntry, 0, 1)
 	current := make(map[string]bool, len(listed))
@@ -763,7 +763,7 @@ func recoverRemoteSwaps(
 		}); err != nil {
 			return nil, fmt.Errorf("restore remote swap %q to %q: %w", it.RelPath, b.RelPath, err)
 		}
-		out[b.RelPath] = remoteEntryFromListed(b.RelPath, it, maxFileSizeBytes)
+		out[b.RelPath] = remoteEntryFromListed(b.RelPath, it, sizeFilter)
 		current[b.RelPath] = true
 		resolved[it.RelPath] = b.RelPath
 		slog.Warn("restored interrupted remote overwrite", "path", b.RelPath, "swap", it.RelPath)
@@ -797,7 +797,7 @@ func recoverRemoteSwaps(
 	return resolved, nil
 }
 
-func remoteEntryFromListed(rel string, it provider.RemoteEntry, maxFileSizeBytes int64) RemoteEntry {
+func remoteEntryFromListed(rel string, it provider.RemoteEntry, sizeFilter FileSizeFilter) RemoteEntry {
 	etype := EntryFile
 	sz := it.Size
 	if it.IsDir {
@@ -814,7 +814,7 @@ func remoteEntryFromListed(rel string, it provider.RemoteEntry, maxFileSizeBytes
 		HashAlgo:       normalizeHashAlgo(it.HashAlgo),
 		Hash:           it.Hash,
 		ETag:           it.ETag,
-		Skipped:        !it.IsDir && maxFileSizeBytes > 0 && sz > maxFileSizeBytes,
+		Skipped:        !it.IsDir && sizeFilter.Excludes(sz),
 	}
 }
 
@@ -846,10 +846,10 @@ func normalizeHashAlgo(algo provider.HashAlgo) string {
 	return strings.ToLower(string(algo))
 }
 
-func applyRemoteSizeLimit(entries map[string]RemoteEntry, maxFileSizeBytes int64) map[string]RemoteEntry {
+func applyRemoteSizeLimit(entries map[string]RemoteEntry, sizeFilter FileSizeFilter) map[string]RemoteEntry {
 	out := make(map[string]RemoteEntry, len(entries))
 	for k, v := range entries {
-		if v.EntryType != EntryDir && maxFileSizeBytes > 0 && v.Size > maxFileSizeBytes {
+		if v.EntryType != EntryDir && sizeFilter.Excludes(v.Size) {
 			v.Skipped = true
 		}
 		out[k] = v

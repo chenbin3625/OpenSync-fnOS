@@ -297,6 +297,7 @@ func ComputeDiff(
 					Size:                loc.Size,
 					LocalSideEntryType:  loc.EntryType,
 					RemoteSideEntryType: rem.EntryType,
+					RemoteSize:          rem.Size,
 				})
 				deferredRoots[p] = true
 				handled[p] = true
@@ -1906,6 +1907,7 @@ func applyBidirectional(
 				Size:                loc.Size,
 				LocalSideEntryType:  EntryFile,
 				RemoteSideEntryType: EntryFile,
+				RemoteSize:          rem.Size,
 			})
 		}
 		return
