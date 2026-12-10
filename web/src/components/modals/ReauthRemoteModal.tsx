@@ -407,6 +407,7 @@ export default function ReauthRemoteModal({
               mode="edit"
               active={visible && Boolean(remote)}
               state={authState}
+              existingConfig={remote?.config}
               proxyUrl={effectiveProxyUrl}
               onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
             />

@@ -122,9 +122,10 @@ function normalizePCloudRoot(raw: string): string {
 export function buildInternationalRcloneConfig(
   driver: InternationalRcloneDriver,
   state: InternationalRcloneAuthState,
+  existingConfig: Record<string, string> = {},
 ): { config: Record<string, string> } | { error: string } {
   if (driver === 'dropbox') {
-    const token = extractTokenJSON(state.dropboxToken);
+    const token = extractTokenJSON(state.dropboxToken) ?? (existingConfig.token || null);
     if (!token) return { error: '请粘贴 rclone authorize "dropbox" 输出的完整 token JSON' };
     if (state.dropboxSharedFiles && state.dropboxSharedFolders) {
       return { error: 'shared_files 与 shared_folders 不能同时启用' };
@@ -134,63 +135,73 @@ export function buildInternationalRcloneConfig(
       return { error: '分片大小格式无效，例如 48Mi' };
     }
     const config: Record<string, string> = {
-      token,
       chunk_size: chunkSize,
       shared_files: state.dropboxSharedFiles ? 'true' : 'false',
       shared_folders: state.dropboxSharedFolders ? 'true' : 'false',
     };
+    if (state.dropboxToken.trim()) config.token = token;
     if (state.dropboxClientId.trim()) config.client_id = state.dropboxClientId.trim();
     if (state.dropboxClientSecret.trim()) config.client_secret = state.dropboxClientSecret.trim();
     return { config };
   }
 
   if (driver === 'mega') {
-    if (!state.megaUser.trim()) return { error: '请填写 MEGA 账号邮箱' };
-    if (!state.megaPass) return { error: '请填写 MEGA 账号密码' };
+    const user = state.megaUser.trim() || existingConfig.user || '';
+    const pass = state.megaPass;
+    if (!user) return { error: '请填写 MEGA 账号邮箱' };
+    if (!pass && !existingConfig.pass) return { error: '请填写 MEGA 账号密码' };
     const config: Record<string, string> = {
-      user: state.megaUser.trim(),
-      pass: state.megaPass,
+      user,
       hard_delete: state.megaHardDelete ? 'true' : 'false',
       use_https: state.megaUseHTTPS ? 'true' : 'false',
     };
+    if (pass) config.pass = pass;
     if (state.mega2FA.trim()) config['2fa'] = state.mega2FA.trim();
     return { config };
   }
 
   if (driver === 'pcloud') {
-    const username = state.pcloudUsername.trim();
+    const username = state.pcloudUsername.trim() || existingConfig.username || '';
+    const hasExistingToken = Boolean(existingConfig.token);
     if (Boolean(username) !== Boolean(state.pcloudPassword)) {
-      return { error: 'pCloud 用户名与密码需同时填写，或同时留空' };
+      if (!(username && existingConfig.password && !state.pcloudPassword)) {
+        return { error: 'pCloud 用户名与密码需同时填写，或同时留空' };
+      }
     }
-    const token = state.pcloudToken.trim() ? extractTokenJSON(state.pcloudToken) : null;
+    const token = state.pcloudToken.trim()
+      ? extractTokenJSON(state.pcloudToken)
+      : hasExistingToken
+        ? existingConfig.token
+        : null;
     if (state.pcloudToken.trim() && !token) {
       return { error: 'pCloud Token JSON 格式无效；也可以清空 token 并使用账号密码自动登录' };
     }
-    if (!token && (!username || !state.pcloudPassword)) {
+    if (!token && (!username || (!state.pcloudPassword && !existingConfig.password))) {
       return { error: '请填写 pCloud Token JSON，或同时填写账号与密码自动获取 token' };
     }
     const config: Record<string, string> = {
       hostname: state.pcloudHostname,
       root_folder_id: normalizePCloudRoot(state.pcloudRootFolderId),
     };
-    if (token) config.token = token;
+    if (state.pcloudToken.trim() && token) config.token = token;
     if (username) {
       config.username = username;
-      config.password = state.pcloudPassword;
+      if (state.pcloudPassword) config.password = state.pcloudPassword;
     }
     return { config };
   }
 
-  if (!state.icloudAppleId.trim()) return { error: '请填写 Apple ID' };
-  if (!state.icloudPassword) return { error: '请填写 Apple ID 密码' };
-  if (!state.icloudTrustToken.trim()) return { error: '请填写 iCloud trust_token' };
+  const appleId = state.icloudAppleId.trim() || existingConfig.apple_id || '';
+  if (!appleId) return { error: '请填写 Apple ID' };
+  if (!state.icloudPassword && !existingConfig.password) return { error: '请填写 Apple ID 密码' };
+  if (!state.icloudTrustToken.trim() && !existingConfig.trust_token) return { error: '请填写 iCloud trust_token' };
   const config: Record<string, string> = {
     service: 'drive',
-    apple_id: state.icloudAppleId.trim(),
-    password: state.icloudPassword,
-    trust_token: state.icloudTrustToken.trim(),
+    apple_id: appleId,
     region: state.icloudRegion,
   };
+  if (state.icloudPassword) config.password = state.icloudPassword;
+  if (state.icloudTrustToken.trim()) config.trust_token = state.icloudTrustToken.trim();
   if (state.icloudCookies.trim()) config.cookies = state.icloudCookies.trim();
   if (state.icloudClientId.trim()) config.client_id = state.icloudClientId.trim();
   return { config };

@@ -511,6 +511,68 @@ export interface S3VerifyResult {
   region: string;
 }
 
+export interface WPSVerifyPayload {
+  cookie: string;
+  mode?: string;
+  proxy_url?: string;
+}
+
+export interface WPSVerifyResult {
+  valid: boolean;
+  mode?: string;
+  personal?: boolean;
+  company_id?: number;
+  user_id?: number;
+  is_company_account?: boolean;
+  is_plus?: boolean;
+  groups?: Array<{ id: string; name: string }>;
+}
+
+export interface XunleiVerifyPayload {
+  access_token?: string;
+  refresh_token?: string;
+  client_id?: string;
+  client_secret?: string;
+  client_version?: string;
+  package_name?: string;
+  device_id?: string;
+  captcha_token?: string;
+  root_folder_id?: string;
+  space?: string;
+  api_base_url?: string;
+  auth_base_url?: string;
+  upload_concurrency?: string;
+  proxy_url?: string;
+}
+
+export interface XunleiVerifyResult {
+  valid: boolean;
+}
+
+export interface PikPakVerifyPayload {
+  username?: string;
+  password?: string;
+  refresh_token?: string;
+  access_token?: string;
+  device_id?: string;
+  captcha_token?: string;
+  platform?: string;
+  root_folder_id?: string;
+  upload_concurrency?: string;
+  proxy_url?: string;
+}
+
+export interface PikPakVerifyResult {
+  valid: boolean;
+  user_id?: string;
+  access_token?: string;
+  refresh_token?: string;
+  device_id?: string;
+  root_folder_id?: string;
+  platform?: string;
+  token_expires_at?: string;
+}
+
 export interface SyncTaskItem {
   id: string;
   remote_id: string;
@@ -838,6 +900,21 @@ export const api = {
     }),
   verifyS3: (payload: S3VerifyPayload) =>
     request<S3VerifyResult>('api/v1/remotes/s3/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyWPS: (payload: WPSVerifyPayload) =>
+    request<WPSVerifyResult>('api/v1/remotes/wps/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyXunlei: (payload: XunleiVerifyPayload) =>
+    request<XunleiVerifyResult>('api/v1/remotes/xunlei/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyPikPak: (payload: PikPakVerifyPayload) =>
+    request<PikPakVerifyResult>('api/v1/remotes/pikpak/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

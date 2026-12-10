@@ -4,6 +4,10 @@ import type { RemoteItem, SyncTaskItem } from './api';
 export const DRIVER_ORDER: DriverKey[] = [
   'onedrive',
   'gdrive',
+  'dropbox',
+  'mega',
+  'pcloud',
+  'iclouddrive',
   'quark',
   'uc',
   'pan123',
@@ -15,6 +19,9 @@ export const DRIVER_ORDER: DriverKey[] = [
   'baidupan',
   'ctfile',
   'huaweidrive',
+  'wps',
+  'xunlei',
+  'pikpak',
   'webdav',
   's3',
   'sftp',
@@ -35,6 +42,9 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   baidupan: 'cloud',
   ctfile: 'cloud',
   huaweidrive: 'cloud',
+  wps: 'cloud',
+  xunlei: 'cloud',
+  pikpak: 'cloud',
   dropbox: 'cloud',
   mega: 'cloud',
   pcloud: 'cloud',
@@ -275,6 +285,12 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
     }
     case 'gdrive':
       return cfg.team_drive ? `共享云端硬盘 (${cfg.team_drive})` : 'Google 云端硬盘';
+    case 'wps':
+      return cfg.mode === 'business' ? 'WPS 365 企业云盘' : 'WPS 云盘';
+    case 'xunlei':
+      return cfg.root_folder_id ? `迅雷云盘 · 目录 ${cfg.root_folder_id}` : '迅雷云盘';
+    case 'pikpak':
+      return cfg.root_folder_id ? `PikPak · 目录 ${cfg.root_folder_id}` : 'PikPak';
     case 'dropbox':
       return 'Dropbox';
     case 'mega':

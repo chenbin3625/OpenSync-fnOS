@@ -93,6 +93,26 @@ import FolderPickerModal from '../FolderPickerModal';
 import ProviderIcon from '../ProviderIcon';
 import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
 import CloudDriversAuthFields from './CloudDriversAuthFields';
+import InternationalRcloneAuthFields, {
+  buildInternationalRcloneConfig,
+  defaultInternationalRcloneAuthState,
+  type InternationalRcloneAuthState,
+} from './InternationalRcloneAuthFields';
+import PikPakAuthFields, {
+  buildPikPakConfig,
+  createDefaultPikPakAuthState,
+  type PikPakAuthState,
+} from './PikPakAuthFields';
+import WPSAuthFields, {
+  buildWPSConfig,
+  DEFAULT_WPS_AUTH_STATE,
+  type WPSAuthState,
+} from './WPSAuthFields';
+import XunleiAuthFields, {
+  DEFAULT_XUNLEI_AUTH_VALUES,
+  toXunleiConfigPayload,
+  type XunleiAuthValues,
+} from './XunleiAuthFields';
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
 
 const { Text } = Typography;
@@ -214,7 +234,7 @@ export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): n
   if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive') return 3.0;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive' || drv === 'wps' || drv === 'xunlei' || drv === 'pikpak') return 3.0;
   return 0;
 }
 
@@ -634,6 +654,10 @@ export interface DriverAuthState extends Cloud139AuthState {
   s3StorageClass: string;
   s3Sse: string;
   s3Insecure: boolean;
+  wps: WPSAuthState;
+  xunlei: XunleiAuthValues;
+  pikpak: PikPakAuthState;
+  intl: InternationalRcloneAuthState;
 }
 
 export function createDefaultDriverAuthState(): DriverAuthState {
@@ -811,6 +835,11 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     s3StorageClass: '',
     s3Sse: '',
     s3Insecure: false,
+
+    wps: { ...DEFAULT_WPS_AUTH_STATE },
+    xunlei: { ...DEFAULT_XUNLEI_AUTH_VALUES },
+    pikpak: createDefaultPikPakAuthState(),
+    intl: defaultInternationalRcloneAuthState(),
   };
 }
 
@@ -1008,6 +1037,53 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     s3StorageClass: cfg.storage_class || '',
     s3Sse: cfg.server_side_encryption || '',
     s3Insecure: cfg.insecure_skip_verify === 'true',
+
+    wps: {
+      ...DEFAULT_WPS_AUTH_STATE,
+      mode: cfg.mode === 'business' ? 'business' : cfg.mode === 'personal' ? 'personal' : 'auto',
+      userAgent: cfg.user_agent || '',
+      cookieExpiresAt: cfg.cookie_expires_at || '',
+    },
+    xunlei: {
+      ...DEFAULT_XUNLEI_AUTH_VALUES,
+      accessToken: cfg.access_token ? '********' : '',
+      refreshToken: cfg.refresh_token ? '********' : '',
+      clientSecret: cfg.client_secret ? '********' : '',
+      clientId: cfg.client_id || DEFAULT_XUNLEI_AUTH_VALUES.clientId,
+      clientVersion: cfg.client_version || DEFAULT_XUNLEI_AUTH_VALUES.clientVersion,
+      packageName: cfg.package_name || DEFAULT_XUNLEI_AUTH_VALUES.packageName,
+      deviceId: cfg.device_id || '',
+      rootFolderId: cfg.root_folder_id || '',
+      space: cfg.space || '',
+      apiBaseUrl: cfg.api_base_url || '',
+      authBaseUrl: cfg.auth_base_url || '',
+      uploadConcurrency: Math.min(16, Math.max(1, Number(cfg.upload_concurrency) || 3)),
+    },
+    pikpak: {
+      ...createDefaultPikPakAuthState(),
+      authMode: cfg.username ? 'password' : 'token',
+      platform: cfg.platform === 'android' || cfg.platform === 'pc' ? cfg.platform : 'web',
+      username: cfg.username || '',
+      deviceId: cfg.device_id || '',
+      rootFolderId: cfg.root_folder_id || '',
+      userAgent: cfg.user_agent || '',
+      uploadConcurrency: Math.min(16, Math.max(1, Number(cfg.upload_concurrency) || 4)),
+    },
+    intl: {
+      ...defaultInternationalRcloneAuthState(),
+      dropboxClientId: cfg.client_id || '',
+      dropboxChunkSize: cfg.chunk_size || '48Mi',
+      dropboxSharedFiles: cfg.shared_files === 'true',
+      dropboxSharedFolders: cfg.shared_folders === 'true',
+      megaUser: cfg.user || '',
+      megaHardDelete: cfg.hard_delete === 'true',
+      megaUseHTTPS: cfg.use_https === 'true',
+      pcloudUsername: cfg.username || '',
+      pcloudHostname: cfg.hostname === 'eapi.pcloud.com' ? 'eapi.pcloud.com' : 'api.pcloud.com',
+      pcloudRootFolderId: cfg.root_folder_id || 'd0',
+      icloudAppleId: cfg.apple_id || '',
+      icloudRegion: cfg.region === 'china' ? 'china' : 'global',
+    },
   };
 }
 
@@ -1143,6 +1219,35 @@ export function validateAndBuildDriverConfig(params: {
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
   } else if (driver === 'cloud139') {
     return buildCloud139Config(state, mode, existingConfig?.root_folder_id);
+  } else if (driver === 'wps') {
+    const built = buildWPSConfig(state.wps, {
+      isEdit,
+      maskedCookie: isEdit && Boolean(existingConfig?.cookie),
+    });
+    if ('error' in built) return { error: built.error };
+    return { config: built.config };
+  } else if (driver === 'xunlei') {
+    const payload = toXunleiConfigPayload(state.xunlei);
+    for (const key of ['access_token', 'refresh_token', 'client_secret', 'captcha_token']) {
+      if (payload[key] && isMaskedPlaceholder(payload[key])) delete payload[key];
+    }
+    if (!isEdit && !payload.refresh_token && !payload.access_token) {
+      return { error: '请填写迅雷云盘 Refresh Token 或 Access Token' };
+    }
+    return { config: payload };
+  } else if (driver === 'pikpak') {
+    const built = buildPikPakConfig(state.pikpak, mode, existingConfig ?? {});
+    if ('error' in built) return { error: built.error };
+    return { config: built.config };
+  } else if (
+    driver === 'dropbox' ||
+    driver === 'mega' ||
+    driver === 'pcloud' ||
+    driver === 'iclouddrive'
+  ) {
+    const built = buildInternationalRcloneConfig(driver, state.intl, existingConfig ?? {});
+    if ('error' in built) return { error: built.error };
+    return { config: built.config };
   } else if (driver === 'wopan') {
     const refreshToken = state.wopanRefreshToken.trim();
     const accessToken = state.wopanAccessToken.trim();
@@ -1381,6 +1486,7 @@ export interface DriverAuthPanelProps {
   mode: 'create' | 'edit';
   active: boolean;
   state: DriverAuthState;
+  existingConfig?: Record<string, string>;
   proxyUrl: string;
   onChange: (patch: Partial<DriverAuthState>) => void;
   onSuggestedName?: (name: string) => void;
@@ -1392,6 +1498,7 @@ export function DriverAuthPanel({
   mode,
   active,
   state,
+  existingConfig,
   proxyUrl,
   onChange,
   onSuggestedName,
@@ -2115,6 +2222,102 @@ export function DriverAuthPanel({
       </Card>
     );
   };
+
+  if (driver === 'wps') {
+    return (
+      <WPSAuthFields
+        state={state.wps}
+        onChange={(patch) => onChange({ wps: { ...state.wps, ...patch } })}
+        isEdit={isEdit}
+        maskedCookie={isEdit && Boolean(existingConfig?.cookie)}
+        disabled={!active}
+        onVerify={async (wpsState) => {
+          const result = await api.verifyWPS({
+            cookie: wpsState.cookie,
+            mode: wpsState.mode,
+            proxy_url: proxyUrl.trim() || undefined,
+          });
+          onVerifiedSummary?.(
+            result.is_company_account || result.mode === 'business'
+              ? 'WPS 365 企业云盘验证成功'
+              : 'WPS 个人云盘验证成功',
+          );
+          return result;
+        }}
+      />
+    );
+  }
+
+  if (driver === 'xunlei') {
+    return (
+      <XunleiAuthFields
+        values={state.xunlei}
+        onChange={(patch) => onChange({ xunlei: { ...state.xunlei, ...patch } })}
+        isEdit={isEdit}
+        disabled={!active}
+        onVerify={async (payload) => {
+          const verifyPayload = { ...payload };
+          for (const key of ['access_token', 'refresh_token', 'client_secret', 'captcha_token']) {
+            if (verifyPayload[key] && isMaskedPlaceholder(verifyPayload[key])) delete verifyPayload[key];
+          }
+          await api.verifyXunlei({ ...verifyPayload, proxy_url: proxyUrl.trim() || undefined });
+          onVerifiedSummary?.('迅雷云盘凭据验证成功');
+        }}
+      />
+    );
+  }
+
+  if (driver === 'pikpak') {
+    return (
+      <PikPakAuthFields
+        value={state.pikpak}
+        onChange={(patch) => onChange({ pikpak: { ...state.pikpak, ...patch } })}
+        mode={isEdit ? 'edit' : 'create'}
+        existingConfig={existingConfig ?? {}}
+        disabled={!active}
+        onVerify={async () => {
+          const built = buildPikPakConfig(state.pikpak, isEdit ? 'edit' : 'create', existingConfig ?? {});
+          if ('error' in built) throw new Error(built.error);
+          const result = await api.verifyPikPak({
+            ...built.config,
+            proxy_url: proxyUrl.trim() || undefined,
+          });
+          if (result.access_token || result.refresh_token || result.device_id) {
+            onChange({
+              pikpak: {
+                ...state.pikpak,
+                accessToken: result.access_token ?? state.pikpak.accessToken,
+                refreshToken: result.refresh_token ?? state.pikpak.refreshToken,
+                deviceId: result.device_id ?? state.pikpak.deviceId,
+                rootFolderId: result.root_folder_id ?? state.pikpak.rootFolderId,
+                platform:
+                  result.platform === 'android' || result.platform === 'pc'
+                    ? result.platform
+                    : state.pikpak.platform,
+              },
+            });
+          }
+          onVerifiedSummary?.('PikPak 连接验证成功');
+        }}
+      />
+    );
+  }
+
+  if (
+    driver === 'dropbox' ||
+    driver === 'mega' ||
+    driver === 'pcloud' ||
+    driver === 'iclouddrive'
+  ) {
+    return (
+      <InternationalRcloneAuthFields
+        driver={driver}
+        state={state.intl}
+        onChange={(patch) => onChange({ intl: { ...state.intl, ...patch } })}
+        isEdit={isEdit}
+      />
+    );
+  }
 
   if (driver === 'webdav') {
     const nutstore = state.wdVendor === 'nutstore';

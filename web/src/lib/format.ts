@@ -13,6 +13,9 @@ export type DriverKey =
   | 'baidupan'
   | 'ctfile'
   | 'huaweidrive'
+  | 'wps'
+  | 'xunlei'
+  | 'pikpak'
   | 'onedrive'
   | 'gdrive'
   | 'dropbox'
@@ -99,6 +102,24 @@ export const DRIVER_META: Record<
     shortLabel: '华为云空间',
     color: 'red',
     subtitle: 'Drive API · OAuth Token',
+  },
+  wps: {
+    label: 'WPS 云盘',
+    shortLabel: 'WPS',
+    color: 'blue',
+    subtitle: '浏览器 Cookie · 个人 / 企业',
+  },
+  xunlei: {
+    label: '迅雷云盘',
+    shortLabel: '迅雷',
+    color: 'light-blue',
+    subtitle: 'Refresh Token · 云盘直传',
+  },
+  pikpak: {
+    label: 'PikPak',
+    shortLabel: 'PikPak',
+    color: 'violet',
+    subtitle: 'Token / 账号密码 · OSS 分片',
   },
   onedrive: {
     label: 'OneDrive',
@@ -336,6 +357,9 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'ctfile') return '城通网盘 OpenAPI 默认 3.0 QPS';
   if (drv === 'huaweidrive') return '华为云空间默认 3.0 QPS';
+  if (drv === 'wps') return '0 表示按 3 QPS 默认限频；Cookie 失效后需要重新授权';
+  if (drv === 'xunlei') return '0 表示按 3 QPS 默认限频；高频操作可能触发风控';
+  if (drv === 'pikpak') return '0 表示按 3 QPS 默认限频；大文件走 OSS 分片';
   if (drv === 'dropbox') return '0 使用 rclone 自适应退避；Dropbox 建议控制并发并启用批处理';
   if (drv === 'mega') return '0 表示不额外限频；MEGA 连续登录或高频操作可能临时封禁';
   if (drv === 'pcloud') return '0 表示按 rclone 默认节流；请确认账号属于美国或欧洲区域';
