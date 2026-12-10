@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -106,9 +108,103 @@ func TestHuaweiDriveRefreshAndPersist(t *testing.T) {
 	}
 }
 
+func TestHuaweiDriveRefreshAndReplayPaceEachRequest(t *testing.T) {
+	var refreshes, requests atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			refreshes.Add(1)
+			if err := r.ParseForm(); err != nil || r.Form.Get("refresh_token") != "r1" || r.Form.Get("client_id") != "app" {
+				t.Errorf("invalid refresh request: %v", err)
+			}
+			fmt.Fprint(w, `{"access_token":"new"}`)
+			return
+		}
+		requests.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer mock.Close()
+	var persisted OAuthToken
+	factory := huaweiTestFactory(mock, func(_ string, _ int64, _, changes map[string]string) error {
+		return json.Unmarshal([]byte(changes["token"]), &persisted)
+	})
+	b := huaweiTestOpen(t, factory, huaweiTestSpec())
+	pacer := factory.PacerFor(huaweiTestSpec().ID)
+	pacer.mu.Lock()
+	now := pacer.last
+	pacer.nowFn = func() time.Time { return now }
+	initialTokens := pacer.tokens
+	pacer.mu.Unlock()
+	if err := b.TestConnection(t.Context()); !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("second 401 = %v", err)
+	}
+	pacer.mu.Lock()
+	used := initialTokens - pacer.tokens
+	pacer.mu.Unlock()
+	if refreshes.Load() != 1 || requests.Load() != 2 || used != 3 {
+		t.Fatalf("refreshes = %d, Drive requests = %d, pacer tokens used = %v", refreshes.Load(), requests.Load(), used)
+	}
+	if persisted.AccessToken != "new" || persisted.RefreshToken != "r1" || persisted.Expiry.Before(now.Add(30*time.Minute)) {
+		t.Fatalf("unexpected fallback token: %+v", persisted)
+	}
+}
+
+func TestHuaweiDrive429SharesCooldown(t *testing.T) {
+	for _, source := range []string{"oauth after 401", "crypt Drive API"} {
+		t.Run(source, func(t *testing.T) {
+			var refreshes, requests atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					refreshes.Add(1)
+				} else {
+					requests.Add(1)
+					if source == "oauth after 401" {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+				}
+				w.Header().Set("Retry-After", "30")
+				w.Header().Set("Content-Length", "1000")
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(w, "truncated")
+			}))
+			defer mock.Close()
+			factory, spec := huaweiTestFactory(mock, nil), huaweiTestSpec()
+			direct := huaweiTestOpen(t, factory, spec)
+			if source == "crypt Drive API" {
+				spec.CryptEnabled = true
+				spec.CryptConfig = map[string]string{"password": "local test password", "filename_encryption": "standard"}
+			}
+			b := huaweiTestOpen(t, factory, spec)
+			pacer := b.(PacerProvider).Pacer()
+			pacer.mu.Lock()
+			pacer.jitterFn = nil
+			pacer.mu.Unlock()
+			var limited *RateLimitError
+			if _, err := b.List(t.Context(), ""); !errors.As(err, &limited) || limited.RetryAfter != 30*time.Second {
+				t.Fatalf("429 = %v", err)
+			}
+			if pacer.CurrentQPS() != spec.RateLimitQPS/2 || pacer.ConsecutiveRateLimits() != 1 || pacer.CooldownRemaining() < 29*time.Second {
+				t.Fatalf("pacer QPS = %v, 429 count = %d, cooldown = %v", pacer.CurrentQPS(), pacer.ConsecutiveRateLimits(), pacer.CooldownRemaining())
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			if err := direct.TestConnection(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("shared cooldown = %v", err)
+			}
+			wantRefresh := int32(0)
+			if source == "oauth after 401" {
+				wantRefresh = 1
+			}
+			if requests.Load() != 1 || refreshes.Load() != wantRefresh {
+				t.Fatalf("Drive requests = %d, refreshes = %d", requests.Load(), refreshes.Load())
+			}
+		})
+	}
+}
+
 func TestHuaweiDriveDirectoryPaginationAndRange(t *testing.T) {
 	const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	const record = `{"id":"f2","fileName":"第二.txt","mimeType":"text/plain","parentFolder":["root"],"size":"6","sha256":"` + hash + `","etag":"\"v2\""}`
+	const record = `{"id":"f2","fileName":"第二.txt","mimeType":"text/plain","parentFolder":["root"],"size":"6","sha256":"` + hash + `","etag":"\"v2\"","version":9007199254740993}`
 	var badRange, repeatedCursor, unexpectedContent atomic.Bool
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -204,6 +300,8 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch r.URL.Path {
+		case "/drive/v1/files/root":
+			fmt.Fprintf(w, `{"id":"account","mimeType":"%s"}`, huaweiDriveFolder)
 		case "/drive/v1/files":
 			payload := folder
 			if folderReplaced.Load() {
@@ -215,8 +313,8 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 		case "/drive/v1/changes/getStartCursor":
 			fmt.Fprint(w, `{"startCursor":"start"}`)
 		case "/drive/v1/changes":
-			if q.Get("includeDeleted") != "true" {
-				t.Errorf("tombstones were omitted: %v", q)
+			if q.Get("includeDeleted") != "true" || q.Get("containers") != "drive" {
+				t.Errorf("wrong change feed scope: %v", q)
 			}
 			switch q.Get("cursor") {
 			case "start":
@@ -231,6 +329,8 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 				fmt.Fprintf(w, `{"changes":[{"fileId":"new","deleted":false,"file":{"id":"new","fileName":"移入的目录","parentFolder":["scope"],"mimeType":"%s"}}],"newStartCursor":"after-directory"}`, huaweiDriveFolder)
 			case "expired":
 				w.WriteHeader(http.StatusGone)
+			case "missing":
+				w.WriteHeader(http.StatusNotFound)
 			default:
 				t.Errorf("unexpected cursor: %v", q)
 				w.WriteHeader(http.StatusBadRequest)
@@ -255,14 +355,165 @@ func TestHuaweiDriveScopedChanges(t *testing.T) {
 	}) {
 		t.Fatalf("delta = %+v, %q, %v, %v", changes, next, reset, err)
 	}
-	for _, state := range []string{next, `{"root":"scope","cursor":"expired"}`} {
-		if _, _, reset, err := b.DeltaList(t.Context(), state); err != nil || !reset {
-			t.Fatalf("expected delta rescan for %q, got %v, %v", state, reset, err)
+	for _, state := range []string{
+		next,
+		`{"accountRoot":"account","root":"scope","cursor":"expired"}`,
+		`{"accountRoot":"account","root":"scope","cursor":"missing"}`,
+		`{"accountRoot":"other-account","root":"scope","cursor":"start"}`,
+		`{"root":"scope","cursor":"start"}`,
+	} {
+		if changes, next, reset, err := b.DeltaList(t.Context(), state); err != nil || !reset || len(changes) != 0 || next != "" {
+			t.Fatalf("expected delta rescan for %q, got %+v, %q, %v, %v", state, changes, next, reset, err)
 		}
 	}
 	folderReplaced.Store(true)
 	if _, _, reset, err := b.DeltaList(t.Context(), cursor); err != nil || !reset {
 		t.Fatalf("expected replacement root rescan, got %v, %v", reset, err)
+	}
+}
+
+func TestHuaweiDriveDeltaPageLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lastPage  string
+		wantReset bool
+	}{
+		{name: "terminal cursor at the limit", lastPage: `"newStartCursor":"after"`},
+		{name: "more pages", lastPage: `"nextCursor":"overflow"`, wantReset: true},
+		{name: "cursor loop", lastPage: `"nextCursor":"1"`, wantReset: true},
+		{name: "missing terminal cursor", lastPage: `"ignored":true`, wantReset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pages atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/drive/v1/files/root":
+					fmt.Fprintf(w, `{"id":"actual-root","mimeType":"%s"}`, huaweiDriveFolder)
+				case "/drive/v1/changes":
+					pages.Add(1)
+					query := r.URL.Query()
+					page, err := strconv.Atoi(query.Get("cursor"))
+					if err != nil || page < 1 || page > huaweiDeltaMaxPages || query.Get("pageSize") != "100" {
+						t.Errorf("invalid page request: %v", query)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if page == huaweiDeltaMaxPages {
+						fmt.Fprintf(w, `{"changes":[{"fileId":"same","deleted":false,"file":{"id":"same","fileName":"latest","mimeType":"text/plain","size":"2","parentFolder":["actual-root"]}}],%s}`, tc.lastPage)
+						return
+					}
+					fmt.Fprint(w, `{"changes":[{"fileId":"same","deleted":true}`)
+					for index := 1; index < huaweiDeltaPageSize; index++ {
+						fmt.Fprintf(w, `,{"fileId":"gone-%d-%d","deleted":true}`, page, index)
+					}
+					fmt.Fprintf(w, `],"nextCursor":%q}`, strconv.Itoa(page+1))
+				default:
+					t.Errorf("unexpected API request: %s", r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer mock.Close()
+			b := huaweiTestOpen(t, huaweiTestFactory(mock, nil), huaweiTestSpec())
+			changes, next, reset, err := b.DeltaList(t.Context(), `{"accountRoot":"actual-root","root":"actual-root","cursor":"1"}`)
+			if err != nil || reset != tc.wantReset || pages.Load() != huaweiDeltaMaxPages {
+				t.Fatalf("delta = %d changes, %q, %v, %v, %d pages", len(changes), next, reset, err, pages.Load())
+			}
+			if reset {
+				if len(changes) != 0 || next != "" {
+					t.Fatalf("reset returned partial changes or cursor: %d, %q", len(changes), next)
+				}
+				return
+			}
+			if len(changes) != (huaweiDeltaMaxPages-1)*(huaweiDeltaPageSize-1)+1 ||
+				!strings.Contains(next, `"cursor":"after"`) {
+				t.Fatalf("complete delta = %d changes, %q", len(changes), next)
+			}
+			if last := changes[len(changes)-1]; last.RemoteID != "same" || last.Deleted || last.RelPath != "latest" || last.ParentID != "root" {
+				t.Fatalf("latest version at page boundary = %+v", last)
+			}
+		})
+	}
+}
+
+func TestHuaweiDriveConditionalDelete(t *testing.T) {
+	const version = int64(9007199254740993)
+	for _, tc := range []struct {
+		name        string
+		missing     bool
+		isDir       bool
+		legacyETag  bool
+		stale       bool
+		conflict    int
+		wantErr     error
+		wantPatches int32
+	}{
+		{name: "unchanged", wantPatches: 1},
+		{name: "legacy HTTP ETag", legacyETag: true, wantPatches: 1},
+		{name: "modified after read", conflict: http.StatusPreconditionFailed, wantErr: ErrRemoteChanged, wantPatches: 1},
+		{name: "metadata conflict", conflict: http.StatusConflict, wantErr: ErrRemoteChanged, wantPatches: 1},
+		{name: "old version in snapshot", stale: true, wantErr: ErrRemoteChanged},
+		{name: "server omitted version", missing: true, wantErr: ErrUnsupported},
+		{name: "directory", isDir: true, wantErr: ErrUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var patches atomic.Int32
+			var recycled atomic.Bool
+			var currentVersion atomic.Int64
+			currentVersion.Store(version)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/drive/v1/files":
+					mimeType := "text/plain"
+					if tc.isDir {
+						mimeType = huaweiDriveFolder
+					}
+					file := huaweiDriveFile{ID: "target-id", Name: "target", MimeType: mimeType, ETag: `"http-tag"`}
+					if !tc.missing {
+						file.Version = json.Number(strconv.FormatInt(currentVersion.Load(), 10))
+					}
+					_ = json.NewEncoder(w).Encode(map[string][]huaweiDriveFile{"files": {file}})
+				case r.Method == http.MethodPatch && r.URL.Path == "/drive/v1/files/target-id":
+					patches.Add(1)
+					var metadata huaweiWriteMetadata
+					if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil || !metadata.Recycled ||
+						r.Header.Get("mergeStrategy") != "save-if-unchanged" || r.Header.Get("baseVersion") != "9007199254740993" {
+						t.Errorf("invalid conditional PATCH: %v, %v, %v", err, metadata, r.Header)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if tc.conflict != 0 {
+						currentVersion.Add(1)
+					}
+					if r.Header.Get("baseVersion") != strconv.FormatInt(currentVersion.Load(), 10) {
+						w.WriteHeader(tc.conflict)
+						return
+					}
+					recycled.Store(true)
+					fmt.Fprint(w, `{"id":"target-id","recycled":true}`)
+				default:
+					t.Errorf("unexpected API request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer mock.Close()
+			b := huaweiTestOpen(t, huaweiTestFactory(mock, nil), huaweiTestSpec())
+			entry, err := b.Stat(t.Context(), "target")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.stale {
+				entry.ETag = "huawei-version:9007199254740992"
+			}
+			if tc.legacyETag {
+				entry.ETag = `"http-tag"`
+			}
+			if err := DeleteIfUnchanged(t.Context(), b, "target", entry); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("delete = %v, want %v", err, tc.wantErr)
+			}
+			if patches.Load() != tc.wantPatches || recycled.Load() != (tc.wantErr == nil) {
+				t.Fatalf("PATCH calls = %d, recycled = %v", patches.Load(), recycled.Load())
+			}
+		})
 	}
 }
 
@@ -354,8 +605,14 @@ func TestHuaweiDriveResumesConfirmedSlicesAfterReopen(t *testing.T) {
 
 func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 	files := make(map[string]huaweiDriveFile)
+	contents := make(map[string][]byte)
+	var mu sync.Mutex
 	var serial int
+	var requests atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
 		q := r.URL.Query()
 		id := strings.TrimPrefix(r.URL.Path, "/drive/v1/files/")
 		if strings.HasPrefix(r.URL.Path, "/upload/drive/v1/files") {
@@ -404,7 +661,9 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 			}
 			size := json.Number(strconv.Itoa(len(content)))
 			file.Size, file.SHA256 = &size, fmt.Sprintf("%x", sha256.Sum256(content))
+			file.Version = "1"
 			files[file.ID] = file
+			contents[file.ID] = content
 			_ = json.NewEncoder(w).Encode(file)
 			return
 		}
@@ -420,7 +679,13 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"files": results})
-			} else if file, ok := files[id]; ok {
+			} else if file, ok := files[id]; ok && q.Get("form") == "content" {
+				if file.Recycled {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write(contents[id])
+			} else if ok {
 				_ = json.NewEncoder(w).Encode(file)
 			} else {
 				w.WriteHeader(http.StatusNotFound)
@@ -442,6 +707,11 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 			}
 			file := files[id]
 			if metadata.Recycled {
+				if file.Name != "重命名.txt" && (r.Header.Get("baseVersion") != "1" || r.Header.Get("mergeStrategy") != "save-if-unchanged") {
+					t.Errorf("crypt deletion omitted version condition: %v", r.Header)
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
 				file.Recycled = true
 			} else {
 				file.Name = metadata.Name
@@ -498,13 +768,49 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 	if caps := crypt.Capabilities(); caps.SupportsDelta || caps.PreferredHash != HashNone {
 		t.Fatalf("crypt exposed underlying delta or hash: %+v", caps)
 	}
-	if _, err := crypt.Put(t.Context(), "private.txt", strings.NewReader("private"), 7, time.Time{}); err != nil {
+	pacer := crypt.(PacerProvider).Pacer()
+	pacer.mu.Lock()
+	now := pacer.last
+	pacer.nowFn = func() time.Time { return now }
+	initialTokens := pacer.tokens
+	pacer.mu.Unlock()
+	initialRequests := requests.Load()
+	const plaintext = "private content for the round trip"
+	if _, err := crypt.Put(t.Context(), "private.txt", strings.NewReader(plaintext), int64(len(plaintext)), time.Time{}); err != nil {
 		t.Fatalf("encrypted upload: %v", err)
 	}
-	if _, err := crypt.Stat(t.Context(), "private.txt"); err != nil {
+	cryptEntry, err := crypt.Stat(t.Context(), "private.txt")
+	if err != nil {
 		t.Fatalf("encrypted stat: %v", err)
+	}
+	mu.Lock()
+	rawEntry, rawContent := files[cryptEntry.RemoteID], contents[cryptEntry.RemoteID]
+	mu.Unlock()
+	if rawEntry.Name == "private.txt" || len(rawContent) <= len(plaintext) || bytes.Contains(rawContent, []byte(plaintext)) {
+		t.Fatalf("underlying API received unencrypted data: name %q, size %d", rawEntry.Name, len(rawContent))
+	}
+	rc, err := crypt.Open(t.Context(), "private.txt", 0)
+	if err != nil {
+		t.Fatalf("encrypted download: %v", err)
+	}
+	decoded, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || string(decoded) != plaintext {
+		t.Fatalf("decrypted download = %q, %v", decoded, err)
+	}
+	pacer.mu.Lock()
+	used := initialTokens - pacer.tokens
+	pacer.mu.Unlock()
+	if sent := requests.Load() - initialRequests; used != float64(sent) {
+		t.Fatalf("crypt requests = %d, pacer tokens used = %v", sent, used)
 	}
 	if _, err := b.Stat(t.Context(), "private.txt"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("clear filename visible to unencrypted backend: %v", err)
+	}
+	if err := DeleteIfUnchanged(t.Context(), crypt, "private.txt", cryptEntry); err != nil {
+		t.Fatalf("encrypted conditional delete: %v", err)
+	}
+	if _, err := crypt.Stat(t.Context(), "private.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recycled encrypted entry is still visible: %v", err)
 	}
 }

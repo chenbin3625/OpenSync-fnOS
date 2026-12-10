@@ -1355,7 +1355,8 @@ export function validateAndBuildDriverConfig(params: {
   } else if (driver === 'huaweidrive') {
     const clientId = state.huaweiClientId.trim();
     const clientSecret = state.huaweiClientSecret.trim();
-    if (!clientId || (!clientSecret && !(isEdit && state.huaweiHasClientSecret))) {
+    const clientIdChanged = isEdit && clientId !== (existingConfig?.client_id ?? '').trim();
+    if (!clientId || (!clientSecret && (clientIdChanged || !isEdit || !state.huaweiHasClientSecret))) {
       return { error: '请填写华为云空间应用的 Client ID 和 Client Secret' };
     }
     config.client_id = clientId;
@@ -1367,7 +1368,7 @@ export function validateAndBuildDriverConfig(params: {
         return { error: '请粘贴包含 refresh_token 的华为云空间 Token JSON' };
       }
       config.token = normalized;
-    } else if (!isEdit || !state.huaweiHasToken) {
+    } else if (clientIdChanged || !isEdit || !state.huaweiHasToken) {
       return { error: '请先完成华为云空间授权并粘贴 Token JSON' };
     }
     config.root_folder_id = state.huaweiRootFolderId.trim();
@@ -1594,6 +1595,7 @@ export function DriverAuthPanel({
   const onSuggestedNameRef = useRef(onSuggestedName);
   const onVerifiedSummaryRef = useRef(onVerifiedSummary);
   const requestGenerationRef = useRef(0);
+  const huaweiRequestGenerationRef = useRef(0);
   onChangeRef.current = onChange;
   onSuggestedNameRef.current = onSuggestedName;
   onVerifiedSummaryRef.current = onVerifiedSummary;
@@ -1622,6 +1624,9 @@ export function DriverAuthPanel({
   }, []);
 
   const resetHuaweiTransient = useCallback(() => {
+    huaweiRequestGenerationRef.current += 1;
+    setHwAuthStarting(false);
+    setHwExchanging(false);
     setHwSession(null);
     setHwCallbackInput('');
     setHwTokenExpiry('');
@@ -2111,7 +2116,7 @@ export function DriverAuthPanel({
   };
 
   const handleStartHuaweiDriveAuth = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = huaweiRequestGenerationRef.current;
     if (!state.huaweiClientId.trim() || !state.huaweiClientSecret.trim()) {
       notify.warning('请先填写华为应用 Client ID 和 Client Secret');
       return;
@@ -2125,20 +2130,22 @@ export function DriverAuthPanel({
         client_secret: state.huaweiClientSecret.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== huaweiRequestGenerationRef.current) return;
       setHwSession(res);
       setHwCallbackInput('');
       notify.success('已生成华为云空间授权链接，正在打开登录页…');
       void openExternalUrl(res.auth_url);
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '生成华为云空间授权链接失败');
+      if (requestGeneration === huaweiRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '生成华为云空间授权链接失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setHwAuthStarting(false);
+      if (requestGeneration === huaweiRequestGenerationRef.current) setHwAuthStarting(false);
     }
   };
 
   const handleExchangeHuaweiDriveCode = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = huaweiRequestGenerationRef.current;
     if (!hwSession?.session_id) {
       notify.warning('请先点击「生成华为授权链接」创建授权会话');
       return;
@@ -2154,7 +2161,7 @@ export function DriverAuthPanel({
         callback_input: hwCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== huaweiRequestGenerationRef.current) return;
       onChange({ huaweiTokenJson: res.token_json });
       setHwTokenExpiry(res.expiry || '');
       setHwAuthorized(true);
@@ -2165,9 +2172,11 @@ export function DriverAuthPanel({
           : '华为云空间 Token 换取成功并已自动填入',
       );
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '换取华为云空间 Token 失败');
+      if (requestGeneration === huaweiRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '换取华为云空间 Token 失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setHwExchanging(false);
+      if (requestGeneration === huaweiRequestGenerationRef.current) setHwExchanging(false);
     }
   };
 
@@ -3290,7 +3299,7 @@ export function DriverAuthPanel({
               value={state.huaweiClientId}
               placeholder="华为应用 OAuth Client ID"
               onChange={(value) => {
-                onChange({ huaweiClientId: value });
+                onChange({ huaweiClientId: value, huaweiTokenJson: '' });
                 resetHuaweiTransient();
               }}
             />
@@ -3309,7 +3318,7 @@ export function DriverAuthPanel({
                   : '华为应用的 OAuth Client Secret'
               }
               onChange={(value) => {
-                onChange({ huaweiClientSecret: value });
+                onChange({ huaweiClientSecret: value, huaweiTokenJson: '' });
                 resetHuaweiTransient();
               }}
             />

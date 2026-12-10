@@ -702,6 +702,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 	}
 	rb.SetPacer(pacer)
+	if spec.Driver == DriverHuaweiDrive {
+		// The native Drive client paces each HTTP call, including OAuth refreshes.
+		rb.httpPaced = true
+		return &huaweiDriveRcloneBackend{rb}, nil
+	}
 	return rb, nil
 }
 
