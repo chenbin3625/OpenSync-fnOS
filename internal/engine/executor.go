@@ -70,6 +70,7 @@ type Executor struct {
 	globalUpLimiter   *BandwidthLimiter
 	globalDownLimiter *BandwidthLimiter
 	uploadResumeDir   string
+	versionManager    VersionManager
 	retryBaseBackoff  time.Duration
 }
 
@@ -84,8 +85,10 @@ func NewExecutor(
 	cfg ...ExecutorConfig,
 ) *Executor {
 	var uploadResumeDir string
+	var versionManager VersionManager
 	if len(cfg) > 0 {
 		uploadResumeDir = strings.TrimSpace(cfg[0].UploadResumeDir)
+		versionManager = cfg[0].VersionManager
 	}
 	return &Executor{
 		store:             store,
@@ -95,6 +98,7 @@ func NewExecutor(
 		globalUpLimiter:   globalUpLimiter,
 		globalDownLimiter: globalDownLimiter,
 		uploadResumeDir:   uploadResumeDir,
+		versionManager:    versionManager,
 	}
 }
 
@@ -114,6 +118,7 @@ type execState struct {
 	caps        provider.Capabilities
 	taskUp      *BandwidthLimiter
 	taskDown    *BandwidthLimiter
+	versions    VersionManager
 
 	localSnapMu      sync.RWMutex
 	localSnap        map[string]LocalEntry
@@ -256,6 +261,7 @@ func (e *Executor) executeWithOutcome(
 		caps:             backend.Capabilities(),
 		taskUp:           NewBandwidthLimiter(task.BandwidthUpKBps),
 		taskDown:         NewBandwidthLimiter(task.BandwidthDownKBps),
+		versions:         e.versionManager,
 		localSnap:        localSnap,
 		localDirtyPaths:  make(map[string]struct{}),
 		remoteSnap:       remoteSnap,
@@ -852,6 +858,16 @@ func (s *execState) lookupRemoteSnap(rel string) (RemoteEntry, bool) {
 	return e, ok
 }
 
+func (s *execState) remoteSnapshotExists(rel string) (exists, known bool) {
+	s.remoteSnapMu.RLock()
+	defer s.remoteSnapMu.RUnlock()
+	if s.remoteSnap == nil {
+		return false, false
+	}
+	_, exists = s.remoteSnap[rel]
+	return exists, true
+}
+
 func (s *execState) setRemoteSnapEntry(e RemoteEntry) {
 	s.remoteSnapMu.Lock()
 	defer s.remoteSnapMu.Unlock()
@@ -940,6 +956,20 @@ func (s *execState) commitBaseline(upsert *BaselineEntry, deletePath string, log
 	}
 	s.baseMu.Unlock()
 	return nil
+}
+
+func (s *execState) captureLocalVersion(relPath string, sourceAction ActionType) error {
+	if s.versions == nil {
+		return nil
+	}
+	return s.versions.CaptureLocal(s.execCtx, s.task, s.localRoot, relPath, string(sourceAction), s.run.ID)
+}
+
+func (s *execState) captureRemoteVersion(relPath string, sourceAction ActionType) error {
+	if s.versions == nil {
+		return nil
+	}
+	return s.versions.CaptureRemote(s.execCtx, s.task, s.backend, relPath, string(sourceAction), s.run.ID)
 }
 
 func (s *execState) logFailure(a Action, started time.Time, err error) {
@@ -1656,7 +1686,7 @@ func (s *execState) execUpload(a Action, started time.Time, result *transferResu
 		if err := s.verifyLocalVersion(a.RelPath, false, false); err != nil {
 			return err
 		}
-		be, size, err := s.uploadFile(a.RelPath, a.RelPath)
+		be, size, err := s.uploadFile(a.RelPath, a.RelPath, ActionUpload)
 		if err != nil {
 			return err
 		}
@@ -1685,7 +1715,7 @@ func (s *execState) execUpload(a Action, started time.Time, result *transferResu
 	return nil
 }
 
-func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry, int64, error) {
+func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction ActionType) (BaselineEntry, int64, error) {
 	f, err := s.localRoot.Open(filepath.FromSlash(relPath))
 	if err != nil {
 		return BaselineEntry{}, 0, wrapPermissionHint("open local file for upload", relPath, err)
@@ -1737,6 +1767,12 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	}
 	if !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
+			return BaselineEntry{}, 0, err
+		}
+	}
+	exists, known := s.remoteSnapshotExists(relPath)
+	if !known || exists {
+		if err := s.captureRemoteVersion(relPath, sourceAction); err != nil {
 			return BaselineEntry{}, 0, err
 		}
 	}
@@ -2043,6 +2079,16 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		_ = s.localRoot.Remove(tmpName)
 		return BaselineEntry{}, 0, err
 	}
+	if info, statErr := s.localRoot.Lstat(name); statErr == nil && info.Mode().IsRegular() {
+		if err := s.captureLocalVersion(relPath, ActionDownload); err != nil {
+			_ = s.localRoot.Remove(tmpName)
+			return BaselineEntry{}, 0, err
+		}
+		if err := s.verifyLocalVersion(relPath, false, expectEmpty); err != nil {
+			_ = s.localRoot.Remove(tmpName)
+			return BaselineEntry{}, 0, err
+		}
+	}
 	if err := s.localRoot.Rename(tmpName, name); err != nil {
 		_ = s.localRoot.Remove(tmpName)
 		return BaselineEntry{}, 0, wrapPermissionHint("atomic rename download", relPath, err)
@@ -2099,6 +2145,11 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	s.suppress(absPath)
 	s.suppress(filepath.Dir(absPath))
 
+	if a.EntryType == EntryFile {
+		if err := s.captureLocalVersion(a.RelPath, ActionDeleteLocal); err != nil {
+			return err
+		}
+	}
 	if err := s.localRoot.Remove(filepath.FromSlash(a.RelPath)); err != nil && !os.IsNotExist(err) {
 		return wrapPermissionHint("delete local", a.RelPath, err)
 	}
@@ -2148,6 +2199,9 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 	s.suppress(localAbsPath(s.task.LocalPath, trashRel))
 
 	if !state.moved {
+		if err := s.captureLocalVersion(a.RelPath, ActionTrashLocal); err != nil {
+			return err
+		}
 		if err := moveFileSafe(s.localRoot, filepath.FromSlash(a.RelPath), trashName); err != nil {
 			if _, sourceErr := s.localRoot.Lstat(filepath.FromSlash(a.RelPath)); sourceErr == nil {
 				return fmt.Errorf("trash local %q -> %q: %w", a.RelPath, trashRel, err)
@@ -2184,6 +2238,11 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	}
 	if a.EntryType == EntryDir && s.hasFailedDescendant(a.RelPath) {
 		return &nonRetryableError{err: fmt.Errorf("skip rmdir remote %q: descendant action failed", a.RelPath)}
+	}
+	if a.EntryType == EntryFile {
+		if err := s.captureRemoteVersion(a.RelPath, ActionDeleteRemote); err != nil {
+			return err
+		}
 	}
 	var deleteErr error
 	s.remoteSnapMu.RLock()
@@ -2280,7 +2339,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	// Step 2: Upload local conflict copy (when local side is a regular file) and commit its baseline.
 	if a.LocalSideEntryType != EntryDir && !state.copyUploaded {
 		if !state.upload.applied {
-			copyBase, size, err := s.uploadFile(a.TargetPath, a.TargetPath)
+			copyBase, size, err := s.uploadFile(a.TargetPath, a.TargetPath, ActionUpload)
 			if err != nil {
 				return err
 			}

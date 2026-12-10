@@ -139,6 +139,9 @@ export interface AppSettings {
   bandwidth_schedule?: BandwidthSchedule;
   log_retention_days: number;
   trash_retention_days: number;
+  version_history_enabled: boolean;
+  version_retention_days: number;
+  version_max_per_path: number;
   full_rescan_interval_days: number;
   sync_folders_per_remote: number;
   enable_beta_bidi_sync: boolean;
@@ -755,6 +758,59 @@ export interface CleanupResult {
   logs_deleted: number;
   runs_deleted: number;
   trash_dirs_deleted: number;
+  versions_deleted?: number;
+}
+
+export type FileVersionSide = 'local' | 'remote';
+export type VersionRestoreSide = 'local' | 'remote' | 'both';
+
+export interface FileVersionItem {
+  id: string;
+  task_id: string;
+  rel_path: string;
+  side: FileVersionSide;
+  captured_at: number;
+  size: number;
+  hash_algo: string;
+  hash: string;
+  source_action: string;
+  run_id: string;
+  content_type: string;
+  status: string;
+  metadata_json: string;
+}
+
+export interface FileVersionPage {
+  items: FileVersionItem[];
+  total: number;
+  has_more: boolean;
+  offset: number;
+  limit: number;
+}
+
+export interface VersionTarget {
+  present: boolean;
+  entry_type?: string;
+  size?: number;
+  mtime_ns?: number;
+  hash_algo?: string;
+  hash?: string;
+  dev?: number;
+  ino?: number;
+  remote_id?: string;
+  etag?: string;
+}
+
+export interface VersionTargets {
+  local?: VersionTarget;
+  remote?: VersionTarget;
+}
+
+export interface RestoreVersionPayload {
+  side: VersionRestoreSide;
+  confirm_overwrite: boolean;
+  expected_local?: VersionTarget;
+  expected_remote?: VersionTarget;
 }
 
 export interface LogSearchResult {
@@ -1220,6 +1276,37 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<LogSearchResult>(`api/v1/logs/search${suffix}`);
   },
+  listFileVersions: (params?: {
+    remote_id?: string;
+    task_id?: string;
+    rel_path?: string;
+    side?: FileVersionSide | 'all';
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
+    if (params?.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
+    if (params?.rel_path) qs.set('rel_path', params.rel_path);
+    if (params?.side && params.side !== 'all') qs.set('side', params.side);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.limit && params.limit > 0) qs.set('limit', String(params.limit));
+    if (params?.offset && params.offset > 0) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<FileVersionPage>(`api/v1/versions${suffix}`);
+  },
+  getVersionTargets: (taskId: string, relPath: string, side: VersionRestoreSide) => {
+    const qs = new URLSearchParams({ rel_path: relPath, side });
+    return request<VersionTargets>(
+      `api/v1/tasks/${encodeURIComponent(taskId)}/versions/target?${qs.toString()}`,
+    );
+  },
+  restoreFileVersion: (id: string, payload: RestoreVersionPayload) =>
+    request<Record<string, unknown>>(`api/v1/versions/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getActiveTransfers: () => request<TransferSnapshot>('api/v1/transfers/active'),
   getSystemStats: () => request<SystemStats>('api/v1/system/stats'),
   triggerCleanup: () =>

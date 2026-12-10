@@ -83,6 +83,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   bandwidth_schedule: DEFAULT_SCHEDULE,
   log_retention_days: 30,
   trash_retention_days: 14,
+  version_history_enabled: true,
+  version_retention_days: 30,
+  version_max_per_path: 15,
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
   enable_beta_bidi_sync: true,
@@ -116,6 +119,9 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
       : { ...DEFAULT_SCHEDULE },
     log_retention_days: raw.log_retention_days ?? 30,
     trash_retention_days: raw.trash_retention_days ?? 14,
+    version_history_enabled: raw.version_history_enabled ?? true,
+    version_retention_days: raw.version_retention_days ?? 30,
+    version_max_per_path: raw.version_max_per_path ?? 15,
     full_rescan_interval_days:
       raw.full_rescan_interval_days && raw.full_rescan_interval_days >= 1
         ? raw.full_rescan_interval_days
@@ -685,6 +691,71 @@ export default function GlobalSettingsModal({
               </Card>
 
               <Row gutter={[16, 12]}>
+                <Col xs={24}>
+                  <div className="cs-field">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                      <div>
+                        <label className="cs-field-label" style={{ marginBottom: 2 }}>
+                          文件版本历史
+                        </label>
+                        <Text size="small" type="tertiary">
+                          覆盖、删除或恢复前先归档旧文件到应用数据目录，可随时回滚；默认开启。
+                        </Text>
+                      </div>
+                      <Switch
+                        checked={form.version_history_enabled}
+                        onChange={(checked) =>
+                          setForm((prev) => ({ ...prev, version_history_enabled: checked }))
+                        }
+                      />
+                    </div>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">版本历史保留天数</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={1}
+                      max={3650}
+                      disabled={!form.version_history_enabled}
+                      value={form.version_retention_days}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          version_retention_days: Math.max(1, Math.min(3650, Number(val) || 30)),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      超期版本会在维护清理时删除存档文件与数据库记录。
+                    </Text>
+                  </div>
+                </Col>
+
+                <Col xs={24} sm={12}>
+                  <div className="cs-field">
+                    <label className="cs-field-label">每个文件最多保留版本数</label>
+                    <InputNumber
+                      style={{ width: '100%' }}
+                      min={1}
+                      max={100}
+                      disabled={!form.version_history_enabled}
+                      value={form.version_max_per_path}
+                      onChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          version_max_per_path: Math.max(1, Math.min(100, Number(val) || 15)),
+                        }))
+                      }
+                    />
+                    <Text size="small" type="tertiary">
+                      本地侧与云端侧分别计算，单文件最多 1–100 份。
+                    </Text>
+                  </div>
+                </Col>
+
                 <Col xs={24} sm={12}>
                   <div className="cs-field">
                     <label className="cs-field-label">传输日志保留天数</label>

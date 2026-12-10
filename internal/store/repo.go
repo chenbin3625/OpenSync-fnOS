@@ -320,6 +320,16 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 	} else if settings.FullRescanIntervalDays > 365 {
 		settings.FullRescanIntervalDays = 365
 	}
+	if settings.VersionRetentionDays < 1 {
+		settings.VersionRetentionDays = 30
+	} else if settings.VersionRetentionDays > 3650 {
+		settings.VersionRetentionDays = 3650
+	}
+	if settings.VersionMaxPerPath < 1 {
+		settings.VersionMaxPerPath = 15
+	} else if settings.VersionMaxPerPath > 100 {
+		settings.VersionMaxPerPath = 100
+	}
 	settings.SyncFoldersPerRemote = min(max(1, settings.SyncFoldersPerRemote), config.MaxSyncFoldersPerRemote)
 	return settings, nil
 }

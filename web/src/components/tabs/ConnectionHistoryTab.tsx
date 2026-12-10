@@ -32,10 +32,13 @@ import {
 import {
   api,
   type ConflictItem,
+  type FileVersionItem,
+  type FileVersionSide,
   type RemoteItem,
   type SyncRunItem,
   type SyncTaskItem,
   type TransferLogItem,
+  type VersionRestoreSide,
 } from '../../lib/api';
 import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
 import { copyText } from '../../lib/clipboard';
@@ -66,7 +69,7 @@ import TrimAclHint from '../TrimAclHint';
 
 const { Text } = Typography;
 
-export type HistorySubView = 'logs' | 'conflicts' | 'runs';
+export type HistorySubView = 'logs' | 'conflicts' | 'runs' | 'versions';
 
 export interface ConnectionHistoryTabProps {
   remote: RemoteItem;
@@ -124,6 +127,7 @@ export default function ConnectionHistoryTab({
   const logsRequestSeq = useRef(0);
   const conflictsRequestSeq = useRef(0);
   const runsRequestSeq = useRef(0);
+  const versionsRequestSeq = useRef(0);
 
   // Conflicts state
   const [onlyOpenConflicts, setOnlyOpenConflicts] = useState<boolean>(false);
@@ -136,6 +140,18 @@ export default function ConnectionHistoryTab({
   const [runs, setRuns] = useState<SyncRunItem[]>([]);
   const [runsLoading, setRunsLoading] = useState<boolean>(true);
 
+  // Version history state
+  const [versionTaskFilter, setVersionTaskFilter] = useState<string>('all');
+  const [versionSideFilter, setVersionSideFilter] = useState<FileVersionSide | 'all'>('all');
+  const [versionQuery, setVersionQuery] = useState<string>('');
+  const [debouncedVersionQuery, setDebouncedVersionQuery] = useState<string>('');
+  const [versions, setVersions] = useState<FileVersionItem[]>([]);
+  const [versionTotal, setVersionTotal] = useState<number>(0);
+  const [versionHasMore, setVersionHasMore] = useState<boolean>(false);
+  const [versionsLoading, setVersionsLoading] = useState<boolean>(false);
+  const [versionsLoadingMore, setVersionsLoadingMore] = useState<boolean>(false);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+
   // Reset filters when switching remote
   useEffect(() => {
     setLogTaskFilter('all');
@@ -145,6 +161,10 @@ export default function ConnectionHistoryTab({
     setDebouncedQuery('');
     setMobileFiltersOpen(false);
     setRunTaskFilter('all');
+    setVersionTaskFilter('all');
+    setVersionSideFilter('all');
+    setVersionQuery('');
+    setDebouncedVersionQuery('');
   }, [remote.id]);
 
   // Debounce search query
@@ -154,6 +174,13 @@ export default function ConnectionHistoryTab({
     }, 300);
     return () => window.clearTimeout(timer);
   }, [logQuery]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedVersionQuery(versionQuery.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [versionQuery]);
 
   const taskPathMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -273,6 +300,104 @@ export default function ConnectionHistoryTab({
     }
   }, [remote.id, runTaskFilter]);
 
+  const fetchVersionsFirstPage = useCallback(async () => {
+    const requestSeq = ++versionsRequestSeq.current;
+    setVersionsLoading(true);
+    try {
+      const res = await api.listFileVersions({
+        remote_id: remote.id,
+        task_id: versionTaskFilter,
+        side: versionSideFilter,
+        q: debouncedVersionQuery || undefined,
+        limit: 50,
+        offset: 0,
+      });
+      if (requestSeq !== versionsRequestSeq.current) return;
+      setVersions(res.items ?? []);
+      setVersionTotal(res.total ?? 0);
+      setVersionHasMore(Boolean(res.has_more));
+    } catch (err) {
+      if (requestSeq === versionsRequestSeq.current) {
+        notify.error(err instanceof Error ? err.message : '加载文件版本历史失败');
+      }
+    } finally {
+      if (requestSeq === versionsRequestSeq.current) setVersionsLoading(false);
+    }
+  }, [remote.id, versionTaskFilter, versionSideFilter, debouncedVersionQuery]);
+
+  const fetchMoreVersions = async () => {
+    if (!versionHasMore || versionsLoadingMore) return;
+    const requestSeq = versionsRequestSeq.current;
+    setVersionsLoadingMore(true);
+    try {
+      const res = await api.listFileVersions({
+        remote_id: remote.id,
+        task_id: versionTaskFilter,
+        side: versionSideFilter,
+        q: debouncedVersionQuery || undefined,
+        limit: 50,
+        offset: versions.length,
+      });
+      if (requestSeq !== versionsRequestSeq.current) return;
+      setVersions((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        return [...prev, ...(res.items ?? []).filter((item) => !seen.has(item.id))];
+      });
+      setVersionTotal(res.total ?? versionTotal);
+      setVersionHasMore(Boolean(res.has_more));
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '加载更多版本失败');
+    } finally {
+      if (requestSeq === versionsRequestSeq.current) setVersionsLoadingMore(false);
+    }
+  };
+
+  const handleRestoreVersion = async (version: FileVersionItem, side: VersionRestoreSide) => {
+    if (restoringVersionId) return;
+    const sideLabel = side === 'both' ? '本地与云端' : side === 'local' ? '本地' : '云端';
+    try {
+      const targets = await api.getVersionTargets(version.task_id, version.rel_path, side);
+      Modal.confirm({
+        title: `恢复到${sideLabel}？`,
+        content: (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <Text>
+              将把版本「{formatTimestamp(version.captured_at)}」恢复到 {sideLabel}：
+            </Text>
+            <Text className="cs-mono" style={{ wordBreak: 'break-all' }}>
+              {version.rel_path}
+            </Text>
+            <Text size="small" type="tertiary">
+              若目标已存在，将先归档当前内容再覆盖；若目标在确认后发生变化，恢复会中止并要求刷新。
+            </Text>
+          </div>
+        ),
+        okText: '确认恢复',
+        cancelText: '取消',
+        onOk: async () => {
+          setRestoringVersionId(version.id);
+          try {
+            await api.restoreFileVersion(version.id, {
+              side,
+              confirm_overwrite: true,
+              expected_local: targets.local?.present ? targets.local : undefined,
+              expected_remote: targets.remote?.present ? targets.remote : undefined,
+            });
+            notify.success(`已恢复到${sideLabel}`);
+            await fetchVersionsFirstPage();
+            if (subView === 'runs') await fetchRuns();
+          } catch (err) {
+            notify.error(err instanceof Error ? err.message : '恢复版本失败');
+          } finally {
+            setRestoringVersionId(null);
+          }
+        },
+      });
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '读取恢复目标失败');
+    }
+  };
+
   useEffect(() => {
     void fetchLogsFirstPage();
   }, [fetchLogsFirstPage]);
@@ -286,6 +411,12 @@ export default function ConnectionHistoryTab({
       void fetchRuns();
     }
   }, [subView, fetchRuns]);
+
+  useEffect(() => {
+    if (subView === 'versions') {
+      void fetchVersionsFirstPage();
+    }
+  }, [subView, fetchVersionsFirstPage]);
 
   const visibleLogs = useMemo(() => {
     return logs;
@@ -822,6 +953,7 @@ export default function ConnectionHistoryTab({
           </Space>
         </Radio>
         <Radio value="runs">{isCompact ? '批次' : '执行批次'}</Radio>
+        <Radio value="versions">{isCompact ? '版本' : '版本历史'}</Radio>
       </RadioGroup>
 
       <Button
@@ -835,12 +967,15 @@ export default function ConnectionHistoryTab({
             ? logsLoading
             : subView === 'conflicts'
               ? conflictsLoading
-              : runsLoading
+              : subView === 'runs'
+                ? runsLoading
+                : versionsLoading
         }
         onClick={() => {
           if (subView === 'logs') void fetchLogsFirstPage();
           else if (subView === 'conflicts') void fetchConflicts();
-          else void fetchRuns();
+          else if (subView === 'runs') void fetchRuns();
+          else void fetchVersionsFirstPage();
         }}
       >
         {isCompact ? null : '刷新'}
@@ -1344,6 +1479,132 @@ export default function ConnectionHistoryTab({
                   />
                 }
               />
+            )}
+          </>
+        )}
+
+        {/* Sub-view 4: File versions */}
+        {subView === 'versions' && (
+          <>
+            <div className="cs-filter-toolbar">
+              <div className="cs-filter-controls">
+                <Select
+                  size="small"
+                  className="cs-filter-select"
+                  value={versionTaskFilter}
+                  onChange={(v) => setVersionTaskFilter(String(v ?? 'all'))}
+                  optionList={taskOptions}
+                />
+                <Select
+                  size="small"
+                  className="cs-filter-select-sm"
+                  value={versionSideFilter}
+                  onChange={(v) => setVersionSideFilter(String(v ?? 'all') as FileVersionSide | 'all')}
+                  optionList={[
+                    { value: 'all', label: '双端版本' },
+                    { value: 'local', label: '本地版本' },
+                    { value: 'remote', label: '云端版本' },
+                  ]}
+                />
+                <Input
+                  size="small"
+                  className="cs-filter-search"
+                  prefix={<IconSearch />}
+                  placeholder="搜索文件路径..."
+                  value={versionQuery}
+                  onChange={setVersionQuery}
+                  showClear
+                />
+              </div>
+              <Text size="small" type="tertiary" className="cs-mono">
+                已加载 {versions.length} / {versionTotal}
+              </Text>
+            </div>
+
+            {versionsLoading && versions.length === 0 ? (
+              <ListSkeleton rows={4} />
+            ) : versions.length === 0 ? (
+              <EmptyState
+                variant="noContent"
+                title="暂无文件版本"
+                description="同步覆盖、删除或恢复文件前，旧内容会自动归档并显示在这里"
+              />
+            ) : (
+              <Spin spinning={versionsLoading}>
+                <List
+                  size="small"
+                  split
+                  dataSource={versions}
+                  renderItem={(record) => (
+                    <List.Item
+                      key={record.id}
+                      className="cs-mobile-card-item"
+                      main={
+                        <div className="cs-mobile-card-body">
+                          <div className="cs-mobile-card-row">
+                            <Space spacing={6} wrap>
+                              <Tag size="small" color={record.side === 'local' ? 'blue' : 'green'} type="light">
+                                {record.side === 'local' ? '本地版本' : '云端版本'}
+                              </Tag>
+                              <Tag size="small" color="grey" type="light">
+                                {ACTION_TYPE_TEXT[record.source_action] ?? (record.source_action || '归档')}
+                              </Tag>
+                            </Space>
+                            <Text size="small" type="tertiary" className="cs-mono">
+                              {formatTimestamp(record.captured_at)}
+                            </Text>
+                          </div>
+                          <div className="cs-mobile-card-path" style={{ fontWeight: 500 }}>
+                            {record.rel_path}
+                          </div>
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            {formatBytes(record.size)} · {record.hash_algo?.toUpperCase() || 'HASH'}{' '}
+                            {record.hash ? record.hash.slice(0, 16) : '—'}
+                          </Text>
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            源目录：{taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+                          </Text>
+                          <div className="cs-mobile-card-actions">
+                            <Dropdown
+                              trigger="click"
+                              position="bottomRight"
+                              render={
+                                <Dropdown.Menu>
+                                  <Dropdown.Item onClick={() => void handleRestoreVersion(record, 'local')}>
+                                    恢复到本地
+                                  </Dropdown.Item>
+                                  <Dropdown.Item onClick={() => void handleRestoreVersion(record, 'remote')}>
+                                    恢复到云端
+                                  </Dropdown.Item>
+                                  <Dropdown.Item onClick={() => void handleRestoreVersion(record, 'both')}>
+                                    恢复到双端
+                                  </Dropdown.Item>
+                                </Dropdown.Menu>
+                              }
+                            >
+                              <Button
+                                size="small"
+                                theme="light"
+                                type="primary"
+                                loading={restoringVersionId === record.id}
+                              >
+                                恢复版本
+                              </Button>
+                            </Dropdown>
+                          </div>
+                        </div>
+                      }
+                    />
+                  )}
+                />
+              </Spin>
+            )}
+            {versionHasMore && (
+              <div style={{ display: 'flex', justifyContent: 'center', padding: 12 }}>
+                <Button size="small" loading={versionsLoadingMore} onClick={() => void fetchMoreVersions()}>
+                  加载更多
+                </Button>
+              </div>
             )}
           </>
         )}

@@ -43,6 +43,7 @@ type schedulerOptions struct {
 	fullRescanInterval time.Duration
 	validateLocalPath  func(string) (string, error)
 	uploadResumeDir    string
+	versionManager     VersionManager
 }
 
 // WithFullRescanInterval overrides the periodic full local+remote reconciliation
@@ -89,6 +90,11 @@ func WithLocalPathValidator(validate func(string) (string, error)) SchedulerOpti
 // state files are persisted across restarts (for non-crypt tasks).
 func WithUploadResumeDir(dir string) SchedulerOption {
 	return func(o *schedulerOptions) { o.uploadResumeDir = strings.TrimSpace(dir) }
+}
+
+// WithVersionManager wires app-managed file version capture into sync execution.
+func WithVersionManager(manager VersionManager) SchedulerOption {
+	return func(o *schedulerOptions) { o.versionManager = manager }
 }
 
 type taskRuntime struct {
@@ -252,7 +258,10 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 		ctx:                  ctx,
 		cancel:               cancel,
 	}
-	s.executor = NewExecutor(store, events, nil, progress, gUp, gDown, ExecutorConfig{UploadResumeDir: cfg.uploadResumeDir})
+	s.executor = NewExecutor(store, events, nil, progress, gUp, gDown, ExecutorConfig{
+		UploadResumeDir: cfg.uploadResumeDir,
+		VersionManager:  cfg.versionManager,
+	})
 	return s
 }
 
@@ -291,7 +300,10 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.watcher = watcher
-	s.executor = NewExecutor(s.store, s.events, watcher, s.progress, s.globalUpLimiter, s.globalDownLimiter, ExecutorConfig{UploadResumeDir: s.opts.uploadResumeDir})
+	s.executor = NewExecutor(s.store, s.events, watcher, s.progress, s.globalUpLimiter, s.globalDownLimiter, ExecutorConfig{
+		UploadResumeDir: s.opts.uploadResumeDir,
+		VersionManager:  s.opts.versionManager,
+	})
 	s.mu.Unlock()
 
 	if err := s.ReloadTasks(s.ctx); err != nil {

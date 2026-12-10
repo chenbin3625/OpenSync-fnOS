@@ -296,6 +296,31 @@ UPDATE sync_tasks SET scan_interval_sec = 0 WHERE scan_interval_sec = 1800;
 UPDATE sync_tasks SET delta_interval_sec = 0 WHERE delta_interval_sec = 120;
 `,
 	},
+	{
+		version: 11,
+		name:    "app_managed_file_version_history",
+		sql: `
+CREATE TABLE IF NOT EXISTS file_versions (
+    id             TEXT PRIMARY KEY,
+    task_id        TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    side           TEXT NOT NULL,
+    captured_at    INTEGER NOT NULL,
+    size           INTEGER NOT NULL DEFAULT 0,
+    hash_algo      TEXT NOT NULL DEFAULT 'sha256',
+    hash           TEXT NOT NULL DEFAULT '',
+    storage_key    TEXT NOT NULL,
+    source_action  TEXT NOT NULL DEFAULT '',
+    run_id         TEXT NOT NULL DEFAULT '',
+    content_type   TEXT NOT NULL DEFAULT 'file',
+    status         TEXT NOT NULL DEFAULT 'ready',
+    metadata_json  TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_file_versions_task_path ON file_versions(task_id, rel_path, side, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_file_versions_task_time ON file_versions(task_id, captured_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_file_versions_time ON file_versions(captured_at DESC, id DESC);
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

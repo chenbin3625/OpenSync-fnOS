@@ -503,7 +503,7 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request) {
-	logsDeleted, runsDeleted, trashDeleted, err := s.RunMaintenanceCleanup(r.Context())
+	logsDeleted, runsDeleted, trashDeleted, versionsDeleted, err := s.RunMaintenanceCleanup(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "MAINTENANCE_CLEANUP_FAILED", err.Error())
 		return
@@ -512,15 +512,16 @@ func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request
 		"logs_deleted":       logsDeleted,
 		"runs_deleted":       runsDeleted,
 		"trash_dirs_deleted": trashDeleted,
+		"versions_deleted":   versionsDeleted,
 	})
 }
 
 // RunMaintenanceCleanup executes SQLite log/run retention pruning and local .opensync_trash
 // cleanup across all configured sync task roots.
-func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, runsDeleted int64, trashDeleted int, err error) {
+func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, runsDeleted int64, trashDeleted, versionsDeleted int, err error) {
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("load settings for cleanup: %w", err)
+		return 0, 0, 0, 0, fmt.Errorf("load settings for cleanup: %w", err)
 	}
 	if settings.LogRetentionDays < 1 {
 		settings.LogRetentionDays = 30
@@ -531,12 +532,21 @@ func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, 
 
 	logsDeleted, runsDeleted, err = s.store.CleanupOldRecords(ctx, settings.LogRetentionDays)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
+	}
+
+	if keys, pruneErr := s.store.PruneFileVersions(ctx, settings.VersionRetentionDays, settings.VersionMaxPerPath, time.Now()); pruneErr != nil {
+		return logsDeleted, runsDeleted, 0, 0, fmt.Errorf("prune file versions: %w", pruneErr)
+	} else {
+		versionsDeleted = len(keys)
+		if s.versions != nil {
+			s.versions.SecureDeleteKeys(keys)
+		}
 	}
 
 	tasks, err := s.store.ListTasks(ctx)
 	if err != nil {
-		return logsDeleted, runsDeleted, 0, fmt.Errorf("list tasks for trash cleanup: %w", err)
+		return logsDeleted, runsDeleted, 0, versionsDeleted, fmt.Errorf("list tasks for trash cleanup: %w", err)
 	}
 	roots := make([]string, 0, len(tasks))
 	for _, t := range tasks {
@@ -552,9 +562,9 @@ func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, 
 
 	trashDeleted, err = fnos.CleanupTrashDirs(roots, settings.TrashRetentionDays)
 	if err != nil {
-		return logsDeleted, runsDeleted, trashDeleted, err
+		return logsDeleted, runsDeleted, trashDeleted, versionsDeleted, err
 	}
-	return logsDeleted, runsDeleted, trashDeleted, nil
+	return logsDeleted, runsDeleted, trashDeleted, versionsDeleted, nil
 }
 
 // StartMaintenanceLoop launches a background goroutine that invokes RunMaintenanceCleanup
@@ -572,17 +582,18 @@ func (s *Server) StartMaintenanceLoop(ctx context.Context) {
 				return
 			case <-ticker.C:
 				runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				logsDel, runsDel, trashDel, err := s.RunMaintenanceCleanup(runCtx)
+				logsDel, runsDel, trashDel, versionsDel, err := s.RunMaintenanceCleanup(runCtx)
 				cancel()
 				if err != nil {
 					slog.Warn("scheduled maintenance cleanup failed", "err", err)
 					continue
 				}
-				if logsDel > 0 || runsDel > 0 || trashDel > 0 {
+				if logsDel > 0 || runsDel > 0 || trashDel > 0 || versionsDel > 0 {
 					slog.Info("scheduled maintenance cleanup completed",
 						"logs_deleted", logsDel,
 						"runs_deleted", runsDel,
 						"trash_dirs_deleted", trashDel,
+						"versions_deleted", versionsDel,
 					)
 				}
 			}

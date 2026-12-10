@@ -77,6 +77,14 @@ func (s *Store) Close() error {
 	return firstErr
 }
 
+// DataDir returns the directory that holds state.db and app-managed files.
+func (s *Store) DataDir() string {
+	if s == nil || s.dbPath == "" {
+		return ""
+	}
+	return filepath.Dir(s.dbPath)
+}
+
 // DBStats summarizes database status for system diagnostics.
 type DBStats struct {
 	Path          string `json:"path"`

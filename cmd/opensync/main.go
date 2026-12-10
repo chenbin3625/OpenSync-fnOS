@@ -163,6 +163,7 @@ func main() {
 		apiServer.WSHub(),
 		engine.WithLocalPathValidator(fnosMgr.ValidatePath),
 		engine.WithUploadResumeDir(filepath.Join(dataDir, "upload_resume")),
+		engine.WithVersionManager(apiServer.VersionManager()),
 	)
 	apiServer.SetRuntime(factory, scheduler)
 

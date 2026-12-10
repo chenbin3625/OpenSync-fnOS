@@ -164,6 +164,9 @@ type ExecutorConfig struct {
 	// UploadResumeDir specifies a local directory for persisting cross-restart
 	// multipart upload session state files. Empty disables upload resume persistence.
 	UploadResumeDir string
+	// VersionManager archives old file bytes before overwrite/delete operations.
+	// A nil manager disables capture (tests/legacy callers only).
+	VersionManager VersionManager
 }
 
 // DiffOptions configures a single ComputeDiff run.
