@@ -201,6 +201,7 @@ type Object struct {
 	size        int64     // size of the object
 	modTime     time.Time // modification time of the object
 	id          string    // ID of the object
+	hash        string    // pCloud content hash from list/upload metadata
 	md5         string    // MD5 if known
 	sha1        string    // SHA1 if known
 	sha256      string    // SHA256 if known
@@ -341,7 +342,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		root:  root,
 		opt:   *opt,
 		ts:    ts,
-		srv:   rest.NewClient(oAuthClient).SetRoot("https://" + opt.Hostname),
+		srv:   rest.NewClient(oAuthClient).SetRoot("https://" + opt.Hostname).SetSigner(pcloudAuthSigner(ts)),
 		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
 	}
 	if canCleanup {
@@ -456,7 +457,28 @@ func (f *Fs) newSingleConnClient(ctx context.Context) (*rest.Client, error) {
 	ctx = oauthutil.Context(ctx, baseClient)
 	// create a new oauth client, reuse the token source
 	oAuthClient := oauth2.NewClient(ctx, f.ts)
-	return rest.NewClient(oAuthClient).SetRoot("https://" + f.opt.Hostname), nil
+	return rest.NewClient(oAuthClient).SetRoot("https://" + f.opt.Hostname).SetSigner(pcloudAuthSigner(f.ts)), nil
+}
+
+// pcloudAuthSigner mirrors the OAuth bearer token into pCloud's documented
+// auth query parameter. This keeps pre-existing auth tokens (issued by
+// userinfo?getauth=1) working, since pCloud expects those via ?auth=.
+func pcloudAuthSigner(ts *oauthutil.TokenSource) rest.SignerFn {
+	return func(req *http.Request) error {
+		if req == nil || req.URL == nil || ts == nil {
+			return nil
+		}
+		token, err := ts.Token()
+		if err != nil || token == nil || token.AccessToken == "" {
+			return err
+		}
+		query := req.URL.Query()
+		if query.Get("auth") == "" {
+			query.Set("auth", token.AccessToken)
+			req.URL.RawQuery = query.Encode()
+		}
+		return nil
+	}
 }
 
 // Return an Object from a path
@@ -1334,7 +1356,17 @@ func (o *Object) setMetaData(info *api.Item) (err error) {
 	o.size = info.Size
 	o.modTime = info.ModTime()
 	o.id = info.ID
+	if info.Hash != 0 {
+		o.hash = fmt.Sprintf("%d", info.Hash)
+	}
 	return nil
+}
+
+// ETag returns pCloud's content hash as a stable version tag for callers
+// that only need change detection and want to avoid per-file checksumfile
+// requests during directory listings.
+func (o *Object) ETag() string {
+	return o.hash
 }
 
 // setHashes sets the hashes from that passed in

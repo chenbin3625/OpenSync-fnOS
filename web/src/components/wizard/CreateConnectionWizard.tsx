@@ -1121,6 +1121,10 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       megaHardDelete: cfg.hard_delete === 'true',
       megaUseHTTPS: cfg.use_https === 'true',
       pcloudUsername: cfg.username || '',
+      pcloudAuthMode:
+        cfg.auth_mode === 'password' || (!cfg.auth_mode && Boolean(cfg.username))
+          ? 'password'
+          : 'token',
       pcloudHostname: cfg.hostname === 'eapi.pcloud.com' ? 'eapi.pcloud.com' : 'api.pcloud.com',
       pcloudRootFolderId: cfg.root_folder_id || 'd0',
       icloudAppleId: cfg.apple_id || '',

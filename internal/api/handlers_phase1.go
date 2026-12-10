@@ -510,6 +510,8 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldClientID, oldClientSecret := existing.Config["client_id"], existing.Config["client_secret"]
+		oldPCloudHostname := strings.ToLower(strings.TrimSpace(existing.Config["hostname"]))
+		oldPCloudToken, oldPCloudPassword := existing.Config["token"], existing.Config["password"]
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
 		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
 		var oldHuaweiConfig map[string]string
@@ -565,6 +567,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		newProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		newAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		newAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		newPCloudHostname := strings.ToLower(strings.TrimSpace(existing.Config["hostname"]))
 		clearCredential := func(key string) {
 			if _, ok := existing.Config[key]; ok {
 				delete(existing.Config, key)
@@ -762,6 +765,36 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				if (sessionID == "" || sessionID == "********") && (masterKey == "" || masterKey == "********") {
 					clearCredential("session_id")
 					clearCredential("master_key")
+				}
+			}
+		}
+		if existing.Driver == string(provider.DriverPCloud) && oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
+			// pCloud token mode carries a freshly supplied token that must be kept.
+			if newAuthMode != "token" {
+				for _, key := range []string{"token", "refresh_token"} {
+					clearCredential(key)
+				}
+			}
+		}
+		if existing.Driver == string(provider.DriverPCloud) {
+			if oldAuthMode != newAuthMode {
+				switch newAuthMode {
+				case "password":
+					// Force a fresh userinfo login for the new account/mode.
+					clearCredential("token")
+				case "token":
+					clearCredential("username")
+					clearCredential("password")
+				}
+			}
+			if oldPCloudHostname != "" && newPCloudHostname != "" && oldPCloudHostname != newPCloudHostname {
+				// Drop stale region-bound credentials unless the request supplied
+				// replacements for the new region.
+				if existing.Config["token"] == oldPCloudToken {
+					clearCredential("token")
+				}
+				if existing.Config["password"] == oldPCloudPassword {
+					clearCredential("password")
 				}
 			}
 		}

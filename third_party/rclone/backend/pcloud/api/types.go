@@ -46,6 +46,14 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("pcloud error: %s (%d)", e.ErrorString, e.Result)
 }
 
+// ResultCode returns the numeric pCloud API result code.
+func (e *Error) ResultCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.Result
+}
+
 // Update returns err directly if it was != nil, otherwise it returns
 // an Error or nil if no error was detected
 func (e *Error) Update(err error) error {

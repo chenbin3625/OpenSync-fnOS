@@ -95,6 +95,7 @@ rclone authorize "dropbox"
 
 ```json
 {
+  "auth_mode": "token 或 password",
   "token": "推荐，rclone OAuth token JSON",
   "hostname": "api.pcloud.com",
   "root_folder_id": "d0",
@@ -106,7 +107,11 @@ rclone authorize "dropbox"
 - 美国/全球区：`api.pcloud.com`
 - 欧洲区：`eapi.pcloud.com`
 - 根目录默认 `d0`；纯数字 ID 会自动补 `d` 前缀。
-- 最稳妥的方式是提供 OAuth token。若 token 留空，OpenSync 会按 pCloud 官方登录协议调用 `userinfo?getauth=1`，用账号密码换取 auth token，转换为 rclone token JSON 并持久化。
+- `auth_mode=token` 使用已有 OAuth token；`auth_mode=password` 使用账号密码。两种模式的表单互斥，切换区域会清除旧区域的 token 和密码。
+- 密码模式会按 pCloud 官方登录协议调用 `userinfo?getauth=1`，用账号密码换取 auth token，转换为 rclone token JSON 并持久化。
+- 第三方 pCloud 补丁会把 token 同步写入 pCloud 文档要求的 `?auth=` 查询参数，兼容 `getauth=1` 生成的 auth token 与 OAuth2 bearer token。
+- 目录列表直接使用 `/listfolder` 响应中的 `hash` 作为远端 ETag，普通与 crypt 驱动都不再逐文件调用 `/checksumfile`，避免列表 N+1 请求。
+- 登录和 API 返回的 pCloud 4xxx 结果按限流处理，5xx 视为临时不可用；`Retry-After` 会进入统一退避。
 - 用户名和密码同时也会作为 rclone cleanup 凭据；pCloud cleanup API 不支持 OAuth，因此需要账号密码。
 - 欧洲账号必须在执行 `rclone authorize pcloud` 前或配置中把 hostname 设为 `eapi.pcloud.com`，否则可能拿到错误区域的 token。
 
@@ -147,7 +152,7 @@ rclone authorize "dropbox"
 - `POST /api/v1/remotes` 会校验必填字段：
   - Dropbox：合法 token JSON。
   - MEGA：`user`、`pass`。
-  - pCloud：合法 token JSON 或账号密码、合法 hostname；用户名和密码必须同时提供。
+  - pCloud：合法 token JSON 或账号密码、合法 hostname；用户名和密码必须同时提供。`auth_mode=token` 必须有 token，`auth_mode=password` 必须有账号密码。
   - iCloud Drive：`apple_id`、`password`、`trust_token`，且 `service` 只能为 `drive`。
 - `PUT /api/v1/remotes/{id}` 在提交 `config` 时执行同样校验。
 - 创建时默认 QPS 取自 `provider.DefaultCapabilities(driver).DefaultQPS`，当前四者均为 0。
