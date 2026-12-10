@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/rclone/rclone/fs"
 )
 
 const (
@@ -17,7 +19,25 @@ const (
 	pCloudHostEU   = "eapi.pcloud.com"
 	iCloudRegionGL = "global"
 	iCloudRegionCN = "china"
+
+	dropboxDefaultChunkSize = 48 * fs.Mebi
+	dropboxMaxChunkSize     = 150 * fs.Mebi
 )
+
+func validateDropboxChunkSize(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var size fs.SizeSuffix
+	if err := size.Set(raw); err != nil {
+		return fmt.Errorf("dropbox: chunk_size %q is invalid: %w", raw, err)
+	}
+	if size <= 0 || size > dropboxMaxChunkSize {
+		return fmt.Errorf("dropbox: chunk_size must be greater than 0 and no larger than 150MiB (got %s)", raw)
+	}
+	return nil
+}
 
 // NormalizePCloudHostname maps user-facing region aliases to pCloud API hosts.
 func NormalizePCloudHostname(raw string) string {
@@ -83,6 +103,9 @@ func ValidateInternationalRcloneConfig(driver DriverType, cfg map[string]string)
 	case DriverDropbox:
 		if err := validateRcloneOAuthToken(cfg["token"]); err != nil {
 			return fmt.Errorf("dropbox: %w", err)
+		}
+		if err := validateDropboxChunkSize(cfg["chunk_size"]); err != nil {
+			return err
 		}
 		if parseBoolFlag(cfg["shared_files"]) && parseBoolFlag(cfg["shared_folders"]) {
 			return errors.New("dropbox shared_files and shared_folders cannot both be enabled")

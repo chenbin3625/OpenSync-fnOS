@@ -136,6 +136,28 @@ function extractTokenJSON(raw: string): string | null {
   }
 }
 
+function parseDropboxChunkSizeBytes(raw: string): number | null {
+  const trimmed = raw.trim();
+  const match = /^(\d+(?:\.\d+)?)([KMGTP]i?)?$/i.exec(trimmed);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const suffix = (match[2] ?? '').toLowerCase();
+  const multiplier =
+    suffix === ''
+      ? 1024
+      : suffix === 'k' || suffix === 'ki'
+        ? 1024
+        : suffix === 'm' || suffix === 'mi'
+          ? 1024 ** 2
+          : suffix === 'g' || suffix === 'gi'
+            ? 1024 ** 3
+            : suffix === 't' || suffix === 'ti'
+              ? 1024 ** 4
+              : 1024 ** 5;
+  return value * multiplier;
+}
+
 function normalizePCloudRoot(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return 'd0';
@@ -155,8 +177,12 @@ export function buildInternationalRcloneConfig(
       return { error: 'shared_files 与 shared_folders 不能同时启用' };
     }
     const chunkSize = state.dropboxChunkSize.trim() || '48Mi';
-    if (!/^\d+(?:\.\d+)?(?:[KMGTP]i?)?$/i.test(chunkSize)) {
+    const chunkSizeBytes = parseDropboxChunkSizeBytes(chunkSize);
+    if (chunkSizeBytes === null) {
       return { error: '分片大小格式无效，例如 48Mi' };
+    }
+    if (chunkSizeBytes > 150 * 1024 ** 2) {
+      return { error: 'Dropbox 分片大小不能超过 150MiB' };
     }
     const config: Record<string, string> = {
       chunk_size: chunkSize,
@@ -166,6 +192,8 @@ export function buildInternationalRcloneConfig(
     if (state.dropboxToken.trim()) config.token = token;
     if (state.dropboxClientId.trim()) config.client_id = state.dropboxClientId.trim();
     if (state.dropboxClientSecret.trim()) config.client_secret = state.dropboxClientSecret.trim();
+    if (!state.dropboxClientId.trim() && existingConfig.client_id) config.client_id = '';
+    if (!state.dropboxClientId.trim() && existingConfig.client_secret) config.client_secret = '';
     return { config };
   }
 
