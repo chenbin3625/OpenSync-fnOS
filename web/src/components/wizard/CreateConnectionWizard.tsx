@@ -282,6 +282,12 @@ function extractTokenJsonString(raw: string): string | null {
   }
 }
 
+function gdriveAuthTab(config?: Record<string, string>): 'byoc' | 'token' {
+  if (config?.auth_mode === 'byoc_desktop') return 'byoc';
+  if (config?.auth_mode === 'rclone_token') return 'token';
+  return config && isMaskedPlaceholder(config.client_id) ? 'token' : 'byoc';
+}
+
 function formatCountdown(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
   const m = Math.floor(safe / 60);
@@ -626,6 +632,7 @@ export interface DriverAuthState extends Cloud139AuthState {
   gdRedirectUri: string;
   gdRcloneToken: string;
   gdHasToken: boolean;
+  gdTeamDriveId: string;
   // SFTP
   sftpHost: string;
   sftpPort: string;
@@ -808,6 +815,7 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     gdRedirectUri: GDRIVE_REDIRECT_URI,
     gdRcloneToken: '',
     gdHasToken: false,
+    gdTeamDriveId: '',
 
     sftpHost: '',
     sftpPort: '22',
@@ -863,7 +871,6 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     cfg.auth_flow === 'device_code' || cfg.auth_flow === 'rclone_token'
       ? cfg.auth_flow
       : 'auth_code';
-  const gdMode = cfg.auth_mode === 'rclone_token' ? 'token' : 'byoc';
 
   return {
     ...base,
@@ -1001,7 +1008,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     odTokenJson: '',
     odHasToken: Boolean(cfg.token),
 
-    gdTab: gdMode,
+    gdTab: gdriveAuthTab(cfg),
     gdClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
     gdClientSecret: '',
     gdHasClientSecret: Boolean(cfg.client_secret),
@@ -1010,6 +1017,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     gdRedirectUri: cfg.redirect_uri || GDRIVE_REDIRECT_URI,
     gdRcloneToken: '',
     gdHasToken: Boolean(cfg.token),
+    gdTeamDriveId: cfg.team_drive || '',
 
     sftpHost: cfg.host || '',
     sftpPort: cfg.port || '22',
@@ -1390,42 +1398,33 @@ export function validateAndBuildDriverConfig(params: {
       return { error: '请先完成 OneDrive 授权换取 Token，或手动粘贴 Token JSON' };
     }
   } else if (driver === 'gdrive') {
-    if (state.gdTab === 'byoc') {
-      if (!isEdit && (!state.gdClientId.trim() || !state.gdClientSecret.trim())) {
+    const byoc = state.gdTab === 'byoc';
+    const sameTab = isEdit && state.gdTab === gdriveAuthTab(existingConfig);
+    const clientId = state.gdClientId.trim();
+    const clientSecret = state.gdClientSecret.trim();
+    const existingClientId = isMaskedPlaceholder(existingConfig?.client_id) ? '' : existingConfig?.client_id.trim();
+    const clientIdChanged = clientId !== existingClientId;
+    const rawToken = (byoc ? state.gdExchangedToken : state.gdRcloneToken).trim();
+    if (rawToken) {
+      const tokenJson = extractTokenJsonString(rawToken);
+      const token = tokenJson ? JSON.parse(tokenJson) : {};
+      if (!tokenJson || ![token.access_token, token.refresh_token].some((value) => typeof value === 'string' && value.trim())) {
+        return { error: 'Google Drive Token JSON 格式不合法' };
+      }
+      if (byoc && (!clientId || (!clientSecret && !(sameTab && !clientIdChanged && state.gdHasClientSecret)))) {
         return { error: '请填写 Google Cloud Desktop App 的 Client ID 和 Client Secret' };
       }
-      if (state.gdClientId.trim()) config.client_id = state.gdClientId.trim();
-      if (state.gdClientSecret.trim()) config.client_secret = state.gdClientSecret.trim();
-      if (!isEdit || state.gdExchangedToken.trim() || state.gdCallbackInput.trim()) {
-        config.auth_mode = 'byoc_desktop';
-        config.redirect_uri = state.gdRedirectUri.trim() || GDRIVE_REDIRECT_URI;
-      }
-      if (state.gdExchangedToken.trim()) {
-        const normalized = extractTokenJsonString(state.gdExchangedToken);
-        if (!normalized) {
-          return { error: 'Google Drive Token JSON 格式不合法' };
-        }
-        config.token = normalized;
-      } else if (state.gdCallbackInput.trim()) {
-        config.callback_url = state.gdCallbackInput.trim();
-        const parsedCode = extractOAuthCode(state.gdCallbackInput);
-        if (parsedCode) {
-          config.auth_code = parsedCode;
-        }
-      }
-    } else {
-      if (state.gdClientId.trim()) config.client_id = state.gdClientId.trim();
-      if (state.gdClientSecret.trim()) config.client_secret = state.gdClientSecret.trim();
-      if (state.gdRcloneToken.trim()) {
-        const normalized = extractTokenJsonString(state.gdRcloneToken);
-        if (!normalized) {
-          return { error: '粘贴的 rclone Token 不是合法 JSON，请完整复制花括号内容' };
-        }
-        config.auth_mode = 'rclone_token';
-        config.token = normalized;
-      } else if (!isEdit) {
-        return { error: '请粘贴 rclone authorize "drive" 输出的 Token JSON' };
-      }
+      if (!sameTab) config.auth_mode = byoc ? 'byoc_desktop' : 'rclone_token';
+      config.token = tokenJson;
+      if (clientId || (sameTab && clientIdChanged)) config.client_id = clientId;
+      if (clientSecret) config.client_secret = clientSecret;
+      if (byoc && !sameTab) config.redirect_uri = state.gdRedirectUri.trim() || GDRIVE_REDIRECT_URI;
+    } else if (!sameTab || !state.gdHasToken || clientIdChanged || clientSecret || (byoc && state.gdCallbackInput.trim())) {
+      return { error: byoc ? '请先完成 Google Drive 授权并点击「换取 Token」' : '请粘贴 rclone authorize "drive" 输出的 Token JSON' };
+    }
+    const teamDriveId = state.gdTeamDriveId.trim();
+    if (teamDriveId !== (existingConfig?.team_drive ?? '').trim()) {
+      config.team_drive = teamDriveId;
     }
   } else if (driver === 'sftp') {
     const host = state.sftpHost.trim();
@@ -1567,6 +1566,7 @@ export function DriverAuthPanel({
   const [gdSession, setGdSession] = useState<GDriveAuthStartResult | null>(null);
   const [gdExchanging, setGdExchanging] = useState(false);
   const [gdTokenExpiry, setGdTokenExpiry] = useState('');
+  const gdRequestGenerationRef = useRef(0);
 
   // Huawei Drive OAuth transient state
   const [hwAuthStarting, setHwAuthStarting] = useState(false);
@@ -1612,6 +1612,9 @@ export function DriverAuthPanel({
   }, []);
 
   const resetGDriveTransient = useCallback(() => {
+    gdRequestGenerationRef.current += 1;
+    setGdAuthStarting(false);
+    setGdExchanging(false);
     setGdSession(null);
     setGdTokenExpiry('');
   }, []);
@@ -1702,7 +1705,7 @@ export function DriverAuthPanel({
         } else if (data.type === 'opensync:onedrive-error' && typeof data.error === 'string') {
           notify.error(`OneDrive 授权失败：${data.error}`);
         }
-      } else if (driver === 'gdrive') {
+      } else if (driver === 'gdrive' && state.gdTab === 'byoc') {
         if (data.type === 'opensync:gdrive-token' && typeof data.token_json === 'string') {
           onChangeRef.current({ gdExchangedToken: data.token_json });
           onVerifiedSummaryRef.current?.('Google Drive 已授权');
@@ -1714,7 +1717,7 @@ export function DriverAuthPanel({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [active, driver]);
+  }, [active, driver, state.gdTab]);
 
   // OneDrive Device Code polling & countdown
   const isOdPolling = Boolean(
@@ -2050,13 +2053,15 @@ export function DriverAuthPanel({
   };
 
   const handleStartGDriveAuth = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = ++gdRequestGenerationRef.current;
     if (!state.gdClientId.trim() || !state.gdClientSecret.trim()) {
       notify.warning('请先填写 Google Cloud Desktop App 的 Client ID 和 Client Secret');
       return;
     }
     setGdAuthStarting(true);
-    onChange({ gdExchangedToken: '' });
+    setGdExchanging(false);
+    setGdSession(null);
+    onChange({ gdExchangedToken: '', gdCallbackInput: '' });
     setGdTokenExpiry('');
     try {
       const res = await api.startGDriveAuth({
@@ -2064,20 +2069,22 @@ export function DriverAuthPanel({
         client_secret: state.gdClientSecret.trim(),
         redirect_uri: GDRIVE_REDIRECT_URI,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== gdRequestGenerationRef.current) return;
       setGdSession(res);
       onChange({ gdRedirectUri: res.redirect_uri });
       notify.success('已生成 PKCE 授权链接，正在打开 Google 授权页…');
       void openExternalUrl(res.auth_url);
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '生成 Google 授权链接失败');
+      if (requestGeneration === gdRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '生成 Google 授权链接失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setGdAuthStarting(false);
+      if (requestGeneration === gdRequestGenerationRef.current) setGdAuthStarting(false);
     }
   };
 
   const handleExchangeGDriveCode = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = gdRequestGenerationRef.current;
     if (!gdSession?.session_id) {
       notify.warning('请先点击「生成 PKCE 授权链接」创建授权会话');
       return;
@@ -2093,15 +2100,18 @@ export function DriverAuthPanel({
         callback_input: state.gdCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== gdRequestGenerationRef.current) return;
       onChange({ gdExchangedToken: res.token_json });
+      setGdSession(null);
       setGdTokenExpiry(res.expiry || '');
       onVerifiedSummary?.('Google Drive 已授权');
       notify.success('Google Drive Token 换取成功并已自动填充');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '换取 Google Drive Token 失败');
+      if (requestGeneration === gdRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '换取 Google Drive Token 失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setGdExchanging(false);
+      if (requestGeneration === gdRequestGenerationRef.current) setGdExchanging(false);
     }
   };
 
@@ -3899,6 +3909,7 @@ export function DriverAuthPanel({
   }
 
   if (driver === 'gdrive') {
+    const storedTab = gdriveAuthTab(existingConfig);
     const gdStepCurrent = state.gdExchangedToken
       ? 2
       : gdSession
@@ -3910,7 +3921,20 @@ export function DriverAuthPanel({
       <div style={SECTION_STYLE}>
         <Tabs
           activeKey={state.gdTab}
-          onChange={(k) => onChange({ gdTab: k as 'byoc' | 'token' })}
+          onChange={(k) => {
+            const tab = k as 'byoc' | 'token';
+            resetGDriveTransient();
+            onChange({
+              gdTab: tab,
+              gdClientId: isEdit && tab === storedTab && !isMaskedPlaceholder(existingConfig?.client_id)
+                ? existingConfig?.client_id ?? ''
+                : '',
+              gdClientSecret: '',
+              gdCallbackInput: '',
+              gdExchangedToken: '',
+              gdRcloneToken: '',
+            });
+          }}
           type="card"
         >
           <TabPane tab="BYOC 桌面应用 OAuth（推荐）" itemKey="byoc">
@@ -3936,7 +3960,7 @@ export function DriverAuthPanel({
                     value={state.gdClientId}
                     onChange={(val) => {
                       onChange({ gdClientId: val, gdExchangedToken: '', gdCallbackInput: '' });
-                      if (gdSession) resetGDriveTransient();
+                      resetGDriveTransient();
                     }}
                     placeholder="xxxx.apps.googleusercontent.com"
                   />
@@ -3946,7 +3970,7 @@ export function DriverAuthPanel({
                     <label style={LABEL_STYLE}>
                       Client Secret{isEdit ? '（留空不变）' : ' *'}
                     </label>
-                    {isEdit && state.gdHasClientSecret && (
+                    {isEdit && storedTab === 'byoc' && state.gdHasClientSecret && (
                       <Tag size="small" color="grey" type="light">
                         已配置
                       </Tag>
@@ -3957,7 +3981,7 @@ export function DriverAuthPanel({
                     value={state.gdClientSecret}
                     onChange={(val) => {
                       onChange({ gdClientSecret: val, gdExchangedToken: '', gdCallbackInput: '' });
-                      if (gdSession) resetGDriveTransient();
+                      resetGDriveTransient();
                     }}
                     placeholder={isEdit ? '留空保留原 Secret；重新授权请填写' : 'GOCSPX-...'}
                   />
@@ -4035,7 +4059,7 @@ export function DriverAuthPanel({
                       Token 已换取并自动填入{gdTokenExpiry ? ` · 有效期至 ${gdTokenExpiry}` : ''}
                     </Tag>
                   )}
-                  {isEdit && state.gdHasToken && !state.gdExchangedToken && (
+                  {isEdit && storedTab === 'byoc' && state.gdHasToken && !state.gdExchangedToken && (
                     <Tag size="small" color="grey" type="light">
                       当前已配置 Token（留空保持不变）
                     </Tag>
@@ -4065,7 +4089,7 @@ export function DriverAuthPanel({
                   <label style={LABEL_STYLE}>
                     粘贴 rclone 输出的 Token JSON{isEdit ? '（留空保持不变）' : ' *'}
                   </label>
-                  {isEdit && state.gdHasToken && (
+                  {isEdit && storedTab === 'token' && state.gdHasToken && (
                     <Tag size="small" color="grey" type="light">
                       已配置 Token
                     </Tag>
@@ -4083,9 +4107,39 @@ export function DriverAuthPanel({
                   }
                 />
               </div>
+              <div className="cs-grid-2">
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE} htmlFor="gdrive-rclone-client-id">Client ID（可选）</label>
+                  <Input
+                    id="gdrive-rclone-client-id"
+                    value={state.gdClientId}
+                    onChange={(val) => onChange({ gdClientId: val })}
+                    placeholder="使用自定义 rclone 客户端时填写"
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE} htmlFor="gdrive-rclone-client-secret">Client Secret（可选）</label>
+                  <Input
+                    id="gdrive-rclone-client-secret"
+                    mode="password"
+                    value={state.gdClientSecret}
+                    onChange={(val) => onChange({ gdClientSecret: val })}
+                  />
+                </div>
+              </div>
             </div>
           </TabPane>
         </Tabs>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE} htmlFor="gdrive-team-drive-id">共享云端硬盘 ID（可选）</label>
+          <Input
+            id="gdrive-team-drive-id"
+            value={state.gdTeamDriveId}
+            onChange={(val) => onChange({ gdTeamDriveId: val })}
+            placeholder="留空使用我的云端硬盘"
+          />
+          {isEdit && <span style={HINT_STYLE}>更换授权方式或云端硬盘时，请选择「更换账号或目录」以重建同步基线。</span>}
+        </div>
       </div>
     );
   }

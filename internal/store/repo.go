@@ -298,6 +298,11 @@ func MaskRemoteSecrets(r Remote) Remote {
 	}
 	mask := func(key, value string) string {
 		normalized := strings.ToLower(strings.TrimSpace(key))
+		if r.Driver == "gdrive" && normalized == "auth_mode" {
+			if mode := strings.ToLower(strings.TrimSpace(value)); mode == "byoc_desktop" || mode == "rclone_token" {
+				return mode
+			}
+		}
 		if secretKeys[normalized] || strings.Contains(normalized, "token") || strings.Contains(normalized, "secret") ||
 			strings.Contains(normalized, "password") || strings.Contains(normalized, "cookie") || strings.Contains(normalized, "api_key") ||
 			strings.Contains(normalized, "private_key") || strings.Contains(normalized, "auth") {

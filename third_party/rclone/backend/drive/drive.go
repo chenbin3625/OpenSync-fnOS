@@ -1276,13 +1276,29 @@ func parseExtensions(extensionsIn ...string) (extensions, mimeTypes []string, er
 	return
 }
 
+type transportWrapperKey struct{}
+
+// WithTransportWrapper wraps the HTTP transport used by this Drive remote.
+func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
+	return context.WithValue(ctx, transportWrapperKey{}, wrap)
+}
+
+// OAuthClientCredentials resolves the same OAuth configuration as the Drive backend.
+func OAuthClientCredentials(m configmap.Mapper) (clientID, clientSecret, tokenURL string) {
+	config, _ := oauthutil.OverrideCredentials("", m, driveConfig)
+	return config.ClientID, config.ClientSecret, config.TokenURL
+}
+
 // getClient makes an http client according to the options
 func getClient(ctx context.Context, opt *Options) *http.Client {
-	t := fshttp.NewTransportCustom(ctx, func(t *http.Transport) {
+	var t http.RoundTripper = fshttp.NewTransportCustom(ctx, func(t *http.Transport) {
 		if opt.DisableHTTP2 {
 			t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 		}
 	})
+	if wrap, ok := ctx.Value(transportWrapperKey{}).(func(http.RoundTripper) http.RoundTripper); ok {
+		t = wrap(t)
+	}
 	return &http.Client{
 		Transport: t,
 	}
@@ -2021,6 +2037,16 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 // callback returns an error then the listing will stop
 // immediately.
 func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
+	// Listing children of a deleted folder ID can succeed with an empty result.
+	if dir == "" && f.opt.RootFolderID != "" && f.rootFolderID != "root" && f.rootFolderID != "appDataFolder" && f.rootFolderID != f.opt.TeamDriveID {
+		info, err := f.getFile(ctx, f.rootFolderID, "id,trashed")
+		if err != nil {
+			return err
+		}
+		if info.Trashed && !f.opt.TrashedOnly {
+			return fs.ErrorDirNotFound
+		}
+	}
 	list := list.NewHelper(callback)
 	entriesAdded := 0
 	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
@@ -3395,6 +3421,18 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 // optional interface
 func (f *Fs) DirCacheFlush() {
 	f.dirCache.ResetRoot()
+}
+
+// RootID returns the Drive ID of the directory this filesystem is scoped to.
+func (f *Fs) RootID(ctx context.Context) (string, error) {
+	id, err := f.dirCache.RootID(ctx, false)
+	return actualID(id), err
+}
+
+// RefreshRootID resolves the configured path after discarding cached directory IDs.
+func (f *Fs) RefreshRootID(ctx context.Context) (string, error) {
+	f.DirCacheFlush()
+	return f.RootID(ctx)
 }
 
 // Hashes returns the supported hash sets.

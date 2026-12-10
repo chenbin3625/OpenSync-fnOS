@@ -415,6 +415,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		oldClientID, oldClientSecret := existing.Config["client_id"], existing.Config["client_secret"]
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
 		credentialsChanged := false
 		if req.Config != nil {
@@ -487,7 +488,35 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential(key)
 			}
 		}
-		if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
+		if existing.Driver == string(provider.DriverGDrive) && req.Config != nil {
+			modeChanged := newAuthMode != oldAuthMode
+			clientIDChanged := strings.TrimSpace(oldClientID) != strings.TrimSpace(existing.Config["client_id"])
+			clientSecretChanged := strings.TrimSpace(oldClientSecret) != strings.TrimSpace(existing.Config["client_secret"])
+			if modeChanged || clientIDChanged || clientSecretChanged {
+				if token := strings.TrimSpace(req.Config["token"]); token == "" || token == "********" {
+					return errors.New("修改 Google Drive 授权方式或客户端凭据时，请提供本次授权的 Token")
+				}
+				if modeChanged {
+					clearCredential("refresh_token")
+				}
+				if modeChanged && newAuthMode == provider.GDriveAuthModeRclone {
+					if req.Config["client_id"] == "" || req.Config["client_id"] == "********" {
+						clearCredential("client_id")
+					}
+					clearCredential("redirect_uri")
+				}
+				if modeChanged || clientIDChanged {
+					if secret := strings.TrimSpace(req.Config["client_secret"]); secret == "" || secret == "********" {
+						clearCredential("client_secret")
+					}
+				}
+			}
+			if err := provider.ValidateGDriveConfig(existing.Config); err != nil {
+				return err
+			}
+			clearCredential("callback_url")
+			clearCredential("auth_code")
+		} else if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
 			for _, key := range []string{"token", "refresh_token"} {
 				clearCredential(key)
 			}
@@ -1360,8 +1389,9 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
+	sid := strings.TrimSpace(req.SessionID)
 	s.oauthSessions.mu.Lock()
-	sess, ok := s.oauthSessions.gdrive[strings.TrimSpace(req.SessionID)]
+	sess, ok := s.oauthSessions.gdrive[sid]
 	s.oauthSessions.mu.Unlock()
 	if !ok || time.Now().After(sess.ExpiresAt) {
 		writeError(w, http.StatusBadRequest, "SESSION_EXPIRED", "授权会话不存在或已过期，请重新生成授权链接")
@@ -1388,7 +1418,7 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.oauthSessions.mu.Lock()
-	delete(s.oauthSessions.gdrive, req.SessionID)
+	delete(s.oauthSessions.gdrive, sid)
 	s.oauthSessions.mu.Unlock()
 
 	raw, _ := json.Marshal(tok)

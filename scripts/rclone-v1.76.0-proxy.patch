@@ -37,7 +37,28 @@
  	t.MaxIdleConnsPerHost = 2 * (ci.Checkers + ci.Transfers + 1)
 --- a/backend/drive/drive.go
 +++ b/backend/drive/drive.go
-@@ -1320,7 +1320,7 @@
+@@ -1278,0 +1279,13 @@
++type transportWrapperKey struct{}
++
++// WithTransportWrapper wraps the HTTP transport used by this Drive remote.
++func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
++	return context.WithValue(ctx, transportWrapperKey{}, wrap)
++}
++
++// OAuthClientCredentials resolves the same OAuth configuration as the Drive backend.
++func OAuthClientCredentials(m configmap.Mapper) (clientID, clientSecret, tokenURL string) {
++	config, _ := oauthutil.OverrideCredentials("", m, driveConfig)
++	return config.ClientID, config.ClientSecret, config.TokenURL
++}
++
+@@ -1281 +1294 @@
+-	t := fshttp.NewTransportCustom(ctx, func(t *http.Transport) {
++	var t http.RoundTripper = fshttp.NewTransportCustom(ctx, func(t *http.Transport) {
+@@ -1285,0 +1299,3 @@
++	if wrap, ok := ctx.Value(transportWrapperKey{}).(func(http.RoundTripper) http.RoundTripper); ok {
++		t = wrap(t)
++	}
+@@ -1320,7 +1336,7 @@
  		}
  	} else if opt.EnvAuth {
  		scopes := driveScopes(opt.Scope)
@@ -46,6 +67,30 @@
  		if err != nil {
  			return nil, fmt.Errorf("failed to create client from environment: %w", err)
  		}
+@@ -2023,0 +2040,10 @@
++	// Listing children of a deleted folder ID can succeed with an empty result.
++	if dir == "" && f.opt.RootFolderID != "" && f.rootFolderID != "root" && f.rootFolderID != "appDataFolder" && f.rootFolderID != f.opt.TeamDriveID {
++		info, err := f.getFile(ctx, f.rootFolderID, "id,trashed")
++		if err != nil {
++			return err
++		}
++		if info.Trashed && !f.opt.TrashedOnly {
++			return fs.ErrorDirNotFound
++		}
++	}
+@@ -3397,0 +3424,12 @@
++}
++
++// RootID returns the Drive ID of the directory this filesystem is scoped to.
++func (f *Fs) RootID(ctx context.Context) (string, error) {
++	id, err := f.dirCache.RootID(ctx, false)
++	return actualID(id), err
++}
++
++// RefreshRootID resolves the configured path after discarding cached directory IDs.
++func (f *Fs) RefreshRootID(ctx context.Context) (string, error) {
++	f.DirCacheFlush()
++	return f.RootID(ctx)
 --- a/backend/onedrive/onedrive.go
 +++ b/backend/onedrive/onedrive.go
 @@ -887,0 +888 @@ type Object struct {
