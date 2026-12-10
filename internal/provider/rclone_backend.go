@@ -43,7 +43,7 @@ type RcloneBackend struct {
 	insecureSkipVerify bool
 	rateLimitQPS       float64
 	pacer              *AdaptivePacer
-	httpPaced          bool // Nutstore paces requests and handles auth/429 in its own transport.
+	httpPaced          bool // Backend paces requests and handles auth/429 in its own transport.
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error

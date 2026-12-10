@@ -70,25 +70,25 @@ type mockS3Server struct {
 	nextUploadN int
 
 	// Observability & fault injection knobs
-	lastAuthHeader      string
-	lastRequestHost     string
-	lastRequestPath     string
-	headBucket405       bool
-	ignoreRangeHeader   bool
-	deleteReturns404    bool
-	listPageSize        int
-	listPartsPageSize   int
-	partUploadCounts    map[int]int
-	abortedUploads      []string
-	failUploadPartHook  func(partNum int, attempt int) (status int, code string, msg string)
+	lastAuthHeader       string
+	lastRequestHost      string
+	lastRequestPath      string
+	headBucket405        bool
+	ignoreRangeHeader    bool
+	deleteReturns404     bool
+	listPageSize         int
+	listPartsPageSize    int
+	partUploadCounts     map[int]int
+	abortedUploads       []string
+	failUploadPartHook   func(partNum int, attempt int) (status int, code string, msg string)
 	failUploadRetryAfter string
 	completeResponse     *mockRawResponse
-	forceErrorStatus    int
-	forceErrorCode      string
-	forceErrorMessage   string
-	forceRetryAfter     string
-	verifySigV4Strict   bool
-	recordedWriteHeader map[string]string
+	forceErrorStatus     int
+	forceErrorCode       string
+	forceErrorMessage    string
+	forceRetryAfter      string
+	verifySigV4Strict    bool
+	recordedWriteHeader  map[string]string
 
 	srv *httptest.Server
 }
