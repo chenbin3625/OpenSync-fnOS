@@ -6,12 +6,19 @@ import (
 	"errors"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 )
 
+const (
+	huaweiDeltaPageSize = 100
+	huaweiDeltaMaxPages = 256
+)
+
 type huaweiDriveCursor struct {
-	RootID string `json:"root"`
-	Value  string `json:"cursor"`
+	AccountRootID string `json:"accountRoot"`
+	RootID        string `json:"root"`
+	Value         string `json:"cursor"`
 }
 
 type huaweiDriveChange struct {
@@ -22,15 +29,27 @@ type huaweiDriveChange struct {
 }
 
 func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaChange, string, bool, error) {
-	scope, err := b.resolve(ctx, "", false)
-	if cursor != "" && (errors.Is(err, ErrNotFound) || (err == nil && !scope.isDir())) {
+	var saved huaweiDriveCursor
+	if cursor != "" && (json.Unmarshal([]byte(cursor), &saved) != nil || !validHuaweiID(saved.RootID) ||
+		!validHuaweiID(saved.AccountRootID) || strings.TrimSpace(saved.Value) == "") {
+		return nil, "", true, nil
+	}
+	accountRoot, err := b.getFile(ctx, huaweiDriveRoot)
+	if errors.Is(err, ErrNotFound) || (err == nil && (!accountRoot.isDir() || accountRoot.Recycled)) {
 		return nil, "", true, nil
 	}
 	if err != nil {
 		return nil, "", false, err
 	}
-	if !scope.isDir() {
-		return nil, "", false, ErrNotFound
+	scope, err := b.resolve(ctx, "", false)
+	if errors.Is(err, ErrNotFound) || (err == nil && !scope.isDir()) {
+		return nil, "", true, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	if scope.ID == huaweiDriveRoot {
+		scope.ID = accountRoot.ID
 	}
 	query := huaweiFields()
 	if cursor == "" {
@@ -42,22 +61,22 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 			return nil, "", false, err
 		}
 		if strings.TrimSpace(response.Start) == "" {
-			return nil, "", false, errors.New("华为云空间未返回初始变更游标")
+			return nil, "", true, nil
 		}
-		encoded, err := json.Marshal(huaweiDriveCursor{RootID: scope.ID, Value: response.Start})
+		encoded, err := json.Marshal(huaweiDriveCursor{AccountRootID: accountRoot.ID, RootID: scope.ID, Value: response.Start})
 		return nil, string(encoded), false, err
 	}
-	var saved huaweiDriveCursor
-	if json.Unmarshal([]byte(cursor), &saved) != nil || saved.RootID != scope.ID || strings.TrimSpace(saved.Value) == "" {
+	if saved.RootID != scope.ID || saved.AccountRootID != accountRoot.ID {
 		return nil, "", true, nil
 	}
-	query.Set("pageSize", "100")
+	query.Set("containers", "drive")
+	query.Set("pageSize", strconv.Itoa(huaweiDeltaPageSize))
 	query.Set("includeDeleted", "true")
 	next := saved.Value
 	seen := map[string]bool{next: true}
 	var rawChanges []huaweiDriveChange
 	latest := make(map[string]int)
-	for {
+	for pageNumber := 1; ; pageNumber++ {
 		var page struct {
 			Changes []huaweiDriveChange `json:"changes"`
 			Next    string              `json:"nextCursor"`
@@ -67,14 +86,16 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 		err := b.jsonRequest(ctx, http.MethodGet, b.endpoints.api+"/changes?"+query.Encode(), nil, &page)
 		if err != nil {
 			var responseErr *huaweiDriveError
-			if errors.As(err, &responseErr) && (responseErr.status == http.StatusGone ||
-				(responseErr.status == http.StatusBadRequest && strings.Contains(strings.ToLower(responseErr.Error()), "cursor"))) {
-				return nil, "", true, nil
+			if errors.As(err, &responseErr) {
+				switch responseErr.status {
+				case http.StatusBadRequest, http.StatusGone, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+					return nil, "", true, nil
+				}
 			}
 			return nil, "", false, err
 		}
-		if page.Changes == nil {
-			return nil, "", false, errors.New("华为云空间变更响应缺少 changes 数组")
+		if page.Changes == nil || len(page.Changes) > huaweiDeltaPageSize {
+			return nil, "", true, nil
 		}
 		for _, change := range page.Changes {
 			if !validHuaweiID(change.ID) || change.Deleted == nil || (change.File != nil && change.File.ID != change.ID) {
@@ -85,13 +106,13 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 		}
 		if page.Next == "" {
 			if strings.TrimSpace(page.Start) == "" || (seen[page.Start] && (page.Start != next || len(page.Changes) > 0)) {
-				return nil, "", false, errors.New("华为云空间未返回有效的下一轮变更游标")
+				return nil, "", true, nil
 			}
 			saved.Value = page.Start
 			break
 		}
-		if seen[page.Next] {
-			return nil, "", false, errors.New("华为云空间返回了重复的变更分页游标")
+		if seen[page.Next] || strings.TrimSpace(page.Next) == "" || pageNumber == huaweiDeltaMaxPages {
+			return nil, "", true, nil
 		}
 		next = page.Next
 		seen[next] = true
@@ -116,8 +137,8 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 			return nil, "", true, nil
 		}
 		parentID := file.Parents[0]
-		parentPath, inScope, err := b.deltaParentPath(ctx, parentID, scope.ID, parents)
-		if errors.Is(err, ErrNotFound) {
+		parentPath, inScope, err := b.deltaParentPath(ctx, parentID, scope.ID, accountRoot.ID, parents)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrCursorExpired) {
 			return nil, "", true, nil
 		}
 		if err != nil {
@@ -128,32 +149,51 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 			changes = append(changes, DeltaChange{RemoteID: change.ID, Deleted: true})
 			continue
 		}
-		if file.isDir() {
-			// A move or restore can introduce a subtree without events for its children.
+		// A directory change can introduce an entire subtree without child events.
+		if file.isDir() || file.Size == nil {
 			return nil, "", true, nil
+		}
+		if parentID == accountRoot.ID && b.rootID == huaweiDriveRoot && b.rootPath == "" {
+			parentID = huaweiDriveRoot
 		}
 		e, err := file.entry(path.Join(parentPath, file.Name), parentID)
 		if err != nil {
-			return nil, "", false, err
+			return nil, "", true, nil
 		}
 		changes = append(changes, DeltaChange{
 			RemoteID: e.RemoteID, ParentID: e.ParentID, Name: e.Name, RelPath: e.RelPath, EntryType: "file",
 			Size: e.Size, ModTime: e.ModTime, ETag: e.ETag, HashAlgo: e.HashAlgo, Hash: e.Hash,
 		})
 	}
+	if b.rootPath != "" {
+		// An ancestor may have moved while the account change feed was being read.
+		current, err := b.resolve(ctx, "", false)
+		if errors.Is(err, ErrNotFound) || (err == nil && (!current.isDir() || current.ID != scope.ID)) {
+			return nil, "", true, nil
+		}
+		if err != nil {
+			return nil, "", false, err
+		}
+	}
 	encoded, err := json.Marshal(saved)
 	return changes, string(encoded), false, err
 }
 
-func (b *huaweiDriveBackend) deltaParentPath(ctx context.Context, parentID, rootID string, parents map[string]huaweiDriveFile) (string, bool, error) {
+func (b *huaweiDriveBackend) deltaParentPath(ctx context.Context, parentID, rootID, accountRootID string, parents map[string]huaweiDriveFile) (string, bool, error) {
 	var rel string
 	seen := make(map[string]bool)
-	for parentID != rootID {
+	for {
 		if parentID == huaweiDriveRoot {
+			parentID = accountRootID
+		}
+		if parentID == rootID {
+			return rel, true, nil
+		}
+		if parentID == accountRootID {
 			return "", false, nil
 		}
 		if seen[parentID] {
-			return "", false, errors.New("华为云空间变更记录的父目录构成循环")
+			return "", false, ErrCursorExpired
 		}
 		seen[parentID] = true
 		parent, ok := parents[parentID]
@@ -175,5 +215,4 @@ func (b *huaweiDriveBackend) deltaParentPath(ctx context.Context, parentID, root
 		rel = path.Join(parent.Name, rel)
 		parentID = parent.Parents[0]
 	}
-	return rel, true, nil
 }
