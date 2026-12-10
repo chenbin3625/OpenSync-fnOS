@@ -143,38 +143,45 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 	}
 
 	now := time.Now().UTC()
-	c.auth.accessToken = strings.TrimSpace(token.AccessToken)
+	nextAccessToken := strings.TrimSpace(token.AccessToken)
+	nextRefreshToken := c.auth.refreshToken
 	if token.RefreshToken != "" {
-		c.auth.refreshToken = strings.TrimSpace(token.RefreshToken)
+		nextRefreshToken = strings.TrimSpace(token.RefreshToken)
 	}
+	nextTokenType := c.auth.tokenType
 	if token.TokenType != "" {
-		c.auth.tokenType = normalizeTokenType(token.TokenType)
+		nextTokenType = normalizeTokenType(token.TokenType)
 	}
+	nextSub := c.auth.sub
 	if token.Sub != "" {
-		c.auth.sub = strings.TrimSpace(token.Sub)
+		nextSub = strings.TrimSpace(token.Sub)
 	}
+	nextExpiresAt := time.Time{}
 	if token.ExpiresIn > 0 {
-		c.auth.expiresAt = now.Add(time.Duration(token.ExpiresIn) * time.Second)
-	} else {
-		c.auth.expiresAt = time.Time{}
+		nextExpiresAt = now.Add(time.Duration(token.ExpiresIn) * time.Second)
 	}
 	changes := map[string]string{
-		"access_token":  c.auth.accessToken,
-		"refresh_token": c.auth.refreshToken,
+		"access_token":  nextAccessToken,
+		"refresh_token": nextRefreshToken,
 	}
-	if !c.auth.expiresAt.IsZero() {
-		changes["token_expires_at"] = c.auth.expiresAt.Format(time.RFC3339)
+	if !nextExpiresAt.IsZero() {
+		changes["token_expires_at"] = nextExpiresAt.Format(time.RFC3339)
 	}
-	if c.auth.sub != "" {
-		changes["sub"] = c.auth.sub
+	if nextSub != "" {
+		changes["sub"] = nextSub
 	}
-	c.authMu.Unlock()
-
 	if c.onCredentialUpdate != nil {
 		if err := c.onCredentialUpdate(changes); err != nil {
+			c.authMu.Unlock()
 			return fmt.Errorf("保存光鸭云盘刷新凭据: %w", err)
 		}
 	}
+	c.auth.accessToken = nextAccessToken
+	c.auth.refreshToken = nextRefreshToken
+	c.auth.tokenType = nextTokenType
+	c.auth.sub = nextSub
+	c.auth.expiresAt = nextExpiresAt
+	c.authMu.Unlock()
 	return nil
 }
 
@@ -327,11 +334,16 @@ func (c *Client) TestConnection(ctx context.Context) error {
 // CheckRoot verifies that the configured RootPath exists and is a directory.
 // It is a no-op when the connection uses the drive root or RootFolderID.
 func (c *Client) CheckRoot(ctx context.Context) error {
-	if c == nil || strings.TrimSpace(c.rootPath) == "" {
+	if c == nil {
 		return nil
 	}
-	if _, err := c.ensureRoot(ctx); err != nil {
+	if strings.TrimSpace(c.rootPath) != "" {
+		_, err := c.ensureRoot(ctx)
 		return err
 	}
-	return nil
+	if strings.TrimSpace(c.rootFolderID) == "" {
+		return nil
+	}
+	_, err := c.listFolder(ctx, c.rootFolderID, "")
+	return err
 }

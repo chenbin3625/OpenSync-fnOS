@@ -326,6 +326,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 }
 
 func (c *Client) openDownload(ctx context.Context, link string, offset int64) (io.ReadCloser, bool, error) {
+	if err := c.waitPacer(ctx); err != nil {
+		return nil, false, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("光鸭云盘下载链接无效: %w", err)
@@ -341,20 +344,24 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
+		c.pacerSuccess()
 		return resp.Body, false, nil
 	case http.StatusOK:
 		if offset > 0 {
 			if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
 				_ = resp.Body.Close()
 				if errors.Is(err, io.EOF) {
+					c.pacerSuccess()
 					return io.NopCloser(strings.NewReader("")), false, nil
 				}
 				return nil, false, fmt.Errorf("光鸭云盘跳过下载偏移失败: %w", err)
 			}
 		}
+		c.pacerSuccess()
 		return resp.Body, false, nil
 	case http.StatusRequestedRangeNotSatisfiable:
 		_ = resp.Body.Close()
+		c.pacerSuccess()
 		return io.NopCloser(strings.NewReader("")), false, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))

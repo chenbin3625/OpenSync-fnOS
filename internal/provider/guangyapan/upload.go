@@ -177,7 +177,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		}
 		uploader := c.uploader
 		if uploader == nil {
-			uploader = newAliyunOSSUploader(c.http())
+			uploader = newAliyunOSSUploader(c.http(), c.pacer)
 		}
 		var progressMu sync.Mutex
 		progress := func(n int64) {

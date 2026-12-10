@@ -478,8 +478,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			return nil, err
 		}
 	}
-	var openers rcloneOpeners
-	openers.nutstore = nutstore
+	openers := rcloneOpeners{pacer: pacer, nutstore: nutstore}
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
@@ -609,7 +608,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
-		spec.RateLimitQPS,
+		effectiveQPS,
 		deltaClient,
 		cleanup,
 	)
@@ -1857,6 +1856,9 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		}
 		if insecureSkipVerify {
 			vals["insecure_skip_verify"] = "true"
+		}
+		if spec.SkipCredentialRefresh && spec.Driver == DriverGuangYaPan {
+			vals["skip_credential_refresh"] = "true"
 		}
 
 	case DriverSFTP:
