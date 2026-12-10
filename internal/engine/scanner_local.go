@@ -673,6 +673,142 @@ func scanLocalPartialPathsWithNFC(
 	return out, report, false, nil
 }
 
+// scanLocalDirtyDirsWithNFC refreshes only the given directories inside existing.
+// Recursive dirs are walked in full; the others have their direct children
+// re-listed while untouched subdirectories keep their cached subtrees.
+// Returns needFull=true if the sync root itself needs a recursive walk.
+func scanLocalDirtyDirsWithNFC(
+	ctx context.Context,
+	root *os.Root,
+	ignore *IgnoreMatcher,
+	baseline map[string]BaselineEntry,
+	existing map[string]LocalEntry,
+	dirs []DirtyDir,
+	preferredHash provider.HashAlgo,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+) (map[string]LocalEntry, LocalScanReport, bool /* needFull */, error) {
+	recursive := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		rel := NormalizeRelPath(d.RelPath)
+		if d.Recursive {
+			if rel == "" {
+				return nil, LocalScanReport{}, true, nil
+			}
+			recursive[rel] = true
+		}
+	}
+	coveredByRecursive := func(rel string) bool {
+		if recursive[rel] {
+			return true
+		}
+		for _, anc := range AncestorDirs(rel) {
+			if recursive[anc] {
+				return true
+			}
+		}
+		return false
+	}
+
+	// The per-path scanner walks recursive dirs and skips paths beneath them.
+	paths := make([]string, 0, len(dirs))
+	for rel := range recursive {
+		paths = append(paths, rel)
+	}
+
+	// Direct children of non-recursive dirs that only need their own entry refreshed.
+	type dirRefresh struct{ raw, rel string }
+	var refreshDirs []dirRefresh
+	children := make(map[string]map[string]LocalEntry)
+	for rel, e := range existing {
+		parent := ParentPath(rel)
+		if children[parent] == nil {
+			children[parent] = make(map[string]LocalEntry)
+		}
+		children[parent][rel] = e
+	}
+	seenDir := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		if err := ctx.Err(); err != nil {
+			return nil, LocalScanReport{}, false, err
+		}
+		rawDir := NormalizeRelPath(d.RelPath)
+		if d.Recursive || seenDir[rawDir] || (rawDir != "" && coveredByRecursive(rawDir)) {
+			continue
+		}
+		seenDir[rawDir] = true
+		dir := NormalizeRelPathNFC(rawDir, normalizeNFC)
+		if rawDir != "" && (hasReservedAncestor(rawDir) || hasIgnoredAncestor(dir, ignore) || (ignore != nil && ignore.Match(dir, true))) {
+			paths = append(paths, rawDir)
+			continue
+		}
+		name := "."
+		if rawDir != "" {
+			name = rawDir
+		}
+		listed, err := fs.ReadDir(root.FS(), name)
+		if err != nil {
+			if rawDir == "" {
+				// Leave root-level failures to the full scan and its error reporting.
+				return nil, LocalScanReport{}, true, nil
+			}
+			// Vanished or unreadable: let the per-path scanner prune or preserve it.
+			paths = append(paths, rawDir)
+			continue
+		}
+		if rawDir != "" {
+			if prev, ok := existing[dir]; ok && prev.EntryType == EntryDir {
+				refreshDirs = append(refreshDirs, dirRefresh{raw: rawDir, rel: dir})
+			} else {
+				paths = append(paths, rawDir)
+				continue
+			}
+		}
+		onDisk := make(map[string]bool, len(listed))
+		for _, de := range listed {
+			rawChild := de.Name()
+			if rawDir != "" {
+				rawChild = rawDir + "/" + rawChild
+			}
+			child := NormalizeRelPathNFC(rawChild, normalizeNFC)
+			onDisk[child] = true
+			if de.IsDir() && de.Type()&os.ModeSymlink == 0 {
+				if prev, ok := existing[child]; ok && prev.EntryType == EntryDir && prev.ActualPath() == rawChild {
+					// Untouched subdirectory: refresh its own entry, keep the cached subtree.
+					refreshDirs = append(refreshDirs, dirRefresh{raw: rawChild, rel: child})
+					continue
+				}
+			}
+			paths = append(paths, rawChild)
+		}
+		for child, prev := range children[dir] {
+			if !onDisk[child] {
+				paths = append(paths, prev.ActualPath())
+			}
+		}
+	}
+
+	out, report, needFull, err := scanLocalPartialPathsWithNFC(ctx, root, ignore, baseline, existing, paths, preferredHash, sizeFilter, normalizeNFC)
+	if err != nil || needFull {
+		return out, report, needFull, err
+	}
+	for _, d := range refreshDirs {
+		if hasReservedAncestor(d.raw) || hasIgnoredAncestor(d.rel, ignore) || (ignore != nil && ignore.Match(d.rel, true)) {
+			continue
+		}
+		info, statErr := root.Lstat(filepath.FromSlash(d.raw))
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		entry, _, buildErr := buildLocalEntryFromInfo(ctx, root, d.raw, d.rel, info, baseline, existing, &report, preferredHash, sizeFilter)
+		if buildErr != nil {
+			return nil, report, false, buildErr
+		}
+		out[d.rel] = entry
+	}
+	return out, report, false, nil
+}
+
 func verifyOpenedLocalRoot(root *os.Root) error {
 	opened, err := root.Stat(".")
 	if err != nil {

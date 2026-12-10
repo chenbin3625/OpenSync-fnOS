@@ -393,6 +393,14 @@ ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 16,
+		name:    "sync_run_local_scan_type",
+		sql: `
+ALTER TABLE sync_runs ADD COLUMN local_scan_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE sync_runs ADD COLUMN local_scan_reason TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

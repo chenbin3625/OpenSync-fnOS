@@ -7,24 +7,76 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 )
 
 var errWatchQuota = errors.New("inotify watch quota reached")
 
 const (
-	defaultDebounceWindow   = 3 * time.Second
-	defaultStabilityWindow  = 1 * time.Second
-	defaultMaxWatchRatio    = 0.80
-	maxTrackedDirtyFiles    = 64
-	maxTrackedDirtyRelPaths = 256
-	maxStabilityRetries     = 30
+	defaultDebounceWindow  = 3 * time.Second
+	defaultStabilityWindow = 1 * time.Second
+	defaultMaxWatchRatio   = 0.80
+	maxStabilityRetries    = 30
+
+	// Auto dirty thresholds scale with the number of watched directories of a task.
+	minAutoDirtyPathLimit = 256
+	maxAutoDirtyPathLimit = 8192
+	minAutoDirtyDirLimit  = 16
+	maxAutoDirtyDirLimit  = 512
+	// Stability probing stats every tracked file twice; keep that bounded.
+	maxTrackedStabilityFiles = 1024
 )
+
+// WatchThresholds are the runtime-tunable dirty tracking and inotify quota limits.
+// Zero values select the defaults: dirty limits scale with the task's watched
+// directory count and the quota threshold falls back to WatcherConfig.MaxWatchRatio.
+type WatchThresholds struct {
+	DirtyPathLimit int // changed paths tracked one by one before merging them by directory
+	DirtyDirLimit  int // merged directories before falling back to a full local scan
+	QuotaPercent   int // share of max_user_watches the watcher may use
+}
+
+// AutoDirtyPathLimit returns the default per-path tracking limit for a tree with dirs watched directories.
+func AutoDirtyPathLimit(dirs int) int {
+	return min(max(dirs*8, minAutoDirtyPathLimit), maxAutoDirtyPathLimit)
+}
+
+// AutoDirtyDirLimit returns the default merged-directory limit for a tree with dirs watched directories.
+func AutoDirtyDirLimit(dirs int) int {
+	return min(max(dirs/4, minAutoDirtyDirLimit), maxAutoDirtyDirLimit)
+}
+
+// DirtyDir is a directory to rescan after per-path tracking overflowed.
+// Recursive dirs had a directory event and are walked in full; the others
+// only need their direct children refreshed.
+type DirtyDir struct {
+	RelPath   string
+	Recursive bool
+}
+
+// DirtySnapshot is the drained watch state of one task.
+type DirtySnapshot struct {
+	Paths     []string   // exact changed paths (raw on-disk relative paths)
+	Dirs      []DirtyDir // directories to rescan once Paths overflowed
+	Overflow  bool       // too many changes even per directory: scan the whole tree
+	Reason    string     // why Dirs or Overflow were used
+	PathLimit int
+	DirLimit  int
+}
+
+// Empty reports whether no local change was recorded.
+func (d DirtySnapshot) Empty() bool {
+	return !d.Overflow && len(d.Paths) == 0 && len(d.Dirs) == 0
+}
 
 // WatcherConfig tunes LocalWatcher debounce, stability probing, and inotify quota limits.
 type WatcherConfig struct {
@@ -43,8 +95,11 @@ type watchedTask struct {
 	dirs            map[string]struct{}
 	timer           *time.Timer
 	dirtyPaths      map[string]struct{}
-	dirtyRelPaths   map[string]struct{}
+	dirtyRelPaths   map[string]bool // value: the event was for a directory
+	dirtyDirs       map[string]bool // value: walk the directory recursively
+	dirtyMerged     int             // changed paths folded into dirtyDirs
 	dirtyOverflow   bool
+	overflowReason  string
 	watchIncomplete bool
 	watchEpoch      uint64
 	gen             uint64
@@ -69,6 +124,7 @@ type LocalWatcher struct {
 	maxUserWatches  int
 
 	mu             sync.Mutex
+	thresholds     WatchThresholds
 	tasks          map[string]*watchedTask
 	dirRefCount    map[string]int
 	suppressed     map[string]time.Time
@@ -338,7 +394,51 @@ func (w *LocalWatcher) HasDirty(taskID string) bool {
 	if !ok || wt == nil {
 		return false
 	}
-	return wt.dirtyOverflow || len(wt.dirtyRelPaths) > 0 || len(wt.dirtyPaths) > 0
+	return wt.dirtyOverflow || len(wt.dirtyRelPaths) > 0 || len(wt.dirtyDirs) > 0 || len(wt.dirtyPaths) > 0
+}
+
+// SetThresholds replaces the dirty tracking and quota limits. New limits apply to
+// the next recorded change; already merged state is kept.
+func (w *LocalWatcher) SetThresholds(t WatchThresholds) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if t.QuotaPercent != w.thresholds.QuotaPercent {
+		w.quotaAlerted = false
+	}
+	w.thresholds = t
+}
+
+// Thresholds returns the configured (not auto-resolved) limits.
+func (w *LocalWatcher) Thresholds() WatchThresholds {
+	if w == nil {
+		return WatchThresholds{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.thresholds
+}
+
+func (w *LocalWatcher) watchRatioLocked() float64 {
+	if p := w.thresholds.QuotaPercent; p > 0 {
+		return float64(min(p, config.MaxWatchQuotaPercent)) / 100
+	}
+	return w.maxWatchRatio
+}
+
+func (w *LocalWatcher) dirtyLimitsLocked(wt *watchedTask) (pathLimit, dirLimit int) {
+	dirs := len(wt.dirs)
+	pathLimit = w.thresholds.DirtyPathLimit
+	if pathLimit <= 0 {
+		pathLimit = AutoDirtyPathLimit(dirs)
+	}
+	dirLimit = w.thresholds.DirtyDirLimit
+	if dirLimit <= 0 {
+		dirLimit = AutoDirtyDirLimit(dirs)
+	}
+	return pathLimit, dirLimit
 }
 
 // CompleteTasks returns the set of task IDs that currently have complete recursive
@@ -387,7 +487,8 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 		ignore:        ignore,
 		dirs:          make(map[string]struct{}),
 		dirtyPaths:    make(map[string]struct{}),
-		dirtyRelPaths: make(map[string]struct{}),
+		dirtyRelPaths: make(map[string]bool),
+		dirtyDirs:     make(map[string]bool),
 	}
 
 	w.mu.Lock()
@@ -543,7 +644,8 @@ func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) (bool, error) {
 
 	needOSWatch := w.dirRefCount[cleanDir] == 0
 	if needOSWatch && w.maxUserWatches > 0 {
-		capLimit := int(float64(w.maxUserWatches) * w.maxWatchRatio)
+		ratio := w.watchRatioLocked()
+		capLimit := int(float64(w.maxUserWatches) * ratio)
 		if capLimit < 1 {
 			capLimit = 1
 		}
@@ -558,7 +660,7 @@ func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) (bool, error) {
 				w.events.Broadcast("system.alert", map[string]any{
 					"level":   "warning",
 					"code":    "INOTIFY_QUOTA_NEAR_LIMIT",
-					"message": fmt.Sprintf("inotify watches reached %d/%d (%.0f%%); remaining directories will fall back to scheduled scans", watched, limit, w.maxWatchRatio*100),
+					"message": fmt.Sprintf("inotify watches reached %d/%d (%.0f%%); remaining directories will fall back to scheduled scans", watched, limit, ratio*100),
 					"watched": watched,
 					"limit":   limit,
 				})
@@ -607,7 +709,7 @@ func (w *LocalWatcher) eventLoop() {
 			w.mu.Lock()
 			for _, wt := range w.tasks {
 				wt.watchIncomplete = true
-				wt.dirtyOverflow = true
+				wt.setDirtyOverflow("本地监听事件队列溢出或出错")
 				w.nextWatchEpoch++
 				wt.watchEpoch = w.nextWatchEpoch
 			}
@@ -689,36 +791,111 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 			continue
 		}
 
-		w.markTaskDirty(m.taskID, cleanPath, m.relPath, !isDir)
+		w.markDirty(m.taskID, cleanPath, m.relPath, isDir, !isDir)
 	}
 }
 
-// TakeDirtyPaths drains and returns the accumulated dirty relative paths for taskID.
-// When overflow is true, too many paths changed to track individually and callers
-// should fall back to a broader scan.
-func (w *LocalWatcher) TakeDirtyPaths(taskID string) (paths []string, overflow bool) {
+// TakeDirty drains and returns the accumulated local changes of taskID.
+func (w *LocalWatcher) TakeDirty(taskID string) DirtySnapshot {
 	if w == nil {
-		return nil, true
+		return DirtySnapshot{Overflow: true, Reason: "本地实时监听未启动"}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	wt, ok := w.tasks[taskID]
 	if !ok {
-		return nil, true
+		return DirtySnapshot{Overflow: true, Reason: "任务未注册本地实时监听"}
 	}
-	overflow = wt.dirtyOverflow
-	if len(wt.dirtyRelPaths) > 0 {
-		paths = make([]string, 0, len(wt.dirtyRelPaths))
+	snap := DirtySnapshot{Overflow: wt.dirtyOverflow}
+	snap.PathLimit, snap.DirLimit = w.dirtyLimitsLocked(wt)
+	switch {
+	case wt.dirtyOverflow:
+		snap.Reason = wt.overflowReason
+	case len(wt.dirtyDirs) > 0:
+		snap.Dirs = make([]DirtyDir, 0, len(wt.dirtyDirs))
+		for p, recursive := range wt.dirtyDirs {
+			snap.Dirs = append(snap.Dirs, DirtyDir{RelPath: p, Recursive: recursive})
+		}
+		slices.SortFunc(snap.Dirs, func(a, b DirtyDir) int { return strings.Compare(a.RelPath, b.RelPath) })
+		snap.Reason = fmt.Sprintf("本地变更 %d 个路径超过逐个跟踪上限 %d，合并为 %d 个目录扫描", wt.dirtyMerged, snap.PathLimit, len(snap.Dirs))
+	case len(wt.dirtyRelPaths) > 0:
+		snap.Paths = make([]string, 0, len(wt.dirtyRelPaths))
 		for p := range wt.dirtyRelPaths {
-			paths = append(paths, p)
+			snap.Paths = append(snap.Paths, p)
+		}
+		sort.Strings(snap.Paths)
+	}
+	wt.resetDirty()
+	return snap
+}
+
+func (wt *watchedTask) resetDirty() {
+	clear(wt.dirtyRelPaths)
+	clear(wt.dirtyDirs)
+	wt.dirtyMerged = 0
+	wt.dirtyOverflow = false
+	wt.overflowReason = ""
+}
+
+func (wt *watchedTask) setDirtyOverflow(reason string) {
+	if wt.dirtyOverflow {
+		return
+	}
+	clear(wt.dirtyRelPaths)
+	clear(wt.dirtyDirs)
+	wt.dirtyOverflow = true
+	wt.overflowReason = reason
+}
+
+// recordDirtyLocked keeps exact paths up to pathLimit, then folds every change
+// into its directory, and only gives up (full scan) beyond dirLimit directories.
+func (wt *watchedTask) recordDirtyLocked(relPath string, isDir bool, pathLimit, dirLimit int) {
+	if wt.dirtyOverflow {
+		return
+	}
+	if len(wt.dirtyDirs) == 0 {
+		if prev, seen := wt.dirtyRelPaths[relPath]; seen || len(wt.dirtyRelPaths) < pathLimit {
+			wt.dirtyRelPaths[relPath] = prev || isDir
+			return
+		}
+		for p, d := range wt.dirtyRelPaths {
+			if !wt.mergeDirtyDirLocked(p, d, dirLimit) {
+				return
+			}
 		}
 		clear(wt.dirtyRelPaths)
 	}
-	wt.dirtyOverflow = false
-	return paths, overflow
+	wt.mergeDirtyDirLocked(relPath, isDir, dirLimit)
 }
 
+func (wt *watchedTask) mergeDirtyDirLocked(relPath string, isDir bool, dirLimit int) bool {
+	dir, recursive := ParentPath(relPath), false
+	if isDir {
+		if relPath == "" {
+			wt.setDirtyOverflow("同步根目录本身发生变化")
+			return false
+		}
+		dir, recursive = relPath, true
+	}
+	wt.dirtyMerged++
+	if prev, ok := wt.dirtyDirs[dir]; ok {
+		wt.dirtyDirs[dir] = prev || recursive
+		return true
+	}
+	if len(wt.dirtyDirs) >= dirLimit {
+		wt.setDirtyOverflow(fmt.Sprintf("本地变更涉及的目录超过合并扫描上限 %d", dirLimit))
+		return false
+	}
+	wt.dirtyDirs[dir] = recursive
+	return true
+}
+
+// markTaskDirty records a file change; trackForStability also probes it for in-progress writes.
 func (w *LocalWatcher) markTaskDirty(taskID, absPath, relPath string, trackForStability bool) {
+	w.markDirty(taskID, absPath, relPath, false, trackForStability)
+}
+
+func (w *LocalWatcher) markDirty(taskID, absPath, relPath string, isDir, trackForStability bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -730,16 +907,11 @@ func (w *LocalWatcher) markTaskDirty(taskID, absPath, relPath string, trackForSt
 		return
 	}
 
-	if trackForStability && len(wt.dirtyPaths) < maxTrackedDirtyFiles {
+	pathLimit, dirLimit := w.dirtyLimitsLocked(wt)
+	if trackForStability && len(wt.dirtyPaths) < min(pathLimit, maxTrackedStabilityFiles) {
 		wt.dirtyPaths[absPath] = struct{}{}
 	}
-	if !wt.dirtyOverflow {
-		if len(wt.dirtyRelPaths) < maxTrackedDirtyRelPaths {
-			wt.dirtyRelPaths[relPath] = struct{}{}
-		} else {
-			wt.dirtyOverflow = true
-		}
-	}
+	wt.recordDirtyLocked(relPath, isDir, pathLimit, dirLimit)
 	wt.gen++
 	wt.retryCount = 0
 	gen := wt.gen
@@ -818,8 +990,9 @@ func (w *LocalWatcher) verifyStabilityAndNotify(taskID string, firedGen uint64, 
 			w.mu.Lock()
 			if !w.closed && w.ctx.Err() == nil {
 				if wt, ok := w.tasks[taskID]; ok && wt.gen == firedGen {
+					pathLimit, _ := w.dirtyLimitsLocked(wt)
 					for _, p := range unstable {
-						if len(wt.dirtyPaths) < maxTrackedDirtyFiles {
+						if len(wt.dirtyPaths) < min(pathLimit, maxTrackedStabilityFiles) {
 							wt.dirtyPaths[p] = struct{}{}
 						}
 					}

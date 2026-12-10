@@ -642,3 +642,29 @@ func TestSettingsAlwaysEnablesBidirectionalSync(t *testing.T) {
 		t.Fatalf("persisted enable_beta_bidi_sync = false, want true")
 	}
 }
+
+func TestSettingsWatchThresholdsValidation(t *testing.T) {
+	srv, _ := setupTestServer(t, true)
+	handler := srv.Handler()
+	put := func(body string) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(body)))
+		return res
+	}
+	if res := put(`{"watch_quota_percent":120}`); res.Code != http.StatusBadRequest {
+		t.Fatalf("quota 120%% status = %d", res.Code)
+	}
+	if res := put(`{"watch_dirty_path_limit":-1}`); res.Code != http.StatusBadRequest {
+		t.Fatalf("negative path limit status = %d", res.Code)
+	}
+	if res := put(`{"watch_dirty_path_limit":2000,"watch_dirty_dir_limit":50,"watch_quota_percent":90}`); res.Code != http.StatusOK {
+		t.Fatalf("valid thresholds status = %d: %s", res.Code, res.Body.String())
+	}
+	saved, err := srv.store.GetSettings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.WatchDirtyPathLimit != 2000 || saved.WatchDirtyDirLimit != 50 || saved.WatchQuotaPercent != 90 {
+		t.Fatalf("saved thresholds = %+v", saved)
+	}
+}

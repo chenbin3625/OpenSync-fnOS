@@ -25,7 +25,6 @@ const (
 	defaultDeltaIntervalSec   = 120
 	defaultFullRescanInterval = 72 * time.Hour
 	maxPartialWatchDirs       = 16
-	maxPartialLocalPaths      = maxTrackedDirtyRelPaths
 	defaultFailureBackoffBase = time.Minute
 	defaultFailureBackoffMax  = 30 * time.Minute
 	defaultPartialRetryBase   = 30 * time.Second
@@ -300,6 +299,13 @@ func (s *Scheduler) Start(ctx context.Context) error {
 			cancel()
 		}
 		return fmt.Errorf("init local watcher: %w", err)
+	}
+	if ts, ok := s.store.(WatchThresholdStore); ok {
+		if saved, err := ts.GlobalWatchThresholds(s.ctx); err == nil {
+			watcher.SetThresholds(saved)
+		} else {
+			slog.Warn("could not load local watch thresholds; using defaults", "error", err)
+		}
 	}
 	watcher.Start(s.ctx)
 
@@ -601,6 +607,40 @@ func (s *Scheduler) UpdateSyncFolderLimit(limit int, save func() error) error {
 	return nil
 }
 
+// UpdateWatchThresholds applies new local watch thresholds without a restart.
+// Dirty limits take effect on the next recorded change. When the inotify quota
+// changes, tasks with incomplete watch coverage are re-registered so a raised
+// quota can cover them.
+func (s *Scheduler) UpdateWatchThresholds(t WatchThresholds) {
+	s.mu.Lock()
+	w := s.watcher
+	ctx := s.ctx
+	s.mu.Unlock()
+	if w == nil {
+		return
+	}
+	quotaChanged := w.Thresholds().QuotaPercent != t.QuotaPercent
+	w.SetThresholds(t)
+	if !quotaChanged || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	complete := w.CompleteTasks()
+	s.mu.Lock()
+	rewatch := false
+	for id, tr := range s.tasks {
+		if tr.watchedRoot != "" && !complete[id] {
+			tr.watchedRoot = ""
+			rewatch = true
+		}
+	}
+	s.mu.Unlock()
+	if rewatch {
+		if err := s.ReloadTasks(ctx); err != nil {
+			slog.Warn("could not re-register local watches after quota change", "error", err)
+		}
+	}
+}
+
 // TaskQueued reports whether a task is waiting for its storage connection's next slot.
 func (s *Scheduler) TaskQueued(taskID string) bool {
 	s.mu.Lock()
@@ -791,7 +831,20 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			s.mu.Unlock()
 			return
 		}
-		forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.fullScanDue(now, fullInterval)
+		var fullScanReason string
+		switch {
+		case tr.conflictScanPending:
+			fullScanReason = "冲突处理后需要全量核对"
+		case checkingCircuit:
+			fullScanReason = "复核防误删熔断的删除计划"
+		case tr.fullScanDue(now, fullInterval):
+			fullScanReason = "已到目录树全量重扫周期"
+		case forceFull && triggerType == TriggerManual:
+			fullScanReason = "手动全量重扫"
+		case forceFull:
+			fullScanReason = "定时全量校验"
+		}
+		forceFullScan := fullScanReason != ""
 		if forceFullScan || spec.RemoteCursor == "" {
 			tr.lastFullAttemptAt = now
 		}
@@ -800,7 +853,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		tr.conflictScanPending = false
 		s.mu.Unlock()
 
-		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, fullInterval, executor)
+		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, fullScanReason, fullInterval, executor)
 	}()
 
 	return queue, nil
@@ -1388,10 +1441,11 @@ func (s *Scheduler) executeTaskRun(
 	triggerType string,
 	approved *deletePlan,
 	checkingCircuit bool,
-	forceFullScan bool,
+	fullScanReason string,
 	fullInterval time.Duration,
 	executor *Executor,
 ) {
+	forceFullScan := fullScanReason != ""
 	now := time.Now()
 	run := RunRecord{
 		ID:          ulid.Make().String(),
@@ -1678,20 +1732,38 @@ func (s *Scheduler) executeTaskRun(
 	canUseCachedLocal := !forceFullScan && hasLocalTreeLoad && watchComplete && watchSynced &&
 		watchEpoch == watchSyncedEpoch && (hasCompletedFull || len(existingLocal) > 0)
 
-	var (
-		dirtyPaths    []string
-		dirtyOverflow = true
-	)
-	if triggerType == TriggerWatch {
-		if w != nil {
-			dirtyPaths, dirtyOverflow = w.TakeDirtyPaths(spec.ID)
+	// Decide how much of the local tree must be re-read and record why.
+	var dirty DirtySnapshot
+	localFullReason := ""
+	if triggerType == TriggerWatch || canUseCachedLocal {
+		if w != nil && (triggerType == TriggerWatch || w.HasDirty(spec.ID)) {
+			dirty = w.TakeDirty(spec.ID)
 		}
-	} else if canUseCachedLocal && w != nil {
-		if w.HasDirty(spec.ID) {
-			dirtyPaths, dirtyOverflow = w.TakeDirtyPaths(spec.ID)
-		} else {
-			dirtyOverflow = false
+	}
+	switch {
+	case forceFullScan:
+		localFullReason = fullScanReason
+	case triggerType == TriggerManual:
+		localFullReason = "手动同步执行完整本地扫描"
+	case !hasLocalTreeLoad || (!hasCompletedFull && len(existingLocal) == 0):
+		localFullReason = "尚无本地目录树缓存"
+	case !spec.WatchEnabled || w == nil:
+		localFullReason = "未开启本地实时监听"
+	case !watchComplete:
+		localFullReason = "本地实时监听覆盖不完整（inotify 配额不足或监听出错）"
+	case !watchSynced || watchEpoch != watchSyncedEpoch:
+		localFullReason = "本地监听已重建，需要重新建立目录树基准"
+	case dirty.Overflow:
+		localFullReason = dirty.Reason
+		if localFullReason == "" {
+			localFullReason = "本地变更过多"
 		}
+	}
+	dirtyPaths := dirty.Paths
+	// Remote refresh may only rely on the dirty set when it describes every local change.
+	dirtyKnown := localFullReason == "" || (triggerType == TriggerWatch && !dirty.Overflow)
+	if !dirtyKnown {
+		dirtyPaths = nil
 	}
 
 	hasCachedRemote := len(existingRemote) > 0 || hasCompletedFull
@@ -1719,30 +1791,46 @@ func (s *Scheduler) executeTaskRun(
 		scanWG      sync.WaitGroup
 	)
 	runLocalScan := func() {
-		if canUseCachedLocal && triggerType != TriggerManual && !dirtyOverflow {
-			if len(dirtyPaths) == 0 {
+		if localFullReason == "" {
+			var (
+				partialSnap   map[string]LocalEntry
+				partialReport LocalScanReport
+				needFull      bool
+				partialErr    error
+			)
+			switch {
+			case len(dirty.Dirs) > 0:
+				partialSnap, partialReport, needFull, partialErr = scanLocalDirtyDirsWithNFC(
+					scanCtx, localRoot, ignore, baseline, existingLocal, dirty.Dirs, caps.PreferredHash, sizeFilter, spec.NormalizeNFC,
+				)
+				run.LocalScanType, run.LocalScanReason = LocalScanPartial, dirty.Reason
+			case len(dirtyPaths) > 0:
+				partialSnap, partialReport, needFull, partialErr = scanLocalPartialPathsWithNFC(
+					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, sizeFilter, spec.NormalizeNFC,
+				)
+				run.LocalScanType = LocalScanIncremental
+				run.LocalScanReason = fmt.Sprintf("实时监听记录 %d 个变更路径，逐个刷新", len(dirtyPaths))
+			default:
 				localSnap = applyLocalSizeLimit(existingLocal, sizeFilter)
+				localFull = false
+				run.LocalScanType, run.LocalScanReason = LocalScanIncremental, "本地无变更，复用目录树缓存"
+				return
+			}
+			if partialErr != nil {
+				localReport = partialReport
+				localErr = partialErr
+				cancelScan()
+				return
+			}
+			if !needFull {
+				localSnap = partialSnap
+				localReport = partialReport
 				localFull = false
 				return
 			}
-			if len(dirtyPaths) <= maxPartialLocalPaths {
-				partialSnap, partialReport, needFull, partialErr := scanLocalPartialPathsWithNFC(
-					scanCtx, localRoot, ignore, baseline, existingLocal, dirtyPaths, caps.PreferredHash, sizeFilter, spec.NormalizeNFC,
-				)
-				if partialErr != nil {
-					localReport = partialReport
-					localErr = partialErr
-					cancelScan()
-					return
-				}
-				if !needFull {
-					localSnap = partialSnap
-					localReport = partialReport
-					localFull = false
-					return
-				}
-			}
+			localFullReason = "同步根目录本身发生变化"
 		}
+		run.LocalScanType, run.LocalScanReason = LocalScanFull, localFullReason
 		localSnap, localReport, localErr = scanLocalRootWithNFC(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
 		localFull = true
 		if localErr != nil {
@@ -1782,8 +1870,8 @@ func (s *Scheduler) executeTaskRun(
 			// parent directories (or reusing the cached remote tree under upload_only+local_wins).
 			if triggerType == TriggerWatch && !forceFullScan && !caps.SupportsDelta &&
 				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
-				dirtyDirs := collectDirtyParentDirs(dirtyPaths, spec.NormalizeNFC)
-				if !dirtyOverflow && len(dirtyDirs) > 0 && len(dirtyDirs) <= maxPartialWatchDirs {
+				dirtyDirs := collectDirtyRemoteDirs(dirty.Dirs, dirtyPaths, spec.NormalizeNFC)
+				if dirtyKnown && len(dirtyDirs) > 0 && len(dirtyDirs) <= max(maxPartialWatchDirs, dirty.DirLimit) {
 					remoteSnap, remoteErr = scanRemotePartialDirsWithNFC(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC)
 					remoteFull = false
 					if remoteErr != nil {
@@ -1869,6 +1957,7 @@ func (s *Scheduler) executeTaskRun(
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && (!remoteFull || !localFull) {
 		if !localFull {
+			run.LocalScanType, run.LocalScanReason = LocalScanFull, "删除计划触发防误删保护，需要全量复核"
 			localSnap, localReport, localErr = scanLocalRootWithNFC(runCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
 			if localErr != nil {
 				if finishIfCanceled() {
@@ -2202,6 +2291,10 @@ func (s *Scheduler) broadcastTaskState(taskID, status, lastErr string, run *RunR
 		payload["failed_cnt"] = run.FailedCnt
 		payload["bytes_up"] = run.BytesUp
 		payload["bytes_down"] = run.BytesDown
+		if run.LocalScanType != "" {
+			payload["local_scan_type"] = run.LocalScanType
+			payload["local_scan_reason"] = run.LocalScanReason
+		}
 	}
 	s.events.Broadcast("task.state", payload)
 }
@@ -2212,6 +2305,31 @@ func buildTaskIgnoreMatcher(userRules []string) *IgnoreMatcher {
 	combined = append(combined, defaults...)
 	combined = append(combined, userRules...)
 	return NewIgnoreMatcher(combined)
+}
+
+// collectDirtyRemoteDirs lists the remote directories whose direct children may
+// differ after the given local changes: parents of changed paths, merged dirty
+// dirs, and the parents of recursively changed dirs.
+func collectDirtyRemoteDirs(dirs []DirtyDir, dirtyPaths []string, normalizeNFC bool) []string {
+	if len(dirs) == 0 {
+		return collectDirtyParentDirs(dirtyPaths, normalizeNFC)
+	}
+	seen := make(map[string]struct{}, len(dirs)*2)
+	out := make([]string, 0, len(dirs)*2)
+	add := func(p string) {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, d := range dirs {
+		norm := NormalizeRelPathNFC(NormalizeRelPath(d.RelPath), normalizeNFC)
+		if d.Recursive {
+			add(ParentPath(norm))
+		}
+		add(norm)
+	}
+	return out
 }
 
 func collectDirtyParentDirs(dirtyPaths []string, normalizeNFC bool) []string {

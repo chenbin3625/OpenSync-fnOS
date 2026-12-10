@@ -542,6 +542,20 @@ func (a *StoreEngineAdapter) GlobalSyncFoldersPerRemote(ctx context.Context) (in
 	return settings.SyncFoldersPerRemote, err
 }
 
+func (a *StoreEngineAdapter) GlobalWatchThresholds(ctx context.Context) (engine.WatchThresholds, error) {
+	settings, err := a.store.GetSettings(ctx)
+	return WatchThresholdsFromSettings(settings), err
+}
+
+// WatchThresholdsFromSettings maps persisted settings to engine watch thresholds.
+func WatchThresholdsFromSettings(settings config.AppSettings) engine.WatchThresholds {
+	return engine.WatchThresholds{
+		DirtyPathLimit: settings.WatchDirtyPathLimit,
+		DirtyDirLimit:  settings.WatchDirtyDirLimit,
+		QuotaPercent:   settings.WatchQuotaPercent,
+	}
+}
+
 func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {
 	return a.store.UpdateTaskLastFullScanAt(ctx, taskID, ts)
 }
@@ -756,6 +770,9 @@ func toStoreRun(r engine.RunRecord) store.SyncRun {
 		ErrorSummary:  r.ErrorSummary,
 		StartedAt:     r.StartedAt,
 		FinishedAt:    r.FinishedAt,
+
+		LocalScanType:   r.LocalScanType,
+		LocalScanReason: r.LocalScanReason,
 	}
 }
 

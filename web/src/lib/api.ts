@@ -149,6 +149,12 @@ export interface AppSettings {
   strict_hash_verification: boolean;
   enable_beta_bidi_sync: boolean;
   auto_check_updates?: boolean;
+  /** 0 表示按目录规模自动 */
+  watch_dirty_path_limit?: number;
+  /** 0 表示按目录规模自动 */
+  watch_dirty_dir_limit?: number;
+  /** 0 表示默认 80% */
+  watch_quota_percent?: number;
 }
 
 export interface ReleaseAsset {
@@ -685,8 +691,18 @@ export interface SyncTaskItem {
   last_error: string;
   delete_plan_id?: string;
   audit_running?: boolean;
+  last_local_scan?: LocalScanInfo;
   last_sync_at: number;
   created_at: number;
+}
+
+export type LocalScanType = 'incremental' | 'partial' | 'full';
+
+export interface LocalScanInfo {
+  run_id: string;
+  type: LocalScanType;
+  reason: string;
+  scanned_at: number;
 }
 
 export type AuditItemStatus = 'match' | 'mismatch' | 'unverifiable' | 'skipped' | 'error';
@@ -754,6 +770,8 @@ export interface SyncRunItem {
   error_summary: string;
   started_at: number;
   finished_at: number;
+  local_scan_type?: LocalScanType | '';
+  local_scan_reason?: string;
 }
 
 export interface SyncActionItem {

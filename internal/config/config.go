@@ -39,6 +39,31 @@ const (
 	MaxSyncFoldersPerRemote     = 3
 )
 
+// Bounds for the local watch thresholds; 0 means "automatic".
+const (
+	MinWatchDirtyPathLimit = 16
+	MaxWatchDirtyPathLimit = 100000
+	MinWatchDirtyDirLimit  = 1
+	MaxWatchDirtyDirLimit  = 10000
+	MinWatchQuotaPercent   = 10
+	MaxWatchQuotaPercent   = 100
+)
+
+// ClampWatchThreshold keeps 0 (automatic) and clamps other values into [lo, hi].
+func ClampWatchThreshold(v, lo, hi int) int {
+	if v <= 0 {
+		return 0
+	}
+	return min(max(v, lo), hi)
+}
+
+// NormalizeWatchThresholds clamps the watch threshold fields in place.
+func (s *AppSettings) NormalizeWatchThresholds() {
+	s.WatchDirtyPathLimit = ClampWatchThreshold(s.WatchDirtyPathLimit, MinWatchDirtyPathLimit, MaxWatchDirtyPathLimit)
+	s.WatchDirtyDirLimit = ClampWatchThreshold(s.WatchDirtyDirLimit, MinWatchDirtyDirLimit, MaxWatchDirtyDirLimit)
+	s.WatchQuotaPercent = ClampWatchThreshold(s.WatchQuotaPercent, MinWatchQuotaPercent, MaxWatchQuotaPercent)
+}
+
 // AppSettings represents persisted global settings in SQLite app_settings.
 type AppSettings struct {
 	ProxyURL               string             `json:"proxy_url"`
@@ -57,6 +82,10 @@ type AppSettings struct {
 	StrictHashVerification bool               `json:"strict_hash_verification"`
 	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
 	AutoCheckUpdates       bool               `json:"auto_check_updates"`
+	// Local watch thresholds; 0 selects the automatic default.
+	WatchDirtyPathLimit int `json:"watch_dirty_path_limit"`
+	WatchDirtyDirLimit  int `json:"watch_dirty_dir_limit"`
+	WatchQuotaPercent   int `json:"watch_quota_percent"`
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation

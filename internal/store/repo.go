@@ -366,6 +366,7 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 	} else if settings.AuditIntervalDays > 365 {
 		settings.AuditIntervalDays = 365
 	}
+	settings.NormalizeWatchThresholds()
 	return settings, nil
 }
 

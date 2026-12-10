@@ -28,6 +28,9 @@ type SyncRun struct {
 	ErrorSummary  string `json:"error_summary"`
 	StartedAt     int64  `json:"started_at"`
 	FinishedAt    int64  `json:"finished_at"`
+	// LocalScanType is incremental | partial | full; empty before the scan finished.
+	LocalScanType   string `json:"local_scan_type"`
+	LocalScanReason string `json:"local_scan_reason"`
 }
 
 // SyncActionRow maps directly to a row in the sync_actions table.
@@ -64,12 +67,14 @@ func (s *Store) CreateSyncRun(ctx context.Context, run SyncRun) error {
 		INSERT INTO sync_runs(
 			id, task_id, trigger_type, status,
 			files_scanned, uploaded_cnt, downloaded_cnt, moved_cnt, deleted_cnt, conflict_cnt, failed_cnt,
-			bytes_up, bytes_down, error_summary, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			bytes_up, bytes_down, error_summary, started_at, finished_at,
+			local_scan_type, local_scan_reason
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		run.ID, run.TaskID, run.TriggerType, run.Status,
 		run.FilesScanned, run.UploadedCnt, run.DownloadedCnt, run.MovedCnt, run.DeletedCnt, run.ConflictCnt, run.FailedCnt,
 		run.BytesUp, run.BytesDown, run.ErrorSummary, run.StartedAt, run.FinishedAt,
+		run.LocalScanType, run.LocalScanReason,
 	)
 	if err != nil {
 		return fmt.Errorf("create sync run %s: %w", run.ID, err)
@@ -90,7 +95,9 @@ const updateSyncRunSQL = `
 		    bytes_up = ?,
 		    bytes_down = ?,
 		    error_summary = ?,
-		    finished_at = ?
+		    finished_at = ?,
+		    local_scan_type = ?,
+		    local_scan_reason = ?
 		WHERE id = ?`
 
 func syncRunUpdateArgs(run SyncRun) []any {
@@ -98,6 +105,7 @@ func syncRunUpdateArgs(run SyncRun) []any {
 		run.Status,
 		run.FilesScanned, run.UploadedCnt, run.DownloadedCnt, run.MovedCnt, run.DeletedCnt, run.ConflictCnt, run.FailedCnt,
 		run.BytesUp, run.BytesDown, run.ErrorSummary, run.FinishedAt,
+		run.LocalScanType, run.LocalScanReason,
 		run.ID,
 	}
 }
@@ -223,6 +231,40 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 	return count, nil
 }
 
+// LocalScanInfo describes how a task's most recent finished run read the local tree.
+type LocalScanInfo struct {
+	RunID     string `json:"run_id"`
+	Type      string `json:"type"`
+	Reason    string `json:"reason"`
+	ScannedAt int64  `json:"scanned_at"`
+}
+
+// LatestLocalScans returns, per task, the local scan of its most recent run that recorded one.
+func (s *Store) LatestLocalScans(ctx context.Context) (map[string]LocalScanInfo, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT t.id, r.id, r.local_scan_type, r.local_scan_reason, r.started_at
+		FROM sync_tasks t
+		JOIN sync_runs r ON r.rowid = (
+			SELECT x.rowid FROM sync_runs x
+			WHERE x.task_id = t.id AND x.local_scan_type != ''
+			ORDER BY x.started_at DESC, x.rowid DESC LIMIT 1
+		);`)
+	if err != nil {
+		return nil, fmt.Errorf("query latest local scans: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]LocalScanInfo)
+	for rows.Next() {
+		var taskID string
+		var info LocalScanInfo
+		if err := rows.Scan(&taskID, &info.RunID, &info.Type, &info.Reason, &info.ScannedAt); err != nil {
+			return nil, fmt.Errorf("scan latest local scan: %w", err)
+		}
+		out[taskID] = info
+	}
+	return out, rows.Err()
+}
+
 // ListSyncRuns returns recent sync runs optionally filtered by taskID.
 func (s *Store) ListSyncRuns(ctx context.Context, taskID string, limit int) ([]SyncRun, error) {
 	return s.ListSyncRunsByFilter(ctx, taskID, "", limit)
@@ -236,7 +278,8 @@ func (s *Store) ListSyncRunsByFilter(ctx context.Context, taskID, remoteID strin
 	query := `
 		SELECT id, task_id, trigger_type, status,
 		       files_scanned, uploaded_cnt, downloaded_cnt, moved_cnt, deleted_cnt, conflict_cnt, failed_cnt,
-		       bytes_up, bytes_down, error_summary, started_at, finished_at
+		       bytes_up, bytes_down, error_summary, started_at, finished_at,
+		       local_scan_type, local_scan_reason
 		FROM sync_runs WHERE 1=1
 	`
 	args := make([]any, 0, 3)
@@ -264,6 +307,7 @@ func (s *Store) ListSyncRunsByFilter(ctx context.Context, taskID, remoteID strin
 			&r.ID, &r.TaskID, &r.TriggerType, &r.Status,
 			&r.FilesScanned, &r.UploadedCnt, &r.DownloadedCnt, &r.MovedCnt, &r.DeletedCnt, &r.ConflictCnt, &r.FailedCnt,
 			&r.BytesUp, &r.BytesDown, &r.ErrorSummary, &r.StartedAt, &r.FinishedAt,
+			&r.LocalScanType, &r.LocalScanReason,
 		); err != nil {
 			return nil, fmt.Errorf("scan sync run: %w", err)
 		}

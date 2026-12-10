@@ -360,6 +360,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_INTERVAL", "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验")
 		return
 	}
+	if settings.WatchDirtyPathLimit < 0 || settings.WatchDirtyDirLimit < 0 || settings.WatchQuotaPercent < 0 {
+		writeError(w, http.StatusBadRequest, "INVALID_WATCH_THRESHOLD", "本地监听阈值不能为负数，0 表示自动")
+		return
+	}
+	if settings.WatchQuotaPercent > config.MaxWatchQuotaPercent {
+		writeError(w, http.StatusBadRequest, "INVALID_WATCH_QUOTA_PERCENT", "inotify 配额占用比例不能超过 100%")
+		return
+	}
+	settings.NormalizeWatchThresholds()
 	settings.EnableBetaBidiSync = true
 	save := func() error { return s.store.SaveSettings(r.Context(), settings) }
 	var err error
@@ -371,6 +380,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
 		return
+	}
+	if s.scheduler != nil {
+		s.scheduler.UpdateWatchThresholds(WatchThresholdsFromSettings(settings))
 	}
 	writeData(w, http.StatusOK, settings)
 }
@@ -924,14 +936,23 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
 		return
 	}
+	scans, err := s.store.LatestLocalScans(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return
+	}
 	type taskResponse struct {
 		store.SyncTask
-		DeletePlanID string `json:"delete_plan_id,omitempty"`
-		AuditRunning bool   `json:"audit_running"`
+		DeletePlanID  string               `json:"delete_plan_id,omitempty"`
+		AuditRunning  bool                 `json:"audit_running"`
+		LastLocalScan *store.LocalScanInfo `json:"last_local_scan,omitempty"`
 	}
 	response := make([]taskResponse, len(tasks))
 	for i, task := range tasks {
 		response[i].SyncTask = task
+		if scan, ok := scans[task.ID]; ok {
+			response[i].LastLocalScan = &scan
+		}
 		if s.scheduler == nil {
 			continue
 		}
