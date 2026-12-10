@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 // ossCredentials holds temporary STS credentials returned by 115 /open/upload/get_token.
@@ -51,10 +53,11 @@ func encodeOSSCallback(spec *callbackSpec) ossCallbackHeaders {
 // ossServiceError represents an XML error response from Aliyun OSS.
 type ossServiceError struct {
 	HTTPStatus int
-	Code       string `xml:"Code"`
-	Message    string `xml:"Message"`
-	RequestID  string `xml:"RequestId"`
-	HostID     string `xml:"HostId"`
+	Code       string        `xml:"Code"`
+	Message    string        `xml:"Message"`
+	RequestID  string        `xml:"RequestId"`
+	HostID     string        `xml:"HostId"`
+	RetryAfter time.Duration `xml:"-"`
 	RawBody    string
 }
 
@@ -105,14 +108,37 @@ type ossClient struct {
 	httpClient    *http.Client
 	uploadBaseURL string
 	userAgent     string
+	pacer         *provider.AdaptivePacer
 }
 
-func newOSSClient(httpClient *http.Client, uploadBaseURL, userAgent string) *ossClient {
+func newOSSClient(httpClient *http.Client, uploadBaseURL, userAgent string, pacers ...*provider.AdaptivePacer) *ossClient {
+	var pacer *provider.AdaptivePacer
+	if len(pacers) > 0 {
+		pacer = pacers[0]
+	}
 	return &ossClient{
 		httpClient:    httpClient,
 		uploadBaseURL: strings.TrimRight(strings.TrimSpace(uploadBaseURL), "/"),
 		userAgent:     userAgent,
+		pacer:         pacer,
 	}
+}
+
+func (o *ossClient) waitPacer(ctx context.Context) error {
+	if o.pacer == nil {
+		return ctx.Err()
+	}
+	return o.pacer.Wait(ctx)
+}
+
+func (o *ossClient) recordResponse(resp *http.Response) time.Duration {
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		o.pacer.OnRateLimit(retryAfter)
+	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		o.pacer.OnSuccess()
+	}
+	return retryAfter
 }
 
 // buildOSSObjectURL builds the request URL for an OSS object operation.
@@ -257,7 +283,7 @@ func buildCanonicalizedOSSResource(bucket, object string, subresources map[strin
 	return resource + "?" + strings.Join(parts, "&")
 }
 
-func parseOSSError(statusCode int, body []byte) error {
+func parseOSSError(statusCode int, body []byte) *ossServiceError {
 	e := &ossServiceError{
 		HTTPStatus: statusCode,
 		RawBody:    strings.TrimSpace(string(body)),
@@ -302,18 +328,24 @@ func (o *ossClient) putObject(
 	}
 	signOSSRequest(req, creds, bucket, object, nil, time.Now())
 
+	if err := o.waitPacer(ctx); err != nil {
+		return nil, err
+	}
 	resp, err := o.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	retryAfter := o.recordResponse(resp)
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if readErr != nil {
 		return nil, readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseOSSError(resp.StatusCode, raw)
+		ossErr := parseOSSError(resp.StatusCode, raw)
+		ossErr.RetryAfter = retryAfter
+		return nil, ossErr
 	}
 	if cb.Callback != "" && resp.StatusCode != http.StatusOK {
 		return nil, parseOSSError(resp.StatusCode, raw)
@@ -349,18 +381,24 @@ func (o *ossClient) initiateMultipartUpload(
 	}
 	signOSSRequest(req, creds, bucket, object, subresources, time.Now())
 
+	if err := o.waitPacer(ctx); err != nil {
+		return "", err
+	}
 	resp, err := o.httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	retryAfter := o.recordResponse(resp)
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if readErr != nil {
 		return "", readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseOSSError(resp.StatusCode, raw)
+		ossErr := parseOSSError(resp.StatusCode, raw)
+		ossErr.RetryAfter = retryAfter
+		return "", ossErr
 	}
 	var res ossInitiateMultipartResult
 	if err := xml.Unmarshal(raw, &res); err != nil {
@@ -401,18 +439,24 @@ func (o *ossClient) uploadPart(
 	}
 	signOSSRequest(req, creds, bucket, object, subresources, time.Now())
 
+	if err := o.waitPacer(ctx); err != nil {
+		return "", err
+	}
 	resp, err := o.httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	retryAfter := o.recordResponse(resp)
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if readErr != nil {
 		return "", readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseOSSError(resp.StatusCode, raw)
+		ossErr := parseOSSError(resp.StatusCode, raw)
+		ossErr.RetryAfter = retryAfter
+		return "", ossErr
 	}
 	etag := strings.TrimSpace(resp.Header.Get("ETag"))
 	if etag == "" {
@@ -464,18 +508,24 @@ func (o *ossClient) completeMultipartUpload(
 	}
 	signOSSRequest(req, creds, bucket, object, subresources, time.Now())
 
+	if err := o.waitPacer(ctx); err != nil {
+		return nil, err
+	}
 	resp, err := o.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	retryAfter := o.recordResponse(resp)
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if readErr != nil {
 		return nil, readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseOSSError(resp.StatusCode, raw)
+		ossErr := parseOSSError(resp.StatusCode, raw)
+		ossErr.RetryAfter = retryAfter
+		return nil, ossErr
 	}
 	if cb.Callback != "" && resp.StatusCode != http.StatusOK {
 		return nil, parseOSSError(resp.StatusCode, raw)
@@ -504,11 +554,15 @@ func (o *ossClient) abortMultipartUpload(
 	}
 	signOSSRequest(req, creds, bucket, object, subresources, time.Now())
 
+	if err := o.waitPacer(ctx); err != nil {
+		return err
+	}
 	resp, err := o.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	_ = o.recordResponse(resp)
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return nil
 }

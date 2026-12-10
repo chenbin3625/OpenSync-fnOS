@@ -576,7 +576,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	effectiveQPS := resolveEffectiveQPS(spec)
-	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
+	rcloneCtx := withPacerContext(buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS), pacer)
 	var rfs fs.Fs
 	open := func() error {
 		var openErr error
@@ -986,6 +986,7 @@ func (f *Factory) openDirectPan115(
 			if refreshTok != "" {
 				values["refresh_token"] = refreshTok
 			}
+			values["token_expires_at"] = ""
 			if !exp.IsZero() {
 				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
 			}

@@ -64,8 +64,16 @@ type Client struct {
 func NewClient(opts provider.Pan115Options) (*Client, error) {
 	accessToken := strings.TrimSpace(opts.AccessToken)
 	refreshToken := strings.TrimSpace(opts.RefreshToken)
-	if accessToken == "" && refreshToken == "" {
-		return nil, errors.New("pan115: access_token or refresh_token is required")
+	validationConfig := map[string]string{
+		"access_token":   accessToken,
+		"refresh_token":  refreshToken,
+		"root_folder_id": opts.RootFolderID,
+	}
+	if !opts.TokenExpiresAt.IsZero() {
+		validationConfig["token_expires_at"] = opts.TokenExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	if err := ValidateConfig(validationConfig); err != nil {
+		return nil, err
 	}
 
 	rootID, err := parseRootFolderID(opts.RootFolderID)
@@ -145,7 +153,7 @@ func NewClient(opts provider.Pan115Options) (*Client, error) {
 		pacer:             pacer,
 		httpClient:        httpClient,
 		streamClient:      streamClient,
-		oss:               newOSSClient(streamClient, uploadBase, ua),
+		oss:               newOSSClient(streamClient, uploadBase, ua, pacer),
 		accessToken:       accessToken,
 		refreshToken:      refreshToken,
 		tokenExpiresAt:    opts.TokenExpiresAt.UTC(),
@@ -323,6 +331,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		}
 
+		if err := c.waitPacer(ctx); err != nil {
+			return nil, err
+		}
 		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			return nil, err
@@ -340,6 +351,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			_ = resp.Body.Close()
 			c.onRateLimit(retryAfter)
 			return nil, &provider.RateLimitError{RetryAfter: retryAfter, Message: "115 download rate limited"}
+		}
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+			c.onSuccess()
 		}
 
 		if resp.StatusCode == http.StatusNotFound {
@@ -1188,7 +1202,7 @@ func mapError(err error) error {
 	var ossErr *ossServiceError
 	if errors.As(err, &ossErr) {
 		if ossErr.HTTPStatus == http.StatusTooManyRequests {
-			return &provider.RateLimitError{Message: ossErr.Error()}
+			return &provider.RateLimitError{RetryAfter: ossErr.RetryAfter, Message: ossErr.Error()}
 		}
 		if ossErr.HTTPStatus == http.StatusNotFound {
 			return fmt.Errorf("%w: %w", provider.ErrNotFound, ossErr)

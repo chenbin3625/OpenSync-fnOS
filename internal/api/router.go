@@ -23,6 +23,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -735,7 +736,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		req.Config = map[string]string{}
 	}
 	switch req.Driver {
-	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case "pan115":
+		if err := pan115.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PAN115_CONFIG", err.Error())
+			return
+		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
 		driver := provider.DriverType(req.Driver)
 		if err := provider.ValidateInternationalRcloneConfig(driver, req.Config); err != nil {

@@ -601,6 +601,7 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
+		Pacer:              pacerFromContext(ctx),
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		PassportBaseURL:    strings.TrimSpace(get("passport_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
@@ -611,6 +612,7 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 			if refreshTok != "" {
 				m.Set("refresh_token", refreshTok)
 			}
+			m.Set("token_expires_at", "")
 			if !exp.IsZero() {
 				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
 			}
