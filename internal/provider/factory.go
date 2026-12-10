@@ -534,6 +534,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
+		openers.quarkPacer = pacer
 	case DriverPan123:
 		openers.pan123 = f.pan123Opener
 	case DriverCloud189:
