@@ -193,7 +193,7 @@ export interface RemoteItem {
   crypt_enabled: boolean;
   crypt_config?: Record<string, string>;
   rate_limit_qps: number;
-  polling_interval_sec?: number;
+	polling_interval_sec?: number;
   bandwidth_up_kbps?: number;
   bandwidth_down_kbps?: number;
   schedule_enabled?: boolean;
@@ -278,6 +278,47 @@ export interface GDriveAuthStartResult {
 export interface GDriveAuthExchangeResult {
   token_json: string;
   expiry?: string;
+}
+
+export interface ProviderOAuthStartResult {
+  session_id: string;
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface ProviderOAuthExchangeResult {
+  token_json: string;
+  expiry?: string;
+  access_token?: string;
+  refresh_token?: string;
+  token_type?: string;
+}
+
+export interface ICloudDriveAuthOption {
+  value: string;
+  help?: string;
+}
+
+export interface ICloudDriveAuthStep {
+  state?: string;
+  prompt?: string;
+  input_name?: string;
+  options?: ICloudDriveAuthOption[];
+  done: boolean;
+  apple_id?: string;
+  client_id?: string;
+  trust_token?: string;
+  cookies?: string;
+}
+
+export interface ICloudDriveAuthStartResult {
+  session_id: string;
+  step: ICloudDriveAuthStep;
+}
+
+export interface ICloudDriveAuthStepResult {
+  step: ICloudDriveAuthStep;
 }
 
 export interface QuarkVerifyResult {
@@ -547,6 +588,43 @@ export interface XunleiVerifyPayload {
 
 export interface XunleiVerifyResult {
   valid: boolean;
+}
+
+export interface GuangYaPanVerifyPayload {
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  client_id?: string;
+  root_folder_id?: string;
+  proxy_url?: string;
+}
+
+export interface GuangYaPanVerifyResult {
+  valid: boolean;
+  sub?: string;
+  name?: string;
+  nickname?: string;
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  used_bytes?: number;
+  total_bytes?: number;
+}
+
+export interface GuangYaPanQRStartResult {
+  session_id: string;
+  qr_code_url: string;
+  qr_code_image: string;
+  expires_in: number;
+}
+
+export interface GuangYaPanQRPollResult {
+  status: 'waiting' | 'confirmed' | 'expired' | 'denied';
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  sub?: string;
+  message?: string;
 }
 
 export interface PikPakVerifyPayload {
@@ -831,6 +909,96 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  startDropboxOAuth: (payload: {
+    client_id: string;
+    client_secret?: string;
+    redirect_uri?: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthStartResult>('api/v1/remotes/oauth/dropbox/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exchangeDropboxOAuth: (payload: {
+    session_id: string;
+    callback_input: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthExchangeResult>('api/v1/remotes/oauth/dropbox/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startHuaweiDriveOAuth: (payload: {
+    client_id: string;
+    client_secret: string;
+    redirect_uri?: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthStartResult>('api/v1/remotes/oauth/huaweidrive/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exchangeHuaweiDriveOAuth: (payload: {
+    session_id: string;
+    callback_input: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthExchangeResult>('api/v1/remotes/oauth/huaweidrive/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startAliyunDriveOAuth: (payload: {
+    client_id: string;
+    client_secret: string;
+    redirect_uri?: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthStartResult>('api/v1/remotes/oauth/aliyundrive/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exchangeAliyunDriveOAuth: (payload: {
+    session_id: string;
+    callback_input: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthExchangeResult>('api/v1/remotes/oauth/aliyundrive/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startBaiduPanOAuth: (payload: {
+    client_id: string;
+    client_secret: string;
+    redirect_uri?: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthStartResult>('api/v1/remotes/oauth/baidupan/auth-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exchangeBaiduPanOAuth: (payload: {
+    session_id: string;
+    callback_input: string;
+    proxy_url?: string;
+  }) =>
+    request<ProviderOAuthExchangeResult>('api/v1/remotes/oauth/baidupan/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startICloudDriveAuth: (payload: {
+    apple_id: string;
+    password: string;
+    client_id?: string;
+  }) =>
+    request<ICloudDriveAuthStartResult>('api/v1/remotes/oauth/iclouddrive/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  stepICloudDriveAuth: (payload: { session_id: string; result: string }) =>
+    request<ICloudDriveAuthStepResult>('api/v1/remotes/oauth/iclouddrive/step', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   verifyQuarkCookie: (payload: {
     cookie: string;
     provider?: 'quark' | 'uc';
@@ -923,6 +1091,22 @@ export const api = {
     request<XunleiVerifyResult>('api/v1/remotes/xunlei/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  verifyGuangYaPan: (payload: GuangYaPanVerifyPayload) =>
+    request<GuangYaPanVerifyResult>('api/v1/remotes/guangyapan/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startGuangYaPanQR: (payload?: { client_id?: string; proxy_url?: string }) =>
+    request<GuangYaPanQRStartResult>('api/v1/remotes/guangyapan/qr/start', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  pollGuangYaPanQR: (sid: string) =>
+    request<GuangYaPanQRPollResult>(`api/v1/remotes/guangyapan/qr/${encodeURIComponent(sid)}`),
+  cancelGuangYaPanQR: (sid: string) =>
+    request<{ cancelled: string }>(`api/v1/remotes/guangyapan/qr/${encodeURIComponent(sid)}`, {
+      method: 'DELETE',
     }),
   verifyPikPak: (payload: PikPakVerifyPayload) =>
     request<PikPakVerifyResult>('api/v1/remotes/pikpak/verify', {
@@ -1044,7 +1228,9 @@ export const api = {
     }),
   diagnosticsDownloadUrl: () => apiUrl('api/v1/system/diagnostics'),
   checkUpdate: (force = false) =>
-    request<UpdateCheckResult>(`api/v1/system/update${force ? '?force=true' : ''}`),
+    request<UpdateCheckResult>(`api/v1/system/update${force ? '?force=true' : ''}`, {
+      cache: 'no-store',
+    }),
   updateAssetDownloadUrl: (assetName: string) =>
     apiUrl(`api/v1/system/update/download?asset=${encodeURIComponent(assetName)}`),
 };

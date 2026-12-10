@@ -28,7 +28,7 @@ func TestRemoteDeltaCapability(t *testing.T) {
 	}
 }
 
-func TestEffectiveTaskIntervals(t *testing.T) {
+func TestEffectiveTaskIntervalsInheritConnectionPeriod(t *testing.T) {
 	cases := []struct {
 		name      string
 		scan      int
@@ -37,11 +37,10 @@ func TestEffectiveTaskIntervals(t *testing.T) {
 		wantScan  int
 		wantDelta int
 	}{
-		{name: "no connection polling keeps task values", scan: 1800, delta: 120, wantScan: 1800, wantDelta: 120},
-		{name: "connection polling caps the task scan", scan: 1800, delta: 120, polling: 180, wantScan: 180, wantDelta: 120},
-		{name: "connection polling caps both intervals", scan: 1800, delta: 120, polling: 90, wantScan: 90, wantDelta: 90},
-		{name: "more frequent task interval wins", scan: 60, delta: 30, polling: 120, wantScan: 60, wantDelta: 30},
-		{name: "unset task interval uses connection polling", scan: 0, delta: 0, polling: 120, wantScan: 120, wantDelta: 120},
+		{name: "zero task values inherit connection", scan: 0, delta: 0, polling: 180, wantScan: 180, wantDelta: 180},
+		{name: "task overrides win", scan: 900, delta: 60, polling: 180, wantScan: 900, wantDelta: 60},
+		{name: "missing connection falls back to 30 minutes", scan: 0, delta: 0, polling: 0, wantScan: 1800, wantDelta: 1800},
+		{name: "only unset task value inherits", scan: 1800, delta: 0, polling: 120, wantScan: 1800, wantDelta: 120},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -44,6 +44,7 @@ import {
   getSyncDirectionArrow,
 } from '../../lib/cloudsync';
 import {
+  defaultConnectionPollingIntervalSec,
   formatBytes,
   formatDuration,
   formatSpeed,
@@ -826,8 +827,12 @@ export default function OverviewTab({
           size="small"
           data={[
             {
-              key: '轮询周期',
-              value: <span className="cs-mono">{remote.polling_interval_sec || 120}s</span>,
+              key: '处理周期',
+              value: (
+                <span className="cs-mono">
+                  {remote.polling_interval_sec || defaultConnectionPollingIntervalSec(remote.driver, remote.crypt_enabled)}s
+                </span>
+              ),
             },
             {
               key: '连接限速',

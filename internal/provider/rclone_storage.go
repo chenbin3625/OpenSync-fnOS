@@ -52,6 +52,7 @@ type rcloneOpeners struct {
 	huaweidrive     func() (Backend, error)
 	wps             WPSOpener
 	xunlei          XunleiOpener
+	guangyapan      GuangYaPanOpener
 	s3              S3Opener
 	pikpak          PikPakOpener
 	pikpakSession   *PikPakSession

@@ -56,6 +56,7 @@ import {
   type OneDriveDeviceStartResult,
   type Pan123VerifyPayload,
   type Pan123VerifyResult,
+  type ProviderOAuthStartResult,
   type QuarkQRStartResult,
   type QuarkVerifyResult,
   type RemoteItem,
@@ -81,6 +82,7 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   DRIVER_META,
+  defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
   type DriverKey,
@@ -113,6 +115,12 @@ import XunleiAuthFields, {
   toXunleiConfigPayload,
   type XunleiAuthValues,
 } from './XunleiAuthFields';
+import GuangYaPanAuthFields, {
+  DEFAULT_GUANGYAPAN_AUTH_VALUES,
+  DEFAULT_GUANGYAPAN_CLIENT_ID,
+  toGuangYaPanConfigPayload,
+  type GuangYaPanAuthValues,
+} from './GuangYaPanAuthFields';
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
 
 const { Text } = Typography;
@@ -234,6 +242,7 @@ export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): n
   if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
+  if (drv === 'guangyapan') return 2.0;
   if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive' || drv === 'wps' || drv === 'xunlei' || drv === 'pikpak') return 3.0;
   return 0;
 }
@@ -656,6 +665,7 @@ export interface DriverAuthState extends Cloud139AuthState {
   s3Insecure: boolean;
   wps: WPSAuthState;
   xunlei: XunleiAuthValues;
+  guangyapan: GuangYaPanAuthValues;
   pikpak: PikPakAuthState;
   intl: InternationalRcloneAuthState;
 }
@@ -838,6 +848,7 @@ export function createDefaultDriverAuthState(): DriverAuthState {
 
     wps: { ...DEFAULT_WPS_AUTH_STATE },
     xunlei: { ...DEFAULT_XUNLEI_AUTH_VALUES },
+    guangyapan: { ...DEFAULT_GUANGYAPAN_AUTH_VALUES },
     pikpak: createDefaultPikPakAuthState(),
     intl: defaultInternationalRcloneAuthState(),
   };
@@ -1059,6 +1070,18 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       authBaseUrl: cfg.auth_base_url || '',
       uploadConcurrency: Math.min(16, Math.max(1, Number(cfg.upload_concurrency) || 3)),
     },
+    guangyapan: {
+      ...DEFAULT_GUANGYAPAN_AUTH_VALUES,
+      tab: cfg.access_token || cfg.refresh_token ? 'token' : 'qr',
+      accessToken: '',
+      refreshToken: '',
+      tokenExpiresAt: cfg.token_expires_at || '',
+      clientId:
+        cfg.client_id && !isMaskedPlaceholder(cfg.client_id)
+          ? cfg.client_id
+          : DEFAULT_GUANGYAPAN_CLIENT_ID,
+      rootFolderId: cfg.root_folder_id || '',
+    },
     pikpak: {
       ...createDefaultPikPakAuthState(),
       authMode: cfg.username ? 'password' : 'token',
@@ -1233,6 +1256,12 @@ export function validateAndBuildDriverConfig(params: {
     }
     if (!isEdit && !payload.refresh_token && !payload.access_token) {
       return { error: '请填写迅雷云盘 Refresh Token 或 Access Token' };
+    }
+    return { config: payload };
+  } else if (driver === 'guangyapan') {
+    const payload = toGuangYaPanConfigPayload(state.guangyapan);
+    if (!isEdit && !payload.access_token && !payload.refresh_token) {
+      return { error: '请先完成光鸭云盘扫码登录，或填写 Access Token / Refresh Token' };
     }
     return { config: payload };
   } else if (driver === 'pikpak') {
@@ -1539,6 +1568,15 @@ export function DriverAuthPanel({
   const [gdExchanging, setGdExchanging] = useState(false);
   const [gdTokenExpiry, setGdTokenExpiry] = useState('');
 
+  // Huawei Drive OAuth transient state
+  const [hwAuthStarting, setHwAuthStarting] = useState(false);
+  const [hwSession, setHwSession] = useState<ProviderOAuthStartResult | null>(null);
+  const [hwExchanging, setHwExchanging] = useState(false);
+  const [hwCallbackInput, setHwCallbackInput] = useState('');
+  const [hwTokenExpiry, setHwTokenExpiry] = useState('');
+  const [hwAuthorized, setHwAuthorized] = useState(false);
+  const [hwTab, setHwTab] = useState<'oauth' | 'token'>('oauth');
+
   // SFTP hostkey transient state
   const [sftpHostKeyLoading, setSftpHostKeyLoading] = useState(false);
   const [sftpHostKeyInfo, setSftpHostKeyInfo] = useState<SFTPHostKeyResult | null>(null);
@@ -1578,28 +1616,38 @@ export function DriverAuthPanel({
     setGdTokenExpiry('');
   }, []);
 
+  const resetHuaweiTransient = useCallback(() => {
+    setHwSession(null);
+    setHwCallbackInput('');
+    setHwTokenExpiry('');
+    setHwAuthorized(false);
+  }, []);
+
   // Reset transient states when deactivated or switching drivers
   useEffect(() => {
     if (!active) {
       resetOneDriveTransient();
       resetGDriveTransient();
+      resetHuaweiTransient();
       setQuarkVerifyResult(null);
       setUcVerifyResult(null);
       setP123VerifyResult(null);
       setSftpHostKeyInfo(null);
       setS3VerifyResult(null);
     }
-  }, [active, resetOneDriveTransient, resetGDriveTransient]);
+  }, [active, resetOneDriveTransient, resetGDriveTransient, resetHuaweiTransient]);
 
   useEffect(() => {
     resetOneDriveTransient();
     resetGDriveTransient();
+    resetHuaweiTransient();
+    setHwTab('oauth');
     setQuarkVerifyResult(null);
     setUcVerifyResult(null);
     setP123VerifyResult(null);
     setSftpHostKeyInfo(null);
     setS3VerifyResult(null);
-  }, [driver, resetOneDriveTransient, resetGDriveTransient]);
+  }, [driver, resetOneDriveTransient, resetGDriveTransient, resetHuaweiTransient]);
 
   const quarkQr = useQuarkQRSession({
     active: active && driver === 'quark' && state.quarkTab === 'qr',
@@ -2057,6 +2105,67 @@ export function DriverAuthPanel({
     }
   };
 
+  const handleStartHuaweiDriveAuth = async () => {
+    const requestGeneration = requestGenerationRef.current;
+    if (!state.huaweiClientId.trim() || !state.huaweiClientSecret.trim()) {
+      notify.warning('请先填写华为应用 Client ID 和 Client Secret');
+      return;
+    }
+    setHwAuthStarting(true);
+    setHwAuthorized(false);
+    setHwTokenExpiry('');
+    try {
+      const res = await api.startHuaweiDriveOAuth({
+        client_id: state.huaweiClientId.trim(),
+        client_secret: state.huaweiClientSecret.trim(),
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      if (requestGeneration !== requestGenerationRef.current) return;
+      setHwSession(res);
+      setHwCallbackInput('');
+      notify.success('已生成华为云空间授权链接，正在打开登录页…');
+      void openExternalUrl(res.auth_url);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '生成华为云空间授权链接失败');
+    } finally {
+      if (requestGeneration === requestGenerationRef.current) setHwAuthStarting(false);
+    }
+  };
+
+  const handleExchangeHuaweiDriveCode = async () => {
+    const requestGeneration = requestGenerationRef.current;
+    if (!hwSession?.session_id) {
+      notify.warning('请先点击「生成华为授权链接」创建授权会话');
+      return;
+    }
+    if (!hwCallbackInput.trim()) {
+      notify.warning('请粘贴浏览器重定向后的回调 URL 或授权码');
+      return;
+    }
+    setHwExchanging(true);
+    try {
+      const res = await api.exchangeHuaweiDriveOAuth({
+        session_id: hwSession.session_id,
+        callback_input: hwCallbackInput.trim(),
+        proxy_url: proxyUrl.trim() || undefined,
+      });
+      if (requestGeneration !== requestGenerationRef.current) return;
+      onChange({ huaweiTokenJson: res.token_json });
+      setHwTokenExpiry(res.expiry || '');
+      setHwAuthorized(true);
+      onVerifiedSummary?.('华为云空间已授权');
+      notify.success(
+        res.expiry
+          ? `华为云空间 Token 换取成功，已自动填入（有效期至 ${res.expiry}）`
+          : '华为云空间 Token 换取成功并已自动填入',
+      );
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '换取华为云空间 Token 失败');
+    } finally {
+      if (requestGeneration === requestGenerationRef.current) setHwExchanging(false);
+    }
+  };
+
   const handleFetchSFTPHostKey = async () => {
     const requestGeneration = requestGenerationRef.current;
     const host = state.sftpHost.trim();
@@ -2267,6 +2376,43 @@ export function DriverAuthPanel({
     );
   }
 
+  if (driver === 'guangyapan') {
+    return (
+      <GuangYaPanAuthFields
+        values={state.guangyapan}
+        onChange={(patch) => onChange({ guangyapan: { ...state.guangyapan, ...patch } })}
+        isEdit={isEdit}
+        existingConfig={existingConfig ?? {}}
+        active={active}
+        disabled={!active}
+        proxyUrl={proxyUrl}
+        onVerify={async (payload) => {
+          const result = await api.verifyGuangYaPan({
+            ...payload,
+            proxy_url: proxyUrl.trim() || undefined,
+          });
+          if (!result.valid) {
+            throw new Error('光鸭云盘凭据校验未通过');
+          }
+          const patch: Partial<GuangYaPanAuthValues> = {};
+          if (result.access_token?.trim()) patch.accessToken = result.access_token.trim();
+          if (result.refresh_token?.trim()) patch.refreshToken = result.refresh_token.trim();
+          if (result.token_expires_at?.trim()) patch.tokenExpiresAt = result.token_expires_at.trim();
+          if (Object.keys(patch).length > 0) {
+            onChange({
+              guangyapan: {
+                ...state.guangyapan,
+                ...patch,
+              },
+            });
+          }
+          onVerifiedSummary?.('光鸭云盘连接验证成功');
+          return result;
+        }}
+      />
+    );
+  }
+
   if (driver === 'pikpak') {
     return (
       <PikPakAuthFields
@@ -2315,6 +2461,7 @@ export function DriverAuthPanel({
         state={state.intl}
         onChange={(patch) => onChange({ intl: { ...state.intl, ...patch } })}
         isEdit={isEdit}
+        proxyUrl={proxyUrl}
       />
     );
   }
@@ -3114,36 +3261,156 @@ export function DriverAuthPanel({
   if (driver === 'huaweidrive') {
     return (
       <div style={SECTION_STYLE}>
-        <Text size="small" type="tertiary">
-          在 rclone 中用已启用云盘服务的华为应用授权，再粘贴同一应用的凭据及 Token JSON。{' '}
-          <a href="https://rclone.org/huaweidrive/" target="_blank" rel="noreferrer">rclone 授权说明</a>
-        </Text>
         <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE} htmlFor="huawei-client-id">Client ID</label>
-            <Input id="huawei-client-id" value={state.huaweiClientId} onChange={(value) => onChange({ huaweiClientId: value })} />
+            <label style={LABEL_STYLE} htmlFor="huawei-client-id">Client ID *</label>
+            <Input
+              id="huawei-client-id"
+              value={state.huaweiClientId}
+              placeholder="华为应用 OAuth Client ID"
+              onChange={(value) => {
+                onChange({ huaweiClientId: value });
+                resetHuaweiTransient();
+              }}
+            />
           </div>
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE} htmlFor="huawei-client-secret">Client Secret</label>
+            <label style={LABEL_STYLE} htmlFor="huawei-client-secret">
+              Client Secret{isEdit ? '（重新授权时填写）' : ' *'}
+            </label>
             <Input
               id="huawei-client-secret"
               mode="password"
               value={state.huaweiClientSecret}
-              placeholder={isEdit && state.huaweiHasClientSecret ? '已配置，留空沿用' : '华为应用的 OAuth Client Secret'}
-              onChange={(value) => onChange({ huaweiClientSecret: value })}
+              placeholder={
+                isEdit && state.huaweiHasClientSecret
+                  ? '已配置；重新授权时填写原 Secret'
+                  : '华为应用的 OAuth Client Secret'
+              }
+              onChange={(value) => {
+                onChange({ huaweiClientSecret: value });
+                resetHuaweiTransient();
+              }}
             />
           </div>
         </div>
-        <div style={FIELD_STYLE}>
-          <label style={LABEL_STYLE} htmlFor="huawei-token">Token JSON</label>
-          <Input
-            id="huawei-token"
-            mode="password"
-            value={state.huaweiTokenJson}
-            placeholder={isEdit && state.huaweiHasToken ? '已配置，留空沿用' : '粘贴包含 refresh_token 的 JSON'}
-            onChange={(value) => onChange({ huaweiTokenJson: value })}
-          />
-        </div>
+        <Tabs
+          type="card"
+          activeKey={hwTab}
+          onChange={(key) => setHwTab(key as 'oauth' | 'token')}
+        >
+          <TabPane tab="华为网页授权（推荐）" itemKey="oauth">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Banner
+                type="info"
+                closeIcon={null}
+                description="在 AppGallery Connect 创建 Web 应用并启用云盘服务，把回调地址配置为 http://127.0.0.1:53682/，然后使用同一应用的 Client ID / Client Secret 完成授权。"
+              />
+
+              <Space wrap spacing={8}>
+                <Button
+                  size="small"
+                  type={hwSession?.auth_url ? 'tertiary' : 'primary'}
+                  theme={hwSession?.auth_url ? 'light' : 'solid'}
+                  icon={hwSession?.auth_url ? <IconRefresh /> : <IconLink />}
+                  loading={hwAuthStarting}
+                  onClick={() => void handleStartHuaweiDriveAuth()}
+                >
+                  {hwSession?.auth_url ? '重新生成授权链接' : '生成华为授权链接'}
+                </Button>
+                {hwSession?.auth_url && (
+                  <>
+                    <Button
+                      size="small"
+                      type="primary"
+                      theme="solid"
+                      icon={<IconExternalOpen />}
+                      onClick={() => void openExternalUrl(hwSession.auth_url)}
+                    >
+                      打开华为授权页
+                    </Button>
+                    <Button
+                      size="small"
+                      theme="light"
+                      type="tertiary"
+                      icon={<IconCopy />}
+                      onClick={async () => {
+                        const ok = await copyText(hwSession.auth_url);
+                        if (ok) {
+                          notify.success('华为授权链接已复制');
+                        } else {
+                          notify.warning('复制失败，请手动选中授权链接复制');
+                        }
+                      }}
+                    >
+                      复制链接
+                    </Button>
+                  </>
+                )}
+              </Space>
+
+              {hwSession && (
+                <>
+                  <span style={HINT_STYLE}>
+                    回调地址：<Text code size="small">{hwSession.redirect_uri}</Text>
+                    （授权后浏览器提示无法连接属正常现象，复制地址栏完整 URL 粘贴到下方）
+                  </span>
+                  <div style={FIELD_STYLE}>
+                    <label style={LABEL_STYLE}>粘贴回调 URL（或授权码）并换取 Token</label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Input
+                        style={{ flex: 1 }}
+                        value={hwCallbackInput}
+                        onChange={setHwCallbackInput}
+                        placeholder="http://127.0.0.1:53682/?code=...&state=..."
+                      />
+                      <Button
+                        type="primary"
+                        theme="solid"
+                        loading={hwExchanging}
+                        disabled={!hwCallbackInput.trim()}
+                        onClick={() => void handleExchangeHuaweiDriveCode()}
+                      >
+                        换取 Token
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {hwAuthorized && (
+                <Tag size="small" color="green" type="light" prefixIcon={<IconTickCircle />}>
+                  Token 已换取并自动填入{hwTokenExpiry ? ` · 有效期至 ${hwTokenExpiry}` : ''}
+                </Tag>
+              )}
+            </div>
+          </TabPane>
+
+          <TabPane tab="手动导入 Token" itemKey="token">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <Banner
+                type="warning"
+                closeIcon={null}
+                description="备用方式：仍可使用 rclone 授权后导出的 Token JSON。需包含 refresh_token，并与上方 Client ID / Client Secret 来自同一个华为应用。"
+              />
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE} htmlFor="huawei-token">Token JSON{isEdit ? '（留空沿用）' : ' *'}</label>
+                <TextArea
+                  id="huawei-token"
+                  rows={4}
+                  className="cs-mono"
+                  value={state.huaweiTokenJson}
+                  placeholder={
+                    isEdit && state.huaweiHasToken
+                      ? '已配置，留空沿用；如需替换请粘贴完整新 JSON'
+                      : '粘贴包含 refresh_token 的 JSON'
+                  }
+                  onChange={(value) => onChange({ huaweiTokenJson: value })}
+                />
+              </div>
+            </div>
+          </TabPane>
+        </Tabs>
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE} htmlFor="huawei-root-folder">根目录 ID（可选）</label>
           <Input
@@ -4568,6 +4835,7 @@ export default function CreateConnectionWizard({
   const [step, setStep] = useState(0);
   const [driver, setDriver] = useState<DriverKey>('onedrive');
   const [driverSelected, setDriverSelected] = useState(false);
+  const [connectionOnly, setConnectionOnly] = useState(false);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
   const nutstore = driver === 'webdav' && authState.wdVendor === 'nutstore';
 
@@ -4610,7 +4878,9 @@ export default function CreateConnectionWizard({
   const [customExtensions, setCustomExtensions] = useState<string[]>([]);
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
-  const defaultPollingIntervalSec = nutstore ? 3600 : 120;
+  const defaultPollingIntervalSec = nutstore
+    ? 3600
+    : defaultConnectionPollingIntervalSec(driver, cryptEnabled);
   const [customPollingIntervalSec, setCustomPollingIntervalSec] = useState<number>();
   const pollingIntervalSec = customPollingIntervalSec ?? defaultPollingIntervalSec;
   const [bwUpKbps, setBwUpKbps] = useState(0);
@@ -4692,6 +4962,7 @@ export default function CreateConnectionWizard({
     const startDriver = initialDriver || 'onedrive';
     setDriver(startDriver);
     setDriverSelected(Boolean(initialDriver));
+    setConnectionOnly(false);
     setStep(initialDriver ? 1 : 0);
     setAuthState(createDefaultDriverAuthState());
     applyDriverDefaults(startDriver, true);
@@ -4820,6 +5091,7 @@ export default function CreateConnectionWizard({
 
       setStepSubmitting(true);
       try {
+        let savedRemote: RemoteItem;
         let activeDraft = draftRemoteRef.current;
         if (activeDraft && activeDraft.driver !== driver) {
           const oldId = activeDraft.id;
@@ -4842,9 +5114,11 @@ export default function CreateConnectionWizard({
             config: built.config,
             proxy_url: effectiveProxyUrl,
             rate_limit_qps: effectiveQps,
+            polling_interval_sec: Math.max(10, pollingIntervalSec),
           });
           draftRemoteRef.current = updated;
           setDraftRemote(updated);
+          savedRemote = updated;
         } else {
           const created = await api.createRemote({
             name: trimmedConnName,
@@ -4853,9 +5127,11 @@ export default function CreateConnectionWizard({
             proxy_url: effectiveProxyUrl,
             rate_limit_qps: effectiveQps,
             crypt_enabled: false,
+            polling_interval_sec: Math.max(10, pollingIntervalSec),
           });
           draftRemoteRef.current = created;
           setDraftRemote(created);
+          savedRemote = created;
         }
         if (driver === 'wopan') {
           // Browsing the draft may rotate its credentials before the user returns to this step.
@@ -4867,6 +5143,16 @@ export default function CreateConnectionWizard({
             wopanHasRefreshToken: Boolean(config?.refresh_token),
             wopanHasAccessToken: Boolean(config?.access_token),
           }));
+        }
+        if (connectionOnly) {
+          completedRef.current = true;
+          draftRemoteRef.current = null;
+          setDraftRemote(null);
+          queryClient.invalidateQueries({ queryKey: ['remotes'] });
+          queryClient.invalidateQueries({ queryKey: ['system-info'] });
+          notify.success('网盘连接已保存，可在连接页稍后创建同步任务');
+          onCreated({ remote: savedRemote });
+          return;
         }
         setConnName(trimmedConnName);
         setStep(2);
@@ -4925,7 +5211,7 @@ export default function CreateConnectionWizard({
     try {
       const updatedRemote = await api.updateRemote(activeDraft.id, {
         name: finalConnName,
-        polling_interval_sec: Math.max(30, pollingIntervalSec),
+        polling_interval_sec: Math.max(10, pollingIntervalSec),
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
         crypt_enabled: cryptEnabled,
@@ -4951,8 +5237,8 @@ export default function CreateConnectionWizard({
         ignore_rules: composedIgnoreRules,
         watch_enabled: true,
         concurrency: nutstore ? 1 : 3,
-        scan_interval_sec: nutstore ? pollingIntervalSec : 1800,
-        delta_interval_sec: Math.max(30, pollingIntervalSec),
+        scan_interval_sec: 0,
+        delta_interval_sec: 0,
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
         max_file_size_bytes: Math.max(0, Math.round(maxFileSizeMB)) * 1024 * 1024,
@@ -5012,6 +5298,10 @@ export default function CreateConnectionWizard({
     [localPath, existingTasks, draftRemote?.id],
   );
 
+  const wizardStepTitles = connectionOnly
+    ? WIZARD_STEP_TITLES.slice(0, 2)
+    : WIZARD_STEP_TITLES;
+
   return (
     <>
       <SideSheet
@@ -5057,7 +5347,7 @@ export default function CreateConnectionWizard({
                   disabled={step === 0 && !driverSelected}
                   onClick={() => void handleNext()}
                 >
-                  下一步
+                  {step === 1 && connectionOnly ? '保存连接' : '下一步'}
                 </Button>
               ) : (
                 <Button
@@ -5073,30 +5363,29 @@ export default function CreateConnectionWizard({
           </div>
         }
       >
-        {/* Top Synology-style 4-Step Progress Bar */}
+        {/* Top Synology-style progress bar */}
         <div className="cs-wizard-steps">
           {isMobile ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <Text strong>
-                  {WIZARD_STEP_TITLES[step]}
+                  {wizardStepTitles[Math.min(step, wizardStepTitles.length - 1)]}
                 </Text>
                 <Text size="small" type="tertiary" className="cs-mono">
-                  步骤 {step + 1} / {WIZARD_STEP_TITLES.length}
+                  步骤 {step + 1} / {wizardStepTitles.length}
                 </Text>
               </div>
               <Progress
-                percent={Math.round(((step + 1) / WIZARD_STEP_TITLES.length) * 100)}
+                percent={Math.round(((step + 1) / wizardStepTitles.length) * 100)}
                 size="small"
-                aria-label={`创建步骤 ${step + 1} / ${WIZARD_STEP_TITLES.length}`}
+                aria-label={`创建步骤 ${step + 1} / ${wizardStepTitles.length}`}
               />
             </div>
           ) : (
             <Steps current={step} size="small" type="basic">
-              <Steps.Step title="选择云提供商" />
-              <Steps.Step title="账号认证" />
-              <Steps.Step title="任务设置" />
-              <Steps.Step title="确认摘要" />
+              {wizardStepTitles.map((title) => (
+                <Steps.Step key={title} title={title} />
+              ))}
             </Steps>
           )}
         </div>
@@ -5166,6 +5455,21 @@ export default function CreateConnectionWizard({
                   maxLength={48}
                 />
               </div>
+
+              <Card
+                style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+                bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}
+              >
+                <Checkbox
+                  checked={connectionOnly}
+                  onChange={(e) => setConnectionOnly(Boolean(e.target.checked))}
+                >
+                  仅保存网盘连接，暂不创建同步任务
+                </Checkbox>
+                <Text size="small" type="tertiary">
+                  保存后可在连接页调整限速，或点击「新建任务」选择本地目录和同步策略。数据加密只能在创建连接时启用；如需加密，请取消勾选并继续下一步。
+                </Text>
+              </Card>
 
               <DriverAuthPanel
                 driver={driver}
@@ -5521,7 +5825,7 @@ export default function CreateConnectionWizard({
                     },
                     {
                       key: '保护与限速',
-                      value: `熔断阈值 ${massDeleteThresholdPct}% · 轮询 ${pollingIntervalSec}s · 上传 ${formatSpeedLimitHint(bwUpKbps)} / 下载 ${formatSpeedLimitHint(bwDownKbps)}`,
+                      value: `熔断阈值 ${massDeleteThresholdPct}% · 处理周期 ${pollingIntervalSec}s · 上传 ${formatSpeedLimitHint(bwUpKbps)} / 下载 ${formatSpeedLimitHint(bwDownKbps)}`,
                     },
                   ]}
                 />
@@ -5653,16 +5957,18 @@ export default function CreateConnectionWizard({
             </div>
 
             <div style={FIELD_STYLE}>
-              <label style={LABEL_STYLE}>{nutstore ? '全量扫描间隔（秒）' : '轮询间隔（秒）'}</label>
+              <label style={LABEL_STYLE}>连接处理周期（秒）</label>
               <InputNumber
                 style={{ width: '100%' }}
-                min={30}
+                min={10}
                 max={86400}
-                step={30}
+                step={10}
                 value={pollingIntervalSec}
-                onChange={(v) => setCustomPollingIntervalSec(Number(v) ? Math.max(30, Number(v)) : undefined)}
+                onChange={(v) => setCustomPollingIntervalSec(Number(v) ? Math.max(10, Number(v)) : undefined)}
               />
-              <span style={HINT_STYLE}>每 {pollingIntervalSec} 秒{nutstore ? '全量扫描远端目录' : '检查远端增量变更'}</span>
+              <span style={HINT_STYLE}>
+                所有同步任务默认按该周期检测云端变化；任务级覆盖可在任务「高级设置」中调整。
+              </span>
             </div>
           </div>
 

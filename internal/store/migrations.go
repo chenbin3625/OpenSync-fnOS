@@ -278,6 +278,24 @@ ALTER TABLE sync_tasks ADD COLUMN max_file_size_bytes INTEGER NOT NULL DEFAULT 0
 UPDATE sync_tasks SET max_file_size_bytes = max_file_size_mb * 1048576 WHERE max_file_size_mb > 0;
 `,
 	},
+	{
+		version: 9,
+		name:    "drop_remote_polling_interval",
+		sql:     `ALTER TABLE remotes DROP COLUMN polling_interval_sec;`,
+	},
+	{
+		version: 10,
+		name:    "restore_connection_polling_and_inherit_task_intervals",
+		sql: `
+ALTER TABLE remotes ADD COLUMN polling_interval_sec INTEGER NOT NULL DEFAULT 1800;
+UPDATE remotes SET polling_interval_sec = CASE
+    WHEN crypt_enabled = 0 AND driver IN ('onedrive', 'gdrive', 'huaweidrive') THEN 120
+    ELSE 1800
+END;
+UPDATE sync_tasks SET scan_interval_sec = 0 WHERE scan_interval_sec = 1800;
+UPDATE sync_tasks SET delta_interval_sec = 0 WHERE delta_interval_sec = 120;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

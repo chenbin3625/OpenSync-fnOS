@@ -101,6 +101,9 @@ type testQuarkServer struct {
 	seenReferers    []string
 	seenOrigins     []string
 	seenUAs         []string
+	seenRanges      []string
+	seenEncodings   []string
+	seenCookies     []string
 	cookieUpdates   string
 	emitNewPuus     string
 
@@ -123,6 +126,7 @@ type testQuarkServer struct {
 
 	emptyMemberNickname bool
 	forceCDN403         atomic.Bool
+	forceCDN412         atomic.Bool
 	forceDeleteFail     atomic.Bool
 	forcePublishFail    atomic.Bool
 	failFirstSessionPut string // OSS XML error code (e.g. "PartNotSequential") on 1st upload session part #2
@@ -642,8 +646,17 @@ func (m *testQuarkServer) handleDownloadLink(w http.ResponseWriter, r *http.Requ
 }
 
 func (m *testQuarkServer) handleCDN(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	m.seenRanges = append(m.seenRanges, r.Header.Get("Range"))
+	m.seenEncodings = append(m.seenEncodings, r.Header.Get("Accept-Encoding"))
+	m.seenCookies = append(m.seenCookies, r.Header.Get("Cookie"))
+	m.mu.Unlock()
 	if m.forceCDN403.CompareAndSwap(true, false) {
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if m.forceCDN412.CompareAndSwap(true, false) {
+		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
 	fid := strings.TrimPrefix(r.URL.Path, "/cdn/")
@@ -1758,6 +1771,104 @@ func TestDownloadURLCacheSingleflight403RetryAndEviction(t *testing.T) {
 	client.dlCacheMu.Unlock()
 	if stillCached {
 		t.Fatalf("expected Delete to evict fid from download URL cache")
+	}
+}
+
+func TestDownloadSendsRangeIdentityAndSessionCookie(t *testing.T) {
+	srv := newTestQuarkServer(t)
+	payload := []byte("range-and-cookie")
+	fid := srv.addFile(RootFID, "range.bin", payload, time.Now().UnixMilli())
+	client := srv.newClient()
+
+	rc, err := client.Download(context.Background(), fid, 0)
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("download payload mismatch: %q", got)
+	}
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if len(srv.seenRanges) != 1 || srv.seenRanges[0] != "bytes=0-" {
+		t.Fatalf("expected Range bytes=0-, got %v", srv.seenRanges)
+	}
+	if len(srv.seenEncodings) != 1 || srv.seenEncodings[0] != "identity" {
+		t.Fatalf("expected Accept-Encoding identity, got %v", srv.seenEncodings)
+	}
+	if len(srv.seenCookies) != 1 || !strings.Contains(srv.seenCookies[0], "__puus=initial_puus") {
+		t.Fatalf("expected session cookie on same-origin download, got %v", srv.seenCookies)
+	}
+}
+
+func TestDownloadEmptyFileWithRangeRequest(t *testing.T) {
+	srv := newTestQuarkServer(t)
+	fid := srv.addFile(RootFID, "empty.txt", nil, time.Now().UnixMilli())
+	client := srv.newClient()
+
+	rc, err := client.Download(context.Background(), fid, 0)
+	if err != nil {
+		t.Fatalf("Download empty file failed: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty file download = %q, err=%v", got, err)
+	}
+}
+
+func TestDownloadHeadersForwardCookieToFirstPartyCDNHost(t *testing.T) {
+	client, err := NewClient(Config{
+		Provider: ProviderQuark,
+		BaseURL:  "https://drive-pc.quark.cn",
+		Cookie:   "__pus=test_pus; __puus=test_puus",
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, "https://dl-pan.quark.cn/file", nil)
+	downloadURL, sameOrigin, err := client.validateDownloadURL(req.URL.String())
+	if err != nil {
+		t.Fatalf("validateDownloadURL failed: %v", err)
+	}
+	client.applyDownloadHeaders(req, downloadURL.Hostname(), sameOrigin)
+	if got := req.Header.Get("Cookie"); !strings.Contains(got, "__puus=test_puus") {
+		t.Fatalf("expected __puus cookie forwarded to Quark CDN, got %q", got)
+	}
+
+	untrusted, _ := http.NewRequest(http.MethodGet, "https://example.com/file", nil)
+	untrustedURL, untrustedSameOrigin, err := client.validateDownloadURL(untrusted.URL.String())
+	if err != nil {
+		t.Fatalf("validateDownloadURL(untrusted) failed: %v", err)
+	}
+	client.applyDownloadHeaders(untrusted, untrustedURL.Hostname(), untrustedSameOrigin)
+	if got := untrusted.Header.Get("Cookie"); got != "" {
+		t.Fatalf("expected no cookie to leak to untrusted host, got %q", got)
+	}
+}
+
+func TestQuarkDownloadRetriesPreconditionFailedWithFreshLink(t *testing.T) {
+	srv := newTestQuarkServer(t)
+	payload := []byte("retry-412")
+	fid := srv.addFile(RootFID, "precondition.bin", payload, time.Now().UnixMilli())
+	client := srv.newClient()
+
+	srv.forceCDN412.Store(true)
+	rc, err := client.Download(context.Background(), fid, 0)
+	if err != nil {
+		t.Fatalf("Download after 412 failed: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("retried download mismatch: %q", got)
+	}
+	if calls := srv.downloadLinkCalls.Load(); calls != 2 {
+		t.Fatalf("expected 2 /file/download calls after 412 retry, got %d", calls)
 	}
 }
 

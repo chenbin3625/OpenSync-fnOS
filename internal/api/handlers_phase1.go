@@ -20,6 +20,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -62,6 +63,22 @@ type gdrivePKCESession struct {
 	ExpiresAt    time.Time
 }
 
+type providerOAuthSession struct {
+	Driver       string
+	ClientID     string
+	ClientSecret string
+	RedirectURI  string
+	State        string
+	Verifier     string
+	ProxyURL     string
+	ExpiresAt    time.Time
+}
+
+type icloudAuthSessionEntry struct {
+	Session   *provider.ICloudDriveAuthSession
+	ExpiresAt time.Time
+}
+
 type quarkQRSessionEntry struct {
 	mu        *sync.Mutex
 	Session   *quark.QRAuthSession
@@ -69,13 +86,16 @@ type quarkQRSessionEntry struct {
 }
 
 type oauthSessionStore struct {
-	mu           sync.Mutex
-	onedrive     map[string]oneDriveDeviceSession
-	onedrivePKCE map[string]oneDrivePKCESession
-	gdrive       map[string]gdrivePKCESession
-	quarkQR      map[string]quarkQRSessionEntry
-	pan115QR     map[string]pan115QRSessionEntry
-	cloud139QR   map[string]cloud139QRSessionEntry
+	mu            sync.Mutex
+	onedrive      map[string]oneDriveDeviceSession
+	onedrivePKCE  map[string]oneDrivePKCESession
+	gdrive        map[string]gdrivePKCESession
+	providerOAuth map[string]providerOAuthSession
+	icloudAuth    map[string]icloudAuthSessionEntry
+	quarkQR       map[string]quarkQRSessionEntry
+	pan115QR      map[string]pan115QRSessionEntry
+	cloud139QR    map[string]cloud139QRSessionEntry
+	guangyapan    map[string]guangYaPanQRSessionEntry
 }
 
 func closeQuarkQRSession(entry quarkQRSessionEntry) {
@@ -93,12 +113,15 @@ func closeQuarkQRSession(entry quarkQRSessionEntry) {
 
 func newOAuthSessionStore() *oauthSessionStore {
 	return &oauthSessionStore{
-		onedrive:     make(map[string]oneDriveDeviceSession),
-		onedrivePKCE: make(map[string]oneDrivePKCESession),
-		gdrive:       make(map[string]gdrivePKCESession),
-		quarkQR:      make(map[string]quarkQRSessionEntry),
-		pan115QR:     make(map[string]pan115QRSessionEntry),
-		cloud139QR:   make(map[string]cloud139QRSessionEntry),
+		onedrive:      make(map[string]oneDriveDeviceSession),
+		onedrivePKCE:  make(map[string]oneDrivePKCESession),
+		gdrive:        make(map[string]gdrivePKCESession),
+		providerOAuth: make(map[string]providerOAuthSession),
+		icloudAuth:    make(map[string]icloudAuthSessionEntry),
+		quarkQR:       make(map[string]quarkQRSessionEntry),
+		pan115QR:      make(map[string]pan115QRSessionEntry),
+		cloud139QR:    make(map[string]cloud139QRSessionEntry),
+		guangyapan:    make(map[string]guangYaPanQRSessionEntry),
 	}
 }
 
@@ -118,6 +141,16 @@ func (o *oauthSessionStore) pruneLocked(now time.Time) {
 			delete(o.gdrive, k)
 		}
 	}
+	for k, v := range o.providerOAuth {
+		if now.After(v.ExpiresAt) {
+			delete(o.providerOAuth, k)
+		}
+	}
+	for k, v := range o.icloudAuth {
+		if now.After(v.ExpiresAt) {
+			delete(o.icloudAuth, k)
+		}
+	}
 	for k, v := range o.quarkQR {
 		if now.After(v.ExpiresAt) {
 			closeQuarkQRSession(v)
@@ -134,6 +167,12 @@ func (o *oauthSessionStore) pruneLocked(now time.Time) {
 		if now.After(v.ExpiresAt) {
 			closeCloud139QRSession(v)
 			delete(o.cloud139QR, k)
+		}
+	}
+	for k, v := range o.guangyapan {
+		if now.After(v.ExpiresAt) {
+			closeGuangYaPanQRSession(v)
+			delete(o.guangyapan, k)
 		}
 	}
 }
@@ -194,9 +233,16 @@ func (o *oauthSessionStore) Close() {
 		cloud139Sessions = append(cloud139Sessions, v)
 		delete(o.cloud139QR, k)
 	}
+	guangYaPanSessions := make([]guangYaPanQRSessionEntry, 0, len(o.guangyapan))
+	for k, v := range o.guangyapan {
+		guangYaPanSessions = append(guangYaPanSessions, v)
+		delete(o.guangyapan, k)
+	}
 	clear(o.onedrive)
 	clear(o.onedrivePKCE)
 	clear(o.gdrive)
+	clear(o.providerOAuth)
+	clear(o.icloudAuth)
 	o.mu.Unlock()
 
 	for _, entry := range sessions {
@@ -207,6 +253,9 @@ func (o *oauthSessionStore) Close() {
 	}
 	for _, entry := range cloud139Sessions {
 		closeCloud139QRSession(entry)
+	}
+	for _, entry := range guangYaPanSessions {
+		closeGuangYaPanQRSession(entry)
 	}
 }
 
@@ -287,8 +336,8 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	if req.PollingIntervalSec != nil && *req.PollingIntervalSec < 30 {
-		writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "轮询间隔不能小于 30 秒")
+	if req.PollingIntervalSec != nil && (*req.PollingIntervalSec < 10 || *req.PollingIntervalSec > 86400) {
+		writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "处理周期必须在 10 到 86400 秒之间")
 		return
 	}
 	if req.BandwidthUpKBps != nil && *req.BandwidthUpKBps < 0 {
@@ -400,6 +449,15 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("token_expires_at")
 			}
 		}
+		if existing.Driver == string(provider.DriverGuangYaPan) {
+			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
+			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
+				clearCredential("access_token")
+			}
+			if refreshChanged && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
+				clearCredential("token_expires_at")
+			}
+		}
 		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
@@ -422,6 +480,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverXunlei) {
 			if err := xunlei.ValidateConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverGuangYaPan) {
+			if err := guangyapan.ValidateConfig(existing.Config); err != nil {
 				return err
 			}
 		}
@@ -744,6 +807,8 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 		accountInfo, testErr = s.testCloud189Remote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverCloud139):
 		accountInfo, testErr = s.testCloud139Remote(ctx, rem, proxyURL, updateCredentials)
+	case string(provider.DriverGuangYaPan):
+		accountInfo, testErr = s.testGuangYaPanRemote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverPan115):
 		accountInfo, testErr = s.testPan115Remote(ctx, rem, proxyURL, updateCredentials)
 	case string(provider.DriverAliyunDrive):
@@ -1308,6 +1373,310 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 		"token_json": string(raw),
 		"expiry":     expiry,
 	})
+}
+
+type providerOAuthAuthURLBuilder func(clientID, state string, pkce provider.PKCEPair, redirectURI string) (string, error)
+
+type providerOAuthCodeExchanger func(
+	ctx context.Context,
+	client *http.Client,
+	clientID, clientSecret, code, verifier, redirectURI string,
+) (*provider.OAuthToken, error)
+
+func (s *Server) startProviderOAuth(
+	w http.ResponseWriter,
+	r *http.Request,
+	driver, defaultRedirect string,
+	requireSecret, usePKCE bool,
+	buildAuthURL providerOAuthAuthURLBuilder,
+) {
+	var req struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+		RedirectURI  string `json:"redirect_uri"`
+		ProxyURL     string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	req.ClientID = strings.TrimSpace(req.ClientID)
+	req.ClientSecret = strings.TrimSpace(req.ClientSecret)
+	if req.ClientID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_OAUTH_CLIENT", "请填写 OAuth Client ID")
+		return
+	}
+	if requireSecret && req.ClientSecret == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_OAUTH_CLIENT", "请填写 OAuth Client Secret")
+		return
+	}
+	redirectURI := strings.TrimSpace(req.RedirectURI)
+	if redirectURI == "" {
+		redirectURI = defaultRedirect
+	}
+
+	var (
+		pkce provider.PKCEPair
+		err  error
+	)
+	if usePKCE {
+		pkce, err = provider.GeneratePKCE()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "PKCE_FAILED", err.Error())
+			return
+		}
+	}
+
+	sid := ulid.Make().String()
+	state := ulid.Make().String()
+	authURL, err := buildAuthURL(req.ClientID, state, pkce, redirectURI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "AUTH_URL_FAILED", err.Error())
+		return
+	}
+
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	s.oauthSessions.mu.Lock()
+	s.oauthSessions.pruneLocked(time.Now())
+	s.oauthSessions.providerOAuth[sid] = providerOAuthSession{
+		Driver:       driver,
+		ClientID:     req.ClientID,
+		ClientSecret: req.ClientSecret,
+		RedirectURI:  redirectURI,
+		State:        state,
+		Verifier:     pkce.Verifier,
+		ProxyURL:     proxyURL,
+		ExpiresAt:    time.Now().Add(15 * time.Minute),
+	}
+	s.oauthSessions.mu.Unlock()
+
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id":   sid,
+		"auth_url":     authURL,
+		"state":        state,
+		"redirect_uri": redirectURI,
+	})
+}
+
+func (s *Server) exchangeProviderOAuth(
+	w http.ResponseWriter,
+	r *http.Request,
+	driver string,
+	exchange providerOAuthCodeExchanger,
+) {
+	var req struct {
+		SessionID     string `json:"session_id"`
+		CallbackInput string `json:"callback_input"`
+		ProxyURL      string `json:"proxy_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	sid := strings.TrimSpace(req.SessionID)
+	s.oauthSessions.mu.Lock()
+	sess, ok := s.oauthSessions.providerOAuth[sid]
+	s.oauthSessions.mu.Unlock()
+	if !ok || time.Now().After(sess.ExpiresAt) || sess.Driver != driver {
+		writeError(w, http.StatusBadRequest, "SESSION_EXPIRED", "授权会话不存在或已过期，请重新生成授权链接")
+		return
+	}
+
+	code, _, err := provider.ParseCodeFromInput(req.CallbackInput, sess.State)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_AUTH_CODE", err.Error())
+		return
+	}
+
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	if proxyURL == "" {
+		proxyURL = sess.ProxyURL
+	}
+	proxyURL = s.resolveProxy(r.Context(), proxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	defer httpClient.CloseIdleConnections()
+
+	tok, err := exchange(
+		r.Context(),
+		httpClient,
+		sess.ClientID,
+		sess.ClientSecret,
+		code,
+		sess.Verifier,
+		sess.RedirectURI,
+	)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "OAUTH_EXCHANGE_FAILED", err.Error())
+		return
+	}
+
+	s.oauthSessions.mu.Lock()
+	delete(s.oauthSessions.providerOAuth, sid)
+	s.oauthSessions.mu.Unlock()
+
+	raw, _ := json.Marshal(tok)
+	expiry := ""
+	if !tok.Expiry.IsZero() {
+		expiry = tok.Expiry.UTC().Format(time.RFC3339)
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"token_json":    string(raw),
+		"access_token":  tok.AccessToken,
+		"refresh_token": tok.RefreshToken,
+		"token_type":    tok.TokenType,
+		"expiry":        expiry,
+	})
+}
+
+func (s *Server) handleDropboxAuthURL(w http.ResponseWriter, r *http.Request) {
+	s.startProviderOAuth(
+		w,
+		r,
+		"dropbox",
+		provider.DropboxLoopbackRedirectURI,
+		false,
+		true,
+		provider.BuildDropboxAuthURL,
+	)
+}
+
+func (s *Server) handleDropboxExchange(w http.ResponseWriter, r *http.Request) {
+	s.exchangeProviderOAuth(w, r, "dropbox", provider.ExchangeDropboxAuthCode)
+}
+
+func (s *Server) handleHuaweiDriveAuthURL(w http.ResponseWriter, r *http.Request) {
+	s.startProviderOAuth(
+		w,
+		r,
+		"huaweidrive",
+		provider.HuaweiDriveLoopbackRedirectURI,
+		true,
+		false,
+		provider.BuildHuaweiDriveAuthURL,
+	)
+}
+
+func (s *Server) handleHuaweiDriveExchange(w http.ResponseWriter, r *http.Request) {
+	s.exchangeProviderOAuth(w, r, "huaweidrive", provider.ExchangeHuaweiDriveAuthCode)
+}
+
+func (s *Server) handleAliyunDriveAuthURL(w http.ResponseWriter, r *http.Request) {
+	s.startProviderOAuth(
+		w,
+		r,
+		"aliyundrive",
+		provider.AliyunDriveOOBRedirectURI,
+		true,
+		false,
+		provider.BuildAliyunDriveAuthURL,
+	)
+}
+
+func (s *Server) handleAliyunDriveExchange(w http.ResponseWriter, r *http.Request) {
+	s.exchangeProviderOAuth(w, r, "aliyundrive", provider.ExchangeAliyunDriveAuthCode)
+}
+
+func (s *Server) handleBaiduPanAuthURL(w http.ResponseWriter, r *http.Request) {
+	s.startProviderOAuth(
+		w,
+		r,
+		"baidupan",
+		provider.BaiduPanOOBRedirectURI,
+		true,
+		false,
+		provider.BuildBaiduPanAuthURL,
+	)
+}
+
+func (s *Server) handleBaiduPanExchange(w http.ResponseWriter, r *http.Request) {
+	s.exchangeProviderOAuth(w, r, "baidupan", provider.ExchangeBaiduPanAuthCode)
+}
+
+func (s *Server) handleICloudDriveAuthStart(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AppleID  string `json:"apple_id"`
+		Password string `json:"password"`
+		ClientID string `json:"client_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	sid := ulid.Make().String()
+	session, err := provider.NewICloudDriveAuthSession(
+		"opensync-icloud-"+sid,
+		req.AppleID,
+		req.Password,
+		req.ClientID,
+	)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_ICLOUD_AUTH", err.Error())
+		return
+	}
+	step, err := session.Start(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "ICLOUD_AUTH_FAILED", err.Error())
+		return
+	}
+	if !step.Done {
+		s.oauthSessions.mu.Lock()
+		s.oauthSessions.pruneLocked(time.Now())
+		s.oauthSessions.icloudAuth[sid] = icloudAuthSessionEntry{
+			Session:   session,
+			ExpiresAt: time.Now().Add(15 * time.Minute),
+		}
+		s.oauthSessions.mu.Unlock()
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"session_id": sid,
+		"step":       step,
+	})
+}
+
+func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID string `json:"session_id"`
+		Result    string `json:"result"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	sid := strings.TrimSpace(req.SessionID)
+	s.oauthSessions.mu.Lock()
+	entry, ok := s.oauthSessions.icloudAuth[sid]
+	if ok && time.Now().After(entry.ExpiresAt) {
+		delete(s.oauthSessions.icloudAuth, sid)
+		ok = false
+	}
+	s.oauthSessions.mu.Unlock()
+	if !ok {
+		writeError(w, http.StatusBadRequest, "SESSION_EXPIRED", "iCloud 授权会话不存在或已过期，请重新开始授权")
+		return
+	}
+
+	step, err := entry.Session.Continue(r.Context(), req.Result)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "ICLOUD_AUTH_STEP_FAILED", err.Error())
+		return
+	}
+	if step.Done {
+		s.oauthSessions.mu.Lock()
+		delete(s.oauthSessions.icloudAuth, sid)
+		s.oauthSessions.mu.Unlock()
+	} else {
+		s.oauthSessions.mu.Lock()
+		if current, exists := s.oauthSessions.icloudAuth[sid]; exists {
+			current.ExpiresAt = time.Now().Add(15 * time.Minute)
+			s.oauthSessions.icloudAuth[sid] = current
+		}
+		s.oauthSessions.mu.Unlock()
+	}
+	writeData(w, http.StatusOK, map[string]any{"step": step})
 }
 
 func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {

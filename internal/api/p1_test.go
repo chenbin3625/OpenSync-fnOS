@@ -188,7 +188,7 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT settings 0 failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 3*24*time.Hour {
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 72*time.Hour {
 		t.Fatalf("zero normalized GlobalFullRescanInterval = %v, want 72h", got)
 	}
 

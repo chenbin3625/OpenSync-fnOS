@@ -107,6 +107,7 @@ CREATE TABLE remotes (
     crypt_enabled     INTEGER NOT NULL DEFAULT 0,    -- 0/1
     crypt_config_enc  BLOB,                          -- 加密存储的 rclone crypt 参数（password/password2/filename_encryption）
     rate_limit_qps    REAL NOT NULL DEFAULT 0,       -- API 请求限频（夸克默认 2.0，其余 0 表示按内置默认）
+    polling_interval_sec INTEGER NOT NULL DEFAULT 1800, -- 连接处理周期：远端变更检测节奏（10–86400 秒）
     status            TEXT NOT NULL DEFAULT 'ready', -- ready | auth_expired | error
     last_error        TEXT NOT NULL DEFAULT '',
     created_at        INTEGER NOT NULL,
@@ -127,8 +128,8 @@ CREATE TABLE sync_tasks (
                                                      -- propagate | trash_local | ignore_delete
     ignore_rules_json     TEXT NOT NULL DEFAULT '[]',-- gitignore 风格规则数组
     watch_enabled         INTEGER NOT NULL DEFAULT 1,-- 是否开启 fsnotify
-    scan_interval_sec     INTEGER NOT NULL DEFAULT 1800, -- 定时全量校验间隔（默认 30 分钟）
-    delta_interval_sec    INTEGER NOT NULL DEFAULT 120,  -- 增量游标轮询间隔（OneDrive/GDrive）
+    scan_interval_sec     INTEGER NOT NULL DEFAULT 1800, -- 任务级扫描覆盖；0 表示跟随连接处理周期
+    delta_interval_sec    INTEGER NOT NULL DEFAULT 120,  -- 任务级增量覆盖；0 表示跟随连接处理周期
     concurrency           INTEGER NOT NULL DEFAULT 3,-- 任务并发传输数
     bandwidth_up_kbps     INTEGER NOT NULL DEFAULT 0,-- 0 表示不限（服从全局限速）
     bandwidth_down_kbps   INTEGER NOT NULL DEFAULT 0,
@@ -329,7 +330,8 @@ stateDiagram-v2
    - **定时全量校验**：按目录层级遍历，给本轮访问到的条目写入新 `local_scan_gen`，扫描结束后 `DELETE FROM tree_local WHERE task_id=? AND scan_gen < ?`，即可 O(N) 精准清理已删文件，不需将整棵树加载到内存。
    - **inotify 配额保护**：启动和添加任务时读取 `/proc/sys/fs/inotify/max_user_watches`；当总监听目录数达到上限 80% 时，不再添加新 watch，向 UI 发送 `system.warning` 告警，剩余目录自动无缝退化为定时扫描。
 2. **远端树扫描**：
-   - **OneDrive / Google Drive（增量游标优先）**：首次全量列举拿到初始游标（`deltaLink` / `startPageToken`），之后每 `delta_interval_sec`（默认 120s）拉一次增量变化直接局部更新 `tree_remote`；若游标过期（OneDrive 返回 `410 Gone`），自动回落一次全量列举并刷新游标。
+   - **连接级处理周期**：`remotes.polling_interval_sec`（默认按驱动为 120s 或 1800s，范围 10–86400s）是同一连接下所有任务默认的远端变更检测节奏；任务级 `scan_interval_sec` / `delta_interval_sec` 为 0 时继承，非 0 时仅在任务「高级设置」中覆盖。
+   - **OneDrive / Google Drive（增量游标优先）**：首次全量列举拿到初始游标（`deltaLink` / `startPageToken`），之后按连接处理周期拉取增量变化直接局部更新 `tree_remote`；若游标过期（OneDrive 返回 `410 Gone`），自动回落一次全量列举并刷新游标。
    - **WebDAV / 夸克（受控限速分页列举）**：按 BFS 逐目录拉取，严格经过后端令牌桶限流；每个目录拉完即事务落库 `tree_remote`，若中途中断（如限流或停机），下次能按 `parent_path` 断点续扫。
 
 ### 3.3 变更判定分级算法（避免无效哈希与误传）

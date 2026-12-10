@@ -32,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 8 {
-		t.Fatalf("expected schema_version 8, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 10 {
+		t.Fatalf("expected schema_version 10, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -398,8 +398,8 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 8 {
-		t.Fatalf("expected schema_version 8 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 10 {
+		t.Fatalf("expected schema_version 10 after upgrade, got %+v err=%v", stats, err)
 	}
 	task, err := st.GetTask(ctx, "t1")
 	if err != nil {
@@ -407,6 +407,17 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	}
 	if task.LocalPath != "/vol1/1000/Photos" {
 		t.Fatalf("expected normalized local_path /vol1/1000/Photos, got %q", task.LocalPath)
+	}
+	if task.ScanIntervalSec != 0 || task.DeltaIntervalSec != 0 {
+		t.Fatalf("expected legacy task intervals to inherit connection polling, got scan=%d delta=%d",
+			task.ScanIntervalSec, task.DeltaIntervalSec)
+	}
+	var pollingInterval int
+	if err := st.readDB.QueryRowContext(ctx, `SELECT polling_interval_sec FROM remotes WHERE id = 'r1';`).Scan(&pollingInterval); err != nil {
+		t.Fatalf("read migrated polling interval: %v", err)
+	}
+	if pollingInterval != 1800 {
+		t.Fatalf("expected webdav polling interval 1800, got %d", pollingInterval)
 	}
 }
 
@@ -469,8 +480,8 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 8 {
-		t.Fatalf("expected schema_version 8 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 10 {
+		t.Fatalf("expected schema_version 10 after upgrade, got %+v err=%v", stats, err)
 	}
 	upgradedTask, err := st.GetTask(ctx, "t1")
 	if err != nil {

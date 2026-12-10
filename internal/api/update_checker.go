@@ -544,6 +544,8 @@ func (s *Server) runScheduledUpdateCheck(ctx context.Context) {
 }
 
 func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
 	forceParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force")))
 	force := forceParam == "1" || forceParam == "true" || forceParam == "yes"
 
@@ -570,7 +572,9 @@ func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res := s.CheckForUpdate(r.Context(), force)
+	// WebUI update checks must reflect the latest release. The force parameter
+	// only controls whether an explicit check bypasses the auto-check setting.
+	res := s.CheckForUpdate(r.Context(), true)
 	writeData(w, http.StatusOK, res)
 }
 

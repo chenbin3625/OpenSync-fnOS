@@ -2,26 +2,27 @@ import type { DriverKey, SyncModeKey } from './format';
 import type { RemoteItem, SyncTaskItem } from './api';
 
 export const DRIVER_ORDER: DriverKey[] = [
+  'baidupan',
+  'aliyundrive',
+  'quark',
+  'pan115',
   'onedrive',
   'gdrive',
-  'dropbox',
-  'mega',
-  'pcloud',
-  'iclouddrive',
-  'quark',
-  'uc',
-  'pan123',
   'cloud189',
   'cloud139',
-  'wopan',
-  'pan115',
-  'aliyundrive',
-  'baidupan',
-  'ctfile',
+  'pan123',
+  'uc',
+  'xunlei',
   'huaweidrive',
   'wps',
-  'xunlei',
+  'wopan',
+  'dropbox',
+  'iclouddrive',
+  'mega',
   'pikpak',
+  'pcloud',
+  'ctfile',
+  'guangyapan',
   'webdav',
   's3',
   'sftp',
@@ -44,6 +45,7 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   huaweidrive: 'cloud',
   wps: 'cloud',
   xunlei: 'cloud',
+  guangyapan: 'cloud',
   pikpak: 'cloud',
   dropbox: 'cloud',
   mega: 'cloud',
@@ -289,6 +291,10 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       return cfg.mode === 'business' ? 'WPS 365 企业云盘' : 'WPS 云盘';
     case 'xunlei':
       return cfg.root_folder_id ? `迅雷云盘 · 目录 ${cfg.root_folder_id}` : '迅雷云盘';
+    case 'guangyapan': {
+      const root = cfg.root_folder_id || cfg.root_path;
+      return root ? `光鸭云盘 · 目录 ${root}` : '光鸭云盘';
+    }
     case 'pikpak':
       return cfg.root_folder_id ? `PikPak · 目录 ${cfg.root_folder_id}` : 'PikPak';
     case 'dropbox':

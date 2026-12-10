@@ -7,6 +7,7 @@ import {
   InputNumber,
   Radio,
   RadioGroup,
+  Space,
   Switch,
   TabPane,
   Tabs,
@@ -15,8 +16,12 @@ import {
 } from '@douyinfe/semi-ui';
 import {
   IconCheckCircleStroked,
+  IconCopy,
+  IconExternalOpen,
+  IconLink,
   IconRefresh,
   IconSync,
+  IconTickCircle,
 } from '@douyinfe/semi-icons';
 import {
   api,
@@ -27,9 +32,12 @@ import {
   type Cloud189VerifyResult,
   type Pan115QRStartResult,
   type Pan115VerifyResult,
+  type ProviderOAuthStartResult,
 } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { copyText } from '../../lib/clipboard';
+import { openExternalUrl } from '../../lib/fnosSdk';
 import type { DriverAuthState } from './CreateConnectionWizard';
 
 const { Text } = Typography;
@@ -68,6 +76,123 @@ const HINT_STYLE: React.CSSProperties = {
   color: 'var(--semi-color-text-2)',
   lineHeight: 1.5,
 };
+
+interface CloudOAuthPanelProps {
+  label: string;
+  hint: string;
+  redirectUri: string;
+  onRedirectUriChange: (value: string) => void;
+  session: ProviderOAuthStartResult | null;
+  starting: boolean;
+  exchanging: boolean;
+  callbackInput: string;
+  onCallbackInputChange: (value: string) => void;
+  authorized: boolean;
+  onStart: () => void;
+  onExchange: () => void;
+}
+
+function CloudOAuthPanel({
+  label,
+  hint,
+  redirectUri,
+  onRedirectUriChange,
+  session,
+  starting,
+  exchanging,
+  callbackInput,
+  onCallbackInputChange,
+  authorized,
+  onStart,
+  onExchange,
+}: CloudOAuthPanelProps): JSX.Element {
+  return (
+    <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+      <Banner type="info" closeIcon={null} description={hint} />
+      <div style={FIELD_STYLE}>
+        <label style={LABEL_STYLE}>回调地址 (redirect_uri)</label>
+        <Input
+          className="cs-mono"
+          value={redirectUri}
+          onChange={onRedirectUriChange}
+          placeholder="oob（授权页直接显示 code），或应用后台配置的回调 URL"
+        />
+        <span style={HINT_STYLE}>
+          默认使用 `oob`：授权页会直接显示授权码，粘贴到下方即可。若应用后台要求固定回调地址，请填写该地址。
+        </span>
+      </div>
+      <Space wrap spacing={8}>
+        <Button
+          size="small"
+          type={session?.auth_url ? 'tertiary' : 'primary'}
+          theme={session?.auth_url ? 'light' : 'solid'}
+          icon={session?.auth_url ? <IconRefresh /> : <IconLink />}
+          loading={starting}
+          onClick={onStart}
+        >
+          {session?.auth_url ? '重新生成授权链接' : `生成${label}授权链接`}
+        </Button>
+        {session?.auth_url && (
+          <>
+            <Button
+              size="small"
+              type="primary"
+              theme="solid"
+              icon={<IconExternalOpen />}
+              onClick={() => void openExternalUrl(session.auth_url)}
+            >
+              打开授权页
+            </Button>
+            <Button
+              size="small"
+              theme="light"
+              type="tertiary"
+              icon={<IconCopy />}
+              onClick={async () => {
+                const ok = await copyText(session.auth_url);
+                if (ok) {
+                  notify.success('授权链接已复制');
+                } else {
+                  notify.warning('复制失败，请手动选中授权链接复制');
+                }
+              }}
+            >
+              复制链接
+            </Button>
+          </>
+        )}
+      </Space>
+      {session && (
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>粘贴授权码或回调 URL</label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Input
+              style={{ flex: 1 }}
+              className="cs-mono"
+              value={callbackInput}
+              onChange={onCallbackInputChange}
+              placeholder="授权码，或 https://.../?code=...&state=..."
+            />
+            <Button
+              type="primary"
+              theme="solid"
+              loading={exchanging}
+              disabled={!callbackInput.trim()}
+              onClick={onExchange}
+            >
+              换取 Token
+            </Button>
+          </div>
+        </div>
+      )}
+      {authorized && (
+        <Tag size="small" color="green" type="light" prefixIcon={<IconTickCircle />}>
+          Token 已换取并自动填入
+        </Tag>
+      )}
+    </div>
+  );
+}
 
 export interface CloudDriversAuthFieldsProps {
   driver: 'cloud189' | 'cloud139' | 'pan115' | 'aliyundrive' | 'baidupan';
@@ -120,6 +245,41 @@ export default function CloudDriversAuthFields({
   // BaiduPan verify state
   const [baiduVerifying, setBaiduVerifying] = useState(false);
   const [baiduVerifyResult, setBaiduVerifyResult] = useState<BaiduPanVerifyResult | null>(null);
+
+  // AliyunDrive OAuth state
+  const [aliTab, setAliTab] = useState<'oauth' | 'token'>('oauth');
+  const [aliRedirectUri, setAliRedirectUri] = useState('oob');
+  const [aliOAuthSession, setAliOAuthSession] = useState<ProviderOAuthStartResult | null>(null);
+  const [aliOAuthStarting, setAliOAuthStarting] = useState(false);
+  const [aliOAuthExchanging, setAliOAuthExchanging] = useState(false);
+  const [aliOAuthCallback, setAliOAuthCallback] = useState('');
+  const [aliOAuthAuthorized, setAliOAuthAuthorized] = useState(false);
+
+  // BaiduPan OAuth state
+  const [baiduTab, setBaiduTab] = useState<'oauth' | 'token'>('oauth');
+  const [baiduRedirectUri, setBaiduRedirectUri] = useState('oob');
+  const [baiduOAuthSession, setBaiduOAuthSession] = useState<ProviderOAuthStartResult | null>(null);
+  const [baiduOAuthStarting, setBaiduOAuthStarting] = useState(false);
+  const [baiduOAuthExchanging, setBaiduOAuthExchanging] = useState(false);
+  const [baiduOAuthCallback, setBaiduOAuthCallback] = useState('');
+  const [baiduOAuthAuthorized, setBaiduOAuthAuthorized] = useState(false);
+
+  useEffect(() => {
+    setAliTab('oauth');
+    setAliRedirectUri('oob');
+    setAliOAuthSession(null);
+    setAliOAuthCallback('');
+    setAliOAuthAuthorized(false);
+    setAliOAuthStarting(false);
+    setAliOAuthExchanging(false);
+    setBaiduTab('oauth');
+    setBaiduRedirectUri('oob');
+    setBaiduOAuthSession(null);
+    setBaiduOAuthCallback('');
+    setBaiduOAuthAuthorized(false);
+    setBaiduOAuthStarting(false);
+    setBaiduOAuthExchanging(false);
+  }, [driver]);
 
   // Cancel any active QR sessions when unmounting
   useEffect(() => {
@@ -423,6 +583,106 @@ export default function CloudDriversAuthFields({
       notify.error(err instanceof Error ? err.message : '百度网盘校验失败');
     } finally {
       setBaiduVerifying(false);
+    }
+  };
+
+  const handleStartAliyunDriveOAuth = async () => {
+    const clientID = state.aliClientId.trim();
+    const clientSecret = state.aliClientSecret.trim();
+    if (!clientID || !clientSecret) {
+      notify.warning('请先填写阿里云盘开放平台的 Client ID 和 Client Secret');
+      return;
+    }
+    setAliOAuthStarting(true);
+    try {
+      const res = await api.startAliyunDriveOAuth({
+        client_id: clientID,
+        client_secret: clientSecret,
+        redirect_uri: aliRedirectUri.trim() || 'oob',
+        proxy_url: proxyUrl?.trim() || undefined,
+      });
+      setAliOAuthSession(res);
+      setAliOAuthCallback('');
+      setAliOAuthAuthorized(false);
+      notify.success('阿里云盘授权链接已生成');
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '生成阿里云盘授权链接失败');
+    } finally {
+      setAliOAuthStarting(false);
+    }
+  };
+
+  const handleExchangeAliyunDriveOAuth = async () => {
+    if (!aliOAuthSession || !aliOAuthCallback.trim()) return;
+    setAliOAuthExchanging(true);
+    try {
+      const res = await api.exchangeAliyunDriveOAuth({
+        session_id: aliOAuthSession.session_id,
+        callback_input: aliOAuthCallback.trim(),
+        proxy_url: proxyUrl?.trim() || undefined,
+      });
+      const patch: Partial<DriverAuthState> = {};
+      if (res.access_token) patch.aliAccessToken = res.access_token;
+      if (res.refresh_token) patch.aliRefreshToken = res.refresh_token;
+      if (res.expiry) patch.aliTokenExpiresAt = res.expiry;
+      if (Object.keys(patch).length > 0) onChange(patch);
+      setAliOAuthAuthorized(true);
+      setAliVerifyResult(null);
+      notify.success('阿里云盘 Token 已换取并自动填入');
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '换取阿里云盘 Token 失败');
+    } finally {
+      setAliOAuthExchanging(false);
+    }
+  };
+
+  const handleStartBaiduPanOAuth = async () => {
+    const clientID = state.baiduClientId.trim();
+    const clientSecret = state.baiduClientSecret.trim();
+    if (!clientID || !clientSecret) {
+      notify.warning('请先填写百度网盘开放平台的 AppKey 和 SecretKey');
+      return;
+    }
+    setBaiduOAuthStarting(true);
+    try {
+      const res = await api.startBaiduPanOAuth({
+        client_id: clientID,
+        client_secret: clientSecret,
+        redirect_uri: baiduRedirectUri.trim() || 'oob',
+        proxy_url: proxyUrl?.trim() || undefined,
+      });
+      setBaiduOAuthSession(res);
+      setBaiduOAuthCallback('');
+      setBaiduOAuthAuthorized(false);
+      notify.success('百度网盘授权链接已生成');
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '生成百度网盘授权链接失败');
+    } finally {
+      setBaiduOAuthStarting(false);
+    }
+  };
+
+  const handleExchangeBaiduPanOAuth = async () => {
+    if (!baiduOAuthSession || !baiduOAuthCallback.trim()) return;
+    setBaiduOAuthExchanging(true);
+    try {
+      const res = await api.exchangeBaiduPanOAuth({
+        session_id: baiduOAuthSession.session_id,
+        callback_input: baiduOAuthCallback.trim(),
+        proxy_url: proxyUrl?.trim() || undefined,
+      });
+      const patch: Partial<DriverAuthState> = {};
+      if (res.access_token) patch.baiduAccessToken = res.access_token;
+      if (res.refresh_token) patch.baiduRefreshToken = res.refresh_token;
+      patch.baiduTokenExpiresAt = res.expiry ?? '';
+      onChange(patch);
+      setBaiduOAuthAuthorized(true);
+      setBaiduVerifyResult(null);
+      notify.success('百度网盘 Token 已换取并自动填入');
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '换取百度网盘 Token 失败');
+    } finally {
+      setBaiduOAuthExchanging(false);
     }
   };
 
@@ -981,38 +1241,23 @@ export default function CloudDriversAuthFields({
           </RadioGroup>
         </div>
 
-        <div style={FIELD_STYLE}>
-          <div style={FIELD_HEADER_STYLE}>
-            <label style={LABEL_STYLE}>Refresh Token *</label>
-            {isEdit && state.aliHasRefreshToken && (
-              <Tag size="small" color="grey" type="light">已配置</Tag>
-            )}
-          </div>
-          <Input
-            mode="password"
-            className="cs-mono"
-            value={state.aliRefreshToken}
-            onChange={(val) => {
-              onChange({ aliRefreshToken: val });
-              setAliVerifyResult(null);
-            }}
-            placeholder={isEdit ? '留空保持原有 Refresh Token' : '阿里云盘 OpenAPI Refresh Token'}
-          />
-        </div>
-
         <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE}>自建 Client ID（可选）</label>
+            <label style={LABEL_STYLE}>Client ID{aliTab === 'oauth' ? ' *' : '（可选）'}</label>
             <Input
               className="cs-mono"
               value={state.aliClientId}
-              onChange={(val) => onChange({ aliClientId: val })}
-              placeholder="留空则使用下方在线刷新服务"
+              onChange={(val) => {
+                onChange({ aliClientId: val });
+                setAliOAuthSession(null);
+                setAliOAuthAuthorized(false);
+              }}
+              placeholder={aliTab === 'oauth' ? '开放平台应用 Client ID' : '使用在线刷新服务时可留空'}
             />
           </div>
           <div style={FIELD_STYLE}>
             <div style={FIELD_HEADER_STYLE}>
-              <label style={LABEL_STYLE}>自建 Client Secret（可选）</label>
+              <label style={LABEL_STYLE}>Client Secret{aliTab === 'oauth' ? ' *' : '（可选）'}</label>
               {isEdit && state.aliHasClientSecret && (
                 <Tag size="small" color="grey" type="light">已配置</Tag>
               )}
@@ -1021,21 +1266,80 @@ export default function CloudDriversAuthFields({
               mode="password"
               className="cs-mono"
               value={state.aliClientSecret}
-              onChange={(val) => onChange({ aliClientSecret: val })}
-              placeholder={isEdit ? '留空保持不变' : '自建开放平台应用密钥'}
+              onChange={(val) => {
+                onChange({ aliClientSecret: val });
+                setAliOAuthSession(null);
+                setAliOAuthAuthorized(false);
+              }}
+              placeholder={isEdit ? '留空保持不变' : '开放平台应用密钥'}
             />
           </div>
         </div>
 
-        <div style={FIELD_STYLE}>
-          <label style={LABEL_STYLE}>在线 Token 刷新地址</label>
-          <Input
-            className="cs-mono"
-            value={state.aliApiUrlAddress}
-            onChange={(val) => onChange({ aliApiUrlAddress: val })}
-            placeholder="https://api.oplist.org/alicloud/renewapi"
-          />
-        </div>
+        <Tabs
+          type="card"
+          activeKey={aliTab}
+          onChange={(key) => setAliTab(key as 'oauth' | 'token')}
+        >
+          <TabPane tab="阿里云盘网页授权（推荐）" itemKey="oauth">
+            <CloudOAuthPanel
+              label="阿里云盘"
+              hint="在阿里云盘开放平台创建应用，填写同一应用的 Client ID / Client Secret。默认使用 oob：授权页会直接显示授权码，粘贴回下方即可；也可填写应用后台配置的回调地址。"
+              redirectUri={aliRedirectUri}
+              onRedirectUriChange={(value) => {
+                setAliRedirectUri(value);
+                setAliOAuthSession(null);
+                setAliOAuthAuthorized(false);
+              }}
+              session={aliOAuthSession}
+              starting={aliOAuthStarting}
+              exchanging={aliOAuthExchanging}
+              callbackInput={aliOAuthCallback}
+              onCallbackInputChange={setAliOAuthCallback}
+              authorized={aliOAuthAuthorized}
+              onStart={() => void handleStartAliyunDriveOAuth()}
+              onExchange={() => void handleExchangeAliyunDriveOAuth()}
+            />
+          </TabPane>
+
+          <TabPane tab="手动 Token / 在线刷新" itemKey="token">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label style={LABEL_STYLE}>Refresh Token *</label>
+                  {isEdit && state.aliHasRefreshToken && (
+                    <Tag size="small" color="grey" type="light">已配置</Tag>
+                  )}
+                </div>
+                <Input
+                  mode="password"
+                  className="cs-mono"
+                  value={state.aliRefreshToken}
+                  onChange={(val) => {
+                    onChange({ aliRefreshToken: val });
+                    setAliVerifyResult(null);
+                  }}
+                  placeholder={isEdit ? '留空保持原有 Refresh Token' : '阿里云盘 OpenAPI Refresh Token'}
+                />
+                <span style={HINT_STYLE}>
+                  使用上方网页授权后会自动填入；也可粘贴自行获取的 Refresh Token。
+                </span>
+              </div>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>在线 Token 刷新地址</label>
+                <Input
+                  className="cs-mono"
+                  value={state.aliApiUrlAddress}
+                  onChange={(val) => onChange({ aliApiUrlAddress: val })}
+                  placeholder="https://api.oplist.org/alicloud/renewapi"
+                />
+                <span style={HINT_STYLE}>
+                  使用上面的 Client ID / Client Secret 时留空即可；仅使用在线刷新服务时填写。
+                </span>
+              </div>
+            </div>
+          </TabPane>
+        </Tabs>
 
         {aliVerifyResult && (
           <Banner
@@ -1118,38 +1422,23 @@ export default function CloudDriversAuthFields({
         </Button>
       </div>
 
-      <div style={FIELD_STYLE}>
-        <div style={FIELD_HEADER_STYLE}>
-          <label style={LABEL_STYLE}>Refresh Token *</label>
-          {isEdit && state.baiduHasRefreshToken && (
-            <Tag size="small" color="grey" type="light">已配置</Tag>
-          )}
-        </div>
-        <Input
-          mode="password"
-          className="cs-mono"
-          value={state.baiduRefreshToken}
-          onChange={(val) => {
-            onChange({ baiduRefreshToken: val, baiduAccessToken: '', baiduTokenExpiresAt: '' });
-            setBaiduVerifyResult(null);
-          }}
-          placeholder={isEdit ? '留空保持原有 Refresh Token' : '百度网盘开放平台 OAuth Refresh Token'}
-        />
-      </div>
-
       <div className="cs-grid-2">
         <div style={FIELD_STYLE}>
-          <label style={LABEL_STYLE}>AppKey / Client ID（可选）</label>
+          <label style={LABEL_STYLE}>AppKey / Client ID{baiduTab === 'oauth' ? ' *' : '（可选）'}</label>
           <Input
             className="cs-mono"
             value={state.baiduClientId}
-            onChange={(val) => onChange({ baiduClientId: val })}
-            placeholder="留空则使用下方在线刷新服务"
+            onChange={(val) => {
+              onChange({ baiduClientId: val });
+              setBaiduOAuthSession(null);
+              setBaiduOAuthAuthorized(false);
+            }}
+            placeholder={baiduTab === 'oauth' ? '百度开放平台应用 AppKey' : '使用在线刷新服务时可留空'}
           />
         </div>
         <div style={FIELD_STYLE}>
           <div style={FIELD_HEADER_STYLE}>
-            <label style={LABEL_STYLE}>SecretKey / Client Secret（可选）</label>
+            <label style={LABEL_STYLE}>SecretKey / Client Secret{baiduTab === 'oauth' ? ' *' : '（可选）'}</label>
             {isEdit && state.baiduHasClientSecret && (
               <Tag size="small" color="grey" type="light">已配置</Tag>
             )}
@@ -1158,25 +1447,80 @@ export default function CloudDriversAuthFields({
             mode="password"
             className="cs-mono"
             value={state.baiduClientSecret}
-            onChange={(val) => onChange({ baiduClientSecret: val })}
-            placeholder={isEdit ? '留空保持不变' : '自建开放平台 SecretKey'}
+            onChange={(val) => {
+              onChange({ baiduClientSecret: val });
+              setBaiduOAuthSession(null);
+              setBaiduOAuthAuthorized(false);
+            }}
+            placeholder={isEdit ? '留空保持不变' : '百度开放平台应用 SecretKey'}
           />
         </div>
       </div>
-      <Text size="small" type="tertiary">
-        Refresh Token 与 AppKey/SecretKey 必须来自同一个百度应用：使用 api.oplist.org 的
-        Token 时请留空 AppKey/SecretKey；使用自建应用时请填写该应用的凭据。
-      </Text>
 
-      <div style={FIELD_STYLE}>
-        <label style={LABEL_STYLE}>在线 Token 刷新地址</label>
-        <Input
-          className="cs-mono"
-          value={state.baiduApiUrlAddress}
-          onChange={(val) => onChange({ baiduApiUrlAddress: val })}
-          placeholder="https://api.oplist.org/baiduyun/renewapi"
-        />
-      </div>
+      <Tabs
+        type="card"
+        activeKey={baiduTab}
+        onChange={(key) => setBaiduTab(key as 'oauth' | 'token')}
+      >
+        <TabPane tab="百度网盘网页授权（推荐）" itemKey="oauth">
+          <CloudOAuthPanel
+            label="百度网盘"
+            hint="在百度网盘开放平台创建应用，填写同一应用的 AppKey / SecretKey。默认使用 oob：授权页会直接显示授权码，粘贴回下方即可；也可填写应用后台配置的回调地址。"
+            redirectUri={baiduRedirectUri}
+            onRedirectUriChange={(value) => {
+              setBaiduRedirectUri(value);
+              setBaiduOAuthSession(null);
+              setBaiduOAuthAuthorized(false);
+            }}
+            session={baiduOAuthSession}
+            starting={baiduOAuthStarting}
+            exchanging={baiduOAuthExchanging}
+            callbackInput={baiduOAuthCallback}
+            onCallbackInputChange={setBaiduOAuthCallback}
+            authorized={baiduOAuthAuthorized}
+            onStart={() => void handleStartBaiduPanOAuth()}
+            onExchange={() => void handleExchangeBaiduPanOAuth()}
+          />
+        </TabPane>
+
+        <TabPane tab="手动 Token / 在线刷新" itemKey="token">
+          <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+            <div style={FIELD_STYLE}>
+              <div style={FIELD_HEADER_STYLE}>
+                <label style={LABEL_STYLE}>Refresh Token *</label>
+                {isEdit && state.baiduHasRefreshToken && (
+                  <Tag size="small" color="grey" type="light">已配置</Tag>
+                )}
+              </div>
+              <Input
+                mode="password"
+                className="cs-mono"
+                value={state.baiduRefreshToken}
+                onChange={(val) => {
+                  onChange({ baiduRefreshToken: val, baiduAccessToken: '', baiduTokenExpiresAt: '' });
+                  setBaiduVerifyResult(null);
+                }}
+                placeholder={isEdit ? '留空保持原有 Refresh Token' : '百度网盘开放平台 OAuth Refresh Token'}
+              />
+              <span style={HINT_STYLE}>
+                使用上方网页授权后会自动填入；也可粘贴自行获取的 Refresh Token。Token 与 AppKey/SecretKey 必须来自同一个百度应用。
+              </span>
+            </div>
+            <div style={FIELD_STYLE}>
+              <label style={LABEL_STYLE}>在线 Token 刷新地址</label>
+              <Input
+                className="cs-mono"
+                value={state.baiduApiUrlAddress}
+                onChange={(val) => onChange({ baiduApiUrlAddress: val })}
+                placeholder="https://api.oplist.org/baiduyun/renewapi"
+              />
+              <span style={HINT_STYLE}>
+                使用上面的 AppKey / SecretKey 时留空即可；仅使用在线刷新服务时填写。
+              </span>
+            </div>
+          </div>
+        </TabPane>
+      </Tabs>
 
       {baiduVerifyResult && (
         <Banner

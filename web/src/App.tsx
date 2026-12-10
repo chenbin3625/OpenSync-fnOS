@@ -252,9 +252,10 @@ export default function App() {
   const { data: updateInfo } = useQuery({
     queryKey: ['system-update'],
     queryFn: () => api.checkUpdate(false),
-    staleTime: 5 * 60 * 1000,
-    refetchInterval: 5 * 60 * 1000,
-    refetchOnWindowFocus: true,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const currentVersion = sysInfo?.version || updateInfo?.current_version;

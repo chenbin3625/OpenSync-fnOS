@@ -44,16 +44,16 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 	}
 	handler := srv.Handler()
 
-	// 1. Reject polling_interval_sec < 30 on POST
+	// 1. Reject invalid connection processing period on POST.
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{
-		"name":"TooFast","driver":"webdav","polling_interval_sec":15,"config":{"url":"https://dav.example.com"}
+		"name":"TooFast","driver":"webdav","polling_interval_sec":5,"config":{"url":"https://dav.example.com"}
 	}`)))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for polling_interval_sec=15, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 for polling_interval_sec=5, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Reject negative bandwidth on POST
+	// 2. Reject negative bandwidth on POST.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{
 		"name":"NegBW","driver":"webdav","bandwidth_up_kbps":-10,"config":{"url":"https://dav.example.com"}
@@ -62,7 +62,7 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		t.Fatalf("expected 400 for negative bandwidth, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Reject malformed schedule_grid on POST
+	// 3. Reject malformed schedule_grid on POST.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{
 		"name":"BadGrid","driver":"webdav","schedule_enabled":true,"schedule_grid":[[true,false]],"config":{"url":"https://dav.example.com"}
@@ -71,7 +71,7 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		t.Fatalf("expected 400 for malformed schedule_grid, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. Create remote with valid polling, bandwidth, and 7x24 schedule_grid
+	// 4. Create remote with processing period, bandwidth, and 7x24 schedule_grid.
 	grid := makeAPIScheduleGrid(true)
 	grid[2][4] = false
 	body, _ := json.Marshal(map[string]any{
@@ -95,8 +95,8 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode remote: %v", err)
 	}
-	if created.Data.PollingIntervalSec != 180 || created.Data.BandwidthUpKBps != 500 ||
-		created.Data.BandwidthDownKBps != 1500 || !created.Data.ScheduleEnabled ||
+	if created.Data.PollingIntervalSec != 180 ||
+		created.Data.BandwidthUpKBps != 500 || created.Data.BandwidthDownKBps != 1500 || !created.Data.ScheduleEnabled ||
 		len(created.Data.ScheduleGrid) != 7 || created.Data.ScheduleGrid[2][4] {
 		t.Fatalf("unexpected created remote: %+v", created.Data)
 	}
@@ -140,7 +140,7 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 			updTask.Data.MinFileSizeBytes, updTask.Data.MaxFileSizeBytes)
 	}
 
-	// 6. Verify StoreEngineAdapter.GetTaskSpec inherits remote bandwidth & schedule + size bounds.
+	// 6. Verify StoreEngineAdapter.GetTaskSpec inherits the connection processing period.
 	spec, err := adapter.GetTaskSpec(ctx, createdTask.Data.ID)
 	if err != nil {
 		t.Fatalf("GetTaskSpec: %v", err)
@@ -150,15 +150,15 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		spec.MinFileSizeBytes != 1 || spec.MaxFileSizeBytes != 52428800 {
 		t.Fatalf("unexpected inherited TaskSpec: %+v", spec)
 	}
-	if spec.ScanIntervalSec != 180 || spec.DeltaIntervalSec != 120 {
-		t.Fatalf("connection polling should cap task scan interval: %+v", spec)
+	if spec.ScanIntervalSec != 180 || spec.DeltaIntervalSec != 180 {
+		t.Fatalf("task intervals should inherit the connection processing period: %+v", spec)
 	}
 
 	// 7. PUT remote validation & live update.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, strings.NewReader(`{"polling_interval_sec":10}`)))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, strings.NewReader(`{"polling_interval_sec":5}`)))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on PUT polling_interval_sec=10, got %d", rec.Code)
+		t.Fatalf("expected 400 on PUT polling_interval_sec=5, got %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID, strings.NewReader(`{"schedule_grid":[[true]]}`)))
@@ -184,7 +184,7 @@ func TestConnectionRedesignRemoteCRUDAndValidation(t *testing.T) {
 		t.Fatalf("expected updated TaskSpec after PUT remote, got %+v", spec2)
 	}
 	if spec2.ScanIntervalSec != 90 || spec2.DeltaIntervalSec != 90 {
-		t.Fatalf("updated connection polling should cap task intervals: %+v", spec2)
+		t.Fatalf("task intervals should follow the updated connection period: %+v", spec2)
 	}
 }
 

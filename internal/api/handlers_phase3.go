@@ -165,14 +165,14 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ScanIntervalSec != nil {
 		if *req.ScanIntervalSec <= 0 {
-			existing.ScanIntervalSec = 1800
+			existing.ScanIntervalSec = 0
 		} else {
 			existing.ScanIntervalSec = *req.ScanIntervalSec
 		}
 	}
 	if req.DeltaIntervalSec != nil {
 		if *req.DeltaIntervalSec <= 0 {
-			existing.DeltaIntervalSec = 120
+			existing.DeltaIntervalSec = 0
 		} else {
 			existing.DeltaIntervalSec = *req.DeltaIntervalSec
 		}

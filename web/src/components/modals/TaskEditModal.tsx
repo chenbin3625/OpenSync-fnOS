@@ -277,8 +277,8 @@ export default function TaskEditModal({
   const [deletePolicy, setDeletePolicy] = useState<string>('propagate');
   const [conflictPolicy, setConflictPolicy] = useState<string>('local_wins');
   const [watchEnabled, setWatchEnabled] = useState<boolean>(true);
-  const [scanIntervalSec, setScanIntervalSec] = useState<number>(1800);
-  const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(120);
+  const [scanIntervalSec, setScanIntervalSec] = useState<number>(0);
+  const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(0);
   const [concurrency, setConcurrency] = useState<number>(3);
   const [bwUpKbps, setBwUpKbps] = useState<number>(0);
   const [bwDownKbps, setBwDownKbps] = useState<number>(0);
@@ -317,8 +317,8 @@ export default function TaskEditModal({
       setDeletePolicy(task.delete_policy || 'trash_local');
       setConflictPolicy(task.conflict_policy || 'keep_both_rename_local');
       setWatchEnabled(Boolean(task.watch_enabled));
-      setScanIntervalSec(task.scan_interval_sec > 0 ? task.scan_interval_sec : 1800);
-      setDeltaIntervalSec(task.delta_interval_sec > 0 ? task.delta_interval_sec : 120);
+      setScanIntervalSec(Math.max(0, task.scan_interval_sec ?? 0));
+      setDeltaIntervalSec(Math.max(0, task.delta_interval_sec ?? 0));
       setConcurrency(task.concurrency > 0 ? task.concurrency : 3);
       setBwUpKbps(Math.max(0, task.bandwidth_up_kbps ?? 0));
       setBwDownKbps(Math.max(0, task.bandwidth_down_kbps ?? 0));
@@ -342,8 +342,8 @@ export default function TaskEditModal({
       setDeletePolicy('propagate');
       setConflictPolicy('local_wins');
       setWatchEnabled(true);
-      setScanIntervalSec(1800);
-      setDeltaIntervalSec(120);
+      setScanIntervalSec(0);
+      setDeltaIntervalSec(0);
       setConcurrency(3);
       setBwUpKbps(0);
       setBwDownKbps(0);
@@ -599,8 +599,8 @@ export default function TaskEditModal({
       conflict_policy: conflictPolicy,
       ignore_rules: compiledIgnoreRules,
       watch_enabled: watchEnabled,
-      scan_interval_sec: Math.max(60, Math.round(scanIntervalSec)),
-      delta_interval_sec: Math.max(30, Math.round(deltaIntervalSec)),
+      scan_interval_sec: Math.max(0, Math.round(scanIntervalSec)),
+      delta_interval_sec: Math.max(0, Math.round(deltaIntervalSec)),
       concurrency: Math.max(1, Math.min(16, Math.round(concurrency))),
       bandwidth_up_kbps: Math.max(0, Math.round(bwUpKbps)),
       bandwidth_down_kbps: Math.max(0, Math.round(bwDownKbps)),
@@ -1086,38 +1086,56 @@ export default function TaskEditModal({
         )}
       </Card>
 
+      <Collapse>
+        <Collapse.Panel header="高级设置：任务级轮询覆盖" itemKey="task-interval-overrides">
+          <Text size="small" type="tertiary" style={{ display: 'block', marginBottom: 12 }}>
+            默认值为 0，表示跟随所属连接的处理周期（当前 {remote?.polling_interval_sec ?? '—'} 秒）；
+            只有特殊任务才需要单独覆盖。
+          </Text>
+          <Row gutter={[12, 12]}>
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">定时轮询间隔（秒）</label>
+                <InputNumber
+                  min={0}
+                  max={86400}
+                  step={60}
+                  value={scanIntervalSec}
+                  placeholder="0 = 跟随连接"
+                  onChange={(v) => {
+                    const next = Math.max(0, Number(v) || 0);
+                    setScanIntervalSec(next > 0 && next < 10 ? 10 : next);
+                  }}
+                  style={{ width: '100%' }}
+                />
+                <Text size="small" type="tertiary">
+                  无增量接口的双向/下载同步或未开启实时监听时生效；全量目录树重扫周期请在「全局设置」中调整。
+                </Text>
+              </div>
+            </Col>
+
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">增量轮询间隔（秒）</label>
+                <InputNumber
+                  min={0}
+                  max={86400}
+                  step={30}
+                  value={deltaIntervalSec}
+                  placeholder="0 = 跟随连接"
+                  onChange={(v) => {
+                    const next = Math.max(0, Number(v) || 0);
+                    setDeltaIntervalSec(next > 0 && next < 10 ? 10 : next);
+                  }}
+                  style={{ width: '100%' }}
+                />
+              </div>
+            </Col>
+          </Row>
+        </Collapse.Panel>
+      </Collapse>
+
       <Row gutter={[12, 12]}>
-        <Col xs={24} sm={12}>
-          <div className="cs-field">
-            <label className="cs-field-label">定时轮询间隔（秒）</label>
-            <InputNumber
-              min={60}
-              max={86400}
-              step={60}
-              value={scanIntervalSec}
-              onChange={(v) => setScanIntervalSec(Math.max(60, Number(v) || 1800))}
-              style={{ width: '100%' }}
-            />
-            <Text size="small" type="tertiary">
-              无增量接口的双向/下载同步或未开启实时监听时生效；全量目录树重扫周期请在「全局设置」中调整。
-            </Text>
-          </div>
-        </Col>
-
-        <Col xs={24} sm={12}>
-          <div className="cs-field">
-            <label className="cs-field-label">增量轮询间隔（秒）</label>
-            <InputNumber
-              min={30}
-              max={86400}
-              step={30}
-              value={deltaIntervalSec}
-              onChange={(v) => setDeltaIntervalSec(Math.max(30, Number(v) || 120))}
-              style={{ width: '100%' }}
-            />
-          </div>
-        </Col>
-
         <Col xs={24} sm={12}>
           <div className="cs-field">
             <label className="cs-field-label">并发传输数（1 ~ 16）</label>

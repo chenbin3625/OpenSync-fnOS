@@ -31,6 +31,7 @@ const (
 	DriverHuaweiDrive DriverType = "huaweidrive"
 	DriverWPS         DriverType = "wps"
 	DriverXunlei      DriverType = "xunlei"
+	DriverGuangYaPan  DriverType = "guangyapan"
 	DriverPikPak      DriverType = "pikpak"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
@@ -49,6 +50,7 @@ func (d DriverType) Valid() bool {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
 		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
 		DriverHuaweiDrive, DriverWPS, DriverXunlei, DriverPikPak, DriverOneDrive, DriverGDrive,
+		DriverGuangYaPan,
 		DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive,
 		DriverSFTP, DriverSMB, DriverS3:
 		return true
@@ -335,6 +337,18 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+		}
+	case DriverGuangYaPan:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          2.0,
 		}
 	case DriverPikPak:
 		return Capabilities{

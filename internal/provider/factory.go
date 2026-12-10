@@ -55,6 +55,7 @@ type Factory struct {
 	baidupanOpener     BaiduPanOpener
 	wpsOpener          WPSOpener
 	xunleiOpener       XunleiOpener
+	guangyapanOpener   GuangYaPanOpener
 	pikpakOpener       PikPakOpener
 	s3Opener           S3Opener
 	huaweiEndpoints    huaweiDriveEndpoints
@@ -170,6 +171,8 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"cookie"}
 	case DriverXunlei:
 		keys = []string{"access_token", "refresh_token", "token_expires_at", "device_id", "captcha_token", "captcha_token_expires_at", "user_id"}
+	case DriverGuangYaPan:
+		keys = []string{"access_token", "refresh_token", "token_expires_at", "device_id", "device_sign", "sub"}
 	case DriverPikPak:
 		keys = []string{"access_token", "refresh_token", "token_expires_at", "captcha_token", "device_id", "user_id"}
 	case DriverOneDrive:
@@ -271,6 +274,12 @@ func (f *Factory) SetBaiduPanOpener(opener BaiduPanOpener) {
 // When unset, Factory falls back to the globally registered RegisterXunleiOpener.
 func (f *Factory) SetXunleiOpener(opener XunleiOpener) {
 	f.xunleiOpener = opener
+}
+
+// SetGuangYaPanOpener overrides the GuangYaPan backend opener for this Factory instance.
+// When unset, Factory falls back to the globally registered RegisterGuangYaPanOpener.
+func (f *Factory) SetGuangYaPanOpener(opener GuangYaPanOpener) {
+	f.guangyapanOpener = opener
 }
 
 // SetS3Opener overrides the pure-Go S3 backend opener for this Factory instance.
@@ -386,6 +395,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if spec.Driver == DriverXunlei && !spec.CryptEnabled {
 		return f.openDirectXunlei(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
+	if spec.Driver == DriverGuangYaPan && !spec.CryptEnabled {
+		return f.openDirectGuangYaPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
 	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
 		backend, err := openCtFile(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
 		if err != nil || remoteRoot == "" {
@@ -481,6 +493,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.xunlei = f.xunleiOpener
 		if openers.xunlei == nil {
 			openers.xunlei = GetXunleiOpener()
+		}
+	case DriverGuangYaPan:
+		openers.guangyapan = f.guangyapanOpener
+		if openers.guangyapan == nil {
+			openers.guangyapan = GetGuangYaPanOpener()
 		}
 	case DriverHuaweiDrive:
 		openers.huaweidrive = func() (Backend, error) {
@@ -1320,6 +1337,63 @@ func (f *Factory) openDirectXunlei(
 	return backend, nil
 }
 
+func (f *Factory) openDirectGuangYaPan(
+	ctx context.Context,
+	spec RemoteSpec,
+	effectiveProxy string,
+	insecureSkipVerify bool,
+	remoteRoot string,
+	pacer *AdaptivePacer,
+) (Backend, error) {
+	opener := f.guangyapanOpener
+	if opener == nil {
+		opener = GetGuangYaPanOpener()
+	}
+	if opener == nil {
+		return nil, errors.New("guangyapan backend opener is not registered: call provider.RegisterGuangYaPanOpener first")
+	}
+
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	if err != nil {
+		return nil, fmt.Errorf("configure guangyapan http client: %w", err)
+	}
+
+	var onCredentialUpdate func(map[string]string) error
+	if f.onConfigPersist != nil {
+		onCredentialUpdate = NewCredentialUpdater(spec, f.onConfigPersist)
+	}
+
+	backend, err := opener(ctx, GuangYaPanOptions{
+		AccessToken:           strings.TrimSpace(spec.Config["access_token"]),
+		RefreshToken:          strings.TrimSpace(spec.Config["refresh_token"]),
+		TokenExpiresAt:        parseRFC3339Time(spec.Config["token_expires_at"]),
+		ClientID:              strings.TrimSpace(spec.Config["client_id"]),
+		ClientSecret:          spec.Config["client_secret"],
+		DeviceID:              strings.TrimSpace(spec.Config["device_id"]),
+		DeviceSign:            strings.TrimSpace(spec.Config["device_sign"]),
+		RootFolderID:          strings.TrimSpace(spec.Config["root_folder_id"]),
+		RootPath:              strings.TrimSpace(spec.Config["root_path"]),
+		APIBaseURL:            strings.TrimSpace(spec.Config["api_base_url"]),
+		AccountBaseURL:        strings.TrimSpace(spec.Config["account_base_url"]),
+		UserAgent:             strings.TrimSpace(spec.Config["user_agent"]),
+		HTTPClient:            httpClient,
+		ProxyURL:              effectiveProxy,
+		InsecureSkipVerify:    insecureSkipVerify,
+		RateLimitQPS:          resolveEffectiveQPS(spec),
+		Pacer:                 pacer,
+		UploadConcurrency:     parsePositiveInt(spec.Config["upload_concurrency"]),
+		OnCredentialUpdate:    onCredentialUpdate,
+		SkipCredentialRefresh: spec.SkipCredentialRefresh,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if remoteRoot != "" {
+		return &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer}, nil
+	}
+	return backend, nil
+}
+
 func (f *Factory) resolveProxy(ctx context.Context, specProxy string) string {
 	if p := strings.TrimSpace(specProxy); p != "" {
 		return p
@@ -1578,7 +1652,8 @@ func (f *Factory) ensureOneDriveDriveMeta(
 func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSkipVerify bool) (map[string]string, error) {
 	vals := make(map[string]string, len(spec.Config)+4)
 	for k, v := range spec.Config {
-		if k == "insecure_skip_verify" || k == "graph_base_url" || (k == "api_base_url" && spec.Driver != DriverWopan) {
+		if k == "insecure_skip_verify" || k == "graph_base_url" ||
+			(k == "api_base_url" && spec.Driver != DriverWopan && spec.Driver != DriverGuangYaPan) {
 			continue
 		}
 		vals[k] = v
@@ -1724,7 +1799,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS, DriverXunlei, DriverPikPak:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive, DriverWPS, DriverXunlei, DriverGuangYaPan, DriverPikPak:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

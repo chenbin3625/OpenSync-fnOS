@@ -269,21 +269,20 @@ func remoteDeltaCapability(rem store.Remote) bool {
 	return provider.DefaultCapabilities(driver).SupportsDelta
 }
 
-// effectiveTaskIntervals treats the connection-level polling interval as an
-// upper bound for both task intervals. Non-delta providers poll with
-// ScanIntervalSec, while delta providers use DeltaIntervalSec; clamping both
-// keeps existing tasks responsive after the connection interval changes.
+// effectiveTaskIntervals uses the connection processing period as the default
+// remote change detection cadence. Task-level values are optional overrides
+// exposed in advanced settings; zero means inherit the connection period.
 func effectiveTaskIntervals(scan, delta, connectionPolling int) (int, int) {
-	clamp := func(value int) int {
-		if connectionPolling <= 0 {
-			return value
-		}
-		if value <= 0 || connectionPolling < value {
-			return connectionPolling
-		}
-		return value
+	if connectionPolling <= 0 {
+		connectionPolling = 1800
 	}
-	return clamp(scan), clamp(delta)
+	if scan <= 0 {
+		scan = connectionPolling
+	}
+	if delta <= 0 {
+		delta = connectionPolling
+	}
+	return scan, delta
 }
 
 func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error {

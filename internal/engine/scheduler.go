@@ -22,7 +22,7 @@ const (
 	defaultTickInterval       = 15 * time.Second
 	defaultScanIntervalSec    = 1800
 	defaultDeltaIntervalSec   = 120
-	defaultFullRescanInterval = 3 * 24 * time.Hour
+	defaultFullRescanInterval = 72 * time.Hour
 	maxPartialWatchDirs       = 16
 	maxPartialLocalPaths      = maxTrackedDirtyRelPaths
 	defaultFailureBackoffBase = time.Minute

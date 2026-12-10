@@ -15,6 +15,7 @@ export type DriverKey =
   | 'huaweidrive'
   | 'wps'
   | 'xunlei'
+  | 'guangyapan'
   | 'pikpak'
   | 'onedrive'
   | 'gdrive'
@@ -26,6 +27,18 @@ export type DriverKey =
   | 'smb'
   | 's3';
 export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional';
+
+const DELTA_CAPABLE_DRIVERS = new Set<DriverKey>(['onedrive', 'gdrive', 'huaweidrive']);
+
+export function defaultConnectionPollingIntervalSec(
+  driver: string,
+  cryptEnabled = false,
+): number {
+  if (!cryptEnabled && DELTA_CAPABLE_DRIVERS.has(driver as DriverKey)) {
+    return 120;
+  }
+  return 1800;
+}
 
 export const DRIVER_META: Record<
   DriverKey,
@@ -114,6 +127,12 @@ export const DRIVER_META: Record<
     shortLabel: '迅雷',
     color: 'light-blue',
     subtitle: 'Refresh Token · 云盘直传',
+  },
+  guangyapan: {
+    label: '光鸭云盘',
+    shortLabel: '光鸭',
+    color: 'orange',
+    subtitle: '扫码登录 / Token · OSS 分片',
   },
   pikpak: {
     label: 'PikPak',
@@ -359,6 +378,7 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'huaweidrive') return '华为云空间默认 3.0 QPS';
   if (drv === 'wps') return '0 表示按 3 QPS 默认限频；Cookie 失效后需要重新授权';
   if (drv === 'xunlei') return '0 表示按 3 QPS 默认限频；高频操作可能触发风控';
+  if (drv === 'guangyapan') return '0 表示按 2 QPS 默认限频；大文件走 OSS 分片';
   if (drv === 'pikpak') return '0 表示按 3 QPS 默认限频；大文件走 OSS 分片';
   if (drv === 'dropbox') return '0 使用 rclone 自适应退避；Dropbox 建议控制并发并启用批处理';
   if (drv === 'mega') return '0 表示不额外限频；MEGA 连续登录或高频操作可能临时封禁';

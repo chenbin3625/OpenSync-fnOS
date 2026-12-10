@@ -22,7 +22,12 @@ import {
   formatSpeedLimitHint,
   getRemoteAccountSummary,
 } from '../../lib/cloudsync';
-import { DRIVER_META, formatBytes, getQpsHintForDriver } from '../../lib/format';
+import {
+  DRIVER_META,
+  defaultConnectionPollingIntervalSec,
+  formatBytes,
+  getQpsHintForDriver,
+} from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { describeRemoteError } from '../../lib/remoteError';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
@@ -64,9 +69,9 @@ function buildDraftFromRemote(remote: RemoteItem): SettingsDraft {
   return {
     name: remote.name,
     pollingIntervalSec:
-      remote.polling_interval_sec && remote.polling_interval_sec >= 30
+      remote.polling_interval_sec && remote.polling_interval_sec >= 10
         ? remote.polling_interval_sec
-        : 120,
+        : defaultConnectionPollingIntervalSec(remote.driver, remote.crypt_enabled),
     bwUpKbps: Math.max(0, remote.bandwidth_up_kbps ?? 0),
     bwDownKbps: Math.max(0, remote.bandwidth_down_kbps ?? 0),
     proxyMode,
@@ -168,7 +173,7 @@ export default function ConnectionSettingsTab({
     try {
       await api.updateRemote(remote.id, {
         name: trimmedName,
-        polling_interval_sec: Math.max(30, Math.min(86400, Math.round(draft.pollingIntervalSec))),
+        polling_interval_sec: Math.max(10, Math.min(86400, Math.round(draft.pollingIntervalSec))),
         bandwidth_up_kbps: Math.max(0, Math.round(draft.bwUpKbps)),
         bandwidth_down_kbps: Math.max(0, Math.round(draft.bwDownKbps)),
         proxy_url: resolvedProxyUrl,
@@ -231,26 +236,33 @@ export default function ConnectionSettingsTab({
             <Col xs={24} sm={12}>
               <div className="cs-field">
                 <div className="cs-field-header">
-                  <label className="cs-field-label">轮询周期（秒）</label>
+                  <label className="cs-field-label">处理周期（秒）</label>
                   <Text size="small" type="tertiary" className="cs-mono">
-                    30 ~ 86400s
+                    10 ~ 86400s
                   </Text>
                 </div>
                 <InputNumber
-                  min={30}
+                  min={10}
                   max={86400}
                   step={10}
                   value={draft.pollingIntervalSec}
                   onChange={(val) =>
                     setDraft((prev) => ({
                       ...prev,
-                      pollingIntervalSec: Math.max(30, Math.min(86400, Number(val) || 120)),
+                      pollingIntervalSec: Math.max(
+                        10,
+                        Math.min(86400, Number(val) || defaultConnectionPollingIntervalSec(remote.driver, remote.crypt_enabled)),
+                      ),
                     }))
                   }
                   style={{ width: '100%' }}
                 />
+                <Text size="small" type="tertiary">
+                  云端变更检测频率；支持增量的网盘按周期拉取 delta，其余网盘按周期比对远端目录。任务可在高级设置中单独覆盖。
+                </Text>
               </div>
             </Col>
+
           </Row>
         </Card>
 

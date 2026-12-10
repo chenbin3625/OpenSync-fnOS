@@ -448,7 +448,10 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 		r.Status = previous.Status
 	}
 	if r.PollingIntervalSec <= 0 {
-		r.PollingIntervalSec = 120
+		r.PollingIntervalSec = previous.PollingIntervalSec
+	}
+	if r.PollingIntervalSec < 10 || r.PollingIntervalSec > 86400 {
+		r.PollingIntervalSec = 1800
 	}
 	if r.BandwidthUpKBps < 0 {
 		r.BandwidthUpKBps = 0

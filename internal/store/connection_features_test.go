@@ -35,7 +35,7 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 	}
 	defer st.Close()
 
-	// 1. Default remote without schedule_grid should default polling_interval_sec=120 and nil ScheduleGrid.
+	// 1. Default remote without schedule_grid should use the conservative processing period and nil ScheduleGrid.
 	if err := st.CreateRemote(ctx, cipher, Remote{
 		ID:     "rem-default",
 		Name:   "Default Remote",
@@ -48,12 +48,12 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRemote default: %v", err)
 	}
-	if gotDef.PollingIntervalSec != 120 || gotDef.BandwidthUpKBps != 0 || gotDef.BandwidthDownKBps != 0 ||
-		gotDef.ScheduleEnabled || gotDef.ScheduleGrid != nil {
+	if gotDef.PollingIntervalSec != 1800 || gotDef.BandwidthUpKBps != 0 ||
+		gotDef.BandwidthDownKBps != 0 || gotDef.ScheduleEnabled || gotDef.ScheduleGrid != nil {
 		t.Fatalf("unexpected default remote fields: %+v", gotDef)
 	}
 
-	// 2. Remote with explicit polling, bandwidth, and 7x24 schedule grid.
+	// 2. Remote with explicit processing period, bandwidth, and 7x24 schedule grid.
 	grid := makeTestScheduleGrid(true)
 	grid[0][2] = false  // Monday 02:00 suspended
 	grid[6][23] = false // Sunday 23:00 suspended
@@ -110,7 +110,7 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 		t.Fatalf("expected error for invalid schedule grid on CreateRemote")
 	}
 
-	// 4. UpdateRemote updates polling, bandwidth, schedule without bumping config_revision.
+	// 4. UpdateRemote updates processing period, bandwidth, and schedule without bumping config_revision.
 	prevRev := gotSched.Revision
 	gotSched.PollingIntervalSec = 60
 	gotSched.BandwidthUpKBps = 512

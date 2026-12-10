@@ -22,6 +22,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -46,23 +47,25 @@ type Server struct {
 	updateChecker *UpdateChecker
 
 	// Optional test hooks for injecting mock upstream URLs without exposing SSRF parameters.
-	quarkVerifyConfigHook        func(*quark.Config)
-	quarkQRStartFn               func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
-	pan123VerifyOptionsHook      func(*pan123.Options)
-	cloud189VerifyOptionsHook    func(*provider.Cloud189Options)
-	cloud139VerifyOptionsHook    func(*provider.Cloud139Options)
-	cloud139QROptionsHook        func(*cloud139.QROptions)
-	pan115VerifyOptionsHook      func(*provider.Pan115Options)
-	pan115PassportBaseURL        string
-	aliyundriveVerifyOptionsHook func(*provider.AliyunDriveOptions)
-	baidupanVerifyOptionsHook    func(*provider.BaiduPanOptions)
-	wpsVerifyOptionsHook         func(*provider.WPSOptions)
-	sftpHostKeyFn                func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
-	s3VerifyOptionsHook          func(*s3.Options)
-	pikpakVerifyOptionsHook      func(*provider.PikPakOptions)
-	updateAPIBaseURL             string
-	updateVersionOverride        string
-	updateArchOverride           string
+	quarkVerifyConfigHook          func(*quark.Config)
+	quarkQRStartFn                 func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
+	pan123VerifyOptionsHook        func(*pan123.Options)
+	cloud189VerifyOptionsHook      func(*provider.Cloud189Options)
+	cloud139VerifyOptionsHook      func(*provider.Cloud139Options)
+	cloud139QROptionsHook          func(*cloud139.QROptions)
+	pan115VerifyOptionsHook        func(*provider.Pan115Options)
+	pan115PassportBaseURL          string
+	aliyundriveVerifyOptionsHook   func(*provider.AliyunDriveOptions)
+	baidupanVerifyOptionsHook      func(*provider.BaiduPanOptions)
+	wpsVerifyOptionsHook           func(*provider.WPSOptions)
+	guangyapanVerifyOptionsHook    func(*guangyapan.Options)
+	guangyapanDeviceAuthConfigHook func(*guangyapan.DeviceAuthConfig)
+	sftpHostKeyFn                  func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
+	s3VerifyOptionsHook            func(*s3.Options)
+	pikpakVerifyOptionsHook        func(*provider.PikPakOptions)
+	updateAPIBaseURL               string
+	updateVersionOverride          string
+	updateArchOverride             string
 }
 
 // NewServer constructs an HTTP API server.
@@ -141,6 +144,16 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/exchange", s.handleOneDriveExchange)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/gdrive/auth-url", s.handleGDriveAuthURL)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/gdrive/exchange", s.handleGDriveExchange)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/dropbox/auth-url", s.handleDropboxAuthURL)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/dropbox/exchange", s.handleDropboxExchange)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/huaweidrive/auth-url", s.handleHuaweiDriveAuthURL)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/huaweidrive/exchange", s.handleHuaweiDriveExchange)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/aliyundrive/auth-url", s.handleAliyunDriveAuthURL)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/aliyundrive/exchange", s.handleAliyunDriveExchange)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/baidupan/auth-url", s.handleBaiduPanAuthURL)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/baidupan/exchange", s.handleBaiduPanExchange)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/iclouddrive/start", s.handleICloudDriveAuthStart)
+	protected.HandleFunc("POST /api/v1/remotes/oauth/iclouddrive/step", s.handleICloudDriveAuthStep)
 	protected.HandleFunc("POST /api/v1/remotes/quark/verify", s.handleQuarkVerify)
 	protected.HandleFunc("POST /api/v1/remotes/quark/qr/start", s.handleQuarkQRStart)
 	protected.HandleFunc("GET /api/v1/remotes/quark/qr/{sid}", s.handleQuarkQRPoll)
@@ -159,6 +172,10 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/baidupan/verify", s.handleBaiduPanVerify)
 	protected.HandleFunc("POST /api/v1/remotes/wps/verify", s.handleWPSVerify)
 	protected.HandleFunc("POST /api/v1/remotes/xunlei/verify", s.handleXunleiVerify)
+	protected.HandleFunc("POST /api/v1/remotes/guangyapan/verify", s.handleGuangYaPanVerify)
+	protected.HandleFunc("POST /api/v1/remotes/guangyapan/qr/start", s.handleGuangYaPanQRStart)
+	protected.HandleFunc("GET /api/v1/remotes/guangyapan/qr/{sid}", s.handleGuangYaPanQRPoll)
+	protected.HandleFunc("DELETE /api/v1/remotes/guangyapan/qr/{sid}", s.handleGuangYaPanQRCancel)
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
 	protected.HandleFunc("POST /api/v1/remotes/pikpak/verify", s.handlePikPakVerify)
@@ -223,7 +240,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "wps", "xunlei", "pikpak", "onedrive", "gdrive",
+			"huaweidrive", "wps", "xunlei", "guangyapan", "pikpak", "onedrive", "gdrive",
 			"dropbox", "mega", "pcloud", "iclouddrive", "sftp", "smb", "s3",
 		},
 	})
@@ -438,6 +455,11 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "WPS 云盘 (Cookie)"
 	case string(provider.DriverXunlei):
 		return "迅雷云盘"
+	case string(provider.DriverGuangYaPan):
+		if root := strings.TrimSpace(rem.Config["root_path"]); root != "" && root != "/" {
+			return fmt.Sprintf("光鸭云盘 (%s)", root)
+		}
+		return "光鸭云盘"
 	case string(provider.DriverPikPak):
 		if root := strings.TrimSpace(rem.Config["root_folder_id"]); root != "" {
 			return fmt.Sprintf("PikPak (目录 %s)", root)
@@ -616,14 +638,20 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pollingInterval := 120
+	pollingInterval := 1800
 	if rawReq.PollingIntervalSec != nil {
-		if *rawReq.PollingIntervalSec < 30 {
-			writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "轮询间隔不能小于 30 秒")
+		if *rawReq.PollingIntervalSec < 10 || *rawReq.PollingIntervalSec > 86400 {
+			writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "处理周期必须在 10 到 86400 秒之间")
 			return
 		}
 		pollingInterval = *rawReq.PollingIntervalSec
+	} else if !rawReq.CryptEnabled {
+		if driver, err := provider.ParseDriverType(strings.ToLower(strings.TrimSpace(rawReq.Driver))); err == nil &&
+			provider.DefaultCapabilities(driver).SupportsDelta {
+			pollingInterval = 120
+		}
 	}
+
 	bwUp := 0
 	if rawReq.BandwidthUpKBps != nil {
 		if *rawReq.BandwidthUpKBps < 0 {
@@ -722,6 +750,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitQPS <= 0 {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverXunlei).DefaultQPS
+		}
+	case string(provider.DriverGuangYaPan):
+		if err := guangyapan.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_GUANGYAPAN_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverGuangYaPan).DefaultQPS
 		}
 	case string(provider.DriverPikPak):
 		if err := provider.ValidatePikPakConfig(req.Config); err != nil {

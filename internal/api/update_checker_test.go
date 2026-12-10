@@ -149,17 +149,20 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 		t.Fatalf("expected 1 upstream API hit, got %d", apiHits.Load())
 	}
 
-	// 2. Second check without force uses cache.
+	// 2. Every WebUI check bypasses the in-memory result cache.
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/v1/system/update", nil))
-	if rec2.Code != http.StatusOK || apiHits.Load() != 1 {
-		t.Fatalf("expected cached response (hits=%d, code=%d)", apiHits.Load(), rec2.Code)
+	if rec2.Code != http.StatusOK || apiHits.Load() != 2 {
+		t.Fatalf("expected a fresh upstream check (hits=%d, code=%d)", apiHits.Load(), rec2.Code)
+	}
+	if cacheControl := rec2.Header().Get("Cache-Control"); cacheControl != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cacheControl)
 	}
 
 	// 3. Forced check refreshes from upstream.
 	rec3 := httptest.NewRecorder()
 	handler.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/v1/system/update?force=true", nil))
-	if rec3.Code != http.StatusOK || apiHits.Load() != 2 {
+	if rec3.Code != http.StatusOK || apiHits.Load() != 3 {
 		t.Fatalf("expected forced refresh (hits=%d, code=%d)", apiHits.Load(), rec3.Code)
 	}
 

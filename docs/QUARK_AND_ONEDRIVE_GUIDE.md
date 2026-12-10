@@ -191,7 +191,8 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 ### 6. `401` / `429` 风控熔断与一键续期
 
 - **429 限流自动退避**：当收到 HTTP `429` 或业务码 `31023`（请求过于频繁）时，驱动自动执行指数退避（**`30s → 2m → 8m`**，上限 `10m`，若服务端返回更大的 `Retry-After` 则优先遵守）。重试耗尽后任务会安全暂停，**所有已完成文件均已原子提交进 `tree_baseline`**，绝不白传。
-- **401 / Cookie 失效即时熔断**：当收到 HTTP `401` / `403` 或业务码 `31001` / `31002` / `41001`（未登录 / 登录失效）时，系统立即将该夸克网盘状态置为 **`auth_expired`**，自动暂停所有关联同步任务，并在总览页与网盘卡片顶部显示红色告警横幅。
+- **401 / Cookie 失效即时熔断**：当 API 返回 HTTP `401` 或业务码 `31001` / `31002` / `41001`（未登录 / 登录失效）时，系统立即将该夸克网盘状态置为 **`auth_expired`**，自动暂停所有关联同步任务，并在总览页与网盘卡片顶部显示红色告警横幅。普通 HTTP `403` 可能是风控或 CDN 拒绝直链，只有响应体明确表示未登录 / 登录失效时才会熔断。
+- **CDN 直链下载失败**：CDN 返回 `401` / `403` / `412` 时会刷新直链并重试一次；仍失败只让当前文件失败，不会把整个连接标记为凭据过期。
 - **一键无损续期（扫码或粘贴 Cookie）**：
   1. 在 `opensync` 网盘卡片上点击 **「立即更新凭据 / Cookie」**（或 **「编辑 / 更新凭据」**）；
   2. 直接用夸克 App **扫码续期**，或重新复制 `pan.quark.cn` 最新 Cookie 粘贴并校验；
@@ -396,11 +397,12 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 
 `opensync` 内置纯 Go 的 **阿里云盘 Open 驱动（`internal/provider/aliyundrive`）**，支持资源库 / 备份盘 / 默认盘、SHA1 + proof_code 秒传、分片上传、跨重启续传与北京内网 OSS 上传。
 
-1. 在阿里云盘开放平台申请应用，获得 **`client_id`** 与 **`client_secret`**，并完成 OAuth 授权取得 **`refresh_token`**。
-2. 进入 **网盘管理 → 添加网盘 → 阿里云盘**，选择 **资源库 / 备份盘 / 默认盘**，填写 `client_id`、`client_secret` 与 `refresh_token`。
-3. 「在线续期地址」默认使用 `https://api.oplist.org/alicloud/renewapi`；如使用自建续期服务，可填写兼容的 `api_url_address`。
-4. 点击 **「校验 Token 并查看容量」**，成功后会自动回填 `drive_id` 与最新 Token。
-5. 可选填写 `root_folder_id`、删除方式（回收站 / 永久删除）、秒传开关、内网上传与上传并发数。
+1. 在阿里云盘开放平台申请应用，获得 **`client_id`** 与 **`client_secret`**。
+2. 进入 **网盘管理 → 添加网盘 → 阿里云盘**，在「阿里云盘网页授权」页签填写同一应用的 `client_id` 与 `client_secret`。默认回调地址为 `oob`，授权页会直接显示授权码；如应用后台要求固定回调地址，请改为该地址。
+3. 点击 **「生成阿里云盘授权链接」**，在浏览器登录并同意授权，把授权码或完整回调 URL 粘贴回页面，点击 **「换取 Token」**。成功后会自动填入 `access_token`、`refresh_token` 与过期时间。
+4. 点击 **「校验 Token 并发现 Drive ID」**，成功后会自动回填 `drive_id` 与最新 Token。
+5. 如果已有自行获取的 Refresh Token，可切换到「手动 Token / 在线刷新」页签；「在线续期地址」默认使用 `https://api.oplist.org/alicloud/renewapi`，使用自建应用凭据时可留空。
+6. 可选填写 `root_folder_id`、删除方式（回收站 / 永久删除）、秒传开关、内网上传与上传并发数。
 
 > 覆盖写时驱动会先把旧文件移入回收站，再创建新文件；即使后续上传失败，旧版本仍可在回收站恢复。若需要永久删除，请使用连接设置中的删除操作，而不是依赖覆盖写。
 
@@ -410,11 +412,12 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 
 `opensync` 内置纯 Go 的 **百度网盘 OpenAPI 驱动（`internal/provider/baidupan`）**，支持预上传秒传、分片上传、跨重启续传、动态上传域名与官方 / `crack` 下载模式。
 
-1. 在百度网盘开放平台创建应用，获得 **AppKey（`client_id`）** 与 **SecretKey（`client_secret`）**，并取得 **`refresh_token`**。
-2. 进入 **网盘管理 → 添加网盘 → 百度网盘**，填写应用凭据与 `refresh_token`；`root_path` 默认 `/`，建议填写应用目录（如 `/apps/opensync`）。
-3. 「在线续期地址」默认使用 `https://api.oplist.org/baiduyun/renewapi`；也可填写自建兼容续期服务。
-4. 下载方式可选 **official（官方）** 或 **crack（第三方直链，需自备 UA）**；上传域名默认动态获取，获取失败时回退到官方 PCS 域名。
-5. 点击 **「校验 Token 并查看容量」**，成功后会自动回填昵称、会员等级与根路径。
+1. 在百度网盘开放平台创建应用，获得 **AppKey（`client_id`）** 与 **SecretKey（`client_secret`）**。
+2. 进入 **网盘管理 → 添加网盘 → 百度网盘**，在「百度网盘网页授权」页签填写同一应用的 AppKey 与 SecretKey。默认回调地址为 `oob`，授权页会直接显示授权码；如应用后台要求固定回调地址，请改为该地址。
+3. 点击 **「生成百度网盘授权链接」**，在浏览器登录并授权，把授权码或完整回调 URL 粘贴回页面，点击 **「换取 Token」**。成功后会自动填入 `access_token`、`refresh_token` 与过期时间。
+4. 点击 **「校验 Token 并查看账号」**，成功后会自动回填昵称、会员等级与根路径；`root_path` 默认 `/`，建议填写应用目录（如 `/apps/opensync`）。
+5. 如果已有自行获取的 Refresh Token，可切换到「手动 Token / 在线刷新」页签；「在线续期地址」默认使用 `https://api.oplist.org/baiduyun/renewapi`，使用自建应用凭据时可留空。
+6. 下载方式可选 **official（官方）** 或 **crack（第三方直链，需自备 UA）**；上传域名默认动态获取，获取失败时回退到官方 PCS 域名。
 
 > Refresh Token 与 AppKey/SecretKey 必须来自同一个百度应用。通过 `https://api.oplist.org/baiduyun/callback` 获取的令牌属于 OpenList 内置应用，此时 AppKey/SecretKey 必须留空；使用自建应用时，必须用该应用自己的回调地址换取令牌，并填写对应的 AppKey/SecretKey。百度 Refresh Token 只能使用一次，重复使用会返回 `refresh token has been used`，随后可能触发百度安全策略并提示 `Please try again later`。OpenSync 会为同一连接共享续期会话；仍应避免多个 OpenSync 连接、实例或多个外部程序同时使用同一令牌。触发安全策略后需等待百度解除限制并重新授权。
 

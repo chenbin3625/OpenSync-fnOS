@@ -62,13 +62,20 @@ go mod tidy
 }
 ```
 
-推荐在可联网电脑执行：
+推荐在 OpenSync 的 **添加网盘 → Dropbox → Dropbox 网页授权** 中完成：
+
+1. 在 [Dropbox App Console](https://www.dropbox.com/developers/apps) 创建 **Scoped App**，勾选文件读写、共享和账号信息权限（至少 `files.metadata.write`、`files.content.write`、`files.content.read`、`sharing.write`、`account_info.read`）。
+2. 在 App 的 **OAuth 2 → Redirect URIs** 中加入 `http://127.0.0.1:53682/`。
+3. 回到 OpenSync 填写 App Key；如果 App 启用了 Client Secret，也一并填写。公开客户端可以只填 App Key 并使用 PKCE。
+4. 点击「生成 Dropbox 授权链接」，在浏览器登录并同意授权，然后把跳转后的完整回调 URL 粘贴回 OpenSync 换取 Token。
+
+如果暂时不想创建 Dropbox App，仍可在可联网电脑执行：
 
 ```bash
 rclone authorize "dropbox"
 ```
 
-将输出的完整 JSON 粘贴到 Token JSON。Token 不做二次 `obscure`，因为 rclone 直接解析 JSON；`client_secret` 也是 OAuth 明文配置，不应与密码字段混淆。共享文件/文件夹模式只支持有限的浏览操作，不适合作为双向同步根目录。
+将输出的完整 JSON 粘贴到「导入 rclone Token」页签。Token 不做二次 `obscure`，因为 rclone 直接解析 JSON；`client_secret` 也是 OAuth 明文配置，不应与密码字段混淆。共享文件/文件夹模式只支持有限的浏览操作，不适合作为双向同步根目录。
 
 ### MEGA
 
@@ -118,11 +125,13 @@ rclone authorize "dropbox"
 ```
 
 - 必须使用 Apple ID 主密码，不能使用 App 专用密码。
-- 首次授权需要 2FA；可在 rclone 配置流程中接收受信设备推送或短信验证码。
+- 推荐在 **添加网盘 → iCloud Drive → Apple 网页授权** 中填写 Apple ID 和主密码，直接完成 SRP 登录。OpenSync 会按账号情况提示受信设备推送、短信验证码或选择受信任手机号；授权成功后自动填入 `trust_token` 和 `cookies`，无需运行 rclone 命令行。
+- 也可以切换到「手动 Token 导入」页签，粘贴 rclone 生成的 `trust_token` 与 `cookies`。
 - `trust_token` 通常约 30 天失效，之后必须重新 2FA 授权。不能承诺无人值守长期双向同步。
 - 本项目只接 `service=drive`，不接 `service=photos`。
 - `region` 是 OpenSync 的展示/校验字段。rclone v1.76.0 没有独立 `region` 配置项，代码仍使用内置 Apple 端点；中国区网页接口兼容性尚未验证，不能视为已支持。
-- 开启高级数据保护后，Apple 可能要求受信设备批准 PCS cookie；遇到 cookie 错误应按 rclone 文档重新执行 `rclone config reconnect`。
+- 开启高级数据保护后，Apple 可能要求受信设备批准 PCS cookie；遇到 cookie 错误应重新授权，或在受信设备上批准访问。
+- 网页授权步骤使用 rclone 默认 HTTP 客户端；单网盘代理覆盖主要作用于后续同步。如果 NAS 无法直连 Apple 登录服务，请先在系统环境配置可用的 `HTTPS_PROXY`。
 
 ## 安全与错误语义
 

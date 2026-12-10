@@ -126,6 +126,7 @@ func main() {
 	provider.RegisterBaiduPanOpener(api.NewBaiduPanOpener())
 	provider.RegisterWPSOpener(api.NewWPSOpener())
 	provider.RegisterXunleiOpener(api.NewXunleiOpener())
+	provider.RegisterGuangYaPanOpener(api.NewGuangYaPanOpener())
 	provider.RegisterPikPakOpener(api.NewPikPakOpener())
 	provider.RegisterCtFileOpener(ctfile.Open)
 	provider.RegisterS3Opener(api.NewS3Opener())

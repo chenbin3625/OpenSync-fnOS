@@ -63,11 +63,15 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if t.DeletePolicy == "" {
 		t.DeletePolicy = "propagate"
 	}
-	if t.ScanIntervalSec <= 0 {
-		t.ScanIntervalSec = 1800
+	if t.ScanIntervalSec < 0 {
+		t.ScanIntervalSec = 0
+	} else if t.ScanIntervalSec > 0 && t.ScanIntervalSec < 10 {
+		t.ScanIntervalSec = 10
 	}
-	if t.DeltaIntervalSec <= 0 {
-		t.DeltaIntervalSec = 120
+	if t.DeltaIntervalSec < 0 {
+		t.DeltaIntervalSec = 0
+	} else if t.DeltaIntervalSec > 0 && t.DeltaIntervalSec < 10 {
+		t.DeltaIntervalSec = 10
 	}
 	if t.Concurrency <= 0 {
 		t.Concurrency = 3

@@ -17,6 +17,10 @@ var (
 	oauthTokenEndpointMu          sync.RWMutex
 	oneDriveTokenEndpointOverride string
 	gdriveTokenEndpointOverride   string
+	dropboxTokenEndpointOverride  string
+	huaweiTokenEndpointOverride   string
+	aliyunTokenEndpointOverride   string
+	baiduPanTokenEndpointOverride string
 )
 
 // SetOAuthTokenEndpointOverrides overrides the OneDrive and Google Drive OAuth token
@@ -35,6 +39,101 @@ func SetOAuthTokenEndpointOverrides(oneDriveEndpoint, gdriveEndpoint string) fun
 		oneDriveTokenEndpointOverride = prevOD
 		gdriveTokenEndpointOverride = prevGD
 		oauthTokenEndpointMu.Unlock()
+	}
+}
+
+// SetAdditionalOAuthTokenEndpointOverrides overrides the Dropbox and Huawei
+// OAuth token endpoints (intended for tests) and returns a restore callback.
+func SetAdditionalOAuthTokenEndpointOverrides(dropboxEndpoint, huaweiEndpoint string) func() {
+	oauthTokenEndpointMu.Lock()
+	prevDropbox := dropboxTokenEndpointOverride
+	prevHuawei := huaweiTokenEndpointOverride
+	dropboxTokenEndpointOverride = strings.TrimSpace(dropboxEndpoint)
+	huaweiTokenEndpointOverride = strings.TrimSpace(huaweiEndpoint)
+	oauthTokenEndpointMu.Unlock()
+
+	return func() {
+		oauthTokenEndpointMu.Lock()
+		dropboxTokenEndpointOverride = prevDropbox
+		huaweiTokenEndpointOverride = prevHuawei
+		oauthTokenEndpointMu.Unlock()
+	}
+}
+
+// SetCloudOAuthTokenEndpointOverrides overrides the Aliyun Drive and Baidu Pan
+// OAuth token endpoints (intended for tests) and returns a restore callback.
+func SetCloudOAuthTokenEndpointOverrides(aliyunEndpoint, baiduEndpoint string) func() {
+	oauthTokenEndpointMu.Lock()
+	prevAliyun := aliyunTokenEndpointOverride
+	prevBaidu := baiduPanTokenEndpointOverride
+	aliyunTokenEndpointOverride = strings.TrimSpace(aliyunEndpoint)
+	baiduPanTokenEndpointOverride = strings.TrimSpace(baiduEndpoint)
+	oauthTokenEndpointMu.Unlock()
+
+	return func() {
+		oauthTokenEndpointMu.Lock()
+		aliyunTokenEndpointOverride = prevAliyun
+		baiduPanTokenEndpointOverride = prevBaidu
+		oauthTokenEndpointMu.Unlock()
+	}
+}
+
+func resolveDropboxTokenEndpoint() string {
+	oauthTokenEndpointMu.RLock()
+	override := dropboxTokenEndpointOverride
+	oauthTokenEndpointMu.RUnlock()
+	if override != "" {
+		return override
+	}
+	return DropboxTokenEndpoint
+}
+
+func resolveHuaweiDriveTokenEndpoint() string {
+	oauthTokenEndpointMu.RLock()
+	override := huaweiTokenEndpointOverride
+	oauthTokenEndpointMu.RUnlock()
+	if override != "" {
+		return override
+	}
+	return huaweiDriveTokenURL
+}
+
+func resolveAliyunDriveTokenEndpoint() string {
+	oauthTokenEndpointMu.RLock()
+	override := aliyunTokenEndpointOverride
+	oauthTokenEndpointMu.RUnlock()
+	if override != "" {
+		return override
+	}
+	return AliyunDriveTokenEndpoint
+}
+
+func resolveBaiduPanTokenEndpoint() string {
+	oauthTokenEndpointMu.RLock()
+	override := baiduPanTokenEndpointOverride
+	oauthTokenEndpointMu.RUnlock()
+	if override != "" {
+		return override
+	}
+	return BaiduPanTokenEndpoint
+}
+
+func normalizeOAuthToken(tok *OAuthToken, now time.Time) {
+	if tok == nil {
+		return
+	}
+	if strings.TrimSpace(tok.TokenType) == "" {
+		tok.TokenType = "Bearer"
+	}
+	if tok.Expiry.IsZero() {
+		if tok.ExpiresIn > 0 {
+			tok.Expiry = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+		} else {
+			// Avoid treating an opaque access token as valid forever when the
+			// provider omits expires_in. A conservative one-hour window lets
+			// the backend refresh proactively.
+			tok.Expiry = now.Add(time.Hour)
+		}
 	}
 }
 
@@ -187,6 +286,10 @@ func postOAuthTokenRefresh(
 }
 
 func classifyOAuthRefreshError(resp *http.Response, body []byte, providerName string) error {
+	return classifyOAuthTokenEndpointError(resp, body, providerName, "token refresh")
+}
+
+func classifyOAuthTokenEndpointError(resp *http.Response, body []byte, providerName, operation string) error {
 	var errBody oauthErrorPayload
 	_ = json.Unmarshal(body, &errBody)
 
@@ -200,7 +303,7 @@ func classifyOAuthRefreshError(resp *http.Response, body []byte, providerName st
 		}
 		return &RateLimitError{
 			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
-			Message:    fmt.Sprintf("%s token refresh HTTP 429: %s", providerName, msg),
+			Message:    fmt.Sprintf("%s %s HTTP 429: %s", providerName, operation, msg),
 		}
 	}
 
@@ -217,19 +320,19 @@ func classifyOAuthRefreshError(resp *http.Response, body []byte, providerName st
 
 	if isAuthError {
 		if errCode != "" && errDesc != "" {
-			return fmt.Errorf("%w: %s token refresh failed (%d %s): %s", ErrAuthExpired, providerName, resp.StatusCode, errCode, errDesc)
+			return fmt.Errorf("%w: %s %s failed (%d %s): %s", ErrAuthExpired, providerName, operation, resp.StatusCode, errCode, errDesc)
 		}
 		if errCode != "" {
-			return fmt.Errorf("%w: %s token refresh failed (%d %s)", ErrAuthExpired, providerName, resp.StatusCode, errCode)
+			return fmt.Errorf("%w: %s %s failed (%d %s)", ErrAuthExpired, providerName, operation, resp.StatusCode, errCode)
 		}
-		return fmt.Errorf("%w: %s token refresh failed with HTTP %d: %s", ErrAuthExpired, providerName, resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%w: %s %s failed with HTTP %d: %s", ErrAuthExpired, providerName, operation, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	if errCode != "" {
-		return fmt.Errorf("%s token refresh failed (%d %s): %s", providerName, resp.StatusCode, errCode, errDesc)
+		return fmt.Errorf("%s %s failed (%d %s): %s", providerName, operation, resp.StatusCode, errCode, errDesc)
 	}
 	if len(body) == 0 {
-		return errors.New(providerName + " token refresh failed with empty HTTP " + fmt.Sprint(resp.StatusCode) + " response")
+		return errors.New(providerName + " " + operation + " failed with empty HTTP " + fmt.Sprint(resp.StatusCode) + " response")
 	}
-	return fmt.Errorf("%s token refresh failed with HTTP %d: %s", providerName, resp.StatusCode, strings.TrimSpace(string(body)))
+	return fmt.Errorf("%s %s failed with HTTP %d: %s", providerName, operation, resp.StatusCode, strings.TrimSpace(string(body)))
 }
