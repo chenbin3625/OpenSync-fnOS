@@ -1117,6 +1117,10 @@ export const api = {
     provider?: 'quark' | 'uc';
     root_folder_id?: string;
     proxy_url?: string;
+    rate_limit_qps?: number;
+    base_url?: string;
+    user_agent?: string;
+    insecure_skip_verify?: boolean;
   }) =>
     request<QuarkVerifyResult>('api/v1/remotes/quark/verify', {
       method: 'POST',

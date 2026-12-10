@@ -77,6 +77,11 @@ var (
 // directory TTL + singleflight caching, download URL caching, and path LRU cache.
 func NewClient(cfg Config) (*Client, error) {
 	profile := ProfileFor(cfg.Provider)
+	if profile.Name == ProviderUC {
+		if err := ValidateUCConfig(cfg.Cookie, cfg.RootFolderID, cfg.BaseURL); err != nil {
+			return nil, err
+		}
+	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {

@@ -540,6 +540,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil {
 			switch provider.DriverType(existing.Driver) {
+			case provider.DriverUC:
+				if err := quark.ValidateUCConfig(existing.Config["cookie"], existing.Config["root_folder_id"], existing.Config["base_url"]); err != nil {
+					return err
+				}
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
 				if err := provider.ValidateInternationalRcloneConfig(provider.DriverType(existing.Driver), existing.Config); err != nil {
 					return err
@@ -768,7 +772,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 
 	switch rem.Driver {
 	case string(provider.DriverQuark), string(provider.DriverUC):
-		httpClient, herr := provider.NewHTTPClient(proxyURL, rem.Config["insecure_skip_verify"] == "true", 20*time.Second)
+		httpClient, herr := provider.NewHTTPClient(proxyURL, parseAPIBool(rem.Config["insecure_skip_verify"]), 20*time.Second)
 		if herr != nil {
 			testErr = herr
 		} else {
@@ -1750,10 +1754,14 @@ func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Cookie       string `json:"cookie"`
-		Provider     string `json:"provider"`
-		RootFolderID string `json:"root_folder_id"`
-		ProxyURL     string `json:"proxy_url"`
+		Cookie             string  `json:"cookie"`
+		Provider           string  `json:"provider"`
+		RootFolderID       string  `json:"root_folder_id"`
+		ProxyURL           string  `json:"proxy_url"`
+		RateLimitQPS       float64 `json:"rate_limit_qps"`
+		BaseURL            string  `json:"base_url"`
+		UserAgent          string  `json:"user_agent"`
+		InsecureSkipVerify bool    `json:"insecure_skip_verify"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -1772,13 +1780,6 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "UNSUPPORTED_PROVIDER", fmt.Sprintf("不支持的网盘类型: %s（仅支持 quark 或 uc）", req.Provider))
 		return
 	}
-	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
-	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
-		return
-	}
-
 	var (
 		refMu     sync.Mutex
 		refreshed string
@@ -1787,14 +1788,32 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 		Provider:     providerName,
 		RootFolderID: strings.TrimSpace(req.RootFolderID),
 		Cookie:       req.Cookie,
-		HTTPClient:   httpClient,
-		RateLimitQPS: 2.0,
+		RateLimitQPS: quark.DefaultQPS,
 		OnCookieUpdate: func(newCookie string) {
 			refMu.Lock()
 			refreshed = newCookie
 			refMu.Unlock()
 		},
 	}
+	insecure := false
+	if providerName == quark.ProviderUC {
+		if err := provider.ValidateConfiguredQPS(req.RateLimitQPS); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_RATE_LIMIT_QPS", err.Error())
+			return
+		}
+		cfg.RateLimitQPS = provider.EffectiveQPS(provider.RemoteSpec{Driver: provider.DriverUC, RateLimitQPS: req.RateLimitQPS})
+		cfg.BaseURL = req.BaseURL
+		cfg.UserAgent = req.UserAgent
+		insecure = req.InsecureSkipVerify
+	}
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 15*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	defer httpClient.CloseIdleConnections()
+	cfg.HTTPClient = httpClient
 	if s.quarkVerifyConfigHook != nil {
 		s.quarkVerifyConfigHook(&cfg)
 	}
@@ -1805,13 +1824,22 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	defer qc.Close()
 
-	info, err := qc.VerifyAccount(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	info, err := qc.VerifyAccount(ctx)
 	if err != nil {
 		code := http.StatusBadGateway
 		errCode := "QUARK_VERIFY_FAILED"
 		if errors.Is(err, provider.ErrAuthExpired) {
 			code = http.StatusUnauthorized
 			errCode = "QUARK_AUTH_EXPIRED"
+		} else if providerName == quark.ProviderUC && errors.Is(err, provider.ErrRateLimited) {
+			code = http.StatusTooManyRequests
+			errCode = "UC_RATE_LIMITED"
+			if retryAfter := provider.RateLimitRetryAfter(err); retryAfter > 0 {
+				seconds := (retryAfter-1)/time.Second + 1
+				w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+			}
 		}
 		writeError(w, code, errCode, err.Error())
 		return

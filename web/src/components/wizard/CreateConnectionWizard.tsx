@@ -1509,6 +1509,7 @@ export interface DriverAuthPanelProps {
   state: DriverAuthState;
   existingConfig?: Record<string, string>;
   proxyUrl: string;
+  rateLimitQps: number;
   onChange: (patch: Partial<DriverAuthState>) => void;
   onSuggestedName?: (name: string) => void;
   onVerifiedSummary?: (summary: string) => void;
@@ -1521,6 +1522,7 @@ export function DriverAuthPanel({
   state,
   existingConfig,
   proxyUrl,
+  rateLimitQps,
   onChange,
   onSuggestedName,
   onVerifiedSummary,
@@ -1533,7 +1535,24 @@ export function DriverAuthPanel({
   const [quarkVerifyResult, setQuarkVerifyResult] = useState<QuarkVerifyResult | null>(null);
 
   const [ucVerifying, setUcVerifying] = useState(false);
-  const [ucVerifyResult, setUcVerifyResult] = useState<QuarkVerifyResult | null>(null);
+  const [ucVerifyResult, setUcVerifyResult] = useState<{
+    key: string;
+    result: QuarkVerifyResult;
+  } | null>(null);
+  const ucVerifyRequest = {
+    provider: 'uc' as const,
+    cookie: state.ucCookie.trim(),
+    root_folder_id: state.ucRootFolderId.trim(),
+    proxy_url: proxyUrl.trim(),
+    rate_limit_qps: rateLimitQps,
+    base_url: existingConfig?.base_url,
+    user_agent: existingConfig?.user_agent,
+    insecure_skip_verify: /^(1|true|yes|on)$/i.test(existingConfig?.insecure_skip_verify?.trim() ?? ''),
+  };
+  const ucVerifyKey = JSON.stringify(ucVerifyRequest);
+  const ucVerifyKeyRef = useRef(ucVerifyKey);
+  ucVerifyKeyRef.current = ucVerifyKey;
+  const currentUcVerifyResult = ucVerifyResult?.key === ucVerifyKey ? ucVerifyResult.result : null;
 
   const [p123Verifying, setP123Verifying] = useState(false);
   const [p123VerifyResult, setP123VerifyResult] = useState<Pan123VerifyResult | null>(null);
@@ -1587,7 +1606,12 @@ export function DriverAuthPanel({
 
   useEffect(() => {
     requestGenerationRef.current += 1;
+    setUcVerifying(false);
   }, [active, driver]);
+
+  useEffect(() => {
+    if (driver === 'uc' && !currentUcVerifyResult?.valid) onVerifiedSummaryRef.current?.('');
+  }, [driver, currentUcVerifyResult]);
 
   const resetOneDriveTransient = useCallback(() => {
     setOdAuthSession(null);
@@ -1824,17 +1848,25 @@ export function DriverAuthPanel({
       return;
     }
     const setVerifying = isUC ? setUcVerifying : setQuarkVerifying;
-    const setResult = isUC ? setUcVerifyResult : setQuarkVerifyResult;
+    if (isUC) setUcVerifyResult(null);
     setVerifying(true);
+    const isCurrent = () =>
+      requestGeneration === requestGenerationRef.current &&
+      (!isUC || ucVerifyKey === ucVerifyKeyRef.current);
     try {
-      const res = await api.verifyQuarkCookie({
+      const res = await api.verifyQuarkCookie(isUC ? ucVerifyRequest : {
         cookie: rawCookie,
         provider,
         root_folder_id: rawRoot || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
-      setResult(res);
+      if (!isCurrent()) return;
+      if (isUC) {
+        const cookie = (res.valid && res.refreshed_cookie?.trim()) || ucVerifyRequest.cookie;
+        setUcVerifyResult({ key: JSON.stringify({ ...ucVerifyRequest, cookie }), result: res });
+      } else {
+        setQuarkVerifyResult(res);
+      }
       if (res.valid) {
         if (res.refreshed_cookie?.trim()) {
           onChange(
@@ -1857,7 +1889,7 @@ export function DriverAuthPanel({
         notify.error(`Cookie 无效或已过期，请重新登录 ${loginHost} 获取最新 Cookie`);
       }
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : `校验${providerName} Cookie 失败`);
+      if (isCurrent()) notify.error(err instanceof Error ? err.message : `校验${providerName} Cookie 失败`);
     } finally {
       if (requestGeneration === requestGenerationRef.current) setVerifying(false);
     }
@@ -2847,10 +2879,7 @@ export function DriverAuthPanel({
             rows={4}
             className="cs-mono"
             value={state.ucCookie}
-            onChange={(val) => {
-              onChange({ ucCookie: val });
-              if (ucVerifyResult) setUcVerifyResult(null);
-            }}
+            onChange={(val) => onChange({ ucCookie: val })}
             placeholder={
               isEdit
                 ? '仅在 Cookie 失效续期时粘贴新值；留空将保留原 Cookie 不变'
@@ -2863,7 +2892,7 @@ export function DriverAuthPanel({
           </span>
         </div>
 
-        {renderQuarkVerifyCard(ucVerifyResult, 'uc')}
+        {renderQuarkVerifyCard(currentUcVerifyResult, 'uc')}
 
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>根目录 FID（可选，默认 0 为网盘根目录）</label>
@@ -5473,6 +5502,7 @@ export default function CreateConnectionWizard({
                 active={visible && step === 1}
                 state={authState}
                 proxyUrl={effectiveProxyUrl}
+                rateLimitQps={rateLimitQps}
                 onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
                 onSuggestedName={(suggested) =>
                   setConnName((prev) => {

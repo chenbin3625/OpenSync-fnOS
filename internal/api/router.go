@@ -739,7 +739,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		req.Config = map[string]string{}
 	}
 	switch req.Driver {
-	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case "webdav", "quark", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverUC):
+		if err := quark.ValidateUCConfig(req.Config["cookie"], req.Config["root_folder_id"], req.Config["base_url"]); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_UC_CONFIG", err.Error())
+			return
+		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
 		driver := provider.DriverType(req.Driver)
 		if err := provider.ValidateInternationalRcloneConfig(driver, req.Config); err != nil {

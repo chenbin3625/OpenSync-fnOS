@@ -449,13 +449,23 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 	srv, st, cipher, handler := newDriversTestServer(t)
 
-	var gotPR atomic.Value
-	ucSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var rootProbes atomic.Int32
+	ucSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("pr") != "UCBrowser" || query.Get("fr") != "pc" || !query.Has("uc_param_str") ||
+			r.Header.Get("Origin") != "https://drive.uc.cn" || r.Referer() != "https://drive.uc.cn/" || r.UserAgent() != "OpenSync UC test" {
+			t.Errorf("unexpected UC protocol on %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/1/clouddrive/member":
-			gotPR.Store(r.URL.Query().Get("pr"))
-			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "uc-rotated-999", Path: "/"})
-			w.Header().Set("Content-Type", "application/json")
+			if cookie, err := r.Cookie("__puus"); err != nil || cookie.Value != "uc-rotated-999" {
+				http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "uc-rotated-999", Path: "/"})
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": 200, "code": 0,
 				"data": map[string]any{
@@ -465,26 +475,41 @@ func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 					"total_capacity": 8192,
 				},
 			})
+		case "/1/clouddrive/file/sort":
+			rootProbes.Add(1)
+			if cookie, err := r.Cookie("__puus"); err != nil || cookie.Value != "uc-rotated-999" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch query.Get("pdir_fid") {
+			case "uc-root-dir":
+				_, _ = io.WriteString(w, `{"status":200,"code":0,"data":{"list":[]},"metadata":{"_total":0}}`)
+			case "limited-dir":
+				w.Header().Set("Retry-After", "60")
+				_, _ = io.WriteString(w, `{"status":200,"code":31023,"message":"请求过于频繁"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer ucSrv.Close()
 
-	srv.quarkVerifyConfigHook = func(cfg *quark.Config) {
-		cfg.BaseURL = ucSrv.URL
-		cfg.AccountURL = ucSrv.URL
+	var gotQPS float64
+	srv.quarkVerifyConfigHook = func(cfg *quark.Config) { gotQPS = cfg.RateLimitQPS }
+	verify := func(root string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"cookie":"Cookie: __pus=abc; __puus=old;","provider":"uc","root_folder_id":%q,"proxy_url":"direct","base_url":%q,"user_agent":"OpenSync UC test","insecure_skip_verify":true,"rate_limit_qps":40}`, root, ucSrv.URL)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/verify", strings.NewReader(body)))
+		return rec
 	}
-
-	// Verify UC cookie endpoint.
-	body := `{"cookie":"__pus=abc; __puus=old","provider":"uc","proxy_url":"direct"}`
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/verify", strings.NewReader(body)))
+	rec := verify("uc-root-dir")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("uc verify failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if got, _ := gotPR.Load().(string); got != "UCBrowser" {
-		t.Fatalf("expected pr=UCBrowser for UC provider, got %q", got)
+	if gotQPS != 40 || rootProbes.Load() == 0 {
+		t.Fatalf("manual verify used QPS=%v with %d root probes", gotQPS, rootProbes.Load())
 	}
 	var verifyResp struct {
 		Data struct {
@@ -497,18 +522,26 @@ func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 	if !verifyResp.Data.Valid || verifyResp.Data.Nickname != "UC用户" || !strings.Contains(verifyResp.Data.RefreshedCookie, "__puus=uc-rotated-999") {
 		t.Fatalf("unexpected uc verify response: %+v", verifyResp.Data)
 	}
+	if rec := verify("missing-dir"); rec.Code < http.StatusBadRequest || strings.Contains(rec.Body.String(), `"valid":true`) {
+		t.Fatalf("manual verify accepted a missing UC root: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := verify("limited-dir"); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "60" {
+		t.Fatalf("limited UC root verify = %d Retry-After=%q %s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+	}
 
-	// Test saved UC remote persists rotated cookie.
 	rem := store.Remote{
 		ID:       "uc-rem-1",
 		Name:     "UC Test",
 		Driver:   "uc",
 		ProxyURL: "direct",
 		Config: map[string]string{
-			"base_url": ucSrv.URL,
-			"cookie":   "__pus=abc; __puus=initial",
+			"base_url":             ucSrv.URL,
+			"cookie":               "__pus=abc; __puus=initial",
+			"root_folder_id":       "uc-root-dir",
+			"user_agent":           "OpenSync UC test",
+			"insecure_skip_verify": "yes",
+			"rate_limit_qps":       "80",
 		},
-		RateLimitQPS: 100,
 	}
 	if err := st.CreateRemote(context.Background(), cipher, rem); err != nil {
 		t.Fatalf("CreateRemote: %v", err)
@@ -521,6 +554,123 @@ func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 	updated, err := st.GetRemote(context.Background(), cipher, "uc-rem-1")
 	if err != nil || !strings.Contains(updated.Config["cookie"], "__puus=uc-rotated-999") {
 		t.Fatalf("expected rotated UC cookie persisted, got %+v err=%v", updated.Config, err)
+	}
+	if pacer := srv.factory.PacerFor(rem.ID); pacer == nil || pacer.BaseQPS() != 80 {
+		t.Fatalf("saved UC test did not apply legacy QPS 80 through the connection pacer")
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/uc-rem-1", strings.NewReader(`{"config":{"root_folder_id":"missing-dir"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save syntactically valid UC FID failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/uc-rem-1/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) {
+		t.Fatalf("saved test accepted a missing UC root: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUCRemoteConfigValidation(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	const remotes = "/api/v1/remotes"
+	for _, tc := range []struct{ name, config string }{
+		{"missing cookie", `{}`},
+		{"masked cookie", `{"cookie":"********"}`},
+		{"missing login fields", `{"cookie":"lang=zh; theme=dark"}`},
+		{"malformed cookie", `{"cookie":"__puus=sample\r\nX-Injected: true"}`},
+		{"root path", `{"cookie":"__puus=sample","root_folder_id":"/folder/path"}`},
+		{"invalid endpoint", `{"cookie":"__puus=sample","base_url":"https://example.invalid/api#"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"name":"UC","driver":"uc","config":%s}`, tc.config)
+			if rec := request(http.MethodPost, remotes, payload); rec.Code != http.StatusBadRequest {
+				t.Fatalf("invalid create = %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	rec := request(http.MethodPost, remotes, `{"name":"UC","driver":"uc","config":{"cookie":"__pus=sample","root_folder_id":"root_A-123"}}`)
+	var created struct{ Data store.Remote }
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &created) != nil || created.Data.ID == "" {
+		t.Fatalf("valid UC create = %d %s", rec.Code, rec.Body.String())
+	}
+	path := remotes + "/" + created.Data.ID
+	for _, config := range []string{`{"cookie":"invalid"}`, `{"root_folder_id":"dir id"}`, `{"base_url":"ftp://example.invalid"}`} {
+		if rec := request(http.MethodPut, path, `{"config":`+config+`}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid edit = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if rec := request(http.MethodPut, path, `{"config":{"cookie":"********","root_folder_id":"0"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("masked Cookie edit = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPut, path, `{"config":{"cookie":" ","root_folder_id":""}}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear root edit = %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || stored.Config["cookie"] != "__pus=sample" || stored.Config["root_folder_id"] != "" {
+		t.Fatalf("UC edit did not clear the root while preserving the Cookie: %v", err)
+	}
+}
+
+func TestUCFactoryPacesRequestsAcrossDirectAndCrypt(t *testing.T) {
+	const totalRequests = 6
+	requests := make(chan time.Time, totalRequests+1)
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if r.URL.Path != "/1/clouddrive/file/sort" || query.Get("pr") != "UCBrowser" || query.Get("pdir_fid") != "test-root" {
+			t.Errorf("unexpected UC request: %s", r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case requests <- time.Now():
+		default:
+			t.Error("too many UC requests")
+		}
+		page := query.Get("_page")
+		_, _ = fmt.Fprintf(w, `{"code":0,"data":{"list":[{"fid":%q,"file_name":%q,"dir":true}]},"metadata":{"_total":3}}`, "dir-"+page, "folder-"+page)
+	}))
+	defer cloud.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	factory := provider.NewFactory(nil, nil, nil)
+	factory.SetQuarkOpener(NewQuarkOpener())
+	spec := provider.RemoteSpec{
+		ID: "uc-request-qps", Driver: provider.DriverUC, ProxyURL: "direct", RateLimitQPS: 4,
+		Config: map[string]string{"base_url": cloud.URL, "cookie": "__puus=test", "root_folder_id": "test-root", "provider": "quark"},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	spec.CryptEnabled = true
+	spec.CryptConfig = map[string]string{"password": "fixture-secret", "filename_encryption": "off"}
+	wrapped, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrapped.Close()
+	for _, backend := range []provider.Backend{direct, wrapped} {
+		if entries, err := backend.List(provider.WithFreshMetadata(ctx), ""); err != nil || len(entries) != 3 {
+			t.Fatalf("UC list via %T = %d entries, %v", backend, len(entries), err)
+		}
+	}
+	if len(requests) != totalRequests {
+		t.Fatalf("UC sent %d requests, want %d", len(requests), totalRequests)
+	}
+	var times [totalRequests]time.Time
+	for i := range times {
+		times[i] = <-requests
+	}
+	// Four requests fit in the initial burst. The last two need 500 ms of refill.
+	if elapsed := times[totalRequests-1].Sub(times[0]); elapsed < 400*time.Millisecond {
+		t.Fatalf("six UC requests at 4 QPS finished in %v", elapsed)
 	}
 }
 
