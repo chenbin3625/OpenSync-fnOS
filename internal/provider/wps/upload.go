@@ -168,6 +168,9 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 	if err != nil || target.Hostname() == "" || (target.Scheme != "https" && target.Scheme != "http") {
 		return uploadResult{}, errors.New("WPS 上传地址无效")
 	}
+	if err := c.pacer.Wait(ctx); err != nil {
+		return uploadResult{}, err
+	}
 	method := strings.ToUpper(strings.TrimSpace(ticket.Method))
 	if method == "" {
 		method = http.MethodPut
@@ -195,6 +198,7 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 			contentType = writer.FormDataContentType()
 		} else {
 			pipeReader, pipeWriter := io.Pipe()
+			defer pipeReader.Close()
 			writer := multipart.NewWriter(pipeWriter)
 			contentType = writer.FormDataContentType()
 			go func() {
@@ -254,21 +258,13 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 		return uploadResult{}, fmt.Errorf("WPS 上传数据: %w", err)
 	}
 	defer resp.Body.Close()
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		cooldown := c.pacer.OnRateLimit(retryAfter)
-		if retryAfter <= 0 {
-			retryAfter = cooldown
-		}
-		return uploadResult{}, &provider.RateLimitError{
-			RetryAfter: retryAfter,
-			Message:    "WPS 对象存储限频",
-		}
+		return uploadResult{}, c.rateLimitError(resp, "WPS 对象存储限频")
 	}
 	if !uploadStatusOK(resp.StatusCode, ticket.Response.ExpectCode) {
 		return uploadResult{}, fmt.Errorf("WPS 上传数据返回 HTTP %d", resp.StatusCode)
 	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if readErr != nil {
 		return uploadResult{}, fmt.Errorf("读取 WPS 上传响应: %w", readErr)
 	}
@@ -317,6 +313,7 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 			commitKey = serverSHA1
 		}
 	}
+	c.pacer.OnSuccess()
 	return uploadResult{
 		ETag:      etag,
 		Key:       key,
@@ -435,6 +432,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
+	if err := c.pacer.Wait(ctx); err != nil {
+		return nil, err
+	}
 	resp, err := c.dataClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("WPS 下载: %w", err)
@@ -469,13 +469,9 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 		resp.Body.Close()
 		return nil, fmt.Errorf("%w: WPS 下载地址已失效: %s", provider.ErrNotFound, rel)
 	case http.StatusTooManyRequests:
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		cooldown := c.pacer.OnRateLimit(retryAfter)
-		if retryAfter <= 0 {
-			retryAfter = cooldown
-		}
+		err := c.rateLimitError(resp, "WPS 下载地址限频")
 		resp.Body.Close()
-		return nil, &provider.RateLimitError{RetryAfter: retryAfter, Message: "WPS 下载地址限频"}
+		return nil, err
 	default:
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			resp.Body.Close()
@@ -486,6 +482,7 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 	if item.Size > 0 && item.Size-offset >= 0 {
 		reader = io.LimitReader(resp.Body, item.Size-offset)
 	}
+	c.pacer.OnSuccess()
 	return &readCloser{Reader: reader, Closer: resp.Body}, nil
 }
 

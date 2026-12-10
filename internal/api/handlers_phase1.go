@@ -24,6 +24,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
@@ -525,6 +526,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
 			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverWPS) {
+			if err := wps.ValidateConfig(existing.Config); err != nil {
 				return err
 			}
 		}

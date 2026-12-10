@@ -562,6 +562,7 @@ export interface S3VerifyResult {
 export interface WPSVerifyPayload {
   cookie: string;
   mode?: string;
+  user_agent?: string;
   proxy_url?: string;
 }
 

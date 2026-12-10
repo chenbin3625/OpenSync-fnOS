@@ -51,25 +51,27 @@ const MASKED_COOKIE_VALUES = new Set(['', '********', '******', '[REDACTED]']);
 
 function isMaskedCookieValue(raw: string | undefined): boolean {
   const value = (raw ?? '').trim();
-  return MASKED_COOKIE_VALUES.has(value) || /^\*+$/u.test(value);
+  return MASKED_COOKIE_VALUES.has(value.toUpperCase()) || /^\*+$/u.test(value);
 }
 
 /** Accepts a raw Cookie header, a `Cookie:` line, or a bare wps_sid value. */
 export function normalizeWPSCookie(raw: string): string {
   let value = raw.trim();
-  if (!value) return '';
-  const cookieIndex = value.toLowerCase().indexOf('cookie:');
-  if (cookieIndex >= 0) {
-    value = value.slice(cookieIndex + 'cookie:'.length);
-    const end = value.search(/[\r\n']/u);
-    if (end >= 0) value = value.slice(0, end);
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
   }
-  value = value.replace(/\r?\n/gu, '; ').trim();
-  if (!value.includes('=')) {
+  const header = /(?:^|(['"]))cookie:\s*/iu.exec(value);
+  if (header) {
+    value = value.slice(header.index + header[0].length).split(/[\r\n]/u, 1)[0] ?? '';
+    if (header[1]) value = value.split(header[1], 1)[0] ?? '';
+    value = value.trim();
+  }
+  if (isMaskedCookieValue(value)) return '';
+  if (!/[=;\s]/u.test(value)) {
     value = `wps_sid=${value}`;
   }
   return value
-    .split(';')
+    .split(/[;\r\n]/u)
     .map((part) => part.trim())
     .filter(Boolean)
     .join('; ');
@@ -93,10 +95,11 @@ export function validateWPSAuthState(
   const cookie = state.cookie.trim();
   const keepExisting = Boolean(options.isEdit && options.maskedCookie && isMaskedCookieValue(cookie));
   if (!keepExisting) {
-    if (!cookie) return '请粘贴 WPS 浏览器 Cookie（至少包含 wps_sid）';
-    if (/[\r\n]/u.test(cookie)) return 'Cookie 不能包含换行，请粘贴单行 Cookie 字符串';
     const normalized = normalizeWPSCookie(cookie);
-    if (!normalized.includes('=')) return 'Cookie 格式不正确，应类似 wps_sid=...';
+    const sid = normalized.split('; ').find((part) => part.startsWith('wps_sid='));
+    if (isMaskedCookieValue(sid?.slice('wps_sid='.length).trim().replace(/^"(.*)"$/u, '$1'))) {
+      return '请粘贴包含有效 wps_sid 的 WPS 浏览器 Cookie';
+    }
   }
   if (!['auto', 'personal', 'business'].includes(state.mode)) {
     return '请选择 WPS 账号模式';
@@ -109,7 +112,7 @@ export function validateWPSAuthState(
 
 export function buildWPSConfig(
   state: WPSAuthState,
-  options: { isEdit?: boolean; maskedCookie?: boolean } = {},
+  options: { isEdit?: boolean; maskedCookie?: boolean; existingConfig?: Record<string, string> } = {},
 ): { config: Record<string, string> } | { error: string } {
   const error = validateWPSAuthState(state, options);
   if (error) return { error };
@@ -118,9 +121,11 @@ export function buildWPSConfig(
   if (!(options.isEdit && options.maskedCookie && isMaskedCookieValue(cookie))) {
     config.cookie = normalizeWPSCookie(cookie);
   }
-  if (state.userAgent.trim()) config.user_agent = state.userAgent.trim();
-  if (state.cookieExpiresAt.trim()) {
-    config.cookie_expires_at = new Date(state.cookieExpiresAt).toISOString();
+  const userAgent = state.userAgent.trim();
+  if (userAgent || options.existingConfig?.user_agent) config.user_agent = userAgent;
+  const expiresAt = state.cookieExpiresAt.trim();
+  if (expiresAt || options.existingConfig?.cookie_expires_at) {
+    config.cookie_expires_at = expiresAt ? new Date(expiresAt).toISOString() : '';
   }
   return { config };
 }
@@ -227,7 +232,7 @@ export default function WPSAuthFields({
         <div style={labelStyle}>浏览器 Cookie</div>
         <TextArea
           value={state.cookie}
-          disabled={disabled}
+          disabled={disabled || verifying}
           autosize={{ minRows: 3, maxRows: 6 }}
           placeholder={
             usesStoredCookie
@@ -255,7 +260,7 @@ export default function WPSAuthFields({
         <RadioGroup
           type="button"
           value={state.mode}
-          disabled={disabled}
+          disabled={disabled || verifying}
           onChange={(event) => {
             setVerifyResult(null);
             onChange({ mode: event.target.value as WPSMode });
@@ -274,9 +279,13 @@ export default function WPSAuthFields({
         <div style={labelStyle}>User-Agent（可选）</div>
         <Input
           value={state.userAgent}
-          disabled={disabled}
+          disabled={disabled || verifying}
           placeholder="留空使用内置 Chrome UA"
-          onChange={(value) => onChange({ userAgent: value })}
+          onChange={(value) => {
+            setVerifyError('');
+            setVerifyResult(null);
+            onChange({ userAgent: value });
+          }}
         />
         <div style={hintStyle}>仅当 WPS 对默认 UA 返回风控异常时再填写与浏览器一致的 UA。</div>
       </div>

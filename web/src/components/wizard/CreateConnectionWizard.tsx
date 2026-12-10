@@ -850,6 +850,7 @@ export function createDefaultDriverAuthState(): DriverAuthState {
 export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState {
   const cfg = rm.config ?? {};
   const base = createDefaultDriverAuthState();
+  const wpsMode = (cfg.mode ?? '').trim().toLowerCase();
   const sftpHasPass = Boolean(cfg.pass);
   const sftpHasKey = Boolean(cfg.key_pem);
   const odFlow =
@@ -1044,7 +1045,11 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
 
     wps: {
       ...DEFAULT_WPS_AUTH_STATE,
-      mode: cfg.mode === 'business' ? 'business' : cfg.mode === 'personal' ? 'personal' : 'auto',
+      mode: ['business', 'company', 'enterprise'].includes(wpsMode)
+        ? 'business'
+        : ['personal', 'personal_account'].includes(wpsMode)
+          ? 'personal'
+          : 'auto',
       userAgent: cfg.user_agent || '',
       cookieExpiresAt: cfg.cookie_expires_at || '',
     },
@@ -1239,6 +1244,7 @@ export function validateAndBuildDriverConfig(params: {
     const built = buildWPSConfig(state.wps, {
       isEdit,
       maskedCookie: isEdit && Boolean(existingConfig?.cookie),
+      existingConfig,
     });
     if ('error' in built) return { error: built.error };
     return { config: built.config };
@@ -2337,6 +2343,7 @@ export function DriverAuthPanel({
           const result = await api.verifyWPS({
             cookie: wpsState.cookie,
             mode: wpsState.mode,
+            user_agent: wpsState.userAgent.trim() || undefined,
             proxy_url: proxyUrl.trim() || undefined,
           });
           onVerifiedSummary?.(

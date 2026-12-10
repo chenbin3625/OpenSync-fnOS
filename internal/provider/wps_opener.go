@@ -27,6 +27,7 @@ type WPSOptions struct {
 	LoginBaseURL       string
 	PersonalBaseURL    string
 	BusinessBaseURL    string
+	Session            *WPSSession
 	OnCookieUpdate     func(newCookie string)
 }
 

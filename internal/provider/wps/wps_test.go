@@ -520,20 +520,67 @@ func newTestClient(t *testing.T, endpoint, mode, cookie string) *Client {
 }
 
 func TestWPSValidateConfig(t *testing.T) {
-	if err := ValidateConfig(nil); err == nil {
-		t.Fatal("empty config accepted")
+	for _, cookie := range []string{"", "********", "csrf=token", "other_wps_sid=good", "wps_sid=", `wps_sid=" "`, "wps_sid=********"} {
+		if err := ValidateConfig(map[string]string{"cookie": cookie}); !errors.Is(err, provider.ErrAuthExpired) {
+			t.Errorf("invalid Cookie %q: %v", cookie, err)
+		}
 	}
-	if err := ValidateConfig(map[string]string{"cookie": "********"}); err == nil {
-		t.Fatal("masked cookie accepted")
+	for _, cookie := range []string{"good", "wps_sid=good; csrf=token", "Cookie: wps_sid=good", `curl -H "Cookie: wps_sid=good"`} {
+		if err := ValidateConfig(map[string]string{"cookie": cookie, "mode": "personal"}); err != nil {
+			t.Errorf("valid Cookie %q: %v", cookie, err)
+		}
 	}
 	if err := ValidateConfig(map[string]string{"cookie": "wps_sid=good", "mode": "unsupported"}); err == nil {
 		t.Fatal("invalid mode accepted")
 	}
-	if err := ValidateConfig(map[string]string{"cookie": "wps_sid=good", "mode": "personal"}); err != nil {
-		t.Fatalf("valid config rejected: %v", err)
-	}
 	if mode, err := NormalizeMode("enterprise"); err != nil || mode != ModeBusiness {
 		t.Fatalf("enterprise alias: %q %v", mode, err)
+	}
+}
+
+func TestWPSDeleteResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		success    bool
+	}{
+		{name: "HTML login", body: "\ufeff  <html><title>Sign in</title></html>", status: http.StatusOK},
+		{name: "malformed JSON", body: `{"result":`, status: http.StatusOK},
+		{name: "empty 200", status: http.StatusOK, success: true},
+		{name: "empty 204", status: http.StatusNoContent, success: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const target = "我的云文档/audit.txt"
+			mock, _ := newMockWPS(t)
+			mock.addFile(10, 0, "audit.txt", false, []byte("local test"))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/files/batch/delete") {
+					mock.ServeHTTP(w, r)
+					return
+				}
+				if tc.success {
+					res := httptest.NewRecorder()
+					mock.ServeHTTP(res, r)
+					if res.Code != http.StatusOK {
+						t.Errorf("mock delete: HTTP %d", res.Code)
+					}
+				}
+				w.WriteHeader(tc.status)
+				if tc.body != "" {
+					_, _ = io.WriteString(w, tc.body)
+				}
+			}))
+			defer server.Close()
+			client := newTestClient(t, server.URL, ModeAuto, "wps_sid=good")
+			err := client.Delete(t.Context(), target)
+			if (err == nil) != tc.success || (tc.name == "HTML login" && !errors.Is(err, provider.ErrAuthExpired)) {
+				t.Fatalf("Delete: %v", err)
+			}
+			_, err = client.Stat(t.Context(), target)
+			if (tc.success && !errors.Is(err, provider.ErrNotFound)) || (!tc.success && err != nil) {
+				t.Fatalf("Stat after Delete: %v", err)
+			}
+		})
 	}
 }
 

@@ -80,6 +80,9 @@ type Factory struct {
 	baidupanMu       sync.Mutex
 	baidupanSessions map[string]baidupanRemoteSession
 
+	wpsMu       sync.Mutex
+	wpsSessions map[string]wpsRemoteSession
+
 	pikpakMu       sync.Mutex
 	pikpakSessions map[string]pikpakRemoteSession
 }
@@ -538,9 +541,19 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.baidupan = f.baidupanOpener
 		openers.baidupanSession = f.baidupanSession(spec)
 	case DriverWPS:
-		openers.wps = f.wpsOpener
-		if openers.wps == nil {
-			openers.wps = GetWPSOpener()
+		opener := f.wpsOpener
+		if opener == nil {
+			opener = GetWPSOpener()
+		}
+		if opener != nil {
+			session := f.wpsSession(spec)
+			openers.wps = func(ctx context.Context, opts WPSOptions) (Backend, error) {
+				opts.Session = session
+				opts.OnCookieUpdate = nil
+				opts.ProxyURL = effectiveProxy
+				opts.InsecureSkipVerify = insecureSkipVerify
+				return opener(ctx, opts)
+			}
 		}
 	case DriverXunlei:
 		if apiBaseURL := spec.Config["api_base_url"]; apiBaseURL != "" {
@@ -1228,30 +1241,18 @@ func (f *Factory) openDirectWPS(
 	if opener == nil {
 		return nil, errors.New("wps backend opener is not registered: call provider.RegisterWPSOpener first")
 	}
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
-	if err != nil {
-		return nil, fmt.Errorf("configure wps http client: %w", err)
-	}
-	var onCookieUpdate func(string)
-	if f.onConfigPersist != nil {
-		update := NewCredentialUpdater(spec, f.onConfigPersist)
-		onCookieUpdate = func(newCookie string) {
-			_ = update(map[string]string{"cookie": newCookie})
-		}
-	}
 	backend, err := opener(ctx, WPSOptions{
 		Cookie:             spec.Config["cookie"],
 		Mode:               strings.TrimSpace(spec.Config["mode"]),
 		UserAgent:          strings.TrimSpace(spec.Config["user_agent"]),
-		HTTPClient:         httpClient,
 		ProxyURL:           effectiveProxy,
 		InsecureSkipVerify: insecureSkipVerify,
-		RateLimitQPS:       resolveEffectiveQPS(spec),
+		RateLimitQPS:       pacer.BaseQPS(),
 		Pacer:              pacer,
 		LoginBaseURL:       strings.TrimSpace(spec.Config["login_base_url"]),
 		PersonalBaseURL:    strings.TrimSpace(spec.Config["personal_base_url"]),
 		BusinessBaseURL:    strings.TrimSpace(spec.Config["business_base_url"]),
-		OnCookieUpdate:     onCookieUpdate,
+		Session:            f.wpsSession(spec),
 	})
 	if err != nil {
 		return nil, err
