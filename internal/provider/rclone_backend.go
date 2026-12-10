@@ -157,6 +157,17 @@ func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled, compression
 		}
 	}
 
+	caps = TransformCapabilities(caps, cryptEnabled, compressionEnabled)
+
+	if rateLimitQPS > 0 {
+		caps.DefaultQPS = rateLimitQPS
+	}
+	return caps
+}
+
+// TransformCapabilities applies the effect of client-side crypt/compression
+// wrappers to a plain provider capability set.
+func TransformCapabilities(caps Capabilities, cryptEnabled, compressionEnabled bool) Capabilities {
 	if cryptEnabled {
 		// Crypt exposes a transformed namespace. Delta clients return the
 		// underlying raw namespace, and local plaintext hashes must never be
@@ -169,13 +180,19 @@ func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled, compression
 		// hashing still uses the provider's preferred plaintext algorithm.
 		caps.SupportsDelta = false
 	}
-
-	caps.CompressionEnabled = compressionEnabled
-
-	if rateLimitQPS > 0 {
-		caps.DefaultQPS = rateLimitQPS
+	if cryptEnabled || compressionEnabled {
+		// The executor never attaches upload resume state to transformed
+		// streams because native multipart state is plaintext-addressed.
+		caps.SupportsUploadResume = false
 	}
+	caps.CompressionEnabled = compressionEnabled
 	return caps
+}
+
+// StaticCapabilities returns the capabilities a driver is expected to expose
+// without opening a backend, including crypt/compression effects.
+func StaticCapabilities(driver DriverType, cryptEnabled, compressionEnabled bool, rateLimitQPS float64) Capabilities {
+	return computeCapabilities(driver, nil, cryptEnabled, compressionEnabled, rateLimitQPS)
 }
 
 // FS returns the underlying (or crypt-wrapped) rclone fs.Fs.

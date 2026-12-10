@@ -145,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/{id}/resume", s.handleResumeRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/run", s.handleRunRemote)
 	protected.HandleFunc("GET /api/v1/remotes/{id}/browse", s.handleBrowseRemote)
+	protected.HandleFunc("GET /api/v1/remotes/{id}/capabilities", s.handleRemoteCapabilities)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/device", s.handleOneDriveStartDevice)
 	protected.HandleFunc("GET /api/v1/remotes/oauth/onedrive/device/{sid}", s.handleOneDrivePollDevice)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/auth-url", s.handleOneDriveAuthURL)

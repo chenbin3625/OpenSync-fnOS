@@ -125,6 +125,12 @@ type Capabilities struct {
 	DefaultConcurrency  int      `json:"default_concurrency"`
 	DefaultQPS          float64  `json:"default_qps"`
 	CompressionEnabled  bool     `json:"compression_enabled"`
+	// SupportsMultipartUpload reports that large files are uploaded in parts
+	// instead of a single request body.
+	SupportsMultipartUpload bool `json:"supports_multipart_upload"`
+	// SupportsUploadResume reports that an interrupted upload continues from
+	// persisted part state (see WithUploadResumePath) after a retry or restart.
+	SupportsUploadResume bool `json:"supports_upload_resume"`
 }
 
 // DefaultCapabilities returns the baseline capabilities for a given driver.
@@ -153,6 +159,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverGDrive:
 		return Capabilities{
@@ -165,6 +173,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: true,
 			DefaultConcurrency:  3,
 			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverDropbox:
 		return Capabilities{
@@ -177,6 +187,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverMega:
 		return Capabilities{
@@ -189,6 +201,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: true,
 			DefaultConcurrency:  2,
 			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverPCloud:
 		return Capabilities{
@@ -225,6 +239,9 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  2,
 			DefaultQPS:          2.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
 	case DriverPan123:
 		return Capabilities{
@@ -237,6 +254,9 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
 	case DriverCloud189:
 		return Capabilities{
@@ -249,6 +269,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverCloud139:
 		return Capabilities{
@@ -261,6 +283,9 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  2,
 			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
 	case DriverPan115:
 		return Capabilities{
@@ -273,6 +298,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  2,
 			DefaultQPS:          1.5,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverWopan:
 		return Capabilities{
@@ -281,6 +308,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			PreferredHash:      HashNone,
 			DefaultConcurrency: 2,
 			DefaultQPS:         3.0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverAliyunDrive:
 		return Capabilities{
@@ -293,8 +322,26 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  2,
 			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
-	case DriverBaiduPan, DriverCtFile:
+	case DriverBaiduPan:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
+		}
+	case DriverCtFile:
 		return Capabilities{
 			HasFileID:           true,
 			SupportsServerMove:  true,
@@ -314,6 +361,9 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			PreferredHash:      HashSHA256,
 			DefaultConcurrency: 2,
 			DefaultQPS:         3.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
 	case DriverWPS:
 		return Capabilities{
@@ -338,6 +388,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverGuangYaPan:
 		return Capabilities{
@@ -350,6 +402,8 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          2.0,
+
+			SupportsMultipartUpload: true,
 		}
 	case DriverPikPak:
 		return Capabilities{
@@ -362,6 +416,9 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
 	case DriverSFTP:
 		return Capabilities{
@@ -398,6 +455,9 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
+			SupportsUploadResume:    true,
 		}
 	default:
 		return Capabilities{

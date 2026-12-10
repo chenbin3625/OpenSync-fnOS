@@ -63,6 +63,7 @@ import {
   type StatusTone,
 } from '../SemiFeedback';
 import RemoteErrorNotice from '../RemoteErrorNotice';
+import { ProviderCapabilitiesCard } from '../ProviderCapabilities';
 import TrimAclHint from '../TrimAclHint';
 
 const { Text, Title } = Typography;
@@ -854,6 +855,8 @@ export default function OverviewTab({
           ]}
         />
       </Card>
+
+      <ProviderCapabilitiesCard remote={remote} tasks={tasks} />
 
       {/* 2-Column Content Grid */}
       <div className="cs-overview-split">
