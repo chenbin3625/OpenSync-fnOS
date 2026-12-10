@@ -57,6 +57,9 @@ type AppSettings struct {
 	StrictHashVerification bool               `json:"strict_hash_verification"`
 	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
 	AutoCheckUpdates       bool               `json:"auto_check_updates"`
+	// CategoryExtensions adds extensions to built-in file categories, keyed by
+	// category ID ("video" -> ["ts"]). Values are lowercase without the dot.
+	CategoryExtensions map[string][]string `json:"category_extensions"`
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
@@ -131,5 +134,6 @@ func DefaultAppSettings() AppSettings {
 		StrictHashVerification: false,
 		EnableBetaBidiSync:     true,
 		AutoCheckUpdates:       true,
+		CategoryExtensions:     map[string][]string{},
 	}
 }

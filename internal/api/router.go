@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/filecategory"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
@@ -131,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/system/folders/probe", s.handleFolderProbe)
 	protected.HandleFunc("GET /api/v1/system/settings", s.handleGetSettings)
 	protected.HandleFunc("PUT /api/v1/system/settings", s.handlePutSettings)
+	protected.HandleFunc("GET /api/v1/system/file-categories", s.handleListFileCategories)
 	protected.HandleFunc("POST /api/v1/system/proxy/test", s.handleProxyTest)
 	protected.HandleFunc("GET /api/v1/system/update", s.handleCheckUpdate)
 	protected.HandleFunc("GET /api/v1/system/update/download", s.handleDownloadUpdateAsset)
@@ -360,19 +363,69 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_INTERVAL", "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验")
 		return
 	}
-	settings.EnableBetaBidiSync = true
-	save := func() error { return s.store.SaveSettings(r.Context(), settings) }
-	var err error
-	if s.scheduler != nil {
-		err = s.scheduler.UpdateSyncFolderLimit(settings.SyncFoldersPerRemote, save)
-	} else {
-		err = save()
+	categoryExtensions, err := filecategory.NormalizeCustomExtensions(settings.CategoryExtensions)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_CATEGORY_EXTENSIONS", err.Error())
+		return
 	}
+	settings.CategoryExtensions = categoryExtensions
+	settings.EnableBetaBidiSync = true
+	resetTaskIDs, err := s.tasksAffectedByCategoryExtensions(r.Context(), categoryExtensions)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
 		return
 	}
+	save := func() error { return s.store.SaveSettingsAndResetTasks(r.Context(), settings, resetTaskIDs) }
+	if s.scheduler != nil {
+		err = s.scheduler.UpdateGlobalSettings(settings.SyncFoldersPerRemote, resetTaskIDs, save)
+	} else {
+		err = save()
+	}
+	if err != nil {
+		if errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			writeError(w, http.StatusConflict, "TASK_ALREADY_RUNNING", "修改文件类别扩展名会影响正在同步的任务，请等待同步结束后再保存")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
+		return
+	}
+	if len(resetTaskIDs) > 0 && s.scheduler != nil {
+		_ = s.scheduler.ReloadTasks(context.Background())
+	}
 	writeData(w, http.StatusOK, settings)
+}
+
+// tasksAffectedByCategoryExtensions lists tasks excluding a category whose
+// custom extensions differ from the saved settings. Their cached trees and
+// cursor must be rebuilt, like a direct ignore-rule edit does.
+func (s *Server) tasksAffectedByCategoryExtensions(ctx context.Context, next map[string][]string) ([]string, error) {
+	current, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	changed := filecategory.ChangedCategories(current.CategoryExtensions, next)
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	tasks, err := s.store.ListTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, t := range tasks {
+		for _, c := range t.ExcludedCategories {
+			if slices.Contains(changed, c) {
+				ids = append(ids, t.ID)
+				break
+			}
+		}
+	}
+	return ids, nil
+}
+
+// handleListFileCategories returns the built-in file categories and their default extensions.
+func (s *Server) handleListFileCategories(w http.ResponseWriter, _ *http.Request) {
+	writeData(w, http.StatusOK, filecategory.Categories())
 }
 
 func remoteTargetSummary(rem store.Remote) string {
@@ -1041,6 +1094,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Priority = priority
+	if req.ExcludedCategories, err = filecategory.NormalizeCategories(req.ExcludedCategories); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_EXCLUDED_CATEGORIES", err.Error())
+		return
+	}
 	validLocal, err := s.fnosMgr.ValidatePath(req.LocalPath)
 	if err != nil {
 		code := http.StatusBadRequest

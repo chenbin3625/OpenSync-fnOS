@@ -72,36 +72,55 @@ export const FILE_TYPE_GROUPS: FileTypeFilterGroup[] = [
     rules: ['.DS_Store', '@eaDir', '#recycle', '*.tmp', '~$*'],
   },
   {
-    id: 'video',
-    label: '视频',
-    hint: '*.mp4, *.mkv, *.mov, *.avi, *.rmvb',
-    rules: ['*.mp4', '*.mkv', '*.mov', '*.avi', '*.rmvb'],
-  },
-  {
-    id: 'audio',
-    label: '音频',
-    hint: '*.mp3, *.flac, *.wav, *.aac, *.m4a',
-    rules: ['*.mp3', '*.flac', '*.wav', '*.aac', '*.m4a'],
-  },
-  {
-    id: 'image',
-    label: '图片',
-    hint: '*.jpg, *.jpeg, *.png, *.heic, *.raw, *.webp',
-    rules: ['*.jpg', '*.jpeg', '*.png', '*.heic', '*.raw', '*.webp'],
-  },
-  {
-    id: 'doc',
-    label: '文档',
-    hint: '*.doc*, *.xls*, *.ppt*, *.pdf',
-    rules: ['*.doc*', '*.xls*', '*.ppt*', '*.pdf'],
-  },
-  {
     id: 'code',
     label: '代码与缓存目录',
     hint: '.git, node_modules/, __pycache__/',
     rules: ['.git', 'node_modules/', '__pycache__/'],
   },
 ];
+
+/** Built-in file categories; extensions come from the server and global settings. */
+export const FILE_CATEGORY_IDS = ['image', 'video', 'audio', 'document', 'archive', 'online_doc'] as const;
+
+/**
+ * Normalizes a user-typed extension the same way the server does: trims,
+ * drops a leading "*." or ".", lowercases. Returns '' for unusable input.
+ */
+export function normalizeCategoryExtension(raw: string): string {
+  const ext = raw.trim().replace(/^\*/, '').replace(/^\.+/, '').toLowerCase();
+  if (!ext || ext.length > 32 || ext.endsWith('.') || ext.includes('..')) return '';
+  if (/[\s/\\*?[\]!#]/u.test(ext)) return '';
+  return ext;
+}
+
+/**
+ * Older builds stored media/document filters as plain ignore rules. A task
+ * holding a full legacy group is shown as the matching category instead.
+ */
+const LEGACY_CATEGORY_RULES: Record<string, string[]> = {
+  video: ['*.mp4', '*.mkv', '*.mov', '*.avi', '*.rmvb'],
+  audio: ['*.mp3', '*.flac', '*.wav', '*.aac', '*.m4a'],
+  image: ['*.jpg', '*.jpeg', '*.png', '*.heic', '*.raw', '*.webp'],
+  document: ['*.doc*', '*.xls*', '*.ppt*', '*.pdf'],
+};
+
+export function extractLegacyCategoryRules(rules: string[]): { categories: string[]; rest: string[] } {
+  const ruleSet = new Set(rules.map((r) => r.trim()));
+  const consumed = new Set<string>();
+  const categories: string[] = [];
+  for (const [id, group] of Object.entries(LEGACY_CATEGORY_RULES)) {
+    if (group.every((r) => ruleSet.has(r))) {
+      categories.push(id);
+      group.forEach((r) => consumed.add(r));
+    }
+  }
+  return { categories, rest: rules.filter((r) => !consumed.has(r.trim())) };
+}
+
+export function mergeCategoryIds(...lists: (readonly string[] | undefined)[]): string[] {
+  const set = new Set(lists.flatMap((l) => l ?? []));
+  return FILE_CATEGORY_IDS.filter((id) => set.has(id));
+}
 
 export const SYNOLOGY_MODE_LABELS: Record<SyncModeKey, { label: string; short: string; desc: string }> = {
   bidirectional: {

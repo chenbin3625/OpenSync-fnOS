@@ -21,6 +21,7 @@ import (
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/filecategory"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
@@ -71,6 +72,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		ConflictPolicy      *string   `json:"conflict_policy"`
 		DeletePolicy        *string   `json:"delete_policy"`
 		IgnoreRules         *[]string `json:"ignore_rules"`
+		ExcludedCategories  *[]string `json:"excluded_categories"`
 		WatchEnabled        *bool     `json:"watch_enabled"`
 		ScanIntervalSec     *int      `json:"scan_interval_sec"`
 		DeltaIntervalSec    *int      `json:"delta_interval_sec"`
@@ -172,6 +174,14 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			copy(rules, *req.IgnoreRules)
 			existing.IgnoreRules = rules
 		}
+	}
+	if req.ExcludedCategories != nil {
+		ids, cerr := filecategory.NormalizeCategories(*req.ExcludedCategories)
+		if cerr != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_EXCLUDED_CATEGORIES", cerr.Error())
+			return
+		}
+		existing.ExcludedCategories = ids
 	}
 	if req.WatchEnabled != nil {
 		existing.WatchEnabled = *req.WatchEnabled

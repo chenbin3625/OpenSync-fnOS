@@ -715,12 +715,12 @@ func (s *Store) GetTask(ctx context.Context, id string) (SyncTask, error) {
 // GetTaskRuntime loads a sync task along with its incremental cursor and scan generation counters.
 func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState, error) {
 	var rt TaskRuntimeState
-	var rulesRaw string
+	var rulesRaw, categoriesRaw string
 	var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag int
 	var rootDev, rootIno int64
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, priority, mode,
-		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
+		       conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc,
@@ -730,7 +730,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		FROM sync_tasks WHERE id = ?;
 	`, id).Scan(
 		&rt.Task.ID, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Priority, &rt.Task.Mode,
-		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &watchFlag,
+		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &categoriesRaw, &watchFlag,
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MinFileSizeBytes, &rt.Task.MaxFileSizeBytes, &rt.Task.MassDeleteThreshold,
 		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel, &normalizeNFCFlag,
@@ -755,6 +755,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	if rt.Task.IgnoreRules == nil {
 		rt.Task.IgnoreRules = []string{}
 	}
+	rt.Task.ExcludedCategories = decodeExcludedCategories(categoriesRaw)
 	return rt, nil
 }
 

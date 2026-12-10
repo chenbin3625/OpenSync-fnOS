@@ -393,6 +393,13 @@ ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 16,
+		name:    "task_excluded_categories",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN excluded_categories_json TEXT NOT NULL DEFAULT '[]';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

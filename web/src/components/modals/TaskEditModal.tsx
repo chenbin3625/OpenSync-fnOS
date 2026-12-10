@@ -38,6 +38,8 @@ import {
   PERSONAL_VAULT_FOLDERS,
   composeIgnoreRules,
   decomposeIgnoreRules,
+  extractLegacyCategoryRules,
+  mergeCategoryIds,
   findLocalPathConflict,
   formatLocalPathConflictMessage,
   formatSpeedLimitHint,
@@ -50,6 +52,7 @@ import {
 import { notify } from '../../lib/notify';
 import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
+import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import FolderPickerModal from '../FolderPickerModal';
 import { EmptyState, ListSkeleton } from '../SemiFeedback';
 
@@ -269,6 +272,7 @@ export default function TaskEditModal({
   const [maxFileSize, setMaxFileSize] = useState<number>(0);
   const [maxFileSizeUnit, setMaxFileSizeUnit] = useState<FileSizeUnit>('MB');
   const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp', 'code']);
+  const [excludedCategories, setExcludedCategories] = useState<string[]>([]);
   const [customExts, setCustomExts] = useState<string[]>([]);
   const [advancedPatternsText, setAdvancedPatternsText] = useState<string>('');
 
@@ -304,9 +308,12 @@ export default function TaskEditModal({
       const parts = decomposeIgnoreRules(task.ignore_rules);
       setExcludedFolders(parts.excludedFolders);
       setExcludedTypes(parts.excludedTypes);
+      // Legacy media groups saved as plain rules are migrated to categories on save.
+      const legacy = extractLegacyCategoryRules(parts.customIgnores);
+      setExcludedCategories(mergeCategoryIds(task.excluded_categories, legacy.categories));
       const exts: string[] = [];
       const adv: string[] = [];
-      for (const r of parts.customIgnores) {
+      for (const r of legacy.rest) {
         if (SIMPLE_EXT_PATTERN.test(r)) exts.push(r);
         else adv.push(r);
       }
@@ -342,6 +349,7 @@ export default function TaskEditModal({
       setTreeError('');
       setTreeLoading(false);
       setExcludedTypes(['temp', 'code']);
+      setExcludedCategories([]);
       setCustomExts([]);
       setAdvancedPatternsText('');
       setMinFileSize(0);
@@ -614,6 +622,7 @@ export default function TaskEditModal({
       delete_policy: deletePolicy,
       conflict_policy: conflictPolicy,
       ignore_rules: compiledIgnoreRules,
+      excluded_categories: excludedCategories,
       watch_enabled: watchEnabled,
       scan_interval_sec: Math.max(0, Math.round(scanIntervalSec)),
       delta_interval_sec: Math.max(0, Math.round(deltaIntervalSec)),
@@ -958,7 +967,16 @@ export default function TaskEditModal({
       </div>
 
       <div className="cs-field">
-        <label className="cs-field-label">按文件类型排除</label>
+        <label className="cs-field-label">按文件类别排除</label>
+        <FileCategoryCheckboxes
+          value={excludedCategories}
+          onChange={setExcludedCategories}
+          enabled={visible}
+        />
+      </div>
+
+      <div className="cs-field">
+        <label className="cs-field-label">排除系统与缓存文件</label>
         <CheckboxGroup
           value={excludedTypes}
           onChange={(vals) => setExcludedTypes(vals as string[])}
@@ -993,7 +1011,7 @@ export default function TaskEditModal({
 
       <Collapse>
         <Collapse.Panel
-          header={`高级自定义规则（.gitignore 语法 · 当前共生效 ${compiledIgnoreRules.length} 条规则）`}
+          header={`高级自定义规则（.gitignore 语法 · 当前共 ${compiledIgnoreRules.length} 条自定义规则${excludedCategories.length > 0 ? ` · 另排除 ${excludedCategories.length} 个文件类别` : ''}）`}
           itemKey="advanced"
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1006,7 +1024,7 @@ export default function TaskEditModal({
             />
             <div>
               <Text size="small" type="tertiary" style={{ display: 'block', marginBottom: 4 }}>
-                合并后的完整忽略规则预览：
+                合并后的自定义忽略规则预览（文件类别规则在服务端合并，排在这些规则之前，可用 ! 规则重新包含个别文件）：
               </Text>
               <pre className="cs-code">
                 {compiledIgnoreRules.length > 0 ? compiledIgnoreRules.join('\n') : '(无忽略规则)'}

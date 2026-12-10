@@ -149,6 +149,14 @@ export interface AppSettings {
   strict_hash_verification: boolean;
   enable_beta_bidi_sync: boolean;
   auto_check_updates?: boolean;
+  /** Extra extensions per file category ID, lowercase without the leading dot. */
+  category_extensions?: Record<string, string[]>;
+}
+
+export interface FileCategory {
+  id: string;
+  label: string;
+  default_extensions: string[];
 }
 
 export interface ReleaseAsset {
@@ -667,6 +675,8 @@ export interface SyncTaskItem {
   conflict_policy: string;
   delete_policy: string;
   ignore_rules: string[];
+  /** File categories excluded by extension, compiled to ignore rules on the server. */
+  excluded_categories?: string[];
   watch_enabled: boolean;
   scan_interval_sec: number;
   delta_interval_sec: number;
@@ -929,6 +939,7 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
   getSettings: () => request<AppSettings>('api/v1/system/settings'),
+  listFileCategories: () => request<FileCategory[]>('api/v1/system/file-categories'),
   saveSettings: (settings: AppSettings) =>
     request<AppSettings>('api/v1/system/settings', {
       method: 'PUT',
