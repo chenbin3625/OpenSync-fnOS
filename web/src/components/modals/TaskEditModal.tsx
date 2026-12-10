@@ -563,6 +563,10 @@ export default function TaskEditModal({
       notify.warning('请选择或填写远端同步路径');
       return false;
     }
+    if (remote?.driver === 'smb' && !trimmedRemote.replace(/^\/+|\/+$/g, '')) {
+      notify.warning('SMB 远端路径必须包含共享名称，例如 /ShareName/Backup');
+      return false;
+    }
     return true;
   };
 

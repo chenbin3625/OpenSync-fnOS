@@ -337,6 +337,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if !ValidTaskRoot(spec.RemoteRoot) {
 		return nil, fmt.Errorf("invalid remote root %q", spec.RemoteRoot)
 	}
+	if spec.Driver == DriverSMB {
+		if err := ValidateSMBConfig(spec.Config); err != nil {
+			return nil, err
+		}
+	}
 	remoteRoot := normalizeRemotePath(spec.RemoteRoot)
 
 	var persistFn ConfigPersistFunc
@@ -2057,6 +2062,27 @@ func formatRemoteSpec(section, remoteRoot string) string {
 		return section + ":"
 	}
 	return section + ":" + remoteRoot
+}
+
+// ValidateSMBConfig checks the host and port shared by SMB create, update,
+// connection tests, and task opening.
+func ValidateSMBConfig(cfg map[string]string) error {
+	host := strings.TrimSpace(cfg["host"])
+	if host == "" {
+		return errors.New("SMB 主机地址不能为空")
+	}
+	if strings.ContainsAny(host, "/\\") || strings.ContainsAny(host, " \t\r\n") {
+		return errors.New("SMB 主机地址格式不正确，请填写服务器 IP 或主机名，不要包含协议、端口或共享路径")
+	}
+	port := strings.TrimSpace(cfg["port"])
+	if port == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("SMB 端口必须为 1~65535 之间的整数")
+	}
+	return nil
 }
 
 // splitSMBRemoteRoot keeps the share name outside the crypt namespace. SMB

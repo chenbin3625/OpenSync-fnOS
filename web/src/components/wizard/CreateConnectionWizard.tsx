@@ -5186,6 +5186,10 @@ export default function CreateConnectionWizard({
         notify.warning('请填写或选择云端远程路径');
         return;
       }
+      if (driver === 'smb' && normalizeRemotePathInput(remotePath) === '/') {
+        notify.warning('SMB 远端路径必须包含共享名称，例如 /ShareName/Backup');
+        return;
+      }
       if (cryptEnabled) {
         if (!cryptPassword) {
           notify.warning('启用数据加密时必须设置加密密码');

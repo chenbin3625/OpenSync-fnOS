@@ -349,9 +349,7 @@ func (s *Server) validateSMBTaskRoot(ctx context.Context, rem store.Remote, remo
 	if err != nil {
 		return err
 	}
-	probe := rem
-	probe.CryptEnabled = false
-	probe.CryptConfig = nil
+	probe := withoutCrypt(rem)
 	backend, err := s.openRemoteBackendWithProxyOptions(ctx, probe, "", &proxyURL, false, false, "", 0)
 	if err != nil {
 		return fmt.Errorf("SMB 共享校验失败: %w", err)
@@ -369,6 +367,33 @@ func (s *Server) validateSMBTaskRoot(ctx context.Context, rem store.Remote, remo
 	return fmt.Errorf("SMB 共享 %q 不可用，请从顶层共享列表中选择", share)
 }
 
+func withoutCrypt(rem store.Remote) store.Remote {
+	rem.CryptEnabled = false
+	rem.CryptConfig = nil
+	return rem
+}
+
+// validateTaskSMBRoot rejects task roots that do not name an existing SMB
+// share. Non-SMB remotes and missing remotes are left to the normal task path.
+func (s *Server) validateTaskSMBRoot(ctx context.Context, remoteID, remotePath string) error {
+	rem, err := s.store.GetRemote(ctx, s.cipher, strings.TrimSpace(remoteID))
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("读取网盘配置失败: %w", err)
+	}
+	if rem.Driver != string(provider.DriverSMB) {
+		return nil
+	}
+	if !provider.ValidSMBTaskRoot(remotePath) {
+		return errors.New("SMB 任务根必须包含共享名称，请从顶层共享列表中选择")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return s.validateSMBTaskRoot(probeCtx, rem, remotePath)
+}
+
 func (s *Server) openSMBBrowseBackend(
 	ctx context.Context,
 	rem store.Remote,
@@ -381,9 +406,7 @@ func (s *Server) openSMBBrowseBackend(
 	}
 	clean := strings.Trim(strings.TrimSpace(browsePath), "/")
 	if clean == "" {
-		probe := rem
-		probe.CryptEnabled = false
-		probe.CryptConfig = nil
+		probe := withoutCrypt(rem)
 		backend, err := s.openRemoteBackendWithProxy(ctx, probe, "", resolvedProxyURL)
 		return backend, "", true, err
 	}
@@ -567,6 +590,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			switch provider.DriverType(existing.Driver) {
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
 				if err := provider.ValidateInternationalRcloneConfig(provider.DriverType(existing.Driver), existing.Config); err != nil {
+					return err
+				}
+			}
+			if existing.Driver == string(provider.DriverSMB) {
+				if err := provider.ValidateSMBConfig(existing.Config); err != nil {
 					return err
 				}
 			}
@@ -922,6 +950,16 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				}
 				accountInfo = info
 			}
+		}
+	case string(provider.DriverSMB):
+		// SMB mounts the server root here; crypt only applies once a share and
+		// task root are known, so test the plain SMB connection and shares.
+		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, withoutCrypt(rem), "", &proxyURL, persistCredentialRefresh, false, "", 0)
+		if oerr != nil {
+			testErr = oerr
+		} else {
+			defer backend.Close()
+			testErr = backend.TestConnection(ctx)
 		}
 	default:
 		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh, false, "", 0)

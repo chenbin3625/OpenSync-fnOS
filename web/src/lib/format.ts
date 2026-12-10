@@ -385,7 +385,7 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'pcloud') return '0 表示按 rclone 默认节流；请确认账号属于美国或欧洲区域';
   if (drv === 'iclouddrive') return '0 表示按 rclone 默认节流；trust token 约 30 天后需重新授权';
   if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
-  if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
+  if (drv === 'smb') return '0 表示不额外限制请求频率（局域网共享建议保持 0）';
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
   return '0 表示使用默认速率（不额外限制 API 请求频率）';
 }
