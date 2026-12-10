@@ -402,10 +402,20 @@ func (s *Server) testBaiduPanRemote(
 	}
 	defer httpClient.CloseIdleConnections()
 
+	var session *provider.BaiduPanSession
+	if updateCredentials != nil && s.factory != nil && s.factory.HasCredentialPersistence() {
+		session = s.factory.BaiduPanSessionFor(provider.RemoteSpec{
+			ID:       rem.ID,
+			Revision: rem.Revision,
+			Driver:   provider.DriverBaiduPan,
+			Config:   rem.Config,
+		})
+	}
+
 	var onTokenUpdate func(string, string, time.Time)
-	if updateCredentials != nil {
+	if updateCredentials != nil && session == nil {
 		onTokenUpdate = func(accessTok, refreshTok string, exp time.Time) {
-			changes := map[string]string{}
+			changes := map[string]string{"token_expires_at": ""}
 			if accessTok != "" {
 				changes["access_token"] = accessTok
 			}
@@ -422,27 +432,29 @@ func (s *Server) testBaiduPanRemote(
 	}
 	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
 	opts := provider.BaiduPanOptions{
-		ClientID:             strings.TrimSpace(rem.Config["client_id"]),
-		ClientSecret:         strings.TrimSpace(rem.Config["client_secret"]),
-		RefreshToken:         strings.TrimSpace(rem.Config["refresh_token"]),
-		AccessToken:          strings.TrimSpace(rem.Config["access_token"]),
-		TokenExpiresAt:       parseAPIRFC3339(rem.Config["token_expires_at"]),
-		OAuthTokenURL:        oauthURL,
-		RootPath:             strings.TrimSpace(rem.Config["root_path"]),
-		DownloadAPI:          strings.TrimSpace(rem.Config["download_api"]),
-		CustomCrackUA:        strings.TrimSpace(rem.Config["custom_crack_ua"]),
-		UploadAPI:            strings.TrimSpace(rem.Config["upload_api"]),
-		UseDynamicUploadAPI:  rem.Config["use_dynamic_upload_api"] == "" || parseAPIBool(rem.Config["use_dynamic_upload_api"]),
-		UploadConcurrency:    parseAPIPosInt(rem.Config["upload_concurrency"]),
-		UserAgent:            strings.TrimSpace(rem.Config["user_agent"]),
-		HTTPClient:           httpClient,
-		ProxyURL:             proxyURL,
-		InsecureSkipVerify:   insecure,
-		RateLimitQPS:         rem.RateLimitQPS,
-		OnTokenUpdate:        onTokenUpdate,
-		APIBaseURL:           strings.TrimSpace(rem.Config["api_base_url"]),
-		OAuthBaseURL:         strings.TrimSpace(rem.Config["oauth_base_url"]),
-		UploadBaseURL:        strings.TrimSpace(rem.Config["upload_base_url"]),
+		ClientID:            strings.TrimSpace(rem.Config["client_id"]),
+		ClientSecret:        strings.TrimSpace(rem.Config["client_secret"]),
+		RefreshToken:        strings.TrimSpace(rem.Config["refresh_token"]),
+		AccessToken:         strings.TrimSpace(rem.Config["access_token"]),
+		TokenExpiresAt:      parseAPIRFC3339(rem.Config["token_expires_at"]),
+		OAuthTokenURL:       oauthURL,
+		RootPath:            strings.TrimSpace(rem.Config["root_path"]),
+		DownloadAPI:         strings.TrimSpace(rem.Config["download_api"]),
+		CustomCrackUA:       strings.TrimSpace(rem.Config["custom_crack_ua"]),
+		UploadAPI:           strings.TrimSpace(rem.Config["upload_api"]),
+		UseDynamicUploadAPI: rem.Config["use_dynamic_upload_api"] == "" || parseAPIBool(rem.Config["use_dynamic_upload_api"]),
+		UploadConcurrency:   parseAPIPosInt(rem.Config["upload_concurrency"]),
+		UserAgent:           strings.TrimSpace(rem.Config["user_agent"]),
+		HTTPClient:          httpClient,
+		ProxyURL:            proxyURL,
+		InsecureSkipVerify:  insecure,
+		RateLimitQPS:        rem.RateLimitQPS,
+		OnTokenUpdate:       onTokenUpdate,
+		Session:             session,
+		SkipRefresh:         updateCredentials == nil,
+		APIBaseURL:          strings.TrimSpace(rem.Config["api_base_url"]),
+		OAuthBaseURL:        strings.TrimSpace(rem.Config["oauth_base_url"]),
+		UploadBaseURL:       strings.TrimSpace(rem.Config["upload_base_url"]),
 	}
 	if s.baidupanVerifyOptionsHook != nil {
 		s.baidupanVerifyOptionsHook(&opts)
@@ -458,11 +470,11 @@ func (s *Server) testBaiduPanRemote(
 		return nil, err
 	}
 	return map[string]any{
-		"uk":           res.UK,
-		"nickname":     firstNonEmptyTrimmed(res.NetdiskName, res.BaiduName),
-		"baidu_name":   res.BaiduName,
-		"vip_type":     res.VIPType,
-		"root_path":    res.RootPath,
+		"uk":         res.UK,
+		"nickname":   firstNonEmptyTrimmed(res.NetdiskName, res.BaiduName),
+		"baidu_name": res.BaiduName,
+		"vip_type":   res.VIPType,
+		"root_path":  res.RootPath,
 	}, nil
 }
 

@@ -415,7 +415,7 @@ export default function CloudDriversAuthFields({
       const patch: Partial<DriverAuthState> = {};
       if (res.access_token) patch.baiduAccessToken = res.access_token;
       if (res.refresh_token) patch.baiduRefreshToken = res.refresh_token;
-      if (res.token_expires_at) patch.baiduTokenExpiresAt = res.token_expires_at;
+      patch.baiduTokenExpiresAt = res.token_expires_at ?? '';
       if (Object.keys(patch).length > 0) onChange(patch);
       notify.success('百度网盘开放平台校验成功');
     } catch (err) {
@@ -1130,7 +1130,7 @@ export default function CloudDriversAuthFields({
           className="cs-mono"
           value={state.baiduRefreshToken}
           onChange={(val) => {
-            onChange({ baiduRefreshToken: val });
+            onChange({ baiduRefreshToken: val, baiduAccessToken: '', baiduTokenExpiresAt: '' });
             setBaiduVerifyResult(null);
           }}
           placeholder={isEdit ? '留空保持原有 Refresh Token' : '百度网盘开放平台 OAuth Refresh Token'}
@@ -1163,6 +1163,10 @@ export default function CloudDriversAuthFields({
           />
         </div>
       </div>
+      <Text size="small" type="tertiary">
+        Refresh Token 与 AppKey/SecretKey 必须来自同一个百度应用：使用 api.oplist.org 的
+        Token 时请留空 AppKey/SecretKey；使用自建应用时请填写该应用的凭据。
+      </Text>
 
       <div style={FIELD_STYLE}>
         <label style={LABEL_STYLE}>在线 Token 刷新地址</label>

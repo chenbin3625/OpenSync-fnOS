@@ -135,6 +135,35 @@ func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
 	}
 }
 
+func TestBaiduPanReauthClearsStaleAccessToken(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+
+	rec := request(http.MethodPost, "/api/v1/remotes",
+		`{"driver":"baidupan","name":"百度","config":{"refresh_token":"old-refresh","access_token":"old-access","token_expires_at":"2026-01-01T00:00:00Z"}}`)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	base := "/api/v1/remotes/" + created.Data.ID
+	if rec := request(http.MethodPut, base, `{"config":{"refresh_token":"new-refresh"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("update refresh token: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err := st.GetRemote(context.Background(), cipher, created.Data.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rem.Config["refresh_token"] != "new-refresh" || rem.Config["access_token"] != "" || rem.Config["token_expires_at"] != "" {
+		t.Fatalf("reauth retained stale credentials: %+v", rem.Config)
+	}
+}
+
 func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	_, st, cipher, handler := newDriversTestServer(t)
 	ctx := context.Background()

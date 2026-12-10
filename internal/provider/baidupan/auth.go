@@ -18,9 +18,8 @@ func (c *Client) hasSelfOAuthCredentials() bool {
 }
 
 func (c *Client) canRefresh() bool {
-	c.tokenMu.RLock()
-	hasRefresh := c.refreshToken != ""
-	c.tokenMu.RUnlock()
+	_, refreshToken, _ := c.currentTokens()
+	hasRefresh := refreshToken != ""
 	if !hasRefresh {
 		return false
 	}
@@ -28,11 +27,10 @@ func (c *Client) canRefresh() bool {
 }
 
 func (c *Client) currentTokens() (accessToken, refreshToken string, expiresAt time.Time) {
-	c.tokenMu.RLock()
-	accessToken = c.accessToken
-	refreshToken = c.refreshToken
-	expiresAt = c.tokenExpiresAt
-	c.tokenMu.RUnlock()
+	token := c.session.Tokens()
+	accessToken = token.AccessToken
+	refreshToken = token.RefreshToken
+	expiresAt = token.Expiry
 	return
 }
 
@@ -43,6 +41,13 @@ func (c *Client) getAccessToken(ctx context.Context) (string, error) {
 
 	if access != "" && (exp.IsZero() || time.Until(exp) > TokenRefreshLeeway) {
 		return access, nil
+	}
+
+	if c.skipRefresh {
+		if access != "" && (exp.IsZero() || time.Until(exp) > 0) {
+			return access, nil
+		}
+		return "", fmt.Errorf("%w: 百度网盘网络探测不会刷新令牌，请先测试连接或重新授权", provider.ErrAuthExpired)
 	}
 
 	if refresh != "" && (c.hasSelfOAuthCredentials() || c.oauthTokenURL != "") {
@@ -56,66 +61,56 @@ func (c *Client) getAccessToken(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("%w: access token missing or expired and cannot be refreshed", provider.ErrAuthExpired)
 }
 
-// refreshAccessToken refreshes the OAuth access token under a mutex so concurrent
-// callers coalesce into a single upstream refresh call.
+// refreshAccessToken refreshes the OAuth access token through the shared
+// session so concurrent callers, including different tasks, coalesce into a
+// single upstream refresh call.
 func (c *Client) refreshAccessToken(ctx context.Context, failedAccessToken string) (string, error) {
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
-
-	// Double-check after acquiring refreshMu: another goroutine may have already refreshed.
-	curAccess, curRefresh, curExp := c.currentTokens()
-	if failedAccessToken != "" {
-		if curAccess != "" && curAccess != failedAccessToken {
-			return curAccess, nil
+	if c.skipRefresh {
+		access, _, exp := c.currentTokens()
+		if failedAccessToken != "" && access != "" && access != failedAccessToken &&
+			(exp.IsZero() || time.Until(exp) > 0) {
+			return access, nil
 		}
-	} else {
-		if curAccess != "" && !curExp.IsZero() && time.Until(curExp) > TokenRefreshLeeway {
-			return curAccess, nil
+		return "", fmt.Errorf("%w: 百度网盘网络探测不会刷新令牌，请先测试连接或重新授权", provider.ErrAuthExpired)
+	}
+
+	token, refreshed, err := c.session.Refresh(ctx, failedAccessToken, func(ctx context.Context, refreshToken string) (provider.OAuthToken, error) {
+		if err := c.waitPacer(ctx); err != nil {
+			return provider.OAuthToken{}, err
 		}
-	}
 
-	if curRefresh == "" {
-		return "", fmt.Errorf("%w: refresh token is empty", provider.ErrAuthExpired)
-	}
-
-	if err := c.waitPacer(ctx); err != nil {
-		return "", err
-	}
-
-	var (
-		newAccess  string
-		newRefresh string
-		newExp     time.Time
-		err        error
-	)
-
-	switch {
-	case c.hasSelfOAuthCredentials():
-		newAccess, newRefresh, newExp, err = c.refreshViaBaiduOAuth(ctx, curRefresh)
-	case c.oauthTokenURL != "":
-		newAccess, newRefresh, newExp, err = c.refreshViaOnlineURL(ctx, curRefresh)
-	default:
-		return "", fmt.Errorf("%w: neither client credentials nor oauth_token_url configured", provider.ErrAuthExpired)
-	}
+		var (
+			newAccess  string
+			newRefresh string
+			newExp     time.Time
+			err        error
+		)
+		switch {
+		case c.hasSelfOAuthCredentials():
+			newAccess, newRefresh, newExp, err = c.refreshViaBaiduOAuth(ctx, refreshToken)
+		case c.oauthTokenURL != "":
+			newAccess, newRefresh, newExp, err = c.refreshViaOnlineURL(ctx, refreshToken)
+		default:
+			return provider.OAuthToken{}, fmt.Errorf("%w: neither client credentials nor oauth_token_url configured", provider.ErrAuthExpired)
+		}
+		if err != nil {
+			return provider.OAuthToken{}, err
+		}
+		return provider.OAuthToken{
+			AccessToken:  newAccess,
+			RefreshToken: newRefresh,
+			Expiry:       newExp,
+		}, nil
+	})
 	if err != nil {
 		return "", err
 	}
 
-	if newRefresh == "" {
-		newRefresh = curRefresh
+	if refreshed && c.onTokenUpdate != nil {
+		c.onTokenUpdate(token.AccessToken, token.RefreshToken, token.Expiry)
 	}
 
-	c.tokenMu.Lock()
-	c.accessToken = newAccess
-	c.refreshToken = newRefresh
-	c.tokenExpiresAt = newExp
-	c.tokenMu.Unlock()
-
-	if c.onTokenUpdate != nil {
-		c.onTokenUpdate(newAccess, newRefresh, newExp)
-	}
-
-	return newAccess, nil
+	return token.AccessToken, nil
 }
 
 func (c *Client) refreshViaBaiduOAuth(ctx context.Context, refreshToken string) (string, string, time.Time, error) {
@@ -165,7 +160,7 @@ func (c *Client) refreshViaBaiduOAuth(ctx context.Context, refreshToken string) 
 		if parsed.ErrorDescription != "" {
 			msg += ": " + parsed.ErrorDescription
 		}
-		return "", "", time.Time{}, fmt.Errorf("%w: baidupan oauth refresh failed: %s", provider.ErrAuthExpired, scrubSecrets(msg))
+		return "", "", time.Time{}, baiduRefreshError("baidupan oauth refresh failed", msg)
 	}
 	if resp.StatusCode >= 400 {
 		return "", "", time.Time{}, fmt.Errorf("%w: baidupan oauth refresh http %d", provider.ErrAuthExpired, resp.StatusCode)
@@ -229,14 +224,14 @@ func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (
 		if parsed.ErrorDescription != "" {
 			msg += ": " + parsed.ErrorDescription
 		}
-		return "", "", time.Time{}, fmt.Errorf("%w: baidupan online token refresh failed: %s", provider.ErrAuthExpired, scrubSecrets(msg))
+		return "", "", time.Time{}, baiduRefreshError("baidupan online token refresh failed", msg)
 	}
 	if resp.StatusCode >= 400 {
 		msg := strings.TrimSpace(parsed.Text)
 		if msg == "" {
 			msg = fmt.Sprintf("http %d", resp.StatusCode)
 		}
-		return "", "", time.Time{}, fmt.Errorf("%w: baidupan online token refresh failed: %s", provider.ErrAuthExpired, scrubSecrets(msg))
+		return "", "", time.Time{}, baiduRefreshError("baidupan online token refresh failed", msg)
 	}
 
 	accessTok := strings.TrimSpace(parsed.AccessToken)
@@ -245,7 +240,7 @@ func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (
 		if msg == "" {
 			msg = "empty access_token from online oauth refresh service"
 		}
-		return "", "", time.Time{}, fmt.Errorf("%w: %s", provider.ErrAuthExpired, scrubSecrets(msg))
+		return "", "", time.Time{}, baiduRefreshError("baidupan online token refresh failed", msg)
 	}
 	c.onPacerSuccess()
 
@@ -254,4 +249,15 @@ func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (
 		exp = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
 	}
 	return accessTok, strings.TrimSpace(parsed.RefreshToken), exp, nil
+}
+
+func baiduRefreshError(prefix, message string) error {
+	message = scrubSecrets(strings.TrimSpace(message))
+	lower := strings.ToLower(message)
+	if strings.Contains(lower, "please try again later") ||
+		strings.Contains(lower, "security policy") ||
+		strings.Contains(lower, "refresh token has been used") {
+		message += "（百度安全策略可能已触发：请等待限制解除后重新授权，并避免多个连接、任务或实例同时刷新同一令牌）"
+	}
+	return fmt.Errorf("%w: %s: %s", provider.ErrAuthExpired, prefix, message)
 }

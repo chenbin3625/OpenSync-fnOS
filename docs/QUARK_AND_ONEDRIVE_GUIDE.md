@@ -416,6 +416,8 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 4. 下载方式可选 **official（官方）** 或 **crack（第三方直链，需自备 UA）**；上传域名默认动态获取，获取失败时回退到官方 PCS 域名。
 5. 点击 **「校验 Token 并查看容量」**，成功后会自动回填昵称、会员等级与根路径。
 
+> Refresh Token 与 AppKey/SecretKey 必须来自同一个百度应用。通过 `https://api.oplist.org/baiduyun/callback` 获取的令牌属于 OpenList 内置应用，此时 AppKey/SecretKey 必须留空；使用自建应用时，必须用该应用自己的回调地址换取令牌，并填写对应的 AppKey/SecretKey。百度 Refresh Token 只能使用一次，重复使用会返回 `refresh token has been used`，随后可能触发百度安全策略并提示 `Please try again later`。OpenSync 会为同一连接共享续期会话；仍应避免多个 OpenSync 连接、实例或多个外部程序同时使用同一令牌。触发安全策略后需等待百度解除限制并重新授权。
+
 > 百度网盘 OpenAPI 不支持 0 字节文件，遇到空文件时 OpenSync 会返回明确错误而不是创建假记录；请在上传前排除空文件，或改用其他云盘保存。
 
 ---

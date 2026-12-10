@@ -63,6 +63,9 @@ type Factory struct {
 
 	wopanMu       sync.Mutex
 	wopanSessions map[string]wopanRemoteSession
+
+	baidupanMu       sync.Mutex
+	baidupanSessions map[string]baidupanRemoteSession
 }
 
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
@@ -171,7 +174,17 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 			if (key == "drive_id" || key == "drive_type") && expected[key] != "" {
 				continue
 			}
-			if value, ok := updated[key]; ok && value != "" && expected[key] != value {
+			value, ok := updated[key]
+			if !ok {
+				continue
+			}
+			if key == "token_expires_at" {
+				if expected[key] != value {
+					changes[key] = value
+				}
+				continue
+			}
+			if value != "" && expected[key] != value {
 				changes[key] = value
 			}
 		}
@@ -382,6 +395,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.aliyundrive = f.aliyundriveOpener
 	case DriverBaiduPan:
 		openers.baidupan = f.baidupanOpener
+		openers.baidupanSession = f.baidupanSession(spec)
 	case DriverHuaweiDrive:
 		openers.huaweidrive = func() (Backend, error) {
 			return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, "", pacer, persistUpdate)
@@ -939,23 +953,6 @@ func (f *Factory) openDirectBaiduPan(
 	if qps <= 0 {
 		qps = parsePositiveFloat(spec.Config["rate_limit_qps"])
 	}
-	var onTokenUpdate func(string, string, time.Time)
-	if f.onConfigPersist != nil {
-		update := NewCredentialUpdater(spec, f.onConfigPersist)
-		onTokenUpdate = func(accessTok, refreshTok string, exp time.Time) {
-			values := map[string]string{}
-			if accessTok != "" {
-				values["access_token"] = accessTok
-			}
-			if refreshTok != "" {
-				values["refresh_token"] = refreshTok
-			}
-			if !exp.IsZero() {
-				values["token_expires_at"] = exp.UTC().Format(time.RFC3339)
-			}
-			_ = update(values)
-		}
-	}
 	oauthURL := strings.TrimSpace(spec.Config["oauth_token_url"])
 	if oauthURL == "" {
 		oauthURL = strings.TrimSpace(spec.Config["api_url_address"])
@@ -980,7 +977,8 @@ func (f *Factory) openDirectBaiduPan(
 		InsecureSkipVerify:   insecureSkipVerify,
 		RateLimitQPS:         qps,
 		Pacer:                pacer,
-		OnTokenUpdate:        onTokenUpdate,
+		Session:              f.baidupanSession(spec),
+		SkipRefresh:          spec.SkipCredentialRefresh,
 		APIBaseURL:           strings.TrimSpace(spec.Config["api_base_url"]),
 		OAuthBaseURL:         strings.TrimSpace(spec.Config["oauth_base_url"]),
 		UploadBaseURL:        strings.TrimSpace(spec.Config["upload_base_url"]),

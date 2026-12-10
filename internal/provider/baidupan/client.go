@@ -33,6 +33,8 @@ type Client struct {
 	rateLimitQPS         float64
 	pacer                *provider.AdaptivePacer
 	onTokenUpdate        func(accessToken, refreshToken string, expiresAt time.Time)
+	session              *provider.BaiduPanSession
+	skipRefresh          bool
 
 	apiBaseURL         string
 	oauthBaseURL       string
@@ -41,12 +43,6 @@ type Client struct {
 
 	httpClient   *http.Client
 	streamClient *http.Client
-
-	tokenMu        sync.RWMutex
-	refreshMu      sync.Mutex
-	accessToken    string
-	refreshToken   string
-	tokenExpiresAt time.Time
 
 	vipMu   sync.RWMutex
 	vipType int
@@ -62,12 +58,29 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 	clientID := strings.TrimSpace(opts.ClientID)
 	clientSecret := strings.TrimSpace(opts.ClientSecret)
 	oauthTokenURL := strings.TrimSpace(opts.OAuthTokenURL)
+	session := opts.Session
+	if session != nil {
+		token := session.Tokens()
+		if accessTok == "" {
+			accessTok = strings.TrimSpace(token.AccessToken)
+		}
+		if refreshTok == "" {
+			refreshTok = strings.TrimSpace(token.RefreshToken)
+		}
+	}
 
 	if accessTok == "" && refreshTok == "" {
 		return nil, errors.New("baidupan: access_token or refresh_token is required")
 	}
 	if accessTok == "" && refreshTok != "" && (clientID == "" || clientSecret == "") && oauthTokenURL == "" {
 		return nil, errors.New("baidupan: client_id/client_secret or oauth_token_url is required when access_token is empty")
+	}
+	if session == nil {
+		session = provider.NewBaiduPanSession(provider.OAuthToken{
+			AccessToken:  accessTok,
+			RefreshToken: refreshTok,
+			Expiry:       opts.TokenExpiresAt,
+		}, nil)
 	}
 
 	rootPath, err := normalizeRootPath(opts.RootPath)
@@ -168,15 +181,14 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 		rateLimitQPS:         opts.RateLimitQPS,
 		pacer:                opts.Pacer,
 		onTokenUpdate:        opts.OnTokenUpdate,
+		session:              session,
+		skipRefresh:          opts.SkipRefresh,
 		apiBaseURL:           apiBaseURL,
 		oauthBaseURL:         oauthBaseURL,
 		uploadBaseURL:        uploadBaseURL,
 		pcsDownloadBaseURL:   pcsDownloadBaseURL,
 		httpClient:           httpClient,
 		streamClient:         streamClient,
-		accessToken:          accessTok,
-		refreshToken:         refreshTok,
-		tokenExpiresAt:       opts.TokenExpiresAt.UTC(),
 		cache:                newDirCache(DefaultCacheTTL),
 	}, nil
 }

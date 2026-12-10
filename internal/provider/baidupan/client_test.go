@@ -338,6 +338,136 @@ func TestOAuthRefreshOnlineURL(t *testing.T) {
 	}
 }
 
+func TestSharedSessionCoalescesRefreshAcrossClients(t *testing.T) {
+	t.Parallel()
+
+	var onlineCalls atomic.Int32
+	var refreshUsed atomic.Bool
+	onlineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		onlineCalls.Add(1)
+		if r.URL.Query().Get("refresh_ui") != "shared-rt-old" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"text":"bad refresh token"}`))
+			return
+		}
+		if !refreshUsed.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"expired_token","error_description":"refresh token has been used"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "shared-access-new",
+			"refresh_token": "shared-rt-new",
+		})
+	}))
+	defer onlineSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("access_token") != "shared-access-new" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"errno": 111, "errmsg": "Access token expired"})
+			return
+		}
+		if r.URL.Path == "/rest/2.0/xpan/nas" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errno":      0,
+				"uk":         321,
+				"baidu_name": "shared",
+				"vip_type":   1,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": []any{}})
+	}))
+	defer apiSrv.Close()
+
+	session := provider.NewBaiduPanSession(provider.OAuthToken{
+		AccessToken:  "shared-access-old",
+		RefreshToken: "shared-rt-old",
+	}, nil)
+	newClient := func() *Client {
+		c, err := NewClient(provider.BaiduPanOptions{
+			OAuthTokenURL: onlineSrv.URL + "/renew",
+			APIBaseURL:    apiSrv.URL,
+			Session:       session,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		return c
+	}
+	first, second := newClient(), newClient()
+	defer first.Close()
+	defer second.Close()
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, client := range []*Client{first, second} {
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			res, err := c.Verify(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res.UK != 321 || res.AccessToken != "shared-access-new" || res.RefreshToken != "shared-rt-new" {
+				errs <- fmt.Errorf("unexpected verify result: %+v", res)
+			}
+		}(client)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("shared-session Verify failed: %v", err)
+	}
+	if got := onlineCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 refresh across clients, got %d", got)
+	}
+}
+
+func TestSkipRefreshDoesNotConsumeToken(t *testing.T) {
+	t.Parallel()
+
+	var onlineCalls atomic.Int32
+	onlineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		onlineCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "unexpected-access",
+			"refresh_token": "unexpected-refresh",
+		})
+	}))
+	defer onlineSrv.Close()
+
+	c, err := NewClient(provider.BaiduPanOptions{
+		AccessToken:    "expired-access",
+		TokenExpiresAt: time.Now().Add(-time.Hour),
+		RefreshToken:   "probe-rt",
+		OAuthTokenURL:  onlineSrv.URL + "/renew",
+		SkipRefresh:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	if _, err := c.Verify(context.Background()); !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired from read-only probe, got %v", err)
+	}
+	if got := onlineCalls.Load(); got != 0 {
+		t.Fatalf("read-only probe refreshed the token %d times", got)
+	}
+}
+
+func TestBaiduRefreshErrorAddsSecurityHint(t *testing.T) {
+	err := baiduRefreshError("baidupan online token refresh failed", "Please try again later")
+	if !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "安全策略") {
+		t.Fatalf("expected a security-policy hint, got %v", err)
+	}
+}
+
 func TestVerifyRootNotFoundAndListPaginationStatCache(t *testing.T) {
 	t.Parallel()
 

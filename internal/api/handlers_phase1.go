@@ -379,7 +379,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				credentialsChanged = true
 			}
 		}
-		if existing.Driver == string(provider.DriverWopan) {
+		if existing.Driver == string(provider.DriverWopan) || existing.Driver == string(provider.DriverBaiduPan) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
 				clearCredential("access_token")

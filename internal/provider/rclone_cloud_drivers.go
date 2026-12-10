@@ -163,6 +163,10 @@ type BaiduPanOptions struct {
 	RateLimitQPS         float64
 	Pacer                *AdaptivePacer
 	OnTokenUpdate        func(accessToken, refreshToken string, expiresAt time.Time)
+	Session              *BaiduPanSession
+	// SkipRefresh prevents read-only diagnostics from consuming a one-time
+	// refresh token. Saved connections still refresh normally.
+	SkipRefresh bool
 
 	// Optional endpoint overrides (for tests).
 	APIBaseURL    string
@@ -677,7 +681,8 @@ func newAliyunDriveFs(ctx context.Context, name, root string, m configmap.Mapper
 }
 
 func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).baidupan
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.baidupan
 	if opener == nil {
 		opener = GetBaiduPanOpener()
 	}
@@ -694,6 +699,23 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 	oauthURL := strings.TrimSpace(get("oauth_token_url"))
 	if oauthURL == "" {
 		oauthURL = strings.TrimSpace(get("api_url_address"))
+	}
+	session := openers.baidupanSession
+	if session == nil {
+		session = NewBaiduPanSession(OAuthToken{
+			AccessToken:  strings.TrimSpace(get("access_token")),
+			RefreshToken: strings.TrimSpace(get("refresh_token")),
+			Expiry:       parseRFC3339Time(get("token_expires_at")),
+		}, func(token OAuthToken) error {
+			m.Set("access_token", token.AccessToken)
+			m.Set("refresh_token", token.RefreshToken)
+			if token.Expiry.IsZero() {
+				m.Set("token_expires_at", "")
+			} else {
+				m.Set("token_expires_at", token.Expiry.UTC().Format(time.RFC3339))
+			}
+			return nil
+		})
 	}
 	opts := BaiduPanOptions{
 		ClientID:             strings.TrimSpace(get("client_id")),
@@ -717,17 +739,7 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 		APIBaseURL:           strings.TrimSpace(get("api_base_url")),
 		OAuthBaseURL:         strings.TrimSpace(get("oauth_base_url")),
 		UploadBaseURL:        strings.TrimSpace(get("upload_base_url")),
-		OnTokenUpdate: func(accessTok, refreshTok string, exp time.Time) {
-			if accessTok != "" {
-				m.Set("access_token", accessTok)
-			}
-			if refreshTok != "" {
-				m.Set("refresh_token", refreshTok)
-			}
-			if !exp.IsZero() {
-				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
-			}
-		},
+		Session:              session,
 	}
 
 	backend, err := opener(ctx, opts)

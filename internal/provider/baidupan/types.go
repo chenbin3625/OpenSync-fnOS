@@ -31,7 +31,7 @@ const (
 	DefaultUploadConcurrency = 3
 	MaxUploadConcurrency     = 32
 	DefaultCacheTTL          = 30 * time.Second
-	TokenRefreshLeeway       = 5 * time.Minute
+	TokenRefreshLeeway       = provider.BaiduPanTokenRefreshLeeway
 
 	DefaultSliceSize int64 = 4 << 20   // 4 MiB (normal user)
 	VIPSliceSize     int64 = 16 << 20  // 16 MiB (normal VIP)
