@@ -436,6 +436,10 @@ func (c *Client) putPartData(
 	throttleBytes func(context.Context, int) error,
 	reportProg func(int64),
 ) error {
+	if err := c.pacer.Wait(ctx); err != nil {
+		return err
+	}
+
 	var (
 		body    io.Reader = http.NoBody
 		tracked *throttledPartReader
@@ -484,6 +488,7 @@ func (c *Client) putPartData(
 		}
 		return mapError(apiErr)
 	}
+	c.pacer.OnSuccess()
 	return nil
 }
 

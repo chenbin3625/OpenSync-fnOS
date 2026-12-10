@@ -414,16 +414,20 @@ func (c *Client) statPath(ctx context.Context, clean string, freshLeaf bool) (pr
 	curID := c.rootFolderID
 	curRel := ""
 
-	// Walk intermediate directories, reusing cached path IDs where possible.
+	// Walk intermediate directories. Fresh metadata must resolve every ancestor
+	// from the server: a cached parent ID can point at a directory that was
+	// renamed or replaced, making conditional operations target the old object.
 	for i := 0; i < len(segments)-1; i++ {
 		seg := segments[i]
 		nextRel := joinRelPath(curRel, seg)
-		if cachedID, ok := c.cache.getPathID(nextRel); ok && cachedID != "" {
-			curID = cachedID
-			curRel = nextRel
-			continue
+		if !freshLeaf {
+			if cachedID, ok := c.cache.getPathID(nextRel); ok && cachedID != "" {
+				curID = cachedID
+				curRel = nextRel
+				continue
+			}
 		}
-		child, err := c.findChild(ctx, curID, curRel, seg, false)
+		child, err := c.findChild(ctx, curID, curRel, seg, freshLeaf)
 		if err != nil {
 			return provider.RemoteEntry{}, err
 		}

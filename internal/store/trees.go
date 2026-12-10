@@ -611,7 +611,7 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 	for key, value := range changes {
 		switch key {
 		case "cookie", "cookies", "token", "access_token", "refresh_token", "token_expires_at",
-			"trust_token", "session_id", "master_key":
+			"trust_token", "session_id", "master_key", "session_key", "session_secret", "user_finger":
 			current[key] = value
 		case "drive_id", "drive_type":
 			if current[key] == "" {

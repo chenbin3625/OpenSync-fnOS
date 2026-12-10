@@ -19,6 +19,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud189"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
@@ -509,6 +510,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil {
 			switch provider.DriverType(existing.Driver) {
+			case provider.DriverCloud189:
+				if err := cloud189.ValidateConfig(existing.Config); err != nil {
+					return err
+				}
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
 				if err := provider.ValidateInternationalRcloneConfig(provider.DriverType(existing.Driver), existing.Config); err != nil {
 					return err

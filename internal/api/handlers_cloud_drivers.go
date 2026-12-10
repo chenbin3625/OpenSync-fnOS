@@ -194,10 +194,10 @@ func (s *Server) testCloud189Remote(
 	}
 	defer httpClient.CloseIdleConnections()
 
-	var onCredUpdate func(map[string]string)
+	var onCredUpdate func(map[string]string) error
 	if updateCredentials != nil {
-		onCredUpdate = func(changes map[string]string) {
-			_ = updateCredentials(changes)
+		onCredUpdate = func(changes map[string]string) error {
+			return updateCredentials(changes)
 		}
 	}
 	opts := provider.Cloud189Options{
