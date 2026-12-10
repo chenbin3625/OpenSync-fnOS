@@ -84,6 +84,7 @@ func NewRcloneBackend(
 		insecureSkipVerify: insecureSkipVerify,
 		rateLimitQPS:       rateLimitQPS,
 		pacer:              pacer,
+		httpPaced:          driver == DriverS3,
 		caps:               caps,
 		delta:              delta,
 		onClose:            onClose,

@@ -478,8 +478,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			return nil, err
 		}
 	}
-	var openers rcloneOpeners
-	openers.nutstore = nutstore
+	openers := rcloneOpeners{pacer: pacer, nutstore: nutstore}
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
@@ -1238,9 +1237,11 @@ func (f *Factory) openDirectS3(
 
 	var chunkSize int64
 	if rawChunk := strings.TrimSpace(spec.Config["chunk_size"]); rawChunk != "" {
-		if parsed, parseErr := parseS3ByteSize(rawChunk); parseErr == nil && parsed > 0 {
-			chunkSize = parsed
+		parsed, parseErr := parseConfiguredS3ChunkSize(rawChunk)
+		if parseErr != nil {
+			return nil, parseErr
 		}
+		chunkSize = parsed
 	}
 
 	var uploadConc int

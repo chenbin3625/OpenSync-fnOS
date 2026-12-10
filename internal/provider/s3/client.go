@@ -98,9 +98,15 @@ func NewClient(opts Options) (*Client, error) {
 	if minPartSize <= 0 {
 		minPartSize = DefaultMinPartSize
 	}
+	if minPartSize > MaxPartSize {
+		return nil, fmt.Errorf("s3: min_part_size must be <= %d bytes", MaxPartSize)
+	}
 	chunkSize := opts.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = DefaultChunkSize
+	}
+	if chunkSize > MaxPartSize {
+		return nil, fmt.Errorf("s3: chunk_size must be <= %d bytes", MaxPartSize)
 	}
 	if chunkSize < minPartSize {
 		chunkSize = minPartSize
@@ -288,12 +294,7 @@ func (c *Client) doRequest(
 	}
 	if c.pacer != nil {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-			var retryAfter time.Duration
-			if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
-				if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 {
-					retryAfter = time.Duration(secs) * time.Second
-				}
-			}
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), c.now())
 			c.pacer.OnRateLimit(retryAfter)
 		} else if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			c.pacer.OnSuccess()

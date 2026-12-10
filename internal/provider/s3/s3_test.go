@@ -49,6 +49,12 @@ type mockMultipartSession struct {
 	sse          string
 }
 
+type mockRawResponse struct {
+	status  int
+	body    string
+	headers map[string]string
+}
+
 type mockS3Server struct {
 	mu sync.Mutex
 
@@ -75,6 +81,8 @@ type mockS3Server struct {
 	partUploadCounts    map[int]int
 	abortedUploads      []string
 	failUploadPartHook  func(partNum int, attempt int) (status int, code string, msg string)
+	failUploadRetryAfter string
+	completeResponse     *mockRawResponse
 	forceErrorStatus    int
 	forceErrorCode      string
 	forceErrorMessage   string
@@ -567,6 +575,9 @@ func (m *mockS3Server) handleUploadPart(w http.ResponseWriter, r *http.Request, 
 	attempt := m.partUploadCounts[pn]
 	if m.failUploadPartHook != nil {
 		if status, code, msg := m.failUploadPartHook(pn, attempt); status != 0 {
+			if m.failUploadRetryAfter != "" {
+				w.Header().Set("Retry-After", m.failUploadRetryAfter)
+			}
 			writeS3Error(w, status, code, msg)
 			return
 		}
@@ -633,6 +644,18 @@ func (m *mockS3Server) handleCompleteMultipart(w http.ResponseWriter, key, uploa
 	sess, ok := m.uploads[uploadID]
 	if !ok || sess.key != key {
 		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "upload "+uploadID+" not found")
+		return
+	}
+	if m.completeResponse != nil {
+		for k, v := range m.completeResponse.headers {
+			w.Header().Set(k, v)
+		}
+		status := m.completeResponse.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, m.completeResponse.body)
 		return
 	}
 	var req completeMultipartUploadRequest

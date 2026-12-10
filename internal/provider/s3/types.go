@@ -28,6 +28,10 @@ const (
 	// DefaultMinPartSize is the S3 specification minimum multipart part size (5 MiB).
 	DefaultMinPartSize int64 = 5 << 20
 
+	// MaxPartSize is the S3 specification maximum size of a non-final multipart
+	// upload part (5 GiB).
+	MaxPartSize int64 = 5 << 30
+
 	// MaxMultipartParts is the S3 specification maximum number of parts per object.
 	MaxMultipartParts = 10000
 
@@ -147,10 +151,11 @@ type completeMultipartUploadRequest struct {
 }
 
 type completeMultipartUploadResult struct {
-	Location string `xml:"Location"`
-	Bucket   string `xml:"Bucket"`
-	Key      string `xml:"Key"`
-	ETag     string `xml:"ETag"`
+	XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
+	Location string   `xml:"Location"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	ETag     string   `xml:"ETag"`
 }
 
 type s3ResumeRecord struct {
