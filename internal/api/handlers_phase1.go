@@ -416,6 +416,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		var oldPan123 pan123.Options
+		if existing.Driver == string(provider.DriverPan123) && req.Config != nil {
+			oldPan123 = pan123RemoteOptions(existing.Config)
+		}
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -477,7 +481,35 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("token_expires_at")
 			}
 		}
-		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
+		if existing.Driver == string(provider.DriverPan123) && req.Config != nil {
+			next := pan123RemoteOptions(existing.Config)
+			protocolChanged := oldPan123.Protocol != next.Protocol
+			if protocolChanged {
+				credentialKeys := []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "username", "web_password", "password"}
+				for _, key := range credentialKeys {
+					if value := strings.TrimSpace(req.Config[key]); value == "" || value == "********" {
+						clearCredential(key)
+					}
+				}
+			}
+			token := strings.TrimSpace(req.Config["access_token"])
+			newTokenSupplied := token != "" && token != "********"
+			loginChanged := next.ClientID != oldPan123.ClientID || next.ClientSecret != oldPan123.ClientSecret
+			if next.Protocol == pan123.ProtocolWeb {
+				loginChanged = next.Username != oldPan123.Username || next.Password != oldPan123.Password
+			}
+			if !newTokenSupplied && loginChanged {
+				clearCredential("access_token")
+			}
+			expiry := strings.TrimSpace(req.Config["token_expires_at"])
+			if next.Protocol == pan123.ProtocolWeb || (!newTokenSupplied && (protocolChanged || loginChanged)) ||
+				(newTokenSupplied && (protocolChanged || token != oldAccessToken) && (expiry == "" || expiry == "********")) {
+				clearCredential("token_expires_at")
+			}
+			if err := pan123RemoteOptions(existing.Config).Validate(); err != nil {
+				return err
+			}
+		} else if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
 			}
@@ -767,52 +799,28 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 			}
 		}
 	case string(provider.DriverPan123):
-		insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-		httpClient, herr := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
+		opts := pan123RemoteOptions(rem.Config)
+		opts.ProxyURL = proxyURL
+		if rem.RateLimitQPS > 0 {
+			opts.TPSLimit = rem.RateLimitQPS
+		}
+		opts.Pacer = provider.NewAdaptivePacer(opts.TPSLimit, 0)
+		httpClient, herr := provider.NewHTTPClient(proxyURL, opts.InsecureSkipVerify, 20*time.Second)
 		if herr != nil {
 			testErr = herr
 		} else {
 			defer httpClient.CloseIdleConnections()
-			username := firstNonEmptyTrimmed(rem.Config["web_user"], rem.Config["web_username"], rem.Config["username"])
-			password := rem.Config["web_password"]
-			if password == "" {
-				password = rem.Config["password"]
-			}
-			var onTokenUpdate func(string, time.Time)
+			opts.HTTPClient = httpClient
+			var refreshed map[string]string
 			if updateCredentials != nil {
-				onTokenUpdate = func(accessToken string, expiresAt time.Time) {
-					updated := map[string]string{"access_token": accessToken}
+				opts.OnTokenUpdate = func(accessToken string, expiresAt time.Time) {
+					refreshed = map[string]string{"access_token": accessToken, "token_expires_at": ""}
 					if !expiresAt.IsZero() {
-						updated["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+						refreshed["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 					}
-					_ = updateCredentials(updated)
 				}
 			}
-			pc, cerr := pan123.NewClient(pan123.Options{
-				Protocol:           pan123.NormalizeProtocol(rem.Config["protocol"]),
-				ClientID:           strings.TrimSpace(rem.Config["client_id"]),
-				ClientSecret:       strings.TrimSpace(rem.Config["client_secret"]),
-				AccessToken:        strings.TrimSpace(rem.Config["access_token"]),
-				TokenExpiresAt:     parseAPIRFC3339(rem.Config["token_expires_at"]),
-				UseDirectLink:      parseAPIBool(rem.Config["use_direct_link"]),
-				DirectLinkKey:      strings.TrimSpace(rem.Config["direct_link_key"]),
-				DirectLinkTTL:      parseAPIPosInt(rem.Config["direct_link_ttl"]),
-				Username:           username,
-				Password:           password,
-				Platform:           strings.TrimSpace(rem.Config["platform"]),
-				RootFolderID:       strings.TrimSpace(rem.Config["root_folder_id"]),
-				UserAgent:          strings.TrimSpace(rem.Config["user_agent"]),
-				HTTPClient:         httpClient,
-				ProxyURL:           proxyURL,
-				InsecureSkipVerify: insecure,
-				TPSLimit:           rem.RateLimitQPS,
-				UploadConcurrency:  parseAPIPosInt(rem.Config["upload_concurrency"]),
-				OpenAPIBaseURL:     strings.TrimSpace(rem.Config["open_api_base_url"]),
-				WebLoginURL:        strings.TrimSpace(rem.Config["web_login_url"]),
-				WebAPIURL:          strings.TrimSpace(rem.Config["web_api_url"]),
-				WebOrigin:          strings.TrimSpace(rem.Config["web_origin"]),
-				OnTokenUpdate:      onTokenUpdate,
-			})
+			pc, cerr := pan123.NewClient(opts)
 			if cerr != nil {
 				testErr = cerr
 			} else {
@@ -821,11 +829,15 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				if verr != nil {
 					testErr = verr
 				} else {
+					if refreshed != nil {
+						_ = updateCredentials(refreshed)
+					}
 					accountInfo = map[string]any{
 						"uid":         info.UID,
 						"nickname":    info.Nickname,
 						"used_bytes":  quota.Used,
 						"total_bytes": quota.Total,
+						"free_bytes":  quota.Free,
 					}
 				}
 			}
@@ -925,6 +937,9 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if testErr != nil {
+		if rem.Driver == string(provider.DriverPan123) {
+			setPan123RetryAfter(w, testErr)
+		}
 		writeData(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latency,
@@ -1892,6 +1907,47 @@ func (s *Server) handleQuarkQRCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func pan123RemoteOptions(config map[string]string) pan123.Options {
+	password := config["web_password"]
+	if password == "" {
+		password = config["password"]
+	}
+	qps, _ := strconv.ParseFloat(strings.TrimSpace(config["rate_limit_qps"]), 64)
+	if !(qps > 0) {
+		qps = provider.DefaultCapabilities(provider.DriverPan123).DefaultQPS
+	}
+	return pan123.Options{
+		Protocol:           pan123.NormalizeProtocol(config["protocol"]),
+		ClientID:           strings.TrimSpace(config["client_id"]),
+		ClientSecret:       strings.TrimSpace(config["client_secret"]),
+		AccessToken:        strings.TrimSpace(config["access_token"]),
+		TokenExpiresAt:     parseAPIRFC3339(config["token_expires_at"]),
+		UseDirectLink:      parseAPIBool(config["use_direct_link"]),
+		DirectLinkKey:      strings.TrimSpace(config["direct_link_key"]),
+		DirectLinkTTL:      parseAPIPosInt(config["direct_link_ttl"]),
+		Username:           firstNonEmptyTrimmed(config["web_user"], config["web_username"], config["username"]),
+		Password:           password,
+		Platform:           strings.TrimSpace(config["platform"]),
+		RootFolderID:       strings.TrimSpace(config["root_folder_id"]),
+		UserAgent:          strings.TrimSpace(config["user_agent"]),
+		InsecureSkipVerify: parseAPIBool(config["insecure_skip_verify"]),
+		TPSLimit:           qps,
+		UploadConcurrency:  parseAPIPosInt(config["upload_concurrency"]),
+		OpenAPIBaseURL:     strings.TrimSpace(config["open_api_base_url"]),
+		WebLoginURL:        strings.TrimSpace(config["web_login_url"]),
+		WebAPIURL:          strings.TrimSpace(config["web_api_url"]),
+		WebOrigin:          strings.TrimSpace(config["web_origin"]),
+	}
+}
+
+func setPan123RetryAfter(w http.ResponseWriter, err error) {
+	var limit *provider.RateLimitError
+	if errors.As(err, &limit) && limit.RetryAfter > 0 {
+		seconds := (limit.RetryAfter-1)/time.Second + 1
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+	}
+}
+
 func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Protocol       string `json:"protocol"`
@@ -1919,7 +1975,11 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parsedExp := parseAPIRFC3339(req.TokenExpiresAt)
+	protocol := pan123.NormalizeProtocol(req.Protocol)
+	parsedExp := time.Time{}
+	if protocol == pan123.ProtocolOpenAPI {
+		parsedExp = parseAPIRFC3339(req.TokenExpiresAt)
+	}
 	var (
 		tokMu        sync.Mutex
 		latestToken  = strings.TrimSpace(req.AccessToken)
@@ -1927,7 +1987,7 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	)
 
 	opts := pan123.Options{
-		Protocol:       pan123.NormalizeProtocol(req.Protocol),
+		Protocol:       protocol,
 		ClientID:       strings.TrimSpace(req.ClientID),
 		ClientSecret:   strings.TrimSpace(req.ClientSecret),
 		AccessToken:    strings.TrimSpace(req.AccessToken),
@@ -1940,7 +2000,7 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 		RootFolderID:   strings.TrimSpace(req.RootFolderID),
 		HTTPClient:     httpClient,
 		ProxyURL:       proxyURL,
-		TPSLimit:       3.0,
+		TPSLimit:       provider.DefaultCapabilities(provider.DriverPan123).DefaultQPS,
 		OnTokenUpdate: func(accessToken string, expiresAt time.Time) {
 			tokMu.Lock()
 			latestToken = accessToken
@@ -1951,6 +2011,9 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	if s.pan123VerifyOptionsHook != nil {
 		s.pan123VerifyOptionsHook(&opts)
 	}
+	if opts.Pacer == nil {
+		opts.Pacer = provider.NewAdaptivePacer(opts.TPSLimit, 0)
+	}
 
 	pc, err := pan123.NewClient(opts)
 	if err != nil {
@@ -1959,11 +2022,17 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	}
 	defer pc.Close()
 
-	info, quota, err := pc.VerifyAccount(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	info, quota, err := pc.VerifyAccount(ctx)
 	if err != nil {
 		code := http.StatusBadGateway
 		errCode := "PAN123_VERIFY_FAILED"
-		if errors.Is(err, provider.ErrAuthExpired) {
+		if errors.Is(err, provider.ErrRateLimited) {
+			code = http.StatusTooManyRequests
+			errCode = "PAN123_RATE_LIMITED"
+			setPan123RetryAfter(w, err)
+		} else if errors.Is(err, provider.ErrAuthExpired) {
 			code = http.StatusUnauthorized
 			errCode = "PAN123_AUTH_EXPIRED"
 		}

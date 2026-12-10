@@ -735,7 +735,16 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		req.Config = map[string]string{}
 	}
 	switch req.Driver {
-	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case "webdav", "quark", "uc", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverPan123):
+		opts := pan123RemoteOptions(req.Config)
+		if err := opts.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PAN123_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = opts.TPSLimit
+		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
 		driver := provider.DriverType(req.Driver)
 		if err := provider.ValidateInternationalRcloneConfig(driver, req.Config); err != nil {
@@ -823,9 +832,6 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if (req.Driver == "quark" || req.Driver == "uc") && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 2.0
-	}
-	if req.Driver == "pan123" && req.RateLimitQPS <= 0 {
-		req.RateLimitQPS = 3.0
 	}
 	if (req.Driver == "cloud189" || req.Driver == "cloud139" || req.Driver == "aliyundrive" || req.Driver == "baidupan") && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 3.0

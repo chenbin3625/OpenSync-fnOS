@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -35,6 +36,7 @@ const (
 	webPresignedParts    = "/file/s3_repare_upload_parts_batch"
 	webListUploadParts   = "/file/s3_list_upload_parts"
 	webUploadCompleteV2  = "/file/upload_complete/v2"
+	webPresignedPut      = "presigned PUT"
 
 	webListPageSize          = 100
 	webListConsistencyTrials = 3
@@ -48,6 +50,7 @@ var (
 	webDigitTable = [...]byte{'a', 'd', 'e', 'f', 'g', 'h', 'l', 'm', 'y', 'i', 'j', 'n', 'o', 'p', 'k', 'q', 'r', 's', 't', 'u', 'b', 'c', 'v', 'w', 's', 'z'}
 
 	webDefaultQPS = map[string]float64{
+		webSignInPath:        2.0,
 		webFileListPath:      2.5,
 		webDownloadInfoPath:  3.0,
 		webUploadRequestPath: 2.0,
@@ -107,8 +110,8 @@ func newWebBackend(opts Options, ua string, conc int, httpClient, streamClient *
 	token := strings.TrimSpace(opts.AccessToken)
 	user := strings.TrimSpace(opts.Username)
 	pass := opts.Password
-	if token == "" && (user == "" || pass == "") {
-		return nil, errors.New("123云盘个人盘 Web 模式需要填写账号密码，或直接提供 Web Access Token")
+	if err := opts.validateCredentials(ProtocolWeb); err != nil {
+		return nil, err
 	}
 	loginRoot := strings.TrimRight(strings.TrimSpace(opts.WebLoginURL), "/")
 	if loginRoot == "" {
@@ -144,7 +147,7 @@ func newWebBackend(opts Options, ua string, conc int, httpClient, streamClient *
 		httpClient:    httpClient,
 		streamClient:  streamClient,
 		noRedirClient: &noRedir,
-		limiter:       newEndpointLimiter(opts.TPSLimit, webDefaultQPS, 3.0),
+		limiter:       newEndpointLimiter(opts.TPSLimit, webDefaultQPS, 3.0, opts.Pacer),
 		pacer:         opts.Pacer,
 		onTokenUpdate: opts.OnTokenUpdate,
 		nowFn:         time.Now,
@@ -206,6 +209,10 @@ func (e *webAPIError) Error() string {
 	return fmt.Sprintf("123云盘 Web 接口错误 (HTTP %d, code=%d): %s", e.HTTPStatus, e.Code, msg)
 }
 
+func (e *webAPIError) isRateLimited() bool {
+	return e.HTTPStatus == http.StatusTooManyRequests || e.Code == 429
+}
+
 func isAuthChallengeMessage(msg string) bool {
 	low := strings.ToLower(msg)
 	for _, m := range authChallengeMarkers {
@@ -249,6 +256,9 @@ func (b *webBackend) ensureToken(ctx context.Context, forceRefresh bool, badToke
 	if curTok != "" && curTok != badToken && (!forceRefresh || badToken != "") {
 		return curTok, nil
 	}
+	if err := b.limiter.Wait(ctx, webSignInPath); err != nil {
+		return "", err
+	}
 
 	body := map[string]any{"password": b.password}
 	if strings.Contains(b.username, "@") {
@@ -287,18 +297,32 @@ func (b *webBackend) ensureToken(ctx context.Context, forceRefresh bool, badToke
 	}
 	defer resp.Body.Close()
 
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", handleRateLimit(ctx, b.pacer, 0, false, retryAfter, "123云盘 Web 登录触发限流")
+	}
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return "", err
 	}
 	var env webEnvelope
 	if err := json.Unmarshal(rawResp, &env); err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			return "", ErrUnauthorized
+		}
 		return "", fmt.Errorf("解析 123云盘登录响应失败 (HTTP %d): %w", resp.StatusCode, err)
 	}
 	if env.Code == nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			return "", ErrUnauthorized
+		}
 		return "", fmt.Errorf("123云盘登录响应缺少 code 字段")
 	}
-	if *env.Code != 200 {
+	apiErr := &webAPIError{HTTPStatus: resp.StatusCode, Code: *env.Code, Message: env.Message, RequestID: env.RequestID, RetryAfter: retryAfter}
+	if apiErr.isRateLimited() {
+		return "", handleRateLimit(ctx, b.pacer, 0, false, retryAfter, apiErr.Error())
+	}
+	if *env.Code != 200 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if isAuthChallengeMessage(env.Message) {
 			chErr := fmt.Errorf("%w（服务端提示：%s）", ErrAuthChallenge, scrubSecrets(strings.TrimSpace(env.Message)))
 			b.tokenMu.Lock()
@@ -309,7 +333,7 @@ func (b *webBackend) ensureToken(ctx context.Context, forceRefresh bool, badToke
 		if *env.Code == 401 || resp.StatusCode == http.StatusUnauthorized {
 			return "", fmt.Errorf("%w: %s", ErrUnauthorized, scrubSecrets(env.Message))
 		}
-		return "", &webAPIError{HTTPStatus: resp.StatusCode, Code: *env.Code, Message: env.Message, RequestID: env.RequestID}
+		return "", apiErr
 	}
 	var loginData struct {
 		Token string `json:"token"`
@@ -325,6 +349,7 @@ func (b *webBackend) ensureToken(ctx context.Context, forceRefresh bool, badToke
 	if b.onTokenUpdate != nil {
 		b.onTokenUpdate(strings.TrimSpace(loginData.Token), time.Time{})
 	}
+	b.pacer.OnSuccess()
 	return strings.TrimSpace(loginData.Token), nil
 }
 
@@ -341,6 +366,12 @@ func (b *webBackend) doJSON(ctx context.Context, method, endpoint string, query 
 		}
 		var apiErr *webAPIError
 		if errors.As(err, &apiErr) {
+			if apiErr.isRateLimited() {
+				if err := handleRateLimit(ctx, b.pacer, attempt, attempt < webMaxRetries, apiErr.RetryAfter, apiErr.Error()); err != nil {
+					return err
+				}
+				continue
+			}
 			if isAuthChallengeMessage(apiErr.Message) {
 				chErr := fmt.Errorf("%w（服务端提示：%s）", ErrAuthChallenge, scrubSecrets(strings.TrimSpace(apiErr.Message)))
 				b.tokenMu.Lock()
@@ -356,30 +387,7 @@ func (b *webBackend) doJSON(ctx context.Context, method, endpoint string, query 
 					}
 					continue
 				}
-				return fmt.Errorf("%w: %v", ErrUnauthorized, apiErr)
-			}
-			if apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.Code == 429 {
-				ra := parseRetryAfter(retryAfter)
-				if apiErr.RetryAfter <= 0 {
-					apiErr.RetryAfter = ra
-				}
-				backoff := retryBackoffDuration(attempt, apiErr.RetryAfter)
-				if b.pacer != nil {
-					pacerDelay := b.pacer.OnRateLimit(apiErr.RetryAfter)
-					if pacerDelay > backoff {
-						backoff = pacerDelay
-					}
-				}
-				if attempt < webMaxRetries {
-					if sErr := sleepContext(ctx, backoff); sErr != nil {
-						return sErr
-					}
-					continue
-				}
-				if b.pacer != nil && apiErr.RetryAfter <= 0 {
-					apiErr.RetryAfter = b.pacer.CooldownRemaining()
-				}
-				return fmt.Errorf("%w: %w", ErrRateLimited, apiErr)
+				return fmt.Errorf("%w: %w", ErrUnauthorized, apiErr)
 			}
 			if retryable && isRetryableHTTPStatus(apiErr.HTTPStatus) && attempt < webMaxRetries {
 				if sErr := sleepContext(ctx, retryBackoff(attempt, retryAfter)); sErr != nil {
@@ -400,11 +408,6 @@ func (b *webBackend) doJSON(ctx context.Context, method, endpoint string, query 
 }
 
 func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, query url.Values, body any, out any, token string, allowEmptyData bool) (string, error) {
-	if b.pacer != nil {
-		if err := b.pacer.Wait(ctx); err != nil {
-			return "", err
-		}
-	}
 	if err := b.limiter.Wait(ctx, endpoint); err != nil {
 		return "", err
 	}
@@ -449,6 +452,9 @@ func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, qu
 	defer resp.Body.Close()
 
 	retryAfter := resp.Header.Get("Retry-After")
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁", RetryAfter: parseRetryAfter(retryAfter)}
+	}
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return retryAfter, err
@@ -535,13 +541,13 @@ func (b *webBackend) About(ctx context.Context) (Quota, AccountInfo, error) {
 		free = 0
 	}
 	return Quota{
-		Total: total,
-		Used:  data.SpaceUsed,
-		Free:  free,
-	}, AccountInfo{
-		UID:      data.UID,
-		Nickname: strings.TrimSpace(data.Nickname),
-	}, nil
+			Total: total,
+			Used:  data.SpaceUsed,
+			Free:  free,
+		}, AccountInfo{
+			UID:      data.UID,
+			Nickname: strings.TrimSpace(data.Nickname),
+		}, nil
 }
 
 // ListDir implements strict fail-closed pagination:
@@ -772,11 +778,17 @@ func (b *webBackend) resolveWebFinalDownloadURL(ctx context.Context, first *url.
 	req.Header.Set("Referer", b.origin+"/")
 	req.Header.Set("User-Agent", b.userAgent)
 
+	if err := b.limiter.Wait(ctx, downloadEndpoint); err != nil {
+		return nil, "", err
+	}
 	resp, err := b.noRedirClient.Do(req)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, "", handleRateLimit(ctx, b.pacer, 0, false, parseRetryAfter(resp.Header.Get("Retry-After")), "123云盘 Web 下载跳转触发限流")
+	}
 
 	referer := first.Scheme + "://" + first.Host + "/"
 	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusTemporaryRedirect {
@@ -792,6 +804,7 @@ func (b *webBackend) resolveWebFinalDownloadURL(ctx context.Context, first *url.
 		if final.Host == "" || (final.Scheme != "http" && final.Scheme != "https") {
 			return nil, "", errors.New("123云盘最终下载链接无效")
 		}
+		b.pacer.OnSuccess()
 		return final, referer, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -801,6 +814,7 @@ func (b *webBackend) resolveWebFinalDownloadURL(ctx context.Context, first *url.
 	if err != nil {
 		return nil, "", err
 	}
+	b.pacer.OnSuccess()
 	var payload struct {
 		Data struct {
 			RedirectURL string `json:"redirect_url"`
@@ -999,7 +1013,18 @@ func (b *webBackend) UploadFile(ctx context.Context, parentID int64, name string
 
 	// Query server-side uploaded parts on multipart uploads (official Web flow).
 	if parts > 1 {
-		if serverParts, err := b.listWebUploadedParts(ctx, upload); err == nil {
+		serverParts, err := b.listWebUploadedParts(ctx, upload)
+		if isExpiredUploadSession(err) {
+			removeResumeJSON(opt.ResumeStatePath)
+			return nil, err
+		}
+		if errors.Is(err, provider.ErrRateLimited) {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err == nil {
 			for _, p := range serverParts {
 				if p.PartNumber > 0 {
 					expectedLen := min(sliceSize, max(opt.Size-(p.PartNumber-1)*sliceSize, 0))
@@ -1264,7 +1289,6 @@ func (b *webBackend) putPresignedPart(
 ) error {
 	var lastErr error
 	for attempt := 0; attempt < webMaxRetries; attempt++ {
-		rawURL := batch.get(partNo)
 		var (
 			pr   *pacedReader
 			body io.Reader
@@ -1286,6 +1310,10 @@ func (b *webBackend) putPresignedPart(
 			}
 			body = pr
 		}
+		if err := b.limiter.Wait(ctx, webPresignedPut); err != nil {
+			return err
+		}
+		rawURL := batch.get(partNo)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, rawURL, body)
 		if err != nil {
 			return err
@@ -1297,15 +1325,34 @@ func (b *webBackend) putPresignedPart(
 
 		resp, err := b.streamClient.Do(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				_ = resp.Body.Close()
+				b.pacer.OnSuccess()
 				return nil
 			}
 			if pr != nil {
 				pr.rollback()
 			}
 			lastErr = fmt.Errorf("预签上传返回 HTTP %d", resp.StatusCode)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				_ = resp.Body.Close()
+				if err := handleRateLimit(ctx, b.pacer, attempt, attempt < webMaxRetries-1, parseRetryAfter(resp.Header.Get("Retry-After")), lastErr.Error()); err != nil {
+					return err
+				}
+				continue
+			}
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			var storageErr struct {
+				Code string `xml:"Code"`
+			}
+			if xml.Unmarshal(raw, &storageErr) == nil && storageErr.Code == "NoSuchUpload" {
+				return &webAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: storageErr.Code}
+			}
+			if attempt == webMaxRetries-1 {
+				return lastErr
+			}
 			if resp.StatusCode == http.StatusForbidden {
 				if rErr := batch.refresh(ctx, partNo, rawURL); rErr != nil {
 					return fmt.Errorf("刷新分片 %d 预签地址失败: %w", partNo, rErr)
@@ -1315,10 +1362,8 @@ func (b *webBackend) putPresignedPart(
 			if !isRetryableHTTPStatus(resp.StatusCode) {
 				return lastErr
 			}
-			if attempt < webMaxRetries-1 {
-				if sErr := sleepContext(ctx, retryBackoff(attempt, resp.Header.Get("Retry-After"))); sErr != nil {
-					return sErr
-				}
+			if sErr := sleepContext(ctx, retryBackoff(attempt, resp.Header.Get("Retry-After"))); sErr != nil {
+				return sErr
 			}
 			continue
 		}

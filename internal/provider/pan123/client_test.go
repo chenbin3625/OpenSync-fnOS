@@ -40,7 +40,7 @@ type readSeekerOnly struct {
 	br *bytes.Reader
 }
 
-func (r *readSeekerOnly) Read(p []byte) (int, error)             { return r.br.Read(p) }
+func (r *readSeekerOnly) Read(p []byte) (int, error)                { return r.br.Read(p) }
 func (r *readSeekerOnly) Seek(off int64, whence int) (int64, error) { return r.br.Seek(off, whence) }
 
 // readerOnly wraps io.Reader while intentionally implementing neither io.ReaderAt nor io.Seeker.
@@ -76,7 +76,7 @@ func TestOpenAPIMultipartRejectsHTTPFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var apiErr *openAPIError
-	err = b.postMultipart(context.Background(), server.URL, nil, "file", "chunk.bin", strings.NewReader("data"), nil)
+	err = b.postMultipart(context.Background(), server.URL, openAPIUploadSlicePath, "test", nil, "file", "chunk.bin", strings.NewReader("data"), nil)
 	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusBadGateway {
 		t.Fatalf("multipart upload error = %v, want HTTP 502", err)
 	}
@@ -1266,6 +1266,81 @@ func TestDeleteDoesNotUseCachedEntryAfterRemoteMove(t *testing.T) {
 	}
 }
 
+func TestOpenAPIFreshMutationsAfterParentReplacement(t *testing.T) {
+	mock := newMockOpenAPIServer()
+	t.Cleanup(mock.close)
+	client, err := NewClient(Options{OpenAPIBaseURL: mock.url(), AccessToken: "fixture", TPSLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	testMutationsAfterParentReplacement(t, client, &mock.mu, mock.nodes)
+}
+
+func testMutationsAfterParentReplacement(t *testing.T, client *Client, mu *sync.Mutex, nodes map[int64]*mockNode) {
+	t.Helper()
+	ctx := t.Context()
+	const oldSource, newSource, oldDest, newDest int64 = 20001, 20002, 20003, 20004
+	mu.Lock()
+	nodes[oldSource] = &mockNode{FID: oldSource, Name: "replacement-source", IsDir: true}
+	nodes[oldDest] = &mockNode{FID: oldDest, Name: "replacement-dest", IsDir: true}
+	nodes[20101] = &mockNode{FID: 20101, ParentFID: oldSource, Name: "delete.txt", Data: []byte("keep")}
+	nodes[20102] = &mockNode{FID: 20102, ParentFID: oldSource, Name: "move.txt", Data: []byte("keep")}
+	nodes[20103] = &mockNode{FID: 20103, ParentFID: oldDest, Name: "target.txt", Data: []byte("keep")}
+	nodes[20104] = &mockNode{FID: 20104, ParentFID: oldDest, Name: "put.txt", Data: []byte("keep")}
+	mu.Unlock()
+	client.cache.invalidateAll()
+	observed, err := client.Stat(ctx, "replacement-source/delete.txt")
+	if err != nil || observed.RemoteID != "20101" {
+		t.Fatalf("warm source: %+v, %v", observed, err)
+	}
+	if _, err := client.List(ctx, "replacement-dest"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	nodes[oldSource].Name = "old-source"
+	nodes[oldDest].Name = "old-dest"
+	nodes[newSource] = &mockNode{FID: newSource, Name: "replacement-source", IsDir: true}
+	nodes[newDest] = &mockNode{FID: newDest, Name: "replacement-dest", IsDir: true}
+	nodes[20201] = &mockNode{FID: 20201, ParentFID: newSource, Name: "delete.txt", Data: []byte("new")}
+	nodes[20202] = &mockNode{FID: 20202, ParentFID: newSource, Name: "move.txt", Data: []byte("new")}
+	nodes[20203] = &mockNode{FID: 20203, ParentFID: newDest, Name: "target.txt", Data: []byte("new")}
+	nodes[20204] = &mockNode{FID: 20204, ParentFID: newDest, Name: "put.txt", Data: []byte("new")}
+	mu.Unlock()
+
+	fresh := provider.WithFreshMetadata(ctx)
+	if st, err := client.Stat(fresh, "replacement-source/delete.txt"); err != nil || st.RemoteID != "20201" {
+		t.Fatalf("fresh source: %+v, %v", st, err)
+	}
+	if entries, err := client.List(fresh, "replacement-dest"); err != nil || len(entries) != 2 || entries[0].ParentID != "20004" || entries[1].ParentID != "20004" {
+		t.Fatalf("fresh destination: %+v, %v", entries, err)
+	}
+	if err := client.DeleteIfUnchanged(ctx, "replacement-source/delete.txt", observed); !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("guarded deletion: %v", err)
+	}
+	if err := client.Delete(ctx, "replacement-source/delete.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Move(ctx, "replacement-source/move.txt", "replacement-dest/target.txt"); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := client.Put(ctx, "replacement-dest/put.txt", strings.NewReader("updated"), 7, time.Now())
+	if err != nil || entry.ParentID != "20004" {
+		t.Fatalf("overwrite destination: %+v, %v", entry, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for id, name := range map[int64]string{20101: "delete.txt", 20102: "move.txt", 20103: "target.txt", 20104: "put.txt"} {
+		if node := nodes[id]; node == nil || node.Name != name || string(node.Data) != "keep" || (node.ParentFID != oldSource && node.ParentFID != oldDest) {
+			t.Errorf("old object %d was changed: %+v", id, node)
+		}
+	}
+	if moved := nodes[20202]; moved == nil || moved.ParentFID != newDest || moved.Name != "target.txt" || nodes[20201] != nil || nodes[20203] != nil || nodes[20204] != nil {
+		t.Fatalf("mutation did not apply to the replacement folders: %+v", moved)
+	}
+}
+
 func TestOverwriteMoveHandlesPublishFailure(t *testing.T) {
 	for _, applied := range []bool{false, true} {
 		t.Run(fmt.Sprint(applied), func(t *testing.T) {
@@ -1307,7 +1382,7 @@ func newMockOpenAPIServer() *mockOpenAPIServer {
 	return m
 }
 
-func (m *mockOpenAPIServer) close() { m.srv.Close() }
+func (m *mockOpenAPIServer) close()      { m.srv.Close() }
 func (m *mockOpenAPIServer) url() string { return m.srv.URL }
 
 func (m *mockOpenAPIServer) upsertFileLocked(parentID int64, name string, data []byte) *mockNode {
@@ -1869,6 +1944,7 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 				ParentFileID int64  `json:"parentFileId"`
 				Size         int64  `json:"size"`
 				Type         int    `json:"type"`
+				Duplicate    int    `json:"duplicate"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			nextFID++
@@ -1876,6 +1952,13 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 				nodes[nextFID] = &mockNode{FID: nextFID, ParentFID: req.ParentFileID, Name: req.FileName, IsDir: true}
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"FileId": nextFID}})
 				return
+			}
+			if req.Duplicate == 2 {
+				for id, n := range nodes {
+					if n.ParentFID == req.ParentFileID && n.Name == req.FileName && !n.IsDir {
+						delete(nodes, id)
+					}
+				}
 			}
 			if req.Size == 0 && req.FileName == "empty-web-direct.txt" {
 				nodes[nextFID] = &mockNode{FID: nextFID, ParentFID: req.ParentFileID, Name: req.FileName}
@@ -1909,8 +1992,10 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 			})
 		case "/b/api/file/mod_pid":
 			var req struct {
-				FileIDList   []struct{ FileID int64 `json:"FileId"` } `json:"fileIdList"`
-				ParentFileID int64                                      `json:"parentFileId"`
+				FileIDList []struct {
+					FileID int64 `json:"FileId"`
+				} `json:"fileIdList"`
+				ParentFileID int64 `json:"parentFileId"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			for _, f := range req.FileIDList {
@@ -1931,7 +2016,9 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		case "/b/api/file/trash":
 			var req struct {
-				FileTrashInfoList []struct{ FileID int64 `json:"FileId"` } `json:"fileTrashInfoList"`
+				FileTrashInfoList []struct {
+					FileID int64 `json:"FileId"`
+				} `json:"fileTrashInfoList"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			for _, f := range req.FileTrashInfoList {
@@ -2004,6 +2091,9 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 	if err := b.Delete(ctx, "dir1/renamed.bin"); !errors.Is(err, provider.ErrNotFound) {
 		t.Fatalf("web Delete missing must return ErrNotFound, got %v", err)
 	}
+	t.Run("parent replacement", func(t *testing.T) {
+		testMutationsAfterParentReplacement(t, wc, &mu, nodes)
+	})
 }
 
 func TestErrorMappingProxyDirectAndOpenerRegistration(t *testing.T) {

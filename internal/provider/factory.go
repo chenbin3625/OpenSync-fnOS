@@ -485,6 +485,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.quark = f.quarkOpener
 	case DriverPan123:
 		openers.pan123 = f.pan123Opener
+		openers.pan123Pacer = pacer
 	case DriverCloud189:
 		openers.cloud189 = f.cloud189Opener
 	case DriverCloud139:
@@ -602,6 +603,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	opened = true
+	backendQPS := spec.RateLimitQPS
+	if spec.Driver == DriverPan123 {
+		backendQPS = effectiveQPS
+	}
 	rb := NewRcloneBackend(
 		spec.Driver,
 		rfs,
@@ -609,10 +614,13 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		compressionEnabled,
 		effectiveProxy,
 		insecureSkipVerify,
-		spec.RateLimitQPS,
+		backendQPS,
 		deltaClient,
 		cleanup,
 	)
+	if spec.Driver == DriverPan123 {
+		rb.httpPaced = true
+	}
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()
@@ -717,7 +725,7 @@ func (f *Factory) openDirectPan123(
 		return nil, errors.New("pan123 backend opener is not registered: call provider.RegisterPan123Opener first")
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("configure pan123 http client: %w", err)
 	}
@@ -745,15 +753,6 @@ func (f *Factory) openDirectPan123(
 		}
 	}
 
-	qps := spec.RateLimitQPS
-	if qps <= 0 {
-		if raw := strings.TrimSpace(spec.Config["rate_limit_qps"]); raw != "" {
-			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
-				qps = parsed
-			}
-		}
-	}
-
 	username := strings.TrimSpace(spec.Config["web_user"])
 	if username == "" {
 		username = strings.TrimSpace(spec.Config["web_username"])
@@ -770,7 +769,7 @@ func (f *Factory) openDirectPan123(
 	if f.onConfigPersist != nil {
 		update := NewCredentialUpdater(spec, f.onConfigPersist)
 		onTokenUpdate = func(accessToken string, expiresAt time.Time) {
-			values := map[string]string{"access_token": accessToken}
+			values := map[string]string{"access_token": accessToken, "token_expires_at": ""}
 			if !expiresAt.IsZero() {
 				values["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 			}
@@ -795,7 +794,7 @@ func (f *Factory) openDirectPan123(
 		HTTPClient:         httpClient,
 		ProxyURL:           effectiveProxy,
 		InsecureSkipVerify: insecureSkipVerify,
-		RateLimitQPS:       qps,
+		RateLimitQPS:       resolveEffectiveQPS(spec),
 		Pacer:              pacer,
 		UploadConcurrency:  uploadConc,
 		OnTokenUpdate:      onTokenUpdate,

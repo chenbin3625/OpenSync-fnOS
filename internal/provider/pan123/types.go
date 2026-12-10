@@ -89,6 +89,32 @@ type Options struct {
 	WebOrigin      string
 }
 
+// Validate checks the selected protocol, root and credential shape without contacting 123Pan.
+func (opts Options) Validate() error {
+	if _, err := ParseRootFolderID(opts.RootFolderID); err != nil {
+		return err
+	}
+	return opts.validateCredentials(NormalizeProtocol(opts.Protocol))
+}
+
+func (opts Options) validateCredentials(protocol string) error {
+	token := strings.TrimSpace(opts.AccessToken)
+	hasToken := token != "" && token != "********"
+	switch protocol {
+	case ProtocolOpenAPI:
+		if secret := strings.TrimSpace(opts.ClientSecret); !hasToken && (strings.TrimSpace(opts.ClientID) == "" || secret == "" || secret == "********") {
+			return errors.New("123云盘开放平台模式需要填写 Client ID + Client Secret，或直接提供 Access Token")
+		}
+	case ProtocolWeb:
+		if !hasToken && (strings.TrimSpace(opts.Username) == "" || opts.Password == "" || opts.Password == "********") {
+			return errors.New("123云盘个人盘 Web 模式需要填写账号密码，或直接提供 Web Access Token")
+		}
+	default:
+		return fmt.Errorf("不支持的 123云盘协议类型 %q（仅支持 open_api 或 web）", opts.Protocol)
+	}
+	return nil
+}
+
 // NormalizeProtocol canonicalizes protocol names to ProtocolOpenAPI or ProtocolWeb.
 func NormalizeProtocol(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
