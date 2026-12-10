@@ -530,6 +530,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				oldCloud139Account = info.Account
 			}
 		}
+		oldMegaUser, oldMegaPass, oldMegaTwoFA := existing.Config["user"], existing.Config["pass"], existing.Config["2fa"]
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -751,6 +752,22 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				return errors.New("更新华为云空间 Client ID 时，请同时填写该应用的 Client Secret")
 			}
 			if err := provider.ValidateHuaweiDriveConfigUpdate(oldHuaweiConfig, existing.Config); err != nil {
+				return err
+			}
+		}
+		if existing.Driver == string(provider.DriverMega) {
+			userChanged := !strings.EqualFold(strings.TrimSpace(existing.Config["user"]), strings.TrimSpace(oldMegaUser))
+			if userChanged || existing.Config["pass"] != oldMegaPass || existing.Config["2fa"] != oldMegaTwoFA {
+				sessionID := strings.TrimSpace(req.Config["session_id"])
+				masterKey := strings.TrimSpace(req.Config["master_key"])
+				if (sessionID == "" || sessionID == "********") && (masterKey == "" || masterKey == "********") {
+					clearCredential("session_id")
+					clearCredential("master_key")
+				}
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
+			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
 				return err
 			}
 		}

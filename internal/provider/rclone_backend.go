@@ -964,6 +964,9 @@ func ClassifyError(err error) error {
 		strings.Contains(msg, "token expired") ||
 		strings.Contains(msg, "session expired") ||
 		strings.Contains(msg, "trust token") ||
+		strings.Contains(msg, "invalid or expired user session") ||
+		strings.Contains(msg, "please relogin") ||
+		strings.Contains(msg, "multi-factor authentication required") ||
 		strings.Contains(msg, "unauthorized") {
 		return fmt.Errorf("%w: %v", ErrAuthExpired, err)
 	}
@@ -973,6 +976,8 @@ func ClassifyError(err error) error {
 		strings.Contains(msg, "too_many_requests") ||
 		strings.Contains(msg, "too_many_write_operations") ||
 		strings.Contains(msg, "rate_limit") ||
+		strings.Contains(msg, "rate limit reached") ||
+		strings.Contains(msg, "too many connections") ||
 		strings.Contains(msg, "ratelimitexceeded") ||
 		strings.Contains(msg, "userratelimitexceeded") ||
 		strings.Contains(msg, "activitylimitreached") ||

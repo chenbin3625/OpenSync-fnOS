@@ -1920,6 +1920,13 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		vals["type"] = "mega"
 		vals["user"] = strings.TrimSpace(spec.Config["user"])
 		vals["2fa"] = strings.TrimSpace(spec.Config["2fa"])
+		for _, key := range []string{"session_id", "master_key"} {
+			if value := strings.TrimSpace(spec.Config[key]); value != "" {
+				vals[key] = value
+			} else {
+				delete(vals, key)
+			}
+		}
 		if rawPass := spec.Config["pass"]; rawPass != "" {
 			obscured, err := EnsureObscured(rawPass)
 			if err != nil {
