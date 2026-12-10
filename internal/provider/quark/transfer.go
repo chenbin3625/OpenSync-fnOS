@@ -1388,7 +1388,8 @@ func (c *Client) fetchDownloadURL(ctx context.Context, fid string) (*DownloadLin
 }
 
 // Download opens a streaming GET to the file's download URL with Cookie, Referer,
-// optional Range resume, and automatic 1-time cache eviction + retry on CDN HTTP 401/403.
+// an explicit Range request, and automatic 1-time cache eviction + retry on CDN
+// HTTP 401/403/412.
 func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, fmt.Errorf("invalid download offset %d", offset)
@@ -1404,17 +1405,13 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 		if validationErr != nil {
 			return nil, validationErr
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("build quark download request: %w", err)
 		}
-		c.applyHeaders(req)
-		if !sameOrigin {
-			req.Header.Del("Cookie")
-		}
-		if offset > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		}
+		c.applyDownloadHeaders(req, downloadURL.Hostname(), sameOrigin)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		req.Header.Set("Accept-Encoding", "identity")
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -1434,7 +1431,14 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			return resp.Body, nil
 		case http.StatusPartialContent:
 			return resp.Body, nil
-		case http.StatusUnauthorized, http.StatusForbidden:
+		case http.StatusRequestedRangeNotSatisfiable:
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if offset == 0 && link.Size == 0 {
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			}
+			return nil, fmt.Errorf("quark download failed with HTTP %d", resp.StatusCode)
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusPreconditionFailed:
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			c.evictDownloadURL(fid)
@@ -1442,7 +1446,7 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 				continue
 			}
 			// The download URL was obtained through an authenticated API
-			// call, so a CDN 401/403 means the link itself was rejected
+			// call, so a CDN 401/403/412 means the link itself was rejected
 			// (expired signature, hotlink protection, IP mismatch, etc.),
 			// not that the saved cookie expired. Returning ErrAuthExpired
 			// here would mark the whole connection as expired and stop every
@@ -1468,6 +1472,18 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 		}
 	}
 	return nil, errors.New("quark download failed after refreshing the link")
+}
+
+func (c *Client) applyDownloadHeaders(req *http.Request, host string, sameOrigin bool) {
+	req.Header.Set("Referer", c.profile.Referer)
+	req.Header.Set("Origin", c.profile.Origin)
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "*/*")
+	if sameOrigin || c.downloadHostMayReceiveCookies(host) {
+		if cookie := c.cookies.Header(); cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+	}
 }
 
 // Open implements provider.Backend by resolving remotePath to its FID and streaming from offset.

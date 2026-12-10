@@ -275,21 +275,39 @@ func (c *Client) applyHeaders(req *http.Request) {
 	}
 }
 
-func (c *Client) validateDownloadURL(raw string) (string, bool, error) {
+func (c *Client) validateDownloadURL(raw string) (*url.URL, bool, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || u.User != nil {
-		return "", false, errors.New("invalid quark download URL")
+		return nil, false, errors.New("invalid quark download URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", false, errors.New("quark download URL must use HTTP or HTTPS")
+		return nil, false, errors.New("quark download URL must use HTTP or HTTPS")
 	}
 	base, baseErr := url.Parse(c.baseURL)
 	sameOrigin := baseErr == nil && strings.EqualFold(base.Scheme, u.Scheme) && strings.EqualFold(base.Host, u.Host)
 	if !sameOrigin && scheme != "https" {
-		return "", false, errors.New("cross-origin quark download URL must use HTTPS")
+		return nil, false, errors.New("cross-origin quark download URL must use HTTPS")
 	}
-	return u.String(), sameOrigin, nil
+	return u, sameOrigin, nil
+}
+
+// downloadHostMayReceiveCookies reports whether the download host belongs to
+// the provider's first-party domain. Quark's CDN requires the browser session
+// cookie (notably __puus) even though those hosts differ from the API origin.
+func (c *Client) downloadHostMayReceiveCookies(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return false
+	}
+	switch c.profile.Name {
+	case ProviderQuark:
+		return host == "quark.cn" || strings.HasSuffix(host, ".quark.cn")
+	case ProviderUC:
+		return host == "uc.cn" || strings.HasSuffix(host, ".uc.cn")
+	default:
+		return false
+	}
 }
 
 func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.Values, payload any) (*apiEnvelope, error) {

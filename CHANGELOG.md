@@ -4,6 +4,19 @@
 
 ---
 
+## [v0.18.2] - 2026-12-10
+
+### 修正（Fixed）
+
+- **夸克/UC 直链下载 412/403**：下载请求固定携带 `Range` 与首方 CDN 会话 Cookie，`412` 自动刷新直链重试，修复部分文件同步时报 `412 Precondition Failed` 或刷新后仍 `403`；空文件仍可正常下载。
+
+### 测试（Tests）
+
+- `go test ./internal/provider/... -count=1`
+- `go test -race ./internal/provider/quark -count=1`
+
+---
+
 ## [v0.18.1] - 2026-12-10
 
 ### 修正（Fixed）
