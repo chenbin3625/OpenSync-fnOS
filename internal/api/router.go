@@ -21,6 +21,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -203,19 +204,19 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"github_repo":       config.GitHubRepo,
 		"commit":            config.Commit,
 		"build_time":        config.BuildTime,
-		"go_version":        runtime.Version(),
+		"go_version":       runtime.Version(),
 		"os":                runtime.GOOS,
 		"arch":              runtime.GOARCH,
 		"dev_mode":          s.devMode,
 		"uptime_sec":        int64(time.Since(s.startedAt).Seconds()),
-		"ws_clients":        s.wsHub.ClientCount(),
-		"gateway":           ExtractGatewayIdentity(r),
+		"ws_clients":       s.wsHub.ClientCount(),
+		"gateway":          ExtractGatewayIdentity(r),
 		"fnos":              s.fnosMgr.Snapshot(),
 		"db":                dbStats,
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
-			"cloud189", "cloud139", "pan115", "aliyundrive", "baidupan",
-			"onedrive", "gdrive", "sftp", "smb", "s3",
+			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
+			"huaweidrive", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -397,6 +398,8 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "天翼云盘 (个人云)"
 	case string(provider.DriverCloud139):
 		return "移动云盘 (新个人云)"
+	case string(provider.DriverWopan):
+		return "联通云盘 (沃盘)"
 	case string(provider.DriverPan115):
 		return "115 网盘 (开放平台)"
 	case string(provider.DriverAliyunDrive):
@@ -413,6 +416,13 @@ func remoteTargetSummary(rem store.Remote) string {
 			return fmt.Sprintf("百度网盘 (%s)", rp)
 		}
 		return "百度网盘 (开放平台)"
+	case string(provider.DriverCtFile):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["cloud_type"]), "private") {
+			return "城通网盘 (私有空间)"
+		}
+		return "城通网盘 (公共空间)"
+	case string(provider.DriverHuaweiDrive):
+		return "华为云空间 (Drive API)"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -627,6 +637,29 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Driver {
 	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverWopan):
+		refresh := strings.TrimSpace(req.Config["refresh_token"])
+		access := strings.TrimSpace(req.Config["access_token"])
+		if (refresh == "" || refresh == "********") && len(access) < provider.WopanMinAccessTokenLength {
+			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", "请填写沃盘 Refresh Token 或至少 16 字节的 Access Token")
+			return
+		}
+	case string(provider.DriverCtFile):
+		if err := ctfile.ValidateConfig(req.Config["session"], req.Config["cloud_type"], req.Config["root_folder_id"]); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CTFILE_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverCtFile).DefaultQPS
+		}
+	case string(provider.DriverHuaweiDrive):
+		if err := provider.ValidateHuaweiDriveConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_HUAWEI_DRIVE_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverHuaweiDrive).DefaultQPS
+		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")
@@ -659,6 +692,9 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Driver == "pan115" && req.RateLimitQPS <= 0 {
 		req.RateLimitQPS = 1.5
+	}
+	if req.Driver == string(provider.DriverWopan) && req.RateLimitQPS <= 0 {
+		req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverWopan).DefaultQPS
 	}
 	req.ID = ulid.Make().String()
 	if err := s.store.CreateRemote(r.Context(), s.cipher, req); err != nil {

@@ -59,11 +59,87 @@ func newDriversTestServer(t *testing.T) (*Server, *store.Store, *config.Cipher, 
 	return srv, st, cipher, srv.Handler()
 }
 
+func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
+	srv, st, cipher, handler := newDriversTestServer(t)
+	srv.factory.SetWopanOpener(NewWopanOpener())
+	var refreshes atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.UserAgent(), "Mozilla/5.0") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var data any
+		switch r.URL.Path {
+		case "/api-user/dispatcher":
+			refreshes.Add(1)
+			data = map[string]any{"access_token": "mock-rotated-access-token", "refresh_token": "mock-rotated-refresh-token", "expires_in": 3600}
+		case "/wohome/dispatcher":
+			if r.Header.Get("Accesstoken") != "mock-rotated-access-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			data = map[string]any{"files": []map[string]any{{
+				"id": "folder-id", "fid": "0", "name": "备份", "type": 0, "size": 0, "createTime": "20261209120000",
+			}}}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"STATUS": "200", "RSP": map[string]any{"RSP_CODE": "0000", "DATA": data}})
+	}))
+	defer cloud.Close()
+	ctx := context.Background()
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	if rec := request(http.MethodPost, "/api/v1/remotes", `{"driver":"wopan","name":"沃盘"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	create := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","proxy_url":"direct","rate_limit_qps":1000,"config":{"refresh_token":"mock-initial-refresh-token","api_base_url":%q}}`, cloud.URL)
+	rec := request(http.MethodPost, "/api/v1/remotes", create)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated || created.Data.Config["refresh_token"] != "********" {
+		t.Fatalf("create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	base := "/api/v1/remotes/" + created.Data.ID
+	rem, err := st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := srv.probeRemoteConnection(ctx, rem, "direct", false); !errors.Is(err, provider.ErrAuthExpired) || refreshes.Load() != 0 {
+		t.Fatalf("proxy probe consumed refresh token: %v", err)
+	}
+	rec = request(http.MethodPost, base+"/test", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("connection test: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil || rem.Config["refresh_token"] != "mock-rotated-refresh-token" || rem.Config["access_token"] != "mock-rotated-access-token" || rem.Config["token_expires_at"] == "" {
+		t.Fatalf("rotated credentials were not persisted: %v", err)
+	}
+	rec = request(http.MethodGet, base+"/browse?path=/", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "备份") || refreshes.Load() != 1 {
+		t.Fatalf("browse refreshed connection: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":"mock-updated-refresh-token","access_token":"********","root_folder_id":"0","family_id":"","user_agent":"browser"}}`)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "mock-updated-refresh-token") {
+		t.Fatalf("update refresh token: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil || rem.Config["refresh_token"] != "mock-updated-refresh-token" || rem.Config["access_token"] != "" || rem.Config["token_expires_at"] != "" {
+		t.Fatalf("credential edit retained a stale access token: %v", err)
+	}
+}
+
 func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	_, st, cipher, handler := newDriversTestServer(t)
 	ctx := context.Background()
 
-	// 1. /api/v1/system/info advertises all 9 drivers.
+	// 1. /api/v1/system/info advertises all supported drivers.
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/info", nil))
 	if rec.Code != http.StatusOK {
@@ -79,8 +155,8 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	}
 	wantDrivers := map[string]bool{
 		"webdav": true, "quark": true, "uc": true, "pan123": true,
-		"cloud189": true, "cloud139": true, "pan115": true, "aliyundrive": true, "baidupan": true,
-		"onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
+		"cloud189": true, "cloud139": true, "wopan": true, "pan115": true, "aliyundrive": true, "baidupan": true, "ctfile": true,
+		"huaweidrive": true, "onedrive": true, "gdrive": true, "sftp": true, "smb": true, "s3": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
 		t.Fatalf("unexpected supported_drivers: %v", sysInfo.Data.SupportedDrivers)
@@ -196,6 +272,14 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 			wantQPS:      3.0,
 			maskedKeys:   []string{"client_secret", "refresh_token"},
 			unmaskedKeys: map[string]string{"root_path": "/apps/opensync", "api_url_address": "https://api.oplist.org/baiduyun/renewapi"},
+		},
+		{
+			name:         "huaweidrive",
+			payload:      `{"name":"我的华为云空间","driver":"huaweidrive","proxy_url":"direct","config":{"client_id":"app","client_secret":"secret","token":"{\"refresh_token\":\"refresh\"}","root_folder_id":"folder-id"}}`,
+			wantDriver:   "huaweidrive",
+			wantQPS:      3.0,
+			maskedKeys:   []string{"client_secret", "token"},
+			unmaskedKeys: map[string]string{"client_id": "app", "root_folder_id": "folder-id"},
 		},
 	}
 	for _, tc := range cloudCases {

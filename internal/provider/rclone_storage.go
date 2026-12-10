@@ -38,14 +38,18 @@ type rcloneConfigSection struct {
 }
 
 type rcloneOpeners struct {
-	quark       QuarkOpener
-	pan123      Pan123Opener
-	cloud189    Cloud189Opener
-	cloud139    Cloud139Opener
-	pan115      Pan115Opener
-	aliyundrive AliyunDriveOpener
-	baidupan    BaiduPanOpener
-	s3          S3Opener
+	nutstore     *nutstoreBackend
+	quark        QuarkOpener
+	pan123       Pan123Opener
+	cloud189     Cloud189Opener
+	cloud139     Cloud139Opener
+	wopan        WopanOpener
+	wopanSession *WopanSession
+	pan115       Pan115Opener
+	aliyundrive  AliyunDriveOpener
+	baidupan     BaiduPanOpener
+	huaweidrive  func() (Backend, error)
+	s3           S3Opener
 }
 
 // Compile-time check that *SQLiteConfigStorage satisfies rclone's config.Storage.

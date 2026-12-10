@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ type RemoteSpec struct {
 	RemoteRoot   string // task-specific remote path prefix, e.g. "/Photos"
 	// ResolvedProxyURL fixes the effective proxy for this operation, including an empty value.
 	ResolvedProxyURL *string
+	// SkipCredentialRefresh lets a read-only connectivity probe use the current Huawei token.
+	SkipCredentialRefresh bool
 }
 
 // CredentialPersistFunc updates selected credentials against the version and values that produced them.
@@ -46,13 +49,20 @@ type Factory struct {
 	pan123Opener      Pan123Opener
 	cloud189Opener    Cloud189Opener
 	cloud139Opener    Cloud139Opener
+	wopanOpener       WopanOpener
 	pan115Opener      Pan115Opener
 	aliyundriveOpener AliyunDriveOpener
 	baidupanOpener    BaiduPanOpener
 	s3Opener          S3Opener
+	huaweiEndpoints   huaweiDriveEndpoints
+	huaweiMu          sync.Mutex
+	huaweiCredentials map[string]*huaweiDriveCredentials
 
 	pacerMu sync.Mutex
 	pacers  map[string]*AdaptivePacer
+
+	wopanMu       sync.Mutex
+	wopanSessions map[string]wopanRemoteSession
 }
 
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
@@ -94,6 +104,9 @@ func resolveEffectiveQPS(spec RemoteSpec) float64 {
 			}
 		}
 	}
+	if isNutstoreWebDAV(spec) && (qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0)) {
+		return nutstoreDefaultQPS
+	}
 	if qps <= 0 {
 		qps = DefaultCapabilities(spec.Driver).DefaultQPS
 	}
@@ -134,7 +147,7 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "refresh_token", "device_id", "user_finger", "session_key", "session_secret"}
 	case DriverCloud139:
 		keys = []string{"authorization", "token_expires_at"}
-	case DriverPan115:
+	case DriverPan115, DriverWopan:
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverAliyunDrive:
 		keys = []string{"access_token", "refresh_token", "token_expires_at", "drive_id"}
@@ -142,7 +155,7 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"access_token", "refresh_token", "token_expires_at"}
 	case DriverOneDrive:
 		keys = []string{"token", "drive_id", "drive_type"}
-	case DriverGDrive:
+	case DriverGDrive, DriverHuaweiDrive:
 		keys = []string{"token"}
 	}
 	expected := cloneStringMap(spec.Config)
@@ -200,6 +213,10 @@ func (f *Factory) SetCloud139Opener(opener Cloud139Opener) {
 	f.cloud139Opener = opener
 }
 
+func (f *Factory) SetWopanOpener(opener WopanOpener) {
+	f.wopanOpener = opener
+}
+
 // SetPan115Opener overrides the 115 Open backend opener for this Factory instance.
 func (f *Factory) SetPan115Opener(opener Pan115Opener) {
 	f.pan115Opener = opener
@@ -255,6 +272,23 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	pacer := f.getOrCreatePacer(spec)
+	if spec.Driver == DriverHuaweiDrive && !spec.CryptEnabled {
+		return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer, persistUpdate)
+	}
+	var nutstore *nutstoreBackend
+	if isNutstoreWebDAV(spec) {
+		var err error
+		nutstore, err = newNutstoreBackend(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
+		if err != nil {
+			return nil, err
+		}
+		if !spec.CryptEnabled {
+			if remoteRoot != "" {
+				return &rootScopedBackend{inner: nutstore, root: remoteRoot}, nil
+			}
+			return nutstore, nil
+		}
+	}
 
 	// Direct Quark/UC Pan (no crypt): use the clean-room Quark/UC client directly without rclone overhead.
 	if (spec.Driver == DriverQuark || spec.Driver == DriverUC) && !spec.CryptEnabled {
@@ -275,6 +309,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if spec.Driver == DriverCloud139 && !spec.CryptEnabled {
 		return f.openDirectCloud139(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
+	if spec.Driver == DriverWopan && !spec.CryptEnabled {
+		return f.openDirectWopan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
 
 	// Direct 115 Open (no crypt).
 	if spec.Driver == DriverPan115 && !spec.CryptEnabled {
@@ -289,6 +326,15 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	// Direct Baidu Netdisk (no crypt).
 	if spec.Driver == DriverBaiduPan && !spec.CryptEnabled {
 		return f.openDirectBaiduPan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
+	}
+	if spec.Driver == DriverCtFile && !spec.CryptEnabled {
+		backend, err := openCtFile(ctx, spec.Config, effectiveProxy, insecureSkipVerify, pacer)
+		if err != nil || remoteRoot == "" {
+			return backend, err
+		}
+		return &rootScopedCtFileBackend{
+			rootScopedBackend: &rootScopedBackend{inner: backend, root: remoteRoot, pacer: pacer},
+		}, nil
 	}
 
 	// Direct S3 (no crypt): use the pure-Go S3 client directly without rclone overhead.
@@ -306,11 +352,18 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 
 	instanceID := ulid.Make().String()
 	baseSection := sanitizeSectionName(fmt.Sprintf("%s_%s_%s", spec.Driver, spec.ID, instanceID))
-	baseValues, err := buildRcloneSectionValues(spec, effectiveProxy, insecureSkipVerify)
-	if err != nil {
-		return nil, err
+	var baseValues map[string]string
+	var err error
+	if nutstore != nil {
+		baseValues = map[string]string{"type": nutstoreRcloneName}
+	} else {
+		baseValues, err = buildRcloneSectionValues(spec, effectiveProxy, insecureSkipVerify)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var openers rcloneOpeners
+	openers.nutstore = nutstore
 	switch spec.Driver {
 	case DriverQuark, DriverUC:
 		openers.quark = f.quarkOpener
@@ -320,16 +373,26 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		openers.cloud189 = f.cloud189Opener
 	case DriverCloud139:
 		openers.cloud139 = f.cloud139Opener
+	case DriverWopan:
+		openers.wopan = f.wopanOpener
+		openers.wopanSession = f.wopanSession(spec)
 	case DriverPan115:
 		openers.pan115 = f.pan115Opener
 	case DriverAliyunDrive:
 		openers.aliyundrive = f.aliyundriveOpener
 	case DriverBaiduPan:
 		openers.baidupan = f.baidupanOpener
+	case DriverHuaweiDrive:
+		openers.huaweidrive = func() (Backend, error) {
+			return f.openHuaweiDrive(spec, effectiveProxy, insecureSkipVerify, "", pacer, persistUpdate)
+		}
 	case DriverS3:
 		openers.s3 = f.s3Opener
 	}
 	if err := f.storage.setSection(baseSection, baseValues, persistFn, openers); err != nil {
+		if nutstore != nil {
+			_ = nutstore.Close()
+		}
 		return nil, fmt.Errorf("configure rclone for remote %q: %w", spec.ID, err)
 	}
 	cryptSection := ""
@@ -338,6 +401,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			f.storage.DeleteSection(cryptSection)
 		}
 		f.storage.DeleteSection(baseSection)
+		if nutstore != nil {
+			return nutstore.Close()
+		}
 		return nil
 	}
 	opened := false
@@ -360,11 +426,16 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	effectiveQPS := resolveEffectiveQPS(spec)
 	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
 	var rfs fs.Fs
-	err = retryTransientWebDAVAuth(ctx, spec.Driver, func() error {
+	open := func() error {
 		var openErr error
 		rfs, openErr = fs.NewFs(rcloneCtx, fsSpec)
 		return openErr
-	})
+	}
+	if nutstore != nil {
+		err = open()
+	} else {
+		err = retryTransientWebDAVAuth(ctx, spec.Driver, open)
+	}
 	if err != nil {
 		return nil, ClassifyError(fmt.Errorf("open rclone fs %q: %w", fsSpec, err))
 	}
@@ -385,6 +456,10 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		deltaClient,
 		cleanup,
 	)
+	if nutstore != nil {
+		rb.httpPaced = true
+		rb.caps = nutstore.Capabilities()
+	}
 	rb.SetPacer(pacer)
 	return rb, nil
 }
@@ -1267,7 +1342,7 @@ func (f *Factory) ensureOneDriveDriveMeta(
 func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSkipVerify bool) (map[string]string, error) {
 	vals := make(map[string]string, len(spec.Config)+4)
 	for k, v := range spec.Config {
-		if k == "insecure_skip_verify" || k == "graph_base_url" || k == "api_base_url" {
+		if k == "insecure_skip_verify" || k == "graph_base_url" || (k == "api_base_url" && spec.Driver != DriverWopan) {
 			continue
 		}
 		vals[k] = v
@@ -1316,7 +1391,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["insecure_skip_verify"] = "true"
 		}
 
-	case DriverPan123, DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan:
+	case DriverPan123, DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile, DriverHuaweiDrive:
 		vals["type"] = string(spec.Driver)
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

@@ -7,9 +7,12 @@ export type DriverKey =
   | 'pan123'
   | 'cloud189'
   | 'cloud139'
+  | 'wopan'
   | 'pan115'
   | 'aliyundrive'
   | 'baidupan'
+  | 'ctfile'
+  | 'huaweidrive'
   | 'onedrive'
   | 'gdrive'
   | 'sftp'
@@ -57,6 +60,12 @@ export const DRIVER_META: Record<
     color: 'light-blue',
     subtitle: '新个人云 · 扫码 / Authorization',
   },
+  wopan: {
+    label: '联通云盘（沃盘）',
+    shortLabel: '沃盘',
+    color: 'red',
+    subtitle: '个人空间 / 家庭空间 · Token',
+  },
   pan115: {
     label: '115 网盘',
     shortLabel: '115',
@@ -74,6 +83,18 @@ export const DRIVER_META: Record<
     shortLabel: '百度网盘',
     color: 'cyan',
     subtitle: '开放平台 xpan API',
+  },
+  ctfile: {
+    label: '城通网盘',
+    shortLabel: '城通',
+    color: 'blue',
+    subtitle: 'OpenAPI · 公共空间 / 私有空间',
+  },
+  huaweidrive: {
+    label: '华为云空间',
+    shortLabel: '华为云空间',
+    color: 'red',
+    subtitle: 'Drive API · OAuth Token',
   },
   onedrive: {
     label: 'OneDrive',
@@ -274,15 +295,19 @@ export function formatTimestamp(ts: number): string {
   )}:${pad(d.getSeconds())}`;
 }
 
-export function getQpsHintForDriver(drv: DriverKey): string {
+export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): string {
+  if (drv === 'webdav' && webDavVendor === 'nutstore') return '0 使用坚果云默认的 0.3 QPS（约每 30 分钟 540 次请求）';
   if (drv === 'quark') return '夸克默认 2.0 QPS，过高易触发风控';
   if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
   if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'cloud189') return '天翼云盘默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'cloud139') return '移动云盘默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'wopan') return '沃盘默认 3.0 QPS';
   if (drv === 'pan115') return '115 开放平台限频严格，默认 1.5 QPS，建议保持 1~2 QPS';
   if (drv === 'aliyundrive') return '阿里云盘 OpenAPI 默认 3.0 QPS，建议保持 2~4 QPS';
   if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';
+  if (drv === 'ctfile') return '城通网盘 OpenAPI 默认 3.0 QPS';
+  if (drv === 'huaweidrive') return '华为云空间默认 3.0 QPS';
   if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
   if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';

@@ -136,6 +136,7 @@ func TestParseDriverType(t *testing.T) {
 		{"  UC ", DriverUC},
 		{" PAN123 ", DriverPan123},
 		{" cloud189 ", DriverCloud189},
+		{" WOPAN ", DriverWopan},
 		{" PAN115 ", DriverPan115},
 		{" AliyunDrive ", DriverAliyunDrive},
 		{" BaiduPan ", DriverBaiduPan},

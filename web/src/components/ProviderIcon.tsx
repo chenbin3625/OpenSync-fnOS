@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import type { CSSProperties } from 'react';
 import { Avatar } from '@douyinfe/semi-ui';
+import { IconCloud } from '@douyinfe/semi-icons';
 import { DRIVER_META, type DriverKey } from '../lib/format';
 
 import aliyundriveIcon from '../assets/providers/aliyundrive.png';
@@ -166,6 +167,8 @@ export default function ProviderIcon({
             flexShrink: 0,
           }}
         />
+      ) : driver === 'wopan' ? (
+        <IconCloud style={{ fontSize: iconPx }} aria-hidden />
       ) : (
         <ProtocolGlyph
           driver={driver === 'sftp' || driver === 'smb' ? driver : 'webdav'}

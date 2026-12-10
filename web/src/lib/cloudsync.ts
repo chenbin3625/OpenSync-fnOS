@@ -9,9 +9,12 @@ export const DRIVER_ORDER: DriverKey[] = [
   'pan123',
   'cloud189',
   'cloud139',
+  'wopan',
   'pan115',
   'aliyundrive',
   'baidupan',
+  'ctfile',
+  'huaweidrive',
   'webdav',
   's3',
   'sftp',
@@ -26,9 +29,12 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   pan123: 'cloud',
   cloud189: 'cloud',
   cloud139: 'cloud',
+  wopan: 'cloud',
   pan115: 'cloud',
   aliyundrive: 'cloud',
   baidupan: 'cloud',
+  ctfile: 'cloud',
+  huaweidrive: 'cloud',
   webdav: 'protocol',
   s3: 'protocol',
   sftp: 'protocol',
@@ -266,6 +272,11 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       const root = cfg.root_folder_id && cfg.root_folder_id !== '/' ? ` · 目录 ${cfg.root_folder_id}` : '';
       return `新个人云${root}`;
     }
+    case 'wopan': {
+      const space = cfg.family_id ? `家庭空间 ${cfg.family_id}` : '个人空间';
+      const root = cfg.root_folder_id && cfg.root_folder_id !== '0' ? ` · 目录 ${cfg.root_folder_id}` : '';
+      return `${space}${root}`;
+    }
     case 'pan115':
       return cfg.root_folder_id && cfg.root_folder_id !== '0'
         ? `115 开放平台 · 目录 ${cfg.root_folder_id}`
@@ -283,6 +294,12 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       return cfg.root_path && cfg.root_path !== '/'
         ? `百度网盘 (${cfg.root_path})`
         : '百度网盘 (开放平台)';
+    case 'ctfile':
+      return cfg.cloud_type === 'private' ? '城通网盘 (私有空间)' : '城通网盘 (公共空间)';
+    case 'huaweidrive':
+      return cfg.root_folder_id && cfg.root_folder_id !== 'root'
+        ? `华为云空间 · 目录 ${cfg.root_folder_id}`
+        : '华为云空间 (Drive API)';
     case 'sftp': {
       const host = (cfg.host || '').trim();
       const port = (cfg.port || '22').trim();

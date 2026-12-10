@@ -140,6 +140,7 @@ const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPla
 };
 
 const WIZARD_STEP_TITLES = ['选择云提供商', '账号认证', '任务设置', '确认摘要'] as const;
+const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
 
 const SECTION_STYLE: React.CSSProperties = {
   display: 'flex',
@@ -192,9 +193,12 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
     drv === 'pan123' ||
     drv === 'cloud189' ||
     drv === 'cloud139' ||
+    drv === 'wopan' ||
     drv === 'pan115' ||
     drv === 'aliyundrive' ||
     drv === 'baidupan' ||
+    drv === 'ctfile' ||
+    drv === 'huaweidrive' ||
     drv === 'sftp' ||
     drv === 'smb'
   );
@@ -204,10 +208,11 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
   return isDirectByDefaultDriver(drv) ? 'direct' : '';
 }
 
-export function getDefaultQpsForDriver(drv: DriverKey): number {
+export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): number {
+  if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
   if (drv === 'quark' || drv === 'uc') return 2.0;
   if (drv === 'pan115') return 1.5;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'aliyundrive' || drv === 'baidupan') return 3.0;
+  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive') return 3.0;
   return 0;
 }
 
@@ -510,6 +515,14 @@ export interface DriverAuthState extends Cloud139AuthState {
   c189RootFolderId: string;
   c189RapidUpload: boolean;
   c189UploadConcurrency: number;
+  // WoPan (联通云盘)
+  wopanRefreshToken: string;
+  wopanHasRefreshToken: boolean;
+  wopanAccessToken: string;
+  wopanHasAccessToken: boolean;
+  wopanRootFolderId: string;
+  wopanFamilyId: string;
+  wopanUserAgent: string;
   // Pan115 (115 开放平台)
   p115Tab: 'qr' | 'token';
   p115ClientId: string;
@@ -549,6 +562,17 @@ export interface DriverAuthState extends Cloud139AuthState {
   baiduDownloadApi: 'official' | 'crack';
   baiduCustomCrackUa: string;
   baiduUploadConcurrency: number;
+  ctfileSession: string;
+  ctfileHasSession: boolean;
+  ctfileCloudType: 'public' | 'private';
+  ctfileRootFolderId: string;
+  // Huawei Drive
+  huaweiClientId: string;
+  huaweiClientSecret: string;
+  huaweiHasClientSecret: boolean;
+  huaweiTokenJson: string;
+  huaweiHasToken: boolean;
+  huaweiRootFolderId: string;
   // OneDrive
   odTab: 'auth_code' | 'device_code' | 'rclone_token';
   odRegion: 'global' | 'cn';
@@ -668,6 +692,14 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     c139RemoveWay: 'trash',
     c139UploadConcurrency: 2,
 
+    wopanRefreshToken: '',
+    wopanHasRefreshToken: false,
+    wopanAccessToken: '',
+    wopanHasAccessToken: false,
+    wopanRootFolderId: '',
+    wopanFamilyId: '',
+    wopanUserAgent: '',
+
     p115Tab: 'qr',
     p115ClientId: '',
     p115ClientSecret: '',
@@ -706,6 +738,18 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     baiduDownloadApi: 'official',
     baiduCustomCrackUa: 'netdisk',
     baiduUploadConcurrency: 3,
+
+    ctfileSession: '',
+    ctfileHasSession: false,
+    ctfileCloudType: 'public',
+    ctfileRootFolderId: '',
+
+    huaweiClientId: '',
+    huaweiClientSecret: '',
+    huaweiHasClientSecret: false,
+    huaweiTokenJson: '',
+    huaweiHasToken: false,
+    huaweiRootFolderId: '',
 
     odTab: 'auth_code',
     odRegion: 'global',
@@ -837,6 +881,14 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     c139RemoveWay: cfg.remove_way === 'delete' ? 'delete' : 'trash',
     c139UploadConcurrency: Math.min(6, Math.max(1, Number(cfg.upload_concurrency) || 2)),
 
+    wopanRefreshToken: '',
+    wopanHasRefreshToken: Boolean(cfg.refresh_token),
+    wopanAccessToken: '',
+    wopanHasAccessToken: Boolean(cfg.access_token),
+    wopanRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
+    wopanFamilyId: cfg.family_id || '',
+    wopanUserAgent: cfg.user_agent || '',
+
     p115Tab: cfg.client_id ? 'qr' : 'token',
     p115ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
     p115ClientSecret: '',
@@ -882,6 +934,18 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     baiduDownloadApi: cfg.download_api === 'crack' ? 'crack' : 'official',
     baiduCustomCrackUa: cfg.custom_crack_ua || 'netdisk',
     baiduUploadConcurrency: Math.min(8, Math.max(1, Number(cfg.upload_concurrency) || 3)),
+
+    ctfileSession: '',
+    ctfileHasSession: Boolean(cfg.session),
+    ctfileCloudType: cfg.cloud_type?.trim().toLowerCase() === 'private' ? 'private' : 'public',
+    ctfileRootFolderId: cfg.root_folder_id ?? '',
+
+    huaweiClientId: cfg.client_id || '',
+    huaweiClientSecret: '',
+    huaweiHasClientSecret: Boolean(cfg.client_secret),
+    huaweiTokenJson: '',
+    huaweiHasToken: Boolean(cfg.token),
+    huaweiRootFolderId: cfg.root_folder_id || '',
 
     odTab: odFlow,
     odRegion: cfg.region === 'cn' ? 'cn' : 'global',
@@ -956,10 +1020,20 @@ export function validateAndBuildDriverConfig(params: {
   const config: Record<string, string> = {};
 
   if (driver === 'webdav') {
-    if (!state.wdUrl.trim()) {
+    const nutstore = state.wdVendor === 'nutstore';
+    const url = state.wdUrl.trim() || (nutstore ? NUTSTORE_DAV_URL : '');
+    if (!url) {
       return { error: '请填写 WebDAV 服务地址 (URL)' };
     }
-    config.url = state.wdUrl.trim();
+    if (nutstore) {
+      if (!/^https:\/\//i.test(url)) {
+        return { error: '请填写坚果云的 HTTPS WebDAV 地址' };
+      }
+      if (!state.wdUser.trim() || (!state.wdPass.trim() && !(isEdit && state.wdHasPass))) {
+        return { error: '请填写坚果云账号和第三方应用密码' };
+      }
+    }
+    config.url = url;
     config.vendor = state.wdVendor || 'standard';
     if (isEdit || state.wdUser.trim()) {
       config.user = state.wdUser.trim();
@@ -967,7 +1041,7 @@ export function validateAndBuildDriverConfig(params: {
     if (state.wdPass) {
       config.pass = state.wdPass;
     }
-    config.insecure_skip_verify = state.wdInsecure ? 'true' : 'false';
+    config.insecure_skip_verify = !nutstore && state.wdInsecure ? 'true' : 'false';
   } else if (driver === 'quark') {
     if (!isEdit && !state.quarkCookie.trim()) {
       return { error: '请先使用夸克 App 扫码登录，或粘贴夸克网盘浏览器 Cookie' };
@@ -1067,6 +1141,20 @@ export function validateAndBuildDriverConfig(params: {
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
   } else if (driver === 'cloud139') {
     return buildCloud139Config(state, mode, existingConfig?.root_folder_id);
+  } else if (driver === 'wopan') {
+    const refreshToken = state.wopanRefreshToken.trim();
+    const accessToken = state.wopanAccessToken.trim();
+    if (accessToken && new TextEncoder().encode(accessToken).length < 16) {
+      return { error: '沃盘 Access Token 至少需要 16 字节' };
+    }
+    if (!refreshToken && !accessToken && !state.wopanHasRefreshToken && !state.wopanHasAccessToken) {
+      return { error: '请填写沃盘 Refresh Token 或 Access Token' };
+    }
+    if (refreshToken) config.refresh_token = refreshToken;
+    if (accessToken) config.access_token = accessToken;
+    config.root_folder_id = state.wopanRootFolderId.trim() || '0';
+    config.family_id = state.wopanFamilyId.trim();
+    config.user_agent = state.wopanUserAgent.trim();
   } else if (driver === 'pan115') {
     if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
       return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
@@ -1110,6 +1198,38 @@ export function validateAndBuildDriverConfig(params: {
       config.custom_crack_ua = state.baiduCustomCrackUa.trim();
     }
     config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.baiduUploadConcurrency || 3))));
+  } else if (driver === 'ctfile') {
+    const session = state.ctfileSession.trim();
+    if (isMaskedPlaceholder(session) && !(isEdit && state.ctfileHasSession)) {
+      return { error: '请填写城通网盘开放接口 Session' };
+    }
+    const root = state.ctfileRootFolderId.trim();
+    if (root && !/^d?\d+$/.test(root)) {
+      return { error: '根目录 ID 必须为数字或 d 加数字' };
+    }
+    if (!isMaskedPlaceholder(session)) config.session = session;
+    const currentSpace = existingConfig?.cloud_type?.trim().toLowerCase() === 'private' ? 'private' : 'public';
+    if (!isEdit || currentSpace !== state.ctfileCloudType) config.cloud_type = state.ctfileCloudType;
+    if (!isEdit || root !== (existingConfig?.root_folder_id ?? '').trim()) config.root_folder_id = root;
+  } else if (driver === 'huaweidrive') {
+    const clientId = state.huaweiClientId.trim();
+    const clientSecret = state.huaweiClientSecret.trim();
+    if (!clientId || (!clientSecret && !(isEdit && state.huaweiHasClientSecret))) {
+      return { error: '请填写华为云空间应用的 Client ID 和 Client Secret' };
+    }
+    config.client_id = clientId;
+    if (clientSecret) config.client_secret = clientSecret;
+    if (state.huaweiTokenJson.trim()) {
+      const normalized = extractTokenJsonString(state.huaweiTokenJson);
+      const refreshToken: unknown = normalized ? JSON.parse(normalized).refresh_token : undefined;
+      if (!normalized || typeof refreshToken !== 'string' || !refreshToken.trim()) {
+        return { error: '请粘贴包含 refresh_token 的华为云空间 Token JSON' };
+      }
+      config.token = normalized;
+    } else if (!isEdit || !state.huaweiHasToken) {
+      return { error: '请先完成华为云空间授权并粘贴 Token JSON' };
+    }
+    config.root_folder_id = state.huaweiRootFolderId.trim();
   } else if (driver === 'onedrive') {
     config.region = state.odRegion;
     if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
@@ -1995,15 +2115,16 @@ export function DriverAuthPanel({
   };
 
   if (driver === 'webdav') {
+    const nutstore = state.wdVendor === 'nutstore';
     return (
       <div style={SECTION_STYLE}>
         <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE}>WebDAV 服务地址 (URL) *</label>
+            <label style={LABEL_STYLE}>WebDAV 服务地址 (URL){nutstore ? '' : ' *'}</label>
             <Input
               value={state.wdUrl}
               onChange={(val) => onChange({ wdUrl: val })}
-              placeholder="https://dav.example.com/remote.php/dav/files/user"
+              placeholder={nutstore ? NUTSTORE_DAV_URL : 'https://dav.example.com/remote.php/dav/files/user'}
             />
           </div>
           <div style={FIELD_STYLE}>
@@ -2014,6 +2135,7 @@ export function DriverAuthPanel({
               onChange={(val) => onChange({ wdVendor: String(val ?? 'standard') })}
               optionList={[
                 { value: 'standard', label: '标准 WebDAV (Standard)' },
+                { value: 'nutstore', label: '坚果云' },
                 { value: 'nextcloud', label: 'Nextcloud (支持 Mtime 与校验和)' },
                 { value: 'owncloud', label: 'OwnCloud' },
                 { value: 'openlist', label: 'OpenList / AList' },
@@ -2024,17 +2146,17 @@ export function DriverAuthPanel({
 
         <div className="cs-grid-2">
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE}>用户名</label>
+            <label style={LABEL_STYLE}>{nutstore ? '坚果云账号 *' : '用户名'}</label>
             <Input
               value={state.wdUser}
               onChange={(val) => onChange({ wdUser: val })}
-              placeholder="WebDAV 登录账号"
+              placeholder={nutstore ? '坚果云账号邮箱' : 'WebDAV 登录账号'}
             />
           </div>
           <div style={FIELD_STYLE}>
             <div style={FIELD_HEADER_STYLE}>
               <label style={LABEL_STYLE}>
-                密码 / 应用专用密码{isEdit ? '（留空不变）' : ''}
+                {nutstore ? '第三方应用密码' : '密码 / 应用专用密码'}{isEdit ? '（留空不变）' : nutstore ? ' *' : ''}
               </label>
               {isEdit && state.wdHasPass && (
                 <Tag size="small" color="grey" type="light">
@@ -2051,14 +2173,18 @@ export function DriverAuthPanel({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Switch
-            checked={state.wdInsecure}
-            onChange={(checked) => onChange({ wdInsecure: checked })}
-            size="small"
-          />
-          <Text size="small">允许自签名 HTTPS 证书（仅建议局域网内 OpenList / Nextcloud 开启）</Text>
-        </div>
+        {nutstore ? (
+          <span style={HINT_STYLE}>在坚果云网页版的账户信息 → 安全选项 → 第三方应用管理中生成应用密码。</span>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Switch
+              checked={state.wdInsecure}
+              onChange={(checked) => onChange({ wdInsecure: checked })}
+              size="small"
+            />
+            <Text size="small">允许自签名 HTTPS 证书（仅建议局域网内 OpenList / Nextcloud 开启）</Text>
+          </div>
+        )}
       </div>
     );
   }
@@ -2675,6 +2801,154 @@ export function DriverAuthPanel({
         isEdit={isEdit}
         active={active}
       />
+    );
+  }
+
+  if (driver === 'wopan') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="wopan-refresh-token" style={LABEL_STYLE}>Refresh Token</label>
+          <Input
+            id="wopan-refresh-token"
+            mode="password"
+            value={state.wopanRefreshToken}
+            onChange={(wopanRefreshToken) => onChange({ wopanRefreshToken })}
+            placeholder={state.wopanHasRefreshToken ? '已保存，留空保留' : '粘贴沃盘网页的 Refresh Token'}
+          />
+          <Text size="small" type="tertiary">
+            登录 pan.wo.cn 后，在浏览器开发者工具的网络响应中查找 refresh_token。
+          </Text>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="wopan-access-token" style={LABEL_STYLE}>Access Token（可选）</label>
+          <Input
+            id="wopan-access-token"
+            mode="password"
+            value={state.wopanAccessToken}
+            onChange={(wopanAccessToken) => onChange({ wopanAccessToken })}
+            placeholder={state.wopanHasAccessToken ? '已保存，留空保留' : '仅使用此令牌时需要在到期后更新'}
+          />
+        </div>
+        <Collapse>
+          <Collapse.Panel header="高级配置" itemKey="wopan-advanced">
+            <div className="cs-grid-2">
+              <div style={FIELD_STYLE}>
+                <label htmlFor="wopan-root-id" style={LABEL_STYLE}>根目录 ID</label>
+                <Input
+                  id="wopan-root-id"
+                  value={state.wopanRootFolderId}
+                  placeholder="默认 0"
+                  onChange={(wopanRootFolderId) => onChange({ wopanRootFolderId })}
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <label htmlFor="wopan-family-id" style={LABEL_STYLE}>家庭空间 ID</label>
+                <Input
+                  id="wopan-family-id"
+                  value={state.wopanFamilyId}
+                  placeholder="留空使用个人空间"
+                  onChange={(wopanFamilyId) => onChange({ wopanFamilyId })}
+                />
+              </div>
+            </div>
+            <div style={FIELD_STYLE}>
+              <label htmlFor="wopan-user-agent" style={LABEL_STYLE}>User-Agent</label>
+              <Input
+                id="wopan-user-agent"
+                value={state.wopanUserAgent}
+                placeholder="默认使用浏览器 User-Agent"
+                onChange={(wopanUserAgent) => onChange({ wopanUserAgent })}
+              />
+            </div>
+          </Collapse.Panel>
+        </Collapse>
+      </div>
+    );
+  }
+
+  if (driver === 'ctfile') {
+    return (
+      <div style={SECTION_STYLE}>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="ctfile-session" style={LABEL_STYLE}>开放接口 Session</label>
+          <Input
+            id="ctfile-session"
+            mode="password"
+            autoComplete="off"
+            value={state.ctfileSession}
+            onChange={(ctfileSession) => onChange({ ctfileSession })}
+            placeholder={state.ctfileHasSession ? '留空保留已保存的 Session' : '粘贴开放接口 Session'}
+          />
+          <Text size="small" type="tertiary">在城通网盘后台「开放接口登录密钥管理」中生成。</Text>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE}>存储空间</label>
+          <RadioGroup
+            type="button"
+            value={state.ctfileCloudType}
+            onChange={(e) => onChange({ ctfileCloudType: e.target.value as 'public' | 'private' })}
+          >
+            <Radio value="public">公共空间</Radio>
+            <Radio value="private">私有空间</Radio>
+          </RadioGroup>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label htmlFor="ctfile-root" style={LABEL_STYLE}>根目录 ID（可选）</label>
+          <Input
+            id="ctfile-root"
+            value={state.ctfileRootFolderId}
+            onChange={(ctfileRootFolderId) => onChange({ ctfileRootFolderId })}
+            placeholder="如 d123456，留空使用空间根目录"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (driver === 'huaweidrive') {
+    return (
+      <div style={SECTION_STYLE}>
+        <Text size="small" type="tertiary">
+          在 rclone 中用已启用云盘服务的华为应用授权，再粘贴同一应用的凭据及 Token JSON。{' '}
+          <a href="https://rclone.org/huaweidrive/" target="_blank" rel="noreferrer">rclone 授权说明</a>
+        </Text>
+        <div className="cs-grid-2">
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE} htmlFor="huawei-client-id">Client ID</label>
+            <Input id="huawei-client-id" value={state.huaweiClientId} onChange={(value) => onChange({ huaweiClientId: value })} />
+          </div>
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE} htmlFor="huawei-client-secret">Client Secret</label>
+            <Input
+              id="huawei-client-secret"
+              mode="password"
+              value={state.huaweiClientSecret}
+              placeholder={isEdit && state.huaweiHasClientSecret ? '已配置，留空沿用' : '华为应用的 OAuth Client Secret'}
+              onChange={(value) => onChange({ huaweiClientSecret: value })}
+            />
+          </div>
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE} htmlFor="huawei-token">Token JSON</label>
+          <Input
+            id="huawei-token"
+            mode="password"
+            value={state.huaweiTokenJson}
+            placeholder={isEdit && state.huaweiHasToken ? '已配置，留空沿用' : '粘贴包含 refresh_token 的 JSON'}
+            onChange={(value) => onChange({ huaweiTokenJson: value })}
+          />
+        </div>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE} htmlFor="huawei-root-folder">根目录 ID（可选）</label>
+          <Input
+            id="huawei-root-folder"
+            value={state.huaweiRootFolderId}
+            placeholder="留空使用华为云盘根目录"
+            onChange={(value) => onChange({ huaweiRootFolderId: value })}
+          />
+        </div>
+      </div>
     );
   }
 
@@ -4090,6 +4364,7 @@ export default function CreateConnectionWizard({
   const [driver, setDriver] = useState<DriverKey>('onedrive');
   const [driverSelected, setDriverSelected] = useState(false);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
+  const nutstore = driver === 'webdav' && authState.wdVendor === 'nutstore';
 
   // Step 1 connection & network state
   const [connName, setConnName] = useState('');
@@ -4129,7 +4404,9 @@ export default function CreateConnectionWizard({
   const [customExtensions, setCustomExtensions] = useState<string[]>([]);
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
-  const [pollingIntervalSec, setPollingIntervalSec] = useState(120);
+  const defaultPollingIntervalSec = nutstore ? 3600 : 120;
+  const [customPollingIntervalSec, setCustomPollingIntervalSec] = useState<number>();
+  const pollingIntervalSec = customPollingIntervalSec ?? defaultPollingIntervalSec;
   const [bwUpKbps, setBwUpKbps] = useState(0);
   const [bwDownKbps, setBwDownKbps] = useState(0);
 
@@ -4233,7 +4510,7 @@ export default function CreateConnectionWizard({
     setCustomExtensions([]);
     setRawIgnoreText('');
     setMassDeleteThresholdPct(50);
-    setPollingIntervalSec(120);
+    setCustomPollingIntervalSec(undefined);
     setBwUpKbps(0);
     setBwDownKbps(0);
 
@@ -4325,7 +4602,7 @@ export default function CreateConnectionWizard({
         return;
       }
 
-      const defaultQps = getDefaultQpsForDriver(driver);
+      const defaultQps = getDefaultQpsForDriver(driver, authState.wdVendor);
       const effectiveQps =
         defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
 
@@ -4367,6 +4644,17 @@ export default function CreateConnectionWizard({
           });
           draftRemoteRef.current = created;
           setDraftRemote(created);
+        }
+        if (driver === 'wopan') {
+          // Browsing the draft may rotate its credentials before the user returns to this step.
+          const config = draftRemoteRef.current?.config;
+          setAuthState((prev) => ({
+            ...prev,
+            wopanRefreshToken: '',
+            wopanAccessToken: '',
+            wopanHasRefreshToken: Boolean(config?.refresh_token),
+            wopanHasAccessToken: Boolean(config?.access_token),
+          }));
         }
         setConnName(trimmedConnName);
         setStep(2);
@@ -4450,8 +4738,8 @@ export default function CreateConnectionWizard({
         delete_policy: deletePolicy,
         ignore_rules: composedIgnoreRules,
         watch_enabled: true,
-        concurrency: 3,
-        scan_interval_sec: 1800,
+        concurrency: nutstore ? 1 : 3,
+        scan_interval_sec: nutstore ? pollingIntervalSec : 1800,
         delta_interval_sec: Math.max(30, pollingIntervalSec),
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
@@ -4492,7 +4780,7 @@ export default function CreateConnectionWizard({
     if (excludedTypes.length > 0) n += 1;
     if (customExtensions.length > 0 || rawIgnoreText.trim()) n += 1;
     if (massDeleteThresholdPct !== 50) n += 1;
-    if (pollingIntervalSec !== 120) n += 1;
+    if (pollingIntervalSec !== defaultPollingIntervalSec) n += 1;
     if (bwUpKbps > 0 || bwDownKbps > 0) n += 1;
     return n;
   }, [
@@ -4502,6 +4790,7 @@ export default function CreateConnectionWizard({
     rawIgnoreText,
     massDeleteThresholdPct,
     pollingIntervalSec,
+    defaultPollingIntervalSec,
     bwUpKbps,
     bwDownKbps,
   ]);
@@ -4713,11 +5002,11 @@ export default function CreateConnectionWizard({
                         style={{ width: '100%', maxWidth: 220 }}
                         min={0}
                         max={100}
-                        step={0.5}
+                        step={nutstore ? 0.1 : 0.5}
                         value={rateLimitQps}
                         onChange={(val) => setRateLimitQps(Number(val) || 0)}
                       />
-                      <span style={HINT_STYLE}>{getQpsHintForDriver(driver)}</span>
+                      <span style={HINT_STYLE}>{getQpsHintForDriver(driver, authState.wdVendor)}</span>
                     </div>
                   </div>
                 </Collapse.Panel>
@@ -5133,16 +5422,16 @@ export default function CreateConnectionWizard({
             </div>
 
             <div style={FIELD_STYLE}>
-              <label style={LABEL_STYLE}>轮询间隔（秒）</label>
+              <label style={LABEL_STYLE}>{nutstore ? '全量扫描间隔（秒）' : '轮询间隔（秒）'}</label>
               <InputNumber
                 style={{ width: '100%' }}
                 min={30}
                 max={86400}
                 step={30}
                 value={pollingIntervalSec}
-                onChange={(v) => setPollingIntervalSec(Math.max(30, Number(v) || 120))}
+                onChange={(v) => setCustomPollingIntervalSec(Number(v) ? Math.max(30, Number(v)) : undefined)}
               />
-              <span style={HINT_STYLE}>每 {pollingIntervalSec} 秒检查远端增量变更</span>
+              <span style={HINT_STYLE}>每 {pollingIntervalSec} 秒{nutstore ? '全量扫描远端目录' : '检查远端增量变更'}</span>
             </div>
           </div>
 

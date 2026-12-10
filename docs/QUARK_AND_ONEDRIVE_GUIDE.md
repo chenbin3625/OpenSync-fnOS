@@ -1,6 +1,6 @@
-# 多云盘与存储后端接入指南（WebDAV / OneDrive / 夸克 / UC / 123 / 天翼 / 移动云盘 / 115 / 阿里云盘 / 百度网盘 / SFTP / SMB / S3）
+# 多云盘与存储后端接入指南
 
-本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**移动云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储** 13 种存储驱动的详细接入步骤、参数调优建议与专有特性说明。（Google Drive 请参阅 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。）
+本指南涵盖 `opensync` 对 **WebDAV**、**OneDrive**、**夸克网盘**、**UC 网盘**、**123 云盘**、**天翼云盘**、**移动云盘**、**联通云盘**、**115 网盘**、**阿里云盘**、**百度网盘**、**城通网盘**、**SFTP**、**SMB** 与 **S3 兼容对象存储**的接入步骤、参数和专有特性。Google Drive 的配置见 [Google Drive BYOC 配置教程](GDRIVE_BYOC_GUIDE.md)。
 
 ---
 
@@ -15,7 +15,7 @@
 | **Nextcloud** | `https://<host>/remote.php/dav/files/<用户名>/` | `Nextcloud` | 选择 `Nextcloud` 会自动启用 `X-OC-Mtime` 保留文件修改时间及服务端校验和；强烈建议在 Nextcloud **个人设置 → 安全 → 设备与会话** 生成**应用专用密码**（避免启用 2FA 后无法登录）。 |
 | **OwnCloud** | `https://<host>/remote.php/dav/files/<用户名>/` | `OwnCloud` | 同 Nextcloud，支持服务端校验和与修改时间保留；推荐使用应用专用密码。 |
 | **OpenList / AList** | `http://<NAS局域网IP>:5244/dav/`（或具体子挂载路径） | `OpenList / AList` | 在 OpenList 后台为对应用户开启 **WebDAV 读取 / 管理** 权限；同一台 NAS 或局域网内建议在 **单网盘代理覆盖** 中设为 `direct` 强制直连。 |
-| **坚果云（Jianguoyun）** | `https://dav.jianguoyun.com/dav/<同步目录>/` | `标准 WebDAV (Standard)` | **禁止直接使用登录密码**！须在坚果云网页版 **账户信息 → 安全选项 → 第三方应用管理 → 添加应用** 生成专属应用密码。坚果云对免费版有较严格的请求频率限制（约 600 次 / 30 分钟），建议将 **API 限频（QPS）** 设为 `1.0`–`2.0`、任务并发设为 `1`–`2`，并适当拉长定时扫描间隔（如 `3600` 秒）。 |
+| **坚果云（Jianguoyun）** | `https://dav.jianguoyun.com/dav/` | `坚果云` | 使用坚果云账号和第三方应用密码。已有连接可在编辑认证时切换服务端类型。 |
 
 ### 2. 允许自签名 HTTPS 证书（仅限局域网）
 
@@ -26,12 +26,24 @@
 
 ### 3. 上传后自动 `Stat` 与 `mtime` 失真防护
 
-许多 WebDAV 服务端（尤其是 OpenList / AList、坚果云及通用 Nginx WebDAV）在接收 `PUT` 上传时会忽略客户端提交的文件修改时间，转而将文件 `Last-Modified` 标记为服务器落盘时刻。若不处理，下次扫描很容易误判「远端文件被修改」进而触发循环同步或冲突。
+许多 WebDAV 服务端（尤其是 OpenList / AList 及通用 Nginx WebDAV）在接收 `PUT` 上传时会忽略客户端提交的文件修改时间，转而将文件 `Last-Modified` 标记为服务器落盘时刻。若不处理，下次扫描很容易误判「远端文件被修改」进而触发循环同步或冲突。
 
 `opensync` 的 `RcloneBackend.Put` 针对 WebDAV 做了专项处理：
 - 每次文件上传成功后，引擎会**立即对远端对象执行一次 `Stat`**，将服务器实际记录的 `remote_mtime_ns` 与 `ETag` 回写到 `tree_baseline`。
 - 后续比对结合 ±1 秒容差窗口，彻底消除因 WebDAV `mtime` 不可写导致的重复传输与误判冲突。
 - 若服务端支持 WebDAV `MOVE` 方法，本地改名仍会通过服务端 `move_remote` 零流量完成；若服务端不支持 `MOVE`（返回 `ErrUnsupported`），引擎会自动降级为上传新路径 + 删旧路径。
+
+### 4. 坚果云预设
+
+1. 登录坚果云网页版，打开 **账户信息 → 安全选项 → 第三方应用管理**，为 OpenSync 生成第三方应用密码。[坚果云帮助中心](https://help.jianguoyun.com/?p=2064)
+2. 在 **网盘管理 → 添加网盘 → WebDAV** 中选择服务端类型 **坚果云**，填写坚果云账号（通常为邮箱）和生成的应用密码。服务地址留空时使用 `https://dav.jianguoyun.com/dav/`，也可填写同步目录的 HTTPS WebDAV 地址。
+3. 选择云端同步目录。连接支持文件上传和下载、目录创建、服务端移动和改名，以及文件和空目录删除。上传会记录坚果云返回的文件大小、修改时间和 ETag。
+
+通过 API 配置时，使用 `driver=webdav`，在 `config` 内设置 `vendor=nutstore`、`user`、`pass` 以及可选的 `url`。顶层 `rate_limit_qps` 留空或设为 `0` 时采用 `0.3`。分页、鉴权探测、文件操作及重试均使用连接共享的请求限频。
+
+- 免费账户每 30 分钟最多 600 次请求，付费账户最多 1500 次。`0.3` QPS 持续运行约为每 30 分钟 540 次请求。新建任务默认并发为 1，每小时全量扫描一次。已有连接切换预设时，可以将 API 请求限频设为 `0` 采用预设默认值。同一账户的其他连接、设备或应用也会占用服务端配额。[坚果云访问限制](https://help.jianguoyun.com/?p=2064)
+- 单次目录请求最多返回 750 个文件和目录。OpenSync 按 `Link` 响应头中的 `rel="next"` 请求后续页面，完整列完该目录后才参与同步比对。服务端返回 429 或 503 时，连接按 `Retry-After` 进入共享冷却，读取请求可在冷却后重试。[坚果云分页实现](https://github.com/nutstore/obsidian-nutstore-sync/blob/main/src/api/webdav.ts)
+- WebDAV 单文件上传默认上限为 500 MB，采用整文件 PUT。下载接口支持按偏移读取，同步引擎跨重试保留下载临时文件仍需要可校验的远端内容哈希。[坚果云上传限制](https://help.jianguoyun.com/?p=2064)
 
 ---
 
@@ -405,3 +417,38 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 5. 点击 **「校验 Token 并查看容量」**，成功后会自动回填昵称、会员等级与根路径。
 
 > 百度网盘 OpenAPI 不支持 0 字节文件，遇到空文件时 OpenSync 会返回明确错误而不是创建假记录；请在上传前排除空文件，或改用其他云盘保存。
+
+---
+
+## 十四、联通云盘（沃盘）配置指南
+
+1. 登录沃盘网页版，在浏览器开发者工具的「网络」中查找登录响应里的 `refresh_token`。也可登录沃盘 H5，在「应用 → 会话存储空间」中获取令牌。[沃盘网页版](https://pan.wo.cn/) · [沃盘 H5](https://panservice.mail.wo.cn/h5/wocloud_ai/login) · [OpenList 取令牌图解](https://doc.oplist.org/guide/drivers/wopan)
+2. 在 OpenSync 的添加连接向导中选择 **联通云盘（沃盘）**，填写 **Refresh Token**。可同时填写 **Access Token**，也可单独使用至少 16 字节的 Access Token。仅填写 Access Token 时，到期后需手动更新。
+3. 根目录 ID 默认 `0`。家庭空间需填写 **家庭空间 ID**，可从联通智家 App 的家庭邀请链接中读取 `groupId`。指定子目录时填目录列表返回的 `id`。家庭空间所需的根目录 ID 以账号实际返回为准。
+4. 保存连接后点击 **测试连接**，再选择同步目录。OpenSync 会加密保存续期返回的新令牌。默认直连，每秒最多发起约 3 个接口请求，可在连接设置中调整。
+
+沃盘的接口使用浏览器 User-Agent。遇到 HTTP 403 时，检查连接代理或在高级配置中填写当前浏览器的 User-Agent。HTTP 401 和沃盘的 `9999` 响应会触发一次续期，网关返回的 HTTP 403 会显示诊断信息。
+
+上传按网页协议顺序发送分片。常规分片为 8 MiB，末尾不足 8 MiB 的余量合并到末片。网络错误时可重传当前分片，应用重启后需重新上传。覆盖时驱动先上传临时文件，再把旧版本改名备份，确认新版本已发布后才清理备份。扫描遇到遗留的 `.opensync.tmp.wopan.recovery.*` 会暂停该次同步，可按错误中的路径在沃盘网页核对并恢复文件。
+
+同步依赖目录枚举、对象 ID、大小和服务端创建时间。沃盘接入目前没有远端增量游标、内容哈希或修改时间写入能力。启用客户端加密后，OpenSync 仍可直接同步，离线解密需先下载密文目录。[rclone crypt 独立解密指南](RCLONE_CRYPT_DECRYPT.md)
+
+实现采用沃盘网页的旧版协议。目录、令牌轮换、分片和文件操作已在模拟服务上验证，个人和家庭账号的线上表现仍需真实账号确认。[OpenList 沃盘驱动](https://github.com/OpenListTeam/OpenList/tree/main/drivers/wopan) · [wopan-sdk-go](https://github.com/OpenListTeam/wopan-sdk-go) · [沃盘网页上传实现](https://pan.wo.cn/js/app.fed41285e32f93629919.js)
+
+---
+
+## 十五、城通网盘 OpenAPI 配置指南
+
+1. 登录城通网盘后台，在 **开放接口登录密钥管理** 中生成或查看开放接口专用 Session。
+2. 进入 **网盘管理 → 添加网盘 → 城通网盘**，在 **开放接口 Session** 中粘贴密钥，再选择 **公共空间** 或 **私有空间**。
+3. 根目录 ID 可留空，默认使用所选空间的根目录 `d0`。也可以填写目录 ID（例如 `d123456`），把整个连接限制在该目录下。随后在任务中选择同步目录。
+
+| `config` 字段 | 用途 |
+| --- | --- |
+| `session` | 开放接口 Session，必填。出现认证失效时，在后台生成新密钥并编辑连接。 |
+| `cloud_type` | `public` 为公共空间，也是默认值。`private` 为私有空间。 |
+| `root_folder_id` | 空间内的根目录 ID，可用纯数字或 `d` 前缀格式。 |
+
+驱动标识为 `ctfile`，默认请求速率为 3 QPS。同步通过目录分页扫描获取变更，下载使用城通返回的直链，节点支持 HTTP Range 时可从已有偏移继续读取。删除会把文件或目录移入城通回收站。
+
+上传先用完整文件 MD5 和大小申请秒传。需要传输内容时，驱动按块读取数据并发送一个流式 `multipart/form-data` 请求。公开 OpenAPI 未描述独立分片提交或跨重启续传。覆盖同名文件时，OpenSync 在新文件上传并校验后切换名称。若服务端状态无法确认，错误会给出临时文件或备份的位置，以便在城通后台查看。账号配额、单文件上限和下载速度由城通决定。[城通 OpenAPI 文档](https://openapi.ctfile.com/)

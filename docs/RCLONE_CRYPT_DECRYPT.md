@@ -70,11 +70,13 @@ rclone obscure -
 打开 `rclone config file` 显示的配置文件，先配置底层存储段 `[myremote]`，再追加加密包装段 `[myremote-crypt]`：
 
 - **支持官方 `rclone` CLI 在线直连解密（6 种）**：**WebDAV、OneDrive、Google Drive、SFTP、SMB、S3 对象存储**，官方上游 `rclone` 原生内置对应驱动，可直接流式列举与解密恢复。
-- **离线本地解密 / WebDAV 桥接解密（7 种）**：**夸克网盘、UC 网盘、123 云盘、天翼云盘、115 网盘、阿里云盘、百度网盘**，官方上游 `rclone` 暂未内置对应驱动，可通过网盘客户端或网页将加密目录下载到本地后使用 `rclone` 的 `local` 后端离线解密（永久有效、零锁定），或通过 OpenList / AList 的 WebDAV 桥接在线解密。
+- **离线本地解密 / WebDAV 桥接解密**：**夸克网盘、UC 网盘、123 云盘、天翼云盘、115 网盘、阿里云盘、百度网盘、城通网盘**，官方上游 `rclone` 暂未内置对应驱动，可通过网盘客户端或网页将加密目录下载到本地后使用 `rclone` 的 `local` 后端离线解密，或通过支持对应网盘的 WebDAV 桥接在线解密。
 
 > **注意 `remote =` 路径对齐**：`opensync` 在同步任务级别将 `crypt` 挂载于任务指定的 `remote_path`（例如 `/NAS-Sync/Photos`）。因此下方 `[myremote-crypt]` 中的 `remote` 必须精确指向**该同步任务对应的远端目录**，不能多一层也不能少一层。
 
 ### 示例 A：WebDAV（Nextcloud / OwnCloud / OpenList / 坚果云）
+
+坚果云使用第三方应用密码。OpenSync 的坚果云预设支持 WebDAV 目录续页。使用下列通用 rclone CLI 配置恢复大型目录时，请通过坚果云客户端下载完整的加密目录，再用本文的本地解密方式检查和恢复。
 
 ```ini
 [myremote]

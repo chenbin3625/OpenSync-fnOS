@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/fnOS-x86%20%7C%20arm64-green.svg)](#安装)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
 
-**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、115 网盘、阿里云盘、百度网盘、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
+**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、联通云盘、115 网盘、阿里云盘、百度网盘、城通网盘、华为云空间、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
 
 ![OpenSync 主界面](docs/screenshots/dashboard.png)
 
@@ -12,7 +12,7 @@
 
 - **原生 fnOS 应用**：`.fpk` 直接安装，支持 x86 与 arm64，严格应用层目录沙箱（仅访问已授权路径），不额外暴露局域网端口。
 - **真正的双向同步**：本地与云端同时修改也能正确合并，改名、移动不会重复传输整个文件。
-- **十三种存储一站接入**：公有网盘、WebDAV、SFTP、SMB、S3 兼容对象存储都在一个界面里管理。
+- 公有网盘、WebDAV、SFTP、SMB、S3 兼容对象存储都在一个界面里管理。
 - **默认不丢数据**：冲突文件自动保留两份；大批量删除会触发熔断，核实后才继续。
 - **端到端加密可选**：开启后云端只保存密文，必要时可用官方 `rclone` 独立解密恢复。
 - **大文件与弱网友好**：阿里云盘、百度网盘、115 网盘、天翼云盘支持秒传与分片上传；阿里云盘、百度网盘支持跨重启断点续传。
@@ -62,8 +62,11 @@
 - **123 云盘**：开放平台 `client_id` / `client_secret`，或个人账号方式。
 - **天翼云盘**：个人云 / 家庭云账号密码或 `refresh_token`，支持短信二次验证与秒传。
 - **移动云盘**：中国移动云盘扫码登录或填写 `Authorization`，支持令牌自动续期、SHA-256 秒传与分片续传。
+- **联通云盘（沃盘）** 支持个人空间、家庭空间和分片上传，使用网页 `refresh_token` 自动续期。
 - **115 网盘**：115 App 扫码授权（推荐），或填写开放平台 `client_id` / `refresh_token`。
 - **阿里云盘 / 百度网盘**：填写开放平台应用凭据与 `refresh_token`；阿里云盘支持资源库 / 备份盘 / 默认盘，百度网盘支持官方或 `crack` 下载模式。
+- **城通网盘**使用「开放接口登录密钥管理」生成的 Session，可选公共空间或私有空间。
+- **华为云空间**使用已启用云盘服务的华为应用授权，填写同一应用的凭据和包含 `refresh_token` 的 Token JSON。[华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md)
 - **WebDAV / SFTP / SMB / S3**：填写地址、账号与密钥即可。
 
 保存后建议点击 **测试连接**，确认网络、账号与配额正常。所有密码、Token、Cookie 与私钥都会使用本机主密钥加密保存。
@@ -134,10 +137,13 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | 123 云盘 | 开放平台 / 个人账号 | 支持 | 支持 | 支持秒传与分片续传 |
 | 天翼云盘 | 账号密码 / Refresh Token | 支持 | 支持 | 个人云 / 家庭云，支持秒传 |
 | 移动云盘 | App 扫码 / Authorization | 支持 | 支持 | 新个人云，支持秒传与分片续传 |
+| 联通云盘（沃盘） | Refresh Token / Access Token | 支持 | 支持 | 个人空间 / 家庭空间，支持分片上传 |
 | 115 网盘 | App 扫码 / 开放平台 Token | 支持 | 支持 | 分片上传、STS 自动续期 |
 | 阿里云盘 | 开放平台 OAuth / Token | 支持 | 支持 | 资源库 / 备份盘 / 默认盘 |
 | 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |
-| WebDAV | 账号密码 / Bearer Token | 支持 | 支持 | Nextcloud、OwnCloud、OpenList 等 |
+| 城通网盘 | 开放接口 Session | 支持 | 支持 | 公共 / 私有空间，支持 MD5 秒传与流式 multipart 上传 |
+| 华为云空间 | 华为账号 OAuth Token | 支持 | 支持 | 华为 Drive REST API，支持增量扫描和分片续传 |
+| WebDAV | 账号密码 / Bearer Token / 坚果云应用密码 | 支持 | 支持 | Nextcloud、OwnCloud、OpenList、坚果云分页预设 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |
 | S3 | Access Key / Secret Key | 支持 | 支持 | AWS、R2、MinIO、OSS 等 |
@@ -179,7 +185,8 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 
 | 文档 | 内容 |
 | --- | --- |
-| [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md) | WebDAV、OneDrive、夸克、UC、123、天翼、115、阿里云盘、百度网盘、SFTP、SMB、S3 配置 |
+| [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md) | WebDAV、OneDrive、夸克、UC、123、天翼、移动云盘、沃盘、115、阿里云盘、百度网盘、城通网盘、SFTP、SMB、S3 配置 |
+| [华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md) | 应用授权、Token 导入和同步限制 |
 | [Google Drive BYOC 教程](docs/GDRIVE_BYOC_GUIDE.md) | 自建 GCP 凭证、发布应用、PKCE 回调与代理配置 |
 | [rclone crypt 恢复指南](docs/RCLONE_CRYPT_DECRYPT.md) | 不依赖本应用，使用官方 rclone 解密恢复 |
 | [技术设计](docs/DESIGN.md) | 架构、三树同步模型、数据库与 API 设计 |

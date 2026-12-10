@@ -19,6 +19,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
@@ -251,16 +252,17 @@ func (s *Server) openRemoteBackendWithProxyOptions(ctx context.Context, rem stor
 		factory = provider.NewFactory(s.factory.Storage(), nil, nil)
 	}
 	return factory.Open(ctx, provider.RemoteSpec{
-		ID:               rem.ID,
-		Revision:         rem.Revision,
-		Driver:           driver,
-		Config:           rem.Config,
-		ProxyURL:         rem.ProxyURL,
-		ResolvedProxyURL: resolvedProxyURL,
-		CryptEnabled:     rem.CryptEnabled,
-		CryptConfig:      rem.CryptConfig,
-		RateLimitQPS:     rem.RateLimitQPS,
-		RemoteRoot:       remotePath,
+		ID:                    rem.ID,
+		Revision:              rem.Revision,
+		Driver:                driver,
+		Config:                rem.Config,
+		ProxyURL:              rem.ProxyURL,
+		ResolvedProxyURL:      resolvedProxyURL,
+		CryptEnabled:          rem.CryptEnabled,
+		CryptConfig:           rem.CryptConfig,
+		RateLimitQPS:          rem.RateLimitQPS,
+		RemoteRoot:            remotePath,
+		SkipCredentialRefresh: !persistCredentialRefresh,
 	})
 }
 
@@ -344,6 +346,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
@@ -357,7 +360,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
 					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
 					k == "refresh_token" || k == "bearer_token" ||
-					k == "secret_access_key" || k == "session_token" ||
+					k == "secret_access_key" || k == "session_token" || k == "session" ||
 					k == "key_pem" || k == "key_file_pass") && strings.TrimSpace(v) == "" {
 					continue
 				}
@@ -376,6 +379,15 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				credentialsChanged = true
 			}
 		}
+		if existing.Driver == string(provider.DriverWopan) {
+			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
+			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
+				clearCredential("access_token")
+			}
+			if (refreshChanged || existing.Config["access_token"] != oldAccessToken) && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
+				clearCredential("token_expires_at")
+			}
+		}
 		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
@@ -391,6 +403,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential(key)
 			}
 		}
+		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
+			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
+				return err
+			}
+		}
 		if req.CryptConfig != nil {
 			if existing.CryptConfig == nil {
 				existing.CryptConfig = map[string]string{}
@@ -400,6 +417,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				existing.CryptConfig[k] = v
+			}
+		}
+		if existing.Driver == string(provider.DriverCtFile) && req.Config != nil {
+			if err := ctfile.ValidateConfig(existing.Config["session"], existing.Config["cloud_type"], existing.Config["root_folder_id"]); err != nil {
+				return err
 			}
 		}
 		if credentialsChanged {
@@ -576,6 +598,9 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 	defer func() {
 		latencyMs = time.Since(start).Milliseconds()
 	}()
+	if !persistCredentialRefresh && rem.Driver == string(provider.DriverWopan) {
+		ctx = provider.WithoutWopanRefresh(ctx)
+	}
 
 	var updateCredentials func(map[string]string) error
 	if persistCredentialRefresh {

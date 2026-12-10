@@ -23,9 +23,12 @@ const (
 	DriverPan123      DriverType = "pan123"
 	DriverCloud189    DriverType = "cloud189"
 	DriverCloud139    DriverType = "cloud139"
+	DriverWopan       DriverType = "wopan"
 	DriverPan115      DriverType = "pan115"
 	DriverAliyunDrive DriverType = "aliyundrive"
 	DriverBaiduPan    DriverType = "baidupan"
+	DriverCtFile      DriverType = "ctfile"
+	DriverHuaweiDrive DriverType = "huaweidrive"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
 	DriverSFTP        DriverType = "sftp"
@@ -37,8 +40,8 @@ const (
 func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
-		DriverCloud189, DriverCloud139, DriverPan115, DriverAliyunDrive, DriverBaiduPan,
-		DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
+		DriverHuaweiDrive, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
 		return false
@@ -210,6 +213,14 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultConcurrency:  2,
 			DefaultQPS:          1.5,
 		}
+	case DriverWopan:
+		return Capabilities{
+			HasFileID:          true,
+			SupportsServerMove: true,
+			PreferredHash:      HashNone,
+			DefaultConcurrency: 2,
+			DefaultQPS:         3.0,
+		}
 	case DriverAliyunDrive:
 		return Capabilities{
 			HasFileID:           true,
@@ -222,7 +233,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultConcurrency:  2,
 			DefaultQPS:          3.0,
 		}
-	case DriverBaiduPan:
+	case DriverBaiduPan, DriverCtFile:
 		return Capabilities{
 			HasFileID:           true,
 			SupportsServerMove:  true,
@@ -233,6 +244,15 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+		}
+	case DriverHuaweiDrive:
+		return Capabilities{
+			HasFileID:          true,
+			SupportsServerMove: true,
+			SupportsDelta:      true,
+			PreferredHash:      HashSHA256,
+			DefaultConcurrency: 2,
+			DefaultQPS:         3.0,
 		}
 	case DriverSFTP:
 		return Capabilities{
@@ -281,7 +301,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 type uploadResumePathCtxKey struct{}
 
 // WithUploadResumePath returns a derived context carrying a deterministic local
-// state file path that multipart-capable backends (Quark/UC, 123Pan, S3) can use
+// state file path that multipart-capable backends can use
 // to persist completed upload parts and resume seamlessly across restarts.
 func WithUploadResumePath(ctx context.Context, statePath string) context.Context {
 	if ctx == nil {
@@ -377,6 +397,11 @@ type Backend interface {
 	DeltaList(ctx context.Context, cursor string) (changes []DeltaChange, nextCursor string, resetRequired bool, err error)
 	TestConnection(ctx context.Context) error
 	Close() error
+}
+
+// DirectoryCopier optionally copies a file or directory into another directory on the same backend.
+type DirectoryCopier interface {
+	Copy(ctx context.Context, srcPath, dstDir string) error
 }
 
 // ValidateProxySetting checks whether a setting can be used by provider transports.
