@@ -218,6 +218,9 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return entry, nil
 	}
 
+	if response.File == nil || strings.TrimSpace(response.File.ID) == "" {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘直传响应缺少待确认的文件 ID", provider.ErrRecoveryRequired)
+	}
 	params := response.Resumable.Params
 	endpoint, forcePathStyle, err := normalizeUploadEndpoint(params.Endpoint, params.Bucket)
 	if err != nil {
@@ -239,6 +242,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		MinPartSize:       c.uploadMinPartSize,
 		UploadConcurrency: c.uploadConcurrency,
 		HTTPClient:        c.httpClient,
+		Pacer:             c.pacer,
 	})
 	if err != nil {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: %v", provider.ErrRecoveryRequired, err)
@@ -247,67 +251,48 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, mapUploadError(err)
 	}
 
-	entry := provider.RemoteEntry{
-		ParentID: parent.RemoteID,
-		Name:     base,
-		RelPath:  clean,
-		IsDir:    false,
-		Size:     actualSize,
-		ModTime:  modTime.UTC(),
+	c.invalidateCache(parentPath)
+	entry, err := c.confirmUpload(ctx, response.File.ID, parentPath)
+	if err != nil {
+		return provider.RemoteEntry{}, err
 	}
-	if response.File != nil {
-		if mapped, ok := c.entryFromItem(parentPath, *response.File); ok {
-			entry = mapped
-			entry.RelPath = clean
-			entry.Size = actualSize
-		} else if response.File.ID != "" {
-			entry.RemoteID = response.File.ID
-			if response.File.ParentID != "" {
-				entry.ParentID = response.File.ParentID
-			}
-		}
-	}
-	if response.File != nil && response.File.ID != "" {
-		confirmed, ok, confirmErr := c.confirmUpload(ctx, response.File.ID, parentPath)
-		if confirmErr != nil {
-			return provider.RemoteEntry{}, confirmErr
-		}
-		if ok {
-			entry = confirmed
-			entry.RelPath = clean
-			entry.Size = actualSize
-		}
-	}
+	entry.RelPath = clean
+	entry.Size = actualSize
 	if entry.ModTime.IsZero() {
 		entry.ModTime = modTime.UTC()
 	}
-	c.invalidateCache(parentPath)
-	if entry.RemoteID != "" {
-		c.cacheEntry(clean, entry)
-	}
+	c.cacheEntry(clean, entry)
 	return entry, nil
 }
 
-func (c *Client) confirmUpload(ctx context.Context, fileID, parentPath string) (provider.RemoteEntry, bool, error) {
-	for attempt := 0; attempt < 10; attempt++ {
+func (c *Client) confirmUpload(ctx context.Context, fileID, parentPath string) (provider.RemoteEntry, error) {
+	const attempts = 10
+	for attempt := range attempts {
 		item, err := c.getFile(ctx, fileID)
 		if err != nil {
-			return provider.RemoteEntry{}, false, nil
+			return provider.RemoteEntry{}, fmt.Errorf("确认迅雷云盘上传结果: %w", err)
 		}
 		if item.Phase == "" || item.Phase == "PHASE_TYPE_COMPLETE" {
 			entry, ok := c.entryFromItem(parentPath, item)
-			return entry, ok, nil
+			if !ok || entry.RemoteID != fileID || entry.IsDir {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘未返回有效的已上传文件", provider.ErrRecoveryRequired)
+			}
+			return entry, nil
 		}
-		if strings.Contains(strings.ToUpper(item.Phase), "ERROR") || strings.Contains(strings.ToUpper(item.Phase), "FAIL") {
-			return provider.RemoteEntry{}, false, fmt.Errorf("%w: 迅雷云盘上传处理失败 (%s)", provider.ErrRecoveryRequired, item.Phase)
+		phase := strings.ToUpper(item.Phase)
+		if strings.Contains(phase, "ERROR") || strings.Contains(phase, "FAIL") {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘上传处理失败 (%s)", provider.ErrRecoveryRequired, item.Phase)
+		}
+		if attempt == attempts-1 {
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return provider.RemoteEntry{}, false, nil
+			return provider.RemoteEntry{}, ctx.Err()
 		case <-time.After(time.Second):
 		}
 	}
-	return provider.RemoteEntry{}, false, nil
+	return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘上传后未能确认文件处理完成", provider.ErrRecoveryRequired)
 }
 
 func mapUploadError(err error) error {

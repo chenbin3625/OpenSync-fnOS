@@ -17,6 +17,9 @@ import (
 
 const listFilter = `{"phase":{"eq":"PHASE_TYPE_COMPLETE"},"trashed":{"eq":false}}`
 
+// ErrRootNotFound indicates that the configured root is not an available folder.
+var ErrRootNotFound = fmt.Errorf("%w: 迅雷云盘根目录不存在或不是可用目录", provider.ErrNotFound)
+
 func cleanPath(raw string) (string, error) {
 	clean := strings.Trim(raw, "/")
 	if clean == "" || clean == "." {
@@ -448,14 +451,16 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doPaced(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("迅雷云盘下载请求失败: %w", unwrapURLError(err))
+		return nil, false, fmt.Errorf("迅雷云盘下载请求失败: %w", err)
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
+		c.pacer.OnSuccess()
 		return resp.Body, false, nil
 	case http.StatusOK:
+		c.pacer.OnSuccess()
 		if offset > 0 {
 			if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
 				_ = resp.Body.Close()
@@ -489,17 +494,25 @@ func (c *Client) DeltaList(context.Context, string) ([]provider.DeltaChange, str
 	return nil, "", false, provider.ErrUnsupported
 }
 
-// TestConnection verifies the current access token against the Xunlei user endpoint.
+// TestConnection verifies the current access token and any configured root folder.
 func (c *Client) TestConnection(ctx context.Context) error {
 	err := c.do(ctx, http.MethodGet, c.authBaseURL+"/user/me", nil, nil, nil, true)
-	if err == nil {
-		return nil
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+		err = c.do(ctx, http.MethodGet, c.apiBaseURL+"/about", nil, nil, nil, true)
 	}
-	if !errors.Is(err, provider.ErrNotFound) {
+	if err != nil || c.rootFolderID == "" {
 		return mapBackendError(err)
 	}
-	if aboutErr := c.do(ctx, http.MethodGet, c.apiBaseURL+"/about", nil, nil, nil, true); aboutErr != nil {
-		return mapBackendError(aboutErr)
+	item, err := c.getFile(ctx, c.rootFolderID)
+	if errors.Is(err, provider.ErrNotFound) {
+		return ErrRootNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("检查迅雷云盘根目录: %w", err)
+	}
+	if item.ID != c.rootFolderID || !item.isDir() || item.Trashed {
+		return ErrRootNotFound
 	}
 	return nil
 }

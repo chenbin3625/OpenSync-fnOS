@@ -83,20 +83,14 @@ func (c *Client) refreshCaptchaToken(ctx context.Context, action string) error {
 	req.Header = c.baseHeaders()
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doPaced(req)
 	if err != nil {
-		return fmt.Errorf("迅雷云盘刷新验证码失败: %w", unwrapURLError(err))
+		return fmt.Errorf("迅雷云盘刷新验证码失败: %w", err)
 	}
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseSize))
 	if readErr != nil {
 		return fmt.Errorf("读取迅雷云盘验证码响应失败: %w", readErr)
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return &provider.RateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
-			Message:    "迅雷云盘验证码接口被限频",
-		}
 	}
 	if apiErr := parseAPIError(resp.StatusCode, body, "POST /shield/captcha/init"); apiErr != nil {
 		return mapBackendError(apiErr)
@@ -111,6 +105,7 @@ func (c *Client) refreshCaptchaToken(ctx context.Context, action string) error {
 	if strings.TrimSpace(parsed.CaptchaToken) == "" {
 		return fmt.Errorf("%w: 迅雷云盘验证码接口返回空 token", provider.ErrRecoveryRequired)
 	}
+	c.pacer.OnSuccess()
 	c.auth.captchaToken = strings.TrimSpace(parsed.CaptchaToken)
 	if parsed.ExpiresIn > 0 {
 		c.auth.captchaExpiresAt = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
