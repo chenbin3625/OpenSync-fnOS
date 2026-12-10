@@ -507,6 +507,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		if req.Config != nil && existing.Driver == string(provider.DriverWebDAV) {
+			if err := provider.ValidateWebDAVConfig(existing.Config); err != nil {
+				return err
+			}
+		}
 		if req.Config != nil {
 			switch provider.DriverType(existing.Driver) {
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
@@ -556,6 +561,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, engine.ErrTaskAlreadyRunning) || errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "REMOTE_UPDATE_CONFLICT", "有任务正在运行或网盘配置已变化，请刷新后重试")
+		return
+	}
+	if errors.Is(err, provider.ErrInvalidWebDAVConfig) {
+		writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
 		return
 	}
 	if err != nil {

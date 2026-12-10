@@ -16,6 +16,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 )
@@ -314,6 +315,11 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	if strings.TrimSpace(spec.ID) == "" {
 		return nil, errors.New("remote spec ID must not be empty")
 	}
+	if spec.Driver == DriverWebDAV {
+		if err := ValidateWebDAVConfig(spec.Config); err != nil {
+			return nil, err
+		}
+	}
 	compressionMode, compressionLevel, err := compression.Normalize(spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel)
 	if err != nil {
 		return nil, err
@@ -576,7 +582,9 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 
 	effectiveQPS := resolveEffectiveQPS(spec)
-	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify, effectiveQPS)
+	rcloneCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
+	tpsLimiter := accounting.NewTPSLimiter(effectiveQPS, tpsLimitBurst(effectiveQPS))
+	rcloneCtx = accounting.WithTPSLimiter(rcloneCtx, tpsLimiter)
 	var rfs fs.Fs
 	open := func() error {
 		var openErr error
@@ -613,6 +621,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		deltaClient,
 		cleanup,
 	)
+	rb.tpsLimiter = tpsLimiter
 	if nutstore != nil {
 		rb.httpPaced = true
 		rb.caps = nutstore.Capabilities()

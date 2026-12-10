@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
@@ -24,6 +26,7 @@ import (
 	_ "github.com/rclone/rclone/backend/webdav"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 )
@@ -44,6 +47,8 @@ type RcloneBackend struct {
 	rateLimitQPS       float64
 	pacer              *AdaptivePacer
 	httpPaced          bool // Nutstore paces requests and handles auth/429 in its own transport.
+	tpsMu              sync.Mutex
+	tpsLimiter         *accounting.TPSLimiter
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
@@ -198,19 +203,37 @@ func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
 			qps = cur
 		}
 	}
-	return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify, qps)
+	rctx := buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
+	if qps > 0 {
+		rctx = accounting.WithTPSLimiter(rctx, b.ensureTPSLimiter(qps))
+	}
+	return rctx
+}
+
+func (b *RcloneBackend) ensureTPSLimiter(qps float64) *accounting.TPSLimiter {
+	b.tpsMu.Lock()
+	defer b.tpsMu.Unlock()
+	if b.tpsLimiter == nil {
+		b.tpsLimiter = accounting.NewTPSLimiter(qps, tpsLimitBurst(qps))
+	} else {
+		b.tpsLimiter.SetLimit(qps, tpsLimitBurst(qps))
+	}
+	return b.tpsLimiter
+}
+
+func tpsLimitBurst(qps float64) int {
+	if qps <= 0 {
+		return 0
+	}
+	return max(int(math.Ceil(qps)), 1)
 }
 
 // buildRcloneContext returns a derived context carrying an isolated *fs.ConfigInfo configured
-// with per-remote HTTP proxy, TLS verification, and TPS rate limit settings for rclone.
-func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool, rateLimitQPS ...float64) context.Context {
+// with per-remote HTTP proxy and TLS verification settings for rclone.
+func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool) context.Context {
 	rctx, ci := fs.AddConfig(ctx)
 	ci.HTTPProxy = strings.TrimSpace(proxyURL)
 	ci.InsecureSkipVerify = insecureSkipVerify
-	if len(rateLimitQPS) > 0 && rateLimitQPS[0] > 0 {
-		ci.TPSLimit = rateLimitQPS[0]
-		ci.TPSLimitBurst = max(int(rateLimitQPS[0]+0.999), 1)
-	}
 	return rctx
 }
 

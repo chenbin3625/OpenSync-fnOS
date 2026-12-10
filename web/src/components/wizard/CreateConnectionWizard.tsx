@@ -1126,6 +1126,19 @@ export function validateAndBuildDriverConfig(params: {
     if (!url) {
       return { error: '请填写 WebDAV 服务地址 (URL)' };
     }
+    if (!nutstore) {
+      try {
+        const parsed = new URL(url);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+          return { error: 'WebDAV 服务地址必须是有效的 HTTP 或 HTTPS URL' };
+        }
+        if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+          return { error: 'WebDAV 服务地址不能包含账号密码、查询参数或片段' };
+        }
+      } catch {
+        return { error: 'WebDAV 服务地址必须是有效的 HTTP 或 HTTPS URL' };
+      }
+    }
     if (nutstore) {
       if (!/^https:\/\//i.test(url)) {
         return { error: '请填写坚果云的 HTTPS WebDAV 地址' };
