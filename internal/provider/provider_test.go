@@ -110,6 +110,12 @@ func TestDefaultCapabilities(t *testing.T) {
 		t.Fatalf("unexpected baidupan capabilities: %+v", baidu)
 	}
 
+	xunlei := DefaultCapabilities(DriverXunlei)
+	if !xunlei.HasFileID || !xunlei.SupportsServerMove || xunlei.SupportsDelta || xunlei.SupportsSetModTime ||
+		xunlei.PreferredHash != HashGCID || xunlei.DefaultQPS != 3.0 || xunlei.DefaultConcurrency != 3 {
+		t.Fatalf("unexpected xunlei capabilities: %+v", xunlei)
+	}
+
 	sftpCaps := DefaultCapabilities(DriverSFTP)
 	if sftpCaps.HasFileID || !sftpCaps.SupportsServerMove || sftpCaps.SupportsDelta || !sftpCaps.SupportsSetModTime || sftpCaps.PreferredHash != HashNone || sftpCaps.CaseInsensitive || sftpCaps.DefaultConcurrency != 3 {
 		t.Fatalf("unexpected sftp capabilities: %+v", sftpCaps)
@@ -140,6 +146,7 @@ func TestParseDriverType(t *testing.T) {
 		{" PAN115 ", DriverPan115},
 		{" AliyunDrive ", DriverAliyunDrive},
 		{" BaiduPan ", DriverBaiduPan},
+		{" XUNLEI ", DriverXunlei},
 		{"OneDrive", DriverOneDrive},
 		{"gdrive", DriverGDrive},
 		{"  SFTP ", DriverSFTP},

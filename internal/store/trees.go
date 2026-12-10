@@ -607,6 +607,12 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 			if current[key] == "" {
 				current[key] = value
 			}
+		case "device_id":
+			if current[key] == "" {
+				current[key] = value
+			}
+		case "captcha_token", "captcha_token_expires_at", "user_id":
+			current[key] = value
 		default:
 			return fmt.Errorf("invalid credential update field %q", key)
 		}

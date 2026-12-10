@@ -25,6 +25,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/webui"
 )
@@ -153,6 +154,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/v1/remotes/pan115/qr/{sid}", s.handlePan115QRCancel)
 	protected.HandleFunc("POST /api/v1/remotes/aliyundrive/verify", s.handleAliyunDriveVerify)
 	protected.HandleFunc("POST /api/v1/remotes/baidupan/verify", s.handleBaiduPanVerify)
+	protected.HandleFunc("POST /api/v1/remotes/xunlei/verify", s.handleXunleiVerify)
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
 
@@ -216,7 +218,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"supported_drivers": []string{
 			"webdav", "quark", "uc", "pan123",
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "onedrive", "gdrive", "sftp", "smb", "s3",
+			"huaweidrive", "xunlei", "onedrive", "gdrive", "sftp", "smb", "s3",
 		},
 	})
 }
@@ -423,6 +425,8 @@ func remoteTargetSummary(rem store.Remote) string {
 		return "城通网盘 (公共空间)"
 	case string(provider.DriverHuaweiDrive):
 		return "华为云空间 (Drive API)"
+	case string(provider.DriverXunlei):
+		return "迅雷云盘"
 	case string(provider.DriverOneDrive):
 		if strings.EqualFold(strings.TrimSpace(rem.Config["region"]), "cn") {
 			return "Microsoft Graph (21Vianet CN)"
@@ -659,6 +663,14 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.RateLimitQPS <= 0 {
 			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverHuaweiDrive).DefaultQPS
+		}
+	case string(provider.DriverXunlei):
+		if err := xunlei.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_XUNLEI_CONFIG", err.Error())
+			return
+		}
+		if req.RateLimitQPS <= 0 {
+			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverXunlei).DefaultQPS
 		}
 	case "sftp":
 		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {

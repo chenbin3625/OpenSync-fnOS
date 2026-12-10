@@ -1,0 +1,513 @@
+package xunlei
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+)
+
+const listFilter = `{"phase":{"eq":"PHASE_TYPE_COMPLETE"},"trashed":{"eq":false}}`
+
+func cleanPath(raw string) (string, error) {
+	clean := strings.Trim(raw, "/")
+	if clean == "" || clean == "." {
+		return "", nil
+	}
+	if !provider.ValidRelativePath(clean) {
+		return "", fmt.Errorf("无效的迅雷云盘路径: %q", raw)
+	}
+	return clean, nil
+}
+
+func splitParentBase(clean string) (parent, base string) {
+	idx := strings.LastIndexByte(clean, '/')
+	if idx < 0 {
+		return "", clean
+	}
+	return clean[:idx], clean[idx+1:]
+}
+
+func joinRelPath(parent, name string) string {
+	if parent == "" {
+		return name
+	}
+	return parent + "/" + name
+}
+
+func (c *Client) rootEntry() provider.RemoteEntry {
+	return provider.RemoteEntry{
+		RemoteID: c.rootFolderID,
+		Name:     "",
+		RelPath:  "",
+		IsDir:    true,
+	}
+}
+
+func (c *Client) entryFromItem(parentPath string, item fileItem) (provider.RemoteEntry, bool) {
+	if item.ID == "" || item.Name == "" {
+		return provider.RemoteEntry{}, false
+	}
+	if item.Trashed {
+		return provider.RemoteEntry{}, false
+	}
+	if item.Kind != kindFile && item.Kind != kindFolder {
+		return provider.RemoteEntry{}, false
+	}
+	rel := joinRelPath(parentPath, item.Name)
+	if rel != "" && !provider.ValidRelativePath(rel) {
+		return provider.RemoteEntry{}, false
+	}
+	modTime := item.ModifiedTime.Time
+	if modTime.IsZero() {
+		modTime = item.CreatedTime.Time
+	}
+	hashAlgo := provider.HashNone
+	hash := ""
+	if !item.isDir() && strings.TrimSpace(item.Hash) != "" {
+		hashAlgo = provider.HashGCID
+		hash = strings.TrimSpace(item.Hash)
+	}
+	return provider.RemoteEntry{
+		RemoteID: item.ID,
+		ParentID: item.ParentID,
+		Name:     item.Name,
+		RelPath:  rel,
+		IsDir:    item.isDir(),
+		Size:     item.Size.Int64(),
+		ModTime:  modTime.UTC(),
+		HashAlgo: hashAlgo,
+		Hash:     hash,
+	}, true
+}
+
+func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([]provider.RemoteEntry, error) {
+	c.invalidateChildren(parentPath)
+	entries := make([]provider.RemoteEntry, 0, 64)
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	for {
+		query := url.Values{
+			"space":      {c.space},
+			"__type":     {"drive"},
+			"refresh":    {"true"},
+			"__sync":     {"true"},
+			"parent_id":  {parentID},
+			"page_token": {pageToken},
+			"with_audit": {"true"},
+			"limit":      {"100"},
+			"filters":    {listFilter},
+		}
+		if c.space != "" {
+			for _, with := range []string{
+				"withCategoryDiskMountPath",
+				"withCategoryDriveCachePath",
+				"withCategoryHistoryDownloadPath",
+				"withReadOnlyFS",
+			} {
+				query.Add("with", with)
+			}
+		}
+		var page fileListResponse
+		if err := c.do(ctx, http.MethodGet, c.apiBaseURL+"/files", query, nil, &page, true); err != nil {
+			return nil, mapBackendError(err)
+		}
+		for _, item := range page.Files {
+			entry, ok := c.entryFromItem(parentPath, item)
+			if !ok {
+				continue
+			}
+			c.cacheEntry(entry.RelPath, entry)
+			entries = append(entries, entry)
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		if _, exists := seenTokens[page.NextPageToken]; exists {
+			return nil, fmt.Errorf("%w: 迅雷云盘分页 token 重复", provider.ErrRecoveryRequired)
+		}
+		seenTokens[page.NextPageToken] = struct{}{}
+		pageToken = page.NextPageToken
+	}
+	return entries, nil
+}
+
+func (c *Client) resolvePath(ctx context.Context, raw string, fresh bool) (provider.RemoteEntry, error) {
+	clean, err := cleanPath(raw)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	if clean == "" {
+		return c.rootEntry(), nil
+	}
+	if entry, ok := c.cachedEntry(clean, fresh); ok {
+		return entry, nil
+	}
+	parentPath, base := splitParentBase(clean)
+	parentEntry, err := c.resolvePath(ctx, parentPath, fresh)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	if !parentEntry.IsDir {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: %s", provider.ErrNotFound, clean)
+	}
+	entries, err := c.listFolder(ctx, parentEntry.RemoteID, parentPath)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	for _, entry := range entries {
+		if entry.Name == base {
+			return entry, nil
+		}
+	}
+	return provider.RemoteEntry{}, fmt.Errorf("%w: %s", provider.ErrNotFound, clean)
+}
+
+// List implements provider.Backend.
+func (c *Client) List(ctx context.Context, remotePath string) ([]provider.RemoteEntry, error) {
+	clean, err := cleanPath(remotePath)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := c.resolvePath(ctx, clean, provider.FreshMetadataRequired(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if !entry.IsDir {
+		return nil, fmt.Errorf("%w: %s 不是目录", provider.ErrNotFound, clean)
+	}
+	return c.listFolder(ctx, entry.RemoteID, clean)
+}
+
+// Stat implements provider.Backend.
+func (c *Client) Stat(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
+	return c.resolvePath(ctx, remotePath, provider.FreshMetadataRequired(ctx))
+}
+
+func decodeFileBody(raw []byte) (fileItem, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fileItem{}, nil
+	}
+	var direct fileItem
+	if err := json.Unmarshal(trimmed, &direct); err == nil &&
+		(direct.ID != "" || direct.Kind == kindFile || direct.Kind == kindFolder) {
+		return direct, nil
+	}
+	var wrapped struct {
+		File *fileItem `json:"file"`
+	}
+	if err := json.Unmarshal(trimmed, &wrapped); err != nil {
+		return fileItem{}, err
+	}
+	if wrapped.File == nil {
+		return fileItem{}, errors.New("迅雷云盘响应缺少文件信息")
+	}
+	return *wrapped.File, nil
+}
+
+func (c *Client) getFile(ctx context.Context, id string) (fileItem, error) {
+	if strings.TrimSpace(id) == "" {
+		return fileItem{}, fmt.Errorf("%w: 迅雷云盘文件 ID 为空", provider.ErrNotFound)
+	}
+	var raw json.RawMessage
+	query := url.Values{"space": {c.space}}
+	if err := c.do(ctx, http.MethodGet, c.apiBaseURL+"/files/"+url.PathEscape(id), query, nil, &raw, true); err != nil {
+		return fileItem{}, mapBackendError(err)
+	}
+	return decodeFileBody(raw)
+}
+
+// Mkdir implements provider.Backend.
+func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
+	clean, err := cleanPath(remotePath)
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	if clean == "" {
+		return c.rootEntry(), nil
+	}
+	parentPath, base := splitParentBase(clean)
+	if !provider.ValidRelativePath(base) {
+		return provider.RemoteEntry{}, fmt.Errorf("无效的迅雷云盘目录名: %q", base)
+	}
+	parent, err := c.resolvePath(ctx, parentPath, provider.FreshMetadataRequired(ctx))
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+	if !parent.IsDir {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: 父路径不是目录", provider.ErrNotFound)
+	}
+	var raw json.RawMessage
+	payload := map[string]any{
+		"kind":      kindFolder,
+		"name":      base,
+		"parent_id": parent.RemoteID,
+		"space":     c.space,
+	}
+	if err := c.do(ctx, http.MethodPost, c.apiBaseURL+"/files", nil, payload, &raw, true); err != nil {
+		return provider.RemoteEntry{}, mapBackendError(err)
+	}
+	c.invalidateCache(parentPath)
+	item, _ := decodeFileBody(raw)
+	entry := provider.RemoteEntry{
+		RemoteID: item.ID,
+		ParentID: parent.RemoteID,
+		Name:     base,
+		RelPath:  clean,
+		IsDir:    true,
+		ModTime:  time.Now().UTC(),
+	}
+	if entry.RemoteID != "" {
+		c.cacheEntry(clean, entry)
+	}
+	return entry, nil
+}
+
+// Delete implements provider.Backend by moving the entry to the Xunlei trash.
+func (c *Client) Delete(ctx context.Context, remotePath string) error {
+	clean, err := cleanPath(remotePath)
+	if err != nil {
+		return err
+	}
+	if clean == "" {
+		return errors.New("迅雷云盘不允许删除根目录")
+	}
+	entry, err := c.resolvePath(ctx, clean, true)
+	if err != nil {
+		return err
+	}
+	query := url.Values{"space": {c.space}}
+	err = c.do(ctx, http.MethodPatch, c.apiBaseURL+"/files/"+url.PathEscape(entry.RemoteID)+"/trash", query, map[string]any{}, nil, true)
+	if err != nil {
+		return mapBackendError(err)
+	}
+	parentPath, _ := splitParentBase(clean)
+	c.invalidateCache(parentPath)
+	c.invalidateCache(clean)
+	return nil
+}
+
+func (c *Client) rename(ctx context.Context, id, name string) error {
+	payload := map[string]any{"name": name, "space": c.space}
+	if err := c.do(ctx, http.MethodPatch, c.apiBaseURL+"/files/"+url.PathEscape(id), nil, payload, nil, true); err != nil {
+		return mapBackendError(err)
+	}
+	return nil
+}
+
+func (c *Client) batchMove(ctx context.Context, id, parentID string) error {
+	payload := map[string]any{
+		"to":    map[string]string{"parent_id": parentID},
+		"ids":   []string{id},
+		"space": c.space,
+	}
+	if err := c.do(ctx, http.MethodPost, c.apiBaseURL+"/files:batchMove", nil, payload, nil, true); err != nil {
+		return mapBackendError(err)
+	}
+	return nil
+}
+
+// Move implements provider.Backend, supporting rename, cross-directory move, or both.
+func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
+	src, err := cleanPath(srcPath)
+	if err != nil {
+		return err
+	}
+	dst, err := cleanPath(dstPath)
+	if err != nil {
+		return err
+	}
+	if src == "" || dst == "" {
+		return errors.New("迅雷云盘移动需要非空源路径和目标路径")
+	}
+	if src == dst {
+		return nil
+	}
+	srcEntry, err := c.resolvePath(ctx, src, true)
+	if err != nil {
+		return err
+	}
+	srcParent, srcBase := splitParentBase(src)
+	dstParent, dstBase := splitParentBase(dst)
+	if !provider.ValidRelativePath(dstBase) {
+		return fmt.Errorf("无效的迅雷云盘目标名称: %q", dstBase)
+	}
+	if srcParent != dstParent {
+		if dstParent == "" {
+			if err := c.batchMove(ctx, srcEntry.RemoteID, c.rootFolderID); err != nil {
+				return err
+			}
+		} else {
+			parentEntry, err := c.resolvePath(ctx, dstParent, true)
+			if err != nil {
+				return err
+			}
+			if !parentEntry.IsDir {
+				return fmt.Errorf("%w: 目标父路径不是目录", provider.ErrNotFound)
+			}
+			if err := c.batchMove(ctx, srcEntry.RemoteID, parentEntry.RemoteID); err != nil {
+				return err
+			}
+		}
+	}
+	if srcBase != dstBase {
+		if err := c.rename(ctx, srcEntry.RemoteID, dstBase); err != nil {
+			return err
+		}
+	}
+	c.invalidateCache(srcParent)
+	c.invalidateCache(dstParent)
+	c.invalidateCache(src)
+	c.invalidateCache(dst)
+	return nil
+}
+
+// Copy implements provider.DirectoryCopier via the server-side batch copy API.
+func (c *Client) Copy(ctx context.Context, srcPath, dstDir string) error {
+	src, err := cleanPath(srcPath)
+	if err != nil {
+		return err
+	}
+	dst, err := cleanPath(dstDir)
+	if err != nil {
+		return err
+	}
+	srcEntry, err := c.resolvePath(ctx, src, true)
+	if err != nil {
+		return err
+	}
+	dstEntry, err := c.resolvePath(ctx, dst, true)
+	if err != nil {
+		return err
+	}
+	if !dstEntry.IsDir {
+		return fmt.Errorf("%w: 复制目标不是目录", provider.ErrNotFound)
+	}
+	payload := map[string]any{
+		"to":    map[string]string{"parent_id": dstEntry.RemoteID},
+		"ids":   []string{srcEntry.RemoteID},
+		"space": c.space,
+	}
+	if err := c.do(ctx, http.MethodPost, c.apiBaseURL+"/files:batchCopy", nil, payload, nil, true); err != nil {
+		return mapBackendError(err)
+	}
+	c.invalidateCache(dst)
+	return nil
+}
+
+// Open implements provider.Backend and supports byte offsets via HTTP Range.
+func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("无效的迅雷云盘下载偏移: %d", offset)
+	}
+	entry, err := c.resolvePath(ctx, remotePath, provider.FreshMetadataRequired(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if entry.IsDir {
+		return nil, fmt.Errorf("%w: %s 不是文件", provider.ErrNotFound, remotePath)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		item, err := c.getFile(ctx, entry.RemoteID)
+		if err != nil {
+			return nil, err
+		}
+		link := strings.TrimSpace(item.WebContentLink)
+		if link == "" {
+			for _, media := range item.Medias {
+				if candidate := strings.TrimSpace(media.Link.URL); candidate != "" {
+					link = candidate
+					break
+				}
+			}
+		}
+		if link == "" {
+			return nil, fmt.Errorf("%w: 迅雷云盘未返回下载链接", provider.ErrUnsupported)
+		}
+		reader, retry, err := c.openDownload(ctx, link, offset)
+		if err == nil {
+			return reader, nil
+		}
+		lastErr = err
+		if !retry || attempt == 1 {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) openDownload(ctx context.Context, link string, offset int64) (io.ReadCloser, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("迅雷云盘下载链接无效: %w", err)
+	}
+	req.Header.Set("User-Agent", c.downloadUserAgent)
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("迅雷云盘下载请求失败: %w", unwrapURLError(err))
+	}
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		return resp.Body, false, nil
+	case http.StatusOK:
+		if offset > 0 {
+			if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
+				_ = resp.Body.Close()
+				if errors.Is(err, io.EOF) {
+					return io.NopCloser(strings.NewReader("")), false, nil
+				}
+				return nil, false, fmt.Errorf("迅雷云盘跳过下载偏移失败: %w", err)
+			}
+		}
+		return resp.Body, false, nil
+	case http.StatusRequestedRangeNotSatisfiable:
+		_ = resp.Body.Close()
+		return io.NopCloser(strings.NewReader("")), false, nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		return nil, true, fmt.Errorf("%w: 迅雷云盘下载链接已过期", provider.ErrAuthExpired)
+	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		return nil, false, mapBackendError(&APIError{
+			StatusCode: resp.StatusCode,
+			Message:    http.StatusText(resp.StatusCode),
+			Operation:  "GET download",
+		})
+	}
+}
+
+// DeltaList is unsupported by Xunlei Pan; callers should use paginated List.
+func (c *Client) DeltaList(context.Context, string) ([]provider.DeltaChange, string, bool, error) {
+	return nil, "", false, provider.ErrUnsupported
+}
+
+// TestConnection verifies the current access token against the Xunlei user endpoint.
+func (c *Client) TestConnection(ctx context.Context) error {
+	err := c.do(ctx, http.MethodGet, c.authBaseURL+"/user/me", nil, nil, nil, true)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, provider.ErrNotFound) {
+		return mapBackendError(err)
+	}
+	if aboutErr := c.do(ctx, http.MethodGet, c.apiBaseURL+"/about", nil, nil, nil, true); aboutErr != nil {
+		return mapBackendError(aboutErr)
+	}
+	return nil
+}

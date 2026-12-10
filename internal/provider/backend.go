@@ -29,6 +29,7 @@ const (
 	DriverBaiduPan    DriverType = "baidupan"
 	DriverCtFile      DriverType = "ctfile"
 	DriverHuaweiDrive DriverType = "huaweidrive"
+	DriverXunlei      DriverType = "xunlei"
 	DriverOneDrive    DriverType = "onedrive"
 	DriverGDrive      DriverType = "gdrive"
 	DriverSFTP        DriverType = "sftp"
@@ -41,7 +42,7 @@ func (d DriverType) Valid() bool {
 	switch d {
 	case DriverWebDAV, DriverQuark, DriverUC, DriverPan123,
 		DriverCloud189, DriverCloud139, DriverWopan, DriverPan115, DriverAliyunDrive, DriverBaiduPan, DriverCtFile,
-		DriverHuaweiDrive, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
+		DriverHuaweiDrive, DriverXunlei, DriverOneDrive, DriverGDrive, DriverSFTP, DriverSMB, DriverS3:
 		return true
 	default:
 		return false
@@ -66,6 +67,7 @@ const (
 	HashSHA1     HashAlgo = "sha1"
 	HashSHA256   HashAlgo = "sha256"
 	HashQuickXor HashAlgo = "quickxor"
+	HashGCID     HashAlgo = "gcid"
 )
 
 // Sentinel errors returned by storage providers for consistent engine classification.
@@ -253,6 +255,18 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			PreferredHash:      HashSHA256,
 			DefaultConcurrency: 2,
 			DefaultQPS:         3.0,
+		}
+	case DriverXunlei:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashGCID,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          3.0,
 		}
 	case DriverSFTP:
 		return Capabilities{
