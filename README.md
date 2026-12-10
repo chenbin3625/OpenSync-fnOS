@@ -132,6 +132,10 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | --- | --- | :---: | :---: | --- |
 | OneDrive | OAuth / Device Code | 支持 | 支持 | 国际版、世纪互联、SharePoint |
 | Google Drive | OAuth / PKCE / `rclone authorize` | 支持 | 支持 | 支持共享云端硬盘 |
+| Dropbox | OAuth Token / BYOC | 支持 | 支持 | 官方 API，DropboxHash 内容校验 |
+| MEGA | 账号密码 / 2FA | 支持 | 支持 | 非官方 `go-mega` 接口，允许重复文件名 |
+| pCloud | OAuth Token / 账号密码 | 支持 | 支持 | 美国 / 欧洲区域，按区域选择哈希 |
+| iCloud Drive | Apple ID + 2FA + `trust_token` | 支持 | 支持 | 仅 Drive；trust token 约 30 天需重新授权 |
 | 夸克网盘 | 扫码登录 / Cookie | 支持 | 支持 | 纯 Go 实现，支持分片续传 |
 | UC 网盘 | Cookie | 支持 | 支持 | 与夸克共用驱动 |
 | 123 云盘 | 开放平台 / 个人账号 | 支持 | 支持 | 支持秒传与分片续传 |
@@ -143,6 +147,9 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | 百度网盘 | 开放平台 OAuth / Token | 支持 | 支持 | 分片续传；不支持 0 字节文件 |
 | 城通网盘 | 开放接口 Session | 支持 | 支持 | 公共 / 私有空间，支持 MD5 秒传与流式 multipart 上传 |
 | 华为云空间 | 华为账号 OAuth Token | 支持 | 支持 | 华为 Drive REST API，支持增量扫描和分片续传 |
+| WPS 云盘 | 浏览器 Cookie | 支持 | 支持 | 个人 / 企业空间，隐藏文件名自动映射 |
+| 迅雷云盘 | Refresh Token / Access Token | 支持 | 支持 | 云盘直传；推荐使用 Refresh Token |
+| PikPak | Refresh Token / 账号密码 | 支持 | 支持 | OSS 分片上传与跨重启续传 |
 | WebDAV | 账号密码 / Bearer Token / 坚果云应用密码 | 支持 | 支持 | Nextcloud、OwnCloud、OpenList、坚果云分页预设 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |

@@ -1,6 +1,6 @@
 # opensync 详细技术设计方案
 
-> 基于已确认决策定型：**方案 B（Go 原生 fpk + rclone 当库 + 自研三树同步引擎）**｜**开源**｜**首发：WebDAV、夸克网盘、OneDrive、Google Drive（v0.6.0 已扩展至 9 大存储驱动）**｜**仅管理员使用、单用户、无应用内鉴权**｜**后端 Go + 前端 React / TypeScript / Semi Design**。
+> 基于已确认决策定型：**方案 B（Go 原生 fpk + rclone 当库 + 自研三树同步引擎）**｜**开源**｜**当前共 24 个存储驱动，新增 WPS、迅雷、PikPak、Dropbox、MEGA、pCloud、iCloud Drive**｜**仅管理员使用、单用户、无应用内鉴权**｜**后端 Go + 前端 React / TypeScript / Semi Design**。
 
 > [!NOTE]
 > **v0.6.0 架构演进同步说明（保留下方初稿设计脉络）**

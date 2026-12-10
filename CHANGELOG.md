@@ -4,6 +4,22 @@
 
 ---
 
+## [Unreleased]
+
+### 新增（Added）
+
+- 新增 **WPS 云盘**（浏览器 Cookie，个人 / 企业空间，隐藏文件名双向映射）。
+- 新增 **迅雷云盘**（Refresh Token / Access Token，内置验证码签名与纯 Go S3 直传）。
+- 新增 **PikPak**（Refresh Token / 账号密码，OSS 分片上传、跨重启续传与 MD5 秒传）。
+- 新增 **Dropbox、MEGA、pCloud、iCloud Drive** 四个 rclone 驱动；Dropbox 增加 DropboxHash 本地扫描校验，pCloud 按美国 / 欧洲区域自动选择 MD5 / SHA1。
+- 前端向导接入上述 7 个驱动的认证表单、验证接口和连接摘要。
+
+### 说明（Notes）
+
+- iCloud Drive 使用网页认证协议，`trust_token` 约 30 天失效，需要人工重新授权；仅支持 iCloud Drive，不支持 iCloud Photos。
+- MEGA 使用社区非官方 `go-mega` 实现，连续登录或高频操作可能触发临时限制。
+- 迅雷与 WPS 属于非官方客户端协议，协议变动时可能需要跟进适配。
+
 ## [v0.17.2] - 2026-12-10
 
 ### 修正（Fixed）
