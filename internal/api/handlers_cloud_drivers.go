@@ -1221,15 +1221,17 @@ func (s *Server) handleCloud139QRCancel(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Cookie   string `json:"cookie"`
-		Mode     string `json:"mode"`
-		ProxyURL string `json:"proxy_url"`
+		Cookie    string `json:"cookie"`
+		Mode      string `json:"mode"`
+		UserAgent string `json:"user_agent"`
+		ProxyURL  string `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Cookie) == "" || strings.TrimSpace(req.Cookie) == "********" {
+	cookie := provider.NormalizeWPSCookie(req.Cookie)
+	if cookie == "" {
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先粘贴 WPS 浏览器 Cookie（至少包含 wps_sid）")
 		return
 	}
@@ -1242,8 +1244,9 @@ func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
 	defer httpClient.CloseIdleConnections()
 
 	opts := provider.WPSOptions{
-		Cookie:       strings.TrimSpace(req.Cookie),
+		Cookie:       cookie,
 		Mode:         strings.TrimSpace(req.Mode),
+		UserAgent:    req.UserAgent,
 		HTTPClient:   httpClient,
 		ProxyURL:     proxyURL,
 		RateLimitQPS: provider.DefaultCapabilities(provider.DriverWPS).DefaultQPS,
