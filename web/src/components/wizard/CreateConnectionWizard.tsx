@@ -1291,18 +1291,24 @@ export function validateAndBuildDriverConfig(params: {
     if ('error' in built) return { error: built.error };
     return { config: built.config };
   } else if (driver === 'wopan') {
-    const refreshToken = state.wopanRefreshToken.trim();
-    const accessToken = state.wopanAccessToken.trim();
+    const refreshToken = isMaskedPlaceholder(state.wopanRefreshToken) ? '' : state.wopanRefreshToken.trim();
+    const accessToken = isMaskedPlaceholder(state.wopanAccessToken) ? '' : state.wopanAccessToken.trim();
     if (accessToken && new TextEncoder().encode(accessToken).length < 16) {
       return { error: '沃盘 Access Token 至少需要 16 字节' };
     }
-    if (!refreshToken && !accessToken && !state.wopanHasRefreshToken && !state.wopanHasAccessToken) {
-      return { error: '请填写沃盘 Refresh Token 或 Access Token' };
+    const hasSavedCredential = isEdit && (state.wopanHasRefreshToken || state.wopanHasAccessToken);
+    if (!refreshToken && !accessToken && !hasSavedCredential) {
+      return { error: '请填写沃盘 Refresh Token 或至少 16 字节的 Access Token' };
     }
+    const rootFolderId = state.wopanRootFolderId.trim() || '0';
+    const familyId = state.wopanFamilyId.trim();
+    const invalidId = (value: string) => value === '.' || value === '..' || /[/\\\p{Cc}]/u.test(value);
+    if (invalidId(rootFolderId)) return { error: '沃盘根目录 ID 无效' };
+    if (familyId && invalidId(familyId)) return { error: '沃盘家庭空间 ID 无效' };
     if (refreshToken) config.refresh_token = refreshToken;
     if (accessToken) config.access_token = accessToken;
-    config.root_folder_id = state.wopanRootFolderId.trim() || '0';
-    config.family_id = state.wopanFamilyId.trim();
+    config.root_folder_id = rootFolderId;
+    config.family_id = familyId;
     config.user_agent = state.wopanUserAgent.trim();
   } else if (driver === 'pan115') {
     if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
@@ -5192,9 +5198,10 @@ export default function CreateConnectionWizard({
         notify.warning('已选择自定义代理，请填写代理地址（如 http://127.0.0.1:7890）');
         return;
       }
+      const editingWopanDraft = driver === 'wopan' && draftRemoteRef.current?.driver === driver;
       const built = validateAndBuildDriverConfig({
         driver,
-        mode: 'create',
+        mode: editingWopanDraft ? 'edit' : 'create',
         state: authState,
       });
       if ('error' in built) {

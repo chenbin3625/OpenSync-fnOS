@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
@@ -58,11 +59,71 @@ var (
 	_ provider.PacerProvider = (*Client)(nil)
 )
 
-func NewClient(opts provider.WopanOptions) (*Client, error) {
-	accessToken := strings.TrimSpace(opts.AccessToken)
-	refreshToken := strings.TrimSpace(opts.RefreshToken)
+// ValidateConfig checks the merged credentials and any newly entered Access Token.
+// Older connections can still renew an unusable cached Access Token.
+func ValidateConfig(config map[string]string, newAccessToken string) error {
+	if token := provider.NormalizeWopanToken(newAccessToken); token != "" && len(token) < provider.WopanMinAccessTokenLength {
+		return fmt.Errorf("沃盘 Access Token 至少需要 %d 字节", provider.WopanMinAccessTokenLength)
+	}
+	if err := validateCredentials(provider.NormalizeWopanToken(config["access_token"]), provider.NormalizeWopanToken(config["refresh_token"])); err != nil {
+		return err
+	}
+	return validateSpaceIDs(config["root_folder_id"], config["family_id"])
+}
+
+func validateSpaceIDs(root, family string) error {
+	if root = strings.TrimSpace(root); root != "" && !validIdentifier(root) {
+		return fmt.Errorf("沃盘根目录 ID %q 无效", root)
+	}
+	if family = strings.TrimSpace(family); family != "" && !validIdentifier(family) {
+		return fmt.Errorf("沃盘家庭空间 ID %q 无效", family)
+	}
+	return nil
+}
+
+// NormalizeConfig stores usable credentials and the canonical space selector.
+func NormalizeConfig(config map[string]string) {
+	if config == nil {
+		return
+	}
+	for _, key := range []string{"access_token", "refresh_token", "token_expires_at"} {
+		if value := provider.NormalizeWopanToken(config[key]); value != "" {
+			config[key] = value
+		} else {
+			delete(config, key)
+		}
+	}
+	root := strings.TrimSpace(config["root_folder_id"])
+	if root == "" {
+		root = "0"
+	}
+	config["root_folder_id"] = root
+	if family := strings.TrimSpace(config["family_id"]); family != "" {
+		config["family_id"] = family
+	} else {
+		delete(config, "family_id")
+	}
+}
+
+func validIdentifier(value string) bool {
+	return provider.ValidRelativePath(value) && !strings.Contains(value, "/") && !strings.ContainsFunc(value, unicode.IsControl)
+}
+
+func validateCredentials(accessToken, refreshToken string) error {
 	if len(accessToken) < provider.WopanMinAccessTokenLength && refreshToken == "" {
-		return nil, fmt.Errorf("%w: 请填写沃盘 Refresh Token 或至少 16 字节的 Access Token", provider.ErrAuthExpired)
+		return fmt.Errorf("%w: 请填写沃盘 Refresh Token 或至少 %d 字节的 Access Token", provider.ErrAuthExpired, provider.WopanMinAccessTokenLength)
+	}
+	return nil
+}
+
+func NewClient(opts provider.WopanOptions) (*Client, error) {
+	accessToken := provider.NormalizeWopanToken(opts.AccessToken)
+	refreshToken := provider.NormalizeWopanToken(opts.RefreshToken)
+	if err := validateCredentials(accessToken, refreshToken); err != nil {
+		return nil, err
+	}
+	if err := validateSpaceIDs(opts.RootFolderID, opts.FamilyID); err != nil {
+		return nil, err
 	}
 	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
 	if apiBase == "" {
@@ -116,6 +177,8 @@ func NewClient(opts provider.WopanOptions) (*Client, error) {
 	pacer := opts.Pacer
 	if pacer == nil {
 		pacer = provider.NewAdaptivePacer(qps, 4)
+	} else {
+		qps = pacer.BaseQPS()
 	}
 	session := opts.Session
 	if session == nil {
@@ -219,8 +282,8 @@ func (c *Client) refresh(ctx context.Context, refreshToken string) (provider.OAu
 	if err := c.dispatch(ctx, "api-user", "AppRefreshToken", "", param, &token); err != nil {
 		return provider.OAuthToken{}, err
 	}
-	token.AccessToken = strings.TrimSpace(token.AccessToken)
-	token.RefreshToken = strings.TrimSpace(token.RefreshToken)
+	token.AccessToken = provider.NormalizeWopanToken(token.AccessToken)
+	token.RefreshToken = provider.NormalizeWopanToken(token.RefreshToken)
 	if token.ExpiresIn > 0 {
 		token.Expiry = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
 	}
@@ -281,15 +344,19 @@ func (c *Client) dispatch(ctx context.Context, channel, op, token string, params
 		req.Header.Set("Accesstoken", token)
 	}
 	var res dispatcherResponse
-	if err := c.doJSON(req, c.apiClient, op, &res); err != nil {
+	retryHeader, err := c.doJSON(req, c.apiClient, op, &res)
+	if err != nil {
 		if op == "AppRefreshToken" && statusCode(err) == http.StatusBadRequest {
 			return fmt.Errorf("%w: 沃盘拒绝了 Refresh Token", provider.ErrAuthExpired)
 		}
 		return err
 	}
+	if res.Status == "429" || res.Rsp.Code == "429" {
+		return c.rateLimited(op, retryHeader)
+	}
 	if res.Status != "200" {
 		if status, err := strconv.Atoi(res.Status); err == nil && status >= 400 && status < 600 {
-			return responseError(op, status, "")
+			return responseError(op, status)
 		}
 		return fmt.Errorf("沃盘 %s 返回异常状态 %q", op, res.Status)
 	}
@@ -297,9 +364,6 @@ func (c *Client) dispatch(ctx context.Context, channel, op, token string, params
 		switch res.Rsp.Code {
 		case "9999", "401", "invalid_grant", "invalid_token":
 			return fmt.Errorf("%w: 沃盘 %s (代码 %s)", provider.ErrAuthExpired, op, res.Rsp.Code)
-		case "429":
-			c.pacer.OnRateLimit(0)
-			return &provider.RateLimitError{Message: "沃盘 " + op}
 		case "404":
 			return fmt.Errorf("%w: 沃盘 %s", provider.ErrNotFound, op)
 		default:
@@ -311,6 +375,7 @@ func (c *Client) dispatch(ctx context.Context, channel, op, token string, params
 			return fmt.Errorf("解析沃盘 %s 响应: %w", op, err)
 		}
 	}
+	c.pacer.OnSuccess()
 	return nil
 }
 
@@ -320,27 +385,27 @@ func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Referer", webOrigin+"/")
 }
 
-func (c *Client) doJSON(req *http.Request, client *http.Client, op string, out any) error {
+func (c *Client) doJSON(req *http.Request, client *http.Client, op string, out any) (string, error) {
 	resp, err := c.do(req, client, op)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return responseError(op, resp.StatusCode, resp.Header.Get("Retry-After"))
+		return "", responseError(op, resp.StatusCode)
 	}
 	const maxJSON = 8 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
 	if err != nil {
-		return &requestFailure{message: fmt.Sprintf("读取沃盘 %s 响应: %v", op, err), transient: true}
+		return "", &requestFailure{message: fmt.Sprintf("读取沃盘 %s 响应: %v", op, err), transient: true}
 	}
 	if len(data) > maxJSON {
-		return fmt.Errorf("沃盘 %s 响应过大", op)
+		return "", fmt.Errorf("沃盘 %s 响应过大", op)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("解析沃盘 %s 响应: %w", op, err)
+		return "", fmt.Errorf("解析沃盘 %s 响应: %w", op, err)
 	}
-	return nil
+	return resp.Header.Get("Retry-After"), nil
 }
 
 func (c *Client) do(req *http.Request, client *http.Client, op string) (*http.Response, error) {
@@ -356,9 +421,8 @@ func (c *Client) do(req *http.Request, client *http.Client, op string) (*http.Re
 		return nil, &requestFailure{message: "沃盘 " + op + " 网络请求失败", transient: true}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		c.pacer.OnRateLimit(retryAfter(resp.Header.Get("Retry-After")))
-	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		c.pacer.OnSuccess()
+		resp.Body.Close()
+		return nil, c.rateLimited(op, resp.Header.Get("Retry-After"))
 	}
 	return resp, nil
 }
@@ -379,12 +443,10 @@ func statusCode(err error) int {
 	return 0
 }
 
-func responseError(op string, status int, retryHeader string) error {
+func responseError(op string, status int) error {
 	switch status {
 	case http.StatusUnauthorized:
 		return fmt.Errorf("%w: 沃盘 %s 返回 HTTP 401", provider.ErrAuthExpired, op)
-	case http.StatusTooManyRequests:
-		return &provider.RateLimitError{RetryAfter: retryAfter(retryHeader), Message: "沃盘 " + op}
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: 沃盘 %s 返回 HTTP 404", provider.ErrNotFound, op)
 	case http.StatusForbidden:
@@ -397,14 +459,11 @@ func responseError(op string, status int, retryHeader string) error {
 	}
 }
 
-func retryAfter(value string) time.Duration {
-	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if at, err := http.ParseTime(value); err == nil {
-		return max(time.Until(at), 0)
-	}
-	return 0
+func (c *Client) rateLimited(op, retryHeader string) error {
+	return c.pacer.RecordRateLimit(&provider.RateLimitError{
+		RetryAfter: provider.ParseRetryAfter(retryHeader, time.Now()),
+		Message:    "沃盘 " + op,
+	})
 }
 
 func (c *Client) retry(ctx context.Context, safeToRetry bool, fn func() error) error {
@@ -414,14 +473,13 @@ func (c *Client) retry(ctx context.Context, safeToRetry bool, fn func() error) e
 			return err
 		}
 		var retryable *requestFailure
-		var rateLimit *provider.RateLimitError
 		delay := time.Duration(1<<attempt) * 200 * time.Millisecond
 		switch {
-		case errors.As(err, &rateLimit):
-			delay = max(delay, rateLimit.RetryAfter)
-			if delay > 3*time.Second {
+		case errors.Is(err, provider.ErrRateLimited):
+			if max(provider.RateLimitRetryAfter(err), c.pacer.CooldownRemaining()) > provider.MaxInlineRetryAfter {
 				return err
 			}
+			continue // The next HTTP request waits through the shared cooldown.
 		case errors.As(err, &retryable) && retryable.transient:
 		default:
 			return err

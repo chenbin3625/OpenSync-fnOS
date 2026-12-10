@@ -26,6 +26,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wopan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
@@ -765,12 +766,11 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case string(provider.DriverWopan):
-		refresh := strings.TrimSpace(req.Config["refresh_token"])
-		access := strings.TrimSpace(req.Config["access_token"])
-		if (refresh == "" || refresh == "********") && len(access) < provider.WopanMinAccessTokenLength {
-			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", "请填写沃盘 Refresh Token 或至少 16 字节的 Access Token")
+		if err := wopan.ValidateConfig(req.Config, req.Config["access_token"]); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", err.Error())
 			return
 		}
+		wopan.NormalizeConfig(req.Config)
 	case string(provider.DriverCtFile):
 		if err := ctfile.ValidateConfig(req.Config["session"], req.Config["cloud_type"], req.Config["root_folder_id"]); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_CTFILE_CONFIG", err.Error())

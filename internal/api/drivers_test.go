@@ -96,8 +96,17 @@ func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
 		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
 		return rec
 	}
-	if rec := request(http.MethodPost, "/api/v1/remotes", `{"driver":"wopan","name":"沃盘"}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("missing credentials: %d %s", rec.Code, rec.Body.String())
+	for _, config := range []string{
+		`{}`,
+		`{"refresh_token":" ******** ","access_token":"****************"}`,
+		`{"refresh_token":"mock-refresh-token","access_token":"short"}`,
+		`{"refresh_token":"mock-refresh-token","root_folder_id":"/a/b"}`,
+		`{"refresh_token":"mock-refresh-token","family_id":".."}`,
+	} {
+		body := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","config":%s}`, config)
+		if rec := request(http.MethodPost, "/api/v1/remotes", body); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_WOPAN_CONFIG") {
+			t.Fatalf("invalid configuration should fail on create: %d %s", rec.Code, rec.Body.String())
+		}
 	}
 	create := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","proxy_url":"direct","rate_limit_qps":100,"config":{"refresh_token":"mock-initial-refresh-token","api_base_url":%q}}`, cloud.URL)
 	rec := request(http.MethodPost, "/api/v1/remotes", create)
@@ -127,13 +136,40 @@ func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "备份") || refreshes.Load() != 1 {
 		t.Fatalf("browse refreshed connection: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":"mock-updated-refresh-token","access_token":"********","root_folder_id":"0","family_id":"","user_agent":"browser"}}`)
+	for _, config := range []string{`{"access_token":"short"}`, `{"root_folder_id":"../file"}`, `{"family_id":"group/subgroup"}`} {
+		if rec := request(http.MethodPut, base, `{"config":`+config+`}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid configuration should fail on edit: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":" ******** ","access_token":"[REDACTED]"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit with masked credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil || rem.Config["refresh_token"] != "mock-rotated-refresh-token" || rem.Config["access_token"] != "mock-rotated-access-token" || rem.Config["token_expires_at"] == "" {
+		t.Fatalf("masked edit damaged persisted credentials: %v", err)
+	}
+	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":"mock-updated-refresh-token","access_token":"********","token_expires_at":" ******** ","root_folder_id":"0","family_id":"","user_agent":"browser"}}`)
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "mock-updated-refresh-token") {
 		t.Fatalf("update refresh token: %d %s", rec.Code, rec.Body.String())
 	}
 	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
 	if err != nil || rem.Config["refresh_token"] != "mock-updated-refresh-token" || rem.Config["access_token"] != "" || rem.Config["token_expires_at"] != "" {
 		t.Fatalf("credential edit retained a stale access token: %v", err)
+	}
+
+	accessOnly := fmt.Sprintf(`{"driver":"wopan","name":"沃盘短期连接","proxy_url":"direct","config":{"refresh_token":"********","access_token":" mock-rotated-access-token ","api_base_url":%q}}`, cloud.URL)
+	rec = request(http.MethodPost, "/api/v1/remotes", accessOnly)
+	created.Data = store.Remote{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated || created.Data.Config["access_token"] != "********" || created.Data.RateLimitQPS != 3 {
+		t.Fatalf("access-only create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil || rem.Config["access_token"] != "mock-rotated-access-token" || rem.Config["refresh_token"] != "" {
+		t.Fatalf("access-only credentials saved incorrectly: %v", err)
+	}
+	if _, _, err := srv.probeRemoteConnection(ctx, rem, "direct", false); err != nil || refreshes.Load() != 1 {
+		t.Fatalf("read-only connection probe with valid access token: %v", err)
 	}
 }
 
