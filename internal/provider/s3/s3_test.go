@@ -49,6 +49,12 @@ type mockMultipartSession struct {
 	sse          string
 }
 
+type mockRawResponse struct {
+	status  int
+	body    string
+	headers map[string]string
+}
+
 type mockS3Server struct {
 	mu sync.Mutex
 
@@ -64,23 +70,25 @@ type mockS3Server struct {
 	nextUploadN int
 
 	// Observability & fault injection knobs
-	lastAuthHeader      string
-	lastRequestHost     string
-	lastRequestPath     string
-	headBucket405       bool
-	ignoreRangeHeader   bool
-	deleteReturns404    bool
-	listPageSize        int
-	listPartsPageSize   int
-	partUploadCounts    map[int]int
-	abortedUploads      []string
-	failUploadPartHook  func(partNum int, attempt int) (status int, code string, msg string)
-	forceErrorStatus    int
-	forceErrorCode      string
-	forceErrorMessage   string
-	forceRetryAfter     string
-	verifySigV4Strict   bool
-	recordedWriteHeader map[string]string
+	lastAuthHeader       string
+	lastRequestHost      string
+	lastRequestPath      string
+	headBucket405        bool
+	ignoreRangeHeader    bool
+	deleteReturns404     bool
+	listPageSize         int
+	listPartsPageSize    int
+	partUploadCounts     map[int]int
+	abortedUploads       []string
+	failUploadPartHook   func(partNum int, attempt int) (status int, code string, msg string)
+	failUploadRetryAfter string
+	completeResponse     *mockRawResponse
+	forceErrorStatus     int
+	forceErrorCode       string
+	forceErrorMessage    string
+	forceRetryAfter      string
+	verifySigV4Strict    bool
+	recordedWriteHeader  map[string]string
 
 	srv *httptest.Server
 }
@@ -567,6 +575,9 @@ func (m *mockS3Server) handleUploadPart(w http.ResponseWriter, r *http.Request, 
 	attempt := m.partUploadCounts[pn]
 	if m.failUploadPartHook != nil {
 		if status, code, msg := m.failUploadPartHook(pn, attempt); status != 0 {
+			if m.failUploadRetryAfter != "" {
+				w.Header().Set("Retry-After", m.failUploadRetryAfter)
+			}
 			writeS3Error(w, status, code, msg)
 			return
 		}
@@ -633,6 +644,18 @@ func (m *mockS3Server) handleCompleteMultipart(w http.ResponseWriter, key, uploa
 	sess, ok := m.uploads[uploadID]
 	if !ok || sess.key != key {
 		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "upload "+uploadID+" not found")
+		return
+	}
+	if m.completeResponse != nil {
+		for k, v := range m.completeResponse.headers {
+			w.Header().Set(k, v)
+		}
+		status := m.completeResponse.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, m.completeResponse.body)
 		return
 	}
 	var req completeMultipartUploadRequest
@@ -1587,5 +1610,317 @@ func assertRemoteContent(t *testing.T, c *Client, key string, want []byte) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("content mismatch for %q: got %d bytes, want %d bytes", key, len(got), len(want))
+	}
+}
+
+func TestCompleteMultipartUploadStrictConfirmation(t *testing.T) {
+	const key = "strict/object.bin"
+	cases := []struct {
+		name            string
+		status          int
+		body            string
+		etagHeader      string
+		wantETag        string
+		wantRateLimited bool
+		wantErrContains string
+	}{
+		{name: "empty 200", wantErrContains: "empty response"},
+		{name: "whitespace 200", body: " \n\t", wantErrContains: "empty response"},
+		{
+			name:            "malformed XML 200",
+			body:            `<CompleteMultipartUploadResult><ETag>"x"`,
+			wantErrContains: "decode CompleteMultipartUpload XML",
+		},
+		{
+			name:            "error body 200",
+			body:            `<Error><Code>SlowDown</Code><Message>slow down</Message></Error>`,
+			wantRateLimited: true,
+		},
+		{
+			name:            "unexpected root 200",
+			body:            `<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>`,
+			wantErrContains: "unexpected XML root",
+		},
+		{
+			name:            "missing ETag 200",
+			body:            `<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key></CompleteMultipartUploadResult>`,
+			wantErrContains: "did not confirm",
+		},
+		{
+			name:       "header ETag fallback",
+			body:       `<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key></CompleteMultipartUploadResult>`,
+			etagHeader: `"header-etag"`,
+			wantETag:   `"header-etag"`,
+		},
+		{
+			name:     "valid result",
+			body:     `<CompleteMultipartUploadResult><Location>l</Location><Bucket>b</Bucket><Key>k</Key><ETag>"body-etag-3"</ETag></CompleteMultipartUploadResult>`,
+			wantETag: `"body-etag-3"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockS3Server(t, "complete-bucket")
+			c := newTestClient(t, m, nil)
+			c.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				status := tc.status
+				if status == 0 {
+					status = http.StatusOK
+				}
+				header := make(http.Header)
+				if tc.etagHeader != "" {
+					header.Set("ETag", tc.etagHeader)
+				}
+				return &http.Response{
+					StatusCode: status,
+					Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+					Header:     header,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Request:    req,
+				}, nil
+			})}
+
+			etag, err := c.completeMultipartUpload(context.Background(), key, "upload-strict", map[int]string{1: `"part-1"`})
+			if tc.wantRateLimited {
+				if !errors.Is(err, provider.ErrRateLimited) {
+					t.Fatalf("expected rate-limit error from 200 Error body, got %v", err)
+				}
+				return
+			}
+			if tc.wantErrContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErrContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if etag != tc.wantETag {
+				t.Fatalf("etag = %q, want %q", etag, tc.wantETag)
+			}
+		})
+	}
+}
+
+func TestCompleteMultipartUploadKeepsResumeStateOnUnconfirmedSuccess(t *testing.T) {
+	ctx := context.Background()
+	const key = "resume/complete.bin"
+	m := newMockS3Server(t, "resume-complete-bucket")
+	m.completeResponse = &mockRawResponse{
+		status: http.StatusOK,
+		body:   `<CompleteMultipartUploadResult><ETag>"unterminated`,
+	}
+
+	resumePath := filepath.Join(t.TempDir(), "s3-resume.json")
+	c := newTestClient(t, m, func(o *Options) {
+		o.MinPartSize = 4096
+		o.ChunkSize = 8192
+		o.UploadConcurrency = 2
+	})
+	data := makePatternBytes(20000, 73)
+	resumeCtx := provider.WithUploadResumePath(ctx, resumePath)
+
+	if _, err := c.Put(resumeCtx, key, bytes.NewReader(data), int64(len(data)), time.Now()); err == nil {
+		t.Fatal("expected malformed CompleteMultipartUpload 200 response to fail")
+	}
+	if _, err := os.Stat(resumePath); err != nil {
+		t.Fatalf("resume checkpoint must survive unconfirmed completion: %v", err)
+	}
+
+	m.mu.Lock()
+	aborted := len(m.abortedUploads)
+	created := m.objects[key] != nil
+	counts := make(map[int]int, len(m.partUploadCounts))
+	for partNum, count := range m.partUploadCounts {
+		counts[partNum] = count
+	}
+	m.mu.Unlock()
+	if created {
+		t.Fatal("malformed 200 response must not be treated as a committed object")
+	}
+	if aborted != 0 {
+		t.Fatalf("resumable upload must retain its session, got %d aborts", aborted)
+	}
+	for partNum := 1; partNum <= 3; partNum++ {
+		if counts[partNum] != 1 {
+			t.Fatalf("part %d uploaded %d times on first run, want 1", partNum, counts[partNum])
+		}
+	}
+
+	m.mu.Lock()
+	m.completeResponse = nil
+	m.mu.Unlock()
+
+	entry, err := c.Put(resumeCtx, key, bytes.NewReader(data), int64(len(data)), time.Now())
+	if err != nil {
+		t.Fatalf("resume after unconfirmed completion failed: %v", err)
+	}
+	if entry.Size != int64(len(data)) {
+		t.Fatalf("resumed entry size = %d, want %d", entry.Size, len(data))
+	}
+	assertRemoteContent(t, c, key, data)
+
+	m.mu.Lock()
+	for partNum, count := range m.partUploadCounts {
+		counts[partNum] = count
+	}
+	m.mu.Unlock()
+	for partNum := 1; partNum <= 3; partNum++ {
+		if counts[partNum] != 1 {
+			t.Fatalf("resume re-uploaded part %d (count=%d)", partNum, counts[partNum])
+		}
+	}
+	if _, err := os.Stat(resumePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resume checkpoint must be removed after confirmed success, statErr=%v", err)
+	}
+}
+
+func TestStreamingUploadSurfacesRateLimitAndRetryAfter(t *testing.T) {
+	fixedNow := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	cases := []struct {
+		name       string
+		status     int
+		code       string
+		retryAfter string
+		want       time.Duration
+	}{
+		{
+			name:       "429 numeric Retry-After",
+			status:     http.StatusTooManyRequests,
+			code:       "SlowDown",
+			retryAfter: "2",
+			want:       2 * time.Second,
+		},
+		{
+			name:       "503 HTTP-date Retry-After",
+			status:     http.StatusServiceUnavailable,
+			retryAfter: fixedNow.Add(3 * time.Second).Format(http.TimeFormat),
+			want:       3 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockS3Server(t, "stream-limit-bucket")
+			m.failUploadPartHook = func(partNum int, attempt int) (int, string, string) {
+				if partNum == 2 && attempt == 1 {
+					return tc.status, tc.code, "rate limited"
+				}
+				return 0, "", ""
+			}
+			m.failUploadRetryAfter = tc.retryAfter
+
+			c := newTestClient(t, m, func(o *Options) {
+				o.MinPartSize = 4096
+				o.ChunkSize = 8192
+				o.UploadConcurrency = 1
+			})
+			c.now = func() time.Time { return fixedNow }
+
+			data := makePatternBytes(20000, 29)
+			_, err := c.Put(context.Background(), "stream/limited.bin", pureReader{r: bytes.NewReader(data)}, int64(len(data)), time.Now())
+			if !errors.Is(err, provider.ErrRateLimited) {
+				t.Fatalf("expected streaming upload to surface rate limiting, got %v", err)
+			}
+			var rateLimitErr *provider.RateLimitError
+			if !errors.As(err, &rateLimitErr) || rateLimitErr.RetryAfter != tc.want {
+				t.Fatalf("expected RetryAfter=%v, got %#v", tc.want, err)
+			}
+
+			m.mu.Lock()
+			aborted := len(m.abortedUploads)
+			_, created := m.objects["stream/limited.bin"]
+			m.mu.Unlock()
+			if aborted != 1 {
+				t.Fatalf("expected one aborted multipart upload, got %d", aborted)
+			}
+			if created {
+				t.Fatal("rate-limited streaming upload must not create the object")
+			}
+		})
+	}
+}
+
+func TestDoRequestAppliesHTTPDateRetryAfterToPacer(t *testing.T) {
+	fixedNow := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	m := newMockS3Server(t, "pacer-retry-bucket")
+	pacer := provider.NewAdaptivePacer(100, 2)
+	c := newTestClient(t, m, func(o *Options) {
+		o.Pacer = pacer
+	})
+	c.now = func() time.Time { return fixedNow }
+	c.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header: http.Header{
+				"Retry-After": []string{fixedNow.Add(30 * time.Second).Format(http.TimeFormat)},
+			},
+			Body:    http.NoBody,
+			Request: req,
+		}, nil
+	})}
+
+	resp, err := c.doRequest(context.Background(), http.MethodGet, "x", nil, nil, nil)
+	if err != nil {
+		t.Fatalf("doRequest: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if got := pacer.ConsecutiveRateLimits(); got != 1 {
+		t.Fatalf("pacer recorded %d rate limits, want 1", got)
+	}
+	if remaining := pacer.CooldownRemaining(); remaining < 25*time.Second {
+		t.Fatalf("pacer cooldown = %v, want about 30s from HTTP-date Retry-After", remaining)
+	}
+}
+
+func TestNewClientRejectsPartSizesAboveS3Limit(t *testing.T) {
+	base := Options{
+		Endpoint:        "http://127.0.0.1:9000",
+		Bucket:          "bucket",
+		AccessKeyID:     "access",
+		SecretAccessKey: "secret",
+	}
+	cases := []struct {
+		name      string
+		mutate    func(*Options)
+		wantError string
+	}{
+		{
+			name:      "chunk size above 5 GiB",
+			mutate:    func(o *Options) { o.ChunkSize = MaxPartSize + 1 },
+			wantError: "chunk_size",
+		},
+		{
+			name:      "min part size above 5 GiB",
+			mutate:    func(o *Options) { o.MinPartSize = MaxPartSize + 1 },
+			wantError: "min_part_size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := base
+			if tc.mutate != nil {
+				tc.mutate(&opts)
+			}
+			if _, err := NewClient(opts); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("NewClient error = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+
+	opts := base
+	opts.ChunkSize = MaxPartSize
+	c, err := NewClient(opts)
+	if err != nil {
+		t.Fatalf("NewClient with 5 GiB chunk size: %v", err)
+	}
+	defer c.Close()
+	if c.chunkSize != MaxPartSize {
+		t.Fatalf("chunk size = %d, want %d", c.chunkSize, MaxPartSize)
 	}
 }

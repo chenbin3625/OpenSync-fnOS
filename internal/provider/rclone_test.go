@@ -106,6 +106,7 @@ func newS3Opener() provider.S3Opener {
 			ProxyURL:             opts.ProxyURL,
 			InsecureSkipVerify:   opts.InsecureSkipVerify,
 			RateLimitQPS:         opts.RateLimitQPS,
+			Pacer:                opts.Pacer,
 		})
 	}
 }

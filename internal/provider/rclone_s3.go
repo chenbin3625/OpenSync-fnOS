@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path"
 	"strconv"
@@ -226,9 +227,11 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 
 	var chunkSize int64
 	if rawChunk := strings.TrimSpace(chunkSizeStr); rawChunk != "" {
-		if parsed, err := parseS3ByteSize(rawChunk); err == nil && parsed > 0 {
-			chunkSize = parsed
+		parsed, err := parseConfiguredS3ChunkSize(rawChunk)
+		if err != nil {
+			return nil, err
 		}
+		chunkSize = parsed
 	}
 
 	var uploadConc int
@@ -343,15 +346,38 @@ func parseS3ByteSize(raw string) (int64, error) {
 		if strings.HasSuffix(upper, sc.suffix) {
 			numPart := strings.TrimSpace(upper[:len(upper)-len(sc.suffix)])
 			if n, err := strconv.ParseInt(numPart, 10, 64); err == nil {
+				if n < 0 || n > int64(^uint64(0)>>1)/sc.mult {
+					return 0, fmt.Errorf("byte size %q overflows int64", raw)
+				}
 				return n * sc.mult, nil
 			}
 			if f, err := strconv.ParseFloat(numPart, 64); err == nil {
-				return int64(f * float64(sc.mult)), nil
+				value := f * float64(sc.mult)
+				if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > float64(int64(^uint64(0)>>1)) {
+					return 0, fmt.Errorf("byte size %q overflows int64", raw)
+				}
+				return int64(value), nil
 			}
 			return 0, fmt.Errorf("invalid byte size %q", raw)
 		}
 	}
 	return 0, fmt.Errorf("invalid byte size %q", raw)
+}
+
+const (
+	minS3ChunkSize = 5 << 20
+	maxS3ChunkSize = 5 << 30
+)
+
+func parseConfiguredS3ChunkSize(raw string) (int64, error) {
+	parsed, err := parseS3ByteSize(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid S3 chunk_size %q: %w", raw, err)
+	}
+	if parsed < minS3ChunkSize || parsed > maxS3ChunkSize {
+		return 0, fmt.Errorf("S3 chunk_size must be between %d and %d bytes", minS3ChunkSize, maxS3ChunkSize)
+	}
+	return parsed, nil
 }
 
 func (f *s3Fs) Name() string {

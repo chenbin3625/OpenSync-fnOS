@@ -1333,9 +1333,11 @@ func (f *Factory) openDirectS3(
 
 	var chunkSize int64
 	if rawChunk := strings.TrimSpace(spec.Config["chunk_size"]); rawChunk != "" {
-		if parsed, parseErr := parseS3ByteSize(rawChunk); parseErr == nil && parsed > 0 {
-			chunkSize = parsed
+		parsed, parseErr := parseConfiguredS3ChunkSize(rawChunk)
+		if parseErr != nil {
+			return nil, parseErr
 		}
+		chunkSize = parsed
 	}
 
 	var uploadConc int

@@ -114,3 +114,69 @@ func TestFactorySharesPacerAcrossTasksForSameRemote(t *testing.T) {
 		t.Fatalf("Factory.PacerFor returned different pacer")
 	}
 }
+
+func TestS3SharedPacerAcrossDirectAndCrypt(t *testing.T) {
+	previous := provider.GetS3Opener()
+	defer provider.RegisterS3Opener(previous)
+	provider.RegisterS3Opener(newS3Opener())
+
+	mock := newMockRcloneS3Server("test-bucket", "AKIA-TEST")
+	defer mock.Close()
+
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	directConfig := map[string]string{
+		"provider":          "Minio",
+		"endpoint":          mock.URL(),
+		"region":            "us-east-1",
+		"bucket":            "test-bucket",
+		"access_key_id":     "AKIA-TEST",
+		"secret_access_key": "SECRET-TEST",
+		"force_path_style":  "true",
+	}
+
+	direct, err := factory.Open(context.Background(), provider.RemoteSpec{
+		ID:           "s3-shared-pacer",
+		Driver:       provider.DriverS3,
+		RemoteRoot:   "/Plain",
+		RateLimitQPS: 50,
+		Config:       directConfig,
+		ProxyURL:     "direct",
+	})
+	if err != nil {
+		t.Fatalf("open direct S3: %v", err)
+	}
+	defer direct.Close()
+
+	crypt, err := factory.Open(context.Background(), provider.RemoteSpec{
+		ID:           "s3-shared-pacer",
+		Driver:       provider.DriverS3,
+		CryptEnabled: true,
+		RemoteRoot:   "/Vault",
+		RateLimitQPS: 50,
+		Config:       directConfig,
+		CryptConfig: map[string]string{
+			"password":  "s3-shared-pacer-pass",
+			"password2": "s3-shared-pacer-salt",
+		},
+		ProxyURL: "direct",
+	})
+	if err != nil {
+		t.Fatalf("open crypt S3: %v", err)
+	}
+	defer crypt.Close()
+
+	directPacer, ok := direct.(provider.PacerProvider)
+	if !ok || directPacer.Pacer() == nil {
+		t.Fatal("direct S3 backend does not expose the shared pacer")
+	}
+	cryptPacer, ok := crypt.(provider.PacerProvider)
+	if !ok || cryptPacer.Pacer() == nil {
+		t.Fatal("crypt S3 backend does not expose the shared pacer")
+	}
+	if directPacer.Pacer() != cryptPacer.Pacer() {
+		t.Fatalf("direct and crypt S3 use different pacers: %p vs %p", directPacer.Pacer(), cryptPacer.Pacer())
+	}
+	if factory.PacerFor("s3-shared-pacer") != directPacer.Pacer() {
+		t.Fatal("Factory.PacerFor returned a different S3 pacer")
+	}
+}

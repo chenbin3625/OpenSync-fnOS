@@ -86,6 +86,7 @@ func NewRcloneBackend(
 		proxyURL:           strings.TrimSpace(proxyURL),
 		insecureSkipVerify: insecureSkipVerify,
 		pacer:              pacer,
+		httpPaced:          driver == DriverS3,
 		caps:               caps,
 		delta:              delta,
 		onClose:            onClose,
