@@ -53,10 +53,13 @@ type AppSettings struct {
 	VersionMaxPerPath      int                `json:"version_max_per_path"`
 	FullRescanIntervalDays int                `json:"full_rescan_interval_days"`
 	SyncFoldersPerRemote   int                `json:"sync_folders_per_remote"`
-	AuditIntervalDays      int                `json:"audit_interval_days"`
-	StrictHashVerification bool               `json:"strict_hash_verification"`
-	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
-	AutoCheckUpdates       bool               `json:"auto_check_updates"`
+	// TransferMemoryMB caps the process-wide transfer buffer budget. Zero
+	// selects an automatic value derived from device memory.
+	TransferMemoryMB       int  `json:"transfer_memory_mb"`
+	AuditIntervalDays      int  `json:"audit_interval_days"`
+	StrictHashVerification bool `json:"strict_hash_verification"`
+	EnableBetaBidiSync     bool `json:"enable_beta_bidi_sync"`
+	AutoCheckUpdates       bool `json:"auto_check_updates"`
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
@@ -127,6 +130,7 @@ func DefaultAppSettings() AppSettings {
 		VersionMaxPerPath:      15,
 		FullRescanIntervalDays: DefaultFullRescanIntervalDays,
 		SyncFoldersPerRemote:   DefaultSyncFoldersPerRemote,
+		TransferMemoryMB:       0,
 		AuditIntervalDays:      0,
 		StrictHashVerification: false,
 		EnableBetaBidiSync:     true,

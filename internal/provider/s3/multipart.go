@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 func (c *Client) createMultipartUpload(ctx context.Context, key string) (string, error) {
@@ -414,20 +416,31 @@ func (c *Client) uploadSeekableMultipart(
 					}
 					offset := int64(pn-1) * partSize
 					length := partByteLen(fileSize, partSize, pn)
-					buf := make([]byte, length)
+					buf, release, err := provider.AcquireTransferBuffer(uploadCtx, int(length))
+					if err != nil {
+						setErr(fmt.Errorf("s3: reserve part %d buffer: %w", pn, err))
+						return
+					}
 					if _, err := io.ReadFull(io.NewSectionReader(ra, offset, length), buf); err != nil {
+						release()
 						setErr(fmt.Errorf("s3: read part %d: %w", pn, err))
 						return
 					}
 					etag, err := c.uploadPart(uploadCtx, key, uploadID, pn, buf)
 					if err != nil {
+						release()
 						setErr(err)
 						return
 					}
+					var partSHA string
+					if resumePath != "" {
+						partSHA = sha256Hex(buf)
+					}
+					release()
 					mu.Lock()
 					partETags[pn] = etag
 					if resumePath != "" {
-						resume.Parts[pn] = s3ResumePart{ETag: etag, SHA256: sha256Hex(buf)}
+						resume.Parts[pn] = s3ResumePart{ETag: etag, SHA256: partSHA}
 						resume.UpdatedAt = c.now().UTC().Unix()
 						// If the checkpoint cannot be written, a retry will upload unverified parts again.
 						_ = saveResumeRecord(resumePath, resume)
@@ -475,42 +488,52 @@ func (c *Client) uploadSeekableMultipart(
 func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, declaredSize int64) (string, int64, error) {
 	partSize := c.choosePartSize(declaredSize)
 
-	chunk1, eof1, err := readChunk(ctx, r, partSize)
+	chunk1, release1, eof1, err := readChunk(ctx, r, partSize)
 	if err != nil {
 		return "", 0, err
 	}
 	if eof1 {
 		actual := int64(len(chunk1))
 		if declaredSize >= 0 && actual != declaredSize {
+			release1()
 			return "", 0, fmt.Errorf("s3: stream size mismatch: declared %d, read %d", declaredSize, actual)
 		}
 		etag, putErr := c.putObject(ctx, key, chunk1, "")
+		release1()
 		return etag, actual, putErr
 	}
 
 	// chunk1 filled partSize exactly; read chunk2 to determine whether EOF immediately follows.
-	chunk2, eof2, err := readChunk(ctx, r, partSize)
+	chunk2, release2, eof2, err := readChunk(ctx, r, partSize)
 	if err != nil {
+		release1()
 		return "", 0, err
 	}
 	if len(chunk2) == 0 && eof2 {
 		actual := int64(len(chunk1))
 		if declaredSize >= 0 && actual != declaredSize {
+			release1()
+			release2()
 			return "", 0, fmt.Errorf("s3: stream size mismatch: declared %d, read %d", declaredSize, actual)
 		}
 		etag, putErr := c.putObject(ctx, key, chunk1, "")
+		release1()
+		release2()
 		return etag, actual, putErr
 	}
 
 	// Multiple parts: stream directly into multipart upload with bounded in-flight memory.
 	uploadID, err := c.createMultipartUpload(ctx, key)
 	if err != nil {
+		release1()
+		release2()
 		return "", 0, err
 	}
 
 	type partJob struct {
 		partNum int
 		data    []byte
+		release func()
 	}
 
 	uploadCtx, cancel := context.WithCancel(ctx)
@@ -538,12 +561,14 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 			defer wg.Done()
 			for job := range jobs {
 				if uploadCtx.Err() != nil {
-					return
+					job.release()
+					continue
 				}
 				etag, upErr := c.uploadPart(uploadCtx, key, uploadID, job.partNum, job.data)
+				job.release()
 				if upErr != nil {
 					setErr(upErr)
-					return
+					continue
 				}
 				mu.Lock()
 				partETags[job.partNum] = etag
@@ -552,9 +577,9 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 		}()
 	}
 
-	sendJob := func(partNum int, data []byte) bool {
+	sendJob := func(partNum int, data []byte, release func()) bool {
 		select {
-		case jobs <- partJob{partNum: partNum, data: data}:
+		case jobs <- partJob{partNum: partNum, data: data, release: release}:
 			return true
 		case <-uploadCtx.Done():
 			return false
@@ -563,11 +588,22 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 
 	totalRead := int64(len(chunk1)) + int64(len(chunk2))
 	partNum := 2
-	ok := sendJob(1, chunk1) && sendJob(2, chunk2)
+	ok := sendJob(1, chunk1, release1)
+	if !ok {
+		release1()
+	}
+	if ok {
+		ok = sendJob(2, chunk2, release2)
+		if !ok {
+			release2()
+		}
+	} else {
+		release2()
+	}
 
 	var readErr error
 	for ok && !eof2 {
-		nextChunk, hitEOF, rErr := readChunk(uploadCtx, r, partSize)
+		nextChunk, nextRelease, hitEOF, rErr := readChunk(uploadCtx, r, partSize)
 		if rErr != nil {
 			readErr = rErr
 			cancel()
@@ -576,14 +612,18 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 		if len(nextChunk) > 0 {
 			partNum++
 			if partNum > MaxMultipartParts {
+				nextRelease()
 				readErr = fmt.Errorf("s3: streaming upload exceeded maximum %d multipart parts", MaxMultipartParts)
 				cancel()
 				break
 			}
 			totalRead += int64(len(nextChunk))
-			if !sendJob(partNum, nextChunk) {
+			if !sendJob(partNum, nextChunk, nextRelease) {
+				nextRelease()
 				break
 			}
+		} else {
+			nextRelease()
 		}
 		if hitEOF {
 			break
@@ -618,35 +658,41 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 	return etag, totalRead, nil
 }
 
-func readChunk(ctx context.Context, r io.Reader, maxLen int64) ([]byte, bool, error) {
+func readChunk(ctx context.Context, r io.Reader, maxLen int64) ([]byte, func(), bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	buf := make([]byte, maxLen)
+	buf, release, err := provider.AcquireTransferBuffer(ctx, int(maxLen))
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("s3: reserve streaming part buffer: %w", err)
+	}
 	var total int
 	zeroReads := 0
 	for int64(total) < maxLen {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			release()
+			return nil, nil, false, err
 		}
 		n, err := r.Read(buf[total:])
 		total += n
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return buf[:total], true, nil
+				return buf[:total], release, true, nil
 			}
-			return nil, false, err
+			release()
+			return nil, nil, false, err
 		}
 		if n == 0 {
 			zeroReads++
 			if zeroReads >= 100 {
-				return nil, false, io.ErrNoProgress
+				release()
+				return nil, nil, false, io.ErrNoProgress
 			}
 			continue
 		}
 		zeroReads = 0
 	}
-	return buf[:total], false, nil
+	return buf[:total], release, false, nil
 }
 
 // --- Zero-spill seekable source adapters ---

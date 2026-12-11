@@ -944,7 +944,11 @@ func (c *Client) uploadStreamingLarge(
 	if declaredSize < bufSize {
 		bufSize = declaredSize
 	}
-	buf := make([]byte, bufSize)
+	buf, release, err := provider.AcquireTransferBuffer(ctx, int(bufSize))
+	if err != nil {
+		return nil, fmt.Errorf("申请夸克上传内存: %w", err)
+	}
+	defer release()
 	hMD5 := md5.New()
 	hSHA1 := sha1.New()
 
@@ -1047,7 +1051,11 @@ func (c *Client) uploadPartsFromReader(
 	remaining := totalSize - uploadedBytes
 	partNum := len(doneParts) + 1
 	bufSize := min(sess.PartSize, remaining)
-	buf := make([]byte, bufSize)
+	buf, release, err := provider.AcquireTransferBuffer(ctx, int(bufSize))
+	if err != nil {
+		return nil, fmt.Errorf("申请夸克上传内存: %w", err)
+	}
+	defer func() { release() }()
 
 	for remaining > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1057,7 +1065,12 @@ func (c *Client) uploadPartsFromReader(
 
 		toRead := min(sess.PartSize, remaining)
 		if int64(len(buf)) < toRead {
-			buf = make([]byte, toRead)
+			release()
+			newBuf, newRelease, acquireErr := provider.AcquireTransferBuffer(ctx, int(toRead))
+			if acquireErr != nil {
+				return nil, fmt.Errorf("申请夸克上传内存: %w", acquireErr)
+			}
+			buf, release = newBuf, newRelease
 		}
 		chunk := buf[:toRead]
 		if _, readErr := io.ReadFull(r, chunk); readErr != nil {
