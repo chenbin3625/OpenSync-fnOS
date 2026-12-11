@@ -393,6 +393,14 @@ ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 16,
+		name:    "action_step_checkpoints",
+		sql: `
+ALTER TABLE sync_actions ADD COLUMN progress_json TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_actions_task_state ON sync_actions(task_id, state);
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

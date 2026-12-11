@@ -126,6 +126,7 @@ type taskRuntime struct {
 	consecutiveFailures int
 	retryAfter          time.Time
 	partialRetryPending bool
+	resumePending       bool
 	supportsDelta       bool
 	watchedRoot         string
 	auditRunning        bool
@@ -464,6 +465,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				lastDeltaAt:      now,
 				lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
 				supportsDelta:    spec.SupportsDelta,
+				resumePending:    hasResumableActions(ctx, s.store, spec.ID),
 			}
 			s.tasks[spec.ID] = tr
 		} else {
@@ -472,6 +474,9 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes || tr.spec.LocalPath != spec.LocalPath ||
 				tr.spec.NormalizeNFC != spec.NormalizeNFC {
 				tr.localWatchSynced = false
+			}
+			if !tr.running {
+				tr.resumePending = hasResumableActions(ctx, s.store, spec.ID)
 			}
 			tr.spec = spec
 		}
@@ -791,13 +796,21 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			s.mu.Unlock()
 			return
 		}
+		resumePending := tr.resumePending
 		forceFullScan := forceFull || tr.conflictScanPending || checkingCircuit || tr.fullScanDue(now, fullInterval)
+		if resumePending {
+			// The recovery pass must validate checkpoints against the persisted
+			// remote cursor instead of turning the first post-restart run into a
+			// full remote scan. A scheduled full verification runs afterwards.
+			forceFullScan = false
+		}
 		if forceFullScan || spec.RemoteCursor == "" {
 			tr.lastFullAttemptAt = now
 		}
 		tr.pendingWatch = false
 		tr.partialRetryPending = false
 		tr.conflictScanPending = false
+		tr.resumePending = false
 		s.mu.Unlock()
 
 		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, forceFullScan, fullInterval, executor)
@@ -899,6 +912,7 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 			lastDeltaAt:      now,
 			lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
 			supportsDelta:    spec.SupportsDelta,
+			resumePending:    hasResumableActions(ctx, s.store, spec.ID),
 		}
 		s.tasks[taskID] = tr
 	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
@@ -908,8 +922,26 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 		tr.spec.NormalizeNFC != spec.NormalizeNFC {
 		tr.localWatchSynced = false
 	}
+	if !tr.running {
+		tr.resumePending = hasResumableActions(ctx, s.store, spec.ID)
+	}
 	tr.spec = spec
 	return tr, nil
+}
+
+// hasResumableActions reports whether taskID has checkpointed actions from an
+// interrupted run. Stores without action recovery support always return false.
+func hasResumableActions(ctx context.Context, store StateStore, taskID string) bool {
+	recovery, ok := store.(ActionProgressStore)
+	if !ok {
+		return false
+	}
+	pending, err := recovery.HasResumableActions(ctx, taskID)
+	if err != nil {
+		slog.Warn("could not inspect resumable sync actions", "task_id", taskID, "error", err)
+		return false
+	}
+	return pending
 }
 
 // AcquireTaskForConflict reserves the task, cancels an active run, and waits for its
@@ -1276,6 +1308,10 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			continue
 		}
 		if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
+			continue
+		}
+		if tr.resumePending {
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: false})
 			continue
 		}
 		if tr.conflictScanPending || tr.fullScanDue(now, fullInterval) {
@@ -1662,6 +1698,43 @@ func (s *Scheduler) executeTaskRun(
 		cursor = ""
 	}
 
+	// Action-level recovery: validate checkpointed multi-step actions left by an
+	// interrupted run and finish only their remaining steps. A failed validation
+	// falls back to the legacy cursor reset and full rescan.
+	resumeLocalMutated := false
+	if resumeRes := executor.ResumeInterruptedActions(runCtx, spec, localRoot, &run, backend, baseline, existingLocal, existingRemote); resumeRes.Found > 0 {
+		if resumeRes.Fallback {
+			slog.Warn("action checkpoint recovery failed; falling back to a full rescan",
+				"task_id", spec.ID, "run_id", run.ID, "error", resumeRes.Err)
+			if err := s.store.ResetTaskSyncState(runCtx, spec.ID); err != nil {
+				slog.Warn("could not reset task state after checkpoint fallback", "task_id", spec.ID, "error", err)
+			}
+			s.mu.Lock()
+			tr.spec.RemoteCursor = ""
+			s.mu.Unlock()
+			spec.RemoteCursor = ""
+			cursor = ""
+			forceFullScan = true
+		} else {
+			resumeLocalMutated = resumeRes.LocalMutated
+			persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(runCtx), baselineCommitTimeout)
+			if resumeRes.LocalMutated && hasLocalTreeLoad {
+				if err := s.persistLocalTreeDirty(persistCtx, spec.ID, existingLocal, resumeRes.LocalDirtyPaths); err != nil {
+					slog.Warn("could not persist resumed local tree", "task_id", spec.ID, "error", err)
+					s.mu.Lock()
+					tr.localWatchSynced = false
+					s.mu.Unlock()
+				}
+			}
+			if resumeRes.RemoteMutated {
+				if err := s.persistRemoteTreeDirty(persistCtx, spec.ID, existingRemote, resumeRes.RemoteDirtyPaths); err != nil {
+					slog.Warn("could not persist resumed remote tree", "task_id", spec.ID, "error", err)
+				}
+			}
+			cancelPersist()
+		}
+	}
+
 	sizeFilter := FileSizeFilter{MinBytes: spec.MinFileSizeBytes, MaxBytes: spec.MaxFileSizeBytes}
 
 	s.mu.Lock()
@@ -1675,7 +1748,7 @@ func (s *Scheduler) executeTaskRun(
 	if spec.WatchEnabled && w != nil {
 		watchComplete, watchEpoch = w.TaskWatchState(spec.ID)
 	}
-	canUseCachedLocal := !forceFullScan && hasLocalTreeLoad && watchComplete && watchSynced &&
+	canUseCachedLocal := !forceFullScan && !resumeLocalMutated && hasLocalTreeLoad && watchComplete && watchSynced &&
 		watchEpoch == watchSyncedEpoch && (hasCompletedFull || len(existingLocal) > 0)
 
 	var (

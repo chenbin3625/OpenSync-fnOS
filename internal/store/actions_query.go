@@ -17,7 +17,8 @@ func (s *Store) ListTaskActions(ctx context.Context, taskID string, limit int) (
 
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, run_id, task_id, phase, action_type, rel_path, target_path,
-		       entry_type, size, state, retry_count, next_retry_at, error_msg, created_at, updated_at
+		       entry_type, size, state, retry_count, next_retry_at, error_msg,
+		       progress_json, created_at, updated_at
 		FROM sync_actions
 		WHERE task_id = ?
 		ORDER BY id DESC
@@ -33,7 +34,8 @@ func (s *Store) ListTaskActions(ctx context.Context, taskID string, limit int) (
 		var a SyncActionRow
 		if err := rows.Scan(
 			&a.ID, &a.RunID, &a.TaskID, &a.Phase, &a.ActionType, &a.RelPath, &a.TargetPath,
-			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg, &a.CreatedAt, &a.UpdatedAt,
+			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg,
+			&a.ProgressJSON, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan sync action: %w", err)
 		}

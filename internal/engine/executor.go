@@ -290,6 +290,9 @@ func (e *Executor) executeWithOutcome(
 				Size:       a.Size,
 				State:      "pending",
 			}
+			if isResumableAction(a.Type) {
+				records[i].ProgressJSON = marshalActionCheckpoint(a, nil)
+			}
 		}
 		ids, insertErr := actionStore.InsertSyncActions(execCtx, run.ID, task.ID, records)
 		if insertErr != nil {
@@ -1197,9 +1200,9 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 		case ActionMkdirRemote:
 			return s.execMkdirRemote(a, started, &remoteMkdirApplied)
 		case ActionMoveLocal:
-			return s.execMoveLocal(a, started, writtenTargets, &localMoveApplied)
+			return s.execMoveLocal(a, started, writtenTargets, &localMoveApplied, qa.id)
 		case ActionMoveRemote:
-			return s.execMoveRemote(a, started, writtenTargets, &remoteMoveApplied)
+			return s.execMoveRemote(a, started, writtenTargets, &remoteMoveApplied, qa.id)
 		case ActionUpload:
 			return s.execUpload(a, started, &transfer)
 		case ActionDownload:
@@ -1217,7 +1220,7 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 		case ActionDeleteRemote:
 			return s.execDeleteRemote(a, started)
 		case ActionConflictKeepBoth:
-			return s.execConflictKeepBoth(a, started, &conflictState)
+			return s.execConflictKeepBoth(a, started, &conflictState, qa.id)
 		default:
 			return &nonRetryableError{err: fmt.Errorf("unsupported action type: %s", a.Type)}
 		}
@@ -1427,13 +1430,28 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 	return nil
 }
 
-func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool, applied *bool) error {
+func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool, applied *bool, actionID int64) error {
 	srcActual := s.actualLocalPath(a.RelPath)
 	dstActual := s.actualLocalTargetPath(a.TargetPath)
 	srcAbs := localAbsPath(s.task.LocalPath, srcActual)
 	dstAbs := localAbsPath(s.task.LocalPath, dstActual)
 	srcName := filepath.FromSlash(srcActual)
 	dstName := filepath.FromSlash(dstActual)
+
+	moved := applied != nil && *applied
+	checkpoint := func(baselineDone bool) {
+		if actionID <= 0 {
+			return
+		}
+		steps := make(map[string]bool, 2)
+		if moved {
+			steps[stepMoveApplied] = true
+		}
+		if baselineDone {
+			steps[stepMoveBaseline] = true
+		}
+		s.checkpointAction(actionID, a, steps)
+	}
 
 	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(dstName), 0o755); err != nil {
 		return wrapPermissionHint("prepare move local parent", a.TargetPath, err)
@@ -1462,11 +1480,13 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			}
 			return fmt.Errorf("move local %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
+		moved = true
 		if applied != nil {
 			*applied = true
 		}
 		s.ensureLocalSnapAncestors(a.TargetPath)
 		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
+		checkpoint(false)
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -1505,7 +1525,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 				RemoteETag:      rem.ETag,
 				SyncedAt:        time.Now().Unix(),
 			}
-			return s.commitBaseline(&be, "", TransferLogEntry{
+			if err := s.commitBaseline(&be, "", TransferLogEntry{
 				TaskID:     s.task.ID,
 				RunID:      s.run.ID,
 				ActionType: string(a.Type),
@@ -1514,7 +1534,10 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 				DurationMs: time.Since(started).Milliseconds(),
 				Status:     "ok",
 				CreatedAt:  time.Now().Unix(),
-			})
+			}); err != nil {
+				return err
+			}
+			checkpoint(true)
 		}
 		return nil
 	}
@@ -1535,7 +1558,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 	if !hasRem {
 		// Local-only rename (e.g. case-collision rename before Phase 30 upload):
 		// drop old baseline entry and let Phase 30 upload commit the new target.
-		return s.commitBaseline(nil, deletePath, TransferLogEntry{
+		if err := s.commitBaseline(nil, deletePath, TransferLogEntry{
 			TaskID:     s.task.ID,
 			RunID:      s.run.ID,
 			ActionType: string(a.Type),
@@ -1545,7 +1568,11 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			DurationMs: time.Since(started).Milliseconds(),
 			Status:     "ok",
 			CreatedAt:  time.Now().Unix(),
-		})
+		}); err != nil {
+			return err
+		}
+		checkpoint(true)
+		return nil
 	}
 
 	fi, err := s.localRoot.Stat(dstName)
@@ -1576,7 +1603,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		SyncedAt:        time.Now().Unix(),
 	}
 
-	return s.commitBaseline(&be, deletePath, TransferLogEntry{
+	if err := s.commitBaseline(&be, deletePath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -1586,15 +1613,33 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		DurationMs: time.Since(started).Milliseconds(),
 		Status:     "ok",
 		CreatedAt:  time.Now().Unix(),
-	})
+	}); err != nil {
+		return err
+	}
+	checkpoint(true)
+	return nil
 }
 
-func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets map[string]bool, applied *bool) error {
+func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets map[string]bool, applied *bool, actionID int64) error {
 	if err := s.validateOneDrivePath(a.TargetPath); err != nil {
 		return err
 	}
 	srcActual := s.actualRemotePath(a.RelPath)
 	dstActual := s.actualRemoteTargetPath(a.TargetPath)
+	moved := applied != nil && *applied
+	checkpoint := func(baselineDone bool) {
+		if actionID <= 0 {
+			return
+		}
+		steps := make(map[string]bool, 2)
+		if moved {
+			steps[stepMoveApplied] = true
+		}
+		if baselineDone {
+			steps[stepMoveBaseline] = true
+		}
+		s.checkpointAction(actionID, a, steps)
+	}
 	performed := applied == nil || !*applied
 	if performed {
 		if err := s.verifyRemoteVersion(a.RelPath); err != nil {
@@ -1606,10 +1651,12 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		if err := s.backend.Move(provider.WithFreshMetadata(s.execCtx), srcActual, dstActual); err != nil {
 			return fmt.Errorf("move remote %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
+		moved = true
 		if applied != nil {
 			*applied = true
 		}
 		s.moveRemoteSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
+		checkpoint(false)
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -1732,6 +1779,7 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 	}); err != nil {
 		return err
 	}
+	checkpoint(true)
 	s.setRemoteSnapEntry(RemoteEntry{
 		RelPath:        a.TargetPath,
 		RawRelPath:     rawPathIfDiff(dstActual, a.TargetPath),
@@ -2377,7 +2425,7 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	return nil
 }
 
-func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *conflictRetryState) error {
+func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *conflictRetryState, actionID int64) error {
 	if err := s.validateOneDrivePath(a.TargetPath); err != nil {
 		return err
 	}
@@ -2398,6 +2446,19 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	s.suppress(filepath.Dir(srcAbs))
 	s.suppress(filepath.Dir(copyAbs))
 
+	steps := make(map[string]bool, 3)
+	if state.renamed {
+		steps[stepConflictRenamed] = true
+	}
+	if state.copyUploaded {
+		steps[stepConflictCopyUploaded] = true
+	}
+	checkpoint := func() {
+		if actionID > 0 {
+			s.checkpointAction(actionID, a, steps)
+		}
+	}
+
 	// Step 1: Rename local item to conflict copy path (skip if already renamed on prior retry attempt).
 	if !state.renamed {
 		if err := s.verifyLocalVersion(a.RelPath, false, false); err != nil {
@@ -2415,11 +2476,14 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 		state.renamed = true
 		s.ensureLocalSnapAncestors(a.TargetPath)
 		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.LocalSideEntryType == EntryDir, srcActual, copyActual)
-		if a.LocalSideEntryType == EntryDir {
-			if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
-				return err
-			}
+		steps[stepConflictRenamed] = true
+		checkpoint()
+	}
+	if a.LocalSideEntryType == EntryDir {
+		if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
+			return err
 		}
+		checkpoint()
 	}
 
 	// Step 2: Upload local conflict copy (when local side is a regular file) and commit its baseline.
@@ -2446,6 +2510,8 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			return err
 		}
 		state.copyUploaded = true
+		steps[stepConflictCopyUploaded] = true
+		checkpoint()
 		s.runMu.Lock()
 		s.run.UploadedCnt++
 		s.run.BytesUp += size
@@ -2492,7 +2558,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			Dev:        dev,
 			Ino:        ino,
 		})
-		return s.commitBaseline(&be, "", TransferLogEntry{
+		if err := s.commitBaseline(&be, "", TransferLogEntry{
 			TaskID:     s.task.ID,
 			RunID:      s.run.ID,
 			ActionType: string(a.Type),
@@ -2501,7 +2567,12 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			DurationMs: time.Since(started).Milliseconds(),
 			Status:     "ok",
 			CreatedAt:  time.Now().Unix(),
-		})
+		}); err != nil {
+			return err
+		}
+		steps[stepConflictOriginal] = true
+		checkpoint()
+		return nil
 	}
 
 	if !state.download.applied {
@@ -2525,6 +2596,8 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	}); err != nil {
 		return err
 	}
+	steps[stepConflictOriginal] = true
+	checkpoint()
 
 	s.runMu.Lock()
 	s.run.DownloadedCnt++

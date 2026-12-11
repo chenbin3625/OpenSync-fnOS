@@ -692,17 +692,18 @@ func (a *StoreEngineAdapter) InsertSyncActions(ctx context.Context, runID, taskI
 	rows := make([]store.SyncActionRow, 0, len(actions))
 	for _, act := range actions {
 		rows = append(rows, store.SyncActionRow{
-			RunID:      runID,
-			TaskID:     taskID,
-			Phase:      act.Phase,
-			ActionType: act.ActionType,
-			RelPath:    act.RelPath,
-			TargetPath: act.TargetPath,
-			EntryType:  act.EntryType,
-			Size:       act.Size,
-			State:      act.State,
-			RetryCount: act.RetryCount,
-			ErrorMsg:   act.ErrorMsg,
+			RunID:        runID,
+			TaskID:       taskID,
+			Phase:        act.Phase,
+			ActionType:   act.ActionType,
+			RelPath:      act.RelPath,
+			TargetPath:   act.TargetPath,
+			EntryType:    act.EntryType,
+			Size:         act.Size,
+			State:        act.State,
+			RetryCount:   act.RetryCount,
+			ErrorMsg:     act.ErrorMsg,
+			ProgressJSON: act.ProgressJSON,
 		})
 	}
 	return a.store.InsertSyncActions(ctx, runID, taskID, rows)
@@ -710,6 +711,34 @@ func (a *StoreEngineAdapter) InsertSyncActions(ctx context.Context, runID, taskI
 
 func (a *StoreEngineAdapter) UpdateSyncActionState(ctx context.Context, actionID int64, state, errMsg string) error {
 	return a.store.UpdateSyncActionState(ctx, actionID, state, errMsg)
+}
+
+func (a *StoreEngineAdapter) CheckpointActionProgress(ctx context.Context, actionID int64, progressJSON string) error {
+	return a.store.CheckpointSyncActionProgress(ctx, actionID, progressJSON)
+}
+
+func (a *StoreEngineAdapter) ListResumableActions(ctx context.Context, taskID string) ([]engine.ResumableAction, error) {
+	rows, err := a.store.ListResumableSyncActions(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]engine.ResumableAction, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, engine.ResumableAction{
+			ID:           row.ID,
+			RunID:        row.RunID,
+			Phase:        row.Phase,
+			ActionType:   row.ActionType,
+			RelPath:      row.RelPath,
+			TargetPath:   row.TargetPath,
+			ProgressJSON: row.ProgressJSON,
+		})
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) HasResumableActions(ctx context.Context, taskID string) (bool, error) {
+	return a.store.HasResumableSyncActions(ctx, taskID)
 }
 
 func toStoreBaselineRow(taskID string, b engine.BaselineEntry) store.TreeBaselineRow {
