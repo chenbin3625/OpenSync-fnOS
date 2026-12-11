@@ -879,3 +879,112 @@ func TestOneLocalFolderToManyCloudsAPI(t *testing.T) {
 		t.Fatalf("second target status/error = %q/%q, want idle/empty", good.Status, good.LastError)
 	}
 }
+
+func TestReorderTasksUpdatesWaitingRunsAndConnectionBatches(t *testing.T) {
+	srv, localRoot := setupTestServer(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const remoteID = "rem-task-order"
+	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{ID: remoteID, Name: "Task Order", Driver: "webdav"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, priority := range []string{store.TaskPriorityHigh, store.TaskPriorityMedium, store.TaskPriorityLow} {
+		localPath := filepath.Join(localRoot, priority)
+		if err := os.Mkdir(localPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.store.CreateTask(ctx, store.SyncTask{
+			ID: priority, RemoteID: remoteID, LocalPath: localPath, RemotePath: "/" + priority,
+			Priority: priority, Mode: string(engine.ModeUploadOnly), Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	started := make(chan string, 3)
+	releaseHigh := make(chan struct{})
+	opener := &priorityTestOpener{openFn: func(runCtx context.Context, remotePath string) (provider.Backend, bool, error) {
+		started <- strings.TrimPrefix(remotePath, "/")
+		if remotePath == "/high" {
+			select {
+			case <-releaseHigh:
+			case <-runCtx.Done():
+			}
+		}
+		return nil, false, context.Canceled
+	}}
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
+	sched := engine.NewScheduler(adapter, opener, nil)
+	defer sched.Stop()
+	if err := sched.UpdateSyncFolderLimit(1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetRuntime(nil, sched)
+	handler := srv.Handler()
+	request := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx))
+		if rec.Code != status {
+			t.Fatalf("%s %s: %d %s, want %d", method, path, rec.Code, rec.Body.String(), status)
+		}
+		return rec
+	}
+	waitStarted := func(ids ...string) {
+		t.Helper()
+		for _, want := range ids {
+			select {
+			case got := <-started:
+				if got != want {
+					t.Fatalf("task started = %s, want %s", got, want)
+				}
+			case <-ctx.Done():
+				t.Fatalf("waiting for %s to start: %v", want, ctx.Err())
+			}
+		}
+	}
+	waitIdle := func() {
+		t.Helper()
+		for _, id := range []string{"low", "medium", "high"} {
+			if err := sched.WaitTaskIdle(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	remotePath := "/api/v1/remotes/" + remoteID
+	request(http.MethodPost, remotePath+"/run", "", http.StatusOK)
+	waitStarted("high")
+	if !sched.TaskQueued("medium") || !sched.TaskQueued("low") {
+		t.Fatal("medium and low must be queued while high is active")
+	}
+	request(http.MethodPut, remotePath+"/task-order", `{"task_ids":["low","low","high"]}`, http.StatusBadRequest)
+	request(http.MethodPut, remotePath+"/task-order", `{"task_ids":["low","high"]}`, http.StatusConflict)
+	request(http.MethodPut, remotePath+"/task-order", `{"task_ids":["low","medium","high"]}`, http.StatusOK)
+	var listed struct {
+		Data []store.SyncTask `json:"data"`
+	}
+	rec := request(http.MethodGet, "/api/v1/tasks", "", http.StatusOK)
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	wantOrders := map[string]int{"low": 1, "medium": 2, "high": 3}
+	if len(listed.Data) != len(wantOrders) {
+		t.Fatalf("listed %d tasks, want %d", len(listed.Data), len(wantOrders))
+	}
+	for _, task := range listed.Data {
+		if task.SortOrder != wantOrders[task.ID] || task.Priority != task.ID {
+			t.Fatalf("listed task %s: order=%d priority=%q", task.ID, task.SortOrder, task.Priority)
+		}
+	}
+	close(releaseHigh)
+	waitStarted("low", "medium")
+	waitIdle()
+
+	request(http.MethodPost, remotePath+"/run", "", http.StatusOK)
+	waitStarted("low", "medium", "high")
+	waitIdle()
+	request(http.MethodPost, remotePath+"/pause", "", http.StatusOK)
+	request(http.MethodPost, remotePath+"/resume", "", http.StatusOK)
+	waitStarted("low", "medium", "high")
+}

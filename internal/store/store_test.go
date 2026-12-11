@@ -32,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 23 {
-		t.Fatalf("expected schema_version 23, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 24 {
+		t.Fatalf("expected schema_version 24, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -398,8 +398,8 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 23 {
-		t.Fatalf("expected schema_version 23 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 24 {
+		t.Fatalf("expected schema_version 24 after upgrade, got %+v err=%v", stats, err)
 	}
 	task, err := st.GetTask(ctx, "t1")
 	if err != nil {
@@ -407,6 +407,9 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	}
 	if task.LocalPath != "/vol1/1000/Photos" {
 		t.Fatalf("expected normalized local_path /vol1/1000/Photos, got %q", task.LocalPath)
+	}
+	if task.SortOrder != 0 || task.Priority != TaskPriorityMedium {
+		t.Fatalf("expected legacy task order 0 and medium priority, got %d and %q", task.SortOrder, task.Priority)
 	}
 	if task.ScanIntervalSec != 0 || task.DeltaIntervalSec != 0 {
 		t.Fatalf("expected legacy task intervals to inherit connection polling, got scan=%d delta=%d",
@@ -480,8 +483,8 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 23 {
-		t.Fatalf("expected schema_version 23 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 24 {
+		t.Fatalf("expected schema_version 24 after upgrade, got %+v err=%v", stats, err)
 	}
 	upgradedTask, err := st.GetTask(ctx, "t1")
 	if err != nil {

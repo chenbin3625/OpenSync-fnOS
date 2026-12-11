@@ -1,4 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import type { ComponentProps, ComponentPropsWithoutRef } from 'react';
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  rectIntersection,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
   Button,
@@ -24,6 +42,7 @@ import {
   IconDelete,
   IconEdit,
   IconFolder,
+  IconHandle,
   IconHistory,
   IconInfoCircle,
   IconLock,
@@ -84,6 +103,69 @@ export interface TaskListTabProps {
 
 type TaskConfirmAction = { kind: 'rescan' | 'delete'; task: SyncTaskItem } | null;
 
+const priorityRank = { high: 0, medium: 1, low: 2 };
+const TaskDragContext = createContext<ReturnType<typeof useSortable> | null>(null);
+
+function taskDragStyle({ transform, transition, isDragging }: ReturnType<typeof useSortable>) {
+  return {
+    transform: transform ? `translateY(${transform.y}px)` : undefined,
+    transition,
+    position: isDragging ? 'relative' as const : undefined,
+    zIndex: isDragging ? 1 : undefined,
+    backgroundColor: isDragging ? 'var(--semi-color-bg-1)' : undefined,
+  };
+}
+
+function TaskDragHandle({ task }: { task: SyncTaskItem }) {
+  const sortable = useContext(TaskDragContext);
+  if (!sortable) return null;
+  return (
+    <button
+      {...sortable.attributes}
+      {...sortable.listeners}
+      ref={sortable.setActivatorNodeRef}
+      type="button"
+      className="cs-task-drag-handle"
+      aria-label={`调整「${task.local_path}」的同步顺序`}
+      title="拖动调整同步顺序"
+      onClick={(event) => event.stopPropagation()}
+    >
+      <IconHandle aria-hidden="true" />
+    </button>
+  );
+}
+
+function SortableTaskRow({
+  'data-row-key': id,
+  style,
+  ...props
+}: ComponentPropsWithoutRef<'tr'> & { 'data-row-key': string }) {
+  const sortable = useSortable({ id });
+  return (
+    <TaskDragContext.Provider value={sortable}>
+      <tr {...props} data-row-key={id} ref={sortable.setNodeRef} style={{ ...style, ...taskDragStyle(sortable) }} />
+    </TaskDragContext.Provider>
+  );
+}
+
+function SortableTaskCard({ taskId, main, ...props }: ComponentProps<typeof List.Item> & { taskId: string }) {
+  const sortable = useSortable({ id: taskId });
+  const { setNodeRef } = sortable;
+  // Semi List.Item owns the <li> and does not forward its DOM ref.
+  const setCardRef = useCallback((node: HTMLDivElement | null) => {
+    setNodeRef(node?.closest('li') ?? null);
+  }, [setNodeRef]);
+  return (
+    <TaskDragContext.Provider value={sortable}>
+      <List.Item
+        {...props}
+        style={taskDragStyle(sortable)}
+        main={<div ref={setCardRef}>{main}</div>}
+      />
+    </TaskDragContext.Provider>
+  );
+}
+
 export default function TaskListTab({
   remote,
   tasks,
@@ -98,7 +180,35 @@ export default function TaskListTab({
 }: TaskListTabProps) {
   const { isMobile, isNarrow } = useViewport();
   const showCardLayout = isMobile || isNarrow;
-  const [selectedId, setSelectedId] = useState<string | null>(() => tasks[0]?.id ?? null);
+  const queryClient = useQueryClient();
+  const { mutate: saveTaskOrder, isPending: savingTaskOrder } = useMutation({
+    mutationFn: ({ remoteId, taskIds }: { remoteId: string; taskIds: string[] }) =>
+      api.reorderTasks(remoteId, taskIds),
+    onSuccess: async ({ task_ids }) => {
+      await queryClient.cancelQueries({ queryKey: ['tasks'] });
+      const ranks = new Map(task_ids.map((id, index) => [id, index + 1]));
+      queryClient.setQueryData<SyncTaskItem[]>(['tasks'], (current) => current?.map((task) => {
+        const order = ranks.get(task.id);
+        return order === undefined ? task : { ...task, sort_order: order };
+      }));
+      notify.success('已保存同步顺序');
+    },
+    onError: (err) => notify.error(err instanceof Error ? err.message : '保存同步顺序失败'),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['tasks'] }),
+  });
+  const orderedTasks = useMemo(() => [...tasks].sort((a, b) => {
+    const aOrder = a.sort_order || Infinity;
+    const bOrder = b.sort_order || Infinity;
+    if (aOrder !== bOrder) return aOrder - bOrder;
+    return priorityRank[a.priority ?? 'medium'] - priorityRank[b.priority ?? 'medium'];
+  }), [tasks]);
+  const showDragHandles = tasks.length > 1;
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const [selectedId, setSelectedId] = useState<string | null>(() => orderedTasks[0]?.id ?? null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
@@ -131,12 +241,20 @@ export default function TaskListTab({
   };
 
   useEffect(() => {
-    if (tasks.length === 0) {
+    if (orderedTasks.length === 0) {
       setSelectedId(null);
       return;
     }
-    setSelectedId((prev) => (prev && tasks.some((t) => t.id === prev) ? prev : tasks[0].id));
-  }, [remote.id, tasks]);
+    setSelectedId((prev) => (prev && orderedTasks.some((t) => t.id === prev) ? prev : orderedTasks[0].id));
+  }, [remote.id, orderedTasks]);
+
+  const handleTaskDragEnd = ({ active, over }: DragEndEvent) => {
+    if (!over || active.id === over.id || savingTaskOrder) return;
+    const from = orderedTasks.findIndex((task) => task.id === active.id);
+    const to = orderedTasks.findIndex((task) => task.id === over.id);
+    if (from === -1 || to === -1) return;
+    saveTaskOrder({ remoteId: remote.id, taskIds: arrayMove(orderedTasks, from, to).map((task) => task.id) });
+  };
 
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedId) ?? null,
@@ -429,6 +547,7 @@ export default function TaskListTab({
       ellipsis: { showTitle: false },
       render: (_val, record) => (
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0, width: '100%' }}>
+          {showDragHandles && <TaskDragHandle task={record} />}
           <IconFolder style={{ color: 'var(--semi-color-text-2)', marginTop: 2, flexShrink: 0 }} />
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
@@ -883,7 +1002,7 @@ export default function TaskListTab({
     </div>
   );
 
-  return (
+  const content = (
     <div className="cs-stack">
       {/* Circuit Breaker Alert Banners */}
       {circuitTasks.map((ct) => (
@@ -976,6 +1095,11 @@ export default function TaskListTab({
         headerStyle={{ padding: '10px 14px' }}
         bodyStyle={{ padding: 0 }}
       >
+        {showDragHandles && (
+          <Text size="small" type="tertiary" style={{ display: 'block', padding: '8px 14px' }}>
+            拖动把手调整同步顺序，越靠前越优先。
+          </Text>
+        )}
         {loading && tasks.length === 0 ? (
           showCardLayout ? (
             <ListSkeleton rows={4} />
@@ -993,7 +1117,7 @@ export default function TaskListTab({
               <List
                 size="small"
                 split
-                dataSource={tasks}
+                dataSource={orderedTasks}
                 renderItem={(record) => {
                   const isSelected = selectedTask?.id === record.id;
                   const isRun = ['running', 'scanning', 'diffing'].includes(record.status);
@@ -1013,14 +1137,16 @@ export default function TaskListTab({
                   const hasError = Boolean(record.last_error && record.last_error.trim());
 
                   return (
-                    <List.Item
+                    <SortableTaskCard
                       key={record.id}
+                      taskId={record.id}
                       className={`cs-mobile-card-item ${isSelected ? 'cs-mobile-card-item-selected' : ''}`}
                       onClick={() => setSelectedId(record.id)}
                       main={
                         <div className="cs-mobile-card-body">
                           <div className="cs-mobile-card-row">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                              {showDragHandles && <TaskDragHandle task={record} />}
                               <IconFolder style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
                               <Text
                                 strong
@@ -1235,7 +1361,8 @@ export default function TaskListTab({
             size="small"
             rowKey="id"
             columns={columns}
-            dataSource={tasks}
+            dataSource={orderedTasks}
+            components={{ body: { row: SortableTaskRow } }}
             pagination={false}
             scroll={{ x: 'max(100%, 680px)' }}
             empty={
@@ -1332,5 +1459,22 @@ export default function TaskListTab({
         onChanged={onRefresh}
       />
     </div>
+  );
+
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={rectIntersection}
+      onDragEnd={handleTaskDragEnd}
+      accessibility={{
+        screenReaderInstructions: {
+          draggable: '按空格键拾取任务，使用上下方向键移动，再按空格键保存顺序。按 Escape 取消拖动。',
+        },
+      }}
+    >
+      <SortableContext items={orderedTasks} strategy={verticalListSortingStrategy} disabled={savingTaskOrder}>
+        {content}
+      </SortableContext>
+    </DndContext>
   );
 }

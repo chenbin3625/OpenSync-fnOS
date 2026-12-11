@@ -252,6 +252,7 @@ export default function TaskEditModal({
   const isEditing = Boolean(task);
   const targetRemoteId = task?.remote_id ?? remote?.id;
   const driverConcurrency = defaultTaskConcurrency(remote?.driver, remote?.config?.vendor);
+  const hasCustomTaskOrder = allTasks.some((item) => item.remote_id === targetRemoteId && item.sort_order);
   const { isMobile } = useViewport();
   const [activeTab, setActiveTab] = useState<string>('folder');
   const [createStep, setCreateStep] = useState<number>(0);
@@ -1283,6 +1284,7 @@ export default function TaskEditModal({
         <RadioGroup
           type="button"
           buttonSize="small"
+          disabled={hasCustomTaskOrder}
           value={priority}
           onChange={(e) => setPriority(e.target.value as 'high' | 'medium' | 'low')}
         >
@@ -1291,7 +1293,9 @@ export default function TaskEditModal({
           <Radio value="low">低</Radio>
         </RadioGroup>
         <Text size="small" type="tertiary">
-          同一存储连接达到并行任务上限时，高优先级任务会先于中、低优先级获得执行槽位；同优先级保持先到先执行。
+          {hasCustomTaskOrder
+            ? '此连接按任务列表中的拖拽顺序分配执行槽位，请在任务列表中调整同步顺序。'
+            : '同一存储连接按高、中、低优先级分配执行槽位，同优先级先到先执行。'}
         </Text>
       </div>
 

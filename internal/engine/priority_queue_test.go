@@ -85,15 +85,25 @@ func TestSchedulerRunNowBatchDispatchesByPriorityWhenSlotsOpen(t *testing.T) {
 }
 
 func TestSchedulerTriggerDueTasksDispatchesByPriority(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		testSchedulerDueTaskOrder(t, nil, []string{"/high", "/med", "/low"})
+	})
+	t.Run("custom", func(t *testing.T) {
+		testSchedulerDueTaskOrder(t, map[string]int{"a-low": 1, "b-med": 3, "c-high": 2}, []string{"/low", "/high", "/med"})
+	})
+}
+
+func testSchedulerDueTaskOrder(t *testing.T, order map[string]int, want []string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	store := newMockStateStore()
 	started := make(chan string, 4)
 	release := make(chan struct{})
 
-	store.addTask(TaskSpec{ID: "a-low", RemoteID: "r1", Priority: "low", LocalPath: t.TempDir(), RemotePath: "/low", Mode: ModeUploadOnly, Enabled: true})
-	store.addTask(TaskSpec{ID: "b-med", RemoteID: "r1", Priority: "medium", LocalPath: t.TempDir(), RemotePath: "/med", Mode: ModeUploadOnly, Enabled: true})
-	store.addTask(TaskSpec{ID: "c-high", RemoteID: "r1", Priority: "high", LocalPath: t.TempDir(), RemotePath: "/high", Mode: ModeUploadOnly, Enabled: true})
+	store.addTask(TaskSpec{ID: "a-low", RemoteID: "r1", Priority: "low", SortOrder: order["a-low"], LocalPath: t.TempDir(), RemotePath: "/low", Mode: ModeUploadOnly, Enabled: true})
+	store.addTask(TaskSpec{ID: "b-med", RemoteID: "r1", Priority: "medium", SortOrder: order["b-med"], LocalPath: t.TempDir(), RemotePath: "/med", Mode: ModeUploadOnly, Enabled: true})
+	store.addTask(TaskSpec{ID: "c-high", RemoteID: "r1", Priority: "high", SortOrder: order["c-high"], LocalPath: t.TempDir(), RemotePath: "/high", Mode: ModeUploadOnly, Enabled: true})
 
 	opener := &schedTestOpener{openFn: func(ctx context.Context, _, path string) (provider.Backend, bool, error) {
 		started <- path
@@ -137,13 +147,13 @@ func TestSchedulerTriggerDueTasksDispatchesByPriority(t *testing.T) {
 	}
 
 	first := nextStarted()
-	if first != "/high" {
-		t.Fatalf("first due task started = %s, want /high", first)
+	if first != want[0] {
+		t.Fatalf("first due task started = %s, want %s", first, want[0])
 	}
 	close(release)
 	second := nextStarted()
 	third := nextStarted()
-	if second != "/med" || third != "/low" {
-		t.Fatalf("remaining due tasks order = [%s, %s], want [/med, /low]", second, third)
+	if second != want[1] || third != want[2] {
+		t.Fatalf("remaining due tasks order = [%s, %s], want %v", second, third, want[1:])
 	}
 }
