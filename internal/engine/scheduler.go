@@ -1904,7 +1904,8 @@ func (s *Scheduler) executeTaskRun(
 	}
 	diffOpts := DiffOptions{
 		Mode: spec.Mode, ConflictPolicy: spec.ConflictPolicy, DeletePolicy: spec.DeletePolicy,
-		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: 50,
+		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: spec.MassDeleteMinCount,
+		DirDeleteMinCount:      spec.DirDeleteMinCount,
 		StrictHashVerification: spec.StrictHashVerification,
 		MassDeleteThreshold:    spec.MassDeleteThreshold, Now: time.Now().UTC(),
 	}

@@ -75,6 +75,8 @@ type TaskSpec struct {
 	MinFileSizeBytes    int64          `json:"min_file_size_bytes"`
 	MaxFileSizeBytes    int64          `json:"max_file_size_bytes"`
 	MassDeleteThreshold float64        `json:"mass_delete_threshold"`
+	MassDeleteMinCount  int            `json:"mass_delete_min_count"`
+	DirDeleteMinCount   int            `json:"dir_delete_min_count"`
 	Enabled             bool           `json:"enabled"`
 	Status              string         `json:"status"`
 	CryptEnabled        bool           `json:"crypt_enabled"`

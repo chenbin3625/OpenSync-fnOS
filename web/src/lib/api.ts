@@ -678,6 +678,8 @@ export interface SyncTaskItem {
   compression_level?: number;
   normalize_nfc?: boolean;
   mass_delete_threshold?: number;
+  mass_delete_min_count?: number;
+  dir_delete_min_count?: number;
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;
   enabled: boolean;

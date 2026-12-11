@@ -393,6 +393,14 @@ ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 16,
+		name:    "task_delete_guard_counts",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN mass_delete_min_count INTEGER NOT NULL DEFAULT 50;
+ALTER TABLE sync_tasks ADD COLUMN dir_delete_min_count INTEGER NOT NULL DEFAULT 10;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {
