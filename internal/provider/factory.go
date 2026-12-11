@@ -718,12 +718,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 	if compressionEnabled {
 		name := "compress_" + instanceID
-		if err := f.storage.SetSection(name, map[string]string{
-			"type":   "compress",
-			"remote": fsSpec,
-			"mode":   spec.CompressionMode,
-			"level":  strconv.Itoa(compression.EffectiveLevel(spec.CompressionMode, spec.CompressionLevel)),
-		}, nil); err != nil {
+		if err := f.storage.SetSection(name, CompressSectionValues(fsSpec, spec.CompressionMode, spec.CompressionLevel), nil); err != nil {
 			return nil, fmt.Errorf("configure compression for remote %q: %w", spec.ID, err)
 		}
 		compressSection = name
@@ -817,6 +812,17 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return &huaweiDriveRcloneBackend{rb}, nil
 	}
 	return rb, nil
+}
+
+// CompressSectionValues builds the rclone compress section OpenSync layers on
+// top of remote (the crypt section when encryption is enabled).
+func CompressSectionValues(remote, mode string, level int) map[string]string {
+	return map[string]string{
+		"type":   "compress",
+		"remote": remote,
+		"mode":   mode,
+		"level":  strconv.Itoa(compression.EffectiveLevel(mode, level)),
+	}
 }
 
 // CompressionSupported reports whether driver has an rclone backend available

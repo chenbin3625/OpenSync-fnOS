@@ -1,9 +1,12 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Banner,
   Button,
   Card,
+  Input,
   List,
+  RadioGroup,
+  Radio,
   SideSheet,
   Space,
   Tag,
@@ -11,18 +14,37 @@ import {
 } from '@douyinfe/semi-ui';
 import {
   IconCopy,
+  IconDownload,
+  IconKey,
   IconLock,
   IconShield,
   IconTerminal,
 } from '@douyinfe/semi-icons';
-import type { RemoteItem } from '../../lib/api';
+import { api, type CryptExportMode, type CryptExportResult, type RemoteItem } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import { DRIVER_META, NUTSTORE_DAV_URL, isNutstoreWebDAV } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
 import ProviderIcon from '../ProviderIcon';
+import DecryptDocSheet from './DecryptDocSheet';
 
 const { Text } = Typography;
+
+// Drivers official rclone can open directly; mirrors provider.OfficialRcloneSupports.
+const OFFICIAL_RCLONE_DRIVERS = new Set([
+  'webdav', 'sftp', 'smb', 's3', 'onedrive', 'gdrive', 'dropbox', 'mega', 'pcloud', 'iclouddrive',
+]);
+
+function downloadTextFile(filename: string, content: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export interface CryptGuideModalProps {
   visible: boolean;
@@ -218,6 +240,40 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
 export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuideModalProps) {
   const { isMobile } = useViewport();
   const guide = useMemo(() => (remote ? buildRcloneCryptGuide(remote) : null), [remote]);
+  const supportsOnline = Boolean(remote && OFFICIAL_RCLONE_DRIVERS.has(remote.driver));
+  const [docOpen, setDocOpen] = useState(false);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [exportMode, setExportMode] = useState<CryptExportMode>('remote');
+  const [exporting, setExporting] = useState(false);
+  const [exported, setExported] = useState<CryptExportResult | null>(null);
+
+  useEffect(() => {
+    setAdminPassword('');
+    setExported(null);
+    setExportMode(remote && OFFICIAL_RCLONE_DRIVERS.has(remote.driver) ? 'remote' : 'local');
+  }, [remote, visible]);
+
+  const handleExport = async () => {
+    if (!remote) return;
+    if (!adminPassword) {
+      notify.warning('请输入 fnOS 管理员密码');
+      return;
+    }
+    setExporting(true);
+    try {
+      const res = await api.exportRemoteCrypt(remote.id, {
+        admin_password: adminPassword,
+        mode: exportMode,
+      });
+      setExported(res);
+      notify.success('已生成 rclone 配置，请妥善保管');
+    } catch (err) {
+      notify.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAdminPassword('');
+      setExporting(false);
+    }
+  };
 
   const handleCopy = async (value: string, label: string) => {
     const ok = await copyText(value);
@@ -268,7 +324,20 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
             type="info"
             bordered
             closeIcon={null}
-            description="文件采用标准开源 rclone crypt 格式端到端加密。即便脱离本应用，您也可在任意电脑上使用官方 rclone CLI 配合个人备份口令独立解密恢复全部数据。"
+            description={
+              <span>
+                文件采用标准开源 rclone crypt 格式端到端加密。即便脱离本应用，您也可在任意电脑上使用官方 rclone CLI
+                配合个人备份口令独立解密恢复全部数据。
+                <Button
+                  theme="borderless"
+                  size="small"
+                  style={{ padding: '0 4px', height: 'auto' }}
+                  onClick={() => setDocOpen(true)}
+                >
+                  查看完整离线解密说明
+                </Button>
+              </span>
+            }
           />
           {isNutstoreWebDAV(remote.driver, remote.config?.vendor) && (
             <Banner
@@ -279,6 +348,116 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
               description="官方 rclone 的通用 WebDAV 配置只读取坚果云目录的第一页，每页最多 750 项。恢复大型目录时，请先用坚果云客户端同步完整的加密目录，再使用 rclone 的 local 后端进行本地解密。"
             />
           )}
+
+          <Card
+            title={
+              <Space spacing={6}>
+                <IconKey style={{ color: 'var(--semi-color-warning)' }} />
+                <span>导出 rclone 配置</span>
+              </Space>
+            }
+            headerLine
+            headerStyle={{ padding: '10px 14px' }}
+            bodyStyle={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <Text size="small" type="secondary">
+              生成包含加密密码、盐值（rclone obscure 格式）、文件名加密参数、各同步任务远端目录与压缩层的完整
+              rclone.conf 片段，可直接交给官方 rclone 使用。网盘账号凭证不会导出。
+            </Text>
+            <RadioGroup
+              type="button"
+              value={exportMode}
+              onChange={(e) => setExportMode(e.target.value as CryptExportMode)}
+            >
+              <Radio value="remote" disabled={!supportsOnline}>
+                在线直连网盘
+              </Radio>
+              <Radio value="local">离线解密已下载的密文</Radio>
+            </RadioGroup>
+            {!supportsOnline && (
+              <Text size="small" type="tertiary">
+                官方 rclone 未内置此网盘驱动，只能先下载加密目录再离线解密。
+              </Text>
+            )}
+            <Space spacing={8} wrap style={{ width: '100%' }}>
+              <Input
+                mode="password"
+                value={adminPassword}
+                onChange={setAdminPassword}
+                onEnterPress={() => void handleExport()}
+                placeholder="再次输入 fnOS 管理员密码"
+                autoComplete="current-password"
+                style={{ width: isMobile ? '100%' : 260 }}
+              />
+              <Button
+                type="warning"
+                theme="solid"
+                loading={exporting}
+                disabled={!adminPassword}
+                onClick={() => void handleExport()}
+              >
+                验证并导出
+              </Button>
+            </Space>
+            {exported && (
+              <>
+                <Banner
+                  fullMode={false}
+                  type="warning"
+                  bordered
+                  closeIcon={null}
+                  description="rclone obscure 只是可逆混淆，任何拿到此配置的人都能还原出加密密码。请像保管密码一样保管它，用完后删除。"
+                />
+                <pre className="cs-code" style={{ userSelect: 'all', maxHeight: 320, overflow: 'auto' }}>
+                  {exported.config}
+                </pre>
+                <Space spacing={8} wrap>
+                  <Button
+                    size="small"
+                    icon={<IconCopy />}
+                    onClick={() => void handleCopy(exported.config, ' rclone 配置')}
+                  >
+                    复制
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<IconDownload />}
+                    onClick={() => downloadTextFile('rclone.conf', exported.config)}
+                  >
+                    下载 rclone.conf
+                  </Button>
+                </Space>
+                <List
+                  size="small"
+                  split
+                  dataSource={exported.entries}
+                  renderItem={(entry) => (
+                    <List.Item
+                      key={entry.remote}
+                      style={{ padding: '6px 0' }}
+                      main={
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <Space spacing={6} wrap>
+                            <Tag size="small" color="grey" type="light">
+                              远端目录 {entry.remote_path}
+                            </Tag>
+                            {entry.compression_enabled && (
+                              <Tag size="small" color="blue" type="light">
+                                压缩 {entry.compression_mode}
+                              </Tag>
+                            )}
+                          </Space>
+                          <Text code size="small" copyable style={{ wordBreak: 'break-all' }}>
+                            {`rclone --config ./rclone.conf copy ${entry.remote}: ./decrypted/ --progress`}
+                          </Text>
+                        </div>
+                      }
+                    />
+                  )}
+                />
+              </>
+            )}
+          </Card>
 
           <Space wrap spacing={6}>
             <Tag size="small" color="grey" type="light">
@@ -393,6 +572,7 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
           </Card>
         </div>
       )}
+      <DecryptDocSheet visible={docOpen} zIndex={1004} onClose={() => setDocOpen(false)} />
     </SideSheet>
   );
 }

@@ -19,6 +19,7 @@ import (
 )
 
 const testBackupPassphrase = "nas-backup-passphrase"
+const testBackupAdminPassword = "admin-export-passphrase"
 
 type backupTestInstance struct {
 	srv     *Server
@@ -40,6 +41,12 @@ func newBackupTestInstance(t *testing.T, share string) backupTestInstance {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	srv := NewServer(true, "/app/opensync", st, cipher, fnos.NewManager(true, []string{share}))
+	srv.verifyAdminPassword = func(_ context.Context, _, password string) error {
+		if password == testBackupAdminPassword {
+			return nil
+		}
+		return errAdminPasswordInvalid
+	}
 	t.Cleanup(srv.Close)
 	return backupTestInstance{srv: srv, handler: srv.Handler(), share: share}
 }
@@ -127,7 +134,10 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 		!strings.Contains(rec.Body.String(), "BACKUP_PASSPHRASE_TOO_SHORT") {
 		t.Fatalf("short passphrase export: %d %s", rec.Code, rec.Body.String())
 	}
-	rec := src.do(t, http.MethodPost, "/api/v1/system/config/export", map[string]any{"passphrase": testBackupPassphrase})
+	if rec := src.do(t, http.MethodPost, "/api/v1/system/config/export", map[string]any{"passphrase": testBackupPassphrase}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ADMIN_PASSWORD_REQUIRED") {
+		t.Fatalf("export without administrator reauthentication: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := src.do(t, http.MethodPost, "/api/v1/system/config/export", map[string]any{"passphrase": testBackupPassphrase, "admin_password": testBackupAdminPassword})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
 	}
@@ -297,7 +307,9 @@ func TestConfigBackupImportChecksLocalPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rec := src.do(t, http.MethodPost, "/api/v1/system/config/export", map[string]any{"passphrase": testBackupPassphrase, "include_settings": false})
+	rec := src.do(t, http.MethodPost, "/api/v1/system/config/export", map[string]any{
+		"passphrase": testBackupPassphrase, "admin_password": testBackupAdminPassword, "include_settings": false,
+	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
 	}

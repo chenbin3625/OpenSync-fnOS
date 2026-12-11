@@ -231,6 +231,23 @@ export interface RemoteItem {
   updated_at: number;
 }
 
+export type CryptExportMode = 'remote' | 'local';
+
+export interface CryptExportEntry {
+  remote: string;
+  local_path?: string;
+  remote_path: string;
+  compression_enabled: boolean;
+  compression_mode?: string;
+}
+
+export interface CryptExportResult {
+  mode: CryptExportMode;
+  base_remote: string;
+  entries: CryptExportEntry[];
+  config: string;
+}
+
 export interface RemoteTestResult {
   ok: boolean;
   latency_ms: number;
@@ -1113,6 +1130,11 @@ export const api = {
     request<RemoteTestResult>(`api/v1/remotes/${encodeURIComponent(id)}/test`, {
       method: 'POST',
       signal,
+    }),
+  exportRemoteCrypt: (id: string, payload: { admin_password: string; mode: CryptExportMode }) =>
+    request<CryptExportResult>(`api/v1/remotes/${encodeURIComponent(id)}/crypt-export`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   browseRemote: (id: string, path = '') =>
     request<RemoteBrowseResult>(

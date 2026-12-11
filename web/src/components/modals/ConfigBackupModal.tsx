@@ -58,6 +58,7 @@ function parseFilename(contentDisposition: string, fallback: string): string {
 }
 
 function ExportPanel({ onDone }: { onDone: () => void }) {
+  const [adminPassword, setAdminPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [confirm, setConfirm] = useState('');
   const [includeSettings, setIncludeSettings] = useState(true);
@@ -65,7 +66,7 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
 
   const tooShort = passphrase.length > 0 && [...passphrase].length < MIN_PASSPHRASE_LEN;
   const mismatch = confirm.length > 0 && confirm !== passphrase;
-  const canExport = [...passphrase].length >= MIN_PASSPHRASE_LEN && confirm === passphrase;
+  const canExport = adminPassword !== '' && [...passphrase].length >= MIN_PASSPHRASE_LEN && confirm === passphrase;
 
   const handleExport = async () => {
     setExporting(true);
@@ -73,7 +74,7 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
       const resp = await fetch(api.configExportUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passphrase, include_settings: includeSettings }),
+        body: JSON.stringify({ admin_password: adminPassword, passphrase, include_settings: includeSettings }),
       });
       if (!resp.ok) {
         let message = `HTTP ${resp.status}`;
@@ -113,6 +114,10 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
         fullMode={false}
         description="备份包含全部网盘连接（含登录凭据与加密密码）、同步任务和可选的全局设置。文件整体使用口令加密（Argon2id + AES-256-GCM），口令不会保存在任何地方，遗失后无法恢复备份。"
       />
+      <div style={{ width: '100%' }}>
+        <Text strong style={{ display: 'block', marginBottom: 6 }}>fnOS 管理员密码</Text>
+        <Input mode="password" value={adminPassword} onChange={setAdminPassword} placeholder="验证管理员身份" />
+      </div>
       <div style={{ width: '100%' }}>
         <Text strong style={{ display: 'block', marginBottom: 6 }}>
           备份口令

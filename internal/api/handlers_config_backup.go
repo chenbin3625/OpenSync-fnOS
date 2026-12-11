@@ -89,6 +89,7 @@ func (s *Server) RegisterConfigBackupRoutes(mux *http.ServeMux) {
 func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Passphrase      string `json:"passphrase"`
+		AdminPassword   string `json:"admin_password"`
 		IncludeSettings *bool  `json:"include_settings"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
@@ -98,6 +99,9 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(req.Passphrase)) < config.BackupMinPassphraseLen {
 		writeError(w, http.StatusBadRequest, "BACKUP_PASSPHRASE_TOO_SHORT",
 			fmt.Sprintf("备份口令至少需要 %d 个字符", config.BackupMinPassphraseLen))
+		return
+	}
+	if !s.confirmAdminPassword(w, r, req.AdminPassword) {
 		return
 	}
 	ctx := r.Context()

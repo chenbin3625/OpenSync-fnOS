@@ -55,6 +55,9 @@ type Server struct {
 	updateChecker *UpdateChecker
 	settingsMu    sync.Mutex
 
+	adminPasswordGuard  adminPasswordGuard
+	verifyAdminPassword adminPasswordVerifier
+
 	// Optional test hooks for injecting mock upstream URLs without exposing SSRF parameters.
 	quarkVerifyConfigHook          func(*quark.Config)
 	quarkQRStartFn                 func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
@@ -154,6 +157,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/{id}/resume", s.handleResumeRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/run", s.handleRunRemote)
 	protected.HandleFunc("GET /api/v1/remotes/{id}/browse", s.handleBrowseRemote)
+	protected.HandleFunc("POST /api/v1/remotes/{id}/crypt-export", s.handleExportRemoteCrypt)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/device", s.handleOneDriveStartDevice)
 	protected.HandleFunc("GET /api/v1/remotes/oauth/onedrive/device/{sid}", s.handleOneDrivePollDevice)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/auth-url", s.handleOneDriveAuthURL)
