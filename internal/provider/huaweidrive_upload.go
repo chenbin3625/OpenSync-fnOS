@@ -233,6 +233,12 @@ func (b *huaweiDriveBackend) putResumable(ctx context.Context, rel string, targe
 	}
 
 	var buffer []byte
+	var releaseBuffer func()
+	defer func() {
+		if releaseBuffer != nil {
+			releaseBuffer()
+		}
+	}()
 	var readOffset int64
 	highWater, stalled := offset, 0
 	for stalled < 3 {
@@ -244,7 +250,15 @@ func (b *huaweiDriveBackend) putResumable(ctx context.Context, rel string, targe
 		} else {
 			length := min(session.SliceSize, target.Size-offset)
 			if int64(cap(buffer)) < length {
-				buffer = make([]byte, length)
+				if releaseBuffer != nil {
+					releaseBuffer()
+					buffer, releaseBuffer = nil, nil
+				}
+				newBuf, release, acquireErr := AcquireTransferBuffer(ctx, int(length))
+				if acquireErr != nil {
+					return RemoteEntry{}, fmt.Errorf("申请华为云空间上传内存: %w", acquireErr)
+				}
+				buffer, releaseBuffer = newBuf, release
 			}
 			part := buffer[:length]
 			if readOffset != offset {

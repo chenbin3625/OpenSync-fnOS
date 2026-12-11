@@ -22,6 +22,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
@@ -370,6 +371,7 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 		"watch_used":               watchUsed,
 		"watch_limit":              watchLimit,
 		"remotes_summary":          remotesSummary,
+		"memory_budget":            membudget.Global().Stats(),
 	})
 }
 
@@ -465,6 +467,7 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 			"watch_used":  watchUsed,
 			"watch_limit": watchLimit,
 		},
+		"memory_budget": membudget.Global().Stats(),
 	}
 
 	appLogTail := readAppLogTail(diagnosticsLogTailBytes)

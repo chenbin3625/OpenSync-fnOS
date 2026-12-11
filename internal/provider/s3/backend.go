@@ -194,13 +194,18 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	var rawETag string
 	if seekable {
 		if actualSize <= c.chunkSize {
-			buf := make([]byte, actualSize)
+			buf, release, bufErr := provider.AcquireTransferBuffer(ctx, int(actualSize))
+			if bufErr != nil {
+				return provider.RemoteEntry{}, fmt.Errorf("s3: reserve upload buffer: %w", bufErr)
+			}
 			if actualSize > 0 {
 				if _, readErr := io.ReadFull(io.NewSectionReader(ra, 0, actualSize), buf); readErr != nil {
+					release()
 					return provider.RemoteEntry{}, fmt.Errorf("s3: read upload body: %w", readErr)
 				}
 			}
 			rawETag, err = c.putObject(ctx, clean, buf, "")
+			release()
 		} else {
 			resumePath := provider.UploadResumePathFromContext(ctx)
 			rawETag, err = c.uploadSeekableMultipart(ctx, clean, ra, actualSize, resumePath)

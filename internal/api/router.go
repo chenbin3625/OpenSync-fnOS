@@ -19,6 +19,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
@@ -355,6 +356,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_SYNC_FOLDERS_PER_REMOTE", "同一存储的并行同步文件夹数必须为 1 到 3")
 		return
 	}
+	if settings.TransferMemoryMB < 0 {
+		writeError(w, http.StatusBadRequest, "INVALID_TRANSFER_MEMORY", "传输内存预算不能为负数")
+		return
+	}
+	if settings.TransferMemoryMB > 0 &&
+		(settings.TransferMemoryMB < membudget.MinLimitMB || settings.TransferMemoryMB > membudget.MaxLimitMB) {
+		writeError(w, http.StatusBadRequest, "INVALID_TRANSFER_MEMORY",
+			fmt.Sprintf("传输内存预算必须为 0（自动）或 %d 到 %d MB 之间的值", membudget.MinLimitMB, membudget.MaxLimitMB))
+		return
+	}
 	if settings.AuditIntervalDays < 0 {
 		settings.AuditIntervalDays = 0
 	} else if settings.AuditIntervalDays > 365 {
@@ -381,6 +392,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
 		return
 	}
+	// Apply the new budget immediately; running transfers pick it up at their
+	// next buffer reservation.
+	membudget.Configure(settings.TransferMemoryMB)
 	writeData(w, http.StatusOK, settings)
 }
 

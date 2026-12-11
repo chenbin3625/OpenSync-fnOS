@@ -179,7 +179,11 @@ func (c *Client) upload(ctx context.Context, parentID, name string, r io.Reader,
 			r, source = io.NewSectionReader(raw, 0, size), uploadSource
 		}
 	}
-	buffer := make([]byte, size-(totalParts-1)*uploadPartSize)
+	buffer, release, err := provider.AcquireTransferBuffer(ctx, int(size-(totalParts-1)*uploadPartSize))
+	if err != nil {
+		return false, fmt.Errorf("申请沃盘上传内存: %w", err)
+	}
+	defer release()
 	for index, remaining := int64(1), size; index <= totalParts; index++ {
 		if err := ctx.Err(); err != nil {
 			return false, err

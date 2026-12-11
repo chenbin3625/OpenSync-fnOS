@@ -24,7 +24,11 @@ func (c *Client) uploadSinglePut(
 	if size > maxSinglePutMemory {
 		return fmt.Errorf("%w: PikPak 单次上传超过内存上限", provider.ErrUnsupported)
 	}
-	buffer := make([]byte, size)
+	buffer, release, err := provider.AcquireTransferBuffer(ctx, int(size))
+	if err != nil {
+		return fmt.Errorf("PikPak 申请上传内存: %w", err)
+	}
+	defer release()
 	if size > 0 {
 		if _, err := data.at.ReadAt(buffer, 0); err != nil {
 			return fmt.Errorf("读取 PikPak 上传数据: %w", err)

@@ -89,6 +89,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   version_max_per_path: 15,
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
+  transfer_memory_mb: 0,
   audit_interval_days: 0,
   hashless_audit_interval_days: 0,
   hashless_audit_sample_percent: 20,
@@ -136,6 +137,8 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
         ? raw.full_rescan_interval_days
         : 3,
     sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
+    transfer_memory_mb:
+      raw.transfer_memory_mb === undefined ? 0 : Math.max(0, raw.transfer_memory_mb),
     audit_interval_days:
       raw.audit_interval_days === undefined
         ? 0
@@ -201,6 +204,8 @@ export default function GlobalSettingsModal({
     queryKey: ['system-stats'],
     queryFn: api.getSystemStats,
     enabled: visible,
+    // The system tab shows live transfer memory usage.
+    refetchInterval: visible && activeTab === 'system' ? 3000 : false,
   });
 
   useEffect(() => {
@@ -487,6 +492,17 @@ export default function GlobalSettingsModal({
     watchLimit > 0 ? Math.min(100, Math.round((watchUsed / watchLimit) * 100)) : 0;
   const watchRatioLabel =
     watchLimit > 0 ? `${((watchUsed / watchLimit) * 100).toFixed(1)}%` : '—';
+
+  const memoryBudget = sysStats?.memory_budget;
+  const memoryLimit = memoryBudget?.limit_bytes ?? 0;
+  const memoryUsed = memoryBudget?.used_bytes ?? 0;
+  const memoryCached = memoryBudget?.cached_bytes ?? 0;
+  const memoryPeak = memoryBudget?.peak_bytes ?? 0;
+  const memoryWaiting = memoryBudget?.waiting_requests ?? 0;
+  const memoryPercent =
+    memoryLimit > 0 ? Math.min(100, Math.round((memoryUsed / memoryLimit) * 100)) : 0;
+  const memoryRatioLabel =
+    memoryLimit > 0 ? `${((memoryUsed / memoryLimit) * 100).toFixed(1)}%` : '—';
 
   const canPickFolder = hasPickSharedFileSupport();
   const inFnOS = isInFnOSIframe();
@@ -858,6 +874,38 @@ export default function GlobalSettingsModal({
                       />
                       <Text size="small" type="tertiary">
                         每个存储连接单独计算，达到上限的任务会排队等待。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <div className="cs-field-header">
+                        <label className="cs-field-label">传输内存预算（MB）</label>
+                        {form.transfer_memory_mb === 0 && memoryLimit > 0 && (
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            自动生效 {formatBytes(memoryLimit)}
+                          </Text>
+                        )}
+                      </div>
+                      <InputNumber
+                        aria-label="传输内存预算（MB）"
+                        style={{ width: '100%' }}
+                        min={0}
+                        max={65536}
+                        step={64}
+                        precision={0}
+                        value={form.transfer_memory_mb}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            transfer_memory_mb: Math.max(0, Math.min(65536, Number(val) || 0)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        所有任务与云盘分片共享的总缓冲上限。0 表示自动（按设备内存的 1/8，128 MB–1 GB）；
+                        预算耗尽时分片缓冲会排队等待，传输变慢但不会报错。
                       </Text>
                     </div>
                   </Col>
@@ -1272,6 +1320,44 @@ export default function GlobalSettingsModal({
                         }
                         aria-label="inotify watch quota"
                       />
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <Text strong>
+                          传输内存预算（实时）
+                        </Text>
+                        <Text size="small" type="secondary" className="cs-mono">
+                          {formatBytes(memoryUsed)} / {memoryLimit > 0 ? formatBytes(memoryLimit) : '—'}{' '}
+                          ({memoryRatioLabel})
+                        </Text>
+                      </div>
+                      <Progress
+                        percent={memoryPercent}
+                        size="small"
+                        stroke={
+                          memoryPercent >= 85
+                            ? 'var(--semi-color-danger)'
+                            : memoryPercent >= 65
+                              ? 'var(--semi-color-warning)'
+                              : 'var(--semi-color-primary)'
+                        }
+                        aria-label="transfer memory budget"
+                      />
+                      <Space spacing={12} wrap>
+                        <Text size="small" type="tertiary">
+                          已缓存 {formatBytes(memoryCached)}
+                        </Text>
+                        <Text size="small" type="tertiary">
+                          峰值 {formatBytes(memoryPeak)}
+                        </Text>
+                        <Text size="small" type="tertiary">
+                          等待中的分片请求 {memoryWaiting}
+                        </Text>
+                      </Space>
+                      <Text size="small" type="tertiary">
+                        所有任务与云盘分片共享该上限；超出预算的分片缓冲会排队等待，传输变慢但不会报错。
+                      </Text>
                     </div>
 
                     {sysInfo && (

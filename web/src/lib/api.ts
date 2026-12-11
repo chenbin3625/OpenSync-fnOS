@@ -145,6 +145,7 @@ export interface AppSettings {
   version_max_per_path: number;
   full_rescan_interval_days: number;
   sync_folders_per_remote: number;
+  transfer_memory_mb: number;
   audit_interval_days: number;
   hashless_audit_interval_days: number;
   hashless_audit_sample_percent: number;
@@ -827,12 +828,23 @@ export interface TodayStats {
   bytes_down: number;
 }
 
+export interface MemoryBudgetStats {
+  limit_bytes: number;
+  used_bytes: number;
+  peak_bytes: number;
+  cached_bytes: number;
+  waiting_requests: number;
+  waiting_bytes: number;
+  total_waits: number;
+}
+
 export interface SystemStats {
   today: TodayStats;
   today_by_remote?: Record<string, TodayStats>;
   open_conflicts_by_remote?: Record<string, number>;
   watch_used: number;
   watch_limit: number;
+  memory_budget?: MemoryBudgetStats;
   remotes_summary: {
     total: number;
     ready: number;

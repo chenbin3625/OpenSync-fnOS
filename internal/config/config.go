@@ -58,6 +58,7 @@ type AppSettings struct {
 	VersionMaxPerPath      int                `json:"version_max_per_path"`
 	FullRescanIntervalDays int                `json:"full_rescan_interval_days"`
 	SyncFoldersPerRemote   int                `json:"sync_folders_per_remote"`
+	TransferMemoryMB       int                `json:"transfer_memory_mb"`
 	AuditIntervalDays      int                `json:"audit_interval_days"`
 	StrictHashVerification bool               `json:"strict_hash_verification"`
 	// HashlessAuditIntervalDays schedules content-sampling audits for tasks whose
@@ -165,6 +166,7 @@ func DefaultAppSettings() AppSettings {
 		StrictHashVerification:     false,
 		HashlessAuditIntervalDays:  0,
 		HashlessAuditSamplePercent: DefaultHashlessAuditSamplePercent,
+		TransferMemoryMB:           0,
 		EnableBetaBidiSync:         true,
 		AutoCheckUpdates:           true,
 	}

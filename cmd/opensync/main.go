@@ -20,6 +20,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
@@ -113,6 +114,18 @@ func main() {
 		if recovered != 0 {
 			slog.Info("recovered interrupted sync runs", "count", recovered)
 		}
+	}
+
+	// Install the process-wide transfer memory budget before any buffer pool is
+	// used, then apply the persisted setting (0 = automatic for this device).
+	membudget.InstallRclonePoolLimiter(membudget.Global())
+	if settings, serr := st.GetSettings(ctx); serr != nil {
+		slog.Warn("failed to load settings for transfer memory budget; using automatic default", "err", serr)
+		limit := membudget.Configure(0)
+		slog.Info("transfer memory budget configured", "limit_bytes", limit, "configured_mb", 0)
+	} else {
+		limit := membudget.Configure(settings.TransferMemoryMB)
+		slog.Info("transfer memory budget configured", "limit_bytes", limit, "configured_mb", settings.TransferMemoryMB)
 	}
 
 	// Register pure-Go cloud drive openers for direct & rclone-crypt usage.

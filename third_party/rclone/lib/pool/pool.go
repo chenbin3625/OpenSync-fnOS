@@ -203,8 +203,30 @@ func (bp *Pool) updateMinFill() {
 	}
 }
 
+// MemoryLimiter lets the embedding program account pool memory in its own
+// process-wide budget instead of the MaxBufferMemory semaphore.
+//
+// Acquire may block until memory is available. Charge must not block; it is
+// used for single pages taken while a buffer may already hold pages, where
+// waiting could deadlock.
+type MemoryLimiter struct {
+	Acquire func(n int64) error
+	Charge  func(n int64)
+	Release func(n int64)
+}
+
+var memoryLimiter *MemoryLimiter
+
+// SetMemoryLimiter installs l for all pools. Call it before any pool is used.
+func SetMemoryLimiter(l *MemoryLimiter) {
+	memoryLimiter = l
+}
+
 // acquire mem bytes of memory for the user
 func (bp *Pool) acquire(mem int64) error {
+	if memoryLimiter != nil {
+		return memoryLimiter.Acquire(mem)
+	}
 	if totalMemory == nil {
 		return nil
 	}
@@ -212,8 +234,21 @@ func (bp *Pool) acquire(mem int64) error {
 	return totalMemory.Acquire(ctx, mem)
 }
 
+// charge mem bytes of memory for the user without waiting
+func (bp *Pool) charge(mem int64) error {
+	if memoryLimiter != nil {
+		memoryLimiter.Charge(mem)
+		return nil
+	}
+	return bp.acquire(mem)
+}
+
 // release mem bytes of memory from the user
 func (bp *Pool) release(mem int64) {
+	if memoryLimiter != nil {
+		memoryLimiter.Release(mem)
+		return
+	}
 	if totalMemory == nil {
 		return
 	}
@@ -222,11 +257,15 @@ func (bp *Pool) release(mem int64) {
 
 // Get a buffer from the pool or allocate one
 func (bp *Pool) Get() []byte {
-	return bp.GetN(1)[0]
+	return bp.getBuffers(1, bp.charge)[0]
 }
 
 // GetN get n buffers atomically from the pool or allocate them
 func (bp *Pool) GetN(n int) [][]byte {
+	return bp.getBuffers(n, bp.acquire)
+}
+
+func (bp *Pool) getBuffers(n int, acquire func(int64) error) [][]byte {
 	bp.mu.Lock()
 	var (
 		waitTime = time.Millisecond // retry time if allocation failed
@@ -240,7 +279,7 @@ func (bp *Pool) GetN(n int) [][]byte {
 	for {
 		acquired = false
 		bp.mu.Unlock()
-		err = bp.acquire(int64(bp.bufferSize) * int64(n))
+		err = acquire(int64(bp.bufferSize) * int64(n))
 		bp.mu.Lock()
 		if err != nil {
 			goto FAIL
