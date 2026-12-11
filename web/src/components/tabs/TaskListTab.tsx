@@ -55,6 +55,7 @@ import {
   type StatusTone,
 } from '../SemiFeedback';
 import TrimAclHint from '../TrimAclHint';
+import LocalScanTag from '../LocalScanTag';
 import AuditHistoryModal from '../modals/AuditHistoryModal';
 
 const { Text } = Typography;
@@ -162,6 +163,16 @@ export default function TaskListTab({
       </div>
     );
   };
+
+  const renderLocalScan = (task: SyncTaskItem) =>
+    task.last_local_scan ? (
+      <LocalScanTag
+        type={task.last_local_scan.type}
+        reason={task.last_local_scan.reason}
+        scannedAt={task.last_local_scan.scanned_at}
+        withPrefix
+      />
+    ) : null;
 
   const renderEnabledSwitch = (task: SyncTaskItem) => (
     <Tooltip content="启用后参与自动同步与计划；关闭后任务停用">
@@ -519,15 +530,18 @@ export default function TaskListTab({
               )}
             </Space>
             {renderTaskActivity(record)}
-            <Text
-              size="small"
-              type="tertiary"
-              className="cs-mono"
-              ellipsis={{ showTooltip: true }}
-              style={{ display: 'block', maxWidth: '100%' }}
-            >
-              {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
-            </Text>
+            <Space spacing={5} style={{ minWidth: 0, maxWidth: '100%' }}>
+              <Text
+                size="small"
+                type="tertiary"
+                className="cs-mono"
+                ellipsis={{ showTooltip: true }}
+                style={{ display: 'block', minWidth: 0 }}
+              >
+                {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
+              </Text>
+              {renderLocalScan(record)}
+            </Space>
           </div>
         );
       },
@@ -1010,7 +1024,14 @@ export default function TaskListTab({
                             <Text size="small" type="tertiary" className="cs-mono">
                               {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
                             </Text>
+                            {renderLocalScan(record)}
                           </Space>
+
+                          {record.last_local_scan?.reason && (
+                            <Text size="small" type="tertiary" style={{ wordBreak: 'break-word' }}>
+                              扫描原因：{record.last_local_scan.reason}
+                            </Text>
+                          )}
 
                           {renderTaskActivity(record)}
 

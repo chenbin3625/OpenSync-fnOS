@@ -394,6 +394,7 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 		settings.HashlessAuditIntervalDays = 365
 	}
 	settings.HashlessAuditSamplePercent = config.NormalizeHashlessAuditSamplePercent(settings.HashlessAuditSamplePercent)
+	settings.NormalizeWatchThresholds()
 	return settings, nil
 }
 

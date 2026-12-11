@@ -427,6 +427,14 @@ ALTER TABLE sync_actions ADD COLUMN progress_json TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_actions_task_state ON sync_actions(task_id, state);
 `,
 	},
+	{
+		version: 20,
+		name:    "sync_run_local_scan_type",
+		sql: `
+ALTER TABLE sync_runs ADD COLUMN local_scan_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE sync_runs ADD COLUMN local_scan_reason TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

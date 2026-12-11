@@ -66,6 +66,7 @@ import {
   type StatusTone,
 } from '../SemiFeedback';
 import TrimAclHint from '../TrimAclHint';
+import LocalScanTag from '../LocalScanTag';
 
 const { Text } = Typography;
 
@@ -851,11 +852,15 @@ export default function ConnectionHistoryTab({
       title: '触发方式',
       dataIndex: 'trigger_type',
       width: '12%',
-      render: (trigger: string) => (
-        <span title={TRIGGER_TYPE_TEXT[trigger] ?? trigger} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+      render: (trigger: string, record: SyncRunItem) => (
+        <span
+          title={TRIGGER_TYPE_TEXT[trigger] ?? trigger}
+          style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4, maxWidth: '100%', minWidth: 0 }}
+        >
           <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
             {TRIGGER_TYPE_TEXT[trigger] ?? trigger}
           </Tag>
+          <LocalScanTag type={record.local_scan_type} reason={record.local_scan_reason} />
         </span>
       ),
     },
@@ -1433,6 +1438,7 @@ export default function ConnectionHistoryTab({
                                   <Tag size="small" color="grey" type="light">
                                     {TRIGGER_TYPE_TEXT[record.trigger_type] ?? record.trigger_type}
                                   </Tag>
+                                  <LocalScanTag type={record.local_scan_type} reason={record.local_scan_reason} />
                                 </Space>
                                 <Text size="small" type="tertiary" className="cs-mono">
                                   {sec >= 0 ? formatDuration(sec) : '进行中'}

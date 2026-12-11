@@ -117,7 +117,17 @@ type RunRecord struct {
 	ErrorSummary  string `json:"error_summary"`
 	StartedAt     int64  `json:"started_at"`
 	FinishedAt    int64  `json:"finished_at"`
+	// LocalScanType is how the local tree was read (incremental | partial | full).
+	LocalScanType   string `json:"local_scan_type"`
+	LocalScanReason string `json:"local_scan_reason"`
 }
+
+// Local scan types recorded on each sync run.
+const (
+	LocalScanIncremental = "incremental" // cached tree plus individually tracked changed paths
+	LocalScanPartial     = "partial"     // changed paths merged and rescanned per directory
+	LocalScanFull        = "full"        // whole local tree walked
+)
 
 // TransferLogEntry represents a single executed file/dir operation for audit logging.
 type TransferLogEntry struct {
@@ -197,6 +207,11 @@ type TreeDeltaStore interface {
 type FullRescanStore interface {
 	GlobalFullRescanInterval(ctx context.Context) time.Duration
 	UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error
+}
+
+// WatchThresholdStore loads the saved local watch thresholds when the scheduler starts.
+type WatchThresholdStore interface {
+	GlobalWatchThresholds(ctx context.Context) (WatchThresholds, error)
 }
 
 // SyncFolderLimitStore loads the saved per-remote limit when the scheduler is initialized.

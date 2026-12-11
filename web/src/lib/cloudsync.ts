@@ -144,6 +144,12 @@ export const CONFLICT_TYPE_TEXT: Record<string, string> = {
   path_quarantine: '路径隔离（已跳过）',
 };
 
+export const LOCAL_SCAN_TYPE_META: Record<string, { label: string; color: 'green' | 'blue' | 'orange' }> = {
+  incremental: { label: '增量扫描', color: 'green' },
+  partial: { label: '局部扫描', color: 'blue' },
+  full: { label: '全量扫描', color: 'orange' },
+};
+
 export const TRIGGER_TYPE_TEXT: Record<string, string> = {
   manual: '手动触发',
   resume: '恢复任务',

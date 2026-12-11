@@ -96,7 +96,17 @@ const DEFAULT_SETTINGS: AppSettings = {
   strict_hash_verification: false,
   enable_beta_bidi_sync: true,
   auto_check_updates: true,
+  watch_dirty_path_limit: 0,
+  watch_dirty_dir_limit: 0,
+  watch_quota_percent: 0,
 };
+
+/** 0 表示自动；其他值限制在 [lo, hi] 之间，与后端 ClampWatchThreshold 一致 */
+function clampWatchThreshold(val: unknown, lo: number, hi: number): number {
+  const n = Math.round(Number(val) || 0);
+  if (n <= 0) return 0;
+  return Math.max(lo, Math.min(hi, n));
+}
 
 const HOUR_OPTIONS = Array.from({ length: 24 }, (_, hour) => ({
   value: hour,
@@ -154,6 +164,9 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     strict_hash_verification: Boolean(raw.strict_hash_verification),
     enable_beta_bidi_sync: true,
     auto_check_updates: raw.auto_check_updates ?? true,
+    watch_dirty_path_limit: clampWatchThreshold(raw.watch_dirty_path_limit, 16, 100000),
+    watch_dirty_dir_limit: clampWatchThreshold(raw.watch_dirty_dir_limit, 1, 10000),
+    watch_quota_percent: clampWatchThreshold(raw.watch_quota_percent, 10, 100),
   };
 }
 
@@ -850,6 +863,91 @@ export default function GlobalSettingsModal({
                         开启后，无哈希的云端不适合用「大小 + 修改时间」判断首次同名文件相同，会按冲突策略处理。
                       </Text>
                     </div>
+                  </Col>
+                </Row>
+              </Card>
+
+              <Card
+                title="本地实时监听"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={cardBodyStyle}
+              >
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} sm={8}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">逐个跟踪的变更路径上限</label>
+                      <InputNumber
+                        aria-label="逐个跟踪的变更路径上限"
+                        style={{ width: '100%' }}
+                        min={0}
+                        max={100000}
+                        step={256}
+                        value={form.watch_dirty_path_limit}
+                        formatter={(v) => (Number(v) === 0 ? '自动' : String(v))}
+                        parser={(v) => (v === '自动' ? '0' : v)}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            watch_dirty_path_limit: clampWatchThreshold(val, 16, 100000),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        0 为自动：按监听目录数 ×8，范围 256–8192。超过后按目录合并扫描。
+                      </Text>
+                    </div>
+                  </Col>
+                  <Col xs={24} sm={8}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">合并扫描的目录上限</label>
+                      <InputNumber
+                        aria-label="合并扫描的目录上限"
+                        style={{ width: '100%' }}
+                        min={0}
+                        max={10000}
+                        step={16}
+                        value={form.watch_dirty_dir_limit}
+                        formatter={(v) => (Number(v) === 0 ? '自动' : String(v))}
+                        parser={(v) => (v === '自动' ? '0' : v)}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            watch_dirty_dir_limit: clampWatchThreshold(val, 1, 10000),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        0 为自动：按监听目录数 ÷4，范围 16–512。变更目录超过该值才退化为全量本地扫描。
+                      </Text>
+                    </div>
+                  </Col>
+                  <Col xs={24} sm={8}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">inotify 配额占用上限（%）</label>
+                      <InputNumber
+                        aria-label="inotify 配额占用上限"
+                        style={{ width: '100%' }}
+                        min={0}
+                        max={100}
+                        value={form.watch_quota_percent}
+                        formatter={(v) => (Number(v) === 0 ? '自动' : String(v))}
+                        parser={(v) => (v === '自动' ? '0' : v)}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            watch_quota_percent: clampWatchThreshold(val, 10, 100),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        0 为默认 80%。最多占用系统 max_user_watches 的比例，超出的目录改为定时扫描。
+                      </Text>
+                    </div>
+                  </Col>
+                  <Col xs={24}>
+                    <Text size="small" type="tertiary">
+                      保存后立即生效，无需重启服务。
+                    </Text>
                   </Col>
                 </Row>
               </Card>
