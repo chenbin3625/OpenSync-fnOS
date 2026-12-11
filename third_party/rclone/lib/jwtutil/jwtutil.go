@@ -104,7 +104,7 @@ func bodyToString(responseBody io.Reader) (bodyString string, err error) {
 		return "", err
 	}
 	bodyString = string(bodyBytes)
-	fs.Debugf(nil, "jwtutil: Response Body: %q", bodyString)
+	fs.Debugf(nil, "jwtutil: Response Body: %d bytes", len(bodyBytes))
 	return bodyString, nil
 }
 

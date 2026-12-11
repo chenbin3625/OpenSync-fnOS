@@ -62,5 +62,19 @@ for backend in box azureblob seafile; do
 done
 
 patch -d "$generated" -p1 -F 0 -i "$repo_dir/scripts/rclone-v1.76.0-proxy.patch"
+
+# The upstream JWT helper logs the full token endpoint response body at debug
+# level. Keep the log useful for diagnostics without exposing access tokens.
+sed -i 's/fs\.Debugf(nil, "jwtutil: Response Body: %q", bodyString)/fs.Debugf(nil, "jwtutil: Response Body: %d bytes", len(bodyBytes))/' \
+    "$generated/lib/jwtutil/jwtutil.go"
+if grep -Fq 'jwtutil: Response Body: %q' "$generated/lib/jwtutil/jwtutil.go"; then
+    printf 'Failed to redact rclone JWT token response log\n' >&2
+    exit 1
+fi
+if ! grep -Fq 'jwtutil: Response Body: %d bytes' "$generated/lib/jwtutil/jwtutil.go"; then
+    printf 'rclone JWT token log format changed; update the redaction\n' >&2
+    exit 1
+fi
+
 mkdir "$output_dir"
 cp -R "$generated/." "$output_dir/"
