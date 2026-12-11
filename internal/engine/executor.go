@@ -1822,12 +1822,15 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 
 	// Compute preferred local hash on the fly at zero extra disk I/O cost while
 	// preserving io.ReadSeeker end-to-end so providers like Quark never spill to /tmp.
+	// When sibling upload_only tasks share this local tree, the same read also produces
+	// the hashes their remotes prefer, and hashes they already computed are reused.
 	var reader io.ReadSeeker = rl
 	var tee *teeReadSeeker
 	hashAlgo := s.caps.PreferredHash
-	hasher := newContentHasher(hashAlgo)
-	if hasher != nil {
-		tee = newTeeReadSeeker(rl, hasher)
+	hashPlan := planUploadHashes(s.execCtx, fi, hashAlgo, siblingHashAlgosFrom(s.execCtx))
+	defer hashPlan.finish(nil)
+	if hashPlan.hasher != nil {
+		tee = newTeeReadSeeker(rl, hashPlan.hasher)
 		reader = tee
 	}
 
@@ -1891,11 +1894,13 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	}
 
 	var localHashAlgo, localHash string
+	streamSum := []byte{}
 	if tee != nil {
-		if sumHex := tee.SumHex(size); sumHex != "" {
-			localHashAlgo = normalizeHashAlgo(hashAlgo)
-			localHash = sumHex
-		}
+		streamSum = tee.sumBytes(size)
+	}
+	if sumHex := hashPlan.finish(streamSum); sumHex != "" {
+		localHashAlgo = normalizeHashAlgo(hashAlgo)
+		localHash = sumHex
 	}
 	if localHash == "" && !s.task.CryptEnabled && !s.task.CompressionEnabled && remEntry.Hash != "" &&
 		hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {

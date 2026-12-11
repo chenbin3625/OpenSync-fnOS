@@ -82,8 +82,11 @@ type TaskSpec struct {
 	CompressionLevel    int            `json:"compression_level"`
 	NormalizeNFC        bool           `json:"normalize_nfc"`
 	SupportsDelta       bool           `json:"-"`
-	RemoteCursor        string         `json:"remote_cursor"`
-	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
+	// PreferredHash seeds the remote's preferred content hash before the first run
+	// opens the backend (corrected from the live backend on every run).
+	PreferredHash  provider.HashAlgo `json:"-"`
+	RemoteCursor   string            `json:"remote_cursor"`
+	LastFullScanAt int64             `json:"last_full_scan_at,omitempty"`
 
 	// StrictHashVerification is resolved from global settings and disables the
 	// hashless create-create size+mtime fallback for this task.

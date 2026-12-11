@@ -731,3 +731,87 @@ func TestRunAndResumeRemoteHonorTaskPriority(t *testing.T) {
 		t.Fatalf("subsequent /resume batch dispatched %v, want [/comics /eagle]", gotResumeNext)
 	}
 }
+
+func TestOneLocalFolderToManyCloudsAPI(t *testing.T) {
+	srv, allowed := setupTestServer(t, true)
+	ctx := context.Background()
+	handler := srv.Handler()
+	shared := filepath.Join(allowed, "Shared")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"c1", "c2", "c3"} {
+		if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{ID: id, Name: id, Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:1"}}); err != nil {
+			t.Fatalf("CreateRemote %s: %v", id, err)
+		}
+	}
+	post := func(remoteID, mode string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"remote_id": remoteID, "local_path": shared, "remote_path": "/Shared", "mode": mode})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader(body)))
+		return rec
+	}
+
+	var created struct {
+		Data store.SyncTask `json:"data"`
+	}
+	createdIDs := make([]string, 0, 2)
+	for _, remoteID := range []string{"c1", "c2"} {
+		rec := post(remoteID, "upload_only")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("upload_only on %s expected 201, got %d: %s", remoteID, rec.Code, rec.Body.String())
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &created)
+		createdIDs = append(createdIDs, created.Data.ID)
+	}
+	for _, mode := range []string{"bidirectional", "download_only"} {
+		rec := post("c3", mode)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_MODE_EXCLUSIVE"`) {
+			t.Fatalf("%s on shared folder expected 409 LOCAL_PATH_MODE_EXCLUSIVE, got %d: %s", mode, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Switching one shared target to bidirectional is rejected.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+created.Data.ID, strings.NewReader(`{"mode":"bidirectional"}`)))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_MODE_EXCLUSIVE"`) {
+		t.Fatalf("PUT mode=bidirectional on shared folder expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Unrelated edits on a shared target still succeed.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/"+created.Data.ID, strings.NewReader(`{"concurrency":4}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT concurrency on shared target expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Each target keeps its own status and last error so the folder-targets view can
+	// render them independently.
+	if err := srv.store.UpdateTaskStatus(ctx, createdIDs[0], "error", "目标 c1 上传失败"); err != nil {
+		t.Fatalf("UpdateTaskStatus: %v", err)
+	}
+	listRec := httptest.NewRecorder()
+	handler.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /tasks expected 200, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listed struct {
+		Data []store.SyncTask `json:"data"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode tasks: %v", err)
+	}
+	byID := make(map[string]store.SyncTask, len(listed.Data))
+	for _, task := range listed.Data {
+		byID[task.ID] = task
+	}
+	bad, good := byID[createdIDs[0]], byID[createdIDs[1]]
+	if bad.LocalPath != shared || good.LocalPath != shared {
+		t.Fatalf("listed local paths = %q/%q, want both %q", bad.LocalPath, good.LocalPath, shared)
+	}
+	if bad.Status != "error" || bad.LastError != "目标 c1 上传失败" {
+		t.Fatalf("first target status/error = %q/%q, want error/目标 c1 上传失败", bad.Status, bad.LastError)
+	}
+	if good.Status != "idle" || good.LastError != "" {
+		t.Fatalf("second target status/error = %q/%q, want idle/empty", good.Status, good.LastError)
+	}
+}

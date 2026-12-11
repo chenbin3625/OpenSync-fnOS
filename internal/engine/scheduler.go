@@ -131,6 +131,9 @@ type taskRuntime struct {
 	auditRunning        bool
 	auditCancel         context.CancelFunc
 	auditIdleCh         chan struct{}
+	// uploadHashAlgo is the hash the task's remote preferred on its last run; sibling
+	// upload_only tasks on the same local tree compute it while uploading.
+	uploadHashAlgo provider.HashAlgo
 }
 
 func (tr *taskRuntime) fullScanDue(now time.Time, fullInterval time.Duration) bool {
@@ -213,6 +216,9 @@ type Scheduler struct {
 	globalDownLimiter *BandwidthLimiter
 	watcher           *LocalWatcher
 	executor          *Executor
+	// hashCache shares local content hashes between tasks backing up the same
+	// local tree to different remotes.
+	hashCache *LocalHashCache
 
 	reloadMu             sync.Mutex
 	mu                   sync.Mutex
@@ -260,6 +266,7 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 		tasks:                make(map[string]*taskRuntime),
 		remoteRuns:           make(map[string]*remoteRunQueue),
 		syncFoldersPerRemote: limit,
+		hashCache:            NewLocalHashCache(0),
 		ctx:                  ctx,
 		cancel:               cancel,
 	}
@@ -464,6 +471,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				lastDeltaAt:      now,
 				lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
 				supportsDelta:    spec.SupportsDelta,
+				uploadHashAlgo:   spec.PreferredHash,
 			}
 			s.tasks[spec.ID] = tr
 		} else {
@@ -544,6 +552,46 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// LocalHashPasses reports how many times local file content was read for hashing
+// through the shared hash cache (sibling targets of one local tree share this work).
+func (s *Scheduler) LocalHashPasses() int64 {
+	return s.hashCache.Passes()
+}
+
+// siblingUploadHashAlgosLocked returns the hash algorithms preferred by other enabled
+// upload_only tasks whose local tree overlaps spec's, excluding own. Caller holds s.mu.
+func (s *Scheduler) siblingUploadHashAlgosLocked(spec TaskSpec, own provider.HashAlgo) []provider.HashAlgo {
+	if spec.Mode != ModeUploadOnly {
+		return nil
+	}
+	var out []provider.HashAlgo
+	for id, other := range s.tasks {
+		if id == spec.ID || !other.spec.Enabled || other.spec.Mode != ModeUploadOnly {
+			continue
+		}
+		algo := other.uploadHashAlgo
+		if !isSupportedHashAlgo(algo) || algo == own || slices.Contains(out, algo) {
+			continue
+		}
+		if !localTreesOverlap(spec.LocalPath, other.spec.LocalPath) {
+			continue
+		}
+		out = append(out, algo)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// localTreesOverlap reports whether two task roots are the same directory or nested.
+func localTreesOverlap(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	inside := func(child, parent string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return inside(a, b) || inside(b, a)
 }
 
 // UpdateTaskConfig persists a task edit while preventing a run from using its old snapshot.
@@ -1620,7 +1668,10 @@ func (s *Scheduler) executeTaskRun(
 
 	s.mu.Lock()
 	tr.supportsDelta = caps.SupportsDelta
+	tr.uploadHashAlgo = caps.PreferredHash
+	siblingAlgos := s.siblingUploadHashAlgosLocked(spec, caps.PreferredHash)
 	s.mu.Unlock()
+	runCtx = withSiblingHashAlgos(withLocalHashCache(runCtx, s.hashCache), siblingAlgos)
 
 	ignore := buildTaskIgnoreMatcher(spec.IgnoreRules)
 

@@ -78,6 +78,10 @@ func TestTaskNormalizeNFCAPIAndVersionRestore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Bidirectional tasks cannot share a local folder, so drop the fixture's default task.
+	if err := srvVer.store.DeleteTask(ctx, "task"); err != nil {
+		t.Fatal(err)
+	}
 	if err := srvVer.store.CreateTask(ctx, store.SyncTask{
 		ID: "task-nfc-ver", RemoteID: "remote-nfc-ver", LocalPath: localPath, RemotePath: "",
 		Mode: "bidirectional", NormalizeNFC: true, Enabled: true, Status: "idle",

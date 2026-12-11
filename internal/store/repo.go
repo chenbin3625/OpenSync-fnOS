@@ -46,20 +46,40 @@ const (
 	PathConflictDuplicate LocalPathConflictKind = "duplicate"
 	PathConflictSubdir    LocalPathConflictKind = "subdir_of_synced_parent"
 	PathConflictParent    LocalPathConflictKind = "parent_of_synced_subdir"
+	// PathConflictModeExclusive marks an overlap with a task on another remote where
+	// at least one side is not upload_only. Only upload_only tasks may share a local tree.
+	PathConflictModeExclusive LocalPathConflictKind = "mode_exclusive"
 )
 
+// TaskModeUploadOnly is the only sync mode allowed to share a local tree with
+// tasks on other remotes (one local folder fanned out to several clouds).
+const TaskModeUploadOnly = "upload_only"
+
 // LocalPathConflictError is returned when a sync task's local_path duplicates or nests
-// with an existing sync task's local_path on the same remote.
+// with an existing sync task's local_path on the same remote, or overlaps a task on
+// another remote while either side is not upload_only.
 type LocalPathConflictError struct {
 	Kind           LocalPathConflictKind
 	RemoteID       string
 	CandidatePath  string
 	ExistingTaskID string
 	ExistingPath   string
+	// ExistingKind is the geometric overlap (duplicate/subdir/parent) behind a
+	// PathConflictModeExclusive error.
+	ExistingKind LocalPathConflictKind
 }
 
 func (e *LocalPathConflictError) Error() string {
 	switch e.Kind {
+	case PathConflictModeExclusive:
+		relation := "相同"
+		switch e.ExistingKind {
+		case PathConflictSubdir:
+			relation = "位于其同步目录之下"
+		case PathConflictParent:
+			relation = "包含其同步目录"
+		}
+		return fmt.Sprintf("源目录「%s」与其他连接的任务目录「%s」%s；同一本地目录只允许多个「仅上传」任务分别同步到不同云盘，双向和仅下载任务不能与其他任务共用目录", e.CandidatePath, e.ExistingPath, relation)
 	case PathConflictDuplicate:
 		return fmt.Sprintf("当前网盘下源目录「%s」已存在同步任务，不能重复创建", e.ExistingPath)
 	case PathConflictSubdir:
@@ -114,9 +134,37 @@ func CheckLocalPathConflict(candidate, existing string) LocalPathConflictKind {
 	return PathConflictNone
 }
 
+// LocalPathOverlapAllowed reports whether two tasks on different remotes may have
+// duplicate or nested local paths: only when both are upload_only, because the
+// local tree is then read-only for every task and no task can rewrite files another
+// task is uploading.
+func LocalPathOverlapAllowed(modeA, modeB string) bool {
+	return strings.TrimSpace(modeA) == TaskModeUploadOnly && strings.TrimSpace(modeB) == TaskModeUploadOnly
+}
+
+// ClassifyTaskPathConflict applies the task overlap rules to a single existing task.
+// Same remote: any duplicate or nesting conflicts. Different remote: overlap conflicts
+// unless both are upload_only; when checkCrossRemote is false the cross-remote rule is
+// skipped so legacy tasks created before the rule can still be edited in place.
+func ClassifyTaskPathConflict(candidatePath, candidateRemoteID, candidateMode, existingPath, existingRemoteID, existingMode string, checkCrossRemote bool) (kind, overlap LocalPathConflictKind) {
+	overlap = CheckLocalPathConflict(candidatePath, existingPath)
+	if overlap == PathConflictNone {
+		return PathConflictNone, PathConflictNone
+	}
+	if strings.TrimSpace(candidateRemoteID) == strings.TrimSpace(existingRemoteID) {
+		return overlap, overlap
+	}
+	if !checkCrossRemote || LocalPathOverlapAllowed(candidateMode, existingMode) {
+		return PathConflictNone, PathConflictNone
+	}
+	return PathConflictModeExclusive, overlap
+}
+
 // ValidateTaskLocalPathTx verifies inside tx that candidatePath does not duplicate or nest
-// with any existing sync task belonging to the same remoteID (other than excludeTaskID).
-func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, remoteID, candidatePath, excludeTaskID string) error {
+// with any existing sync task on the same remoteID (other than excludeTaskID), and, when
+// checkCrossRemote is set, that it only overlaps tasks on other remotes if both tasks are
+// upload_only.
+func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, remoteID, candidatePath, mode, excludeTaskID string, checkCrossRemote bool) error {
 	rid := strings.TrimSpace(remoteID)
 	if rid == "" {
 		return errors.New("关联网盘不能为空")
@@ -125,27 +173,29 @@ func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, remoteID, candidat
 	if clean == "" {
 		return errors.New("源目录不能为空")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, local_path FROM sync_tasks WHERE remote_id = ?;`, rid)
+	rows, err := tx.QueryContext(ctx, `SELECT id, remote_id, local_path, mode FROM sync_tasks;`)
 	if err != nil {
 		return fmt.Errorf("query sync tasks for path validation: %w", err)
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var id, existingPath string
-		if err := rows.Scan(&id, &existingPath); err != nil {
+		var id, existingRemoteID, existingPath, existingMode string
+		if err := rows.Scan(&id, &existingRemoteID, &existingPath, &existingMode); err != nil {
 			return fmt.Errorf("scan sync task path: %w", err)
 		}
 		if excludeTaskID != "" && id == excludeTaskID {
 			continue
 		}
-		if kind := CheckLocalPathConflict(clean, existingPath); kind != PathConflictNone {
+		kind, overlap := ClassifyTaskPathConflict(clean, rid, mode, existingPath, existingRemoteID, existingMode, checkCrossRemote)
+		if kind != PathConflictNone {
 			return &LocalPathConflictError{
 				Kind:           kind,
 				RemoteID:       rid,
 				CandidatePath:  clean,
 				ExistingTaskID: id,
 				ExistingPath:   NormalizeLocalPath(existingPath),
+				ExistingKind:   overlap,
 			}
 		}
 	}
@@ -175,7 +225,9 @@ type Remote struct {
 }
 
 // SyncTask represents a sync job binding a local NAS path to a remote path.
-// LocalPath is the unique natural identifier of a sync task.
+// (RemoteID, LocalPath) is unique. Several upload_only tasks on different remotes may
+// share one LocalPath (one local folder backed up to several clouds); bidirectional and
+// download_only tasks never overlap any other task.
 type SyncTask struct {
 	ID                  string   `json:"id"`
 	RemoteID            string   `json:"remote_id"`
@@ -564,7 +616,8 @@ func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
 	return nil
 }
 
-// CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting within the same remote.
+// CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting
+// within the same remote, and that overlaps with other remotes are upload_only on both sides.
 func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	t.RemoteID = strings.TrimSpace(t.RemoteID)
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
@@ -651,7 +704,7 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := ValidateTaskLocalPathTx(ctx, tx, t.RemoteID, t.LocalPath, ""); err != nil {
+	if err := ValidateTaskLocalPathTx(ctx, tx, t.RemoteID, t.LocalPath, t.Mode, "", true); err != nil {
 		return err
 	}
 

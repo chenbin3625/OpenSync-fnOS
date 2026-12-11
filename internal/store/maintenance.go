@@ -53,7 +53,8 @@ type RemotesSummary struct {
 
 // UpdateTask updates editable configuration columns of an existing sync task by ID.
 // Returns ErrNotFound if no task with t.ID exists, or LocalPathConflictError if LocalPath
-// duplicates or nests with another task belonging to the same remote.
+// duplicates or nests with another task belonging to the same remote, or (when the folder
+// or mode changes) overlaps a task on another remote while either side is not upload_only.
 func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
 	if t.LocalPath == "" {
@@ -119,14 +120,14 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 	defer tx.Rollback()
-	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules, oldCompressionMode string
+	var remoteID, oldLocalPath, oldRemotePath, oldMode, oldIgnoreRules, oldCompressionMode string
 	var oldMinFileSizeBytes, oldMaxFileSizeBytes, lastSyncAt int64
 	var oldCompressionEnabled, oldCompressionLevel, oldNormalizeNFC int
 	err = tx.QueryRowContext(ctx, `
-		SELECT remote_id, local_path, remote_path, ignore_rules_json, min_file_size_bytes, max_file_size_bytes,
+		SELECT remote_id, local_path, remote_path, mode, ignore_rules_json, min_file_size_bytes, max_file_size_bytes,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc, last_sync_at
 		FROM sync_tasks WHERE id = ?`, t.ID).
-		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes,
+		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldMode, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes,
 			&oldCompressionEnabled, &oldCompressionMode, &oldCompressionLevel, &oldNormalizeNFC, &lastSyncAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -135,7 +136,10 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 
-	if err := ValidateTaskLocalPathTx(ctx, tx, remoteID, t.LocalPath, t.ID); err != nil {
+	// Only re-check the cross-remote mode rule when the folder or mode changes, so tasks
+	// that overlapped before the rule existed remain editable.
+	crossRemote := oldLocalPath != t.LocalPath || oldMode != t.Mode
+	if err := ValidateTaskLocalPathTx(ctx, tx, remoteID, t.LocalPath, t.Mode, t.ID, crossRemote); err != nil {
 		return err
 	}
 
