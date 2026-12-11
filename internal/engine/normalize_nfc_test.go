@@ -85,7 +85,7 @@ func TestScanAndExecuteNormalizeNFCBoundary(t *testing.T) {
 		t.Fatalf("localSnap[%q].RawRelPath = %q, want %q", localNFCOnly, got, localNFDOnly)
 	}
 
-	remoteSnap, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true)
+	remoteSnap, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true, true)
 	if err != nil {
 		t.Fatalf("scanRemoteWithNFC: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestScanAndExecuteNormalizeNFCBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteSnap2, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, base2, FileSizeFilter{}, true)
+	remoteSnap2, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, base2, FileSizeFilter{}, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestScanAndExecuteNormalizeNFCBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteSnap3, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, base3, FileSizeFilter{}, true)
+	remoteSnap3, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, base3, FileSizeFilter{}, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestScanNormalizeNFCRejectsCollision(t *testing.T) {
 	now := time.Now().UTC()
 	backend.seedFile("cafe\u0301.txt", []byte("nfd"), now)
 	backend.seedFile("caf\u00e9.txt", []byte("nfc"), now)
-	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true)
+	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true, true)
 	if err != nil {
 		t.Fatalf("remote NFC collision must be quarantined, got error: %v", err)
 	}

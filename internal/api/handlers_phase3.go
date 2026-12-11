@@ -75,6 +75,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		WatchEnabled        *bool     `json:"watch_enabled"`
 		ScanIntervalSec     *int      `json:"scan_interval_sec"`
 		DeltaIntervalSec    *int      `json:"delta_interval_sec"`
+		FullScanIntervalSec *int      `json:"full_scan_interval_sec"`
 		Concurrency         *int      `json:"concurrency"`
 		BandwidthUpKBps     *int      `json:"bandwidth_up_kbps"`
 		BandwidthDownKBps   *int      `json:"bandwidth_down_kbps"`
@@ -191,6 +192,13 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			existing.DeltaIntervalSec = 0
 		} else {
 			existing.DeltaIntervalSec = *req.DeltaIntervalSec
+		}
+	}
+	if req.FullScanIntervalSec != nil {
+		if *req.FullScanIntervalSec <= 0 {
+			existing.FullScanIntervalSec = 0
+		} else {
+			existing.FullScanIntervalSec = *req.FullScanIntervalSec
 		}
 	}
 	if req.Concurrency != nil {

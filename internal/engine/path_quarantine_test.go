@@ -130,7 +130,7 @@ func TestRemoteDuplicatePathQuarantines(t *testing.T) {
 		{RelPath: "dup.txt", Name: "dup.txt", Size: 3, ModTime: now},
 	}
 
-	snap, issues, err := scanRemoteFullBFS(ctx, backend, backend.Capabilities(), nil, false, nil, FileSizeFilter{}, false, nil)
+	snap, issues, err := scanRemoteFullBFS(ctx, backend, backend.Capabilities(), nil, false, nil, FileSizeFilter{}, false, nil, false)
 	if err != nil {
 		t.Fatalf("duplicate remote path must be quarantined, got error: %v", err)
 	}

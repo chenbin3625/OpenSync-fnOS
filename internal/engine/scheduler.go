@@ -135,6 +135,18 @@ type taskRuntime struct {
 	auditIdleCh         chan struct{}
 }
 
+// effectiveFullScanInterval resolves the task-level full verification period,
+// falling back to the global full rescan interval when the task does not set one.
+func (tr *taskRuntime) effectiveFullScanInterval(global time.Duration) time.Duration {
+	if tr.spec.FullScanIntervalSec > 0 {
+		return time.Duration(tr.spec.FullScanIntervalSec) * time.Second
+	}
+	if global <= 0 {
+		return defaultFullRescanInterval
+	}
+	return global
+}
+
 func (tr *taskRuntime) fullScanDue(now time.Time, fullInterval time.Duration) bool {
 	if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
 		return false
@@ -868,6 +880,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			s.mu.Unlock()
 			return
 		}
+		fullInterval := tr.effectiveFullScanInterval(fullInterval)
 		var fullScanReason string
 		switch {
 		case tr.conflictScanPending:
@@ -1413,7 +1426,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: false})
 			continue
 		}
-		if tr.conflictScanPending || tr.fullScanDue(now, fullInterval) {
+		if tr.conflictScanPending || tr.fullScanDue(now, tr.effectiveFullScanInterval(fullInterval)) {
 			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: true})
 			continue
 		}
@@ -2003,7 +2016,7 @@ func (s *Scheduler) executeTaskRun(
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
 				var scanIssues []PathIssue
-				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan)
 				remoteIssues = append(remoteIssues, scanIssues...)
 			}
 		}
@@ -2039,7 +2052,7 @@ func (s *Scheduler) executeTaskRun(
 			}
 			allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
 			var scanIssues []PathIssue
-			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
+			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan)
 			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
 				cancelScan()
@@ -2144,7 +2157,7 @@ func (s *Scheduler) executeTaskRun(
 		}
 		if !remoteFull {
 			var scanIssues []PathIssue
-			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC)
+			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC, false)
 			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
 				if finishIfCanceled() {

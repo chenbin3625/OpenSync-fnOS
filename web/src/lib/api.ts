@@ -681,6 +681,7 @@ export interface SyncTaskItem {
   watch_enabled: boolean;
   scan_interval_sec: number;
   delta_interval_sec: number;
+  full_scan_interval_sec?: number;
   concurrency: number;
   bandwidth_up_kbps: number;
   bandwidth_down_kbps: number;

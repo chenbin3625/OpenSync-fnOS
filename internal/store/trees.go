@@ -721,7 +721,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, priority, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
-		       scan_interval_sec, delta_interval_sec, concurrency,
+		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       mass_delete_min_count, dir_delete_min_count,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc,
@@ -732,7 +732,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	`, id).Scan(
 		&rt.Task.ID, &rt.Task.RemoteID, &rt.Task.LocalPath, &rt.Task.RemotePath, &rt.Task.Priority, &rt.Task.Mode,
 		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &watchFlag,
-		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.Concurrency,
+		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.FullScanIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MinFileSizeBytes, &rt.Task.MaxFileSizeBytes, &rt.Task.MassDeleteThreshold,
 		&rt.Task.MassDeleteMinCount, &rt.Task.DirDeleteMinCount,
 		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel, &normalizeNFCFlag,

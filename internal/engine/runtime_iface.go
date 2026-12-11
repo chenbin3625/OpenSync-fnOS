@@ -70,6 +70,7 @@ type TaskSpec struct {
 	WatchEnabled        bool           `json:"watch_enabled"`
 	ScanIntervalSec     int            `json:"scan_interval_sec"`
 	DeltaIntervalSec    int            `json:"delta_interval_sec"`
+	FullScanIntervalSec int            `json:"full_scan_interval_sec"`
 	Concurrency         int            `json:"concurrency"`
 	BandwidthUpKBps     int            `json:"bandwidth_up_kbps"`
 	BandwidthDownKBps   int            `json:"bandwidth_down_kbps"`

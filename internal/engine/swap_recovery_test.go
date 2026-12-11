@@ -136,7 +136,7 @@ func TestScanRemoteQuarantinesUnmatchedSwapWithIncompleteBaseline(t *testing.T) 
 			RemoteID:  "missing-fid",
 		},
 	}
-	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{}, false)
+	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{}, false, false)
 	if err != nil {
 		t.Fatalf("ambiguous swap must be quarantined, got error: %v", err)
 	}
