@@ -222,6 +222,45 @@ func TestDeleteDoesNotUseCachedFIDAfterRemoteMove(t *testing.T) {
 	}
 }
 
+func TestFreshResolveDoesNotReuseReplacedParentFID(t *testing.T) {
+	server := newTestQuarkServer(t)
+	oldDir := server.addDir(RootFID, "docs")
+	server.addFile(oldDir, "report.txt", []byte("old"), time.Now().Add(-time.Minute).UnixMilli())
+	client := server.newClient()
+	if _, err := client.Stat(t.Context(), "docs/report.txt"); err != nil {
+		t.Fatal(err)
+	}
+
+	server.mu.Lock()
+	otherDir := server.allocFIDLocked("dir")
+	server.files[otherDir] = &mockNode{FID: otherDir, ParentFID: RootFID, Name: "other", IsDir: true, UpdatedAt: time.Now().UnixMilli()}
+	server.files[oldDir].ParentFID = otherDir
+	server.mu.Unlock()
+	newDir := server.addDir(RootFID, "docs")
+	newFile := server.addFile(newDir, "report.txt", []byte("new"), time.Now().UnixMilli())
+	// Force the directory-enumeration fallback so the regression covers the
+	// stale-parent case after the preferred path API is unavailable.
+	client.pathLookupUnavailable.Store(true)
+
+	entry, err := client.Stat(provider.WithFreshMetadata(t.Context()), "docs/report.txt")
+	if err != nil {
+		t.Fatalf("fresh stat after parent replacement: %v", err)
+	}
+	if entry.RemoteID != newFile || entry.ParentID != newDir {
+		t.Fatalf("fresh stat reused replaced parent: %+v, want fid=%s parent=%s", entry, newFile, newDir)
+	}
+}
+
+func TestTestConnectionVerifiesConfiguredRootFolder(t *testing.T) {
+	server := newTestQuarkServer(t)
+	client := server.newClient(func(cfg *Config) {
+		cfg.RootFolderID = "missing-root"
+	})
+	if err := client.TestConnection(t.Context()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("missing configured root passed connection test: %v", err)
+	}
+}
+
 func (m *testQuarkServer) newClient(opts ...func(*Config)) *Client {
 	cfg := Config{
 		BaseURL:          m.server.URL,
@@ -2258,6 +2297,33 @@ func TestQuarkAuthExpiredAndRateLimit429(t *testing.T) {
 	}
 	if atomic.LoadInt32(&persistentAttempts) != 3 {
 		t.Fatalf("expected 3 total attempts (1 initial + 2 retries), got %d", persistentAttempts)
+	}
+
+	// Business-level JSON 429 must preserve Retry-After just like an HTTP 429.
+	srv429JSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		writeTestJSON(w, http.StatusOK, map[string]any{
+			"status":  429,
+			"code":    429,
+			"message": "too many requests",
+		})
+	}))
+	defer srv429JSON.Close()
+	cJSON, _ := NewClient(Config{
+		BaseURL:      srv429JSON.URL,
+		Cookie:       "__puus=ok",
+		RateLimitQPS: 1000,
+		Backoff: &BackoffConfig{
+			Initial:    time.Millisecond,
+			Multiplier: 2,
+			Max:        2 * time.Millisecond,
+			MaxRetries: 0,
+		},
+	})
+	_, err = cJSON.VerifyAccount(ctx)
+	var jsonRateLimit *provider.RateLimitError
+	if !errors.As(err, &jsonRateLimit) || jsonRateLimit.RetryAfter != 7*time.Second {
+		t.Fatalf("JSON 429 lost Retry-After: err=%v", err)
 	}
 
 	// DeltaList remains unsupported.

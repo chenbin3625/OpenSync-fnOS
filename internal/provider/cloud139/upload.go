@@ -631,6 +631,9 @@ func (c *Client) putUploadPart(
 		req.Header.Set("Origin", c.webOrigin)
 		req.Header.Set("Referer", c.webOrigin+"/")
 
+		if err := c.waitPacer(ctx); err != nil {
+			return err
+		}
 		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -648,6 +651,9 @@ func (c *Client) putUploadPart(
 		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent {
+			if c.pacer != nil {
+				c.pacer.OnSuccess()
+			}
 			return nil
 		}
 

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,20 +54,21 @@ func NormalizeMode(raw string) (string, error) {
 	}
 }
 
-// ValidateConfig checks the minimum settings required to open a WPS backend.
+// ValidateConfig checks the settings required to open a WPS backend.
 func ValidateConfig(config map[string]string) error {
-	if isMaskedCookie(config["cookie"]) || normalizeCookie(config["cookie"]) == "" {
-		return errors.New("WPS 云盘需要粘贴浏览器 Cookie（至少包含 wps_sid）")
-	}
-	if _, err := NormalizeMode(config["mode"]); err != nil {
-		return err
-	}
-	return nil
+	return normalizeOptions(&provider.WPSOptions{
+		Cookie:          config["cookie"],
+		Mode:            config["mode"],
+		UserAgent:       config["user_agent"],
+		LoginBaseURL:    config["login_base_url"],
+		PersonalBaseURL: config["personal_base_url"],
+		BusinessBaseURL: config["business_base_url"],
+	})
 }
 
 // MaskCookie redacts every cookie value while keeping cookie names readable.
 func MaskCookie(cookie string) string {
-	normalized := normalizeCookie(cookie)
+	normalized := provider.NormalizeWPSCookie(cookie)
 	if normalized == "" {
 		return ""
 	}
@@ -101,9 +101,7 @@ type Client struct {
 	pacer      *provider.AdaptivePacer
 	qps        float64
 
-	authMu  sync.RWMutex
-	cookie  string
-	persist func(string)
+	session *provider.WPSSession
 
 	resolveMu sync.Mutex
 	resolved  bool
@@ -151,33 +149,13 @@ type VerifyResult struct {
 
 // NewClient constructs a WPS cloud drive client.
 func NewClient(opts provider.WPSOptions) (*Client, error) {
-	cookie := normalizeCookie(opts.Cookie)
-	if cookie == "" || isMaskedCookie(opts.Cookie) {
-		return nil, fmt.Errorf("%w: WPS 云盘 Cookie 为空或已脱敏，请重新粘贴", provider.ErrAuthExpired)
-	}
-	mode, err := NormalizeMode(opts.Mode)
-	if err != nil {
+	if err := normalizeOptions(&opts); err != nil {
 		return nil, err
-	}
-	loginBase, err := normalizeBaseURL(opts.LoginBaseURL, DefaultLoginBaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("WPS 登录地址无效: %w", err)
-	}
-	personalBase, err := normalizeBaseURL(opts.PersonalBaseURL, DefaultPersonalBaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("WPS 个人云盘地址无效: %w", err)
-	}
-	businessBase, err := normalizeBaseURL(opts.BusinessBaseURL, DefaultBusinessBaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("WPS 企业云盘地址无效: %w", err)
-	}
-	userAgent := strings.TrimSpace(opts.UserAgent)
-	if userAgent == "" {
-		userAgent = defaultUserAgent
 	}
 	httpClient := opts.HTTPClient
 	ownsHTTP := false
 	if httpClient == nil {
+		var err error
 		httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
 		if err != nil {
 			return nil, err
@@ -222,20 +200,58 @@ func NewClient(opts provider.WPSOptions) (*Client, error) {
 	} else {
 		qps = pacer.BaseQPS()
 	}
+	session := opts.Session
+	if session == nil {
+		var persist func(string) error
+		if opts.OnCookieUpdate != nil {
+			persist = func(cookie string) error {
+				opts.OnCookieUpdate(cookie)
+				return nil
+			}
+		}
+		session = provider.NewWPSSession(opts.Cookie, persist)
+	}
 	return &Client{
-		loginBaseURL:    loginBase,
-		personalBaseURL: personalBase,
-		businessBaseURL: businessBase,
-		userAgent:       userAgent,
-		configuredMode:  mode,
+		loginBaseURL:    opts.LoginBaseURL,
+		personalBaseURL: opts.PersonalBaseURL,
+		businessBaseURL: opts.BusinessBaseURL,
+		userAgent:       opts.UserAgent,
+		configuredMode:  opts.Mode,
 		apiClient:       &apiClient,
 		dataClient:      &dataClient,
 		ownsHTTP:        ownsHTTP,
 		pacer:           pacer,
 		qps:             qps,
-		cookie:          cookie,
-		persist:         opts.OnCookieUpdate,
+		session:         session,
 	}, nil
+}
+
+func normalizeOptions(opts *provider.WPSOptions) error {
+	opts.Cookie = provider.NormalizeWPSCookie(opts.Cookie)
+	if opts.Cookie == "" {
+		return fmt.Errorf("%w: WPS 云盘需要包含有效 wps_sid 的浏览器 Cookie", provider.ErrAuthExpired)
+	}
+	var err error
+	if opts.Mode, err = NormalizeMode(opts.Mode); err != nil {
+		return err
+	}
+	if opts.LoginBaseURL, err = normalizeBaseURL(opts.LoginBaseURL, DefaultLoginBaseURL); err != nil {
+		return fmt.Errorf("WPS 登录地址无效: %w", err)
+	}
+	if opts.PersonalBaseURL, err = normalizeBaseURL(opts.PersonalBaseURL, DefaultPersonalBaseURL); err != nil {
+		return fmt.Errorf("WPS 个人云盘地址无效: %w", err)
+	}
+	if opts.BusinessBaseURL, err = normalizeBaseURL(opts.BusinessBaseURL, DefaultBusinessBaseURL); err != nil {
+		return fmt.Errorf("WPS 企业云盘地址无效: %w", err)
+	}
+	opts.UserAgent = strings.TrimSpace(opts.UserAgent)
+	if strings.IndexFunc(opts.UserAgent, func(r rune) bool { return (r < 0x20 && r != '\t') || r == 0x7f }) >= 0 {
+		return errors.New("WPS User-Agent 包含无效字符")
+	}
+	if opts.UserAgent == "" {
+		opts.UserAgent = defaultUserAgent
+	}
+	return nil
 }
 
 func normalizeBaseURL(raw, fallback string) (string, error) {
@@ -254,82 +270,17 @@ func normalizeBaseURL(raw, fallback string) (string, error) {
 }
 
 // UpdateCookie replaces the browser Cookie under a lock and invalidates the
-// cached personal/business account mode. Empty or masked input is ignored.
+// cached personal/business account mode. Invalid input is ignored.
 func (c *Client) UpdateCookie(cookie string) {
-	normalized := normalizeCookie(cookie)
-	if normalized == "" || isMaskedCookie(cookie) {
+	normalized := provider.NormalizeWPSCookie(cookie)
+	if normalized == "" {
 		return
 	}
 	c.resolveMu.Lock()
 	defer c.resolveMu.Unlock()
-	c.authMu.Lock()
-	changed := c.cookie != normalized
-	if changed {
-		c.cookie = normalized
-	}
-	c.authMu.Unlock()
-	if changed {
+	if c.session.ReplaceCookie(normalized) {
 		c.resolved = false
 	}
-}
-
-func (c *Client) currentCookie() string {
-	c.authMu.RLock()
-	defer c.authMu.RUnlock()
-	return c.cookie
-}
-
-func (c *Client) persistCookie(cookie string) {
-	persist := c.persist
-	if persist == nil || cookie == "" {
-		return
-	}
-	persist(cookie)
-}
-
-func normalizeCookie(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || isMaskedCookie(s) {
-		return ""
-	}
-	if idx := strings.Index(strings.ToLower(s), "cookie:"); idx >= 0 {
-		s = s[idx+len("cookie:"):]
-		if end := strings.IndexAny(s, "\r\n'"); end >= 0 {
-			s = s[:end]
-		}
-	}
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", "; ")
-	s = strings.Trim(s, " \t'\"")
-	if s == "" {
-		return ""
-	}
-	if !strings.Contains(s, "=") {
-		s = "wps_sid=" + s
-	}
-	parts := strings.Split(s, ";")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		out = append(out, part)
-	}
-	return strings.Join(out, "; ")
-}
-
-func isMaskedCookie(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "********" || s == "******" || strings.EqualFold(s, "[REDACTED]") {
-		return true
-	}
-	for _, r := range s {
-		if r != '*' {
-			return false
-		}
-	}
-	return true
 }
 
 type apiResult struct {
@@ -484,7 +435,6 @@ func (c *Client) origin() string {
 func (c *Client) setAPIHeaders(req *http.Request, hasBody bool) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Cookie", c.currentCookie())
 	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -512,6 +462,8 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 		return fmt.Errorf("WPS 请求地址无效")
 	}
 	c.setAPIHeaders(req, body != nil)
+	cookie, generation := c.session.RequestCookie()
+	req.Header.Set("Cookie", cookie)
 	resp, err := c.apiClient.Do(req)
 	if err != nil {
 		var requestErr *url.Error
@@ -521,28 +473,20 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 		return fmt.Errorf("WPS %s 请求: %w", method, err)
 	}
 	defer resp.Body.Close()
-	c.absorbSetCookies(resp)
 
 	bodyLimit := int64(maxAPIBodyBytes)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyLimit = maxErrorBodyBytes
 	}
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(data), []byte("\ufeff")))
 	var envelope apiResult
-	if len(bytes.TrimSpace(data)) > 0 {
-		_ = json.Unmarshal(data, &envelope)
+	var decodeErr error
+	if len(trimmed) > 0 {
+		decodeErr = json.Unmarshal(trimmed, &envelope)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		cooldown := c.pacer.OnRateLimit(retryAfter)
-		if retryAfter <= 0 {
-			retryAfter = cooldown
-		}
-		message := strings.TrimSpace(envelope.Msg)
-		if message == "" {
-			message = "WPS API 触发限频"
-		}
-		return &provider.RateLimitError{RetryAfter: retryAfter, Message: message}
+		return c.rateLimitError(resp, firstNonEmpty(envelope.Msg, "WPS API 触发限频"))
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		location := strings.ToLower(resp.Header.Get("Location"))
@@ -554,105 +498,41 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 	if err := classifyAPIError(resp.StatusCode, envelope.Result, envelope.Msg); err != nil {
 		return err
 	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		c.pacer.OnSuccess()
+	if len(trimmed) > 0 && trimmed[0] == '<' {
+		return fmt.Errorf("%w: WPS 返回了 HTML 登录页，Cookie 可能已过期", provider.ErrAuthExpired)
 	}
 	if readErr != nil {
 		return fmt.Errorf("读取 WPS 响应: %w", readErr)
 	}
-	if out == nil {
-		return nil
+	if int64(len(data)) > bodyLimit {
+		return errors.New("WPS 响应超出大小限制")
 	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return errors.New("WPS 响应为空")
+	if decodeErr != nil {
+		return fmt.Errorf("解析 WPS 响应: %w", decodeErr)
 	}
-	if trimmed[0] == '<' {
-		return fmt.Errorf("%w: WPS 返回了 HTML 登录页，Cookie 可能已过期", provider.ErrAuthExpired)
+	if out != nil {
+		if len(trimmed) == 0 {
+			return errors.New("WPS 响应为空")
+		}
+		if err := json.Unmarshal(trimmed, out); err != nil {
+			return fmt.Errorf("解析 WPS 响应: %w", err)
+		}
 	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("解析 WPS 响应: %w", err)
-	}
+	c.session.Rotate(generation, resp.Cookies())
+	c.pacer.OnSuccess()
 	return nil
 }
 
-func (c *Client) absorbSetCookies(resp *http.Response) {
-	if resp == nil {
-		return
+func (c *Client) rateLimitError(resp *http.Response, message string) error {
+	limited := &provider.RateLimitError{
+		RetryAfter: provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		Message:    message,
 	}
-	changed := false
-	c.authMu.Lock()
-	for _, line := range resp.Header.Values("Set-Cookie") {
-		name, value, ok := parseSetCookie(line)
-		if !ok || !isSessionCookie(name) {
-			continue
-		}
-		next := setCookiePair(c.cookie, name, value)
-		if next != c.cookie {
-			c.cookie = next
-			changed = true
-		}
+	err := c.pacer.RecordRateLimit(limited)
+	if limited.RetryAfter <= 0 {
+		limited.RetryAfter = c.pacer.CooldownRemaining()
 	}
-	nextCookie := c.cookie
-	c.authMu.Unlock()
-	if changed {
-		c.persistCookie(nextCookie)
-	}
-}
-
-func parseSetCookie(line string) (string, string, bool) {
-	pair, _, _ := strings.Cut(line, ";")
-	name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
-	name = strings.TrimSpace(name)
-	return name, strings.TrimSpace(value), ok && name != ""
-}
-
-func isSessionCookie(name string) bool {
-	switch strings.ToLower(name) {
-	case "wps_sid", "csrf":
-		return true
-	default:
-		return false
-	}
-}
-
-func setCookiePair(cookie, name, value string) string {
-	parts := strings.Split(cookie, ";")
-	out := make([]string, 0, len(parts)+1)
-	replaced := false
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		key, _, ok := strings.Cut(part, "=")
-		if ok && strings.EqualFold(strings.TrimSpace(key), name) {
-			if !replaced {
-				out = append(out, name+"="+value)
-				replaced = true
-			}
-			continue
-		}
-		out = append(out, part)
-	}
-	if !replaced {
-		out = append(out, name+"="+value)
-	}
-	return strings.Join(out, "; ")
-}
-
-func parseRetryAfter(raw string, now time.Time) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if when, err := http.ParseTime(raw); err == nil && when.After(now) {
-		return when.Sub(now)
-	}
-	return 0
+	return err
 }
 
 // Verify performs a real login-state check and lists the visible drive groups.

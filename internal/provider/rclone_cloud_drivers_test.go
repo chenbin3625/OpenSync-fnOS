@@ -396,3 +396,199 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestCloud139CryptInjectsSharedPacerAndTokenExpiry(t *testing.T) {
+	ctx := context.Background()
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+
+	var (
+		mu       sync.Mutex
+		captured provider.Cloud139Options
+		calls    int
+	)
+	factory.SetCloud139Opener(func(_ context.Context, opts provider.Cloud139Options) (provider.Backend, error) {
+		mu.Lock()
+		captured = opts
+		calls++
+		mu.Unlock()
+		return newMemCloudBackend(provider.DriverCloud139), nil
+	})
+
+	expiresAt := time.Now().Add(10 * 24 * time.Hour).UTC().Truncate(time.Second)
+	backend, err := factory.Open(ctx, provider.RemoteSpec{
+		ID:     "cloud139-crypt-pacer",
+		Driver: provider.DriverCloud139,
+		Config: map[string]string{
+			"authorization":    "cGM6YWNjb3VudDp0b2tlbg==",
+			"token_expires_at": expiresAt.Format(time.RFC3339),
+		},
+		CryptEnabled: true,
+		CryptConfig:  map[string]string{"password": "test-only-password"},
+	})
+	if err != nil {
+		t.Fatalf("Factory.Open crypt cloud139: %v", err)
+	}
+	defer backend.Close()
+
+	mu.Lock()
+	got := captured
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls == 0 {
+		t.Fatal("cloud139 opener was not called")
+	}
+	shared := factory.PacerFor("cloud139-crypt-pacer")
+	if shared == nil || got.Pacer != shared {
+		t.Fatalf("crypt inner client did not receive the shared pacer: got=%p want=%p", got.Pacer, shared)
+	}
+	if !got.TokenExpiresAt.Equal(expiresAt) {
+		t.Fatalf("token expiry not passed to crypt inner client: got=%v want=%v", got.TokenExpiresAt, expiresAt)
+	}
+	if pacerProvider, ok := backend.(provider.PacerProvider); !ok || pacerProvider.Pacer() != shared {
+		t.Fatalf("crypt backend does not expose the shared pacer")
+	}
+}
+
+func TestPan115FactorySharesPacerForDirectAndCrypt(t *testing.T) {
+	ctx := context.Background()
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+
+	var (
+		mu   sync.Mutex
+		seen []*provider.AdaptivePacer
+	)
+	factory.SetPan115Opener(func(_ context.Context, opts provider.Pan115Options) (provider.Backend, error) {
+		mu.Lock()
+		seen = append(seen, opts.Pacer)
+		mu.Unlock()
+		return newMemCloudBackend(provider.DriverPan115), nil
+	})
+
+	spec := provider.RemoteSpec{
+		ID:           "pan115-shared-pacer",
+		Driver:       provider.DriverPan115,
+		ProxyURL:     "direct",
+		RateLimitQPS: 2,
+		Config:       map[string]string{"access_token": "tok"},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatalf("open direct pan115: %v", err)
+	}
+	defer direct.Close()
+
+	shared := factory.PacerFor(spec.ID)
+	if shared == nil {
+		t.Fatal("expected factory pacer")
+	}
+
+	cryptSpec := spec
+	cryptSpec.CryptEnabled = true
+	cryptSpec.CryptConfig = map[string]string{"password": "pan115 pacer test password"}
+	crypt, err := factory.Open(ctx, cryptSpec)
+	if err != nil {
+		t.Fatalf("open crypt pan115: %v", err)
+	}
+	defer crypt.Close()
+
+	mu.Lock()
+	got := append([]*provider.AdaptivePacer(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("pan115 opener called %d times, want 2 (direct + crypt)", len(got))
+	}
+	for i, pacer := range got {
+		if pacer == nil || pacer != shared {
+			t.Fatalf("opener call %d got pacer %p, want shared %p", i, pacer, shared)
+		}
+	}
+}
+
+func TestAliyunDriveCryptSharesFactoryPacer(t *testing.T) {
+	storage := provider.NewSQLiteConfigStorage()
+	factory := provider.NewFactory(storage, nil, nil)
+	memAli := newMemCloudBackend(provider.DriverAliyunDrive)
+	var openerPacer *provider.AdaptivePacer
+	factory.SetAliyunDriveOpener(func(_ context.Context, opts provider.AliyunDriveOptions) (provider.Backend, error) {
+		openerPacer = opts.Pacer
+		return memAli, nil
+	})
+
+	backend, err := factory.Open(context.Background(), provider.RemoteSpec{
+		ID:           "aliyundrive-crypt-pacer",
+		Driver:       provider.DriverAliyunDrive,
+		CryptEnabled: true,
+		ProxyURL:     "direct",
+		RateLimitQPS: 2.5,
+		Config:       map[string]string{"access_token": "test-token", "drive_id": "test-drive"},
+		CryptConfig:  map[string]string{"password": "aliyundrive crypt pacing test"},
+	})
+	if err != nil {
+		t.Fatalf("open crypt AliyunDrive backend: %v", err)
+	}
+	defer backend.Close()
+
+	shared := factory.PacerFor("aliyundrive-crypt-pacer")
+	if openerPacer == nil || openerPacer != shared {
+		t.Fatalf("crypt AliyunDrive opener pacer = %p, want shared factory pacer %p", openerPacer, shared)
+	}
+	pacerProvider, ok := backend.(provider.PacerProvider)
+	if !ok || pacerProvider.Pacer() != shared {
+		t.Fatalf("crypt AliyunDrive backend does not expose the shared factory pacer")
+	}
+}
+func TestCloud189DirectAndCryptShareConnectionPacer(t *testing.T) {
+	ctx := context.Background()
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	var (
+		mu   sync.Mutex
+		seen []*provider.AdaptivePacer
+	)
+	factory.SetCloud189Opener(func(_ context.Context, opts provider.Cloud189Options) (provider.Backend, error) {
+		mu.Lock()
+		seen = append(seen, opts.Pacer)
+		mu.Unlock()
+		return newMemCloudBackend(provider.DriverCloud189), nil
+	})
+
+	spec := provider.RemoteSpec{
+		ID:     "rem-cloud189-pacer",
+		Driver: provider.DriverCloud189,
+		Config: map[string]string{},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatalf("open direct: %v", err)
+	}
+	_ = direct.Close()
+
+	cryptSpec := spec
+	cryptSpec.CryptEnabled = true
+	cryptSpec.CryptConfig = map[string]string{
+		"password":            "pacer-secret",
+		"password2":           "pacer-salt",
+		"filename_encryption": "standard",
+	}
+	crypt, err := factory.Open(ctx, cryptSpec)
+	if err != nil {
+		t.Fatalf("open crypt: %v", err)
+	}
+	_ = crypt.Close()
+
+	shared := factory.PacerFor(spec.ID)
+	if shared == nil {
+		t.Fatal("factory did not keep a pacer for the connection")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) < 2 {
+		t.Fatalf("opener saw %d clients, want direct and crypt", len(seen))
+	}
+	for i, pacer := range seen {
+		if pacer != shared {
+			t.Fatalf("client %d got pacer %p, want shared %p", i, pacer, shared)
+		}
+	}
+}

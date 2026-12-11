@@ -283,6 +283,48 @@ func TestBuildRcloneSectionValuesSFTPSMBAndS3(t *testing.T) {
 		if vals2["known_hosts_file"] != "none" {
 			t.Fatalf("expected unpinned SFTP known_hosts_file=none, got %q", vals2["known_hosts_file"])
 		}
+
+		for _, tc := range []struct {
+			proxy     string
+			wantKey   string
+			wantValue string
+		}{
+			{proxy: "http://alice:secret@127.0.0.1:8080", wantKey: "http_proxy", wantValue: "http://alice:secret@127.0.0.1:8080"},
+			{proxy: "https://proxy.example.com:8443", wantKey: "http_proxy", wantValue: "https://proxy.example.com:8443"},
+			{proxy: "socks5://alice:secret@127.0.0.1:1080", wantKey: "socks_proxy", wantValue: "alice:secret@127.0.0.1:1080"},
+			{proxy: "socks5h://127.0.0.1:1080", wantKey: "socks_proxy", wantValue: "127.0.0.1:1080"},
+			{proxy: "direct"},
+		} {
+			proxied, err := buildRcloneSectionValues(RemoteSpec{
+				ID:     "sftp-proxy",
+				Driver: DriverSFTP,
+				Config: map[string]string{
+					"host": "nas.local",
+					"user": "backup",
+				},
+			}, tc.proxy, false)
+			if err != nil {
+				t.Fatalf("buildRcloneSectionValues proxy %q failed: %v", tc.proxy, err)
+			}
+			if tc.wantKey == "" {
+				for _, key := range []string{"http_proxy", "socks_proxy", "proxy_url"} {
+					if _, ok := proxied[key]; ok {
+						t.Fatalf("direct proxy unexpectedly set %s=%q", key, proxied[key])
+					}
+				}
+				continue
+			}
+			if proxied[tc.wantKey] != tc.wantValue {
+				t.Fatalf("proxy %q: %s = %q, want %q", tc.proxy, tc.wantKey, proxied[tc.wantKey], tc.wantValue)
+			}
+			other := "socks_proxy"
+			if tc.wantKey == "socks_proxy" {
+				other = "http_proxy"
+			}
+			if _, ok := proxied[other]; ok {
+				t.Fatalf("proxy %q unexpectedly also set %s", tc.proxy, other)
+			}
+		}
 	})
 
 	t.Run("SMBDefaultsAndObscure", func(t *testing.T) {
@@ -640,10 +682,10 @@ func TestOneDriveDeviceCodeFlowMock(t *testing.T) {
 	if res.Token.AccessToken != "od-access-xyz" || res.Token.RefreshToken != "od-refresh-abc" || res.Token.Expiry.IsZero() {
 		t.Fatalf("unexpected token: %+v", res.Token)
 	}
-	// Step 5: declined -> ErrAuthExpired
+	// Step 5: declined terminates the device session.
 	res, err = PollDeviceToken(ctx, client, OneDriveRegionGlobal, "my-azure-app", dc.DeviceCode)
-	if !errors.Is(err, ErrAuthExpired) || res.Status != DevicePollDenied {
-		t.Fatalf("expected denied + ErrAuthExpired, got res=%+v err=%v", res, err)
+	if err != nil || res.Status != DevicePollDenied {
+		t.Fatalf("expected denied, got res=%+v err=%v", res, err)
 	}
 }
 

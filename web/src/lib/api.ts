@@ -41,7 +41,7 @@ export function wsUrl(path: string): string {
   return `${proto}//${window.location.host}${apiUrl(path)}`;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, onErrorData?: (data: T) => void): Promise<T> {
   const resp = await fetch(apiUrl(path), {
     ...init,
     headers: {
@@ -52,6 +52,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = (await resp.json().catch(() => ({}))) as ApiEnvelope<T>;
   init?.signal?.throwIfAborted();
   if (!resp.ok || body.error) {
+    if (body.data !== undefined) onErrorData?.(body.data);
     const msg = body.error?.message || `HTTP ${resp.status}`;
     throw new Error(msg);
   }
@@ -325,6 +326,7 @@ export interface ICloudDriveAuthStep {
   done: boolean;
   apple_id?: string;
   client_id?: string;
+  region?: 'global' | 'china';
   trust_token?: string;
   cookies?: string;
 }
@@ -364,6 +366,7 @@ export interface Cloud189VerifyPayload {
   session_key?: string;
   session_secret?: string;
   device_id?: string;
+  user_finger?: string;
   type?: 'personal' | 'family';
   family_id?: string;
   root_folder_id?: string;
@@ -572,6 +575,7 @@ export interface S3VerifyResult {
 export interface WPSVerifyPayload {
   cookie: string;
   mode?: string;
+  user_agent?: string;
   proxy_url?: string;
 }
 
@@ -589,11 +593,13 @@ export interface WPSVerifyResult {
 export interface XunleiVerifyPayload {
   access_token?: string;
   refresh_token?: string;
+  token_expires_at?: string;
   client_id?: string;
   client_secret?: string;
   client_version?: string;
   package_name?: string;
   device_id?: string;
+  user_id?: string;
   captcha_token?: string;
   root_folder_id?: string;
   space?: string;
@@ -605,6 +611,13 @@ export interface XunleiVerifyPayload {
 
 export interface XunleiVerifyResult {
   valid: boolean;
+  access_token?: string;
+  refresh_token?: string;
+  token_expires_at?: string;
+  device_id?: string;
+  user_id?: string;
+  captcha_token?: string;
+  captcha_token_expires_at?: string;
 }
 
 export interface GuangYaPanVerifyPayload {
@@ -649,6 +662,7 @@ export interface PikPakVerifyPayload {
   password?: string;
   refresh_token?: string;
   access_token?: string;
+  token_expires_at?: string;
   device_id?: string;
   captcha_token?: string;
   platform?: string;
@@ -1048,6 +1062,7 @@ export const api = {
     region: 'global' | 'cn';
     tenant_id?: string;
     client_id: string;
+    drive_id?: string;
     proxy_url?: string;
   }) =>
     request<OneDriveDeviceStartResult>('api/v1/remotes/oauth/onedrive/device', {
@@ -1061,6 +1076,7 @@ export const api = {
     tenant_id?: string;
     client_id: string;
     client_secret?: string;
+    drive_id?: string;
     redirect_uri?: string;
     proxy_url?: string;
   }) =>
@@ -1163,6 +1179,9 @@ export const api = {
     apple_id: string;
     password: string;
     client_id?: string;
+    region: 'global' | 'china';
+    proxy_url?: string;
+    insecure_skip_verify?: boolean;
   }) =>
     request<ICloudDriveAuthStartResult>('api/v1/remotes/oauth/iclouddrive/start', {
       method: 'POST',
@@ -1178,6 +1197,10 @@ export const api = {
     provider?: 'quark' | 'uc';
     root_folder_id?: string;
     proxy_url?: string;
+    rate_limit_qps?: number;
+    base_url?: string;
+    user_agent?: string;
+    insecure_skip_verify?: boolean;
   }) =>
     request<QuarkVerifyResult>('api/v1/remotes/quark/verify', {
       method: 'POST',
@@ -1246,7 +1269,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  fetchSFTPHostKey: (payload: { host: string; port?: string }) =>
+  fetchSFTPHostKey: (payload: { host: string; port?: string; proxy_url?: string }) =>
     request<SFTPHostKeyResult>('api/v1/remotes/sftp/hostkey', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1261,11 +1284,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  verifyXunlei: (payload: XunleiVerifyPayload) =>
+  verifyXunlei: (payload: XunleiVerifyPayload, onErrorData?: (data: XunleiVerifyResult) => void) =>
     request<XunleiVerifyResult>('api/v1/remotes/xunlei/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    }, onErrorData),
   verifyGuangYaPan: (payload: GuangYaPanVerifyPayload) =>
     request<GuangYaPanVerifyResult>('api/v1/remotes/guangyapan/verify', {
       method: 'POST',

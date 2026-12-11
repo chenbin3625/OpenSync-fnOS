@@ -107,6 +107,7 @@ func newWopanFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.
 		return nil, err
 	}
 	opts := wopanOptions(func(key string) string { v, _ := m.Get(key); return v })
+	opts.Pacer = openers.pacer
 	ci := fs.GetConfig(ctx)
 	if opts.ProxyURL == "" {
 		opts.ProxyURL = ci.HTTPProxy

@@ -52,6 +52,7 @@ import {
   api,
   type GDriveAuthStartResult,
   type OneDriveAuthStartResult,
+  type OneDriveAuthExchangeResult,
   type OneDriveDevicePollResult,
   type OneDriveDeviceStartResult,
   type Pan123VerifyPayload,
@@ -64,6 +65,7 @@ import {
   type S3VerifyResult,
   type SFTPHostKeyResult,
   type SyncTaskItem,
+  type XunleiVerifyResult,
 } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import {
@@ -82,9 +84,12 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   DRIVER_META,
+  NUTSTORE_DAV_URL,
   defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
+  isNutstoreWebDAV,
+  MAX_CONNECTION_QPS,
   type DriverKey,
   type SyncModeKey,
 } from '../../lib/format';
@@ -122,6 +127,7 @@ import GuangYaPanAuthFields, {
   type GuangYaPanAuthValues,
 } from './GuangYaPanAuthFields';
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
+import { buildCloud189Config } from './cloud189Config';
 
 const { Text } = Typography;
 
@@ -170,7 +176,6 @@ const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPla
 };
 
 const WIZARD_STEP_TITLES = ['选择云提供商', '账号认证', '任务设置', '确认摘要'] as const;
-const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
 
 const SECTION_STYLE: React.CSSProperties = {
   display: 'flex',
@@ -238,15 +243,6 @@ export function getDefaultProxyForDriver(drv: DriverKey): string {
   return isDirectByDefaultDriver(drv) ? 'direct' : '';
 }
 
-export function getDefaultQpsForDriver(drv: DriverKey, webDavVendor?: string): number {
-  if (drv === 'webdav' && webDavVendor === 'nutstore') return 0.3;
-  if (drv === 'quark' || drv === 'uc') return 2.0;
-  if (drv === 'pan115') return 1.5;
-  if (drv === 'guangyapan') return 2.0;
-  if (drv === 'pan123' || drv === 'cloud189' || drv === 'cloud139' || drv === 'wopan' || drv === 'aliyundrive' || drv === 'baidupan' || drv === 'ctfile' || drv === 'huaweidrive' || drv === 'wps' || drv === 'xunlei' || drv === 'pikpak') return 3.0;
-  return 0;
-}
-
 function isMaskedPlaceholder(value: string | undefined): boolean {
   if (!value) return true;
   const trimmed = value.trim();
@@ -280,6 +276,12 @@ function extractTokenJsonString(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+function gdriveAuthTab(config?: Record<string, string>): 'byoc' | 'token' {
+  if (config?.auth_mode === 'byoc_desktop') return 'byoc';
+  if (config?.auth_mode === 'rclone_token') return 'token';
+  return config && isMaskedPlaceholder(config.client_id) ? 'token' : 'byoc';
 }
 
 function formatCountdown(sec: number): string {
@@ -626,6 +628,7 @@ export interface DriverAuthState extends Cloud139AuthState {
   gdRedirectUri: string;
   gdRcloneToken: string;
   gdHasToken: boolean;
+  gdTeamDriveId: string;
   // SFTP
   sftpHost: string;
   sftpPort: string;
@@ -808,6 +811,7 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     gdRedirectUri: GDRIVE_REDIRECT_URI,
     gdRcloneToken: '',
     gdHasToken: false,
+    gdTeamDriveId: '',
 
     sftpHost: '',
     sftpPort: '22',
@@ -857,18 +861,27 @@ export function createDefaultDriverAuthState(): DriverAuthState {
 export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState {
   const cfg = rm.config ?? {};
   const base = createDefaultDriverAuthState();
+  const wpsMode = (cfg.mode ?? '').trim().toLowerCase();
   const sftpHasPass = Boolean(cfg.pass);
   const sftpHasKey = Boolean(cfg.key_pem);
+  const sftpAuthMode: 'password' | 'key' | 'both' =
+    cfg.auth_mode === 'password' || cfg.auth_mode === 'key' || cfg.auth_mode === 'both'
+      ? cfg.auth_mode
+      : sftpHasPass && sftpHasKey
+        ? 'both'
+        : sftpHasKey
+          ? 'key'
+          : 'password';
   const odFlow =
     cfg.auth_flow === 'device_code' || cfg.auth_flow === 'rclone_token'
       ? cfg.auth_flow
       : 'auth_code';
-  const gdMode = cfg.auth_mode === 'rclone_token' ? 'token' : 'byoc';
+  const pan123Protocol = cfg.protocol?.trim().toLowerCase();
 
   return {
     ...base,
     wdUrl: cfg.url || '',
-    wdVendor: cfg.vendor || 'standard',
+    wdVendor: isNutstoreWebDAV(rm.driver, cfg.vendor) ? 'nutstore' : cfg.vendor || 'standard',
     wdUser: cfg.user || '',
     wdPass: '',
     wdHasPass: Boolean(cfg.pass),
@@ -881,12 +894,12 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     ucCookie: '',
     ucRootFolderId: cfg.root_folder_id && cfg.root_folder_id !== '0' ? cfg.root_folder_id : '',
 
-    p123Protocol: cfg.protocol === 'web' ? 'web' : 'open_api',
+    p123Protocol: pan123Protocol === 'web' || pan123Protocol === 'personal' ? 'web' : 'open_api',
     p123ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
     p123ClientSecret: '',
     p123HasClientSecret: Boolean(cfg.client_secret),
     p123AccessToken: '',
-    p123TokenExpiresAt: cfg.token_expires_at || '',
+    p123TokenExpiresAt: pan123Protocol === 'web' || pan123Protocol === 'personal' ? '' : (cfg.token_expires_at || ''),
     p123WebUser: isMaskedPlaceholder(cfg.web_user) ? '' : (cfg.web_user ?? ''),
     p123WebPassword: '',
     p123HasWebPassword: Boolean(cfg.web_password),
@@ -1001,7 +1014,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     odTokenJson: '',
     odHasToken: Boolean(cfg.token),
 
-    gdTab: gdMode,
+    gdTab: gdriveAuthTab(cfg),
     gdClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
     gdClientSecret: '',
     gdHasClientSecret: Boolean(cfg.client_secret),
@@ -1010,11 +1023,12 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     gdRedirectUri: cfg.redirect_uri || GDRIVE_REDIRECT_URI,
     gdRcloneToken: '',
     gdHasToken: Boolean(cfg.token),
+    gdTeamDriveId: cfg.team_drive || '',
 
     sftpHost: cfg.host || '',
     sftpPort: cfg.port || '22',
     sftpUser: isMaskedPlaceholder(cfg.user) ? '' : (cfg.user ?? ''),
-    sftpAuthMode: sftpHasPass && sftpHasKey ? 'both' : sftpHasKey ? 'key' : 'password',
+    sftpAuthMode,
     sftpPass: '',
     sftpHasPass,
     sftpKeyPem: '',
@@ -1051,7 +1065,11 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
 
     wps: {
       ...DEFAULT_WPS_AUTH_STATE,
-      mode: cfg.mode === 'business' ? 'business' : cfg.mode === 'personal' ? 'personal' : 'auto',
+      mode: ['business', 'company', 'enterprise'].includes(wpsMode)
+        ? 'business'
+        : ['personal', 'personal_account'].includes(wpsMode)
+          ? 'personal'
+          : 'auto',
       userAgent: cfg.user_agent || '',
       cookieExpiresAt: cfg.cookie_expires_at || '',
     },
@@ -1087,6 +1105,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       authMode: cfg.username ? 'password' : 'token',
       platform: cfg.platform === 'android' || cfg.platform === 'pc' ? cfg.platform : 'web',
       username: cfg.username || '',
+      tokenExpiresAt: cfg.token_expires_at || '',
       deviceId: cfg.device_id || '',
       rootFolderId: cfg.root_folder_id || '',
       userAgent: cfg.user_agent || '',
@@ -1102,9 +1121,14 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       megaHardDelete: cfg.hard_delete === 'true',
       megaUseHTTPS: cfg.use_https === 'true',
       pcloudUsername: cfg.username || '',
+      pcloudAuthMode:
+        cfg.auth_mode === 'password' || (!cfg.auth_mode && Boolean(cfg.username))
+          ? 'password'
+          : 'token',
       pcloudHostname: cfg.hostname === 'eapi.pcloud.com' ? 'eapi.pcloud.com' : 'api.pcloud.com',
       pcloudRootFolderId: cfg.root_folder_id || 'd0',
       icloudAppleId: cfg.apple_id || '',
+      icloudClientId: cfg.client_id || '',
       icloudRegion: cfg.region === 'china' ? 'china' : 'global',
     },
   };
@@ -1121,21 +1145,39 @@ export function validateAndBuildDriverConfig(params: {
   const config: Record<string, string> = {};
 
   if (driver === 'webdav') {
-    const nutstore = state.wdVendor === 'nutstore';
+    const nutstore = isNutstoreWebDAV(driver, state.wdVendor);
     const url = state.wdUrl.trim() || (nutstore ? NUTSTORE_DAV_URL : '');
     if (!url) {
       return { error: '请填写 WebDAV 服务地址 (URL)' };
+    }
+    if (!nutstore) {
+      try {
+        const parsed = new URL(url);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+          return { error: 'WebDAV 服务地址必须是有效的 HTTP 或 HTTPS URL' };
+        }
+        if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+          return { error: 'WebDAV 服务地址不能包含账号密码、查询参数或片段' };
+        }
+      } catch {
+        return { error: 'WebDAV 服务地址必须是有效的 HTTP 或 HTTPS URL' };
+      }
     }
     if (nutstore) {
       if (!/^https:\/\//i.test(url)) {
         return { error: '请填写坚果云的 HTTPS WebDAV 地址' };
       }
-      if (!state.wdUser.trim() || (!state.wdPass.trim() && !(isEdit && state.wdHasPass))) {
-        return { error: '请填写坚果云账号和第三方应用密码' };
+      const user = state.wdUser.trim();
+      const pass = state.wdPass.trim();
+      if (
+        !user || user.includes(':') || user === '********' ||
+        pass === '********' || (!pass && !(isEdit && state.wdHasPass))
+      ) {
+        return { error: '请填写有效的坚果云账号和第三方应用密码' };
       }
     }
     config.url = url;
-    config.vendor = state.wdVendor || 'standard';
+    config.vendor = nutstore ? 'nutstore' : state.wdVendor || 'standard';
     if (isEdit || state.wdUser.trim()) {
       config.user = state.wdUser.trim();
     }
@@ -1218,34 +1260,14 @@ export function validateAndBuildDriverConfig(params: {
       Math.min(8, Math.max(1, Math.round(state.p123UploadConcurrency || 3))),
     );
   } else if (driver === 'cloud189') {
-    const hasCreds =
-      Boolean(state.c189Username.trim() && state.c189Password) ||
-      Boolean(state.c189RefreshToken.trim()) ||
-      Boolean(state.c189AccessToken.trim()) ||
-      Boolean(state.c189SessionKey.trim() && state.c189SessionSecret.trim());
-    if (!isEdit && !hasCreds) {
-      return { error: '请填写天翼云盘账号与密码，或先填写 Refresh Token' };
-    }
-    config.type = state.c189Type;
-    if (state.c189Username.trim()) config.username = state.c189Username.trim();
-    if (state.c189Password) config.password = state.c189Password;
-    if (state.c189SmsCode.trim()) config.sms_code = state.c189SmsCode.trim();
-    if (state.c189AccessToken.trim()) config.access_token = state.c189AccessToken.trim();
-    if (state.c189RefreshToken.trim()) config.refresh_token = state.c189RefreshToken.trim();
-    if (state.c189SessionKey.trim()) config.session_key = state.c189SessionKey.trim();
-    if (state.c189SessionSecret.trim()) config.session_secret = state.c189SessionSecret.trim();
-    if (state.c189DeviceId.trim()) config.device_id = state.c189DeviceId.trim();
-    if (state.c189UserFinger.trim()) config.user_finger = state.c189UserFinger.trim();
-    if (state.c189FamilyId.trim()) config.family_id = state.c189FamilyId.trim();
-    if (state.c189RootFolderId.trim()) config.root_folder_id = state.c189RootFolderId.trim();
-    config.rapid_upload = state.c189RapidUpload ? 'true' : 'false';
-    config.upload_concurrency = String(Math.min(8, Math.max(1, Math.round(state.c189UploadConcurrency || 3))));
+    return buildCloud189Config(state, mode, existingConfig?.root_folder_id);
   } else if (driver === 'cloud139') {
     return buildCloud139Config(state, mode, existingConfig?.root_folder_id);
   } else if (driver === 'wps') {
     const built = buildWPSConfig(state.wps, {
       isEdit,
       maskedCookie: isEdit && Boolean(existingConfig?.cookie),
+      existingConfig,
     });
     if ('error' in built) return { error: built.error };
     return { config: built.config };
@@ -1278,18 +1300,24 @@ export function validateAndBuildDriverConfig(params: {
     if ('error' in built) return { error: built.error };
     return { config: built.config };
   } else if (driver === 'wopan') {
-    const refreshToken = state.wopanRefreshToken.trim();
-    const accessToken = state.wopanAccessToken.trim();
+    const refreshToken = isMaskedPlaceholder(state.wopanRefreshToken) ? '' : state.wopanRefreshToken.trim();
+    const accessToken = isMaskedPlaceholder(state.wopanAccessToken) ? '' : state.wopanAccessToken.trim();
     if (accessToken && new TextEncoder().encode(accessToken).length < 16) {
       return { error: '沃盘 Access Token 至少需要 16 字节' };
     }
-    if (!refreshToken && !accessToken && !state.wopanHasRefreshToken && !state.wopanHasAccessToken) {
-      return { error: '请填写沃盘 Refresh Token 或 Access Token' };
+    const hasSavedCredential = isEdit && (state.wopanHasRefreshToken || state.wopanHasAccessToken);
+    if (!refreshToken && !accessToken && !hasSavedCredential) {
+      return { error: '请填写沃盘 Refresh Token 或至少 16 字节的 Access Token' };
     }
+    const rootFolderId = state.wopanRootFolderId.trim() || '0';
+    const familyId = state.wopanFamilyId.trim();
+    const invalidId = (value: string) => value === '.' || value === '..' || /[/\\\p{Cc}]/u.test(value);
+    if (invalidId(rootFolderId)) return { error: '沃盘根目录 ID 无效' };
+    if (familyId && invalidId(familyId)) return { error: '沃盘家庭空间 ID 无效' };
     if (refreshToken) config.refresh_token = refreshToken;
     if (accessToken) config.access_token = accessToken;
-    config.root_folder_id = state.wopanRootFolderId.trim() || '0';
-    config.family_id = state.wopanFamilyId.trim();
+    config.root_folder_id = rootFolderId;
+    config.family_id = familyId;
     config.user_agent = state.wopanUserAgent.trim();
   } else if (driver === 'pan115') {
     if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
@@ -1350,7 +1378,8 @@ export function validateAndBuildDriverConfig(params: {
   } else if (driver === 'huaweidrive') {
     const clientId = state.huaweiClientId.trim();
     const clientSecret = state.huaweiClientSecret.trim();
-    if (!clientId || (!clientSecret && !(isEdit && state.huaweiHasClientSecret))) {
+    const clientIdChanged = isEdit && clientId !== (existingConfig?.client_id ?? '').trim();
+    if (!clientId || (!clientSecret && (clientIdChanged || !isEdit || !state.huaweiHasClientSecret))) {
       return { error: '请填写华为云空间应用的 Client ID 和 Client Secret' };
     }
     config.client_id = clientId;
@@ -1362,19 +1391,27 @@ export function validateAndBuildDriverConfig(params: {
         return { error: '请粘贴包含 refresh_token 的华为云空间 Token JSON' };
       }
       config.token = normalized;
-    } else if (!isEdit || !state.huaweiHasToken) {
+    } else if (clientIdChanged || !isEdit || !state.huaweiHasToken) {
       return { error: '请先完成华为云空间授权并粘贴 Token JSON' };
     }
     config.root_folder_id = state.huaweiRootFolderId.trim();
   } else if (driver === 'onedrive') {
-    config.region = state.odRegion;
-    if (state.odClientId.trim()) config.client_id = state.odClientId.trim();
+    const clientId = state.odClientId.trim();
+    const tenantId = state.odTenantId.trim() || 'common';
+    const driveId = state.odDriveId.trim();
+    const driveType = state.odDriveType.trim();
+    if (!isEdit || state.odRegion !== (existingConfig?.region || 'global')) config.region = state.odRegion;
+    if (clientId || (isEdit && state.odTab === 'rclone_token' && existingConfig?.client_id)) {
+      config.client_id = clientId;
+    }
     if (state.odTab !== 'device_code' && state.odClientSecret.trim()) {
       config.client_secret = state.odClientSecret.trim();
     }
-    if (state.odTenantId.trim()) config.tenant_id = state.odTenantId.trim();
-    if (state.odDriveId.trim()) config.drive_id = state.odDriveId.trim();
-    if (state.odDriveType.trim()) config.drive_type = state.odDriveType.trim();
+    if (!isEdit || tenantId !== (existingConfig?.tenant_id || 'common')) config.tenant_id = tenantId;
+    if (isEdit ? driveId !== (existingConfig?.drive_id ?? '').trim() : driveId) config.drive_id = driveId;
+    if (isEdit ? driveType !== (existingConfig?.drive_type ?? '').trim() : driveType) {
+      config.drive_type = driveType;
+    }
 
     if (state.odTokenJson.trim()) {
       const normalizedToken = extractTokenJsonString(state.odTokenJson);
@@ -1386,46 +1423,37 @@ export function validateAndBuildDriverConfig(params: {
       if (state.odTab === 'auth_code') {
         config.redirect_uri = state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI;
       }
-    } else if (!isEdit) {
+    } else if (!isEdit || !state.odHasToken || state.odTab !== (existingConfig?.auth_flow || 'auth_code')) {
       return { error: '请先完成 OneDrive 授权换取 Token，或手动粘贴 Token JSON' };
     }
   } else if (driver === 'gdrive') {
-    if (state.gdTab === 'byoc') {
-      if (!isEdit && (!state.gdClientId.trim() || !state.gdClientSecret.trim())) {
+    const byoc = state.gdTab === 'byoc';
+    const sameTab = isEdit && state.gdTab === gdriveAuthTab(existingConfig);
+    const clientId = state.gdClientId.trim();
+    const clientSecret = state.gdClientSecret.trim();
+    const existingClientId = isMaskedPlaceholder(existingConfig?.client_id) ? '' : existingConfig?.client_id.trim();
+    const clientIdChanged = clientId !== existingClientId;
+    const rawToken = (byoc ? state.gdExchangedToken : state.gdRcloneToken).trim();
+    if (rawToken) {
+      const tokenJson = extractTokenJsonString(rawToken);
+      const token = tokenJson ? JSON.parse(tokenJson) : {};
+      if (!tokenJson || ![token.access_token, token.refresh_token].some((value) => typeof value === 'string' && value.trim())) {
+        return { error: 'Google Drive Token JSON 格式不合法' };
+      }
+      if (byoc && (!clientId || (!clientSecret && !(sameTab && !clientIdChanged && state.gdHasClientSecret)))) {
         return { error: '请填写 Google Cloud Desktop App 的 Client ID 和 Client Secret' };
       }
-      if (state.gdClientId.trim()) config.client_id = state.gdClientId.trim();
-      if (state.gdClientSecret.trim()) config.client_secret = state.gdClientSecret.trim();
-      if (!isEdit || state.gdExchangedToken.trim() || state.gdCallbackInput.trim()) {
-        config.auth_mode = 'byoc_desktop';
-        config.redirect_uri = state.gdRedirectUri.trim() || GDRIVE_REDIRECT_URI;
-      }
-      if (state.gdExchangedToken.trim()) {
-        const normalized = extractTokenJsonString(state.gdExchangedToken);
-        if (!normalized) {
-          return { error: 'Google Drive Token JSON 格式不合法' };
-        }
-        config.token = normalized;
-      } else if (state.gdCallbackInput.trim()) {
-        config.callback_url = state.gdCallbackInput.trim();
-        const parsedCode = extractOAuthCode(state.gdCallbackInput);
-        if (parsedCode) {
-          config.auth_code = parsedCode;
-        }
-      }
-    } else {
-      if (state.gdClientId.trim()) config.client_id = state.gdClientId.trim();
-      if (state.gdClientSecret.trim()) config.client_secret = state.gdClientSecret.trim();
-      if (state.gdRcloneToken.trim()) {
-        const normalized = extractTokenJsonString(state.gdRcloneToken);
-        if (!normalized) {
-          return { error: '粘贴的 rclone Token 不是合法 JSON，请完整复制花括号内容' };
-        }
-        config.auth_mode = 'rclone_token';
-        config.token = normalized;
-      } else if (!isEdit) {
-        return { error: '请粘贴 rclone authorize "drive" 输出的 Token JSON' };
-      }
+      if (!sameTab) config.auth_mode = byoc ? 'byoc_desktop' : 'rclone_token';
+      config.token = tokenJson;
+      if (clientId || (sameTab && clientIdChanged)) config.client_id = clientId;
+      if (clientSecret) config.client_secret = clientSecret;
+      if (byoc && !sameTab) config.redirect_uri = state.gdRedirectUri.trim() || GDRIVE_REDIRECT_URI;
+    } else if (!sameTab || !state.gdHasToken || clientIdChanged || clientSecret || (byoc && state.gdCallbackInput.trim())) {
+      return { error: byoc ? '请先完成 Google Drive 授权并点击「换取 Token」' : '请粘贴 rclone authorize "drive" 输出的 Token JSON' };
+    }
+    const teamDriveId = state.gdTeamDriveId.trim();
+    if (teamDriveId !== (existingConfig?.team_drive ?? '').trim()) {
+      config.team_drive = teamDriveId;
     }
   } else if (driver === 'sftp') {
     const host = state.sftpHost.trim();
@@ -1434,20 +1462,21 @@ export function validateAndBuildDriverConfig(params: {
     if (!host) return { error: '请填写 SFTP 主机地址' };
     if (!isValidPortString(port)) return { error: 'SFTP 端口必须为 1~65535 之间的整数' };
     if (!user) return { error: '请填写 SFTP 用户名' };
-    if (!isEdit) {
-      if (state.sftpAuthMode === 'password' && !state.sftpPass) {
-        return { error: '请填写 SSH 登录密码' };
-      }
-      if (state.sftpAuthMode === 'key' && !state.sftpKeyPem.trim()) {
-        return { error: '请粘贴 PEM 格式私钥' };
-      }
-      if (state.sftpAuthMode === 'both' && !state.sftpPass && !state.sftpKeyPem.trim()) {
-        return { error: '请至少填写 SSH 密码或 PEM 私钥之一' };
-      }
+    const authHasPass = Boolean(state.sftpPass) || (isEdit && state.sftpHasPass);
+    const authHasKey = Boolean(state.sftpKeyPem.trim()) || (isEdit && state.sftpHasKeyPem);
+    if (state.sftpAuthMode === 'password' && !authHasPass) {
+      return { error: '请填写 SSH 登录密码' };
+    }
+    if (state.sftpAuthMode === 'key' && !authHasKey) {
+      return { error: '请粘贴 PEM 格式私钥' };
+    }
+    if (state.sftpAuthMode === 'both' && (!authHasPass || !authHasKey)) {
+      return { error: '密码 + 私钥模式请同时配置 SSH 密码与 PEM 私钥' };
     }
     config.host = host;
     config.port = port;
     config.user = user;
+    config.auth_mode = state.sftpAuthMode;
     const usePass = state.sftpAuthMode === 'password' || state.sftpAuthMode === 'both';
     const useKey = state.sftpAuthMode === 'key' || state.sftpAuthMode === 'both';
     if (usePass && state.sftpPass) config.pass = state.sftpPass;
@@ -1517,6 +1546,7 @@ export interface DriverAuthPanelProps {
   state: DriverAuthState;
   existingConfig?: Record<string, string>;
   proxyUrl: string;
+  rateLimitQps: number;
   onChange: (patch: Partial<DriverAuthState>) => void;
   onSuggestedName?: (name: string) => void;
   onVerifiedSummary?: (summary: string) => void;
@@ -1529,6 +1559,7 @@ export function DriverAuthPanel({
   state,
   existingConfig,
   proxyUrl,
+  rateLimitQps,
   onChange,
   onSuggestedName,
   onVerifiedSummary,
@@ -1541,7 +1572,24 @@ export function DriverAuthPanel({
   const [quarkVerifyResult, setQuarkVerifyResult] = useState<QuarkVerifyResult | null>(null);
 
   const [ucVerifying, setUcVerifying] = useState(false);
-  const [ucVerifyResult, setUcVerifyResult] = useState<QuarkVerifyResult | null>(null);
+  const [ucVerifyResult, setUcVerifyResult] = useState<{
+    key: string;
+    result: QuarkVerifyResult;
+  } | null>(null);
+  const ucVerifyRequest = {
+    provider: 'uc' as const,
+    cookie: state.ucCookie.trim(),
+    root_folder_id: state.ucRootFolderId.trim(),
+    proxy_url: proxyUrl.trim(),
+    rate_limit_qps: rateLimitQps,
+    base_url: existingConfig?.base_url,
+    user_agent: existingConfig?.user_agent,
+    insecure_skip_verify: /^(1|true|yes|on)$/i.test(existingConfig?.insecure_skip_verify?.trim() ?? ''),
+  };
+  const ucVerifyKey = JSON.stringify(ucVerifyRequest);
+  const ucVerifyKeyRef = useRef(ucVerifyKey);
+  ucVerifyKeyRef.current = ucVerifyKey;
+  const currentUcVerifyResult = ucVerifyResult?.key === ucVerifyKey ? ucVerifyResult.result : null;
 
   const [p123Verifying, setP123Verifying] = useState(false);
   const [p123VerifyResult, setP123VerifyResult] = useState<Pan123VerifyResult | null>(null);
@@ -1560,13 +1608,13 @@ export function DriverAuthPanel({
   const [odPollIntervalSec, setOdPollIntervalSec] = useState(5);
   const [odRemainingSec, setOdRemainingSec] = useState(0);
   const [odAuthorized, setOdAuthorized] = useState(false);
-  const odPollInFlightRef = useRef(false);
 
   // GDrive OAuth transient state
   const [gdAuthStarting, setGdAuthStarting] = useState(false);
   const [gdSession, setGdSession] = useState<GDriveAuthStartResult | null>(null);
   const [gdExchanging, setGdExchanging] = useState(false);
   const [gdTokenExpiry, setGdTokenExpiry] = useState('');
+  const gdRequestGenerationRef = useRef(0);
 
   // Huawei Drive OAuth transient state
   const [hwAuthStarting, setHwAuthStarting] = useState(false);
@@ -1588,14 +1636,42 @@ export function DriverAuthPanel({
   const onChangeRef = useRef(onChange);
   const onSuggestedNameRef = useRef(onSuggestedName);
   const onVerifiedSummaryRef = useRef(onVerifiedSummary);
+  const oneDriveSelectionRef = useRef({ driveId: state.odDriveId, driveType: state.odDriveType });
   const requestGenerationRef = useRef(0);
+  const huaweiRequestGenerationRef = useRef(0);
   onChangeRef.current = onChange;
   onSuggestedNameRef.current = onSuggestedName;
   onVerifiedSummaryRef.current = onVerifiedSummary;
+  oneDriveSelectionRef.current = { driveId: state.odDriveId.trim(), driveType: state.odDriveType.trim() };
+
+  const applyOneDriveAuthorization = useCallback((result: OneDriveAuthExchangeResult) => {
+    const { driveId, driveType } = oneDriveSelectionRef.current;
+    const patch: Partial<DriverAuthState> = { odTokenJson: result.token_json };
+    const matches = Boolean(result.drive_id) && (!driveId || driveId === result.drive_id);
+    if (matches) {
+      if (!driveId) patch.odDriveId = result.drive_id;
+      if (!driveType && result.drive_type) patch.odDriveType = result.drive_type;
+    }
+    onChangeRef.current(patch);
+    setOdAuthorized(true);
+    setOdTokenExpiry(result.expiry || '');
+    setOdDriveMeta(matches ? {
+      drive_name: result.drive_name,
+      owner_name: result.owner_name,
+      used_bytes: result.used_bytes,
+      total_bytes: result.total_bytes,
+    } : null);
+    onVerifiedSummaryRef.current?.((matches && (result.owner_name || result.drive_name)) || 'OneDrive 已授权');
+  }, []);
 
   useEffect(() => {
     requestGenerationRef.current += 1;
+    setUcVerifying(false);
   }, [active, driver]);
+
+  useEffect(() => {
+    if (driver === 'uc' && !currentUcVerifyResult?.valid) onVerifiedSummaryRef.current?.('');
+  }, [driver, currentUcVerifyResult]);
 
   const resetOneDriveTransient = useCallback(() => {
     setOdAuthSession(null);
@@ -1608,15 +1684,20 @@ export function DriverAuthPanel({
     setOdRemainingSec(0);
     setOdAuthorized(false);
     setOdDriveMeta(null);
-    odPollInFlightRef.current = false;
   }, []);
 
   const resetGDriveTransient = useCallback(() => {
+    gdRequestGenerationRef.current += 1;
+    setGdAuthStarting(false);
+    setGdExchanging(false);
     setGdSession(null);
     setGdTokenExpiry('');
   }, []);
 
   const resetHuaweiTransient = useCallback(() => {
+    huaweiRequestGenerationRef.current += 1;
+    setHwAuthStarting(false);
+    setHwExchanging(false);
     setHwSession(null);
     setHwCallbackInput('');
     setHwTokenExpiry('');
@@ -1679,30 +1760,21 @@ export function DriverAuthPanel({
 
       if (driver === 'onedrive') {
         if (data.type === 'opensync:onedrive-token' && typeof data.token_json === 'string') {
-          const patch: Partial<DriverAuthState> = { odTokenJson: data.token_json };
-          if (typeof data.drive_id === 'string' && data.drive_id) patch.odDriveId = data.drive_id;
-          if (typeof data.drive_type === 'string' && data.drive_type) {
-            patch.odDriveType = data.drive_type;
-          }
-          onChangeRef.current(patch);
-          setOdAuthorized(true);
-          if (typeof data.expiry === 'string') setOdTokenExpiry(data.expiry);
-          const owner = typeof data.owner_name === 'string' ? data.owner_name : undefined;
-          const driveName = typeof data.drive_name === 'string' ? data.drive_name : undefined;
-          setOdDriveMeta({
-            drive_name: driveName,
-            owner_name: owner,
+          applyOneDriveAuthorization({
+            token_json: data.token_json,
+            expiry: typeof data.expiry === 'string' ? data.expiry : undefined,
+            drive_id: typeof data.drive_id === 'string' ? data.drive_id : undefined,
+            drive_type: typeof data.drive_type === 'string' ? data.drive_type : undefined,
+            drive_name: typeof data.drive_name === 'string' ? data.drive_name : undefined,
+            owner_name: typeof data.owner_name === 'string' ? data.owner_name : undefined,
             used_bytes: typeof data.used_bytes === 'number' ? data.used_bytes : undefined,
             total_bytes: typeof data.total_bytes === 'number' ? data.total_bytes : undefined,
           });
-          if (owner || driveName) {
-            onVerifiedSummaryRef.current?.(owner || driveName || 'OneDrive 已授权');
-          }
           notify.success('OneDrive 授权回调成功，Token 已自动填入');
         } else if (data.type === 'opensync:onedrive-error' && typeof data.error === 'string') {
           notify.error(`OneDrive 授权失败：${data.error}`);
         }
-      } else if (driver === 'gdrive') {
+      } else if (driver === 'gdrive' && state.gdTab === 'byoc') {
         if (data.type === 'opensync:gdrive-token' && typeof data.token_json === 'string') {
           onChangeRef.current({ gdExchangedToken: data.token_json });
           onVerifiedSummaryRef.current?.('Google Drive 已授权');
@@ -1714,7 +1786,7 @@ export function DriverAuthPanel({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [active, driver]);
+  }, [active, driver, state.gdTab, applyOneDriveAuthorization]);
 
   // OneDrive Device Code polling & countdown
   const isOdPolling = Boolean(
@@ -1753,25 +1825,10 @@ export function DriverAuthPanel({
       try {
         const res = await api.pollOneDriveDevice(sessionId);
         if (disposed) return;
-        if (res.status === 'authorized') {
+        if (res.status === 'authorized' && res.token_json) {
           setOdPollStatus('authorized');
-          setOdAuthorized(true);
           setOdPollMessage(res.message || 'OneDrive 授权完成，Token 已自动填入');
-          const patch: Partial<DriverAuthState> = {};
-          if (res.token_json) patch.odTokenJson = res.token_json;
-          if (res.drive_id) patch.odDriveId = res.drive_id;
-          if (res.drive_type) patch.odDriveType = res.drive_type;
-          onChangeRef.current(patch);
-          if (res.expiry) setOdTokenExpiry(res.expiry);
-          if (res.drive_name || res.owner_name || (res.total_bytes ?? 0) > 0) {
-            setOdDriveMeta({
-              drive_name: res.drive_name,
-              owner_name: res.owner_name,
-              used_bytes: res.used_bytes,
-              total_bytes: res.total_bytes,
-            });
-          }
-          onVerifiedSummaryRef.current?.(res.owner_name || res.drive_name || 'OneDrive 已授权');
+          applyOneDriveAuthorization({ ...res, token_json: res.token_json });
           notify.success('OneDrive 设备码授权成功');
         } else if (res.status === 'slow_down') {
           setOdPollStatus('slow_down');
@@ -1806,7 +1863,7 @@ export function DriverAuthPanel({
       disposed = true;
       window.clearInterval(intervalId);
     };
-  }, [isOdPolling, odSession, odPollIntervalSec]);
+  }, [isOdPolling, odSession, odPollIntervalSec, applyOneDriveAuthorization]);
 
   const parsedOdCode = useMemo(() => extractOAuthCode(odCallbackInput), [odCallbackInput]);
   const parsedGdCode = useMemo(
@@ -1832,17 +1889,25 @@ export function DriverAuthPanel({
       return;
     }
     const setVerifying = isUC ? setUcVerifying : setQuarkVerifying;
-    const setResult = isUC ? setUcVerifyResult : setQuarkVerifyResult;
+    if (isUC) setUcVerifyResult(null);
     setVerifying(true);
+    const isCurrent = () =>
+      requestGeneration === requestGenerationRef.current &&
+      (!isUC || ucVerifyKey === ucVerifyKeyRef.current);
     try {
-      const res = await api.verifyQuarkCookie({
+      const res = await api.verifyQuarkCookie(isUC ? ucVerifyRequest : {
         cookie: rawCookie,
         provider,
         root_folder_id: rawRoot || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
-      setResult(res);
+      if (!isCurrent()) return;
+      if (isUC) {
+        const cookie = (res.valid && res.refreshed_cookie?.trim()) || ucVerifyRequest.cookie;
+        setUcVerifyResult({ key: JSON.stringify({ ...ucVerifyRequest, cookie }), result: res });
+      } else {
+        setQuarkVerifyResult(res);
+      }
       if (res.valid) {
         if (res.refreshed_cookie?.trim()) {
           onChange(
@@ -1865,7 +1930,7 @@ export function DriverAuthPanel({
         notify.error(`Cookie 无效或已过期，请重新登录 ${loginHost} 获取最新 Cookie`);
       }
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : `校验${providerName} Cookie 失败`);
+      if (isCurrent()) notify.error(err instanceof Error ? err.message : `校验${providerName} Cookie 失败`);
     } finally {
       if (requestGeneration === requestGenerationRef.current) setVerifying(false);
     }
@@ -1925,8 +1990,10 @@ export function DriverAuthPanel({
       setP123VerifyResult(res);
       if (res.valid) {
         const patch: Partial<DriverAuthState> = {};
-        if (res.access_token?.trim()) patch.p123AccessToken = res.access_token.trim();
-        if (res.token_expires_at?.trim()) patch.p123TokenExpiresAt = res.token_expires_at.trim();
+        if (res.access_token?.trim()) {
+          patch.p123AccessToken = res.access_token.trim();
+          patch.p123TokenExpiresAt = res.token_expires_at?.trim() || '';
+        }
         if (Object.keys(patch).length > 0) onChange(patch);
         const label = res.nickname || (res.uid ? `UID ${res.uid}` : '123 云盘账号');
         onVerifiedSummary?.(label);
@@ -1938,7 +2005,9 @@ export function DriverAuthPanel({
         notify.error('123 云盘凭证校验未通过，请检查填写内容');
       }
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '校验 123 云盘凭证失败');
+      if (requestGeneration === requestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '校验 123 云盘凭证失败');
+      }
     } finally {
       if (requestGeneration === requestGenerationRef.current) setP123Verifying(false);
     }
@@ -1957,6 +2026,7 @@ export function DriverAuthPanel({
         region: state.odRegion,
         tenant_id: state.odTenantId.trim() || 'common',
         client_id: state.odClientId.trim(),
+        drive_id: state.odDriveId.trim() || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
       if (requestGeneration !== requestGenerationRef.current) return;
@@ -1989,6 +2059,7 @@ export function DriverAuthPanel({
         tenant_id: state.odTenantId.trim() || 'common',
         client_id: state.odClientId.trim(),
         client_secret: state.odClientSecret.trim() || undefined,
+        drive_id: state.odDriveId.trim() || undefined,
         redirect_uri: state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI,
         proxy_url: proxyUrl.trim() || undefined,
       });
@@ -2022,26 +2093,8 @@ export function DriverAuthPanel({
         proxy_url: proxyUrl.trim() || undefined,
       });
       if (requestGeneration !== requestGenerationRef.current) return;
-      const patch: Partial<DriverAuthState> = { odTokenJson: res.token_json };
-      if (res.drive_id) patch.odDriveId = res.drive_id;
-      if (res.drive_type) patch.odDriveType = res.drive_type;
-      onChange(patch);
-      setOdTokenExpiry(res.expiry || '');
-      setOdAuthorized(true);
-      if (res.drive_name || res.owner_name || (res.total_bytes ?? 0) > 0) {
-        setOdDriveMeta({
-          drive_name: res.drive_name,
-          owner_name: res.owner_name,
-          used_bytes: res.used_bytes,
-          total_bytes: res.total_bytes,
-        });
-      }
-      onVerifiedSummary?.(res.owner_name || res.drive_name || 'OneDrive 已授权');
-      notify.success(
-        res.drive_id
-          ? `OneDrive Token 换取成功，已自动识别 ${res.drive_type || 'OneDrive'} 网盘`
-          : 'OneDrive Token 换取成功并已自动填充',
-      );
+      applyOneDriveAuthorization(res);
+      notify.success('OneDrive Token 换取成功并已自动填充');
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '换取 OneDrive Token 失败');
     } finally {
@@ -2050,13 +2103,15 @@ export function DriverAuthPanel({
   };
 
   const handleStartGDriveAuth = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = ++gdRequestGenerationRef.current;
     if (!state.gdClientId.trim() || !state.gdClientSecret.trim()) {
       notify.warning('请先填写 Google Cloud Desktop App 的 Client ID 和 Client Secret');
       return;
     }
     setGdAuthStarting(true);
-    onChange({ gdExchangedToken: '' });
+    setGdExchanging(false);
+    setGdSession(null);
+    onChange({ gdExchangedToken: '', gdCallbackInput: '' });
     setGdTokenExpiry('');
     try {
       const res = await api.startGDriveAuth({
@@ -2064,20 +2119,22 @@ export function DriverAuthPanel({
         client_secret: state.gdClientSecret.trim(),
         redirect_uri: GDRIVE_REDIRECT_URI,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== gdRequestGenerationRef.current) return;
       setGdSession(res);
       onChange({ gdRedirectUri: res.redirect_uri });
       notify.success('已生成 PKCE 授权链接，正在打开 Google 授权页…');
       void openExternalUrl(res.auth_url);
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '生成 Google 授权链接失败');
+      if (requestGeneration === gdRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '生成 Google 授权链接失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setGdAuthStarting(false);
+      if (requestGeneration === gdRequestGenerationRef.current) setGdAuthStarting(false);
     }
   };
 
   const handleExchangeGDriveCode = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = gdRequestGenerationRef.current;
     if (!gdSession?.session_id) {
       notify.warning('请先点击「生成 PKCE 授权链接」创建授权会话');
       return;
@@ -2093,20 +2150,23 @@ export function DriverAuthPanel({
         callback_input: state.gdCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== gdRequestGenerationRef.current) return;
       onChange({ gdExchangedToken: res.token_json });
+      setGdSession(null);
       setGdTokenExpiry(res.expiry || '');
       onVerifiedSummary?.('Google Drive 已授权');
       notify.success('Google Drive Token 换取成功并已自动填充');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '换取 Google Drive Token 失败');
+      if (requestGeneration === gdRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '换取 Google Drive Token 失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setGdExchanging(false);
+      if (requestGeneration === gdRequestGenerationRef.current) setGdExchanging(false);
     }
   };
 
   const handleStartHuaweiDriveAuth = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = huaweiRequestGenerationRef.current;
     if (!state.huaweiClientId.trim() || !state.huaweiClientSecret.trim()) {
       notify.warning('请先填写华为应用 Client ID 和 Client Secret');
       return;
@@ -2120,20 +2180,22 @@ export function DriverAuthPanel({
         client_secret: state.huaweiClientSecret.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== huaweiRequestGenerationRef.current) return;
       setHwSession(res);
       setHwCallbackInput('');
       notify.success('已生成华为云空间授权链接，正在打开登录页…');
       void openExternalUrl(res.auth_url);
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '生成华为云空间授权链接失败');
+      if (requestGeneration === huaweiRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '生成华为云空间授权链接失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setHwAuthStarting(false);
+      if (requestGeneration === huaweiRequestGenerationRef.current) setHwAuthStarting(false);
     }
   };
 
   const handleExchangeHuaweiDriveCode = async () => {
-    const requestGeneration = requestGenerationRef.current;
+    const requestGeneration = huaweiRequestGenerationRef.current;
     if (!hwSession?.session_id) {
       notify.warning('请先点击「生成华为授权链接」创建授权会话');
       return;
@@ -2149,7 +2211,7 @@ export function DriverAuthPanel({
         callback_input: hwCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (requestGeneration !== huaweiRequestGenerationRef.current) return;
       onChange({ huaweiTokenJson: res.token_json });
       setHwTokenExpiry(res.expiry || '');
       setHwAuthorized(true);
@@ -2160,9 +2222,11 @@ export function DriverAuthPanel({
           : '华为云空间 Token 换取成功并已自动填入',
       );
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '换取华为云空间 Token 失败');
+      if (requestGeneration === huaweiRequestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '换取华为云空间 Token 失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setHwExchanging(false);
+      if (requestGeneration === huaweiRequestGenerationRef.current) setHwExchanging(false);
     }
   };
 
@@ -2180,7 +2244,7 @@ export function DriverAuthPanel({
     }
     setSftpHostKeyLoading(true);
     try {
-      const res = await api.fetchSFTPHostKey({ host, port });
+      const res = await api.fetchSFTPHostKey({ host, port, proxy_url: proxyUrl || undefined });
       if (requestGeneration !== requestGenerationRef.current) return;
       onChange({ sftpHostKeys: res.known_host_line || res.host_key });
       setSftpHostKeyInfo(res);
@@ -2344,6 +2408,7 @@ export function DriverAuthPanel({
           const result = await api.verifyWPS({
             cookie: wpsState.cookie,
             mode: wpsState.mode,
+            user_agent: wpsState.userAgent.trim() || undefined,
             proxy_url: proxyUrl.trim() || undefined,
           });
           onVerifiedSummary?.(
@@ -2369,7 +2434,22 @@ export function DriverAuthPanel({
           for (const key of ['access_token', 'refresh_token', 'client_secret', 'captcha_token']) {
             if (verifyPayload[key] && isMaskedPlaceholder(verifyPayload[key])) delete verifyPayload[key];
           }
-          await api.verifyXunlei({ ...verifyPayload, proxy_url: proxyUrl.trim() || undefined });
+          if (!verifyPayload.access_token && !verifyPayload.refresh_token) {
+            throw new Error('请填写迅雷云盘 Refresh Token 或 Access Token');
+          }
+          const applyCredentials = (result: XunleiVerifyResult) => {
+            const patch: Partial<XunleiAuthValues> = {};
+            if (result.access_token) patch.accessToken = result.access_token;
+            if (result.refresh_token) patch.refreshToken = result.refresh_token;
+            if (result.token_expires_at !== undefined) patch.tokenExpiresAt = result.token_expires_at;
+            if (result.device_id) patch.deviceId = result.device_id;
+            if (result.user_id) patch.userId = result.user_id;
+            if (result.captcha_token) patch.captchaToken = result.captcha_token;
+            if (result.captcha_token_expires_at !== undefined) patch.captchaTokenExpiresAt = result.captcha_token_expires_at;
+            if (Object.keys(patch).length > 0) onChange({ xunlei: { ...state.xunlei, ...patch } });
+          };
+          const result = await api.verifyXunlei({ ...verifyPayload, proxy_url: proxyUrl.trim() || undefined }, applyCredentials);
+          applyCredentials(result);
           onVerifiedSummary?.('迅雷云盘凭据验证成功');
         }}
       />
@@ -2434,6 +2514,7 @@ export function DriverAuthPanel({
                 ...state.pikpak,
                 accessToken: result.access_token ?? state.pikpak.accessToken,
                 refreshToken: result.refresh_token ?? state.pikpak.refreshToken,
+                tokenExpiresAt: result.token_expires_at ?? state.pikpak.tokenExpiresAt,
                 deviceId: result.device_id ?? state.pikpak.deviceId,
                 rootFolderId: result.root_folder_id ?? state.pikpak.rootFolderId,
                 platform:
@@ -2462,6 +2543,7 @@ export function DriverAuthPanel({
         onChange={(patch) => onChange({ intl: { ...state.intl, ...patch } })}
         isEdit={isEdit}
         proxyUrl={proxyUrl}
+        insecureSkipVerify={/^(1|true|yes|on)$/i.test(existingConfig?.insecure_skip_verify?.trim() ?? '')}
       />
     );
   }
@@ -2855,10 +2937,7 @@ export function DriverAuthPanel({
             rows={4}
             className="cs-mono"
             value={state.ucCookie}
-            onChange={(val) => {
-              onChange({ ucCookie: val });
-              if (ucVerifyResult) setUcVerifyResult(null);
-            }}
+            onChange={(val) => onChange({ ucCookie: val })}
             placeholder={
               isEdit
                 ? '仅在 Cookie 失效续期时粘贴新值；留空将保留原 Cookie 不变'
@@ -2871,7 +2950,7 @@ export function DriverAuthPanel({
           </span>
         </div>
 
-        {renderQuarkVerifyCard(ucVerifyResult, 'uc')}
+        {renderQuarkVerifyCard(currentUcVerifyResult, 'uc')}
 
         <div style={FIELD_STYLE}>
           <label style={LABEL_STYLE}>根目录 FID（可选，默认 0 为网盘根目录）</label>
@@ -2896,6 +2975,8 @@ export function DriverAuthPanel({
 
   if (driver === 'pan123') {
     const clearVerify = () => {
+      requestGenerationRef.current += 1;
+      setP123Verifying(false);
       if (p123VerifyResult) setP123VerifyResult(null);
     };
     return (
@@ -2925,7 +3006,9 @@ export function DriverAuthPanel({
             type="button"
             value={state.p123Protocol}
             onChange={(e) => {
-              onChange({ p123Protocol: e.target.value as 'open_api' | 'web' });
+              const protocol = e.target.value as 'open_api' | 'web';
+              if (protocol === state.p123Protocol) return;
+              onChange({ p123Protocol: protocol, p123AccessToken: '', p123TokenExpiresAt: '' });
               clearVerify();
             }}
           >
@@ -3269,7 +3352,7 @@ export function DriverAuthPanel({
               value={state.huaweiClientId}
               placeholder="华为应用 OAuth Client ID"
               onChange={(value) => {
-                onChange({ huaweiClientId: value });
+                onChange({ huaweiClientId: value, huaweiTokenJson: '' });
                 resetHuaweiTransient();
               }}
             />
@@ -3288,7 +3371,7 @@ export function DriverAuthPanel({
                   : '华为应用的 OAuth Client Secret'
               }
               onChange={(value) => {
-                onChange({ huaweiClientSecret: value });
+                onChange({ huaweiClientSecret: value, huaweiTokenJson: '' });
                 resetHuaweiTransient();
               }}
             />
@@ -3447,10 +3530,9 @@ export function DriverAuthPanel({
           activeKey={state.odTab}
           onChange={(k) => {
             const nextTab = k as 'auth_code' | 'device_code' | 'rclone_token';
-            onChange({ odTab: nextTab });
-            setOdSession(null);
-            setOdPollStatus(null);
-            setOdPollMessage('');
+            if (nextTab === state.odTab) return;
+            onChange({ odTab: nextTab, odTokenJson: '' });
+            resetOneDriveTransient();
           }}
           type="card"
         >
@@ -3875,7 +3957,14 @@ export function DriverAuthPanel({
             <Input
               className="cs-mono"
               value={state.odDriveId}
-              onChange={(val) => onChange({ odDriveId: val })}
+              onChange={(val) => {
+                if (val.trim() === state.odDriveId.trim()) {
+                  onChange({ odDriveId: val });
+                } else {
+                  onChange({ odDriveId: val, odDriveType: '' });
+                  setOdDriveMeta(null);
+                }
+              }}
               placeholder="留空自动探测主驱动器（SharePoint 可手填）"
             />
           </div>
@@ -3899,6 +3988,7 @@ export function DriverAuthPanel({
   }
 
   if (driver === 'gdrive') {
+    const storedTab = gdriveAuthTab(existingConfig);
     const gdStepCurrent = state.gdExchangedToken
       ? 2
       : gdSession
@@ -3910,7 +4000,20 @@ export function DriverAuthPanel({
       <div style={SECTION_STYLE}>
         <Tabs
           activeKey={state.gdTab}
-          onChange={(k) => onChange({ gdTab: k as 'byoc' | 'token' })}
+          onChange={(k) => {
+            const tab = k as 'byoc' | 'token';
+            resetGDriveTransient();
+            onChange({
+              gdTab: tab,
+              gdClientId: isEdit && tab === storedTab && !isMaskedPlaceholder(existingConfig?.client_id)
+                ? existingConfig?.client_id ?? ''
+                : '',
+              gdClientSecret: '',
+              gdCallbackInput: '',
+              gdExchangedToken: '',
+              gdRcloneToken: '',
+            });
+          }}
           type="card"
         >
           <TabPane tab="BYOC 桌面应用 OAuth（推荐）" itemKey="byoc">
@@ -3936,7 +4039,7 @@ export function DriverAuthPanel({
                     value={state.gdClientId}
                     onChange={(val) => {
                       onChange({ gdClientId: val, gdExchangedToken: '', gdCallbackInput: '' });
-                      if (gdSession) resetGDriveTransient();
+                      resetGDriveTransient();
                     }}
                     placeholder="xxxx.apps.googleusercontent.com"
                   />
@@ -3946,7 +4049,7 @@ export function DriverAuthPanel({
                     <label style={LABEL_STYLE}>
                       Client Secret{isEdit ? '（留空不变）' : ' *'}
                     </label>
-                    {isEdit && state.gdHasClientSecret && (
+                    {isEdit && storedTab === 'byoc' && state.gdHasClientSecret && (
                       <Tag size="small" color="grey" type="light">
                         已配置
                       </Tag>
@@ -3957,7 +4060,7 @@ export function DriverAuthPanel({
                     value={state.gdClientSecret}
                     onChange={(val) => {
                       onChange({ gdClientSecret: val, gdExchangedToken: '', gdCallbackInput: '' });
-                      if (gdSession) resetGDriveTransient();
+                      resetGDriveTransient();
                     }}
                     placeholder={isEdit ? '留空保留原 Secret；重新授权请填写' : 'GOCSPX-...'}
                   />
@@ -4035,7 +4138,7 @@ export function DriverAuthPanel({
                       Token 已换取并自动填入{gdTokenExpiry ? ` · 有效期至 ${gdTokenExpiry}` : ''}
                     </Tag>
                   )}
-                  {isEdit && state.gdHasToken && !state.gdExchangedToken && (
+                  {isEdit && storedTab === 'byoc' && state.gdHasToken && !state.gdExchangedToken && (
                     <Tag size="small" color="grey" type="light">
                       当前已配置 Token（留空保持不变）
                     </Tag>
@@ -4065,7 +4168,7 @@ export function DriverAuthPanel({
                   <label style={LABEL_STYLE}>
                     粘贴 rclone 输出的 Token JSON{isEdit ? '（留空保持不变）' : ' *'}
                   </label>
-                  {isEdit && state.gdHasToken && (
+                  {isEdit && storedTab === 'token' && state.gdHasToken && (
                     <Tag size="small" color="grey" type="light">
                       已配置 Token
                     </Tag>
@@ -4083,9 +4186,39 @@ export function DriverAuthPanel({
                   }
                 />
               </div>
+              <div className="cs-grid-2">
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE} htmlFor="gdrive-rclone-client-id">Client ID（可选）</label>
+                  <Input
+                    id="gdrive-rclone-client-id"
+                    value={state.gdClientId}
+                    onChange={(val) => onChange({ gdClientId: val })}
+                    placeholder="使用自定义 rclone 客户端时填写"
+                  />
+                </div>
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE} htmlFor="gdrive-rclone-client-secret">Client Secret（可选）</label>
+                  <Input
+                    id="gdrive-rclone-client-secret"
+                    mode="password"
+                    value={state.gdClientSecret}
+                    onChange={(val) => onChange({ gdClientSecret: val })}
+                  />
+                </div>
+              </div>
             </div>
           </TabPane>
         </Tabs>
+        <div style={FIELD_STYLE}>
+          <label style={LABEL_STYLE} htmlFor="gdrive-team-drive-id">共享云端硬盘 ID（可选）</label>
+          <Input
+            id="gdrive-team-drive-id"
+            value={state.gdTeamDriveId}
+            onChange={(val) => onChange({ gdTeamDriveId: val })}
+            placeholder="留空使用我的云端硬盘"
+          />
+          {isEdit && <span style={HINT_STYLE}>更换授权方式或云端硬盘时，请选择「更换账号或目录」以重建同步基线。</span>}
+        </div>
       </div>
     );
   }
@@ -4924,7 +5057,7 @@ export default function CreateConnectionWizard({
       const defProxy = getDefaultProxyForDriver(nextDrv);
       setProxyMode(defProxy === 'direct' ? 'direct' : 'global');
       setCustomProxyUrl('');
-      setRateLimitQps(getDefaultQpsForDriver(nextDrv));
+      setRateLimitQps(0);
       setVerifiedSummary('');
       if (resetName) {
         const count = existingRemoteCountRef.current;
@@ -5079,19 +5212,16 @@ export default function CreateConnectionWizard({
         notify.warning('已选择自定义代理，请填写代理地址（如 http://127.0.0.1:7890）');
         return;
       }
+      const editingWopanDraft = driver === 'wopan' && draftRemoteRef.current?.driver === driver;
       const built = validateAndBuildDriverConfig({
         driver,
-        mode: 'create',
+        mode: editingWopanDraft ? 'edit' : 'create',
         state: authState,
       });
       if ('error' in built) {
         notify.warning(built.error);
         return;
       }
-
-      const defaultQps = getDefaultQpsForDriver(driver, authState.wdVendor);
-      const effectiveQps =
-        defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
 
       setStepSubmitting(true);
       try {
@@ -5117,7 +5247,7 @@ export default function CreateConnectionWizard({
             name: trimmedConnName,
             config: built.config,
             proxy_url: effectiveProxyUrl,
-            rate_limit_qps: effectiveQps,
+            rate_limit_qps: rateLimitQps,
             polling_interval_sec: Math.max(10, pollingIntervalSec),
           });
           draftRemoteRef.current = updated;
@@ -5129,7 +5259,7 @@ export default function CreateConnectionWizard({
             driver,
             config: built.config,
             proxy_url: effectiveProxyUrl,
-            rate_limit_qps: effectiveQps,
+            rate_limit_qps: rateLimitQps,
             crypt_enabled: false,
             polling_interval_sec: Math.max(10, pollingIntervalSec),
           });
@@ -5186,6 +5316,10 @@ export default function CreateConnectionWizard({
         notify.warning('请填写或选择云端远程路径');
         return;
       }
+      if (driver === 'smb' && normalizeRemotePathInput(remotePath) === '/') {
+        notify.warning('SMB 远端路径必须包含共享名称，例如 /ShareName/Backup');
+        return;
+      }
       if (cryptEnabled) {
         if (!cryptPassword) {
           notify.warning('启用数据加密时必须设置加密密码');
@@ -5240,7 +5374,7 @@ export default function CreateConnectionWizard({
         delete_policy: deletePolicy,
         ignore_rules: composedIgnoreRules,
         watch_enabled: true,
-        concurrency: nutstore ? 1 : 3,
+        concurrency: 0,
         scan_interval_sec: 0,
         delta_interval_sec: 0,
         bandwidth_up_kbps: Math.max(0, bwUpKbps),
@@ -5485,6 +5619,7 @@ export default function CreateConnectionWizard({
                 active={visible && step === 1}
                 state={authState}
                 proxyUrl={effectiveProxyUrl}
+                rateLimitQps={rateLimitQps}
                 onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
                 onSuggestedName={(suggested) =>
                   setConnName((prev) => {
@@ -5530,7 +5665,7 @@ export default function CreateConnectionWizard({
                       <InputNumber
                         style={{ width: '100%', maxWidth: 220 }}
                         min={0}
-                        max={100}
+                        max={MAX_CONNECTION_QPS}
                         step={nutstore ? 0.1 : 0.5}
                         value={rateLimitQps}
                         onChange={(val) => setRateLimitQps(Number(val) || 0)}

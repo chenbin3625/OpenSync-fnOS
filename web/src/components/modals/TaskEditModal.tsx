@@ -46,6 +46,7 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   type SyncModeKey,
+  defaultTaskConcurrency,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
@@ -246,6 +247,7 @@ export default function TaskEditModal({
 }: TaskEditModalProps) {
   const isEditing = Boolean(task);
   const targetRemoteId = task?.remote_id ?? remote?.id;
+  const driverConcurrency = defaultTaskConcurrency(remote?.driver, remote?.config?.vendor);
   const { isMobile } = useViewport();
   const [activeTab, setActiveTab] = useState<string>('folder');
   const [createStep, setCreateStep] = useState<number>(0);
@@ -286,7 +288,7 @@ export default function TaskEditModal({
   const [scanIntervalSec, setScanIntervalSec] = useState<number>(0);
   const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(0);
   const [fullScanIntervalSec, setFullScanIntervalSec] = useState<number>(0);
-  const [concurrency, setConcurrency] = useState<number>(3);
+  const [concurrency, setConcurrency] = useState<number>(driverConcurrency);
   const [compressionEnabled, setCompressionEnabled] = useState<boolean>(false);
   const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
   const [compressionLevel, setCompressionLevel] = useState<number>(0);
@@ -338,7 +340,7 @@ export default function TaskEditModal({
       setScanIntervalSec(Math.max(0, task.scan_interval_sec ?? 0));
       setDeltaIntervalSec(Math.max(0, task.delta_interval_sec ?? 0));
       setFullScanIntervalSec(Math.max(0, task.full_scan_interval_sec ?? 0));
-      setConcurrency(task.concurrency > 0 ? task.concurrency : 3);
+      setConcurrency(task.concurrency > 0 ? task.concurrency : driverConcurrency);
       setCompressionEnabled(Boolean(task.compression_enabled));
       setCompressionMode(task.compression_mode === 'zstd' ? 'zstd' : 'gzip');
       setCompressionLevel(Number(task.compression_level) || 0);
@@ -371,7 +373,7 @@ export default function TaskEditModal({
       setScanIntervalSec(0);
       setDeltaIntervalSec(0);
       setFullScanIntervalSec(0);
-      setConcurrency(3);
+      setConcurrency(driverConcurrency);
       setCompressionEnabled(false);
       setCompressionMode('gzip');
       setCompressionLevel(0);
@@ -383,7 +385,7 @@ export default function TaskEditModal({
       setDirDeleteMinCount(10);
       setEnabled(true);
     }
-  }, [visible, task]);
+  }, [visible, task, driverConcurrency]);
 
   const autoExpandRootSubdirs = useCallback(
     async (nodes: SubdirNode[], basePath: string, requestSeq: number) => {
@@ -615,6 +617,10 @@ export default function TaskEditModal({
     }
     if (!trimmedRemote) {
       notify.warning('请选择或填写远端同步路径');
+      return false;
+    }
+    if (remote?.driver === 'smb' && !trimmedRemote.replace(/^\/+|\/+$/g, '')) {
+      notify.warning('SMB 远端路径必须包含共享名称，例如 /ShareName/Backup');
       return false;
     }
     return true;
@@ -1264,7 +1270,7 @@ export default function TaskEditModal({
               min={1}
               max={16}
               value={concurrency}
-              onChange={(v) => setConcurrency(Math.max(1, Math.min(16, Number(v) || 3)))}
+              onChange={(v) => setConcurrency(Math.max(1, Math.min(16, Number(v) || driverConcurrency)))}
               style={{ width: '100%' }}
             />
           </div>

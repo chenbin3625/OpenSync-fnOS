@@ -64,18 +64,25 @@ type fakePikPak struct {
 	failParts        map[int]int
 	partRequests     map[int]int
 	lastGCID         string
+	ossRetryAfter    string
+	ossLimitSingle   int
+	ossLimitParts    map[int]int
+	ossPartAttempts  map[int]int
+	ossSingleAttempt int
 }
 
 func newFakePikPak(t *testing.T) *fakePikPak {
 	t.Helper()
 	fake := &fakePikPak{
-		t:            t,
-		nodes:        make(map[string]*fakeNode),
-		access:       "access-1",
-		refresh:      "refresh-1",
-		uploads:      make(map[string]*fakeUpload),
-		failParts:    make(map[int]int),
-		partRequests: make(map[int]int),
+		t:               t,
+		nodes:           make(map[string]*fakeNode),
+		access:          "access-1",
+		refresh:         "refresh-1",
+		uploads:         make(map[string]*fakeUpload),
+		failParts:       make(map[int]int),
+		partRequests:    make(map[int]int),
+		ossLimitParts:   map[int]int{},
+		ossPartAttempts: make(map[int]int),
 	}
 	fake.nodes["root"] = &fakeNode{ID: "root", Kind: kindFolder, Phase: phaseComplete}
 	fake.server = httptest.NewServer(http.HandlerFunc(fake.handle))
@@ -147,6 +154,13 @@ func writeAPIError(w http.ResponseWriter, status, code int, reason string) {
 
 func (f *fakePikPak) authorized(r *http.Request) bool {
 	return r.Header.Get("Authorization") == "Bearer "+f.access
+}
+
+func (f *fakePikPak) retryAfterHeader() string {
+	if f.ossRetryAfter == "" {
+		return "1"
+	}
+	return f.ossRetryAfter
 }
 
 func (f *fakePikPak) handle(w http.ResponseWriter, r *http.Request) {
@@ -568,6 +582,13 @@ func (f *fakePikPak) handleOSS(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && query.Get("uploadId") != "":
 		uploadID := query.Get("uploadId")
 		partNumber, _ := strconv.Atoi(query.Get("partNumber"))
+		f.ossPartAttempts[partNumber]++
+		if f.ossLimitParts[partNumber] > 0 {
+			f.ossLimitParts[partNumber]--
+			w.Header().Set("Retry-After", f.retryAfterHeader())
+			http.Error(w, "oss part throttled", http.StatusTooManyRequests)
+			return
+		}
 		upload := f.uploads[uploadID]
 		if upload == nil {
 			http.Error(w, "missing upload", http.StatusNotFound)
@@ -608,6 +629,13 @@ func (f *fakePikPak) handleOSS(w http.ResponseWriter, r *http.Request) {
 		delete(f.uploads, query.Get("uploadId"))
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPut:
+		f.ossSingleAttempt++
+		if f.ossLimitSingle > 0 {
+			f.ossLimitSingle--
+			w.Header().Set("Retry-After", f.retryAfterHeader())
+			http.Error(w, "oss single put throttled", http.StatusTooManyRequests)
+			return
+		}
 		data, _ := io.ReadAll(r.Body)
 		parts := strings.Split(key, "/")
 		fileID := ""
@@ -751,6 +779,27 @@ func TestPikPakPaginationRangeAndErrors(t *testing.T) {
 	}
 }
 
+func TestPikPakTestConnectionVerifiesRootFolder(t *testing.T) {
+	fake := newFakePikPak(t)
+	folder := fake.addNode("root", "docs", kindFolder, nil)
+	file := fake.addNode("root", "a.txt", kindFile, []byte("hello"))
+
+	valid := newTestClient(t, fake, provider.PikPakOptions{RootFolderID: folder.ID})
+	if err := valid.TestConnection(context.Background()); err != nil {
+		t.Fatalf("valid root folder: %v", err)
+	}
+
+	missing := newTestClient(t, fake, provider.PikPakOptions{RootFolderID: "missing-folder"})
+	if err := missing.TestConnection(context.Background()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("missing root folder error = %v, want ErrNotFound", err)
+	}
+
+	notDir := newTestClient(t, fake, provider.PikPakOptions{RootFolderID: file.ID})
+	if err := notDir.TestConnection(context.Background()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("file root folder error = %v, want ErrNotFound", err)
+	}
+}
+
 func TestPikPakRapidSingleAndMultipartUpload(t *testing.T) {
 	t.Run("rapid upload", func(t *testing.T) {
 		fake := newFakePikPak(t)
@@ -808,6 +857,48 @@ func TestPikPakRapidSingleAndMultipartUpload(t *testing.T) {
 		}
 		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 			t.Fatalf("resume state still exists: %v", err)
+		}
+	})
+
+	t.Run("single put waits shared retry-after", func(t *testing.T) {
+		fake := newFakePikPak(t)
+		fake.ossLimitSingle = 1
+		client := newTestClient(t, fake, provider.PikPakOptions{SinglePutCutoff: 1024})
+		content := []byte("hello")
+		start := time.Now()
+		entry, err := client.Put(context.Background(), "limited.txt", bytes.NewReader(content), int64(len(content)), time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Fatalf("single PUT retried after %s, want shared Retry-After wait", elapsed)
+		}
+		if fake.ossSingleAttempt != 2 {
+			t.Fatalf("single PUT attempts = %d, want 2", fake.ossSingleAttempt)
+		}
+		if entry.Size != int64(len(content)) {
+			t.Fatalf("entry = %+v", entry)
+		}
+	})
+
+	t.Run("multipart part waits shared retry-after", func(t *testing.T) {
+		fake := newFakePikPak(t)
+		fake.ossLimitParts[2] = 1
+		client := newTestClient(t, fake, provider.PikPakOptions{PartSize: 4, SinglePutCutoff: 1})
+		content := []byte("0123456789")
+		start := time.Now()
+		entry, err := client.Put(context.Background(), "limited.bin", bytes.NewReader(content), int64(len(content)), time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Fatalf("multipart retried after %s, want shared Retry-After wait", elapsed)
+		}
+		if fake.ossPartAttempts[2] != 2 {
+			t.Fatalf("part 2 attempts = %d, want 2", fake.ossPartAttempts[2])
+		}
+		if entry.Size != int64(len(content)) {
+			t.Fatalf("entry = %+v", entry)
 		}
 	})
 }
@@ -961,11 +1052,12 @@ func TestPikPakFactoryDirectOpen(t *testing.T) {
 		ID: "pikpak-factory-test", Revision: 1, Driver: provider.DriverPikPak,
 		ProxyURL: "direct", RateLimitQPS: 1000,
 		Config: map[string]string{
-			"access_token":  fake.access,
-			"platform":      "web",
-			"device_id":     "0123456789abcdef0123456789abcdef",
-			"api_base_url":  fake.url(),
-			"auth_base_url": fake.url(),
+			"access_token":       fake.access,
+			"platform":           "web",
+			"device_id":          "0123456789abcdef0123456789abcdef",
+			"api_base_url":       fake.url(),
+			"auth_base_url":      fake.url(),
+			"upload_concurrency": "7",
 		},
 	})
 	if err != nil {
@@ -974,6 +1066,9 @@ func TestPikPakFactoryDirectOpen(t *testing.T) {
 	defer backend.Close()
 	if err := backend.TestConnection(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if got := backend.Capabilities().DefaultConcurrency; got != 7 {
+		t.Fatalf("upload concurrency = %d, want 7", got)
 	}
 	entries, err := backend.List(context.Background(), "/")
 	if err != nil || len(entries) != 2 {

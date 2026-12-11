@@ -61,14 +61,25 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 	exists := scalar(ticket.Exists)
 	reused, _ := strconv.ParseInt(exists, 10, 64)
 	rapid := reused > 0 || exists == "true"
+	var staged provider.RemoteEntry
 	if !rapid {
-		if err := c.uploadMultipart(ctx, ticket.UploadURL, staging, source, size, digest, progress); err != nil {
-			return provider.RemoteEntry{}, fmt.Errorf("上传城通网盘临时文件 %q: %w", path.Join(parent.RelPath, staging), err)
+		uploadErr := c.uploadMultipart(ctx, ticket.UploadURL, staging, source, size, digest, progress)
+		if uploadErr != nil {
+			uploadErr = fmt.Errorf("上传城通网盘临时文件 %q: %w", path.Join(parent.RelPath, staging), uploadErr)
+			if errors.Is(uploadErr, provider.ErrRateLimited) || errors.Is(uploadErr, provider.ErrAuthExpired) {
+				// A 429 or expired session rejects the request before the body is accepted;
+				// do not make confirmation requests wait behind the same cooldown.
+				return provider.RemoteEntry{}, uploadErr
+			}
+			staged, err = c.waitForUpload(ctx, parent, staging)
+			if err != nil {
+				return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, uploadErr)
+			}
+		} else if staged, err = c.waitForUpload(ctx, parent, staging); err != nil {
+			return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, err)
 		}
-	}
-	staged, err := c.waitForUpload(ctx, parent, staging)
-	if err != nil {
-		return provider.RemoteEntry{}, err
+	} else if staged, err = c.waitForUpload(ctx, parent, staging); err != nil {
+		return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, err)
 	}
 	if staged.IsDir || staged.Size != size || (staged.Hash != "" && staged.Hash != digest) {
 		err = fmt.Errorf("城通网盘临时文件 %q 的大小或摘要校验失败", staged.RelPath)
@@ -91,6 +102,23 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 		}
 	}
 	return provider.RemoteEntry{}, err
+}
+
+func (c *Client) cleanupFailedUpload(ctx context.Context, parent provider.RemoteEntry, name string, cause error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+	defer cancel()
+	entries, err := c.list(cleanupCtx, parent.RemoteID, parent.RelPath, false)
+	if err != nil {
+		return fmt.Errorf("%w: 无法确认城通网盘临时文件 %q 的状态: %w", provider.ErrRecoveryRequired, path.Join(parent.RelPath, name), errors.Join(cause, err))
+	}
+	staged := child(entries, name)
+	if staged.RemoteID == "" {
+		return cause
+	}
+	if err := c.fileAction(cleanupCtx, "delete", staged.RemoteID, ""); err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return fmt.Errorf("%w: 城通网盘临时文件 %q 保留在远端: %w", provider.ErrRecoveryRequired, staged.RelPath, errors.Join(cause, err))
+	}
+	return cause
 }
 
 func (c *Client) waitForUpload(ctx context.Context, parent provider.RemoteEntry, name string) (provider.RemoteEntry, error) {

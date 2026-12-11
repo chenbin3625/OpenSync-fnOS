@@ -38,9 +38,13 @@ type rcloneConfigSection struct {
 }
 
 type rcloneOpeners struct {
+	pacer           *AdaptivePacer
 	nutstore        *nutstoreBackend
+	ctfile          CtFileOpener
 	quark           QuarkOpener
+	quarkPacer      *AdaptivePacer
 	pan123          Pan123Opener
+	pan123Pacer     *AdaptivePacer
 	cloud189        Cloud189Opener
 	cloud139        Cloud139Opener
 	wopan           WopanOpener
@@ -49,6 +53,7 @@ type rcloneOpeners struct {
 	aliyundrive     AliyunDriveOpener
 	baidupan        BaiduPanOpener
 	baidupanSession *BaiduPanSession
+	baidupanPacer   *AdaptivePacer
 	huaweidrive     func() (Backend, error)
 	wps             WPSOpener
 	xunlei          XunleiOpener

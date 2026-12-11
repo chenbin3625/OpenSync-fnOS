@@ -4,6 +4,8 @@ import {
   Button,
   Card,
   Input,
+  Radio,
+  RadioGroup,
   Select,
   Space,
   Switch,
@@ -48,6 +50,7 @@ export interface InternationalRcloneAuthState {
   megaHardDelete: boolean;
   megaUseHTTPS: boolean;
   pcloudToken: string;
+  pcloudAuthMode: 'token' | 'password';
   pcloudUsername: string;
   pcloudPassword: string;
   pcloudHostname: 'api.pcloud.com' | 'eapi.pcloud.com';
@@ -66,6 +69,7 @@ export interface InternationalRcloneAuthFieldsProps {
   onChange: (patch: Partial<InternationalRcloneAuthState>) => void;
   isEdit?: boolean;
   proxyUrl?: string;
+  insecureSkipVerify?: boolean;
 }
 
 const SECTION_STYLE: React.CSSProperties = {
@@ -107,6 +111,7 @@ export function defaultInternationalRcloneAuthState(): InternationalRcloneAuthSt
     megaHardDelete: false,
     megaUseHTTPS: false,
     pcloudToken: '',
+    pcloudAuthMode: 'token',
     pcloudUsername: '',
     pcloudPassword: '',
     pcloudHostname: 'api.pcloud.com',
@@ -136,11 +141,37 @@ function extractTokenJSON(raw: string): string | null {
   }
 }
 
+function parseDropboxChunkSizeBytes(raw: string): number | null {
+  const trimmed = raw.trim();
+  const match = /^(\d+(?:\.\d+)?)([KMGTP]i?)?$/i.exec(trimmed);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const suffix = (match[2] ?? '').toLowerCase();
+  const multiplier =
+    suffix === ''
+      ? 1024
+      : suffix === 'k' || suffix === 'ki'
+        ? 1024
+        : suffix === 'm' || suffix === 'mi'
+          ? 1024 ** 2
+          : suffix === 'g' || suffix === 'gi'
+            ? 1024 ** 3
+            : suffix === 't' || suffix === 'ti'
+              ? 1024 ** 4
+              : 1024 ** 5;
+  return value * multiplier;
+}
+
 function normalizePCloudRoot(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return 'd0';
   if (/^\d+$/.test(trimmed)) return `d${trimmed}`;
   return trimmed;
+}
+
+function isMaskedSecret(value: string | undefined): boolean {
+  return !value || value === '********';
 }
 
 export function buildInternationalRcloneConfig(
@@ -155,8 +186,12 @@ export function buildInternationalRcloneConfig(
       return { error: 'shared_files 与 shared_folders 不能同时启用' };
     }
     const chunkSize = state.dropboxChunkSize.trim() || '48Mi';
-    if (!/^\d+(?:\.\d+)?(?:[KMGTP]i?)?$/i.test(chunkSize)) {
+    const chunkSizeBytes = parseDropboxChunkSizeBytes(chunkSize);
+    if (chunkSizeBytes === null) {
       return { error: '分片大小格式无效，例如 48Mi' };
+    }
+    if (chunkSizeBytes > 150 * 1024 ** 2) {
+      return { error: 'Dropbox 分片大小不能超过 150MiB' };
     }
     const config: Record<string, string> = {
       chunk_size: chunkSize,
@@ -166,6 +201,8 @@ export function buildInternationalRcloneConfig(
     if (state.dropboxToken.trim()) config.token = token;
     if (state.dropboxClientId.trim()) config.client_id = state.dropboxClientId.trim();
     if (state.dropboxClientSecret.trim()) config.client_secret = state.dropboxClientSecret.trim();
+    if (!state.dropboxClientId.trim() && existingConfig.client_id) config.client_id = '';
+    if (!state.dropboxClientId.trim() && existingConfig.client_secret) config.client_secret = '';
     return { config };
   }
 
@@ -186,29 +223,33 @@ export function buildInternationalRcloneConfig(
 
   if (driver === 'pcloud') {
     const username = state.pcloudUsername.trim() || existingConfig.username || '';
-    const hasExistingToken = Boolean(existingConfig.token);
-    if (Boolean(username) !== Boolean(state.pcloudPassword)) {
-      if (!(username && existingConfig.password && !state.pcloudPassword)) {
-        return { error: 'pCloud 用户名与密码需同时填写，或同时留空' };
-      }
-    }
-    const token = state.pcloudToken.trim()
-      ? extractTokenJSON(state.pcloudToken)
-      : hasExistingToken
-        ? existingConfig.token
-        : null;
-    if (state.pcloudToken.trim() && !token) {
-      return { error: 'pCloud Token JSON 格式无效；也可以清空 token 并使用账号密码自动登录' };
-    }
-    if (!token && (!username || (!state.pcloudPassword && !existingConfig.password))) {
-      return { error: '请填写 pCloud Token JSON，或同时填写账号与密码自动获取 token' };
-    }
+    const mode = state.pcloudAuthMode;
+    const regionChanged = Boolean(existingConfig.hostname) && existingConfig.hostname !== state.pcloudHostname;
     const config: Record<string, string> = {
       hostname: state.pcloudHostname,
       root_folder_id: normalizePCloudRoot(state.pcloudRootFolderId),
+      auth_mode: mode,
     };
-    if (state.pcloudToken.trim() && token) config.token = token;
-    if (username) {
+    if (mode === 'token') {
+      const typed = state.pcloudToken.trim();
+      const parsed = typed ? extractTokenJSON(typed) : null;
+      if (typed && !parsed) {
+        return { error: 'pCloud Token JSON 格式无效，请粘贴完整 token JSON' };
+      }
+      const tokenPresent = !regionChanged && Boolean(existingConfig.token);
+      if (!parsed && !tokenPresent) {
+        return { error: '请填写 pCloud Token JSON，或切换到账号密码模式' };
+      }
+      if (parsed) config.token = parsed;
+      else if (!isMaskedSecret(existingConfig.token)) config.token = existingConfig.token;
+    } else {
+      const passwordPresent = !regionChanged && Boolean(existingConfig.password);
+      const password = state.pcloudPassword || (passwordPresent ? existingConfig.password : '');
+      if (!username) return { error: '请填写 pCloud 账号邮箱' };
+      if (!password) return { error: '请填写 pCloud 账号密码' };
+      if (existingConfig.username && username !== existingConfig.username && !state.pcloudPassword) {
+        return { error: '更换 pCloud 账号后需要重新填写密码' };
+      }
       config.username = username;
       if (state.pcloudPassword) config.password = state.pcloudPassword;
     }
@@ -227,7 +268,7 @@ export function buildInternationalRcloneConfig(
   if (state.icloudPassword) config.password = state.icloudPassword;
   if (state.icloudTrustToken.trim()) config.trust_token = state.icloudTrustToken.trim();
   if (state.icloudCookies.trim()) config.cookies = state.icloudCookies.trim();
-  if (state.icloudClientId.trim()) config.client_id = state.icloudClientId.trim();
+  if (state.icloudClientId.trim() || existingConfig.client_id) config.client_id = state.icloudClientId.trim();
   return { config };
 }
 
@@ -260,6 +301,7 @@ export default function InternationalRcloneAuthFields({
   onChange,
   isEdit = false,
   proxyUrl,
+  insecureSkipVerify,
 }: InternationalRcloneAuthFieldsProps): JSX.Element {
   const [dropboxTab, setDropboxTab] = useState<'oauth' | 'token'>('oauth');
   const [dropboxSession, setDropboxSession] = useState<ProviderOAuthStartResult | null>(null);
@@ -346,9 +388,10 @@ export default function InternationalRcloneAuthFields({
     if (step.done) {
       const patch: Partial<InternationalRcloneAuthState> = {};
       if (step.trust_token) patch.icloudTrustToken = step.trust_token;
-      if (step.cookies) patch.icloudCookies = step.cookies;
+      patch.icloudCookies = step.cookies ?? '';
       if (step.apple_id) patch.icloudAppleId = step.apple_id;
       if (step.client_id) patch.icloudClientId = step.client_id;
+      if (step.region) patch.icloudRegion = step.region;
       onChange(patch);
       setIcloudAuthorized(true);
       setIcloudSession(null);
@@ -383,6 +426,9 @@ export default function InternationalRcloneAuthFields({
         apple_id: state.icloudAppleId.trim(),
         password: state.icloudPassword,
         client_id: state.icloudClientId.trim() || undefined,
+        region: state.icloudRegion,
+        proxy_url: proxyUrl?.trim() || undefined,
+        insecure_skip_verify: insecureSkipVerify,
       });
       setIcloudSession(res);
       applyICloudStep(res.step);
@@ -673,24 +719,58 @@ export default function InternationalRcloneAuthFields({
   }
 
   if (driver === 'pcloud') {
+    const tokenMode = state.pcloudAuthMode === 'token';
     return (
       <div style={SECTION_STYLE}>
         <Banner
           type="info"
-          title="pCloud 需要对应区域的 Token 或账号密码"
-          description="美国账号连接 api.pcloud.com，欧洲账号连接 eapi.pcloud.com。推荐粘贴 OAuth Token；留空 token 时后端会调用 pCloud userinfo?getauth=1 用账号密码换取 token 并保存。"
+          title="pCloud Token 与账号密码二选一"
+          description="美国账号连接 api.pcloud.com，欧洲账号连接 eapi.pcloud.com。Token 模式直接使用已有授权；账号密码模式由后端调用 pCloud userinfo?getauth=1 换取 token 并保存。切换区域会清除旧区域的凭据。"
         />
-        <Field
-          label="Token JSON"
-          hint="执行 rclone authorize pcloud 后粘贴完整 JSON。留空则使用下方账号密码自动登录；欧洲区域还需将 hostname 选为 eapi.pcloud.com。"
-        >
-          <TextArea
-            rows={5}
-            value={state.pcloudToken}
-            placeholder='{"access_token":"...","token_type":"bearer","expiry":"..."}'
-            onChange={(value) => onChange({ pcloudToken: value })}
-          />
+        <Field label="认证方式" required>
+          <RadioGroup
+            value={state.pcloudAuthMode}
+            onChange={(event) =>
+              onChange({ pcloudAuthMode: event.target.value as InternationalRcloneAuthState['pcloudAuthMode'] })
+            }
+          >
+            <Radio value="token">Token</Radio>
+            <Radio value="password">账号密码</Radio>
+          </RadioGroup>
         </Field>
+        {tokenMode ? (
+          <Field
+            label="Token JSON"
+            hint="执行 rclone authorize pcloud 后粘贴完整 JSON；编辑已有连接时留空表示沿用已保存的 token。"
+          >
+            <TextArea
+              rows={5}
+              value={state.pcloudToken}
+              placeholder='{"access_token":"...","token_type":"bearer","expiry":"..."}'
+              onChange={(value) => onChange({ pcloudToken: value })}
+            />
+          </Field>
+        ) : (
+          <div className="cs-grid-2">
+            <Field label="账号邮箱" required>
+              <Input
+                value={state.pcloudUsername}
+                autoComplete="username"
+                placeholder="user@example.com"
+                onChange={(value) => onChange({ pcloudUsername: value })}
+              />
+            </Field>
+            <Field label="账号密码" required hint="仅用于换取 token 与 cleanup，保存时加密。">
+              <Input
+                mode="password"
+                value={state.pcloudPassword}
+                autoComplete="new-password"
+                placeholder={isEdit ? '留空保留已保存密码' : ''}
+                onChange={(value) => onChange({ pcloudPassword: value })}
+              />
+            </Field>
+          </div>
+        )}
         <Field label="数据区域" required>
           <Select
             value={state.pcloudHostname}
@@ -699,7 +779,11 @@ export default function InternationalRcloneAuthFields({
               { value: 'eapi.pcloud.com', label: '欧洲（eapi.pcloud.com）' },
             ]}
             onChange={(value) =>
-              onChange({ pcloudHostname: value as InternationalRcloneAuthState['pcloudHostname'] })
+              onChange({
+                pcloudHostname: value as InternationalRcloneAuthState['pcloudHostname'],
+                pcloudToken: '',
+                pcloudPassword: '',
+              })
             }
           />
         </Field>
@@ -708,21 +792,6 @@ export default function InternationalRcloneAuthFields({
             value={state.pcloudRootFolderId}
             placeholder="d0"
             onChange={(value) => onChange({ pcloudRootFolderId: value })}
-          />
-        </Field>
-        <Field label="账号 / Cleanup 用户名" hint="Token 留空时必填，用于自动登录换取 token；填写 token 后仍可提供该账号用于 cleanup 清空回收站。">
-          <Input
-            value={state.pcloudUsername}
-            autoComplete="username"
-            onChange={(value) => onChange({ pcloudUsername: value })}
-          />
-        </Field>
-        <Field label="账号密码 / Cleanup 密码">
-          <Input
-            mode="password"
-            value={state.pcloudPassword}
-            autoComplete="new-password"
-            onChange={(value) => onChange({ pcloudPassword: value })}
           />
         </Field>
       </div>
@@ -774,16 +843,17 @@ export default function InternationalRcloneAuthFields({
             }}
           />
         </Field>
-        <Field label="区域" hint="rclone v1.76 没有 region 配置项，当前仍使用内置 Apple 端点；中国区仅记录选择。">
+        <Field label="区域" hint="中国大陆（云上贵州）账号可直接使用中国区端点。">
           <Select
             value={state.icloudRegion}
             optionList={[
-              { value: 'global', label: '全球（Global）' },
-              { value: 'china', label: '中国（China）' },
+              { value: 'global', label: '自动识别（从全球端点开始）' },
+              { value: 'china', label: '中国大陆（云上贵州）' },
             ]}
-            onChange={(value) =>
-              onChange({ icloudRegion: value as InternationalRcloneAuthState['icloudRegion'] })
-            }
+            onChange={(value) => {
+              onChange({ icloudRegion: value as InternationalRcloneAuthState['icloudRegion'] });
+              resetICloudFlow();
+            }}
           />
         </Field>
       </div>

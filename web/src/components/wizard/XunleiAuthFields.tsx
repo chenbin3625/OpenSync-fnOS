@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Banner,
   Button,
@@ -58,12 +59,15 @@ export interface XunleiAuthValues {
   authMode: XunleiAuthMode;
   accessToken: string;
   refreshToken: string;
+  tokenExpiresAt?: string;
   clientId: string;
   clientSecret: string;
   clientVersion: string;
   packageName: string;
   deviceId: string;
+  userId?: string;
   captchaToken: string;
+  captchaTokenExpiresAt?: string;
   rootFolderId: string;
   space: string;
   apiBaseUrl: string;
@@ -103,27 +107,13 @@ export const DEFAULT_XUNLEI_AUTH_VALUES: XunleiAuthValues = {
   uploadConcurrency: 3,
 };
 
-function isMaskedSecret(value: string): boolean {
-  const trimmed = value.trim();
-  return trimmed === '********' || /^\*+$/.test(trimmed);
-}
-
 export function validateXunleiAuthValues(values: XunleiAuthValues): XunleiAuthFieldErrors {
   const errors: XunleiAuthFieldErrors = {};
   const access = values.accessToken.trim();
   const refresh = values.refreshToken.trim();
 
-  if (values.authMode === 'refresh_token' && !refresh && !isMaskedSecret(access)) {
-    errors.refreshToken = '请填写 Refresh Token（可同时填写 Access Token 以立即验证）';
-  }
-  if (values.authMode === 'access_token' && !access && !isMaskedSecret(refresh)) {
-    errors.accessToken = '请填写 Access Token';
-  }
   if (!access && !refresh) {
     errors.general = '迅雷云盘至少需要 Refresh Token 或 Access Token';
-  }
-  if (values.deviceId.trim() && values.deviceId.trim().length !== 32) {
-    errors.general = errors.general || '设备 ID 必须为 32 位字符串；留空则由后端自动生成并持久化';
   }
   return errors;
 }
@@ -137,16 +127,19 @@ export function toXunleiConfigPayload(values: XunleiAuthValues): XunleiConfigPay
 
   put('refresh_token', values.refreshToken);
   put('access_token', values.accessToken);
+  if (values.tokenExpiresAt !== undefined) payload.token_expires_at = values.tokenExpiresAt;
   put('client_id', values.clientId);
   put('client_secret', values.clientSecret, false);
   put('client_version', values.clientVersion);
   put('package_name', values.packageName);
   put('device_id', values.deviceId);
+  put('user_id', values.userId ?? '');
   put('captcha_token', values.captchaToken);
-  put('root_folder_id', values.rootFolderId);
-  put('space', values.space);
-  put('api_base_url', values.apiBaseUrl);
-  put('auth_base_url', values.authBaseUrl);
+  put('captcha_token_expires_at', values.captchaTokenExpiresAt ?? '');
+  payload.root_folder_id = values.rootFolderId.trim();
+  payload.space = values.space.trim();
+  payload.api_base_url = values.apiBaseUrl.trim();
+  payload.auth_base_url = values.authBaseUrl.trim();
   if (Number.isFinite(values.uploadConcurrency) && values.uploadConcurrency > 0) {
     payload.upload_concurrency = String(Math.trunc(values.uploadConcurrency));
   }
@@ -187,13 +180,31 @@ export default function XunleiAuthFields({
   values,
   onChange,
   errors,
-  disabled = false,
+  disabled: inactive = false,
   isEdit = false,
   verifying = false,
   onVerify,
 }: XunleiAuthFieldsProps): JSX.Element {
+  const [checking, setChecking] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
+  const disabled = inactive || verifying || checking;
   const validation = { ...validateXunleiAuthValues(values), ...(errors || {}) };
-  const set = (patch: Partial<XunleiAuthValues>) => onChange(patch);
+  const set = (patch: Partial<XunleiAuthValues>) => {
+    setVerifyError('');
+    onChange(patch);
+  };
+  const handleVerify = async () => {
+    if (!onVerify || disabled || validation.general) return;
+    setChecking(true);
+    setVerifyError('');
+    try {
+      await onVerify(toXunleiConfigPayload(values));
+    } catch (error) {
+      setVerifyError(error instanceof Error ? error.message : '迅雷云盘验证失败');
+    } finally {
+      setChecking(false);
+    }
+  };
 
   return (
     <div style={SECTION_STYLE}>
@@ -231,7 +242,7 @@ export default function XunleiAuthFields({
             value={values.refreshToken}
             disabled={disabled}
             placeholder="粘贴 refresh_token"
-            onChange={(value) => set({ refreshToken: value })}
+            onChange={(value) => set({ refreshToken: value, tokenExpiresAt: undefined })}
           />
         </Field>
       ) : (
@@ -245,7 +256,7 @@ export default function XunleiAuthFields({
             value={values.accessToken}
             disabled={disabled}
             placeholder="粘贴 access_token"
-            onChange={(value) => set({ accessToken: value })}
+            onChange={(value) => set({ accessToken: value, tokenExpiresAt: undefined })}
           />
         </Field>
       )}
@@ -257,7 +268,7 @@ export default function XunleiAuthFields({
             value={values.accessToken}
             disabled={disabled}
             placeholder="可选：粘贴 access_token"
-            onChange={(value) => set({ accessToken: value })}
+            onChange={(value) => set({ accessToken: value, tokenExpiresAt: undefined })}
           />
         </Field>
       )}
@@ -268,7 +279,7 @@ export default function XunleiAuthFields({
             value={values.refreshToken}
             disabled={disabled}
             placeholder="可选：粘贴 refresh_token"
-            onChange={(value) => set({ refreshToken: value })}
+            onChange={(value) => set({ refreshToken: value, tokenExpiresAt: undefined })}
           />
         </Field>
       )}
@@ -277,7 +288,7 @@ export default function XunleiAuthFields({
 
       <Field
         label="设备 ID（可选）"
-        hint="32 位稳定设备标识。留空时后端会生成并写入配置，避免刷新后设备漂移"
+        hint="使用稳定的设备标识，留空时自动生成并随凭据保存"
       >
         <Input
           value={values.deviceId}
@@ -382,15 +393,16 @@ export default function XunleiAuthFields({
         <div>
           <Button
             theme="light"
-            loading={verifying}
+            loading={verifying || checking}
             disabled={disabled || Boolean(validation.general)}
-            onClick={() => void onVerify(toXunleiConfigPayload(values))}
+            onClick={() => void handleVerify()}
           >
             验证迅雷凭据
           </Button>
           <Text style={{ marginLeft: 8, color: 'var(--semi-color-text-2)' }}>
-            验证会实际访问迅雷用户接口，可能触发一次 token 刷新
+            验证会检查所选目录，续期成功后自动回填凭据
           </Text>
+          {verifyError && <div style={ERROR_STYLE}>{verifyError}</div>}
         </div>
       )}
     </div>

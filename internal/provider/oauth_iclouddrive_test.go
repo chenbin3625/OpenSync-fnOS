@@ -30,7 +30,7 @@ func TestICloudDriveAuthSessionPush2FA(t *testing.T) {
 		}
 	}
 
-	session, err := NewICloudDriveAuthSession("test-icloud", "user@example.com", "secret", "")
+	session, err := NewICloudDriveAuthSession(ICloudDriveAuthOptions{AppleID: "user@example.com", Password: "secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestICloudDriveAuthSessionSMSChoice(t *testing.T) {
 		}
 	}
 
-	session, err := NewICloudDriveAuthSession("test-icloud-sms", "user@example.com", "secret", "")
+	session, err := NewICloudDriveAuthSession(ICloudDriveAuthOptions{AppleID: "user@example.com", Password: "secret"})
 	if err != nil {
 		t.Fatal(err)
 	}

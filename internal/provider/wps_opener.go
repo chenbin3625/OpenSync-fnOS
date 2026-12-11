@@ -27,6 +27,7 @@ type WPSOptions struct {
 	LoginBaseURL       string
 	PersonalBaseURL    string
 	BusinessBaseURL    string
+	Session            *WPSSession
 	OnCookieUpdate     func(newCookie string)
 }
 
@@ -60,7 +61,8 @@ func init() {
 		Description: "WPS Cloud Drive (browser Cookie)",
 		Overview:    &overview.BackendConfig{},
 		NewFs: func(ctx context.Context, name, root string, mapper configmap.Mapper) (fs.Fs, error) {
-			opener := globalStorageRouter.openersFor(name).wps
+			openers := globalStorageRouter.openersFor(name)
+			opener := openers.wps
 			if opener == nil {
 				opener = GetWPSOpener()
 			}
@@ -79,6 +81,7 @@ func init() {
 				ProxyURL:           get("proxy_url"),
 				InsecureSkipVerify: parseBoolFlag(get("insecure_skip_verify")),
 				RateLimitQPS:       qps,
+				Pacer:              openers.pacer,
 				LoginBaseURL:       get("login_base_url"),
 				PersonalBaseURL:    get("personal_base_url"),
 				BusinessBaseURL:    get("business_base_url"),

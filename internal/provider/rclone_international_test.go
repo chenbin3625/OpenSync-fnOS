@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -110,12 +111,15 @@ func TestBuildRcloneSectionValuesInternational(t *testing.T) {
 	})
 
 	t.Run("mega", func(t *testing.T) {
+		masterKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 		values, err := buildRcloneSectionValues(RemoteSpec{
 			Driver: DriverMega,
 			Config: map[string]string{
 				"user":        "user@example.com",
 				"pass":        "mega-password",
 				"2fa":         "123456",
+				"session_id":  "  session-id  ",
+				"master_key":  "  " + masterKey + "  ",
 				"hard_delete": "true",
 				"use_https":   "true",
 			},
@@ -124,7 +128,8 @@ func TestBuildRcloneSectionValuesInternational(t *testing.T) {
 			t.Fatal(err)
 		}
 		if values["type"] != "mega" || values["user"] != "user@example.com" ||
-			values["2fa"] != "123456" || values["hard_delete"] != "true" || values["use_https"] != "true" {
+			values["2fa"] != "123456" || values["session_id"] != "session-id" ||
+			values["master_key"] != masterKey || values["hard_delete"] != "true" || values["use_https"] != "true" {
 			t.Fatalf("unexpected mega values: %+v", values)
 		}
 		revealed, err := obscure.Reveal(values["pass"])
@@ -202,14 +207,21 @@ func TestBuildRcloneSectionValuesInternational(t *testing.T) {
 
 func TestValidateInternationalRcloneConfig(t *testing.T) {
 	token := `{"access_token":"token"}`
+	masterKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 	valid := []struct {
 		driver DriverType
 		cfg    map[string]string
 	}{
 		{DriverDropbox, map[string]string{"token": token}},
 		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "session_id": "sid", "master_key": masterKey}},
 		{DriverPCloud, map[string]string{"token": token, "hostname": "eu"}},
 		{DriverPCloud, map[string]string{"username": "user@example.com", "password": "pass", "hostname": "us"}},
+		{DriverPCloud, map[string]string{"token": token, "auth_mode": "token", "hostname": "us"}},
+		{DriverPCloud, map[string]string{
+			"token": token, "auth_mode": "token", "username": "user@example.com", "password": "pass",
+		}},
+		{DriverPCloud, map[string]string{"username": "user@example.com", "password": "pass", "auth_mode": "password"}},
 		{DriverICloudDrive, map[string]string{
 			"apple_id": "user@example.com", "password": "pass", "trust_token": "trust", "service": "drive",
 		}},
@@ -227,8 +239,15 @@ func TestValidateInternationalRcloneConfig(t *testing.T) {
 		{DriverDropbox, map[string]string{}},
 		{DriverDropbox, map[string]string{"token": `{"refresh_token":""}`}},
 		{DriverMega, map[string]string{"user": "user@example.com"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "session_id": "sid"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "master_key": masterKey}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "session_id": "sid", "master_key": "not-base64!"}},
+		{DriverMega, map[string]string{"user": "user@example.com", "pass": "pass", "session_id": "sid", "master_key": base64.StdEncoding.EncodeToString(nil)}},
 		{DriverPCloud, map[string]string{"token": token, "hostname": "invalid.example.com"}},
 		{DriverPCloud, map[string]string{"token": token, "username": "cleanup-only"}},
+		{DriverPCloud, map[string]string{"auth_mode": "token"}},
+		{DriverPCloud, map[string]string{"auth_mode": "password", "username": "user@example.com"}},
+		{DriverPCloud, map[string]string{"token": token, "auth_mode": "unknown"}},
 		{DriverICloudDrive, map[string]string{"apple_id": "user@example.com", "password": "pass"}},
 		{DriverICloudDrive, map[string]string{
 			"apple_id": "user@example.com", "password": "pass", "trust_token": "trust", "service": "photos",
@@ -375,6 +394,24 @@ func TestFetchPCloudAuthTokenAt(t *testing.T) {
 	redacted := redactPCloudLoginError("failed for user@example.com with pass", "user@example.com", "pass")
 	if containsAny(redacted, "user@example.com", "pass") {
 		t.Fatalf("pcloud credentials were not redacted: %q", redacted)
+	}
+}
+
+func TestFetchPCloudAuthTokenAtRateLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": 4000, "error": "Too many login attempts"})
+	}))
+	defer server.Close()
+
+	_, err := fetchPCloudAuthTokenAt(context.Background(), server.URL, "user@example.com", "pass", "", false)
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected rate limit error, got %v", err)
+	}
+	var rateLimit *RateLimitError
+	if !errors.As(err, &rateLimit) || rateLimit.RetryAfter != 7*time.Second {
+		t.Fatalf("expected Retry-After=7s, got %+v", rateLimit)
 	}
 }
 

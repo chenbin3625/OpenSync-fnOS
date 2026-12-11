@@ -1,14 +1,148 @@
 package api
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
+
+func TestGDrivePKCEExchangeAndRemoteConfig(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path string, payload map[string]any, wantStatus int) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, bytes.NewReader(body)))
+		if rec.Code != wantStatus {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, rec.Code, wantStatus, rec.Body)
+		}
+		return rec
+	}
+
+	const oauthPath = "/api/v1/remotes/oauth/gdrive"
+	start := request(http.MethodPost, oauthPath+"/auth-url", map[string]any{
+		"client_id": "desktop-id", "client_secret": "desktop-secret",
+	}, http.StatusOK)
+	var auth struct {
+		Data struct {
+			AuthURL     string `json:"auth_url"`
+			RedirectURI string `json:"redirect_uri"`
+			SessionID   string `json:"session_id"`
+			State       string `json:"state"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(start.Body.Bytes(), &auth); err != nil {
+		t.Fatal(err)
+	}
+	authURL, err := url.Parse(auth.Data.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := authURL.Query()
+	if q.Get("code_challenge_method") != "S256" || q.Get("state") == "" || q.Get("state") != auth.Data.State ||
+		q.Get("access_type") != "offline" || q.Get("redirect_uri") != provider.GDriveLoopbackRedirectURI {
+		t.Fatalf("unexpected authorization URL: %s", authURL)
+	}
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		hash := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+		if r.Method != http.MethodPost || r.Form.Get("grant_type") != "authorization_code" ||
+			r.Form.Get("client_id") != "desktop-id" || r.Form.Get("client_secret") != "desktop-secret" ||
+			r.Form.Get("redirect_uri") != auth.Data.RedirectURI || base64.RawURLEncoding.EncodeToString(hash[:]) != q.Get("code_challenge") {
+			t.Error("unexpected OAuth exchange request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Form.Get("code") == "no-token" {
+			_, _ = w.Write([]byte(`{"refresh_token":"fixture-only"}`))
+			return
+		}
+		if r.Form.Get("code") != "desktop-code" {
+			t.Errorf("unexpected authorization code: %q", r.Form.Get("code"))
+		}
+		_, _ = w.Write([]byte(`{"access_token":"desktop-access","refresh_token":"desktop-refresh","expires_in":3600}`))
+	}))
+	defer tokenSrv.Close()
+	defer provider.SetOAuthTokenEndpointOverrides("", tokenSrv.URL)()
+
+	exchange := map[string]any{
+		"session_id": " " + auth.Data.SessionID + " ", "proxy_url": "direct",
+		"callback_input": auth.Data.RedirectURI + "?code=desktop-code&state=wrong-state",
+	}
+	request(http.MethodPost, oauthPath+"/exchange", exchange, http.StatusBadRequest)
+	exchange["callback_input"] = auth.Data.RedirectURI + "?code=no-token&state=" + auth.Data.State
+	request(http.MethodPost, oauthPath+"/exchange", exchange, http.StatusBadGateway)
+	exchange["callback_input"] = auth.Data.RedirectURI + "?code=desktop-code&state=" + auth.Data.State
+	rec := request(http.MethodPost, oauthPath+"/exchange", exchange, http.StatusOK)
+	var tokens struct {
+		Data struct {
+			TokenJSON string `json:"token_json"`
+			Expiry    string `json:"expiry"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tokens); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(tokens.Data.TokenJSON, "desktop-access") || tokens.Data.Expiry == "" {
+		t.Fatalf("unexpected exchange result: %+v", tokens.Data)
+	}
+	request(http.MethodPost, oauthPath+"/exchange", exchange, http.StatusBadRequest)
+
+	const remotesPath = "/api/v1/remotes"
+	cfg := map[string]string{
+		"auth_mode": "byoc_desktop", "client_id": "desktop-id", "client_secret": "desktop-secret",
+		"team_drive": "shared-id", "callback_url": "http://127.0.0.1/?code=desktop-code", "auth_code": "desktop-code",
+	}
+	payload := map[string]any{"name": "Drive fixture", "driver": "gdrive", "config": cfg}
+	request(http.MethodPost, remotesPath, payload, http.StatusBadRequest)
+	cfg["token"] = tokens.Data.TokenJSON
+	rec = request(http.MethodPost, remotesPath, payload, http.StatusCreated)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := created.Data.Config; cfg["token"] != "********" || cfg["client_secret"] != "********" ||
+		cfg["auth_mode"] != "byoc_desktop" || cfg["team_drive"] != "shared-id" {
+		t.Fatalf("unexpected editable config: %v", cfg)
+	}
+	remotePath := remotesPath + "/" + created.Data.ID
+	request(http.MethodPut, remotePath, map[string]any{
+		"config": map[string]string{"auth_mode": "rclone_token", "token": "********"},
+	}, http.StatusBadRequest)
+	remote, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || remote.Config["token"] != tokens.Data.TokenJSON || remote.Config["auth_code"] != "" || remote.Config["callback_url"] != "" {
+		t.Fatalf("stored OAuth config did not preserve the exchanged token: %+v, %v", remote.Config, err)
+	}
+	const imported = `{"access_token":"rclone-access","refresh_token":"rclone-refresh"}`
+	request(http.MethodPut, remotePath, map[string]any{
+		"config": map[string]string{"auth_mode": "rclone_token", "token": imported, "team_drive": ""},
+	}, http.StatusOK)
+	remote, err = st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || remote.Config["token"] != imported || remote.Config["client_id"] != "" ||
+		remote.Config["client_secret"] != "" || remote.Config["team_drive"] != "" {
+		t.Fatalf("switch to default rclone did not save the new config: %+v, %v", remote.Config, err)
+	}
+	request(http.MethodPut, remotePath, map[string]any{"config": cfg}, http.StatusOK)
+	remote, err = st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || remote.Config["token"] != tokens.Data.TokenJSON || remote.Config["team_drive"] != "shared-id" {
+		t.Fatalf("switch back to BYOC did not save the new config: %+v, %v", remote.Config, err)
+	}
+}
 
 func TestDropboxOAuthEndpointsExchangeToken(t *testing.T) {
 	srv, _ := setupTestServer(t, true)
@@ -141,6 +275,64 @@ func TestHuaweiDriveOAuthEndpointsRequireSecret(t *testing.T) {
 		!strings.Contains(startResp.Data.AuthURL, "access_type=offline") ||
 		!strings.Contains(startResp.Data.AuthURL, "scope=") {
 		t.Fatalf("unexpected huawei auth-url response: %s", startResp.Data.AuthURL)
+	}
+}
+
+func TestHuaweiDriveOAuthAppUpdateRequiresNewToken(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	const base = "/api/v1/remotes"
+	const originalToken = `{"access_token":"old-access","refresh_token":"old-refresh"}`
+	rec := request(http.MethodPost, base, `{"driver":"huaweidrive","name":"华为","config":{"client_id":"app-a","client_secret":"secret-a","token":"{\"access_token\":\"old-access\",\"refresh_token\":\"old-refresh\"}"}}`)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated || created.Data.ID == "" {
+		t.Fatalf("create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	remotePath := base + "/" + created.Data.ID
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{"client ID without secret", `{"client_id":"app-b","client_secret":"********","token":"{\"refresh_token\":\"new-refresh\"}"}`},
+		{"new app with masked token", `{"client_id":"app-b","client_secret":"secret-b","token":"********"}`},
+		{"new secret with omitted token", `{"client_secret":"secret-b"}`},
+		{"repackaged old refresh token", `{"client_secret":"secret-b","token":" {\"refresh_token\":\"old-refresh\",\"expires_in\":3600}"}`},
+		{"old access token with new refresh token", `{"client_secret":"secret-b","token":"{\"access_token\":\"old-access\",\"refresh_token\":\"new-refresh\"}"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := request(http.MethodPut, remotePath, `{"config":`+tc.config+`}`)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "REMOTE_UPDATE_FAILED") {
+				t.Fatalf("invalid app update: %d %s", rec.Code, rec.Body.String())
+			}
+			current, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+			if err != nil || current.Revision != created.Data.Revision || current.Config["client_id"] != "app-a" ||
+				current.Config["client_secret"] != "secret-a" || current.Config["token"] != originalToken {
+				t.Fatalf("rejected edit modified the saved OAuth credentials: %v", err)
+			}
+		})
+	}
+	if rec := request(http.MethodPut, remotePath, `{"config":{"client_id":"app-a","client_secret":"********","token":"********","root_folder_id":"backup"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("settings-only edit: %d %s", rec.Code, rec.Body.String())
+	}
+	const newToken = `{"access_token":"new-access","refresh_token":"new-refresh"}`
+	payload, err := json.Marshal(map[string]map[string]string{"config": {"client_id": "app-b", "client_secret": "secret-b", "token": newToken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = request(http.MethodPut, remotePath, string(payload))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "new-refresh") || strings.Contains(rec.Body.String(), "secret-b") {
+		t.Fatalf("valid app update: %d %s", rec.Code, rec.Body.String())
+	}
+	current, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || current.Config["client_id"] != "app-b" || current.Config["client_secret"] != "secret-b" ||
+		current.Config["token"] != newToken || current.Config["root_folder_id"] != "backup" {
+		t.Fatalf("valid edit did not save the new OAuth credentials: %v", err)
 	}
 }
 

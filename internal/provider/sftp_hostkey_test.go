@@ -206,3 +206,97 @@ func TestSFTPNormalizeHostKeys(t *testing.T) {
 		t.Fatalf("expected empty string, got %q", gotEmpty)
 	}
 }
+
+func TestSFTPStrictHostKeysRejectInvalidFingerprint(t *testing.T) {
+	pub := generateTestEd25519PubKey(t)
+	valid := pub.Type() + " " + base64.StdEncoding.EncodeToString(pub.Marshal())
+
+	if got, err := NormalizeSFTPHostKeysStrict(valid); err != nil || got != valid {
+		t.Fatalf("valid strict host key = %q, %v", got, err)
+	}
+	multiHost := "nas.local,192.168.1.10,fd00::1 " + valid + " backup"
+	if got, err := NormalizeSFTPHostKeysStrict(multiHost); err != nil || got != valid {
+		t.Fatalf("valid strict multi-host known_hosts line = %q, %v", got, err)
+	}
+	multiKey := valid + "," + valid
+	if got, err := NormalizeSFTPHostKeysStrict(multiKey); err != nil || got != valid {
+		t.Fatalf("valid strict comma-separated host_keys = %q, %v", got, err)
+	}
+	for _, raw := range []string{
+		"SHA256:invalid-fingerprint",
+		"# comment only",
+		"@revoked 192.0.2.1 " + valid,
+	} {
+		if got, err := NormalizeSFTPHostKeysStrict(raw); err == nil {
+			t.Fatalf("expected strict host key rejection for %q, got %q", raw, got)
+		}
+	}
+}
+
+func TestSFTPAuthModeValidationAndNormalization(t *testing.T) {
+	key := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(generateTestEd25519PubKey(t).Marshal())
+	base := func(extra map[string]string) map[string]string {
+		config := map[string]string{
+			"host":      " nas.local ",
+			"port":      "",
+			"user":      " alice ",
+			"host_keys": key,
+		}
+		for k, v := range extra {
+			config[k] = v
+		}
+		return config
+	}
+
+	for _, tc := range []struct {
+		name    string
+		config  map[string]string
+		wantErr bool
+	}{
+		{name: "password ok", config: base(map[string]string{"auth_mode": "PASSWORD", "pass": "pw"})},
+		{name: "password missing", config: base(map[string]string{"auth_mode": "password"}), wantErr: true},
+		{name: "key ok", config: base(map[string]string{"auth_mode": "key", "key_pem": "pem"})},
+		{name: "key missing", config: base(map[string]string{"auth_mode": "key", "pass": "pw"}), wantErr: true},
+		{name: "both ok", config: base(map[string]string{"auth_mode": "both", "pass": "pw", "key_pem": "pem"})},
+		{name: "both missing key", config: base(map[string]string{"auth_mode": "both", "pass": "pw"}), wantErr: true},
+		{name: "invalid mode", config: base(map[string]string{"auth_mode": "agent"}), wantErr: true},
+		{name: "legacy no mode", config: base(map[string]string{"pass": "pw"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateSFTPConfig(tc.config)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected validation error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+			if tc.wantErr {
+				return
+			}
+			if err := NormalizeSFTPConfig(tc.config); err != nil {
+				t.Fatalf("normalize: %v", err)
+			}
+			if tc.config["host"] != "nas.local" || tc.config["port"] != "22" || tc.config["user"] != "alice" {
+				t.Fatalf("unexpected normalized config: %+v", tc.config)
+			}
+			if mode := tc.config["auth_mode"]; mode != "" && mode != strings.ToLower(mode) {
+				t.Fatalf("auth_mode not canonicalized: %q", mode)
+			}
+		})
+	}
+
+	passwordOnly := base(map[string]string{"auth_mode": "password", "pass": "pw", "key_pem": "pem", "key_file_pass": "keypw"})
+	if err := NormalizeSFTPConfig(passwordOnly); err != nil {
+		t.Fatalf("normalize password-only: %v", err)
+	}
+	if passwordOnly["key_pem"] != "" || passwordOnly["key_file_pass"] != "" {
+		t.Fatalf("password-only mode kept stale key material: %+v", passwordOnly)
+	}
+	keyOnly := base(map[string]string{"auth_mode": "key", "pass": "pw", "key_pem": "pem"})
+	if err := NormalizeSFTPConfig(keyOnly); err != nil {
+		t.Fatalf("normalize key-only: %v", err)
+	}
+	if keyOnly["pass"] != "" {
+		t.Fatalf("key-only mode kept stale password: %+v", keyOnly)
+	}
+}

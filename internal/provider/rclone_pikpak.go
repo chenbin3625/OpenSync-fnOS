@@ -365,18 +365,23 @@ func pikPakOptionsFromConfig(get func(string) string) PikPakOptions {
 		platform = "web"
 	}
 	return PikPakOptions{
-		Username:       firstNonEmptyPikPak(get("username"), get("user")),
-		Password:       firstNonEmptyPikPakRaw(get("password"), get("pass")),
-		AccessToken:    strings.TrimSpace(get("access_token")),
-		RefreshToken:   strings.TrimSpace(get("refresh_token")),
-		TokenExpiresAt: parseRFC3339Loose(get("token_expires_at")),
-		DeviceID:       strings.TrimSpace(get("device_id")),
-		CaptchaToken:   strings.TrimSpace(get("captcha_token")),
-		Platform:       platform,
-		RootFolderID:   strings.TrimSpace(get("root_folder_id")),
-		UserAgent:      strings.TrimSpace(get("user_agent")),
-		APIBaseURL:     strings.TrimSpace(get("api_base_url")),
-		AuthBaseURL:    strings.TrimSpace(get("auth_base_url")),
+		Username:              firstNonEmptyPikPak(get("username"), get("user")),
+		Password:              firstNonEmptyPikPakRaw(get("password"), get("pass")),
+		AccessToken:           strings.TrimSpace(get("access_token")),
+		RefreshToken:          strings.TrimSpace(get("refresh_token")),
+		TokenExpiresAt:        parseRFC3339Loose(get("token_expires_at")),
+		DeviceID:              strings.TrimSpace(get("device_id")),
+		CaptchaToken:          strings.TrimSpace(get("captcha_token")),
+		Platform:              platform,
+		RootFolderID:          strings.TrimSpace(get("root_folder_id")),
+		UserAgent:             strings.TrimSpace(get("user_agent")),
+		APIBaseURL:            strings.TrimSpace(get("api_base_url")),
+		AuthBaseURL:           strings.TrimSpace(get("auth_base_url")),
+		RateLimitQPS:          parsePositiveFloat(get("rate_limit_qps")),
+		UploadConcurrency:     parsePositiveInt(get("upload_concurrency")),
+		PartSize:              parsePositiveInt64(get("part_size")),
+		SinglePutCutoff:       parsePositiveInt64(get("single_put_cutoff")),
+		SkipCredentialRefresh: parseBoolFlag(get("skip_credential_refresh")),
 	}
 }
 
@@ -439,7 +444,21 @@ func ValidatePikPakConfig(config map[string]string) error {
 	if deviceID := get("device_id"); deviceID != "" && len(deviceID) != 32 {
 		return errors.New("PikPak device_id 必须是 32 个字符")
 	}
-	if root := get("root_folder_id"); root != "" && !ValidRelativePath(root) {
+	if err := ValidatePikPakRootFolderID(get("root_folder_id")); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidatePikPakRootFolderID validates the single folder ID used as a PikPak
+// connection root. PikPak IDs are opaque values and cannot contain path
+// separators or the special path segments rejected by ValidRelativePath.
+func ValidatePikPakRootFolderID(raw string) error {
+	root := strings.TrimSpace(raw)
+	if root == "" {
+		return nil
+	}
+	if !ValidRelativePath(root) || strings.Contains(root, "/") {
 		return errors.New("PikPak root_folder_id 包含无效字符")
 	}
 	return nil
@@ -523,6 +542,7 @@ func newPikPakFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		return value
 	}
 	opts := pikPakOptionsFromConfig(get)
+	opts.Pacer = openers.pacer
 	ci := fs.GetConfig(ctx)
 	if opts.ProxyURL == "" {
 		opts.ProxyURL = ci.HTTPProxy
@@ -572,6 +592,10 @@ func init() {
 			{Name: "root_folder_id", Help: "PikPak root folder ID. Leave empty for the drive root.", Advanced: true},
 			{Name: "user_agent", Help: "Override the PikPak HTTP User-Agent.", Advanced: true},
 			{Name: "rate_limit_qps", Help: "PikPak API requests per second.", Advanced: true},
+			{Name: "upload_concurrency", Help: "PikPak OSS multipart upload concurrency.", Advanced: true},
+			{Name: "part_size", Help: "PikPak OSS multipart part size in bytes.", Advanced: true},
+			{Name: "single_put_cutoff", Help: "PikPak single PUT cutoff in bytes.", Advanced: true},
+			{Name: "skip_credential_refresh", Help: "Do not refresh an expired access token.", Advanced: true},
 			{Name: "proxy_url", Help: "Per-remote proxy URL or direct.", Advanced: true},
 			{Name: "insecure_skip_verify", Help: "Skip TLS certificate verification.", Advanced: true},
 			{Name: "api_base_url", Help: "Override the PikPak Drive API base URL (testing).", Advanced: true},

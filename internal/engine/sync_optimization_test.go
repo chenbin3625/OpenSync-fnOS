@@ -314,6 +314,36 @@ func TestScanRemoteRetriesTransientRateLimit(t *testing.T) {
 	}
 }
 
+func TestLongRateLimitFeedbackIsCountedOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	const retryAfter = 20 * time.Minute
+	for _, reportAtSource := range []bool{false, true} {
+		p := provider.NewAdaptivePacer(3, 4)
+		backend := &spyBackend{pacer: p}
+		calls := 0
+		err := scanRemoteRetry(ctx, backend, func() error {
+			calls++
+			var err error = &provider.RateLimitError{RetryAfter: retryAfter}
+			if reportAtSource {
+				err = p.RecordRateLimit(err)
+			}
+			return fmt.Errorf("list: %w", err)
+		})
+		if !errors.Is(err, provider.ErrRateLimited) || provider.RateLimitRetryAfter(err) != retryAfter || calls != 1 {
+			t.Fatalf("reportAtSource=%t: retry calls=%d err=%v", reportAtSource, calls, err)
+		}
+		if p.CurrentQPS() != 1.5 || p.ConsecutiveRateLimits() != 1 {
+			t.Fatalf("reportAtSource=%t: got %g QPS and %d feedbacks", reportAtSource, p.CurrentQPS(), p.ConsecutiveRateLimits())
+		}
+		if blocked := p.Wait(ctx); !errors.Is(blocked, provider.ErrRateLimited) {
+			t.Fatalf("expected shared cooldown error, got %v", blocked)
+		} else if p.RecordRateLimit(blocked) != blocked {
+			t.Fatal("shared cooldown should not add another feedback event")
+		}
+	}
+}
+
 func TestUploadOnlyUnrelatedFailureAllowsRemoteDelete(t *testing.T) {
 	root := t.TempDir()
 	writeLocalFile(t, root, "a/bad.txt", "hello")

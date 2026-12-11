@@ -39,8 +39,12 @@ const (
 	configAppleID    = "apple_id"
 	configPassword   = "password"
 	configClientID   = "client_id"
+	defaultClientID  = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
 	configCookies    = "cookies"
 	configTrustToken = "trust_token"
+	configRegion     = "region"
+	regionGlobal     = "global"
+	regionChina      = "china"
 
 	minSleep      = 10 * time.Millisecond
 	maxSleep      = 2 * time.Second
@@ -49,12 +53,14 @@ const (
 
 // Options defines the configuration for this backend
 type Options struct {
-	AppleID    string               `config:"apple_id"`
-	Password   string               `config:"password"`
-	TrustToken string               `config:"trust_token"`
-	Cookies    string               `config:"cookies"`
-	ClientID   string               `config:"client_id"`
-	Enc        encoder.MultiEncoder `config:"encoding"`
+	AppleID                 string               `config:"apple_id"`
+	Password                string               `config:"password"`
+	TrustToken              string               `config:"trust_token"`
+	Region                  string               `config:"region"`
+	Cookies                 string               `config:"cookies"`
+	ClientID                string               `config:"client_id"`
+	DisableWebservicesCache bool                 `config:"disable_webservices_cache"`
+	Enc                     encoder.MultiEncoder `config:"encoding"`
 }
 
 // Fs represents a remote icloud drive
@@ -640,7 +646,6 @@ var retryErrorCodes = []int{
 	400, // icloud is a mess, sometimes returns 400 on a perfectly fine request. So just retry
 	408, // Request Timeout
 	409, // Conflict, retry could fix it.
-	429, // Rate exceeded.
 	500, // Get occasional 500 Internal Server Error
 	502, // Server overload
 	503, // Service Unavailable
@@ -702,6 +707,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	rootID := f.rootID
 	f.service, err = icloud.DriveService()
 	if err != nil {
+		icloud.CloseIdleConnections()
 		return nil, err
 	}
 
@@ -713,6 +719,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	err = f.dirCache.FindRoot(ctx, false)
 	if err != nil {
+		if !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsFile) {
+			icloud.CloseIdleConnections()
+			return nil, err
+		}
 		// Assume it is a file
 		newRoot, remote := dircache.SplitPath(root)
 		tempF := *f
@@ -864,7 +874,10 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		//}
 
 		// Can not get the download url on a item to work, so do it the hard way.
-		url, _, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
+		url, resp, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
+		if err != nil {
+			return shouldRetry(ctx, resp, err)
+		}
 
 		resp, err = o.fs.service.DownloadFile(ctx, url, options)
 		return shouldRetry(ctx, resp, err)
@@ -1009,6 +1022,12 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 // Disconnect clears authentication state and removes disk caches
 func (f *Fs) Disconnect(ctx context.Context) error {
 	return disconnectClient(f.m, f.icloud)
+}
+
+// Shutdown closes idle HTTP connections owned by this filesystem.
+func (f *Fs) Shutdown(context.Context) error {
+	f.icloud.CloseIdleConnections()
+	return nil
 }
 
 // Check interfaces are satisfied

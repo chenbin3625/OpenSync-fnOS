@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -51,7 +50,7 @@ var (
 
 // Share refreshes across the sync tasks and file browser for the same connection revision.
 type huaweiDriveCredentials struct {
-	mu           sync.Mutex
+	gate         chan struct{}
 	revision     int64
 	pending      string
 	clientID     string
@@ -80,6 +79,25 @@ func ValidateHuaweiDriveConfig(config map[string]string) error {
 	return err
 }
 
+// ValidateHuaweiDriveConfigUpdate prevents carrying an old refresh token over to a different OAuth client.
+func ValidateHuaweiDriveConfigUpdate(previous, config map[string]string) error {
+	token, err := parseHuaweiDriveConfig(config)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(previous["client_id"]) == strings.TrimSpace(config["client_id"]) &&
+		strings.TrimSpace(previous["client_secret"]) == strings.TrimSpace(config["client_secret"]) {
+		return nil
+	}
+	var oldToken OAuthToken
+	_ = json.Unmarshal([]byte(previous["token"]), &oldToken)
+	if strings.TrimSpace(oldToken.RefreshToken) == strings.TrimSpace(token.RefreshToken) ||
+		(strings.TrimSpace(oldToken.AccessToken) != "" && strings.TrimSpace(oldToken.AccessToken) == strings.TrimSpace(token.AccessToken)) {
+		return fmt.Errorf("%w: 更新华为云空间 OAuth 应用凭据时，请同时填写该应用重新授权取得的 Token", ErrAuthExpired)
+	}
+	return nil
+}
+
 func (f *Factory) openHuaweiDrive(spec RemoteSpec, proxy string, insecure bool, rootPath string, pacer *AdaptivePacer, persist func(map[string]string) error) (*huaweiDriveBackend, error) {
 	token, err := parseHuaweiDriveConfig(spec.Config)
 	if err != nil {
@@ -102,7 +120,7 @@ func (f *Factory) openHuaweiDrive(spec RemoteSpec, proxy string, insecure bool, 
 	}
 	endpoints := f.huaweiEndpoints
 	if endpoints.api == "" {
-		endpoints = huaweiDriveEndpoints{huaweiDriveAPI, huaweiDriveUploadAPI, huaweiDriveTokenURL}
+		endpoints = huaweiDriveEndpoints{huaweiDriveAPI, huaweiDriveUploadAPI, resolveHuaweiDriveTokenEndpoint()}
 	}
 	rootID := strings.TrimSpace(spec.Config["root_folder_id"])
 	if rootID == "" {
@@ -123,10 +141,10 @@ func (f *Factory) openHuaweiDrive(spec RemoteSpec, proxy string, insecure bool, 
 
 func (f *Factory) huaweiDriveAuth(spec RemoteSpec, token OAuthToken, persist func(map[string]string) error) *huaweiDriveCredentials {
 	state := &huaweiDriveCredentials{
-		revision: spec.Revision, token: token, persist: persist,
+		gate: make(chan struct{}, 1), revision: spec.Revision, token: token, persist: persist,
 		clientID: strings.TrimSpace(spec.Config["client_id"]), clientSecret: strings.TrimSpace(spec.Config["client_secret"]),
 	}
-	if persist == nil {
+	if persist == nil || spec.SkipCredentialRefresh {
 		return state
 	}
 	f.huaweiMu.Lock()
@@ -148,8 +166,12 @@ func (f *Factory) huaweiDriveAuth(spec RemoteSpec, token OAuthToken, persist fun
 
 func (b *huaweiDriveBackend) accessToken(ctx context.Context, rejected string) (string, error) {
 	auth := b.auth
-	auth.mu.Lock()
-	defer auth.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case auth.gate <- struct{}{}:
+		defer func() { <-auth.gate }()
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -162,16 +184,20 @@ func (b *huaweiDriveBackend) accessToken(ctx context.Context, rejected string) (
 	}
 	if auth.token.AccessToken == "" || auth.token.AccessToken == rejected ||
 		(!auth.token.Expiry.IsZero() && time.Until(auth.token.Expiry) < 30*time.Second) {
+		if err := b.pacer.Wait(ctx); err != nil {
+			return "", err
+		}
 		refreshCtx, cancel := context.WithTimeout(ctx, huaweiRequestTimeout)
-		defer cancel()
 		form := url.Values{
 			"grant_type": {"refresh_token"}, "refresh_token": {auth.token.RefreshToken},
 			"client_id": {auth.clientID}, "client_secret": {auth.clientSecret},
 		}
-		updated, err := postOAuthTokenRefresh(refreshCtx, b.http, b.endpoints.token, form, auth.token.RefreshToken, string(DriverHuaweiDrive))
+		updated, err := postHuaweiDriveToken(refreshCtx, b.http, b.endpoints.token, form, auth.token.RefreshToken)
+		cancel()
 		if err != nil {
-			return "", err
+			return "", b.pacer.RecordRateLimit(err)
 		}
+		b.pacer.OnSuccess()
 		auth.token = *updated
 		if auth.persist != nil {
 			raw, err := json.Marshal(updated)
@@ -207,15 +233,11 @@ func (b *huaweiDriveBackend) Close() error {
 func (b *huaweiDriveBackend) request(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (*http.Response, error) {
 	var rejected string
 	for attempt := 0; ; attempt++ {
-		if err := b.pacer.Wait(ctx); err != nil {
-			return nil, err
-		}
 		token, err := b.accessToken(ctx, rejected)
 		if err != nil {
-			var limited *RateLimitError
-			if errors.As(err, &limited) {
-				b.pacer.OnRateLimit(limited.RetryAfter)
-			}
+			return nil, err
+		}
+		if err := b.pacer.Wait(ctx); err != nil {
 			return nil, err
 		}
 		req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
@@ -241,7 +263,11 @@ func (b *huaweiDriveBackend) request(ctx context.Context, method, endpoint strin
 		}
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
-			b.pacer.OnRateLimit(parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()))
+			resp.Body.Close()
+			return nil, b.pacer.RecordRateLimit(&RateLimitError{
+				RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+				Message:    "华为云空间 HTTP 429",
+			})
 		case resp.StatusCode < 300 || resp.StatusCode == http.StatusPermanentRedirect:
 			b.pacer.OnSuccess()
 		}
@@ -286,22 +312,25 @@ func huaweiResponseError(resp *http.Response) error {
 	if len(payload.Error.Errors) != 0 {
 		err.reason = payload.Error.Errors[0].Reason
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return &RateLimitError{RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()), Message: err.Error()}
-	}
 	return err
 }
 
 func (b *huaweiDriveBackend) jsonRequest(ctx context.Context, method, endpoint string, metadata, result any) error {
+	return b.jsonRequestWithHeaders(ctx, method, endpoint, nil, metadata, result)
+}
+
+func (b *huaweiDriveBackend) jsonRequestWithHeaders(ctx context.Context, method, endpoint string, headers http.Header, metadata, result any) error {
 	ctx, cancel := context.WithTimeout(ctx, huaweiRequestTimeout)
 	defer cancel()
 	var body []byte
-	headers := make(http.Header)
 	if metadata != nil {
 		var err error
 		body, err = json.Marshal(metadata)
 		if err != nil {
 			return err
+		}
+		if headers == nil {
+			headers = make(http.Header)
 		}
 		headers.Set("Content-Type", huaweiJSONType)
 	}

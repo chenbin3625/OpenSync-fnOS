@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rclone/rclone/backend/onedrive"
 )
 
 var (
@@ -24,7 +26,7 @@ var (
 )
 
 // SetOAuthTokenEndpointOverrides overrides the OneDrive and Google Drive OAuth token
-// refresh endpoints (intended for tests) and returns a restore callback.
+// token endpoints (intended for tests) and returns a restore callback.
 // Empty strings leave the production Microsoft/Google endpoints active.
 func SetOAuthTokenEndpointOverrides(oneDriveEndpoint, gdriveEndpoint string) func() {
 	oauthTokenEndpointMu.Lock()
@@ -180,6 +182,14 @@ func RefreshOneDriveToken(
 	}
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
+	useRcloneClient := clientID == ""
+	if useRcloneClient {
+		id, secret := onedrive.DefaultOAuthCredentials()
+		clientID = id
+		if clientSecret == "" {
+			clientSecret = secret
+		}
+	}
 
 	endpoint, err := resolveOneDriveTokenEndpoint(region, tenant)
 	if err != nil {
@@ -198,7 +208,9 @@ func RefreshOneDriveToken(
 		form.Set("client_secret", clientSecret)
 	}
 	form.Set("refresh_token", refreshToken)
-	form.Set("scope", OneDriveDefaultScope)
+	if !useRcloneClient {
+		form.Set("scope", OneDriveDefaultScope)
+	}
 
 	return postOAuthTokenRefresh(ctx, client, endpoint, form, refreshToken, "onedrive")
 }
@@ -211,6 +223,14 @@ func RefreshGDriveToken(
 	client *http.Client,
 	clientID, clientSecret, refreshToken string,
 ) (*OAuthToken, error) {
+	return refreshGDriveToken(ctx, client, resolveGDriveTokenEndpoint(), clientID, clientSecret, refreshToken)
+}
+
+func refreshGDriveToken(
+	ctx context.Context,
+	client *http.Client,
+	endpoint, clientID, clientSecret, refreshToken string,
+) (*OAuthToken, error) {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return nil, fmt.Errorf("%w: gdrive refresh_token must not be empty", ErrAuthExpired)
@@ -218,7 +238,6 @@ func RefreshGDriveToken(
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 
-	endpoint := resolveGDriveTokenEndpoint()
 	if client == nil {
 		client = http.DefaultClient
 	}

@@ -36,15 +36,16 @@ type Client struct {
 	rateLimitQPS      float64
 	pacer             *provider.AdaptivePacer
 
-	authMu       sync.RWMutex
-	auth         AuthorizationInfo
-	personalHost string
-	userDomainID string
-	lastRefresh  time.Time
-	lastForced   time.Time
-	forcedOK     bool
-	forcedErr    string
-	onAuthUpdate func(authorization string, expiresAt time.Time)
+	authMu            sync.RWMutex
+	auth              AuthorizationInfo
+	personalHost      string
+	userDomainID      string
+	lastRefresh       time.Time
+	lastForced        time.Time
+	forcedOK          bool
+	forcedErr         string
+	onAuthUpdate      func(authorization string, expiresAt time.Time)
+	onAuthUpdateError func(authorization string, expiresAt time.Time) error
 
 	refreshMu sync.Mutex
 	hostMu    sync.Mutex
@@ -62,6 +63,9 @@ func NewClient(opts provider.Cloud139Options) (*Client, error) {
 	authInfo, err := ParseAuthorization(opts.Authorization)
 	if err != nil {
 		return nil, err
+	}
+	if !opts.TokenExpiresAt.IsZero() && authInfo.ExpiresAt.IsZero() {
+		authInfo.ExpiresAt = opts.TokenExpiresAt.UTC()
 	}
 
 	httpClient := opts.HTTPClient
@@ -126,6 +130,7 @@ func NewClient(opts provider.Cloud139Options) (*Client, error) {
 		auth:              authInfo,
 		personalHost:      strings.TrimRight(strings.TrimSpace(opts.PersonalBaseURL), "/"),
 		onAuthUpdate:      opts.OnAuthorizationUpdate,
+		onAuthUpdateError: opts.OnAuthorizationUpdateError,
 		cache:             newDirCache(rootID, DefaultCacheTTL),
 	}, nil
 }

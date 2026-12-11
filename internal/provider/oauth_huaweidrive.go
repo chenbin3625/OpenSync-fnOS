@@ -81,10 +81,6 @@ func ExchangeHuaweiDriveAuthCode(
 	if redirectURI == "" {
 		redirectURI = HuaweiDriveLoopbackRedirectURI
 	}
-	if client == nil {
-		client = http.DefaultClient
-	}
-
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
@@ -95,26 +91,42 @@ func ExchangeHuaweiDriveAuthCode(
 		form.Set("code_verifier", strings.TrimSpace(verifier))
 	}
 
-	endpoint := resolveHuaweiDriveTokenEndpoint()
+	return postHuaweiDriveToken(ctx, client, resolveHuaweiDriveTokenEndpoint(), form, "")
+}
+
+func postHuaweiDriveToken(ctx context.Context, client *http.Client, endpoint string, form url.Values, refreshToken string) (*OAuthToken, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	operation := "token exchange"
+	if refreshToken != "" {
+		operation = "token refresh"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("build huaweidrive token exchange request: %w", err)
+		return nil, fmt.Errorf("build huaweidrive %s request: %w", operation, err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("exchange huaweidrive authorization code: %w", err)
+		return nil, fmt.Errorf("execute huaweidrive %s: %w", operation, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &RateLimitError{
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    "huaweidrive " + operation + " HTTP 429",
+		}
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, fmt.Errorf("read huaweidrive token response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, classifyOAuthTokenEndpointError(resp, body, "huaweidrive", "token exchange")
+		return nil, classifyOAuthTokenEndpointError(resp, body, "huaweidrive", operation)
 	}
 
 	var tok OAuthToken
@@ -125,7 +137,10 @@ func ExchangeHuaweiDriveAuthCode(
 		return nil, errors.New("huaweidrive token response missing access_token")
 	}
 	if strings.TrimSpace(tok.RefreshToken) == "" {
-		return nil, errors.New("huaweidrive token response missing refresh_token（请确认应用已开启 offline 授权）")
+		if refreshToken == "" {
+			return nil, errors.New("huaweidrive token response missing refresh_token（请确认应用已开启 offline 授权）")
+		}
+		tok.RefreshToken = refreshToken
 	}
 	normalizeOAuthToken(&tok, time.Now().UTC())
 	return &tok, nil

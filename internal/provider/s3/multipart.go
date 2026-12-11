@@ -158,16 +158,30 @@ func (c *Client) completeMultipartUpload(ctx context.Context, key, uploadID stri
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", c.parseErrorResponse("CompleteMultipartUpload", resp, body)
 	}
-	// S3 CompleteMultipartUpload may return HTTP 200 with an <Error> body.
-	if bytes.Contains(body, []byte("<Error>")) {
-		return "", c.parseErrorResponse("CompleteMultipartUpload", resp, body)
+	if len(bytes.TrimSpace(body)) == 0 {
+		return "", errors.New("s3: CompleteMultipartUpload returned an empty response")
 	}
 
-	var parsed completeMultipartUploadResult
-	_ = xml.Unmarshal(body, &parsed)
-	etag := strings.TrimSpace(parsed.ETag)
+	var envelope struct {
+		XMLName xml.Name
+		ETag    string `xml:"ETag"`
+	}
+	if err := xml.Unmarshal(body, &envelope); err != nil {
+		return "", fmt.Errorf("s3: decode CompleteMultipartUpload XML: %w", err)
+	}
+	if strings.EqualFold(envelope.XMLName.Local, "Error") {
+		return "", c.parseErrorResponse("CompleteMultipartUpload", resp, body)
+	}
+	if !strings.EqualFold(envelope.XMLName.Local, "CompleteMultipartUploadResult") {
+		return "", fmt.Errorf("s3: CompleteMultipartUpload returned unexpected XML root %q", envelope.XMLName.Local)
+	}
+
+	etag := strings.TrimSpace(envelope.ETag)
 	if etag == "" {
 		etag = strings.TrimSpace(resp.Header.Get("ETag"))
+	}
+	if etag == "" {
+		return "", errors.New("s3: CompleteMultipartUpload result did not confirm the object")
 	}
 	return etag, nil
 }
@@ -406,6 +420,9 @@ func (c *Client) uploadSeekableMultipart(
 		}
 
 		workers := min(c.uploadConcurrency, len(missing))
+		if c.pacer != nil {
+			workers = c.pacer.EffectiveConcurrency(workers)
+		}
 		for range workers {
 			wg.Add(1)
 			go func() {
@@ -555,7 +572,11 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 		cancel()
 	}
 
-	for range c.uploadConcurrency {
+	workers := c.uploadConcurrency
+	if c.pacer != nil {
+		workers = c.pacer.EffectiveConcurrency(workers)
+	}
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -633,6 +654,14 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 	close(jobs)
 	wg.Wait()
 
+	if ctx.Err() != nil {
+		c.abortMultipartUpload(ctx, key, uploadID)
+		return "", 0, ctx.Err()
+	}
+	if firstErr != nil && !errors.Is(firstErr, context.Canceled) {
+		c.abortMultipartUpload(ctx, key, uploadID)
+		return "", 0, firstErr
+	}
 	if readErr != nil {
 		c.abortMultipartUpload(ctx, key, uploadID)
 		return "", 0, readErr
@@ -640,10 +669,6 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 	if firstErr != nil {
 		c.abortMultipartUpload(ctx, key, uploadID)
 		return "", 0, firstErr
-	}
-	if ctx.Err() != nil {
-		c.abortMultipartUpload(ctx, key, uploadID)
-		return "", 0, ctx.Err()
 	}
 	if declaredSize >= 0 && totalRead != declaredSize {
 		c.abortMultipartUpload(ctx, key, uploadID)

@@ -86,26 +86,28 @@ func init() {
 			{Name: "proxy_url", Help: "Per-remote proxy URL or direct.", Advanced: true},
 			{Name: "insecure_skip_verify", Help: "Skip TLS verification.", Advanced: true},
 			{Name: "upload_concurrency", Help: "Multipart upload concurrency.", Advanced: true},
+			{Name: "skip_credential_refresh", Help: "Do not refresh an expired access token.", Advanced: true},
 		},
 	})
 }
 
 func guangYaPanOptions(get func(string) string) GuangYaPanOptions {
 	return GuangYaPanOptions{
-		AccessToken:       strings.TrimSpace(get("access_token")),
-		RefreshToken:      strings.TrimSpace(get("refresh_token")),
-		TokenExpiresAt:    parseRFC3339Time(get("token_expires_at")),
-		ClientID:          strings.TrimSpace(get("client_id")),
-		ClientSecret:      get("client_secret"),
-		DeviceID:          strings.TrimSpace(get("device_id")),
-		DeviceSign:        strings.TrimSpace(get("device_sign")),
-		RootFolderID:      strings.TrimSpace(get("root_folder_id")),
-		RootPath:          strings.TrimSpace(get("root_path")),
-		APIBaseURL:        strings.TrimSpace(get("api_base_url")),
-		AccountBaseURL:    strings.TrimSpace(get("account_base_url")),
-		UserAgent:         strings.TrimSpace(get("user_agent")),
-		RateLimitQPS:      parsePositiveFloat(get("rate_limit_qps")),
-		UploadConcurrency: parsePositiveInt(get("upload_concurrency")),
+		AccessToken:           strings.TrimSpace(get("access_token")),
+		RefreshToken:          strings.TrimSpace(get("refresh_token")),
+		TokenExpiresAt:        parseRFC3339Time(get("token_expires_at")),
+		ClientID:              strings.TrimSpace(get("client_id")),
+		ClientSecret:          get("client_secret"),
+		DeviceID:              strings.TrimSpace(get("device_id")),
+		DeviceSign:            strings.TrimSpace(get("device_sign")),
+		RootFolderID:          strings.TrimSpace(get("root_folder_id")),
+		RootPath:              strings.TrimSpace(get("root_path")),
+		APIBaseURL:            strings.TrimSpace(get("api_base_url")),
+		AccountBaseURL:        strings.TrimSpace(get("account_base_url")),
+		UserAgent:             strings.TrimSpace(get("user_agent")),
+		RateLimitQPS:          parsePositiveFloat(get("rate_limit_qps")),
+		UploadConcurrency:     parsePositiveInt(get("upload_concurrency")),
+		SkipCredentialRefresh: parseBoolFlag(get("skip_credential_refresh")),
 	}
 }
 
@@ -123,7 +125,9 @@ func newGuangYaPanFs(ctx context.Context, name, root string, m configmap.Mapper)
 		return strings.TrimSpace(value)
 	}
 	opts := guangYaPanOptions(get)
+	opts.Pacer = openers.pacer
 	ci := fs.GetConfig(ctx)
+	opts.Pacer = openers.pacer
 	if ci != nil {
 		if opts.ProxyURL == "" {
 			opts.ProxyURL = ci.HTTPProxy

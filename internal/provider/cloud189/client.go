@@ -54,7 +54,7 @@ type Client struct {
 	noRedirectClient *http.Client
 	pacer            *provider.AdaptivePacer
 
-	onCredentialUpdate func(changes map[string]string)
+	onCredentialUpdate func(changes map[string]string) error
 
 	authMu              sync.RWMutex
 	refreshMu           sync.Mutex
@@ -92,12 +92,19 @@ func NewClient(opts provider.Cloud189Options) (*Client, error) {
 		return nil, fmt.Errorf("%w: unsupported login_type %q", ErrInvalidConfig, opts.LoginType)
 	}
 
-	hasSession := strings.TrimSpace(opts.SessionKey) != "" && strings.TrimSpace(opts.SessionSecret) != ""
-	hasToken := strings.TrimSpace(opts.AccessToken) != "" || strings.TrimSpace(opts.RefreshToken) != ""
-	hasPassword := strings.TrimSpace(opts.Username) != "" && opts.Password != ""
-	if !hasSession && !hasToken && !hasPassword {
-		return nil, fmt.Errorf("%w: must provide session_key/session_secret, access_token/refresh_token, or username/password", ErrInvalidConfig)
+	if err := ValidateConfig(map[string]string{
+		"type":           opts.Type,
+		"login_type":     opts.LoginType,
+		"username":       opts.Username,
+		"password":       opts.Password,
+		"access_token":   opts.AccessToken,
+		"refresh_token":  opts.RefreshToken,
+		"session_key":    opts.SessionKey,
+		"session_secret": opts.SessionSecret,
+	}); err != nil {
+		return nil, err
 	}
+	hasSession := strings.TrimSpace(opts.SessionKey) != "" && strings.TrimSpace(opts.SessionSecret) != ""
 
 	rootID := strings.TrimSpace(opts.RootFolderID)
 	if spaceType == TypeFamily {
@@ -224,6 +231,15 @@ func NewClient(opts provider.Cloud189Options) (*Client, error) {
 		} else {
 			c.sessionKey = strings.TrimSpace(opts.SessionKey)
 			c.sessionSecret = strings.TrimSpace(opts.SessionSecret)
+		}
+	}
+
+	if c.userFinger == "" {
+		c.userFinger = newUserFinger()
+		if c.onCredentialUpdate != nil {
+			if err := c.onCredentialUpdate(map[string]string{"user_finger": c.userFinger}); err != nil {
+				return nil, fmt.Errorf("cloud189: persist user_finger: %w", err)
+			}
 		}
 	}
 
@@ -525,6 +541,9 @@ func isRateLimitError(respErr *RespErr) bool {
 		return false
 	}
 	if respErr.HTTPStatus == http.StatusTooManyRequests {
+		return true
+	}
+	if strings.TrimSpace(respErr.ResCodeString()) == "429" || strings.TrimSpace(respErr.Code) == "429" {
 		return true
 	}
 	text := respErr.combinedText()

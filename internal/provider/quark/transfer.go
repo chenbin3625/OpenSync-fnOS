@@ -1150,6 +1150,9 @@ func (c *Client) uploadOSSPart(ctx context.Context, sess uploadSessionParams, pa
 		req.Header.Set("Referer", c.profile.Referer)
 		req.Header.Set("Origin", c.profile.Origin)
 
+		if err := c.waitRateLimit(ctx); err != nil {
+			return "", err
+		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1198,6 +1201,9 @@ func (c *Client) uploadOSSPart(ctx context.Context, sess uploadSessionParams, pa
 			return "", pe
 		}
 
+		if c.pacer != nil {
+			c.pacer.OnSuccess()
+		}
 		etag := strings.TrimSpace(resp.Header.Get("ETag"))
 		if etag == "" {
 			etag = fmt.Sprintf(`"%x"`, md5.Sum(chunk))
@@ -1246,68 +1252,95 @@ func (c *Client) upCommit(ctx context.Context, sess uploadSessionParams, parts [
 		callbackB64 = base64.StdEncoding.EncodeToString(cbBytes)
 	}
 
-	gmtDate := time.Now().UTC().Format(http.TimeFormat)
-	authMeta := buildCommitAuthMeta(contentMD5, gmtDate, callbackB64, sess.Bucket, sess.ObjKey, sess.UploadID)
-	authKey, urlOverride, err := c.upAuth(ctx, sess.TaskID, sess.AuthInfo, authMeta)
-	if err != nil {
-		return err
-	}
-
-	targetBaseURL := sess.UploadURL
-	if urlOverride != "" {
-		targetBaseURL = urlOverride
-	}
-	commitURL, err := buildOSSURL(targetBaseURL, sess.Bucket, sess.ObjKey, url.Values{
-		"uploadId": {sess.UploadID},
-	})
-	if err != nil {
-		return fmt.Errorf("build OSS commit URL: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, commitURL, bytes.NewReader(fullXML))
-	if err != nil {
-		return err
-	}
-	req.ContentLength = int64(len(fullXML))
-	req.Header.Set("Authorization", authKey)
-	req.Header.Set("Content-MD5", contentMD5)
-	req.Header.Set("Content-Type", "application/xml")
-	req.Header.Set("X-Oss-Date", gmtDate)
-	req.Header.Set("X-Oss-User-Agent", ossUserAgent)
-	if callbackB64 != "" {
-		req.Header.Set("X-Oss-Callback", callbackB64)
-	}
-	req.Header.Set("Referer", c.profile.Referer)
-	req.Header.Set("Origin", c.profile.Origin)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("OSS CompleteMultipartUpload request failed: %w", err)
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
-
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return &provider.RateLimitError{
-			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-			Message:    "OSS CompleteMultipartUpload rate limited",
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		gmtDate := time.Now().UTC().Format(http.TimeFormat)
+		authMeta := buildCommitAuthMeta(contentMD5, gmtDate, callbackB64, sess.Bucket, sess.ObjKey, sess.UploadID)
+		authKey, urlOverride, err := c.upAuth(ctx, sess.TaskID, sess.AuthInfo, authMeta)
+		if err != nil {
+			return err
 		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &ossCommitError{
-			StatusCode: resp.StatusCode,
-			Code:       parseOSSErrorCode(body),
-			Body:       strings.TrimSpace(string(body)),
+
+		targetBaseURL := sess.UploadURL
+		if urlOverride != "" {
+			targetBaseURL = urlOverride
 		}
-	}
-	if bytes.Contains(body, []byte("<Error>")) {
-		return &ossCommitError{
-			StatusCode: resp.StatusCode,
-			Code:       parseOSSErrorCode(body),
-			Body:       strings.TrimSpace(string(body)),
+		commitURL, err := buildOSSURL(targetBaseURL, sess.Bucket, sess.ObjKey, url.Values{
+			"uploadId": {sess.UploadID},
+		})
+		if err != nil {
+			return fmt.Errorf("build OSS commit URL: %w", err)
 		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, commitURL, bytes.NewReader(fullXML))
+		if err != nil {
+			return err
+		}
+		req.ContentLength = int64(len(fullXML))
+		req.Header.Set("Authorization", authKey)
+		req.Header.Set("Content-MD5", contentMD5)
+		req.Header.Set("Content-Type", "application/xml")
+		req.Header.Set("X-Oss-Date", gmtDate)
+		req.Header.Set("X-Oss-User-Agent", ossUserAgent)
+		if callbackB64 != "" {
+			req.Header.Set("X-Oss-Callback", callbackB64)
+		}
+		req.Header.Set("Referer", c.profile.Referer)
+		req.Header.Set("Origin", c.profile.Origin)
+
+		if err := c.waitRateLimit(ctx); err != nil {
+			return err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("OSS CompleteMultipartUpload request failed: %w", err)
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
+			if c.backoff.Max > 0 && delay > c.backoff.Max {
+				delay = c.backoff.Max
+			}
+			if c.pacer != nil {
+				if pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay)); pacerDelay > delay {
+					delay = pacerDelay
+				}
+			}
+			lastErr = &provider.RateLimitError{
+				RetryAfter: max(retryAfter, delay),
+				Message:    "OSS CompleteMultipartUpload rate limited",
+			}
+			if attempt < 2 {
+				if err := SleepBackoff(ctx, delay); err != nil {
+					return err
+				}
+				continue
+			}
+			return lastErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return &ossCommitError{
+				StatusCode: resp.StatusCode,
+				Code:       parseOSSErrorCode(body),
+				Body:       strings.TrimSpace(string(body)),
+			}
+		}
+		if bytes.Contains(body, []byte("<Error>")) {
+			return &ossCommitError{
+				StatusCode: resp.StatusCode,
+				Code:       parseOSSErrorCode(body),
+				Body:       strings.TrimSpace(string(body)),
+			}
+		}
+		if c.pacer != nil {
+			c.pacer.OnSuccess()
+		}
+		return nil
 	}
-	return nil
+	return lastErr
 }
 
 // GetDownloadURL resolves and short-term caches the direct download link for fid
@@ -1426,6 +1459,9 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		req.Header.Set("Accept-Encoding", "identity")
 
+		if err := c.waitRateLimit(ctx); err != nil {
+			return nil, err
+		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("execute quark download: %w", err)
@@ -1434,6 +1470,9 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 
 		switch resp.StatusCode {
 		case http.StatusOK:
+			if c.pacer != nil {
+				c.pacer.OnSuccess()
+			}
 			if offset > 0 {
 				// Server ignored Range header; advance safely to the requested offset.
 				if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
@@ -1443,6 +1482,9 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			}
 			return resp.Body, nil
 		case http.StatusPartialContent:
+			if c.pacer != nil {
+				c.pacer.OnSuccess()
+			}
 			return resp.Body, nil
 		case http.StatusRequestedRangeNotSatisfiable:
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1467,6 +1509,9 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			return nil, fmt.Errorf("quark download failed with HTTP %d after refreshing the link", resp.StatusCode)
 		case http.StatusTooManyRequests:
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			if c.pacer != nil {
+				c.pacer.OnRateLimit(retryAfter)
+			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			return nil, &provider.RateLimitError{

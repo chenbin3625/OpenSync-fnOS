@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 )
 
 // TreeBaselineRow maps directly to a row in the tree_baseline table.
@@ -559,7 +560,8 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 func sameRemoteTargetConfig(driver string, previous, next map[string]string) bool {
 	oldScope, newScope := maps.Clone(previous), maps.Clone(next)
 	for _, key := range []string{
-		"cookie", "token", "refresh_token", "access_token", "bearer_token", "session_token", "session", "expires_at",
+		"cookie", "token", "refresh_token", "access_token", "authorization", "bearer_token", "session_token", "session",
+		"expires_at", "token_expires_at",
 		"pass", "password", "web_password", "client_secret", "access_key_id", "secret_access_key",
 		"key_pem", "key_file_pass", "direct_link_key", "cookies", "trust_token", "session_id", "master_key", "2fa",
 	} {
@@ -568,7 +570,6 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 	}
 	if driver == "wopan" {
 		for _, scope := range []map[string]string{oldScope, newScope} {
-			delete(scope, "token_expires_at")
 			delete(scope, "user_agent")
 			if scope["root_folder_id"] == "0" || scope["root_folder_id"] == "" {
 				delete(scope, "root_folder_id")
@@ -576,6 +577,40 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 			if scope["family_id"] == "" {
 				delete(scope, "family_id")
 			}
+		}
+	}
+	if driver == "cloud139" {
+		if previous["authorization"] != next["authorization"] {
+			oldAuth, oldErr := cloud139.ParseAuthorization(previous["authorization"])
+			newAuth, newErr := cloud139.ParseAuthorization(next["authorization"])
+			if oldErr != nil || newErr != nil || oldAuth.Account != newAuth.Account || oldAuth.Prefix != newAuth.Prefix {
+				return false
+			}
+		}
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "authorization")
+			delete(scope, "token_expires_at")
+			delete(scope, "user_agent")
+			if root := strings.TrimSpace(scope["root_folder_id"]); root == "" || root == "/" {
+				delete(scope, "root_folder_id")
+			}
+			for key, defaultValue := range map[string]string{"client_type": "pc", "remove_way": "trash", "upload_concurrency": "2"} {
+				if strings.EqualFold(strings.TrimSpace(scope[key]), defaultValue) || scope[key] == "" {
+					delete(scope, key)
+				}
+			}
+		}
+	}
+	if driver == "onedrive" && oldScope["drive_id"] != "" && oldScope["drive_id"] == newScope["drive_id"] {
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "auth_flow")
+			delete(scope, "redirect_uri")
+			delete(scope, "client_id")
+			delete(scope, "token_expires_at")
+		}
+		if oldScope["drive_type"] == "" {
+			delete(oldScope, "drive_type")
+			delete(newScope, "drive_type")
 		}
 	}
 	return maps.Equal(oldScope, newScope)
@@ -611,13 +646,10 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 	for key, value := range changes {
 		switch key {
 		case "cookie", "cookies", "token", "access_token", "refresh_token", "token_expires_at",
-			"trust_token", "session_id", "master_key":
+			"trust_token", "session_id", "master_key", "session_key", "session_secret", "user_finger",
+			"authorization", "sub", "device_sign", "device_id", "region":
 			current[key] = value
 		case "drive_id", "drive_type":
-			if current[key] == "" {
-				current[key] = value
-			}
-		case "device_id":
 			if current[key] == "" {
 				current[key] = value
 			}

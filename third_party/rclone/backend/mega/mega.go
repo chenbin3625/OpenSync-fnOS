@@ -17,6 +17,7 @@ Improvements:
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -52,8 +53,9 @@ const (
 )
 
 var (
-	megaCacheMu sync.Mutex                // mutex for the below
-	megaCache   = map[string]*mega.Mega{} // cache logged in Mega's by user
+	megaCacheMu sync.Mutex                      // mutex for the below
+	megaCache   = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
+	megaPacers  = map[megaCacheKey]*fs.Pacer{}  // pace requests per cached client
 )
 
 // Register with Fs
@@ -155,6 +157,30 @@ type Fs struct {
 	mkdirMu    sync.Mutex   // used to serialize calls to mkdir / rmdir
 }
 
+// megaCacheKey identifies a Mega client and the settings captured by its
+// HTTP transport.  Keeping these values in the key prevents one remote from
+// reusing another remote's credentials, proxy, TLS, or retry configuration
+// while preserving the shared in-memory node tree for identical remotes.
+type megaCacheKey struct {
+	user                  string
+	auth                  string
+	httpProxy             string
+	insecureSkipVerify    bool
+	useHTTPS              bool
+	lowLevelRetries       int
+	maxConnections        int
+	debug                 bool
+	tpsLimit              float64
+	tpsLimitBurst         int
+	connectTimeout        time.Duration
+	timeout               time.Duration
+	expectContinueTimeout time.Duration
+	disableHTTP2          bool
+	disableHTTPKeepAlive  bool
+	noGzip                bool
+	userAgent             string
+}
+
 // Object describes a mega object
 //
 // Will definitely have info but maybe not meta.
@@ -196,14 +222,140 @@ func parsePath(path string) (root string) {
 	return
 }
 
+func validateMegaOptions(opt *Options) error {
+	if opt == nil {
+		return errors.New("mega options are required")
+	}
+	opt.User = strings.TrimSpace(opt.User)
+	if opt.User == "" {
+		return errors.New("mega user is required")
+	}
+
+	hasSessionID := strings.TrimSpace(opt.SessionID) != ""
+	hasMasterKey := strings.TrimSpace(opt.MasterKey) != ""
+	if hasSessionID != hasMasterKey {
+		return errors.New("mega session_id and master_key must be provided together")
+	}
+	if hasMasterKey {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
+		if err != nil {
+			return fmt.Errorf("couldn't decode master key: %w", err)
+		}
+		if len(decoded) == 0 {
+			return errors.New("mega master_key must not be empty")
+		}
+	}
+	if !hasSessionID && opt.Pass == "" {
+		return errors.New("mega pass is required when session_id and master_key are not set")
+	}
+	return nil
+}
+
+func makeMegaCacheKey(opt Options, ci *fs.ConfigInfo) megaCacheKey {
+	key := megaCacheKey{
+		user:     strings.ToLower(strings.TrimSpace(opt.User)),
+		auth:     megaAuthFingerprint(opt),
+		useHTTPS: opt.UseHTTPS,
+		debug:    opt.Debug,
+	}
+	if ci != nil {
+		key.httpProxy = strings.TrimSpace(ci.HTTPProxy)
+		key.insecureSkipVerify = ci.InsecureSkipVerify
+		key.lowLevelRetries = ci.LowLevelRetries
+		key.maxConnections = ci.MaxConnections
+		key.tpsLimit = ci.TPSLimit
+		key.tpsLimitBurst = ci.TPSLimitBurst
+		key.connectTimeout = time.Duration(ci.ConnectTimeout)
+		key.timeout = time.Duration(ci.Timeout)
+		key.expectContinueTimeout = time.Duration(ci.ExpectContinueTimeout)
+		key.disableHTTP2 = ci.DisableHTTP2
+		key.disableHTTPKeepAlive = ci.DisableHTTPKeepAlives
+		key.noGzip = ci.NoGzip
+		key.userAgent = ci.UserAgent
+	}
+	return key
+}
+
+func megaAuthFingerprint(opt Options) string {
+	if sessionID := strings.TrimSpace(opt.SessionID); sessionID != "" {
+		masterKey := strings.TrimSpace(opt.MasterKey)
+		if decoded, err := base64.StdEncoding.DecodeString(masterKey); err == nil {
+			masterKey = base64.StdEncoding.EncodeToString(decoded)
+		}
+		return megaFingerprint("session", sessionID, masterKey)
+	}
+	return megaFingerprint("password", opt.Pass, opt.TwoFA)
+}
+
+func megaSessionFingerprint(sessionID string, masterKey []byte) string {
+	return megaFingerprint("session", strings.TrimSpace(sessionID), base64.StdEncoding.EncodeToString(masterKey))
+}
+
+func megaFingerprint(kind, first, second string) string {
+	sum := sha256.Sum256([]byte(kind + "\x00" + first + "\x00" + second))
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func isMegaAuthError(err error) bool {
+	return errors.Is(err, mega.ESID) || errors.Is(err, mega.EMFAREQUIRED)
+}
+
+func classifyMegaError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case isMegaAuthError(err):
+		return fmt.Errorf("mega authentication expired: %w", err)
+	case errors.Is(err, mega.ERATELIMIT):
+		return fmt.Errorf("mega rate limit reached: %w", err)
+	default:
+		return err
+	}
+}
+
+func classifyMegaLoginError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", operation, classifyMegaError(err))
+}
+
+// invalidateCache removes a client whose session is no longer usable so the
+// next NewFs performs a fresh login.
+func (f *Fs) invalidateCache() {
+	if f == nil || f.srv == nil {
+		return
+	}
+	megaCacheMu.Lock()
+	defer megaCacheMu.Unlock()
+	for key, srv := range megaCache {
+		if srv == f.srv {
+			delete(megaCache, key)
+		}
+	}
+	for key, pacer := range megaPacers {
+		if pacer == f.pacer {
+			delete(megaPacers, key)
+		}
+	}
+}
+
+func (f *Fs) classifyError(err error) error {
+	if isMegaAuthError(err) {
+		f.invalidateCache()
+	}
+	return classifyMegaError(err)
+}
+
 // shouldRetry returns a boolean as to whether this err deserves to be
 // retried.  It returns the err as a convenience
-func shouldRetry(ctx context.Context, err error) (bool, error) {
+func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
 	if fserrors.ContextError(ctx, &err) {
 		return false, err
 	}
 	// Let the mega library handle the low level retries
-	return false, err
+	return false, f.classifyError(err)
 }
 
 // readMetaDataForPath reads the metadata from the path
@@ -213,6 +365,23 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, remote string) (info *mega
 		return nil, err
 	}
 	return f.findObject(rootNode, remote)
+}
+
+func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) *mega.Mega {
+	srv := mega.New().SetClient(fshttp.NewClient(ctx))
+	if ci != nil {
+		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
+	}
+	srv.SetHTTPS(opt.UseHTTPS)
+	srv.SetLogger(func(format string, v ...any) {
+		fs.Infof("*go-mega*", format, v...)
+	})
+	if opt.Debug {
+		srv.SetDebugger(func(format string, v ...any) {
+			fs.Debugf("*go-mega*", format, v...)
+		})
+	}
+	return srv
 }
 
 // NewFs constructs an Fs from the path, container:path
@@ -230,68 +399,91 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("couldn't decrypt password: %w", err)
 		}
 	}
+	if err := validateMegaOptions(opt); err != nil {
+		return nil, err
+	}
 	ci := fs.GetConfig(ctx)
+	cacheKey := makeMegaCacheKey(*opt, ci)
 
 	// Create Fs
 	root = parsePath(root)
 	f := &Fs{
-		name:  name,
-		root:  root,
-		opt:   *opt,
-		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
+		name: name,
+		root: root,
+		opt:  *opt,
 	}
 	f.features = (&fs.Features{
 		DuplicateFiles:          true,
 		CanHaveEmptyDirectories: true,
 	}).Fill(ctx, f)
 
-	// cache *mega.Mega on username so we can reuse and share
+	// Cache *mega.Mega on the normalized account, authentication material,
+	// and transport settings so identical remotes share their in-memory tree
+	// without crossing credential or network boundaries.
 	// them between remotes.  They are expensive to make as they
 	// contain all the objects and sharing the objects makes the
 	// move code easier as we don't have to worry about mixing
 	// them up between different remotes.
-	megaCacheMu.Lock()
-	defer megaCacheMu.Unlock()
-	srv := megaCache[opt.User]
-	if srv == nil {
-		srv = mega.New().SetClient(fshttp.NewClient(ctx))
-		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
-		srv.SetHTTPS(opt.UseHTTPS)
-		srv.SetLogger(func(format string, v ...any) {
-			fs.Infof("*go-mega*", format, v...)
-		})
-		if opt.Debug {
-			srv.SetDebugger(func(format string, v ...any) {
-				fs.Debugf("*go-mega*", format, v...)
-			})
+	var srv *mega.Mega
+	var sharedPacer *fs.Pacer
+	cacheErr := func() error {
+		megaCacheMu.Lock()
+		defer megaCacheMu.Unlock()
+		sharedPacer = megaPacers[cacheKey]
+		if sharedPacer == nil {
+			sharedPacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
+			megaPacers[cacheKey] = sharedPacer
 		}
-
-		if opt.SessionID == "" {
-			fs.Debugf(f, "Using username and password to initialize the Mega API")
-			err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
-			if err != nil {
-				return nil, fmt.Errorf("couldn't login: %w", err)
+		srv = megaCache[cacheKey]
+		if srv == nil {
+			srv = newMegaClient(ctx, *opt, ci)
+			if strings.TrimSpace(opt.SessionID) == "" {
+				fs.Debugf(f, "Using username and password to initialize the Mega API")
+				err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
+				if err != nil {
+					return classifyMegaLoginError("couldn't login", err)
+				}
+				m.Set(sessionIDConfigKey, srv.GetSessionID())
+				encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
+				m.Set(masterKeyConfigKey, encodedMasterKey)
+			} else {
+				fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
+				decodedMasterKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
+				if err != nil {
+					return fmt.Errorf("couldn't decode master key: %w", err)
+				}
+				err = srv.LoginWithKeys(strings.TrimSpace(opt.SessionID), decodedMasterKey)
+				if err != nil {
+					if opt.Pass == "" || !isMegaAuthError(err) {
+						return classifyMegaLoginError("login with previous auth keys failed", err)
+					}
+					fs.Debugf(f, "Stored Mega session is no longer valid, retrying with username and password: %v", err)
+					srv = newMegaClient(ctx, *opt, ci)
+					if err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
+						return classifyMegaLoginError("couldn't login", err)
+					}
+					m.Set(sessionIDConfigKey, srv.GetSessionID())
+					m.Set(masterKeyConfigKey, base64.StdEncoding.EncodeToString(srv.GetMasterKey()))
+				}
 			}
-			m.Set(sessionIDConfigKey, srv.GetSessionID())
-			encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
-			m.Set(masterKeyConfigKey, encodedMasterKey)
-		} else {
-			fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
-			decodedMasterKey, err := base64.StdEncoding.DecodeString(opt.MasterKey)
-			if err != nil {
-				return nil, fmt.Errorf("couldn't decode master key: %w", err)
-			}
-			err = srv.LoginWithKeys(opt.SessionID, decodedMasterKey)
-			if err != nil {
-				return nil, fmt.Errorf("login with previous auth keys failed: %w", err)
-			}
+			// Cache the session so all Fs instances with the same authentication
+			// and transport settings share it. The session-key alias lets a
+			// persisted session reuse the client created by a password login.
+			megaCache[cacheKey] = srv
 		}
-		// Cache the session so all Fs instances of this user share
-		// it - the move code relies on all objects being in the same
-		// in-memory tree.
-		megaCache[opt.User] = srv
+		persistedKey := cacheKey
+		persistedKey.auth = megaSessionFingerprint(srv.GetSessionID(), srv.GetMasterKey())
+		if persistedKey != cacheKey {
+			megaCache[persistedKey] = srv
+			megaPacers[persistedKey] = sharedPacer
+		}
+		return nil
+	}()
+	if cacheErr != nil {
+		return nil, cacheErr
 	}
 	f.srv = srv
+	f.pacer = sharedPacer
 
 	// Find the root node and check if it is a file or not
 	_, err = f.findRoot(ctx, false)
@@ -334,7 +526,7 @@ func (f *Fs) findNode(rootNode *mega.Node, nodePath string) (*mega.Node, error) 
 	}
 	nodes, err := f.srv.FS.PathLookup(rootNode, parts)
 	if err != nil {
-		return nil, err
+		return nil, f.classifyError(err)
 	}
 	return nodes[len(nodes)-1], nil
 }
@@ -415,7 +607,7 @@ func (f *Fs) mkdir(ctx context.Context, rootNode *mega.Node, dir string) (node *
 		// create directory called name in node
 		err = f.pacer.Call(func() (bool, error) {
 			node, err = f.srv.CreateDir(name, node)
-			return shouldRetry(ctx, err)
+			return f.shouldRetry(ctx, err)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("mkdir create node failed: %w", err)
@@ -490,7 +682,7 @@ func (f *Fs) CleanUp(ctx context.Context) (err error) {
 		fs.Debugf(f, "Deleting trash %q", f.opt.Enc.ToStandardName(item.GetName()))
 		deleteErr := f.pacer.Call(func() (bool, error) {
 			err := f.srv.Delete(item, true)
-			return shouldRetry(ctx, err)
+			return f.shouldRetry(ctx, err)
 		})
 		if deleteErr != nil {
 			err = deleteErr
@@ -542,7 +734,7 @@ type listFn func(*mega.Node) bool
 func (f *Fs) list(ctx context.Context, dir *mega.Node, fn listFn) (found bool, err error) {
 	nodes, err := f.srv.FS.GetChildren(dir)
 	if err != nil {
-		return false, fmt.Errorf("list failed: %w", err)
+		return false, fmt.Errorf("list failed: %w", f.classifyError(err))
 	}
 	if slices.ContainsFunc(nodes, fn) {
 		found = true
@@ -669,7 +861,7 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 func (f *Fs) deleteNode(ctx context.Context, node *mega.Node) (err error) {
 	err = f.pacer.Call(func() (bool, error) {
 		err = f.srv.Delete(node, f.opt.HardDelete)
-		return shouldRetry(ctx, err)
+		return f.shouldRetry(ctx, err)
 	})
 	return err
 }
@@ -692,7 +884,7 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 	if check {
 		children, err := f.srv.FS.GetChildren(dirNode)
 		if err != nil {
-			return fmt.Errorf("purgeCheck GetChildren failed: %w", err)
+			return fmt.Errorf("purgeCheck GetChildren failed: %w", f.classifyError(err))
 		}
 		if len(children) > 0 {
 			return fs.ErrorDirectoryNotEmpty
@@ -780,7 +972,7 @@ func (f *Fs) move(ctx context.Context, dstRemote string, srcFs *Fs, srcRemote st
 		//log.Printf("move src %p %q dst %p %q", srcDirNode, srcDirNode.GetName(), dstDirNode, dstDirNode.GetName())
 		err = f.pacer.Call(func() (bool, error) {
 			err = f.srv.Move(info, dstDirNode)
-			return shouldRetry(ctx, err)
+			return f.shouldRetry(ctx, err)
 		})
 		if err != nil {
 			return fmt.Errorf("server-side move failed: %w", err)
@@ -792,7 +984,7 @@ func (f *Fs) move(ctx context.Context, dstRemote string, srcFs *Fs, srcRemote st
 		//log.Printf("rename %q to %q", srcLeaf, dstLeaf)
 		err = f.pacer.Call(func() (bool, error) {
 			err = f.srv.Rename(info, f.opt.Enc.FromStandardName(dstLeaf))
-			return shouldRetry(ctx, err)
+			return f.shouldRetry(ctx, err)
 		})
 		if err != nil {
 			return fmt.Errorf("server-side rename failed: %w", err)
@@ -820,6 +1012,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	srcObj, ok := src.(*Object)
 	if !ok {
 		fs.Debugf(src, "Can't move - not same remote type")
+		return nil, fs.ErrorCantMove
+	}
+	if srcObj.fs.srv != f.srv {
+		fs.Debugf(src, "Can't move - different Mega session")
 		return nil, fs.ErrorCantMove
 	}
 
@@ -851,6 +1047,10 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	srcFs, ok := src.(*Fs)
 	if !ok {
 		fs.Debugf(srcFs, "Can't move directory - not same remote type")
+		return fs.ErrorCantDirMove
+	}
+	if srcFs.srv != f.srv {
+		fs.Debugf(srcFs, "Can't move directory - different Mega session")
 		return fs.ErrorCantDirMove
 	}
 
@@ -905,7 +1105,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 	}
 	link, err = f.srv.Link(node, true)
 	if err != nil {
-		return "", fmt.Errorf("PublicLink failed to create link: %w", err)
+		return "", fmt.Errorf("PublicLink failed to create link: %w", f.classifyError(err))
 	}
 	return link, nil
 }
@@ -943,7 +1143,7 @@ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
 			fs.Infof(srcDir, "merging %q", f.opt.Enc.ToStandardName(info.GetName()))
 			err = f.pacer.Call(func() (bool, error) {
 				err = f.srv.Move(info, dstDirNode)
-				return shouldRetry(ctx, err)
+				return f.shouldRetry(ctx, err)
 			})
 			if err != nil {
 				return fmt.Errorf("MergeDirs move failed on %q in %v: %w", f.opt.Enc.ToStandardName(info.GetName()), srcDir, err)
@@ -965,7 +1165,7 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	var err error
 	err = f.pacer.Call(func() (bool, error) {
 		q, err = f.srv.GetQuota()
-		return shouldRetry(ctx, err)
+		return f.shouldRetry(ctx, err)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get Mega Quota: %w", err)
@@ -1072,7 +1272,7 @@ func (oo *openObject) getChunk(ctx context.Context) (err error) {
 	var chunk []byte
 	err = oo.o.fs.pacer.Call(func() (bool, error) {
 		chunk, err = oo.d.DownloadChunk(oo.id)
-		return shouldRetry(ctx, err)
+		return oo.o.fs.shouldRetry(ctx, err)
 	})
 	if err != nil {
 		return err
@@ -1125,7 +1325,7 @@ func (oo *openObject) Close() (err error) {
 	}
 	err = oo.o.fs.pacer.Call(func() (bool, error) {
 		err = oo.d.Finish()
-		return shouldRetry(oo.ctx, err)
+		return oo.o.fs.shouldRetry(oo.ctx, err)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to finish download: %w", err)
@@ -1153,7 +1353,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	var d *mega.Download
 	err = o.fs.pacer.Call(func() (bool, error) {
 		d, err = o.fs.srv.NewDownload(o.info)
-		return shouldRetry(ctx, err)
+		return o.fs.shouldRetry(ctx, err)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open download file failed: %w", err)
@@ -1191,7 +1391,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	var u *mega.Upload
 	err = o.fs.pacer.Call(func() (bool, error) {
 		u, err = o.fs.srv.NewUpload(dirNode, o.fs.opt.Enc.FromStandardName(leaf), size)
-		return shouldRetry(ctx, err)
+		return o.fs.shouldRetry(ctx, err)
 	})
 	if err != nil {
 		return fmt.Errorf("upload file failed to create session: %w", err)
@@ -1212,7 +1412,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 		err = o.fs.pacer.Call(func() (bool, error) {
 			err = u.UploadChunk(id, chunk)
-			return shouldRetry(ctx, err)
+			return o.fs.shouldRetry(ctx, err)
 		})
 		if err != nil {
 			return fmt.Errorf("upload file failed to upload chunk: %w", err)
@@ -1225,7 +1425,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	var info *mega.Node
 	err = o.fs.pacer.Call(func() (bool, error) {
 		info, err = u.Finish()
-		return shouldRetry(ctx, err)
+		return o.fs.shouldRetry(ctx, err)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to finish upload: %w", err)

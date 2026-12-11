@@ -146,15 +146,10 @@ func (e *APIError) isRateLimitError() bool {
 	if e == nil {
 		return false
 	}
-	if e.HTTPStatus == http.StatusTooManyRequests {
+	if isRateLimitStatus(e.HTTPStatus) {
 		return true
 	}
-	switch e.Code {
-	case "TooManyRequests", "RateLimitExceeded", "RequestTooFrequent", "FlowControl":
-		return true
-	default:
-		return false
-	}
+	return isRateLimitText(e.Code+" "+e.Message)
 }
 
 func (e *APIError) isNotFoundError() bool {
@@ -407,6 +402,108 @@ func normalizeDriveType(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported aliyundrive drive_type %q (expected resource, backup, or default)", raw)
 	}
+}
+
+// ResolveOAuthTokenURL returns the configured renewal endpoint. The explicit
+// oauth_token_url wins; api_url_address remains a compatibility alias for
+// existing third-party renewal configurations.
+func ResolveOAuthTokenURL(oauthTokenURL, apiURLAddress string) string {
+	if value := strings.TrimSpace(oauthTokenURL); value != "" {
+		return value
+	}
+	return strings.TrimSpace(apiURLAddress)
+}
+
+// ValidateConfig validates the credential and Aliyun-specific metadata fields
+// without contacting the remote API. oauth_token_url is preferred when both
+// endpoint names are present, while api_url_address remains a compatibility
+// alias for existing third-party renewal configurations.
+func ValidateConfig(config map[string]string) error {
+	if config == nil {
+		return fmt.Errorf("%w: aliyundrive credentials are required", provider.ErrAuthExpired)
+	}
+	if _, err := normalizeDriveType(config["drive_type"]); err != nil {
+		return err
+	}
+	if _, err := normalizeRemoveWay(config["remove_way"]); err != nil {
+		return err
+	}
+
+	accessToken := strings.TrimSpace(config["access_token"])
+	refreshToken := strings.TrimSpace(config["refresh_token"])
+	clientID := strings.TrimSpace(config["client_id"])
+	clientSecret := strings.TrimSpace(config["client_secret"])
+	oauthURL := ResolveOAuthTokenURL(config["oauth_token_url"], config["api_url_address"])
+	if err := validateCredentials(accessToken, refreshToken, clientID, clientSecret, oauthURL); err != nil {
+		return err
+	}
+	if oauthURL != "" {
+		if err := validateHTTPURL(oauthURL, "oauth_token_url"); err != nil {
+			return err
+		}
+	}
+	if rawExpiry := strings.TrimSpace(config["token_expires_at"]); rawExpiry != "" {
+		if _, err := time.Parse(time.RFC3339Nano, rawExpiry); err != nil {
+			if _, err = time.Parse(time.RFC3339, rawExpiry); err != nil {
+				return fmt.Errorf("aliyundrive token_expires_at must be RFC3339: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateCredentials(accessToken, refreshToken, clientID, clientSecret, oauthURL string) error {
+	accessToken = usableCredential(accessToken)
+	refreshToken = usableCredential(refreshToken)
+	clientID = usableCredential(clientID)
+	clientSecret = usableCredential(clientSecret)
+	if accessToken == "" && refreshToken == "" {
+		return fmt.Errorf("%w: aliyundrive requires access_token or refresh_token", provider.ErrAuthExpired)
+	}
+	if accessToken == "" && refreshToken != "" && !(clientID != "" && clientSecret != "" || oauthURL != "") {
+		return fmt.Errorf("%w: aliyundrive requires client_id + client_secret or oauth_token_url when access_token is empty", provider.ErrAuthExpired)
+	}
+	return nil
+}
+
+func usableCredential(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "********" {
+		return ""
+	}
+	for _, ch := range raw {
+		if ch != '*' {
+			return raw
+		}
+	}
+	return ""
+}
+
+func validateHTTPURL(raw, field string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("aliyundrive %s must be an absolute HTTP(S) URL", field)
+	}
+	return nil
+}
+
+func isRateLimitText(raw string) bool {
+	lower := strings.ToLower(raw)
+	for _, marker := range []string{
+		"toomanyrequests", "rate limit", "ratelimit", "rate_limit", "rate-limit",
+		"requesttoo", "requestlimit", "requestfrequent", "freqlimit", "flowcontrol",
+		"flowoverlimited", "userdayflowoverlimited", "operationtoofrequent", "throttl",
+		"slowdown", "serviceunavailable", "systembusy", "qps", "频率", "频繁", "限流",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRateLimitStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
 }
 
 func normalizeRemoveWay(raw string) (string, error) {

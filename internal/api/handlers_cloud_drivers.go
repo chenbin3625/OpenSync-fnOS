@@ -194,10 +194,10 @@ func (s *Server) testCloud189Remote(
 	}
 	defer httpClient.CloseIdleConnections()
 
-	var onCredUpdate func(map[string]string)
+	var onCredUpdate func(map[string]string) error
 	if updateCredentials != nil {
-		onCredUpdate = func(changes map[string]string) {
-			_ = updateCredentials(changes)
+		onCredUpdate = func(changes map[string]string) error {
+			return updateCredentials(changes)
 		}
 	}
 	opts := provider.Cloud189Options{
@@ -225,6 +225,7 @@ func (s *Server) testCloud189Remote(
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       rem.RateLimitQPS,
+		Pacer:              s.savedRemotePacer(rem),
 		OnCredentialUpdate: onCredUpdate,
 		APIBaseURL:         strings.TrimSpace(rem.Config["api_base_url"]),
 		AuthBaseURL:        strings.TrimSpace(rem.Config["auth_base_url"]),
@@ -280,6 +281,7 @@ func (s *Server) testPan115Remote(
 			if refreshTok != "" {
 				changes["refresh_token"] = refreshTok
 			}
+			changes["token_expires_at"] = ""
 			if !exp.IsZero() {
 				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
 			}
@@ -302,6 +304,7 @@ func (s *Server) testPan115Remote(
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       rem.RateLimitQPS,
+		Pacer:              s.savedRemotePacer(rem),
 		OnTokenUpdate:      onTokenUpdate,
 		APIBaseURL:         strings.TrimSpace(rem.Config["api_base_url"]),
 		PassportBaseURL:    strings.TrimSpace(rem.Config["passport_base_url"]),
@@ -335,6 +338,9 @@ func (s *Server) testAliyunDriveRemote(
 	proxyURL string,
 	updateCredentials func(map[string]string) error,
 ) (map[string]any, error) {
+	if err := aliyundrive.ValidateConfig(rem.Config); err != nil {
+		return nil, err
+	}
 	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
 	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
 	if err != nil {
@@ -348,7 +354,7 @@ func (s *Server) testAliyunDriveRemote(
 			_ = updateCredentials(changes)
 		}
 	}
-	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
+	oauthURL := aliyundrive.ResolveOAuthTokenURL(rem.Config["oauth_token_url"], rem.Config["api_url_address"])
 	opts := provider.AliyunDriveOptions{
 		DriveType:          strings.TrimSpace(rem.Config["drive_type"]),
 		DriveID:            strings.TrimSpace(rem.Config["drive_id"]),
@@ -368,6 +374,7 @@ func (s *Server) testAliyunDriveRemote(
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       rem.RateLimitQPS,
+		Pacer:              s.savedRemotePacer(rem),
 		OnCredentialUpdate: onCredUpdate,
 		APIBaseURL:         strings.TrimSpace(rem.Config["api_base_url"]),
 		OAuthBaseURL:       strings.TrimSpace(rem.Config["oauth_base_url"]),
@@ -439,7 +446,7 @@ func (s *Server) testBaiduPanRemote(
 			}
 		}
 	}
-	oauthURL := firstNonEmptyTrimmed(rem.Config["api_url_address"], rem.Config["oauth_token_url"])
+	oauthURL := firstNonEmptyTrimmed(rem.Config["oauth_token_url"], rem.Config["api_url_address"])
 	opts := provider.BaiduPanOptions{
 		ClientID:            strings.TrimSpace(rem.Config["client_id"]),
 		ClientSecret:        strings.TrimSpace(rem.Config["client_secret"]),
@@ -458,6 +465,7 @@ func (s *Server) testBaiduPanRemote(
 		ProxyURL:            proxyURL,
 		InsecureSkipVerify:  insecure,
 		RateLimitQPS:        rem.RateLimitQPS,
+		Pacer:               s.baidupanPacer(rem),
 		OnTokenUpdate:       onTokenUpdate,
 		Session:             session,
 		SkipRefresh:         updateCredentials == nil,
@@ -485,6 +493,23 @@ func (s *Server) testBaiduPanRemote(
 		"vip_type":   res.VIPType,
 		"root_path":  res.RootPath,
 	}, nil
+}
+
+func (s *Server) baidupanPacer(rem store.Remote) *provider.AdaptivePacer {
+	if s.factory != nil {
+		return s.factory.PacerForRemote(provider.RemoteSpec{
+			ID:           rem.ID,
+			Revision:     rem.Revision,
+			Driver:       provider.DriverBaiduPan,
+			Config:       rem.Config,
+			RateLimitQPS: rem.RateLimitQPS,
+		})
+	}
+	qps := rem.RateLimitQPS
+	if qps <= 0 {
+		qps = provider.DefaultCapabilities(provider.DriverBaiduPan).DefaultQPS
+	}
+	return provider.NewAdaptivePacer(qps, 0)
 }
 
 func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
@@ -600,6 +625,15 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先扫码授权或填写 115 开放平台 Access Token / Refresh Token")
 		return
 	}
+	if err := pan115.ValidateConfig(map[string]string{
+		"access_token":     strings.TrimSpace(req.AccessToken),
+		"refresh_token":    strings.TrimSpace(req.RefreshToken),
+		"token_expires_at": strings.TrimSpace(req.TokenExpiresAt),
+		"root_folder_id":   strings.TrimSpace(req.RootFolderID),
+	}); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PAN115_CONFIG", err.Error())
+		return
+	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 25*time.Second)
@@ -644,15 +678,16 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"valid":         true,
-		"user_id":       res.UserID,
-		"user_name":     res.UserName,
-		"vip_level":     res.VIPLevel,
-		"total_space":   res.TotalSpace,
-		"used_space":    res.UsedSpace,
-		"remain_space":  res.RemainSpace,
-		"access_token":  res.AccessToken,
-		"refresh_token": res.RefreshToken,
+		"valid":            true,
+		"user_id":          res.UserID,
+		"user_name":        res.UserName,
+		"vip_level":        res.VIPLevel,
+		"total_space":      res.TotalSpace,
+		"used_space":       res.UsedSpace,
+		"remain_space":     res.RemainSpace,
+		"access_token":     res.AccessToken,
+		"refresh_token":    res.RefreshToken,
+		"token_expires_at": "",
 	}
 	if !res.TokenExpiresAt.IsZero() {
 		resp["token_expires_at"] = res.TokenExpiresAt.UTC().Format(time.RFC3339)
@@ -806,6 +841,20 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请填写阿里云盘 OpenAPI 的 Refresh Token 或 Access Token")
 		return
 	}
+	config := map[string]string{
+		"drive_type":      strings.TrimSpace(req.DriveType),
+		"client_id":       strings.TrimSpace(req.ClientID),
+		"client_secret":   strings.TrimSpace(req.ClientSecret),
+		"refresh_token":   strings.TrimSpace(req.RefreshToken),
+		"access_token":    strings.TrimSpace(req.AccessToken),
+		"oauth_token_url": aliyundrive.ResolveOAuthTokenURL(req.OAuthTokenURL, req.APIURLAddress),
+		"root_folder_id":  strings.TrimSpace(req.RootFolderID),
+		"remove_way":      strings.TrimSpace(req.RemoveWay),
+	}
+	if err := aliyundrive.ValidateConfig(config); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_ALIYUNDRIVE_CONFIG", err.Error())
+		return
+	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 25*time.Second)
@@ -822,7 +871,7 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		ClientSecret:  strings.TrimSpace(req.ClientSecret),
 		RefreshToken:  strings.TrimSpace(req.RefreshToken),
 		AccessToken:   strings.TrimSpace(req.AccessToken),
-		OAuthTokenURL: firstNonEmptyTrimmed(req.APIURLAddress, req.OAuthTokenURL),
+		OAuthTokenURL: aliyundrive.ResolveOAuthTokenURL(req.OAuthTokenURL, req.APIURLAddress),
 		RootFolderID:  strings.TrimSpace(req.RootFolderID),
 		RemoveWay:     strings.TrimSpace(req.RemoveWay),
 		HTTPClient:    httpClient,
@@ -868,15 +917,16 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ClientID      string `json:"client_id"`
-		ClientSecret  string `json:"client_secret"`
-		RefreshToken  string `json:"refresh_token"`
-		AccessToken   string `json:"access_token"`
-		APIURLAddress string `json:"api_url_address"`
-		OAuthTokenURL string `json:"oauth_token_url"`
-		RootPath      string `json:"root_path"`
-		DownloadAPI   string `json:"download_api"`
-		ProxyURL      string `json:"proxy_url"`
+		ClientID      string  `json:"client_id"`
+		ClientSecret  string  `json:"client_secret"`
+		RefreshToken  string  `json:"refresh_token"`
+		AccessToken   string  `json:"access_token"`
+		APIURLAddress string  `json:"api_url_address"`
+		OAuthTokenURL string  `json:"oauth_token_url"`
+		RateLimitQPS  float64 `json:"rate_limit_qps"`
+		RootPath      string  `json:"root_path"`
+		DownloadAPI   string  `json:"download_api"`
+		ProxyURL      string  `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -900,12 +950,17 @@ func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 		ClientSecret:  strings.TrimSpace(req.ClientSecret),
 		RefreshToken:  strings.TrimSpace(req.RefreshToken),
 		AccessToken:   strings.TrimSpace(req.AccessToken),
-		OAuthTokenURL: firstNonEmptyTrimmed(req.APIURLAddress, req.OAuthTokenURL),
+		OAuthTokenURL: firstNonEmptyTrimmed(req.OAuthTokenURL, req.APIURLAddress),
 		RootPath:      strings.TrimSpace(req.RootPath),
 		DownloadAPI:   strings.TrimSpace(req.DownloadAPI),
 		HTTPClient:    httpClient,
 		ProxyURL:      proxyURL,
+		RateLimitQPS:  req.RateLimitQPS,
 	}
+	if opts.RateLimitQPS <= 0 {
+		opts.RateLimitQPS = provider.DefaultCapabilities(provider.DriverBaiduPan).DefaultQPS
+	}
+	opts.Pacer = provider.NewAdaptivePacer(opts.RateLimitQPS, 0)
 	if s.baidupanVerifyOptionsHook != nil {
 		s.baidupanVerifyOptionsHook(&opts)
 	}
@@ -960,6 +1015,7 @@ func (s *Server) testCloud139Remote(
 	defer httpClient.CloseIdleConnections()
 
 	var onAuthUpdate func(string, time.Time)
+	var onAuthUpdateErr func(string, time.Time) error
 	if updateCredentials != nil {
 		onAuthUpdate = func(newAuth string, exp time.Time) {
 			changes := map[string]string{}
@@ -968,30 +1024,50 @@ func (s *Server) testCloud139Remote(
 			}
 			if !exp.IsZero() {
 				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				changes["token_expires_at"] = ""
 			}
 			if len(changes) > 0 {
 				_ = updateCredentials(changes)
 			}
 		}
+		onAuthUpdateErr = func(newAuth string, exp time.Time) error {
+			changes := map[string]string{}
+			if newAuth != "" {
+				changes["authorization"] = newAuth
+			}
+			if !exp.IsZero() {
+				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				changes["token_expires_at"] = ""
+			}
+			if len(changes) == 0 {
+				return nil
+			}
+			return updateCredentials(changes)
+		}
 	}
 
 	auth := firstNonEmptyTrimmed(rem.Config["authorization"], rem.Config["access_token"])
 	opts := provider.Cloud139Options{
-		Authorization:         auth,
-		RootFolderID:          strings.TrimSpace(rem.Config["root_folder_id"]),
-		ClientType:            strings.TrimSpace(rem.Config["client_type"]),
-		RemoveWay:             strings.TrimSpace(rem.Config["remove_way"]),
-		UploadConcurrency:     parseAPIPosInt(rem.Config["upload_concurrency"]),
-		UserAgent:             strings.TrimSpace(rem.Config["user_agent"]),
-		HTTPClient:            httpClient,
-		ProxyURL:              proxyURL,
-		InsecureSkipVerify:    insecure,
-		RateLimitQPS:          rem.RateLimitQPS,
-		OnAuthorizationUpdate: onAuthUpdate,
-		RouteBaseURL:          strings.TrimSpace(rem.Config["route_base_url"]),
-		PersonalBaseURL:       strings.TrimSpace(rem.Config["personal_base_url"]),
-		RefreshURL:            strings.TrimSpace(rem.Config["refresh_url"]),
-		WebOrigin:             strings.TrimSpace(rem.Config["web_origin"]),
+		Authorization:              auth,
+		TokenExpiresAt:             parseAPIRFC3339(rem.Config["token_expires_at"]),
+		RootFolderID:               strings.TrimSpace(rem.Config["root_folder_id"]),
+		ClientType:                 strings.TrimSpace(rem.Config["client_type"]),
+		RemoveWay:                  strings.TrimSpace(rem.Config["remove_way"]),
+		UploadConcurrency:          parseAPIPosInt(rem.Config["upload_concurrency"]),
+		UserAgent:                  strings.TrimSpace(rem.Config["user_agent"]),
+		HTTPClient:                 httpClient,
+		ProxyURL:                   proxyURL,
+		InsecureSkipVerify:         insecure,
+		RateLimitQPS:               rem.RateLimitQPS,
+		Pacer:                      s.savedRemotePacer(rem),
+		OnAuthorizationUpdate:      onAuthUpdate,
+		OnAuthorizationUpdateError: onAuthUpdateErr,
+		RouteBaseURL:               strings.TrimSpace(rem.Config["route_base_url"]),
+		PersonalBaseURL:            strings.TrimSpace(rem.Config["personal_base_url"]),
+		RefreshURL:                 strings.TrimSpace(rem.Config["refresh_url"]),
+		WebOrigin:                  strings.TrimSpace(rem.Config["web_origin"]),
 	}
 	if s.cloud139VerifyOptionsHook != nil {
 		s.cloud139VerifyOptionsHook(&opts)
@@ -1216,15 +1292,17 @@ func (s *Server) handleCloud139QRCancel(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Cookie   string `json:"cookie"`
-		Mode     string `json:"mode"`
-		ProxyURL string `json:"proxy_url"`
+		Cookie    string `json:"cookie"`
+		Mode      string `json:"mode"`
+		UserAgent string `json:"user_agent"`
+		ProxyURL  string `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Cookie) == "" || strings.TrimSpace(req.Cookie) == "********" {
+	cookie := provider.NormalizeWPSCookie(req.Cookie)
+	if cookie == "" {
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先粘贴 WPS 浏览器 Cookie（至少包含 wps_sid）")
 		return
 	}
@@ -1237,8 +1315,9 @@ func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
 	defer httpClient.CloseIdleConnections()
 
 	opts := provider.WPSOptions{
-		Cookie:       strings.TrimSpace(req.Cookie),
+		Cookie:       cookie,
 		Mode:         strings.TrimSpace(req.Mode),
+		UserAgent:    req.UserAgent,
 		HTTPClient:   httpClient,
 		ProxyURL:     proxyURL,
 		RateLimitQPS: provider.DefaultCapabilities(provider.DriverWPS).DefaultQPS,

@@ -82,14 +82,12 @@ func NewClient(opts provider.AliyunDriveOptions) (*Client, error) {
 	refreshToken := strings.TrimSpace(opts.RefreshToken)
 	oauthTokenURL := strings.TrimSpace(opts.OAuthTokenURL)
 
-	hasSelfOAuth := clientID != "" && clientSecret != ""
-	hasOnlineOAuth := oauthTokenURL != ""
-	if accessToken == "" {
-		if refreshToken == "" {
-			return nil, errors.New("aliyundrive requires access_token or refresh_token")
-		}
-		if !hasSelfOAuth && !hasOnlineOAuth {
-			return nil, errors.New("aliyundrive requires client_id + client_secret or oauth_token_url when access_token is empty")
+	if err := validateCredentials(accessToken, refreshToken, clientID, clientSecret, oauthTokenURL); err != nil {
+		return nil, err
+	}
+	if oauthTokenURL != "" {
+		if err := validateHTTPURL(oauthTokenURL, "oauth_token_url"); err != nil {
+			return nil, err
 		}
 	}
 
@@ -172,6 +170,25 @@ func NewClient(opts provider.AliyunDriveOptions) (*Client, error) {
 // Pacer returns the AdaptivePacer associated with this client, if any.
 func (c *Client) Pacer() *provider.AdaptivePacer {
 	return c.pacer
+}
+
+func (c *Client) waitPacer(ctx context.Context) error {
+	if c.pacer == nil {
+		return nil
+	}
+	return c.pacer.Wait(ctx)
+}
+
+func (c *Client) recordRateLimit(retryAfter time.Duration) {
+	if c.pacer != nil {
+		c.pacer.OnRateLimit(retryAfter)
+	}
+}
+
+func (c *Client) recordSuccess() {
+	if c.pacer != nil {
+		c.pacer.OnSuccess()
+	}
 }
 
 // Capabilities implements provider.Backend.
@@ -294,9 +311,7 @@ func (c *Client) doAPI(ctx context.Context, method, apiPath string, body any, ou
 				return fmt.Errorf("%w: %w", provider.ErrAuthExpired, apiErr)
 			}
 			if apiErr.isRateLimitError() {
-				if c.pacer != nil {
-					c.pacer.OnRateLimit(apiErr.RetryAfter)
-				}
+				c.recordRateLimit(apiErr.RetryAfter)
 				return &provider.RateLimitError{
 					RetryAfter: apiErr.RetryAfter,
 					Message:    apiErr.Error(),
@@ -308,10 +323,8 @@ func (c *Client) doAPI(ctx context.Context, method, apiPath string, body any, ou
 }
 
 func (c *Client) doAPIOnce(ctx context.Context, method, apiPath string, body any, out any, accessToken string) error {
-	if c.pacer != nil {
-		if err := c.pacer.Wait(ctx); err != nil {
-			return err
-		}
+	if err := c.waitPacer(ctx); err != nil {
+		return err
 	}
 
 	var reqBody io.Reader
@@ -373,9 +386,7 @@ func (c *Client) doAPIOnce(ctx context.Context, method, apiPath string, body any
 		}
 	}
 
-	if c.pacer != nil {
-		c.pacer.OnSuccess()
-	}
+	c.recordSuccess()
 
 	if out != nil && len(rawResp) > 0 {
 		if err := json.Unmarshal(rawResp, out); err != nil {

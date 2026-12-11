@@ -28,6 +28,8 @@ const (
 	openAPISingleFastCutoff = 1 << 20 // <= 1 MiB uses single-step upload directly
 	openAPIMaxRetries       = 3
 	openAPICompleteMaxPolls = 120
+	openAPISingleUploadPath = "/upload/v2/file/single/create"
+	openAPIUploadSlicePath  = "/upload/v2/file/slice"
 )
 
 var (
@@ -83,8 +85,8 @@ func newOpenAPIBackend(opts Options, ua string, conc int, httpClient, streamClie
 	clientID := strings.TrimSpace(opts.ClientID)
 	clientSecret := strings.TrimSpace(opts.ClientSecret)
 	accessToken := strings.TrimSpace(opts.AccessToken)
-	if accessToken == "" && (clientID == "" || clientSecret == "") {
-		return nil, errors.New("123云盘开放平台模式需要填写 Client ID + Client Secret，或直接提供 Access Token")
+	if err := opts.validateCredentials(ProtocolOpenAPI); err != nil {
+		return nil, err
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(opts.OpenAPIBaseURL), "/")
 	if baseURL == "" {
@@ -105,7 +107,7 @@ func newOpenAPIBackend(opts Options, ua string, conc int, httpClient, streamClie
 		concurrency:    conc,
 		httpClient:     httpClient,
 		streamClient:   streamClient,
-		limiter:        newEndpointLimiter(opts.TPSLimit, openAPIDefaultQPS, 4),
+		limiter:        newEndpointLimiter(opts.TPSLimit, openAPIDefaultQPS, 4, opts.Pacer),
 		pacer:          opts.Pacer,
 		onTokenUpdate:  opts.OnTokenUpdate,
 		token:          accessToken,
@@ -202,11 +204,11 @@ func (b *openAPIBackend) getToken(ctx context.Context, forceRefresh bool, failed
 	if err != nil {
 		var apiErr *openAPIError
 		if errors.As(err, &apiErr) {
-			if apiErr.isUnauthorized() {
-				return "", fmt.Errorf("%w: %v", ErrUnauthorized, apiErr)
-			}
 			if apiErr.isRateLimited() {
-				return "", fmt.Errorf("%w: %v", ErrRateLimited, apiErr)
+				return "", handleRateLimit(ctx, b.pacer, 0, false, apiErr.RetryAfter, apiErr.Error())
+			}
+			if apiErr.isUnauthorized() {
+				return "", fmt.Errorf("%w: %w", ErrUnauthorized, apiErr)
 			}
 		}
 		return "", err
@@ -245,34 +247,21 @@ func (b *openAPIBackend) doJSON(ctx context.Context, method, apiPath string, que
 		}
 		var apiErr *openAPIError
 		if errors.As(err, &apiErr) {
+			if apiErr.isRateLimited() {
+				if err := handleRateLimit(ctx, b.pacer, attempt, attempt < openAPIMaxRetries, apiErr.RetryAfter, apiErr.Error()); err != nil {
+					return err
+				}
+				continue
+			}
 			if apiErr.isUnauthorized() {
 				if !refreshedAuth && b.canRefreshToken() {
 					refreshedAuth = true
 					if _, rErr := b.getToken(ctx, true, tok); rErr != nil {
-						return fmt.Errorf("%w: %v", ErrUnauthorized, rErr)
+						return rErr
 					}
 					continue
 				}
-				return fmt.Errorf("%w: %v", ErrUnauthorized, apiErr)
-			}
-			if apiErr.isRateLimited() {
-				backoff := retryBackoffDuration(attempt, apiErr.RetryAfter)
-				if b.pacer != nil {
-					pacerDelay := b.pacer.OnRateLimit(apiErr.RetryAfter)
-					if pacerDelay > backoff {
-						backoff = pacerDelay
-					}
-				}
-				if attempt < openAPIMaxRetries {
-					if sErr := sleepContext(ctx, backoff); sErr != nil {
-						return sErr
-					}
-					continue
-				}
-				if b.pacer != nil && apiErr.RetryAfter <= 0 {
-					apiErr.RetryAfter = b.pacer.CooldownRemaining()
-				}
-				return fmt.Errorf("%w: %w", ErrRateLimited, apiErr)
+				return fmt.Errorf("%w: %w", ErrUnauthorized, apiErr)
 			}
 			if retryable && isRetryableHTTPStatus(apiErr.HTTPStatus) && attempt < openAPIMaxRetries {
 				if sErr := sleepContext(ctx, retryBackoffDuration(attempt, apiErr.RetryAfter)); sErr != nil {
@@ -293,11 +282,6 @@ func (b *openAPIBackend) doJSON(ctx context.Context, method, apiPath string, que
 }
 
 func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string, query url.Values, body any, out any, withAuth bool, token string) error {
-	if b.pacer != nil {
-		if err := b.pacer.Wait(ctx); err != nil {
-			return err
-		}
-	}
 	if err := b.limiter.Wait(ctx, apiPath); err != nil {
 		return err
 	}
@@ -332,15 +316,15 @@ func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string,
 	defer resp.Body.Close()
 
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁", RetryAfter: retryAfter}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 401, Message: "access_token 无效或已过期"}
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
 	}
 	var env openAPIEnvelope
 	if err := json.Unmarshal(rawResp, &env); err != nil {
@@ -394,13 +378,13 @@ func (b *openAPIBackend) About(ctx context.Context) (Quota, AccountInfo, error) 
 		free = 0
 	}
 	return Quota{
-		Total: total,
-		Used:  data.SpaceUsed,
-		Free:  free,
-	}, AccountInfo{
-		UID:      data.UID,
-		Nickname: strings.TrimSpace(data.Nickname),
-	}, nil
+			Total: total,
+			Used:  data.SpaceUsed,
+			Free:  free,
+		}, AccountInfo{
+			UID:      data.UID,
+			Nickname: strings.TrimSpace(data.Nickname),
+		}, nil
 }
 
 func (b *openAPIBackend) listDirPage(ctx context.Context, parentID, lastFileID int64) ([]Entry, int64, error) {
@@ -556,12 +540,19 @@ func (b *openAPIBackend) DownloadURL(ctx context.Context, entry Entry) (string, 
 		var dl struct {
 			URL string `json:"url"`
 		}
-		if err := b.doJSON(ctx, http.MethodGet, "/api/v1/direct-link/url", q, nil, &dl, true); err == nil && strings.TrimSpace(dl.URL) != "" {
+		err := b.doJSON(ctx, http.MethodGet, "/api/v1/direct-link/url", q, nil, &dl, true)
+		if errors.Is(err, provider.ErrRateLimited) {
+			return "", nil, 0, err
+		}
+		if err == nil && strings.TrimSpace(dl.URL) != "" {
 			rawURL := strings.TrimSpace(dl.URL)
 			if b.directLinkKey == "" {
 				return rawURL, nil, 30 * time.Minute, nil
 			}
 			uid, uidErr := b.ensureUID(ctx)
+			if errors.Is(uidErr, provider.ErrRateLimited) {
+				return "", nil, 0, uidErr
+			}
 			if uidErr == nil && uid > 0 {
 				signed, signErr := signDirectLinkURL(rawURL, b.directLinkKey, uid, b.directLinkTTL)
 				if signErr == nil {
@@ -706,7 +697,11 @@ func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name st
 
 	// Fast path for tiny files (<= 1 MiB): single-step upload avoids create + slice + complete RTTs.
 	if opt.Size > 0 && opt.Size <= openAPISingleFastCutoff {
-		if res, ok := b.trySingleUpload(ctx, parentID, name, md5Hex, src, opt); ok {
+		res, err := b.trySingleUpload(ctx, parentID, name, md5Hex, src, opt)
+		if err != nil {
+			return nil, err
+		}
+		if res != nil {
 			removeResumeJSON(opt.ResumeStatePath)
 			return res, nil
 		}
@@ -978,10 +973,20 @@ func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name st
 	return nil, errors.New("123云盘开放平台等待文件合并超时")
 }
 
-func (b *openAPIBackend) trySingleUpload(ctx context.Context, parentID int64, name, md5Hex string, src io.ReaderAt, opt UploadFileOptions) (*UploadResult, bool) {
+func (b *openAPIBackend) trySingleUpload(ctx context.Context, parentID int64, name, md5Hex string, src io.ReaderAt, opt UploadFileOptions) (*UploadResult, error) {
 	domains, err := b.uploadDomains(ctx)
+	if errors.Is(err, provider.ErrRateLimited) {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err != nil || len(domains) == 0 {
-		return nil, false
+		return nil, nil
+	}
+	tok, err := b.getToken(ctx, false, "")
+	if err != nil {
+		return nil, err
 	}
 	duplicate := "1"
 	if opt.Overwrite {
@@ -1006,9 +1011,14 @@ func (b *openAPIBackend) trySingleUpload(ctx context.Context, parentID int64, na
 		FileID    int64 `json:"fileID"`
 		Completed bool  `json:"completed"`
 	}
-	if err := b.postMultipart(ctx, domains[0]+"/upload/v2/file/single/create", fields, "file", name, pr, &out); err != nil || !out.Completed || out.FileID <= 0 {
+	err = b.postMultipart(ctx, domains[0], openAPISingleUploadPath, tok, fields, "file", name, pr, &out)
+	if err != nil || !out.Completed || out.FileID <= 0 {
 		pr.rollback()
-		return nil, false
+		var apiErr *openAPIError
+		if errors.As(err, &apiErr) && apiErr.isRateLimited() {
+			return nil, handleRateLimit(ctx, b.pacer, 0, false, apiErr.RetryAfter, apiErr.Error())
+		}
+		return nil, ctx.Err()
 	}
 	if opt.OnProgress != nil {
 		opt.OnProgress(opt.Size, 0, false)
@@ -1019,7 +1029,7 @@ func (b *openAPIBackend) trySingleUpload(ctx context.Context, parentID int64, na
 		Size:  opt.Size,
 		MD5:   md5Hex,
 		Rapid: false,
-	}, true
+	}, nil
 }
 
 func (b *openAPIBackend) uploadSliceWithRetry(
@@ -1041,7 +1051,12 @@ func (b *openAPIBackend) uploadSliceWithRetry(
 	sliceMD5 := hex.EncodeToString(h.Sum(nil))
 
 	var lastErr error
+	refreshedAuth := false
 	for attempt := 0; attempt < openAPIMaxRetries; attempt++ {
+		tok, err := b.getToken(ctx, false, "")
+		if err != nil {
+			return err
+		}
 		server := servers[(int(sliceNo-1)+attempt)%len(servers)]
 		pr := &pacedReader{
 			ctx:           ctx,
@@ -1055,7 +1070,7 @@ func (b *openAPIBackend) uploadSliceWithRetry(
 			"sliceNo":     strconv.FormatInt(sliceNo, 10),
 			"sliceMD5":    sliceMD5,
 		}
-		err := b.postMultipart(ctx, server+"/upload/v2/file/slice", fields, "slice", fmt.Sprintf("slice-%d", sliceNo), pr, nil)
+		err = b.postMultipart(ctx, server, openAPIUploadSlicePath, tok, fields, "slice", fmt.Sprintf("slice-%d", sliceNo), pr, nil)
 		if err == nil {
 			return nil
 		}
@@ -1065,15 +1080,28 @@ func (b *openAPIBackend) uploadSliceWithRetry(
 			return ctx.Err()
 		}
 		var apiErr *openAPIError
-		if errors.As(err, &apiErr) && apiErr.isUnauthorized() && b.canRefreshToken() {
-			tok, _ := b.getToken(ctx, false, "")
-			if _, rErr := b.getToken(ctx, true, tok); rErr != nil {
-				return fmt.Errorf("%w: %v", ErrUnauthorized, rErr)
+		retryAfter := time.Duration(0)
+		if errors.As(err, &apiErr) {
+			retryAfter = apiErr.RetryAfter
+			if apiErr.isRateLimited() {
+				if err := handleRateLimit(ctx, b.pacer, attempt, attempt < openAPIMaxRetries-1, retryAfter, apiErr.Error()); err != nil {
+					return err
+				}
+				continue
 			}
-			continue
+			if apiErr.isUnauthorized() {
+				if refreshedAuth || !b.canRefreshToken() || attempt == openAPIMaxRetries-1 {
+					return fmt.Errorf("%w: %w", ErrUnauthorized, apiErr)
+				}
+				refreshedAuth = true
+				if _, err := b.getToken(ctx, true, tok); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		if attempt < openAPIMaxRetries-1 {
-			if sErr := sleepContext(ctx, retryBackoff(attempt, "")); sErr != nil {
+			if sErr := sleepContext(ctx, retryBackoffDuration(attempt, retryAfter)); sErr != nil {
 				return sErr
 			}
 		}
@@ -1081,14 +1109,12 @@ func (b *openAPIBackend) uploadSliceWithRetry(
 	return lastErr
 }
 
-func (b *openAPIBackend) postMultipart(ctx context.Context, fullURL string, fields map[string]string, fileField, fileName string, fileReader io.Reader, out any) error {
-	validatedURL, err := validateUploadURL(fullURL)
+func (b *openAPIBackend) postMultipart(ctx context.Context, server, endpoint, token string, fields map[string]string, fileField, fileName string, fileReader io.Reader, out any) error {
+	fullURL, err := validateUploadURL(server + endpoint)
 	if err != nil {
 		return err
 	}
-	fullURL = validatedURL
-	tok, err := b.getToken(ctx, false, "")
-	if err != nil {
+	if err := b.limiter.Wait(ctx, endpoint); err != nil {
 		return err
 	}
 	pr, pw := io.Pipe()
@@ -1121,7 +1147,7 @@ func (b *openAPIBackend) postMultipart(ctx context.Context, fullURL string, fiel
 		<-pipeDone
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Platform", openAPIPlatformHeader)
 	req.Header.Set("User-Agent", b.userAgent)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -1134,34 +1160,36 @@ func (b *openAPIBackend) postMultipart(ctx context.Context, fullURL string, fiel
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return err
-	}
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	if resp.StatusCode == http.StatusUnauthorized {
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 401, Message: "access_token 无效或已过期"}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "上传接口触发限流"}
+		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "上传接口触发限流", RetryAfter: retryAfter}
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
 	}
 	var env openAPIEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		if resp.StatusCode >= 300 {
-			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(raw)}
+			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(raw), RetryAfter: retryAfter}
 		}
 		return fmt.Errorf("解析上传响应失败: %w", err)
 	}
 	if env.Code != 0 {
-		return &openAPIError{HTTPStatus: resp.StatusCode, Code: env.Code, Message: env.Message, TraceID: env.TraceID}
+		return &openAPIError{HTTPStatus: resp.StatusCode, Code: env.Code, Message: env.Message, TraceID: env.TraceID, RetryAfter: retryAfter}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: env.Message, TraceID: env.TraceID}
+		return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: env.Message, TraceID: env.TraceID, RetryAfter: retryAfter}
 	}
 	if out != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 		if err := json.Unmarshal(env.Data, out); err != nil {
 			return fmt.Errorf("解析上传结果失败: %w", err)
 		}
 	}
+	b.pacer.OnSuccess()
 	return nil
 }
 

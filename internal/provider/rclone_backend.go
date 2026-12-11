@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +15,9 @@ import (
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
 	_ "github.com/rclone/rclone/backend/compress"
 	_ "github.com/rclone/rclone/backend/crypt"
-	_ "github.com/rclone/rclone/backend/drive"
 	_ "github.com/rclone/rclone/backend/dropbox"
 	_ "github.com/rclone/rclone/backend/iclouddrive"
+	icloudapi "github.com/rclone/rclone/backend/iclouddrive/api"
 	_ "github.com/rclone/rclone/backend/mega"
 	_ "github.com/rclone/rclone/backend/onedrive"
 	_ "github.com/rclone/rclone/backend/pcloud"
@@ -25,8 +27,10 @@ import (
 
 	"github.com/rclone/rclone/backend/crypt"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
+	"google.golang.org/api/googleapi"
 )
 
 // DeltaProvider supplies incremental change listings for backends that support Delta/Changes APIs.
@@ -42,9 +46,9 @@ type RcloneBackend struct {
 	compressionEnabled bool
 	proxyURL           string
 	insecureSkipVerify bool
-	rateLimitQPS       float64
 	pacer              *AdaptivePacer
-	httpPaced          bool // Nutstore paces requests and handles auth/429 in its own transport.
+	httpPaced          bool
+	nutstore           bool
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
@@ -88,8 +92,8 @@ func NewRcloneBackend(
 		compressionEnabled: compressionEnabled,
 		proxyURL:           strings.TrimSpace(proxyURL),
 		insecureSkipVerify: insecureSkipVerify,
-		rateLimitQPS:       rateLimitQPS,
 		pacer:              pacer,
+		httpPaced:          driver == DriverS3,
 		caps:               caps,
 		delta:              delta,
 		onClose:            onClose,
@@ -102,6 +106,9 @@ func (b *RcloneBackend) SetPacer(pacer *AdaptivePacer) {
 		return
 	}
 	b.pacer = pacer
+	if pacer != nil {
+		b.caps.DefaultQPS = pacer.BaseQPS()
+	}
 }
 
 // Pacer returns the AdaptivePacer governing this backend, if any.
@@ -119,20 +126,15 @@ func (b *RcloneBackend) waitPacer(ctx context.Context) error {
 	return b.pacer.Wait(ctx)
 }
 
-func (b *RcloneBackend) recordPacerOutcome(err error) {
+func (b *RcloneBackend) recordPacerOutcome(err error) error {
 	if b.pacer == nil || b.httpPaced {
-		return
+		return err
 	}
 	if err == nil {
 		b.pacer.OnSuccess()
-		return
+		return nil
 	}
-	var rlErr *RateLimitError
-	if errors.As(err, &rlErr) {
-		b.pacer.OnRateLimit(rlErr.RetryAfter)
-	} else if errors.Is(err, ErrRateLimited) {
-		b.pacer.OnRateLimit(0)
-	}
+	return b.pacer.RecordRateLimit(err)
 }
 
 func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled, compressionEnabled bool, rateLimitQPS float64) Capabilities {
@@ -195,29 +197,120 @@ func (b *RcloneBackend) Capabilities() Capabilities {
 }
 
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
-	if b.httpPaced {
-		return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
+	ctx = buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
+	if b.httpPaced && !b.nutstore && usesRcloneHTTP(b.driver) {
+		ctx = withRcloneHTTPPacer(ctx, b.driver, b.pacer)
 	}
-	qps := b.rateLimitQPS
-	if b.pacer != nil {
-		if cur := b.pacer.CurrentQPS(); cur > 0 {
-			qps = cur
-		}
-	}
-	return buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify, qps)
+	return ctx
 }
 
-// buildRcloneContext returns a derived context carrying an isolated *fs.ConfigInfo configured
-// with per-remote HTTP proxy, TLS verification, and TPS rate limit settings for rclone.
-func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool, rateLimitQPS ...float64) context.Context {
+// buildRcloneContext carries the transport settings for a single connection.
+func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool) context.Context {
 	rctx, ci := fs.AddConfig(ctx)
 	ci.HTTPProxy = strings.TrimSpace(proxyURL)
 	ci.InsecureSkipVerify = insecureSkipVerify
-	if len(rateLimitQPS) > 0 && rateLimitQPS[0] > 0 {
-		ci.TPSLimit = rateLimitQPS[0]
-		ci.TPSLimitBurst = max(int(rateLimitQPS[0]+0.999), 1)
-	}
 	return rctx
+}
+
+func usesRcloneHTTP(driver DriverType) bool {
+	switch driver {
+	case DriverWebDAV, DriverOneDrive, DriverGDrive, DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive:
+		return true
+	default:
+		return false
+	}
+}
+
+type pacedRcloneTransport struct {
+	base   http.RoundTripper
+	driver DriverType
+	pacer  *AdaptivePacer
+}
+
+func withRcloneHTTPPacer(ctx context.Context, driver DriverType, pacer *AdaptivePacer) context.Context {
+	return fshttp.WithTransportWrapper(ctx, func(base http.RoundTripper) http.RoundTripper {
+		return pacedRcloneTransport{base: base, driver: driver, pacer: pacer}
+	})
+}
+
+func (t pacedRcloneTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.pacer.Wait(req.Context()); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	limited := resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusServiceUnavailable && retryAfter > 0)
+	if t.driver == DriverDropbox && resp.StatusCode == http.StatusTooManyRequests {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		restoreResponseBody(resp, body)
+		if hinted := dropboxRetryAfter(body); hinted > retryAfter {
+			retryAfter = hinted
+		}
+	}
+	if !limited && t.driver == DriverDropbox && resp.StatusCode == http.StatusConflict {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		restoreResponseBody(resp, body)
+		msg := strings.ToLower(string(body))
+		limited = strings.Contains(msg, "too_many_write_operations") || strings.Contains(msg, "too_many_requests")
+	}
+	if t.driver == DriverGDrive && resp.StatusCode == http.StatusForbidden {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		limited = isGoogleDriveQuotaError(body)
+		restoreResponseBody(resp, body)
+	}
+	if limited {
+		_ = resp.Body.Close()
+		return nil, t.pacer.RecordRateLimit(&RateLimitError{
+			RetryAfter: retryAfter,
+			Message:    fmt.Sprintf("%s HTTP %d", t.driver, resp.StatusCode),
+		})
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		t.pacer.OnSuccess()
+	}
+	return resp, nil
+}
+
+func restoreResponseBody(resp *http.Response, body []byte) {
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+}
+
+func dropboxRetryAfter(body []byte) time.Duration {
+	var payload struct {
+		Error struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.Error.RetryAfter <= 0 {
+		return 0
+	}
+	return time.Duration(payload.Error.RetryAfter) * time.Second
+}
+
+func isGoogleDriveQuotaError(body []byte) bool {
+	var envelope struct {
+		Error struct {
+			Errors []struct{ Reason string }
+		}
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return false
+	}
+	for _, item := range envelope.Error.Errors {
+		if item.Reason == "rateLimitExceeded" || item.Reason == "userRateLimitExceeded" {
+			return true
+		}
+	}
+	return false
 }
 
 // List enumerates direct children under remotePath.
@@ -235,9 +328,7 @@ func (b *RcloneBackend) List(ctx context.Context, remotePath string) ([]RemoteEn
 		return listErr
 	})
 	if err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return nil, classified
+		return nil, b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 
@@ -281,9 +372,7 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 		return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
 	}
 	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return RemoteEntry{}, classified
+		return RemoteEntry{}, b.recordPacerOutcome(ClassifyError(err))
 	}
 
 	// Fallback: inspect parent directory listing for directory metadata.
@@ -302,9 +391,7 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 			b.recordPacerOutcome(nil)
 			return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
 		}
-		classified := ClassifyError(listErr)
-		b.recordPacerOutcome(classified)
-		return RemoteEntry{}, classified
+		return RemoteEntry{}, b.recordPacerOutcome(ClassifyError(listErr))
 	}
 	b.recordPacerOutcome(nil)
 
@@ -339,14 +426,12 @@ func (b *RcloneBackend) Put(ctx context.Context, remotePath string, r io.Reader,
 	srcInfo := object.NewStaticObjectInfo(rel, modTime, size, true, nil, b.rfs)
 	obj, err := b.rfs.Put(rctx, r, srcInfo)
 	if err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return RemoteEntry{}, classified
+		return RemoteEntry{}, b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 
 	// WebDAV servers frequently ignore client ModTime on PUT; re-stat to capture real server metadata.
-	if (b.driver == DriverWebDAV && !b.httpPaced) || obj == nil {
+	if (b.driver == DriverWebDAV && !b.nutstore) || obj == nil {
 		if st, statErr := b.Stat(ctx, rel); statErr == nil {
 			return st, nil
 		}
@@ -384,9 +469,7 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 		return objErr
 	})
 	if err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return nil, classified
+		return nil, b.recordPacerOutcome(ClassifyError(err))
 	}
 
 	var rc io.ReadCloser
@@ -400,9 +483,7 @@ func (b *RcloneBackend) Open(ctx context.Context, remotePath string, offset int6
 		return openErr
 	})
 	if err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return nil, classified
+		return nil, b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 	return rc, nil
@@ -419,9 +500,7 @@ func (b *RcloneBackend) Mkdir(ctx context.Context, remotePath string) (RemoteEnt
 	if err := b.retryTransientAuth(ctx, func() error {
 		return b.rfs.Mkdir(rctx, rel)
 	}); err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return RemoteEntry{}, classified
+		return RemoteEntry{}, b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 	if rel == "" {
@@ -449,6 +528,9 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 	if err := b.waitPacer(ctx); err != nil {
 		return err
 	}
+	if b.driver == DriverPan123 {
+		ctx = WithFreshMetadata(ctx)
+	}
 	rctx := b.withConfig(ctx)
 
 	var obj fs.Object
@@ -461,13 +543,10 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 		rmErr := ClassifyError(b.retryTransientAuth(ctx, func() error {
 			return obj.Remove(rctx)
 		}))
-		b.recordPacerOutcome(rmErr)
-		return rmErr
+		return b.recordPacerOutcome(rmErr)
 	}
 	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsDir) {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return classified
+		return b.recordPacerOutcome(ClassifyError(err))
 	}
 
 	rmErr := b.retryTransientAuth(ctx, func() error {
@@ -478,9 +557,7 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 			b.recordPacerOutcome(nil)
 			return fmt.Errorf("%w: %s", ErrNotFound, rel)
 		}
-		classified := ClassifyError(rmErr)
-		b.recordPacerOutcome(classified)
-		return classified
+		return b.recordPacerOutcome(ClassifyError(rmErr))
 	}
 	b.recordPacerOutcome(nil)
 	return nil
@@ -499,6 +576,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	}
 	if err := b.waitPacer(ctx); err != nil {
 		return err
+	}
+	if b.driver == DriverPan123 {
+		ctx = WithFreshMetadata(ctx)
 	}
 
 	rctx := b.withConfig(ctx)
@@ -521,18 +601,14 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 			if errors.Is(moveErr, fs.ErrorCantMove) {
 				return ErrUnsupported
 			}
-			classified := ClassifyError(moveErr)
-			b.recordPacerOutcome(classified)
-			return classified
+			return b.recordPacerOutcome(ClassifyError(moveErr))
 		}
 		b.recordPacerOutcome(nil)
 		return nil
 	}
 
 	if !errors.Is(err, fs.ErrorIsDir) && !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return classified
+		return b.recordPacerOutcome(ClassifyError(err))
 	}
 
 	// Ensure source directory actually exists before checking DirMove support.
@@ -555,9 +631,7 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 		if errors.Is(dmErr, fs.ErrorCantDirMove) {
 			return ErrUnsupported
 		}
-		classified := ClassifyError(dmErr)
-		b.recordPacerOutcome(classified)
-		return classified
+		return b.recordPacerOutcome(ClassifyError(dmErr))
 	}
 	b.recordPacerOutcome(nil)
 	return nil
@@ -579,9 +653,7 @@ func (b *RcloneBackend) TestConnection(ctx context.Context) error {
 	}
 	rctx := b.withConfig(ctx)
 	_, err := b.rfs.List(rctx, "")
-	classified := ClassifyError(err)
-	b.recordPacerOutcome(classified)
-	return classified
+	return b.recordPacerOutcome(ClassifyError(err))
 }
 
 // Close shuts down the underlying rclone Fs (if it implements Shutdown) and releases resources.
@@ -667,6 +739,10 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 			remoteID = ider.ID()
 		}
 	}
+	var parentID string
+	if p, ok := rawObj.(interface{ ParentID() string }); ok {
+		parentID = p.ParentID()
+	}
 
 	hashTarget := obj
 	if (b.cryptEnabled || b.compressionEnabled) && rawObj != nil {
@@ -680,6 +756,7 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 
 	return RemoteEntry{
 		RemoteID: remoteID,
+		ParentID: parentID,
 		Name:     name,
 		RelPath:  rel,
 		IsDir:    false,
@@ -744,6 +821,11 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 			return algo, h
 		}
 	case DriverPCloud:
+		if tagged, ok := obj.(interface{ ETag() string }); ok && tagged.ETag() != "" {
+			// pCloud list/upload metadata already carries a content hash.
+			// Expose it as ETag and skip per-file checksumfile calls.
+			return HashNone, ""
+		}
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
 		}
@@ -797,7 +879,7 @@ var webdavTransientAuthBackoffs = []time.Duration{
 }
 
 func (b *RcloneBackend) retryTransientAuth(ctx context.Context, fn func() error) error {
-	if b.httpPaced {
+	if b.nutstore {
 		return fn()
 	}
 	return retryTransientWebDAVAuth(ctx, b.driver, fn)
@@ -851,26 +933,84 @@ func ClassifyError(err error) error {
 	if errors.Is(err, fs.ErrorCantMove) || errors.Is(err, fs.ErrorCantDirMove) || errors.Is(err, fs.ErrorNotImplemented) {
 		return fmt.Errorf("%w: %v", ErrUnsupported, err)
 	}
+	var googleErr *googleapi.Error
+	if errors.As(err, &googleErr) {
+		if limit := gdriveRateLimitError(googleErr); limit != nil {
+			return limit
+		}
+		switch googleErr.Code {
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %v", ErrNotFound, err)
+		}
+		return err
+	}
+	var icloudResponse *icloudapi.ResponseError
+	if errors.As(err, &icloudResponse) {
+		switch icloudResponse.StatusCode {
+		case http.StatusTooManyRequests:
+			return &RateLimitError{RetryAfter: ParseRetryAfter(icloudResponse.RetryAfter, time.Now()), Message: icloudResponse.Error()}
+		case http.StatusUnauthorized, http.StatusMisdirectedRequest:
+			return fmt.Errorf("%w: %w", ErrAuthExpired, err)
+		}
+	}
+	if errors.Is(err, icloudapi.ErrAuthExpired) {
+		return fmt.Errorf("%w: %w", ErrAuthExpired, err)
+	}
+
+	// pCloud reports failures as numeric API result codes: 4xxx is throttling,
+	// 5xxx is a transient server error, and 1000/2000/2094/2095 are auth errors.
+	var resultCoder interface{ ResultCode() int }
+	if errors.As(err, &resultCoder) {
+		switch code := resultCoder.ResultCode(); {
+		case code == 429 || code/1000 == 4:
+			return &RateLimitError{Message: err.Error()}
+		case code == 1000 || code == 2000 || code == 2094 || code == 2095:
+			return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+		}
+	}
 
 	msg := strings.ToLower(err.Error())
 
 	if strings.Contains(msg, "401") && (strings.Contains(msg, "unauthorized") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "status")) ||
 		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalid_access_token") ||
+		strings.Contains(msg, "expired_access_token") ||
+		strings.Contains(msg, "invalid_select_user") ||
+		strings.Contains(msg, "invalid_select_admin") ||
+		strings.Contains(msg, "user_suspended") ||
+		strings.Contains(msg, "missing_scope") ||
+		strings.Contains(msg, "route_access_denied") ||
 		strings.Contains(msg, "invalidauthenticationtoken") ||
 		strings.Contains(msg, "token has been expired or revoked") ||
 		strings.Contains(msg, "token expired") ||
+		strings.Contains(msg, "session expired") ||
 		strings.Contains(msg, "trust token") ||
+		strings.Contains(msg, "invalid or expired user session") ||
+		strings.Contains(msg, "please relogin") ||
+		strings.Contains(msg, "multi-factor authentication required") ||
 		strings.Contains(msg, "unauthorized") {
 		return fmt.Errorf("%w: %v", ErrAuthExpired, err)
 	}
 
 	if strings.Contains(msg, "429") ||
 		strings.Contains(msg, "too many requests") ||
+		strings.Contains(msg, "too_many_requests") ||
+		strings.Contains(msg, "too_many_write_operations") ||
+		strings.Contains(msg, "rate_limit") ||
+		strings.Contains(msg, "rate limit reached") ||
+		strings.Contains(msg, "too many connections") ||
 		strings.Contains(msg, "ratelimitexceeded") ||
 		strings.Contains(msg, "userratelimitexceeded") ||
 		strings.Contains(msg, "activitylimitreached") ||
+		strings.Contains(msg, "rate limit exceeded") ||
 		strings.Contains(msg, "throttl") {
 		return &RateLimitError{Message: err.Error()}
+	}
+
+	if strings.Contains(msg, "not supported in shared") {
+		return fmt.Errorf("%w: %v", ErrUnsupported, err)
 	}
 
 	if (strings.Contains(msg, "410") && strings.Contains(msg, "gone")) ||
@@ -899,20 +1039,7 @@ func parseHTTPStatusError(resp *http.Response, body []byte, op string) error {
 }
 
 func parseRetryAfterHeader(val string, now time.Time) time.Duration {
-	val = strings.TrimSpace(val)
-	if val == "" {
-		return 0
-	}
-	var secs int
-	if _, err := fmt.Sscanf(val, "%d", &secs); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(val); err == nil {
-		if d := t.Sub(now); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return ParseRetryAfter(val, now)
 }
 
 func normalizeRemotePath(p string) string {

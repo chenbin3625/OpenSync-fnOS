@@ -220,13 +220,13 @@ func (c *Client) exchangeRefreshToken(ctx context.Context, refreshToken string) 
 		return "", "", time.Time{}, err
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if isRateLimitStatus(resp.StatusCode) {
 		if c.pacer != nil {
 			c.pacer.OnRateLimit(retryAfter)
 		}
 		return "", "", time.Time{}, &provider.RateLimitError{
 			RetryAfter: retryAfter,
-			Message:    fmt.Sprintf("aliyundrive oauth refresh rate limited (http 429): %s", scrubSecrets(strings.TrimSpace(string(rawResp)))),
+			Message:    fmt.Sprintf("aliyundrive oauth refresh rate limited (http %d): %s", resp.StatusCode, scrubSecrets(strings.TrimSpace(string(rawResp)))),
 		}
 	}
 
@@ -243,7 +243,7 @@ func (c *Client) exchangeRefreshToken(ctx context.Context, refreshToken string) 
 	if errMsg == "" {
 		errMsg = strings.TrimSpace(parsed.Text)
 	}
-	if errCode == "TooManyRequests" || errCode == "RateLimitExceeded" {
+	if isRateLimitText(errCode + " " + errMsg) {
 		if c.pacer != nil {
 			c.pacer.OnRateLimit(retryAfter)
 		}

@@ -25,6 +25,36 @@ const (
 	testRefresh = "mock-refresh-token-initial"
 )
 
+func TestWopanConfigValidation(t *testing.T) {
+	if err := ValidateConfig(map[string]string{"refresh_token": testRefresh}, ""); err != nil {
+		t.Fatalf("refresh token should be accepted: %v", err)
+	}
+	const accessToken = "令牌0123456789"
+	if err := ValidateConfig(map[string]string{"access_token": accessToken}, accessToken); err != nil {
+		t.Fatalf("16-byte access token should be accepted: %v", err)
+	}
+	if err := ValidateConfig(map[string]string{"access_token": "short"}, "short"); err == nil {
+		t.Fatal("short access token unexpectedly accepted")
+	}
+	if err := ValidateConfig(map[string]string{"access_token": "short", "refresh_token": testRefresh}, ""); err != nil {
+		t.Fatalf("saved short access token should allow refresh: %v", err)
+	}
+	if err := ValidateConfig(map[string]string{"refresh_token": testRefresh, "root_folder_id": "bad/id"}, ""); err == nil {
+		t.Fatal("root folder ID with slash unexpectedly accepted")
+	}
+	if err := ValidateConfig(map[string]string{"refresh_token": testRefresh, "family_id": "family-mock"}, ""); err != nil {
+		t.Fatalf("family ID should accept provider identifiers: %v", err)
+	}
+	config := map[string]string{"access_token": "********", "refresh_token": "  "}
+	NormalizeConfig(config)
+	if _, ok := config["access_token"]; ok {
+		t.Fatal("masked access token was retained")
+	}
+	if config["root_folder_id"] != "0" {
+		t.Fatalf("root folder default = %q, want 0", config["root_folder_id"])
+	}
+}
+
 type mockNode struct {
 	listedFile
 	parent string
@@ -54,9 +84,12 @@ type wopanMock struct {
 	failRename  string
 	restoreID   string
 	failUpload  bool
+	upload429   int
+	uploadCode  string
 	lostRename  string
 	staleLink   bool
 	ignoreRange bool
+	download429 string
 	listStatus  int
 	listCalls   int
 	links       int
@@ -145,7 +178,8 @@ func (m *wopanMock) serveDispatcher(w http.ResponseWriter, r *http.Request) {
 		m.t.Errorf("missing secret flag for %s", header.Key)
 	}
 	if (header.Key == "QueryAllFiles" || header.Key == "CreateDirectory" || header.Key == "RenameFileOrDirectory") && m.family != "" && (params["familyId"] != m.family || params["spaceType"] != "1") {
-		m.t.Errorf("incorrect family parameters for %s", header.Key)
+		m.respond(w, "404", nil)
+		return
 	}
 	switch header.Key {
 	case "AppRefreshToken":
@@ -165,9 +199,14 @@ func (m *wopanMock) serveDispatcher(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
 			return
 		}
+		root := params["parentDirectoryId"].(string)
+		if dir := m.nodes[root]; root != "0" && (dir == nil || dir.Type != 0) {
+			m.respond(w, "404", nil)
+			return
+		}
 		files := make([]listedFile, 0)
 		for _, node := range m.nodes {
-			if node.parent == params["parentDirectoryId"] {
+			if node.parent == root {
 				files = append(files, node.listedFile)
 			}
 		}
@@ -253,6 +292,12 @@ func (m *wopanMock) serveDownload(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if m.download429 != "" {
+		w.Header().Set("Retry-After", m.download429)
+		m.download429 = ""
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
 	node := m.nodes[strings.TrimPrefix(r.URL.Query().Get("fid"), "fid-")]
 	if node == nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -309,6 +354,16 @@ func (m *wopanMock) serveUpload(w http.ResponseWriter, r *http.Request) {
 		m.t.Errorf("bad part %d/%d, length %d", index, total, len(part))
 	}
 	m.partSizes = append(m.partSizes, len(part))
+	if m.upload429 == index {
+		m.upload429 = 0
+		w.Header().Set("Retry-After", "8")
+		if m.uploadCode != "" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": m.uploadCode})
+		} else {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+		return
+	}
 	if m.failUpload && index == total {
 		m.failUpload = false
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -359,19 +414,26 @@ func TestWopanRefreshSharedAcrossFactoryClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer first.Close()
+	spec.CryptEnabled = true
+	spec.CryptConfig = map[string]string{"password": "mock-encryption-password"}
 	second, err := factory.Open(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	if err := first.TestConnection(provider.WithoutWopanRefresh(ctx)); !errors.Is(err, provider.ErrAuthExpired) {
-		t.Fatalf("read-only proxy check: %v", err)
+	for _, backend := range []provider.Backend{first, second} {
+		if err := backend.TestConnection(provider.WithoutWopanRefresh(ctx)); !errors.Is(err, provider.ErrAuthExpired) {
+			t.Fatalf("read-only proxy check: %v", err)
+		}
 	}
 	for cycle := 1; cycle <= 2; cycle++ {
 		if cycle == 2 {
 			m.mu.Lock()
 			m.access = "server-expired-old-token"
 			m.mu.Unlock()
+			if err := second.TestConnection(provider.WithoutWopanRefresh(ctx)); !errors.Is(err, provider.ErrAuthExpired) {
+				t.Fatalf("read-only proxy check of rejected access token: %v", err)
+			}
 		}
 		var wg sync.WaitGroup
 		for _, backend := range []provider.Backend{first, second} {
@@ -388,6 +450,47 @@ func TestWopanRefreshSharedAcrossFactoryClients(t *testing.T) {
 		if rotations != cycle || len(updates) != cycle || updates[cycle-1]["refresh_token"] != refresh || updates[cycle-1]["access_token"] != access || updates[0]["token_expires_at"] == "" {
 			t.Fatalf("cycle %d: rotations=%d writes=%d", cycle, rotations, len(updates))
 		}
+	}
+}
+
+func TestWopanConnectionChecksFamilyRoot(t *testing.T) {
+	m := newWopanMock(t)
+	m.mu.Lock()
+	m.family = "family-fixture"
+	dir := m.add("0", "家人共享", true, nil)
+	file := m.add(dir.ID, "记录.txt", false, []byte("test"))
+	m.mu.Unlock()
+	opts := m.options()
+	opts.RootFolderID, opts.FamilyID = dir.ID, "family-fixture"
+	c, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.TestConnection(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := c.List(t.Context(), "")
+	if err != nil || len(entries) != 1 || entries[0].RemoteID != file.ID {
+		t.Fatalf("family root listing: %+v, %v", entries, err)
+	}
+	opts.RootFolderID = file.ID
+	c, err = NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.TestConnection(t.Context()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("file ID accepted as root: %v", err)
+	}
+	opts.RootFolderID, opts.FamilyID = dir.ID, "other-family"
+	c, err = NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.TestConnection(t.Context()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("unavailable family accepted: %v", err)
 	}
 }
 
@@ -466,6 +569,145 @@ func TestWopanHTTP403AndRateLimit(t *testing.T) {
 	var rateLimit *provider.RateLimitError
 	if err := c.TestConnection(context.Background()); !errors.As(err, &rateLimit) || rateLimit.RetryAfter != 8*time.Second || c.Pacer().CooldownRemaining() <= 0 {
 		t.Fatalf("rate-limit response: %v", err)
+	}
+}
+
+func TestWopanDispatcherBody429(t *testing.T) {
+	for _, response := range []string{`{"STATUS":"429"}`, `{"STATUS":"200","RSP":{"RSP_CODE":"429"}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "8")
+			_, _ = io.WriteString(w, response)
+		}))
+		c, err := NewClient(provider.WopanOptions{APIBaseURL: srv.URL, AccessToken: testAccess, RateLimitQPS: 1000})
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		err = c.TestConnection(t.Context())
+		_ = c.Close()
+		srv.Close()
+		var limited *provider.RateLimitError
+		if !errors.As(err, &limited) || limited.RetryAfter != 8*time.Second || c.Pacer().ConsecutiveRateLimits() != 1 {
+			t.Fatalf("response %s: %v", response, err)
+		}
+	}
+}
+
+func TestWopanTransfer429(t *testing.T) {
+	t.Run("download", func(t *testing.T) {
+		m := newWopanMock(t)
+		m.mu.Lock()
+		m.add("0", "文件.txt", false, []byte("0123456789"))
+		m.download429 = time.Now().Add(8 * time.Second).UTC().Format(http.TimeFormat)
+		m.mu.Unlock()
+		c, err := NewClient(m.options())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		body, err := c.Open(t.Context(), "文件.txt", 6)
+		if body != nil {
+			_ = body.Close()
+		}
+		var limited *provider.RateLimitError
+		if !errors.As(err, &limited) || limited.RetryAfter < 6*time.Second || c.Pacer().ConsecutiveRateLimits() != 1 {
+			t.Fatalf("download 429: %v", err)
+		}
+		m.mu.Lock()
+		links, rotations := m.links, m.rotations
+		m.mu.Unlock()
+		if links != 1 || rotations != 0 {
+			t.Fatalf("download requested %d links and %d rotations", links, rotations)
+		}
+	})
+	t.Run("upload", func(t *testing.T) {
+		for _, code := range []string{"", "429"} {
+			m := newWopanMock(t)
+			m.mu.Lock()
+			m.upload429, m.uploadCode = 2, code
+			m.mu.Unlock()
+			c, err := NewClient(m.options())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			payload := bytes.Repeat([]byte{'x'}, 2*uploadPartSize)
+			_, err = c.Put(t.Context(), "文件.txt", bytes.NewReader(payload), int64(len(payload)), time.Time{})
+			var limited *provider.RateLimitError
+			if !errors.As(err, &limited) || limited.RetryAfter != 8*time.Second || c.Pacer().ConsecutiveRateLimits() != 1 {
+				t.Fatalf("upload 429 (%q): %v", code, err)
+			}
+			m.mu.Lock()
+			parts, nodes, listCalls := len(m.partSizes), len(m.nodes), m.listCalls
+			m.mu.Unlock()
+			if parts != 2 || nodes != 0 || listCalls != 1 {
+				t.Fatalf("rejected upload: %d part requests, %d published entries, %d list checks", parts, nodes, listCalls)
+			}
+		}
+	})
+}
+
+func TestWopanFactorySharesRequestPacer(t *testing.T) {
+	m := newWopanMock(t)
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	var pacers []*provider.AdaptivePacer
+	factory.SetWopanOpener(func(_ context.Context, opts provider.WopanOptions) (provider.Backend, error) {
+		pacers = append(pacers, opts.Pacer)
+		return NewClient(opts)
+	})
+	spec := provider.RemoteSpec{ID: "wopan-request-pacing", Driver: provider.DriverWopan, RateLimitQPS: 0.2, Config: map[string]string{
+		"access_token": testAccess, "api_base_url": m.srv.URL,
+	}}
+	direct, err := factory.Open(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = direct.Close() })
+	spec.CryptEnabled = true
+	spec.CryptConfig = map[string]string{"password": "mock-encryption-password"}
+	crypt, err := factory.Open(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = crypt.Close() })
+	pacer := factory.PacerFor(spec.ID)
+	if len(pacers) != 2 || pacer == nil || pacers[0] != pacer || pacers[1] != pacer {
+		t.Fatalf("expected the same native request pacer for direct and crypt: %v", pacers)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := crypt.TestConnection(ctx); err != nil {
+		t.Fatalf("one crypt HTTP request should fit the initial request budget: %v", err)
+	}
+	shortCtx, shortCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer shortCancel()
+	if err := direct.TestConnection(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("direct request should share the depleted budget: %v", err)
+	}
+	pacer.UpdateBaseQPS(1000)
+	m.mu.Lock()
+	m.listStatus = http.StatusTooManyRequests
+	m.mu.Unlock()
+	var limited *provider.RateLimitError
+	err = crypt.TestConnection(t.Context())
+	if !errors.As(err, &limited) || limited.RetryAfter != 8*time.Second || pacer.ConsecutiveRateLimits() != 1 {
+		t.Fatalf("crypt 429 was not recorded exactly once: %v, count=%d", err, pacer.ConsecutiveRateLimits())
+	}
+	if err = pacer.RecordRateLimit(err); pacer.ConsecutiveRateLimits() != 1 {
+		t.Fatalf("outer rate-limit feedback counted the same request again: %v", err)
+	}
+	err = direct.TestConnection(t.Context())
+	if !errors.Is(err, provider.ErrRateLimited) || provider.RateLimitRetryAfter(err) <= provider.MaxInlineRetryAfter {
+		t.Fatalf("direct request should return the crypt request cooldown: %v", err)
+	}
+	if err = pacer.RecordRateLimit(err); pacer.ConsecutiveRateLimits() != 1 {
+		t.Fatalf("checking the active cooldown counted a new rate limit: %v", err)
+	}
+	m.mu.Lock()
+	listCalls := m.listCalls
+	m.mu.Unlock()
+	if listCalls != 2 {
+		t.Fatalf("HTTP list requests = %d, want 2", listCalls)
 	}
 }
 

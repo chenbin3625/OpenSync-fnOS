@@ -38,10 +38,13 @@ func ScanRemote(
 }
 
 const (
-	scanRemoteMaxAttempts  = 3
-	scanRemoteBaseBackoff  = 300 * time.Millisecond
-	scanRemoteMaxRateLimit = 60 * time.Second
+	scanRemoteMaxAttempts = 3
+	scanRemoteBaseBackoff = 300 * time.Millisecond
 )
+
+func rateLimitDelay(pacer *provider.AdaptivePacer, err error) time.Duration {
+	return max(provider.RateLimitRetryAfter(err), pacer.CooldownRemaining())
+}
 
 func isScanRetryableError(err error) bool {
 	if err == nil {
@@ -69,27 +72,19 @@ func scanRemoteRetry(ctx context.Context, backend provider.Backend, fn func() er
 	var lastErr error
 	for attempt := 0; attempt < scanRemoteMaxAttempts; attempt++ {
 		if attempt > 0 {
-			if pacer != nil && errors.Is(lastErr, provider.ErrRateLimited) {
-				if err := pacer.Wait(ctx); err != nil {
-					return err
+			delay := provider.JitterDuration(scanRemoteBaseBackoff * time.Duration(1<<(attempt-1)))
+			if errors.Is(lastErr, provider.ErrRateLimited) {
+				delay = max(delay, rateLimitDelay(pacer, lastErr))
+				if delay > provider.MaxInlineRetryAfter {
+					return lastErr
 				}
-			} else {
-				delay := scanRemoteBaseBackoff * time.Duration(1<<(attempt-1))
-				var rlErr *provider.RateLimitError
-				if errors.As(lastErr, &rlErr) && rlErr.RetryAfter > 0 {
-					delay = rlErr.RetryAfter
-					if delay > scanRemoteMaxRateLimit {
-						delay = scanRemoteMaxRateLimit
-					}
-				}
-				delay = provider.JitterDuration(delay)
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
-				}
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -99,15 +94,7 @@ func scanRemoteRetry(ctx context.Context, backend provider.Backend, fn func() er
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if pacer != nil && errors.Is(err, provider.ErrRateLimited) {
-			var rlErr *provider.RateLimitError
-			var ra time.Duration
-			if errors.As(err, &rlErr) {
-				ra = rlErr.RetryAfter
-			}
-			pacer.OnRateLimit(ra)
-		}
+		lastErr = pacer.RecordRateLimit(err)
 		if !isScanRetryableError(err) {
 			return err
 		}

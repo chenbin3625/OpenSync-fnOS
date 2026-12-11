@@ -17,7 +17,7 @@ import {
 } from '@douyinfe/semi-icons';
 import type { RemoteItem } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
-import { DRIVER_META } from '../../lib/format';
+import { DRIVER_META, NUTSTORE_DAV_URL, isNutstoreWebDAV } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
 import ProviderIcon from '../ProviderIcon';
@@ -58,15 +58,16 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
   let cryptRemoteTarget: string;
 
   if (rm.driver === 'webdav') {
+    const nutstore = isNutstoreWebDAV(rm.driver, cfg.vendor);
     const vendor =
       cfg.vendor === 'nextcloud' || cfg.vendor === 'owncloud' ? cfg.vendor : 'other';
     baseSection = [
       '[myremote]',
       'type = webdav',
-      `url = ${cfg.url || 'https://dav.example.com/'}`,
+      `url = ${cfg.url?.trim() || (nutstore ? NUTSTORE_DAV_URL : 'https://dav.example.com/')}`,
       `vendor = ${vendor}`,
       `user = ${cfg.user || '<你的 WebDAV 用户名>'}`,
-      'pass = <用 rclone obscure 生成的 WebDAV 密码>',
+      `pass = <用 rclone obscure 生成的 ${nutstore ? '坚果云第三方应用密码' : 'WebDAV 密码'}密文>`,
     ].join('\n');
     cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
   } else if (rm.driver === 'onedrive') {
@@ -269,6 +270,15 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
             closeIcon={null}
             description="文件采用标准开源 rclone crypt 格式端到端加密。即便脱离本应用，您也可在任意电脑上使用官方 rclone CLI 配合个人备份口令独立解密恢复全部数据。"
           />
+          {isNutstoreWebDAV(remote.driver, remote.config?.vendor) && (
+            <Banner
+              fullMode={false}
+              type="warning"
+              bordered
+              closeIcon={null}
+              description="官方 rclone 的通用 WebDAV 配置只读取坚果云目录的第一页，每页最多 750 项。恢复大型目录时，请先用坚果云客户端同步完整的加密目录，再使用 rclone 的 local 后端进行本地解密。"
+            />
+          )}
 
           <Space wrap spacing={6}>
             <Tag size="small" color="grey" type="light">

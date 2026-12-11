@@ -249,8 +249,8 @@ func NewClient(opts provider.PikPakOptions) (*Client, error) {
 		userAgent = profile.userAgent
 	}
 	rootID := strings.TrimSpace(opts.RootFolderID)
-	if rootID != "" && (!provider.ValidRelativePath(rootID) || strings.Contains(rootID, "/")) {
-		return nil, errors.New("PikPak root_folder_id 包含无效字符")
+	if err := provider.ValidatePikPakRootFolderID(rootID); err != nil {
+		return nil, err
 	}
 
 	client := &Client{
@@ -388,7 +388,23 @@ func (c *Client) DeviceID() string { return c.deviceID }
 // TestConnection verifies the token and drive access with a lightweight quota call.
 func (c *Client) TestConnection(ctx context.Context) error {
 	var about aboutResponse
-	return c.doAPI(ctx, "查询账号", http.MethodGet, "/drive/v1/about", nil, nil, &about, true)
+	if err := c.doAPI(ctx, "查询账号", http.MethodGet, "/drive/v1/about", nil, nil, &about, true); err != nil {
+		return err
+	}
+	if c.rootID == "" || c.rootID == "root" {
+		return nil
+	}
+	file, err := c.getFile(ctx, c.rootID)
+	if err != nil {
+		if errors.Is(err, provider.ErrNotFound) {
+			return fmt.Errorf("%w: PikPak 根目录 %q 不存在或不可访问: %v", provider.ErrNotFound, c.rootID, err)
+		}
+		return fmt.Errorf("PikPak 根目录 %q 不可访问: %w", c.rootID, err)
+	}
+	if file.Kind != kindFolder {
+		return fmt.Errorf("%w: PikPak 根目录 %q 不是文件夹", provider.ErrNotFound, c.rootID)
+	}
+	return nil
 }
 
 func (c *Client) accessToken(ctx context.Context, rejected string) (string, error) {

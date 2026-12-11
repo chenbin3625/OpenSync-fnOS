@@ -247,9 +247,9 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 		response.Body.Close()
 		// A CDN rejection concerns the signed link and does not expire the account.
 		if response.StatusCode == http.StatusUnauthorized {
-			return responseError("下载", http.StatusForbidden, "")
+			return responseError("下载", http.StatusForbidden)
 		}
-		return responseError("下载", response.StatusCode, response.Header.Get("Retry-After"))
+		return responseError("下载", response.StatusCode)
 	})
 	if err != nil {
 		return nil, err
@@ -266,5 +266,6 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 			return nil, fmt.Errorf("沃盘下载跳过 %d 字节: %w", offset, err)
 		}
 	}
+	c.pacer.OnSuccess()
 	return response.Body, nil
 }

@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/backend/overview"
@@ -24,9 +26,11 @@ const (
 	nutstoreDAVURL        = "https://dav.jianguoyun.com/dav/"
 	nutstoreDefaultQPS    = 0.3 // 540 requests per 30 minutes, below the free-account quota of 600.
 	nutstoreRetryFallback = time.Minute
-	nutstoreRetryMaxWait  = 75 * time.Second
 	nutstoreRcloneName    = "opensync-nutstore"
 )
+
+// NutstoreDefaultConcurrency is the default for new tasks on the Nutstore preset.
+const NutstoreDefaultConcurrency = 1
 
 type nutstoreBackend struct {
 	endpoint *url.URL
@@ -34,6 +38,18 @@ type nutstoreBackend struct {
 	pass     string
 	client   *http.Client
 	pacer    *AdaptivePacer
+	release  func()
+}
+
+type nutstoreAccount struct {
+	host string
+	port uint64
+	user string
+}
+
+type nutstoreAccountPacer struct {
+	pacer     *AdaptivePacer
+	openRates map[float64]int
 }
 
 var (
@@ -56,14 +72,21 @@ func init() {
 	})
 }
 
-func isNutstoreWebDAV(spec RemoteSpec) bool {
-	return spec.Driver == DriverWebDAV && strings.EqualFold(strings.TrimSpace(spec.Config["vendor"]), "nutstore")
+// IsNutstoreWebDAV reports whether the remote uses the Nutstore WebDAV preset.
+func IsNutstoreWebDAV(driver DriverType, vendor string) bool {
+	return driver == DriverWebDAV && strings.EqualFold(strings.TrimSpace(vendor), "nutstore")
 }
 
-func newNutstoreBackend(ctx context.Context, cfg map[string]string, proxy string, insecureSkipVerify bool, pacer *AdaptivePacer) (*nutstoreBackend, error) {
+// ValidateNutstoreConfig checks the credentials and endpoint without making a request.
+func ValidateNutstoreConfig(cfg map[string]string) error {
+	_, _, _, err := parseNutstoreConfig(cfg)
+	return err
+}
+
+func parseNutstoreConfig(cfg map[string]string) (string, string, *url.URL, error) {
 	user, pass := strings.TrimSpace(cfg["user"]), strings.TrimSpace(cfg["pass"])
-	if user == "" || strings.Contains(user, ":") || pass == "" {
-		return nil, errors.New("坚果云 WebDAV 需要账号和第三方应用密码")
+	if user == "" || user == "********" || strings.ContainsAny(user, ":\x00\r\n") || pass == "" || pass == "********" {
+		return "", "", nil, errors.New("请填写有效的坚果云账号和第三方应用密码")
 	}
 	rawURL := strings.TrimSpace(cfg["url"])
 	if rawURL == "" {
@@ -71,22 +94,86 @@ func newNutstoreBackend(ctx context.Context, cfg map[string]string, proxy string
 	}
 	endpoint, err := url.Parse(rawURL)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||
-		endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+		endpoint.ForceQuery || endpoint.RawQuery != "" || strings.Contains(rawURL, "#") ||
 		!ValidTaskRoot(endpoint.Path) || strings.Contains(strings.ToLower(endpoint.EscapedPath()), "%2f") {
-		return nil, errors.New("坚果云 WebDAV 地址必须是 HTTPS 目录地址")
+		return "", "", nil, errors.New("坚果云 WebDAV 地址必须是 HTTPS 目录地址")
+	}
+	if port := endpoint.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return "", "", nil, errors.New("坚果云 WebDAV 地址的端口必须在 1 到 65535 之间")
+		}
 	}
 	endpoint.Path, endpoint.RawPath = strings.TrimSuffix(endpoint.Path, "/")+"/", ""
+	return user, pass, endpoint, nil
+}
+
+func (f *Factory) openNutstore(ctx context.Context, spec RemoteSpec, proxy string, insecureSkipVerify bool) (*nutstoreBackend, error) {
+	user, pass, endpoint, err := parseNutstoreConfig(spec.Config)
+	if err != nil {
+		return nil, err
+	}
+	pacer, release := f.acquireNutstorePacer(spec, endpoint, user)
 	client := fshttp.NewClient(buildRcloneContext(ctx, proxy, insecureSkipVerify))
-	b := &nutstoreBackend{endpoint: endpoint, user: user, pass: pass, client: client, pacer: pacer}
+	b := &nutstoreBackend{endpoint: endpoint, user: user, pass: pass, client: client, pacer: pacer, release: release}
 	client.CheckRedirect = b.checkRedirect
 	return b, nil
+}
+
+func (f *Factory) acquireNutstorePacer(spec RemoteSpec, endpoint *url.URL, user string) (*AdaptivePacer, func()) {
+	port := uint64(443)
+	if value := endpoint.Port(); value != "" {
+		port, _ = strconv.ParseUint(value, 10, 16)
+	}
+	key := nutstoreAccount{
+		host: strings.ToLower(strings.TrimSuffix(endpoint.Hostname(), ".")),
+		port: port,
+		user: strings.ToLower(user),
+	}
+	qps := resolveEffectiveQPS(spec)
+	f.pacerMu.Lock()
+	defer f.pacerMu.Unlock()
+	if f.nutstorePacers == nil {
+		f.nutstorePacers = make(map[nutstoreAccount]*nutstoreAccountPacer)
+	}
+	if f.pacers == nil {
+		f.pacers = make(map[string]remotePacer)
+	}
+	account := f.nutstorePacers[key]
+	if account == nil {
+		account = &nutstoreAccountPacer{pacer: NewAdaptivePacer(qps, 4), openRates: make(map[float64]int)}
+		f.nutstorePacers[key] = account
+	}
+	if len(account.openRates) == 0 || qps < account.pacer.BaseQPS() {
+		account.pacer.UpdateBaseQPS(qps)
+	}
+	account.openRates[qps]++
+	f.pacers[strings.TrimSpace(spec.ID)] = remotePacer{pacer: account.pacer, nutstore: true}
+	return account.pacer, sync.OnceFunc(func() {
+		f.pacerMu.Lock()
+		defer f.pacerMu.Unlock()
+		if account.openRates[qps] > 1 {
+			account.openRates[qps]--
+			return
+		}
+		delete(account.openRates, qps)
+		// Retain the pacer even when idle so reopening preserves tokens and cooldown.
+		if len(account.openRates) > 0 {
+			var lowest float64
+			for rate := range account.openRates {
+				if lowest == 0 || rate < lowest {
+					lowest = rate
+				}
+			}
+			account.pacer.UpdateBaseQPS(lowest)
+		}
+	})
 }
 
 func (b *nutstoreBackend) Pacer() *AdaptivePacer { return b.pacer }
 
 func (b *nutstoreBackend) Capabilities() Capabilities {
 	caps := DefaultCapabilities(DriverWebDAV)
-	caps.DefaultConcurrency = 1
+	caps.DefaultConcurrency = NutstoreDefaultConcurrency
 	caps.DefaultQPS = b.pacer.BaseQPS()
 	return caps
 }
@@ -181,12 +268,12 @@ func (b *nutstoreBackend) request(ctx context.Context, method string, target *ur
 		if retryAfter <= 0 {
 			retryAfter = nutstoreRetryFallback
 		}
-		b.pacer.onRateLimit(retryAfter, 0)
+		limited := b.pacer.RecordRateLimit(&RateLimitError{RetryAfter: retryAfter, Message: fmt.Sprintf("nutstore %s HTTP %d", method, resp.StatusCode)})
 		wait := b.pacer.CooldownRemaining()
 		deadline, hasDeadline := ctx.Deadline()
 		if attempt >= 3 || (method != "PROPFIND" && method != http.MethodGet) ||
-			wait > nutstoreRetryMaxWait || (hasDeadline && time.Until(deadline) <= wait) {
-			return nil, &RateLimitError{RetryAfter: wait, Message: fmt.Sprintf("nutstore %s HTTP %d", method, resp.StatusCode)}
+			wait > MaxInlineRetryAfter || (hasDeadline && time.Until(deadline) <= wait) {
+			return nil, limited
 		}
 	}
 }
@@ -387,5 +474,6 @@ func (b *nutstoreBackend) TestConnection(ctx context.Context) error {
 
 func (b *nutstoreBackend) Close() error {
 	b.client.CloseIdleConnections()
+	b.release()
 	return nil
 }

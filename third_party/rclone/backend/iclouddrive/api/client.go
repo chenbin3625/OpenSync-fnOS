@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
-	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/lib/rest"
 )
 
@@ -25,6 +25,15 @@ const (
 	authEndpoint  = "https://idmsa.apple.com/appleauth/auth"
 )
 
+type endpoints struct{ base, setup, auth string }
+
+func endpointsForDomain(domain string) endpoints {
+	if strings.EqualFold(domain, "iCloud.com.cn") {
+		return endpoints{"https://www.icloud.com.cn", "https://setup.icloud.com.cn/setup/ws/1", "https://idmsa.apple.com.cn/appleauth/auth"}
+	}
+	return endpoints{baseEndpoint, setupEndpoint, authEndpoint}
+}
+
 // Webservice keys in AccountInfo.Webservices map
 const (
 	WsDrive  = "drivews"
@@ -33,6 +42,23 @@ const (
 )
 
 type sessionSave func(*Session)
+
+// ErrAuthExpired means the caller must obtain a new trust token or correct its credentials.
+var ErrAuthExpired = errors.New("iCloud authentication expired or invalid")
+
+// ResponseError retains the HTTP status and backoff hint without exposing the response body.
+type ResponseError struct {
+	StatusCode int
+	RetryAfter string
+}
+
+func (e *ResponseError) Error() string {
+	return fmt.Sprintf("iCloud HTTP %d %s", e.StatusCode, http.StatusText(e.StatusCode))
+}
+
+func responseError(resp *http.Response) error {
+	return &ResponseError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
+}
 
 // Client defines the client configuration
 type Client struct {
@@ -45,28 +71,35 @@ type Client struct {
 	sessionSaveCallback sessionSave
 
 	drive *DriveService
-	mu    sync.Mutex // protects drive and Authenticate
+	mu    sync.RWMutex // protects authentication state while requests are in flight
 }
 
 // New creates a new iCloud API client and initializes its HTTP session
 // pcsWSKey scopes PCS cookie acquisition to the caller's webservice (WsDrive, WsPhotos);
 // empty string skips PCS entirely
-func New(appleID, password, trustToken string, clientID string, cookies []*http.Cookie, sessionSaveCallback sessionSave, remoteName string, pcsWSKey string) (*Client, error) {
+func New(ctx context.Context, appleID, password, trustToken string, clientID string, cookies []*http.Cookie, sessionSaveCallback sessionSave, remoteName string, pcsWSKey string) *Client {
+	if remoteName != "" {
+		remoteName = filepath.Base(remoteName)
+	}
+	session := NewSession(ctx)
 	icloud := &Client{
 		appleID:             strings.ToLower(appleID), // Apple SRP requires lowercase in client-side proof
 		password:            password,
-		remoteName:          filepath.Base(remoteName),
+		remoteName:          remoteName,
 		pcsWSKey:            pcsWSKey,
-		srv:                 rest.NewClient(fshttp.NewClient(context.Background())),
-		Session:             NewSession(),
+		srv:                 session.srv,
+		Session:             session,
 		sessionSaveCallback: sessionSaveCallback,
 	}
 
 	icloud.Session.TrustToken = trustToken
 	icloud.Session.Cookies = cookies
 	icloud.Session.ClientID = clientID
-	return icloud, nil
+	return icloud
 }
+
+// CloseIdleConnections releases connections opened by this client.
+func (c *Client) CloseIdleConnections() { c.Session.httpClient.CloseIdleConnections() }
 
 // DriveService returns the DriveService instance, creating it on first call
 func (c *Client) DriveService() (*DriveService, error) {
@@ -84,19 +117,47 @@ func (c *Client) DriveService() (*DriveService, error) {
 
 // Request makes a request to the iCloud API, re-authenticating on 401/421
 func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, response any) (resp *http.Response, err error) {
+	body, seekable := opts.Body.(io.Seeker)
+	var start int64
+	if seekable {
+		start, err = body.Seek(0, io.SeekCurrent)
+		seekable = err == nil
+	}
+	c.mu.RLock()
+	// Re-read cookies after acquiring the lock in case another request refreshed them.
+	opts.ExtraHeaders = c.Session.GetHeaders(opts.ExtraHeaders)
+	opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
 	resp, err = c.Session.Request(ctx, opts, request, response)
+	c.mu.RUnlock()
 	if err != nil && resp != nil {
 		// 401/421 = session expired, 423 = missing PCS cookies (ADP)
 		if resp.StatusCode == 401 || resp.StatusCode == 421 || resp.StatusCode == 423 {
-			err = c.Authenticate(ctx)
+			err = c.authenticate(ctx, true)
 			if err != nil {
 				return nil, err
 			}
 
+			c.mu.RLock()
+			defer c.mu.RUnlock()
 			if c.Session.Requires2FA() {
-				return nil, errors.New("trust token expired, please reauth")
+				return nil, fmt.Errorf("%w: trust token expired, please reauthorize", ErrAuthExpired)
 			}
-			return c.Session.Request(ctx, opts, request, response)
+			if opts.Body != nil {
+				if !seekable {
+					return nil, errors.New("iCloud session refreshed, retry the request with a new body")
+				}
+				if _, err := body.Seek(start, io.SeekStart); err != nil {
+					return nil, fmt.Errorf("rewind iCloud request after authentication: %w", err)
+				}
+			}
+			headers := c.Session.GetHeaders(nil)
+			for _, key := range []string{"Cookie", "Origin", "Referer"} {
+				opts.ExtraHeaders[key] = headers[key]
+			}
+			resp, err = c.Session.Request(ctx, opts, request, response)
+			if err != nil && resp != nil && (resp.StatusCode == 401 || resp.StatusCode == 421) {
+				return resp, fmt.Errorf("%w: %w", ErrAuthExpired, err)
+			}
 		}
 	}
 	return resp, err
@@ -104,70 +165,86 @@ func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, respo
 
 // Authenticate authenticates the client, reusing existing session if valid
 func (c *Client) Authenticate(ctx context.Context) error {
+	return c.authenticate(ctx, false)
+}
+
+func (c *Client) authenticate(ctx context.Context, refresh bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.authenticateSession(ctx); err != nil {
+	if err := c.authenticateSession(ctx, refresh); err != nil {
 		return err
+	}
+	if c.Session.Requires2FA() {
+		return nil
 	}
 
 	// Ensure PCS cookies after any successful auth path (ADP accounts)
-	acquired, err := c.Session.ensurePCSCookies(ctx, c.pcsWSKey)
+	_, err := c.Session.ensurePCSCookies(ctx, c.pcsWSKey)
 	if err != nil {
 		return err
 	}
-	if acquired && c.sessionSaveCallback != nil {
+	if c.sessionSaveCallback != nil {
 		c.sessionSaveCallback(c.Session)
 	}
 	return nil
 }
 
 // authenticateSession establishes a valid session via the cheapest available path
-func (c *Client) authenticateSession(ctx context.Context) error {
+func (c *Client) authenticateSession(ctx context.Context, refresh bool) error {
 	// Skip /validate round-trip when saved session has cookies + service endpoints
 	// Native client behavior: use cached session, reauth lazily on 401/421
-	if c.Session.Cookies != nil && len(c.Session.AccountInfo.Webservices) > 0 {
+	if !refresh && len(c.Session.Cookies) > 0 && len(c.Session.AccountInfo.Webservices) > 0 {
 		fs.Debugf(nil, "iclouddrive: reusing saved session")
 		return nil
 	}
 	// Try loading cached service endpoints to avoid /validate round-trip (~5s)
-	if c.Session.Cookies != nil && c.loadCachedWebservices() {
+	if !refresh && len(c.Session.Cookies) > 0 && c.loadCachedWebservices() {
 		fs.Debugf(nil, "iclouddrive: reusing session with cached endpoints")
 		return nil
 	}
-	if c.Session.Cookies != nil {
-		if err := c.Session.ValidateSession(ctx); err == nil {
+	if len(c.Session.Cookies) > 0 {
+		err := c.Session.ValidateSession(ctx)
+		if err == nil {
 			fs.Debugf(nil, "iclouddrive: valid session, no need to reauth")
 			c.saveCachedWebservices()
 			return nil
 		}
-		c.Session.Cookies = nil
+		var status *ResponseError
+		if !errors.As(err, &status) || (status.StatusCode != 400 && status.StatusCode != 401 && status.StatusCode != 403 && status.StatusCode != 421) {
+			return err
+		}
 	}
 
 	fs.Debugf(nil, "iclouddrive: authenticating")
-	err := c.Session.SignIn(ctx, c.appleID, c.password)
-	if err != nil {
-		return err
-	}
-
-	// If 2FA is required, skip AuthWithToken - caller must complete 2FA first
-	if c.Session.Requires2FA() {
-		return nil
-	}
-
-	err = c.Session.AuthWithToken(ctx)
-	if err == nil {
-		c.saveCachedWebservices()
-		if c.sessionSaveCallback != nil {
-			c.sessionSaveCallback(c.Session)
+	for range 2 {
+		c.Session.clearLogin()
+		if err := c.Session.SignIn(ctx, c.appleID, c.password); err != nil {
+			return err
+		}
+		// The caller completes 2FA before accountLogin.
+		if c.Session.Requires2FA() {
+			return nil
+		}
+		err := c.Session.AuthWithToken(ctx)
+		if err == nil {
+			c.saveCachedWebservices()
+			return nil
+		}
+		if !errors.Is(err, ErrDomainChanged) {
+			return err
 		}
 	}
-	return err
+	return errors.New("iCloud account domain changed repeatedly")
 }
 
 // loadCachedWebservices loads service endpoints from disk cache
 func (c *Client) loadCachedWebservices() bool {
-	data, err := os.ReadFile(filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName, "webservices.json"))
+	dir := c.CacheDir()
+	if dir == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "webservices.json"))
 	if err != nil {
 		return false
 	}
@@ -184,19 +261,24 @@ func (c *Client) loadCachedWebservices() bool {
 
 // saveCachedWebservices persists service endpoints to disk
 func (c *Client) saveCachedWebservices() {
-	if len(c.Session.AccountInfo.Webservices) == 0 {
-		return
+	if dir := c.CacheDir(); dir != "" && len(c.Session.AccountInfo.Webservices) > 0 {
+		saveJSONCache(dir, "webservices.json", c.Session.AccountInfo.Webservices)
 	}
-	saveJSONCache(filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName), "webservices.json", c.Session.AccountInfo.Webservices)
 }
 
 // CacheDir returns the disk cache directory for this remote
 func (c *Client) CacheDir() string {
+	if c.remoteName == "" {
+		return ""
+	}
 	return filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName)
 }
 
 // ClearCacheDir removes all disk cache files for a remote
 func ClearCacheDir(remoteName string) {
+	if remoteName == "" {
+		return
+	}
 	dir := filepath.Join(config.GetCacheDir(), cacheSubdir, filepath.Base(remoteName))
 	if err := os.RemoveAll(dir); err != nil {
 		fs.Debugf(nil, "iclouddrive: failed to clear cache: %v", err)

@@ -21,12 +21,16 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/aliyundrive"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud189"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wopan"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
@@ -62,7 +66,7 @@ type Server struct {
 	wpsVerifyOptionsHook           func(*provider.WPSOptions)
 	guangyapanVerifyOptionsHook    func(*guangyapan.Options)
 	guangyapanDeviceAuthConfigHook func(*guangyapan.DeviceAuthConfig)
-	sftpHostKeyFn                  func(ctx context.Context, host, port string) (provider.SFTPHostKeyResult, error)
+	sftpHostKeyFn                  func(ctx context.Context, host, port, proxyURL string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook            func(*s3.Options)
 	pikpakVerifyOptionsHook        func(*provider.PikPakOptions)
 	updateAPIBaseURL               string
@@ -719,6 +723,10 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
+	if err := validateRemoteQPS(&rawReq.RateLimitQPS, rawReq.Config); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_RATE_LIMIT", err.Error())
+		return
+	}
 
 	pollingInterval := 1800
 	if rawReq.PollingIntervalSec != nil {
@@ -783,80 +791,115 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	if req.Config == nil {
 		req.Config = map[string]string{}
 	}
+	if provider.IsNutstoreWebDAV(provider.DriverType(req.Driver), req.Config["vendor"]) {
+		if err := provider.ValidateNutstoreConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_NUTSTORE_CONFIG", err.Error())
+			return
+		}
+	}
 	switch req.Driver {
-	case "webdav", "quark", "uc", "pan123", "cloud189", "cloud139", "pan115", "aliyundrive", "baidupan", "onedrive", "gdrive":
+	case string(provider.DriverWebDAV):
+		if err := provider.ValidateWebDAVConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
+			return
+		}
+	case "quark", "onedrive":
+	case string(provider.DriverGDrive):
+		if err := provider.ValidateGDriveConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CONFIG", err.Error())
+			return
+		}
+		delete(req.Config, "callback_url")
+		delete(req.Config, "auth_code")
+	case string(provider.DriverUC):
+		if err := quark.ValidateUCConfig(req.Config["cookie"], req.Config["root_folder_id"], req.Config["base_url"]); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_UC_CONFIG", err.Error())
+			return
+		}
+	case string(provider.DriverPan123):
+		opts := pan123RemoteOptions(req.Config)
+		if err := opts.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PAN123_CONFIG", err.Error())
+			return
+		}
+	case string(provider.DriverCloud139):
+		if raw, ok := req.Config["root_folder_id"]; ok {
+			req.Config["root_folder_id"] = cloud139.NormalizeRootFolderID(raw)
+		}
+		if err := cloud139.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CLOUD139_CONFIG", err.Error())
+			return
+		}
+	case "pan115":
+		if err := pan115.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PAN115_CONFIG", err.Error())
+			return
+		}
+	case string(provider.DriverAliyunDrive):
+		if err := aliyundrive.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_ALIYUNDRIVE_CONFIG", err.Error())
+			return
+		}
+	case "baidupan":
+		if err := provider.ValidateBaiduPanConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_BAIDUPAN_CONFIG", err.Error())
+			return
+		}
+	case "cloud189":
+		if err := cloud189.ValidateConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CLOUD189_CONFIG", err.Error())
+			return
+		}
 	case string(provider.DriverDropbox), string(provider.DriverMega), string(provider.DriverPCloud), string(provider.DriverICloudDrive):
 		driver := provider.DriverType(req.Driver)
 		if err := provider.ValidateInternationalRcloneConfig(driver, req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_RCLONE_DRIVER_CONFIG", err.Error())
 			return
 		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(driver).DefaultQPS
-		}
 	case string(provider.DriverWopan):
-		refresh := strings.TrimSpace(req.Config["refresh_token"])
-		access := strings.TrimSpace(req.Config["access_token"])
-		if (refresh == "" || refresh == "********") && len(access) < provider.WopanMinAccessTokenLength {
-			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", "请填写沃盘 Refresh Token 或至少 16 字节的 Access Token")
+		if err := wopan.ValidateConfig(req.Config, req.Config["access_token"]); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_WOPAN_CONFIG", err.Error())
 			return
 		}
+		wopan.NormalizeConfig(req.Config)
 	case string(provider.DriverCtFile):
 		if err := ctfile.ValidateConfig(req.Config["session"], req.Config["cloud_type"], req.Config["root_folder_id"]); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_CTFILE_CONFIG", err.Error())
 			return
-		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverCtFile).DefaultQPS
 		}
 	case string(provider.DriverHuaweiDrive):
 		if err := provider.ValidateHuaweiDriveConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_HUAWEI_DRIVE_CONFIG", err.Error())
 			return
 		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverHuaweiDrive).DefaultQPS
-		}
 	case string(provider.DriverWPS):
 		if err := wps.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_WPS_CONFIG", err.Error())
 			return
-		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverWPS).DefaultQPS
 		}
 	case string(provider.DriverXunlei):
 		if err := xunlei.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_XUNLEI_CONFIG", err.Error())
 			return
 		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverXunlei).DefaultQPS
-		}
 	case string(provider.DriverGuangYaPan):
 		if err := guangyapan.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_GUANGYAPAN_CONFIG", err.Error())
 			return
-		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverGuangYaPan).DefaultQPS
 		}
 	case string(provider.DriverPikPak):
 		if err := provider.ValidatePikPakConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_PIKPAK_CONFIG", err.Error())
 			return
 		}
-		if req.RateLimitQPS <= 0 {
-			req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverPikPak).DefaultQPS
-		}
 	case "sftp":
-		if strings.TrimSpace(req.Config["host"]) == "" || strings.TrimSpace(req.Config["user"]) == "" {
-			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", "SFTP 主机地址与用户名不能为空")
+		if err := provider.NormalizeSFTPConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_SFTP_CONFIG", err.Error())
 			return
 		}
 	case "smb":
-		if strings.TrimSpace(req.Config["host"]) == "" {
-			writeError(w, http.StatusBadRequest, "INVALID_SMB_CONFIG", "SMB 主机地址不能为空")
+		if err := provider.ValidateSMBConfig(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_SMB_CONFIG", err.Error())
 			return
 		}
 	case "s3":
@@ -870,21 +913,9 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "UNSUPPORTED_DRIVER", fmt.Sprintf("不支持的网盘驱动: %s", req.Driver))
 		return
 	}
-	if (req.Driver == "quark" || req.Driver == "uc") && req.RateLimitQPS <= 0 {
-		req.RateLimitQPS = 2.0
-	}
-	if req.Driver == "pan123" && req.RateLimitQPS <= 0 {
-		req.RateLimitQPS = 3.0
-	}
-	if (req.Driver == "cloud189" || req.Driver == "cloud139" || req.Driver == "aliyundrive" || req.Driver == "baidupan") && req.RateLimitQPS <= 0 {
-		req.RateLimitQPS = 3.0
-	}
-	if req.Driver == "pan115" && req.RateLimitQPS <= 0 {
-		req.RateLimitQPS = 1.5
-	}
-	if req.Driver == string(provider.DriverWopan) && req.RateLimitQPS <= 0 {
-		req.RateLimitQPS = provider.DefaultCapabilities(provider.DriverWopan).DefaultQPS
-	}
+	req.RateLimitQPS = provider.EffectiveQPS(provider.RemoteSpec{
+		Driver: provider.DriverType(req.Driver), Config: req.Config, RateLimitQPS: req.RateLimitQPS,
+	})
 	req.ID = ulid.Make().String()
 	if err := s.store.CreateRemote(r.Context(), s.cipher, req); err != nil {
 		writeError(w, http.StatusBadRequest, "REMOTE_CREATE_FAILED", err.Error())
@@ -896,6 +927,22 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusCreated, newRemoteResponse(created))
+}
+
+func validateRemoteQPS(qps *float64, cfg map[string]string) error {
+	if qps != nil {
+		if err := provider.ValidateConfiguredQPS(*qps); err != nil {
+			return err
+		}
+	}
+	if raw := strings.TrimSpace(cfg["rate_limit_qps"]); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return errors.New("rate_limit_qps 必须是数字")
+		}
+		return provider.ValidateConfiguredQPS(value)
+	}
+	return nil
 }
 
 func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {
@@ -1083,6 +1130,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的路径分隔符或目录段")
 		return
 	}
+	if err := s.validateTaskSMBRoot(r.Context(), req.RemoteID, req.RemotePath); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", err.Error())
+		return
+	}
 	if err := s.validateTaskCompression(r.Context(), req.RemoteID, req.CompressionEnabled); err != nil {
 		writeError(w, http.StatusBadRequest, "COMPRESSION_UNSUPPORTED", err.Error())
 		return
@@ -1123,6 +1174,14 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MaxFileSizeBytes > 0 && req.MinFileSizeBytes > req.MaxFileSizeBytes {
 		req.MinFileSizeBytes = req.MaxFileSizeBytes
+	}
+	if req.Concurrency <= 0 {
+		remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "TASK_CREATE_FAILED", err.Error())
+			return
+		}
+		req.Concurrency = provider.DefaultRemoteConcurrency(provider.DriverType(remote.Driver), remote.Config)
 	}
 	req.LocalPath = validLocal
 	req.ID = ulid.Make().String()

@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -120,8 +119,8 @@ var (
 func NewClient(opts Options) (*Client, error) {
 	accessToken := strings.TrimSpace(opts.AccessToken)
 	refreshToken := strings.TrimSpace(opts.RefreshToken)
-	if !usableCredential(accessToken) && !usableCredential(refreshToken) {
-		return nil, fmt.Errorf("%w: 迅雷云盘需要 Access Token 或 Refresh Token", provider.ErrAuthExpired)
+	if err := validateClientConfig(accessToken, refreshToken, opts.APIBaseURL, opts.AuthBaseURL); err != nil {
+		return nil, err
 	}
 	if !usableCredential(accessToken) {
 		accessToken = ""
@@ -252,21 +251,31 @@ func NewClient(opts Options) (*Client, error) {
 	return client, nil
 }
 
-// ValidateConfig checks the minimum Xunlei credential fields accepted by the API.
+// ValidateConfig checks the saved Xunlei credentials and endpoint settings.
 func ValidateConfig(config map[string]string) error {
-	if config == nil {
-		return fmt.Errorf("%w: 迅雷云盘需要 Access Token 或 Refresh Token", provider.ErrAuthExpired)
+	if err := validateClientConfig(config["access_token"], config["refresh_token"], config["api_base_url"], config["auth_base_url"]); err != nil {
+		return err
 	}
-	access := strings.TrimSpace(config["access_token"])
-	refresh := strings.TrimSpace(config["refresh_token"])
+	_, err := provider.ParseXunleiTokenExpiry(config["token_expires_at"])
+	return err
+}
+
+func validateClientConfig(access, refresh, apiBaseURL, authBaseURL string) error {
 	if !usableCredential(access) && !usableCredential(refresh) {
 		return fmt.Errorf("%w: 迅雷云盘需要 Access Token 或 Refresh Token", provider.ErrAuthExpired)
 	}
-	if rawExp := strings.TrimSpace(config["token_expires_at"]); rawExp != "" {
-		if _, err := time.Parse(time.RFC3339, rawExp); err != nil {
-			if _, errNano := time.Parse(time.RFC3339Nano, rawExp); errNano != nil {
-				return fmt.Errorf("迅雷云盘 token_expires_at 必须为 RFC3339 时间: %w", err)
-			}
+	for _, endpoint := range []struct{ field, value string }{
+		{"api_base_url", apiBaseURL},
+		{"auth_base_url", authBaseURL},
+	} {
+		value := strings.TrimSpace(endpoint.value)
+		if value == "" {
+			continue
+		}
+		u, err := url.Parse(value)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(value, "#") {
+			return fmt.Errorf("迅雷云盘 %s 必须为不含凭据、查询参数或片段的 HTTP(S) 地址", endpoint.field)
 		}
 	}
 	return nil
@@ -274,7 +283,7 @@ func ValidateConfig(config map[string]string) error {
 
 func usableCredential(value string) bool {
 	value = strings.TrimSpace(value)
-	if value == "" || value == "********" {
+	if value == "" || value == "[REDACTED]" {
 		return false
 	}
 	for _, r := range value {
@@ -358,8 +367,9 @@ func (c *Client) accessToken(ctx context.Context, rejected string) (string, erro
 
 	if c.onCredentialUpdate != nil {
 		changes := map[string]string{
-			"access_token":  c.auth.accessToken,
-			"refresh_token": c.auth.refreshToken,
+			"access_token":     c.auth.accessToken,
+			"refresh_token":    c.auth.refreshToken,
+			"token_expires_at": "",
 		}
 		if !c.auth.expiresAt.IsZero() {
 			changes["token_expires_at"] = c.auth.expiresAt.Format(time.RFC3339)
@@ -391,20 +401,14 @@ func (c *Client) refreshAccessToken(ctx context.Context, refreshToken string) (*
 	req.Header = c.baseHeaders()
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doPaced(req)
 	if err != nil {
-		return nil, fmt.Errorf("迅雷云盘刷新凭据请求失败: %w", unwrapURLError(err))
+		return nil, fmt.Errorf("迅雷云盘刷新凭据请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseSize))
 	if readErr != nil {
 		return nil, fmt.Errorf("读取迅雷云盘刷新凭据响应失败: %w", readErr)
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, &provider.RateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
-			Message:    "迅雷云盘刷新凭据被限频",
-		}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, fmt.Errorf("%w: 迅雷云盘 Refresh Token 已失效", provider.ErrAuthExpired)
@@ -423,7 +427,24 @@ func (c *Client) refreshAccessToken(ctx context.Context, refreshToken string) (*
 	if strings.TrimSpace(token.AccessToken) == "" {
 		return nil, fmt.Errorf("%w: 迅雷云盘刷新凭据返回空 Access Token", provider.ErrAuthExpired)
 	}
+	c.pacer.OnSuccess()
 	return &token, nil
+}
+
+func (c *Client) doPaced(req *http.Request) (*http.Response, error) {
+	if err := c.pacer.Wait(req.Context()); err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, unwrapURLError(err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_ = resp.Body.Close()
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return nil, c.pacer.RecordRateLimit(&provider.RateLimitError{RetryAfter: retryAfter, Message: "迅雷云盘请求被限频"})
+	}
+	return resp, nil
 }
 
 func (c *Client) do(
@@ -452,9 +473,6 @@ func (c *Client) do(
 
 	var rejected string
 	for attempt := 0; attempt < 3; attempt++ {
-		if err := c.pacer.Wait(ctx); err != nil {
-			return err
-		}
 		token := ""
 		if withAuth {
 			token, err = c.accessToken(ctx, rejected)
@@ -490,9 +508,9 @@ func (c *Client) do(
 			}
 		}
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.doPaced(req)
 		if err != nil {
-			return fmt.Errorf("迅雷云盘 %s 请求失败: %w", method, unwrapURLError(err))
+			return fmt.Errorf("迅雷云盘 %s 请求失败: %w", method, err)
 		}
 		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseSize))
 		_ = resp.Body.Close()
@@ -500,20 +518,15 @@ func (c *Client) do(
 			return fmt.Errorf("读取迅雷云盘 %s 响应失败: %w", method, readErr)
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			c.pacer.OnRateLimit(retryAfter)
-			return &provider.RateLimitError{RetryAfter: retryAfter, Message: "迅雷云盘请求被限频"}
-		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			apiErr := parseAPIError(resp.StatusCode, rawBody, operation)
 			if apiErr == nil {
-				c.pacer.OnSuccess()
 				if out != nil && len(bytes.TrimSpace(rawBody)) > 0 {
 					if err := json.Unmarshal(rawBody, out); err != nil {
 						return fmt.Errorf("解析迅雷云盘响应失败: %w", err)
 					}
 				}
+				c.pacer.OnSuccess()
 				return nil
 			}
 			if withAuth && apiErr.requiresAuthRefresh() && attempt == 0 {
@@ -580,22 +593,6 @@ func unwrapURLError(err error) error {
 		return urlErr.Err
 	}
 	return err
-}
-
-func parseRetryAfter(raw string) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if when, err := http.ParseTime(raw); err == nil {
-		if d := time.Until(when); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 // APIError represents a Xunlei API error response.

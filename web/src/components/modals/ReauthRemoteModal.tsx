@@ -16,7 +16,7 @@ import {
 } from '@douyinfe/semi-ui';
 import { IconTickCircle, IconWifi } from '@douyinfe/semi-icons';
 import { api, type RemoteItem, type RemoteTestResult } from '../../lib/api';
-import { DRIVER_META, formatBytes, getQpsHintForDriver } from '../../lib/format';
+import { DRIVER_META, formatBytes, getQpsHintForDriver, MAX_CONNECTION_QPS } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { describeRemoteError } from '../../lib/remoteError';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
@@ -26,7 +26,6 @@ import {
   DriverAuthPanel,
   createDefaultDriverAuthState,
   createDriverAuthStateFromRemote,
-  getDefaultQpsForDriver,
   validateAndBuildDriverConfig,
   type DriverAuthState,
 } from '../wizard/CreateConnectionWizard';
@@ -75,7 +74,7 @@ export default function ReauthRemoteModal({
     const pMode = getProxyModeFromUrl(remote.proxy_url || '');
     setProxyMode(pMode);
     setCustomProxyUrl(pMode === 'custom' ? (remote.proxy_url || '').trim() : '');
-    setRateLimitQps(remote.rate_limit_qps || 0);
+    setRateLimitQps(remote.rate_limit_qps || Number(remote.config?.rate_limit_qps) || 0);
     setAuthState(createDriverAuthStateFromRemote(remote));
     setPreserveSyncHistory(true);
     setSavingAction(null);
@@ -139,14 +138,10 @@ export default function ReauthRemoteModal({
       return null;
     }
 
-    const defaultQps = getDefaultQpsForDriver(remote.driver, authState.wdVendor);
-    const effectiveQps =
-      defaultQps > 0 ? (rateLimitQps > 0 ? rateLimitQps : defaultQps) : Math.max(0, rateLimitQps);
-
     return {
       name: trimmedName,
       proxy_url: effectiveProxyUrl,
-      rate_limit_qps: effectiveQps,
+      rate_limit_qps: rateLimitQps,
       preserve_sync_history: preserveSyncHistory,
       ...(Object.keys(built.config).length > 0 ? { config: built.config } : {}),
     };
@@ -409,6 +404,7 @@ export default function ReauthRemoteModal({
               state={authState}
               existingConfig={remote?.config}
               proxyUrl={effectiveProxyUrl}
+              rateLimitQps={rateLimitQps}
               onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
             />
 
@@ -444,7 +440,7 @@ export default function ReauthRemoteModal({
                     <InputNumber
                       style={{ width: '100%', maxWidth: 220 }}
                       min={0}
-                      max={100}
+                      max={MAX_CONNECTION_QPS}
                       step={remote.driver === 'webdav' && authState.wdVendor === 'nutstore' ? 0.1 : 0.5}
                       value={rateLimitQps}
                       onChange={(val) => setRateLimitQps(Number(val) || 0)}

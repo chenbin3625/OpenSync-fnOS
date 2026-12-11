@@ -635,6 +635,48 @@ func TestOpenRangeRetryFallbackAndUnsatisfiable(t *testing.T) {
 			t.Fatalf("Open data=%q err=%v", data, err)
 		}
 	})
+
+	t.Run("429 triggers shared pacer cooldown", func(t *testing.T) {
+		pacer := provider.NewAdaptivePacer(100, 2)
+		var cdnCalls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/nd.bizuserres.s/v1/file/get_file_list":
+				writeTestJSON(t, w, http.StatusOK, map[string]any{
+					"code": 0,
+					"msg":  "success",
+					"data": map[string]any{
+						"total": 1,
+						"list":  []map[string]any{testFile("f1", "root", "video.bin", 11, 1)},
+					},
+				})
+			case "/api/nd.bizuserres.s/v1/get_res_download_url":
+				writeTestJSON(t, w, http.StatusOK, map[string]any{
+					"code": 0,
+					"msg":  "success",
+					"data": map[string]any{"signedURL": "http://" + r.Host + "/cdn/file"},
+				})
+			case "/cdn/file":
+				cdnCalls++
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(t, srv, Options{RootFolderID: "root", Pacer: pacer})
+		if _, err := client.Open(context.Background(), "video.bin", 0); !errors.Is(err, provider.ErrRateLimited) {
+			t.Fatalf("Open error = %v, want ErrRateLimited", err)
+		}
+		if pacer.CooldownRemaining() <= 0 {
+			t.Fatal("presigned download 429 must enter shared pacer cooldown")
+		}
+		if cdnCalls != 1 {
+			t.Fatalf("cdn calls = %d, want 1", cdnCalls)
+		}
+	})
 }
 
 func TestTokenRefreshOnForbiddenPersistsCredentials(t *testing.T) {
@@ -710,6 +752,121 @@ func TestTokenRefreshOnForbiddenPersistsCredentials(t *testing.T) {
 	}
 	if _, err := time.Parse(time.RFC3339, persisted["token_expires_at"]); err != nil {
 		t.Fatalf("token_expires_at = %q: %v", persisted["token_expires_at"], err)
+	}
+}
+
+func TestTokenRefreshPersistFailureRollsBack(t *testing.T) {
+	var mu sync.Mutex
+	var refreshCalls, listCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/nd.bizuserres.s/v1/file/get_file_list":
+			mu.Lock()
+			listCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"token expired"}`))
+		case "/account/v1/auth/token":
+			mu.Lock()
+			refreshCalls++
+			mu.Unlock()
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"access_token":  "new-access",
+				"refresh_token": "new-refresh",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"sub":           "new-sub",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	originalExpiry := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	client := newTestClient(t, srv, Options{
+		AccessToken:    "old-access",
+		RefreshToken:   "old-refresh",
+		TokenExpiresAt: originalExpiry,
+		RootFolderID:   "root",
+		OnCredentialUpdate: func(map[string]string) error {
+			return errors.New("sqlite write failed")
+		},
+	})
+	if _, err := client.List(context.Background(), "/"); err == nil || !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("List error = %v, want ErrAuthExpired", err)
+	}
+
+	client.authMu.Lock()
+	accessToken := client.auth.accessToken
+	refreshToken := client.auth.refreshToken
+	sub := client.auth.sub
+	expiresAt := client.auth.expiresAt
+	client.authMu.Unlock()
+	if accessToken != "old-access" || refreshToken != "old-refresh" || sub != "" || !expiresAt.Equal(originalExpiry) {
+		t.Fatalf("auth state changed after persistence failure: token=%q refresh=%q sub=%q expiry=%v",
+			accessToken, refreshToken, sub, expiresAt)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if refreshCalls != 1 || listCalls != 1 {
+		t.Fatalf("refresh calls=%d list calls=%d, want 1/1", refreshCalls, listCalls)
+	}
+}
+
+func TestTokenRefreshClearsStaleExpiry(t *testing.T) {
+	var mu sync.Mutex
+	var persisted map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/nd.bizuserres.s/v1/file/get_file_list":
+			if got := r.Header.Get("Authorization"); got != "Bearer new-access" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"token expired"}`))
+				return
+			}
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"code": 0,
+				"msg":  "success",
+				"data": map[string]any{"total": 0, "list": []any{}},
+			})
+		case "/account/v1/auth/token":
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"access_token": "new-access",
+				"token_type":   "Bearer",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv, Options{
+		AccessToken:    "old-access",
+		RefreshToken:   "old-refresh",
+		TokenExpiresAt: time.Now().Add(time.Hour),
+		RootFolderID:   "root",
+		OnCredentialUpdate: func(changes map[string]string) error {
+			mu.Lock()
+			persisted = changes
+			mu.Unlock()
+			return nil
+		},
+	})
+	if _, err := client.List(context.Background(), "/"); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	client.authMu.Lock()
+	expiresAt := client.auth.expiresAt
+	client.authMu.Unlock()
+	if !expiresAt.IsZero() {
+		t.Fatalf("expiresAt = %v, want zero after response without expires_in", expiresAt)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if value, ok := persisted["token_expires_at"]; !ok || value != "" {
+		t.Fatalf("persisted token_expires_at = %q (present=%t), want explicit clear", value, ok)
 	}
 }
 
@@ -824,6 +981,53 @@ func TestRootPathResolution(t *testing.T) {
 	}
 }
 
+func TestCheckRootVerifiesEffectiveRoot(t *testing.T) {
+	var mu sync.Mutex
+	var parentIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/nd.bizuserres.s/v1/file/get_file_list" {
+			http.NotFound(w, r)
+			return
+		}
+		body := decodeTestBody(t, r)
+		parentID, _ := body["parentId"].(string)
+		mu.Lock()
+		parentIDs = append(parentIDs, parentID)
+		mu.Unlock()
+		if parentID == "missing" {
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"code": 1, "msg": "文件不存在"})
+			return
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{
+			"code": 0,
+			"msg":  "success",
+			"data": map[string]any{"total": 0, "list": []any{}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv, Options{RootFolderID: "folder-id", RootPath: "/A/B"})
+	if err := client.CheckRoot(context.Background()); err != nil {
+		t.Fatalf("CheckRoot with RootFolderID: %v", err)
+	}
+	mu.Lock()
+	if len(parentIDs) != 1 || parentIDs[0] != "folder-id" {
+		t.Fatalf("CheckRoot should verify effective root_folder_id, parent ids = %#v", parentIDs)
+	}
+	parentIDs = nil
+	mu.Unlock()
+
+	missing := newTestClient(t, srv, Options{RootFolderID: "missing"})
+	if err := missing.CheckRoot(context.Background()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("CheckRoot missing folder error = %v, want ErrNotFound", err)
+	}
+
+	rootPath := newTestClient(t, srv, Options{RootPath: "/A/B"})
+	if err := rootPath.CheckRoot(context.Background()); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("CheckRoot missing root_path error = %v, want ErrNotFound", err)
+	}
+}
+
 func TestAccountInfoAndQuota(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -841,6 +1045,12 @@ func TestAccountInfoAndQuota(t *testing.T) {
 				"code": 0,
 				"msg":  "success",
 				"data": map[string]any{"totalSpaceSize": 1000, "usedSpaceSize": 400},
+			})
+		case "/api/nd.bizuserres.s/v1/file/get_file_list":
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"code": 0,
+				"msg":  "success",
+				"data": map[string]any{"total": 0, "list": []any{}},
 			})
 		default:
 			http.NotFound(w, r)

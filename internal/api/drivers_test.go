@@ -96,10 +96,19 @@ func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
 		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
 		return rec
 	}
-	if rec := request(http.MethodPost, "/api/v1/remotes", `{"driver":"wopan","name":"沃盘"}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("missing credentials: %d %s", rec.Code, rec.Body.String())
+	for _, config := range []string{
+		`{}`,
+		`{"refresh_token":" ******** ","access_token":"****************"}`,
+		`{"refresh_token":"mock-refresh-token","access_token":"short"}`,
+		`{"refresh_token":"mock-refresh-token","root_folder_id":"/a/b"}`,
+		`{"refresh_token":"mock-refresh-token","family_id":".."}`,
+	} {
+		body := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","config":%s}`, config)
+		if rec := request(http.MethodPost, "/api/v1/remotes", body); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_WOPAN_CONFIG") {
+			t.Fatalf("invalid configuration should fail on create: %d %s", rec.Code, rec.Body.String())
+		}
 	}
-	create := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","proxy_url":"direct","rate_limit_qps":1000,"config":{"refresh_token":"mock-initial-refresh-token","api_base_url":%q}}`, cloud.URL)
+	create := fmt.Sprintf(`{"driver":"wopan","name":"沃盘","proxy_url":"direct","rate_limit_qps":100,"config":{"refresh_token":"mock-initial-refresh-token","api_base_url":%q}}`, cloud.URL)
 	rec := request(http.MethodPost, "/api/v1/remotes", create)
 	var created struct {
 		Data store.Remote `json:"data"`
@@ -127,13 +136,40 @@ func TestWopanRemoteCreateTestBrowseAndReauth(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "备份") || refreshes.Load() != 1 {
 		t.Fatalf("browse refreshed connection: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":"mock-updated-refresh-token","access_token":"********","root_folder_id":"0","family_id":"","user_agent":"browser"}}`)
+	for _, config := range []string{`{"access_token":"short"}`, `{"root_folder_id":"../file"}`, `{"family_id":"group/subgroup"}`} {
+		if rec := request(http.MethodPut, base, `{"config":`+config+`}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid configuration should fail on edit: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":" ******** ","access_token":"[REDACTED]"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit with masked credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil || rem.Config["refresh_token"] != "mock-rotated-refresh-token" || rem.Config["access_token"] != "mock-rotated-access-token" || rem.Config["token_expires_at"] == "" {
+		t.Fatalf("masked edit damaged persisted credentials: %v", err)
+	}
+	rec = request(http.MethodPut, base, `{"preserve_sync_history":true,"config":{"refresh_token":"mock-updated-refresh-token","access_token":"********","token_expires_at":" ******** ","root_folder_id":"0","family_id":"","user_agent":"browser"}}`)
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "mock-updated-refresh-token") {
 		t.Fatalf("update refresh token: %d %s", rec.Code, rec.Body.String())
 	}
 	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
 	if err != nil || rem.Config["refresh_token"] != "mock-updated-refresh-token" || rem.Config["access_token"] != "" || rem.Config["token_expires_at"] != "" {
 		t.Fatalf("credential edit retained a stale access token: %v", err)
+	}
+
+	accessOnly := fmt.Sprintf(`{"driver":"wopan","name":"沃盘短期连接","proxy_url":"direct","config":{"refresh_token":"********","access_token":" mock-rotated-access-token ","api_base_url":%q}}`, cloud.URL)
+	rec = request(http.MethodPost, "/api/v1/remotes", accessOnly)
+	created.Data = store.Remote{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated || created.Data.Config["access_token"] != "********" || created.Data.RateLimitQPS != 3 {
+		t.Fatalf("access-only create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	rem, err = st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil || rem.Config["access_token"] != "mock-rotated-access-token" || rem.Config["refresh_token"] != "" {
+		t.Fatalf("access-only credentials saved incorrectly: %v", err)
+	}
+	if _, _, err := srv.probeRemoteConnection(ctx, rem, "direct", false); err != nil || refreshes.Load() != 1 {
+		t.Fatalf("read-only connection probe with valid access token: %v", err)
 	}
 }
 
@@ -146,7 +182,7 @@ func TestBaiduPanReauthClearsStaleAccessToken(t *testing.T) {
 	}
 
 	rec := request(http.MethodPost, "/api/v1/remotes",
-		`{"driver":"baidupan","name":"百度","config":{"refresh_token":"old-refresh","access_token":"old-access","token_expires_at":"2026-01-01T00:00:00Z"}}`)
+		`{"driver":"baidupan","name":"百度","config":{"client_id":"client","client_secret":"secret","refresh_token":"old-refresh","access_token":"old-access","token_expires_at":"2026-01-01T00:00:00Z"}}`)
 	var created struct {
 		Data store.Remote `json:"data"`
 	}
@@ -163,6 +199,54 @@ func TestBaiduPanReauthClearsStaleAccessToken(t *testing.T) {
 	}
 	if rem.Config["refresh_token"] != "new-refresh" || rem.Config["access_token"] != "" || rem.Config["token_expires_at"] != "" {
 		t.Fatalf("reauth retained stale credentials: %+v", rem.Config)
+	}
+}
+
+func TestPan115ConfigValidationUsesMergedConfig(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	ctx := context.Background()
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+
+	rec := request(http.MethodPost, "/api/v1/remotes",
+		`{"driver":"pan115","name":"115","config":{"access_token":"old-access","refresh_token":"old-refresh","token_expires_at":"2026-12-11T00:00:00Z"}}`)
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	base := "/api/v1/remotes/" + created.Data.ID
+
+	if rec := request(http.MethodPut, base, `{"config":{"root_folder_id":"42"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("update with stored credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	rem, err := st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rem.Config["access_token"] != "old-access" || rem.Config["refresh_token"] != "old-refresh" || rem.Config["root_folder_id"] != "42" {
+		t.Fatalf("stored credentials were not preserved: %+v", rem.Config)
+	}
+
+	if rec := request(http.MethodPut, base, `{"config":{"token_expires_at":"tomorrow"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "must be RFC3339") {
+		t.Fatalf("invalid expiry should fail validation: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPost, "/api/v1/remotes",
+		`{"driver":"pan115","name":"empty","config":{"root_folder_id":"0"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PAN115_CONFIG") {
+		t.Fatalf("create without credentials should fail: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if err := st.CreateRemote(ctx, cipher, store.Remote{
+		ID: "pan115-stale", Name: "stale", Driver: "pan115", Config: map[string]string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := request(http.MethodPut, "/api/v1/remotes/pan115-stale", `{"config":{"root_folder_id":"1"}}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "requires access_token or refresh_token") {
+		t.Fatalf("stored invalid config should not be bypassed: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -379,11 +463,72 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 		t.Fatalf("sftp secrets were not preserved on update: %+v", storedSFTP.Config)
 	}
 
+	// Invalid fingerprints, missing required fields, and inconsistent auth must
+	// be rejected instead of silently degrading to an unpinned connection.
+	for _, upd := range []string{
+		`{"config":{"host_keys":"SHA256:invalid-fingerprint"}}`,
+		`{"config":{"host":""}}`,
+		`{"config":{"user":""}}`,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(upd)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid SFTP update %s, got %d %s", upd, rec.Code, rec.Body.String())
+		}
+	}
+	storedSFTP, err = st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil || storedSFTP.Config["pass"] != "sftp-pw" || storedSFTP.Config["key_pem"] == "" {
+		t.Fatalf("invalid update changed stored SFTP config: %+v err=%v", storedSFTP.Config, err)
+	}
+
+	// Switching to password-only auth must remove stale key material so the
+	// stored config matches what the user selected and what test/run will use.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(`{"config":{"auth_mode":"password"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch sftp auth mode failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSFTP, err = st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil {
+		t.Fatalf("GetRemote sftp after auth switch: %v", err)
+	}
+	if storedSFTP.Config["auth_mode"] != "password" || storedSFTP.Config["pass"] != "sftp-pw" ||
+		storedSFTP.Config["key_pem"] != "" || storedSFTP.Config["key_file_pass"] != "" {
+		t.Fatalf("sftp password auth mode left stale key material: %+v", storedSFTP.Config)
+	}
+
+	// Clearing host_keys explicitly keeps the remote unpinned.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+sftpResp.Data.ID, strings.NewReader(`{"config":{"host_keys":""}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear sftp host_keys failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSFTP, err = st.GetRemote(ctx, cipher, sftpResp.Data.ID)
+	if err != nil || strings.TrimSpace(storedSFTP.Config["host_keys"]) != "" {
+		t.Fatalf("expected explicit empty host_keys, got %+v err=%v", storedSFTP.Config, err)
+	}
+
+	for _, payload := range []string{
+		`{"name":"Bad SFTP Auth","driver":"sftp","config":{"host":"nas.local","user":"alice","auth_mode":"password"}}`,
+		`{"name":"Bad SFTP Pin","driver":"sftp","config":{"host":"nas.local","user":"alice","pass":"pw","host_keys":"SHA256:invalid-fingerprint"}}`,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(payload)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid SFTP create %s, got %d %s", payload, rec.Code, rec.Body.String())
+		}
+	}
+
 	// 6. SMB validation, masking, and secret preservation on update.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad SMB","driver":"smb","config":{"user":"guest"}}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for SMB without host, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes", strings.NewReader(`{"name":"Bad SMB Port","driver":"smb","config":{"host":"192.168.1.30","port":"70000"}}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "1~65535") {
+		t.Fatalf("expected 400 for SMB invalid port, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	smbPayload := `{"name":"局域网 SMB","driver":"smb","proxy_url":"direct","config":{"host":"192.168.1.30","user":"nas","pass":"smb-pw","domain":"WORKGROUP"}}`
@@ -404,9 +549,26 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update smb remote failed: %d %s", rec.Code, rec.Body.String())
 	}
+	for _, badConfig := range []string{
+		`{"config":{"host":""}}`,
+		`{"config":{"host":"192.168.1.30","port":"smb"}}`,
+		`{"config":{"host":"smb://192.168.1.30"}}`,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+smbResp.Data.ID, strings.NewReader(badConfig)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for SMB update %s, got %d %s", badConfig, rec.Code, rec.Body.String())
+		}
+	}
 	storedSMB, err := st.GetRemote(ctx, cipher, smbResp.Data.ID)
 	if err != nil || storedSMB.Config["pass"] != "smb-pw" {
 		t.Fatalf("smb pass was not preserved on update: %+v err=%v", storedSMB.Config, err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(
+		`{"remote_id":"`+smbResp.Data.ID+`","local_path":"/tmp/smb-task","remote_path":"/"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "共享名称") {
+		t.Fatalf("expected 400 for SMB task root without share, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 7. S3 validation, masking, and secret preservation on update.
@@ -449,13 +611,23 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 	srv, st, cipher, handler := newDriversTestServer(t)
 
-	var gotPR atomic.Value
-	ucSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var rootProbes atomic.Int32
+	ucSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("pr") != "UCBrowser" || query.Get("fr") != "pc" || !query.Has("uc_param_str") ||
+			r.Header.Get("Origin") != "https://drive.uc.cn" || r.Referer() != "https://drive.uc.cn/" || r.UserAgent() != "OpenSync UC test" {
+			t.Errorf("unexpected UC protocol on %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/1/clouddrive/member":
-			gotPR.Store(r.URL.Query().Get("pr"))
-			http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "uc-rotated-999", Path: "/"})
-			w.Header().Set("Content-Type", "application/json")
+			if cookie, err := r.Cookie("__puus"); err != nil || cookie.Value != "uc-rotated-999" {
+				http.SetCookie(w, &http.Cookie{Name: "__puus", Value: "uc-rotated-999", Path: "/"})
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": 200, "code": 0,
 				"data": map[string]any{
@@ -465,26 +637,41 @@ func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 					"total_capacity": 8192,
 				},
 			})
+		case "/1/clouddrive/file/sort":
+			rootProbes.Add(1)
+			if cookie, err := r.Cookie("__puus"); err != nil || cookie.Value != "uc-rotated-999" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch query.Get("pdir_fid") {
+			case "uc-root-dir":
+				_, _ = io.WriteString(w, `{"status":200,"code":0,"data":{"list":[]},"metadata":{"_total":0}}`)
+			case "limited-dir":
+				w.Header().Set("Retry-After", "60")
+				_, _ = io.WriteString(w, `{"status":200,"code":31023,"message":"请求过于频繁"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer ucSrv.Close()
 
-	srv.quarkVerifyConfigHook = func(cfg *quark.Config) {
-		cfg.BaseURL = ucSrv.URL
-		cfg.AccountURL = ucSrv.URL
+	var gotQPS float64
+	srv.quarkVerifyConfigHook = func(cfg *quark.Config) { gotQPS = cfg.RateLimitQPS }
+	verify := func(root string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"cookie":"Cookie: __pus=abc; __puus=old;","provider":"uc","root_folder_id":%q,"proxy_url":"direct","base_url":%q,"user_agent":"OpenSync UC test","insecure_skip_verify":true,"rate_limit_qps":40}`, root, ucSrv.URL)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/verify", strings.NewReader(body)))
+		return rec
 	}
-
-	// Verify UC cookie endpoint.
-	body := `{"cookie":"__pus=abc; __puus=old","provider":"uc","proxy_url":"direct"}`
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/quark/verify", strings.NewReader(body)))
+	rec := verify("uc-root-dir")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("uc verify failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if got, _ := gotPR.Load().(string); got != "UCBrowser" {
-		t.Fatalf("expected pr=UCBrowser for UC provider, got %q", got)
+	if gotQPS != 40 || rootProbes.Load() == 0 {
+		t.Fatalf("manual verify used QPS=%v with %d root probes", gotQPS, rootProbes.Load())
 	}
 	var verifyResp struct {
 		Data struct {
@@ -497,18 +684,26 @@ func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 	if !verifyResp.Data.Valid || verifyResp.Data.Nickname != "UC用户" || !strings.Contains(verifyResp.Data.RefreshedCookie, "__puus=uc-rotated-999") {
 		t.Fatalf("unexpected uc verify response: %+v", verifyResp.Data)
 	}
+	if rec := verify("missing-dir"); rec.Code < http.StatusBadRequest || strings.Contains(rec.Body.String(), `"valid":true`) {
+		t.Fatalf("manual verify accepted a missing UC root: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := verify("limited-dir"); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "60" {
+		t.Fatalf("limited UC root verify = %d Retry-After=%q %s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+	}
 
-	// Test saved UC remote persists rotated cookie.
 	rem := store.Remote{
 		ID:       "uc-rem-1",
 		Name:     "UC Test",
 		Driver:   "uc",
 		ProxyURL: "direct",
 		Config: map[string]string{
-			"base_url": ucSrv.URL,
-			"cookie":   "__pus=abc; __puus=initial",
+			"base_url":             ucSrv.URL,
+			"cookie":               "__pus=abc; __puus=initial",
+			"root_folder_id":       "uc-root-dir",
+			"user_agent":           "OpenSync UC test",
+			"insecure_skip_verify": "yes",
+			"rate_limit_qps":       "80",
 		},
-		RateLimitQPS: 100,
 	}
 	if err := st.CreateRemote(context.Background(), cipher, rem); err != nil {
 		t.Fatalf("CreateRemote: %v", err)
@@ -521,6 +716,123 @@ func TestUCVerifyAndTestConnectionEndpoints(t *testing.T) {
 	updated, err := st.GetRemote(context.Background(), cipher, "uc-rem-1")
 	if err != nil || !strings.Contains(updated.Config["cookie"], "__puus=uc-rotated-999") {
 		t.Fatalf("expected rotated UC cookie persisted, got %+v err=%v", updated.Config, err)
+	}
+	if pacer := srv.factory.PacerFor(rem.ID); pacer == nil || pacer.BaseQPS() != 80 {
+		t.Fatalf("saved UC test did not apply legacy QPS 80 through the connection pacer")
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/uc-rem-1", strings.NewReader(`{"config":{"root_folder_id":"missing-dir"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save syntactically valid UC FID failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/uc-rem-1/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) {
+		t.Fatalf("saved test accepted a missing UC root: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUCRemoteConfigValidation(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	const remotes = "/api/v1/remotes"
+	for _, tc := range []struct{ name, config string }{
+		{"missing cookie", `{}`},
+		{"masked cookie", `{"cookie":"********"}`},
+		{"missing login fields", `{"cookie":"lang=zh; theme=dark"}`},
+		{"malformed cookie", `{"cookie":"__puus=sample\r\nX-Injected: true"}`},
+		{"root path", `{"cookie":"__puus=sample","root_folder_id":"/folder/path"}`},
+		{"invalid endpoint", `{"cookie":"__puus=sample","base_url":"https://example.invalid/api#"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"name":"UC","driver":"uc","config":%s}`, tc.config)
+			if rec := request(http.MethodPost, remotes, payload); rec.Code != http.StatusBadRequest {
+				t.Fatalf("invalid create = %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	rec := request(http.MethodPost, remotes, `{"name":"UC","driver":"uc","config":{"cookie":"__pus=sample","root_folder_id":"root_A-123"}}`)
+	var created struct{ Data store.Remote }
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &created) != nil || created.Data.ID == "" {
+		t.Fatalf("valid UC create = %d %s", rec.Code, rec.Body.String())
+	}
+	path := remotes + "/" + created.Data.ID
+	for _, config := range []string{`{"cookie":"invalid"}`, `{"root_folder_id":"dir id"}`, `{"base_url":"ftp://example.invalid"}`} {
+		if rec := request(http.MethodPut, path, `{"config":`+config+`}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid edit = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if rec := request(http.MethodPut, path, `{"config":{"cookie":"********","root_folder_id":"0"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("masked Cookie edit = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodPut, path, `{"config":{"cookie":" ","root_folder_id":""}}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear root edit = %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(t.Context(), cipher, created.Data.ID)
+	if err != nil || stored.Config["cookie"] != "__pus=sample" || stored.Config["root_folder_id"] != "" {
+		t.Fatalf("UC edit did not clear the root while preserving the Cookie: %v", err)
+	}
+}
+
+func TestUCFactoryPacesRequestsAcrossDirectAndCrypt(t *testing.T) {
+	const totalRequests = 6
+	requests := make(chan time.Time, totalRequests+1)
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if r.URL.Path != "/1/clouddrive/file/sort" || query.Get("pr") != "UCBrowser" || query.Get("pdir_fid") != "test-root" {
+			t.Errorf("unexpected UC request: %s", r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case requests <- time.Now():
+		default:
+			t.Error("too many UC requests")
+		}
+		page := query.Get("_page")
+		_, _ = fmt.Fprintf(w, `{"code":0,"data":{"list":[{"fid":%q,"file_name":%q,"dir":true}]},"metadata":{"_total":3}}`, "dir-"+page, "folder-"+page)
+	}))
+	defer cloud.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	factory := provider.NewFactory(nil, nil, nil)
+	factory.SetQuarkOpener(NewQuarkOpener())
+	spec := provider.RemoteSpec{
+		ID: "uc-request-qps", Driver: provider.DriverUC, ProxyURL: "direct", RateLimitQPS: 4,
+		Config: map[string]string{"base_url": cloud.URL, "cookie": "__puus=test", "root_folder_id": "test-root", "provider": "quark"},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	spec.CryptEnabled = true
+	spec.CryptConfig = map[string]string{"password": "fixture-secret", "filename_encryption": "off"}
+	wrapped, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrapped.Close()
+	for _, backend := range []provider.Backend{direct, wrapped} {
+		if entries, err := backend.List(provider.WithFreshMetadata(ctx), ""); err != nil || len(entries) != 3 {
+			t.Fatalf("UC list via %T = %d entries, %v", backend, len(entries), err)
+		}
+	}
+	if len(requests) != totalRequests {
+		t.Fatalf("UC sent %d requests, want %d", len(requests), totalRequests)
+	}
+	var times [totalRequests]time.Time
+	for i := range times {
+		times[i] = <-requests
+	}
+	// Four requests fit in the initial burst. The last two need 500 ms of refill.
+	if elapsed := times[totalRequests-1].Sub(times[0]); elapsed < 400*time.Millisecond {
+		t.Fatalf("six UC requests at 4 QPS finished in %v", elapsed)
 	}
 }
 
@@ -768,6 +1080,121 @@ func TestPan123VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 	_ = io.Discard
 }
 
+func TestPan123ProtocolSwitchPreservesVerifiedCredentials(t *testing.T) {
+	srv, st, cipher, handler := newDriversTestServer(t)
+	var limitListing atomic.Bool
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/sign_in":
+			var body struct{ Passport, Password string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Passport != "test-user" || body.Password != "test-password" {
+				t.Errorf("unexpected Web sign-in: %v", err)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":200,"data":{"token":"test-web-token"}}`)
+		case "/user/info":
+			if r.Header.Get("Authorization") != "Bearer test-web-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":0,"data":{"UID":81,"Nickname":"Web fixture","SpaceUsed":4,"SpacePermanent":10}}`)
+		case "/api/v1/user/info":
+			if r.Header.Get("Authorization") != "Bearer test-open-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":0,"data":{"uid":82,"nickname":"OpenAPI fixture","spaceUsed":4,"spacePermanent":10}}`)
+		case "/file/list/new", "/api/v2/file/list":
+			if r.URL.Query().Get("parentFileId") != "42" {
+				t.Errorf("configured root was not used: %q", r.URL.Query().Get("parentFileId"))
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if limitListing.Load() {
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if r.URL.Path == "/file/list/new" {
+				_, _ = io.WriteString(w, `{"code":0,"data":{"Next":"-1","Total":0,"InfoList":[]}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"code":0,"data":{"lastFileId":-1,"fileList":[]}}`)
+			}
+		default:
+			t.Errorf("unexpected 123Pan route %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloud.Close()
+	srv.pan123VerifyOptionsHook = func(opts *pan123.Options) {
+		opts.WebLoginURL, opts.WebAPIURL, opts.OpenAPIBaseURL = cloud.URL, cloud.URL, cloud.URL
+	}
+	ctx := t.Context()
+	rem := store.Remote{
+		ID: "pan123-switch", Name: "123Pan fixture", Driver: "pan123", ProxyURL: "direct", RateLimitQPS: 100,
+		Config: map[string]string{
+			"client_id": "old-id", "client_secret": "old-secret", "access_token": "old-token", "token_expires_at": "2027-01-01T00:00:00Z",
+			"root_folder_id": "42", "web_login_url": cloud.URL, "web_api_url": cloud.URL, "open_api_base_url": cloud.URL,
+		},
+	}
+	if err := st.CreateRemote(ctx, cipher, rem); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, suffix, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, method, "/api/v1/remotes/"+suffix, strings.NewReader(body)))
+		if rec.Code != status {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, suffix, rec.Code, status, rec.Body.String())
+		}
+		return rec
+	}
+	call(http.MethodPut, rem.ID, `{"config":{"protocol":"web","access_token":"********"}}`, http.StatusBadRequest)
+	stored, err := st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Config["access_token"] != "old-token" {
+		t.Fatalf("rejected switch modified stored credentials: %v", err)
+	}
+
+	webVerify := `{"protocol":"web","web_user":"test-user","web_password":"test-password","root_folder_id":"42","proxy_url":"direct"}`
+	openVerify := `{"protocol":"open_api","access_token":"test-open-token","root_folder_id":"42","proxy_url":"direct"}`
+	webResult := call(http.MethodPost, "pan123/verify", webVerify, http.StatusOK)
+	if !strings.Contains(webResult.Body.String(), `"access_token":"test-web-token"`) || strings.Contains(webResult.Body.String(), `"token_expires_at"`) {
+		t.Fatalf("unexpected Web verification result: %s", webResult.Body.String())
+	}
+	call(http.MethodPut, rem.ID, `{"config":{"protocol":"web","web_user":"test-user","web_password":"test-password","access_token":"test-web-token"}}`, http.StatusOK)
+	stored, err = st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Config["web_user"] != "test-user" || stored.Config["web_password"] != "test-password" || stored.Config["access_token"] != "test-web-token" || stored.Config["token_expires_at"] != "" || stored.Config["client_secret"] != "" {
+		t.Fatalf("Web switch did not store the new credentials and clear the old credentials: %v", err)
+	}
+	if result := call(http.MethodPost, rem.ID+"/test", "", http.StatusOK); !strings.Contains(result.Body.String(), `"uid":81`) || !strings.Contains(result.Body.String(), `"free_bytes":6`) {
+		t.Fatalf("saved Web verification: %s", result.Body.String())
+	}
+
+	limitListing.Store(true)
+	if result := call(http.MethodPost, "pan123/verify", webVerify, http.StatusTooManyRequests); result.Header().Get("Retry-After") != "30" || !strings.Contains(result.Body.String(), "PAN123_RATE_LIMITED") {
+		t.Fatalf("initial Web verification rate limit: %s %v", result.Body.String(), result.Header())
+	}
+	if result := call(http.MethodPost, rem.ID+"/test", "", http.StatusOK); result.Header().Get("Retry-After") != "30" || !strings.Contains(result.Body.String(), `"ok":false`) {
+		t.Fatalf("saved Web verification rate limit: %s %v", result.Body.String(), result.Header())
+	}
+	stored, err = st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Status != "error" || stored.Config["access_token"] != "test-web-token" {
+		t.Fatalf("saved Web status after rate limit = %q, err=%v", stored.Status, err)
+	}
+	limitListing.Store(false)
+
+	call(http.MethodPost, "pan123/verify", openVerify, http.StatusOK)
+	call(http.MethodPut, rem.ID, `{"config":{"protocol":"open_api","client_id":"new-id","client_secret":"new-secret","access_token":"test-open-token","token_expires_at":"2099-01-01T00:00:00Z"}}`, http.StatusOK)
+	stored, err = st.GetRemote(ctx, cipher, rem.ID)
+	if err != nil || stored.Config["client_id"] != "new-id" || stored.Config["client_secret"] != "new-secret" || stored.Config["access_token"] != "test-open-token" || stored.Config["token_expires_at"] != "2099-01-01T00:00:00Z" || stored.Config["web_password"] != "" {
+		t.Fatalf("OpenAPI switch did not store the new credentials and clear the old credentials: %v", err)
+	}
+	if result := call(http.MethodPost, rem.ID+"/test", "", http.StatusOK); !strings.Contains(result.Body.String(), `"uid":82`) || !strings.Contains(result.Body.String(), `"free_bytes":6`) {
+		t.Fatalf("saved OpenAPI verification: %s", result.Body.String())
+	}
+}
+
 func TestSFTPHostKeyEndpoint(t *testing.T) {
 	_, _, _, handler := newDriversTestServer(t)
 
@@ -851,6 +1278,11 @@ func TestSFTPHostKeyEndpoint(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_SFTP_HOST") {
 			t.Fatalf("expected 400 INVALID_SFTP_HOST for %s, got %d %s", bad, rec.Code, rec.Body.String())
 		}
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/sftp/hostkey", strings.NewReader(`{"host":"127.0.0.1","port":"22","proxy_url":"ftp://127.0.0.1:21"}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PROXY_URL") {
+		t.Fatalf("expected 400 INVALID_PROXY_URL, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Unreachable port -> 502 SFTP_HOSTKEY_FETCH_FAILED.
@@ -1163,5 +1595,194 @@ func TestCloud139VerifyQRAndTestRemote(t *testing.T) {
 	stored, err := st.GetRemote(context.Background(), cipher, "c139-rem-1")
 	if err != nil || stored.Config["authorization"] != validAuth || stored.Config["remove_way"] != "delete" {
 		t.Fatalf("cloud139 authorization not preserved on update: %+v err=%v", stored.Config, err)
+	}
+}
+
+func TestCloud139ReauthPreservesHistoryButRejectsAccountOrRootChange(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	oldExpiry := time.Now().Add(5 * 24 * time.Hour).UTC().Truncate(time.Second)
+	newExpiry := time.Now().Add(20 * 24 * time.Hour).UTC().Truncate(time.Second)
+	authFor := func(account string, expiresAt time.Time) string {
+		return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("pc:%s:a|b|c|%d", account, expiresAt.UnixMilli())))
+	}
+
+	remote := store.Remote{
+		ID:     "c139-reauth",
+		Name:   "Cloud139 Reauth",
+		Driver: "cloud139",
+		Config: map[string]string{
+			"authorization":    authFor("13900139000", oldExpiry),
+			"token_expires_at": oldExpiry.Format(time.RFC3339),
+			"root_folder_id":   "custom-root",
+		},
+		Status: "ready",
+	}
+	if err := st.CreateRemote(context.Background(), cipher, remote); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	if err := st.CreateTask(context.Background(), store.SyncTask{
+		ID: "c139-task", RemoteID: remote.ID, LocalPath: t.TempDir(), RemotePath: "/",
+		Mode: "oneway", Status: "idle",
+	}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if err := st.BatchUpdateBaseline(context.Background(), "c139-task", []store.TreeBaselineRow{{RelPath: "keep.txt", EntryType: "file", Size: 4}}, nil); err != nil {
+		t.Fatalf("BatchUpdateBaseline: %v", err)
+	}
+
+	update := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+remote.ID, strings.NewReader(body)))
+		return rec
+	}
+
+	newAuth := authFor("13900139000", newExpiry)
+	rec := update(fmt.Sprintf(`{"preserve_sync_history":true,"config":{"authorization":%q}}`, newAuth))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-account reauth should preserve history: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(context.Background(), cipher, remote.ID)
+	if err != nil {
+		t.Fatalf("GetRemote: %v", err)
+	}
+	if stored.Config["authorization"] != newAuth {
+		t.Fatalf("authorization was not updated: %+v", stored.Config)
+	}
+	if want := newExpiry.Format(time.RFC3339); stored.Config["token_expires_at"] != want {
+		t.Fatalf("token expiry = %q, want %q", stored.Config["token_expires_at"], want)
+	}
+	rows, err := st.LoadBaseline(context.Background(), "c139-task")
+	if err != nil || len(rows) != 1 || rows["keep.txt"].Size != 4 {
+		t.Fatalf("baseline after reauth: %+v err=%v", rows, err)
+	}
+
+	rec = update(fmt.Sprintf(`{"preserve_sync_history":true,"config":{"authorization":%q}}`, authFor("13900139999", newExpiry)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("different account must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = update(`{"preserve_sync_history":true,"config":{"root_folder_id":"other-root"}}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("root change must be rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = update(`{"preserve_sync_history":true,"config":{"root_folder_id":"custom-root","token_expires_at":""}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same root update should succeed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(context.Background(), cipher, remote.ID)
+	if err != nil {
+		t.Fatalf("GetRemote after root update: %v", err)
+	}
+	if stored.Config["token_expires_at"] != newExpiry.Format(time.RFC3339) {
+		t.Fatalf("empty token expiry should be re-derived from Authorization: %+v", stored.Config)
+	}
+}
+
+func TestCloud189CredentialRefreshPersistsRotatedFields(t *testing.T) {
+	_, st, cipher, _ := newDriversTestServer(t)
+	ctx := context.Background()
+	const id = "rem-cloud189-refresh"
+	if err := st.CreateRemote(ctx, cipher, store.Remote{
+		ID:     id,
+		Name:   "天翼续期",
+		Driver: "cloud189",
+		Config: map[string]string{
+			"access_token":   "old-access",
+			"refresh_token":  "old-refresh",
+			"device_id":      "old-device",
+			"user_finger":    "old-finger",
+			"session_key":    "old-session",
+			"session_secret": "old-secret",
+		},
+	}); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	initial, err := st.GetRemote(ctx, cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := provider.NewCredentialUpdater(provider.RemoteSpec{
+		ID:       id,
+		Revision: initial.Revision,
+		Driver:   provider.DriverCloud189,
+		Config:   initial.Config,
+	}, func(remoteID string, revision int64, expected, changes map[string]string) error {
+		return st.UpdateRemoteConfig(ctx, cipher, remoteID, revision, expected, changes)
+	})
+	if err := update(map[string]string{
+		"access_token":  "new-access",
+		"refresh_token": "new-refresh",
+	}); err != nil {
+		t.Fatalf("token refresh persistence: %v", err)
+	}
+	rotated := map[string]string{
+		"user_finger":    "new-finger",
+		"session_key":    "new-session",
+		"session_secret": "new-secret",
+	}
+	if err := update(rotated); err != nil {
+		t.Fatalf("session refresh persistence: %v", err)
+	}
+	stored, err := st.GetRemote(ctx, cipher, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range rotated {
+		if got := stored.Config[key]; got != want {
+			t.Fatalf("stored %s = %q, want %q", key, got, want)
+		}
+	}
+	if stored.Config["access_token"] != "new-access" || stored.Config["refresh_token"] != "new-refresh" {
+		t.Fatalf("token refresh was not retained: %+v", stored.Config)
+	}
+}
+
+func TestCloud189CreateEditValidationAndRootClear(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	ctx := context.Background()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes",
+		strings.NewReader(`{"name":"空天翼","driver":"cloud189","config":{}}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_CLOUD189_CONFIG") {
+		t.Fatalf("empty cloud189 config accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes",
+		strings.NewReader(`{"name":"天翼根目录","driver":"cloud189","config":{"type":"personal","username":"user","password":"pass","root_folder_id":"custom-root"}}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create cloud189: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Data store.Remote `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Data.Config["root_folder_id"] != "custom-root" {
+		t.Fatalf("unexpected created root: %+v", created.Data.Config)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID,
+		strings.NewReader(`{"config":{"type":"bogus"}}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "unsupported space type") {
+		t.Fatalf("invalid cloud189 edit accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/"+created.Data.ID,
+		strings.NewReader(`{"config":{"root_folder_id":"-11"}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear cloud189 root: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err := st.GetRemote(ctx, cipher, created.Data.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Config["root_folder_id"] != "-11" {
+		t.Fatalf("root_folder_id = %q, want cleared default -11", stored.Config["root_folder_id"])
 	}
 }

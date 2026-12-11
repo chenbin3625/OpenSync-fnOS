@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rclone/rclone/fs"
 )
 
 type huaweiDriveFile struct {
@@ -24,6 +26,7 @@ type huaweiDriveFile struct {
 	SHA256      string       `json:"sha256"`
 	ContentHash string       `json:"contentHash"`
 	ETag        string       `json:"etag"`
+	Version     json.Number  `json:"version,omitempty"`
 	EditedTime  time.Time    `json:"editedTime"`
 	CreatedTime time.Time    `json:"createdTime"`
 	Recycled    bool         `json:"recycled"`
@@ -42,6 +45,9 @@ func (f huaweiDriveFile) entry(rel, parentID string) (RemoteEntry, error) {
 	}
 	if e.ModTime.IsZero() {
 		e.ModTime = f.CreatedTime
+	}
+	if version, err := f.Version.Int64(); err == nil && version > 0 {
+		e.ETag = "huawei-version:" + strconv.FormatInt(version, 10)
 	}
 	if e.IsDir {
 		return e, nil
@@ -325,6 +331,46 @@ func (b *huaweiDriveBackend) DeleteIfUnchanged(ctx context.Context, remotePath s
 	return b.delete(ctx, remotePath, &expected)
 }
 
+var errHuaweiConditionalDirectory = fmt.Errorf("%w: 华为云空间无法在移入回收站时原子检查目录是否为空", ErrUnsupported)
+
+type huaweiDriveRcloneBackend struct{ *RcloneBackend }
+
+func (b *huaweiDriveRcloneBackend) DeleteIfUnchanged(ctx context.Context, remotePath string, expected RemoteEntry) error {
+	rel, err := huaweiPath(remotePath)
+	if err != nil {
+		return err
+	}
+	if rel == "" || expected.IsDir {
+		return errHuaweiConditionalDirectory
+	}
+	if b.compressionEnabled {
+		return fmt.Errorf("%w: 华为云空间无法原子删除压缩文件及其元数据", ErrUnsupported)
+	}
+	if expected.RemoteID == "" || (expected.ETag == "" && expected.Hash == "" && expected.ModTime.IsZero()) {
+		return fmt.Errorf("%w: 华为云空间文件 %q 缺少条件删除所需的版本凭据", ErrUnsupported, rel)
+	}
+	rctx := b.withConfig(ctx)
+	obj, err := b.rfs.NewObject(rctx, rel)
+	if errors.Is(err, fs.ErrorIsDir) {
+		return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+	}
+	if err != nil {
+		return ClassifyError(err)
+	}
+	if !MatchesRemoteVersion(expected, b.objectToRemoteEntry(rctx, obj)) {
+		return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+	}
+	raw, ok := unwrapObject(obj).(*providerObject)
+	if !ok {
+		return fmt.Errorf("%w: 华为云空间无法读取 %q 的原始文件版本", ErrUnsupported, rel)
+	}
+	native, ok := raw.fs.backend.(*huaweiDriveBackend)
+	if !ok {
+		return fmt.Errorf("%w: 华为云空间无法读取 %q 的原始文件版本", ErrUnsupported, rel)
+	}
+	return native.DeleteIfUnchanged(ctx, raw.fs.fullPath(raw.remote), raw.entry)
+}
+
 func (b *huaweiDriveBackend) delete(ctx context.Context, remotePath string, expected *RemoteEntry) error {
 	rel, err := huaweiPath(remotePath)
 	if err != nil {
@@ -337,12 +383,30 @@ func (b *huaweiDriveBackend) delete(ctx context.Context, remotePath string, expe
 	if err != nil {
 		return err
 	}
-	entry, err := file.entry(rel, strings.Join(file.Parents, ""))
-	if err != nil {
-		return err
-	}
-	if expected != nil && !MatchesRemoteVersion(*expected, entry) {
-		return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+	var headers http.Header
+	if expected != nil {
+		entry, err := file.entry(rel, strings.Join(file.Parents, ""))
+		if err != nil {
+			return err
+		}
+		// Snapshots saved before Files:update used version can still carry the HTTP ETag.
+		if expected.ETag != "" && expected.ETag == file.ETag {
+			entry.ETag = file.ETag
+		}
+		if !MatchesRemoteVersion(*expected, entry) {
+			return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+		}
+		if file.isDir() {
+			return errHuaweiConditionalDirectory
+		}
+		version, err := file.Version.Int64()
+		if err != nil || version <= 0 || expected.RemoteID == "" ||
+			(expected.ETag == "" && expected.Hash == "" && expected.ModTime.IsZero()) {
+			return fmt.Errorf("%w: 华为云空间文件 %q 缺少条件删除所需的版本凭据", ErrUnsupported, rel)
+		}
+		headers = make(http.Header)
+		headers.Set("baseVersion", strconv.FormatInt(version, 10))
+		headers.Set("mergeStrategy", "save-if-unchanged")
 	}
 	if file.isDir() {
 		children, err := b.listChildren(ctx, file.ID, "")
@@ -354,7 +418,7 @@ func (b *huaweiDriveBackend) delete(ctx context.Context, remotePath string, expe
 		}
 	}
 	var result huaweiDriveFile
-	err = b.jsonRequest(ctx, http.MethodPatch, huaweiFileURL(b.endpoints.api, file.ID, huaweiFields()), huaweiWriteMetadata{Recycled: true}, &result)
+	err = b.jsonRequestWithHeaders(ctx, http.MethodPatch, huaweiFileURL(b.endpoints.api, file.ID, huaweiFields()), headers, huaweiWriteMetadata{Recycled: true}, &result)
 	if err == nil && (result.ID != file.ID || !result.Recycled) {
 		return fmt.Errorf("%w: 华为云空间未确认 %q 已进入回收站", ErrRecoveryRequired, rel)
 	}
@@ -418,7 +482,15 @@ func (b *huaweiDriveBackend) Move(ctx context.Context, srcPath, dstPath string) 
 }
 
 func (b *huaweiDriveBackend) Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
-	entry, err := b.Stat(ctx, remotePath)
+	rel, err := huaweiPath(remotePath)
+	if err != nil {
+		return nil, err
+	}
+	file, err := b.resolve(ctx, rel, false)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := file.entry(rel, "")
 	if err != nil {
 		return nil, err
 	}
@@ -431,8 +503,8 @@ func (b *huaweiDriveBackend) Open(ctx context.Context, remotePath string, offset
 	}
 	headers := make(http.Header)
 	headers.Set("Accept-Encoding", "identity")
-	if entry.ETag != "" {
-		headers.Set("If-Match", entry.ETag)
+	if file.ETag != "" {
+		headers.Set("If-Match", file.ETag)
 	}
 	if offset > 0 {
 		headers.Set("Range", fmt.Sprintf("bytes=%d-", offset))

@@ -12,11 +12,6 @@ import (
 	"github.com/rclone/rclone/fs/config/obscure"
 )
 
-const (
-	// ICloudDriveDefaultClientID mirrors rclone's default iCloud web client ID.
-	ICloudDriveDefaultClientID = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
-)
-
 // Exposed for tests without reaching Apple's production endpoints.
 var icloudDriveConfigFn = rcloneicloud.Config
 
@@ -35,6 +30,7 @@ type ICloudDriveAuthStep struct {
 	Done       bool                    `json:"done"`
 	AppleID    string                  `json:"apple_id,omitempty"`
 	ClientID   string                  `json:"client_id,omitempty"`
+	Region     string                  `json:"region,omitempty"`
 	TrustToken string                  `json:"trust_token,omitempty"`
 	Cookies    string                  `json:"cookies,omitempty"`
 }
@@ -63,27 +59,41 @@ func (m *icloudDriveAuthMapper) Set(key, value string) {
 // ICloudDriveAuthSession owns one non-interactive rclone iCloud config session.
 type ICloudDriveAuthSession struct {
 	mu           sync.Mutex
-	name         string
 	appleID      string
 	clientID     string
+	proxyURL     string
+	insecureTLS  bool
 	pendingState string
 	mapper       *icloudDriveAuthMapper
 }
 
-// NewICloudDriveAuthSession creates an in-memory iCloud authentication session.
-func NewICloudDriveAuthSession(name, appleID, password, clientID string) (*ICloudDriveAuthSession, error) {
-	appleID = strings.TrimSpace(appleID)
-	clientID = strings.TrimSpace(clientID)
+type ICloudDriveAuthOptions struct {
+	AppleID            string `json:"apple_id"`
+	Password           string `json:"password"`
+	ClientID           string `json:"client_id"`
+	Region             string `json:"region"`
+	ProxyURL           string `json:"proxy_url"`
+	InsecureSkipVerify bool   `json:"insecure_skip_verify"`
+}
+
+// NewICloudDriveAuthSession snapshots the network settings for the entire authorization.
+func NewICloudDriveAuthSession(opts ICloudDriveAuthOptions) (*ICloudDriveAuthSession, error) {
+	appleID := strings.TrimSpace(opts.AppleID)
+	clientID := strings.TrimSpace(opts.ClientID)
 	if appleID == "" {
 		return nil, errors.New("iCloud Apple ID 不能为空")
 	}
-	if strings.TrimSpace(password) == "" {
+	if strings.TrimSpace(opts.Password) == "" {
 		return nil, errors.New("iCloud 主密码不能为空")
 	}
-	if clientID == "" {
-		clientID = ICloudDriveDefaultClientID
+	region, err := NormalizeICloudRegion(opts.Region)
+	if err != nil {
+		return nil, err
 	}
-	obscuredPassword, err := obscure.Obscure(password)
+	if err := ValidateProxySetting(opts.ProxyURL); err != nil {
+		return nil, err
+	}
+	obscuredPassword, err := obscure.Obscure(opts.Password)
 	if err != nil {
 		return nil, fmt.Errorf("加密 iCloud 密码: %w", err)
 	}
@@ -92,12 +102,14 @@ func NewICloudDriveAuthSession(name, appleID, password, clientID string) (*IClou
 		"apple_id":  appleID,
 		"password":  obscuredPassword,
 		"client_id": clientID,
+		"region":    region,
 	}}
 	return &ICloudDriveAuthSession{
-		name:     name,
-		appleID:  appleID,
-		clientID: clientID,
-		mapper:   mapper,
+		appleID:     appleID,
+		clientID:    clientID,
+		proxyURL:    opts.ProxyURL,
+		insecureTLS: opts.InsecureSkipVerify,
+		mapper:      mapper,
 	}, nil
 }
 
@@ -123,8 +135,9 @@ func (s *ICloudDriveAuthSession) Continue(ctx context.Context, result string) (*
 }
 
 func (s *ICloudDriveAuthSession) advanceLocked(ctx context.Context, in fs.ConfigIn) (*ICloudDriveAuthStep, error) {
+	ctx = buildRcloneContext(ctx, s.proxyURL, s.insecureTLS)
 	for attempt := 0; attempt < 8; attempt++ {
-		out, err := icloudDriveConfigFn(ctx, s.name, s.mapper, in)
+		out, err := icloudDriveConfigFn(ctx, "", s.mapper, in)
 		if err != nil {
 			return nil, err
 		}
@@ -162,6 +175,7 @@ func (s *ICloudDriveAuthSession) advanceLocked(ctx context.Context, in fs.Config
 func (s *ICloudDriveAuthSession) finishLocked() (*ICloudDriveAuthStep, error) {
 	trustToken, _ := s.mapper.Get("trust_token")
 	cookies, _ := s.mapper.Get("cookies")
+	region, _ := s.mapper.Get("region")
 	if strings.TrimSpace(trustToken) == "" {
 		return nil, errors.New("iCloud 登录完成但未获取到 trust_token，请重试或改用手动 Token 导入")
 	}
@@ -170,6 +184,7 @@ func (s *ICloudDriveAuthSession) finishLocked() (*ICloudDriveAuthStep, error) {
 		Done:       true,
 		AppleID:    s.appleID,
 		ClientID:   s.clientID,
+		Region:     region,
 		TrustToken: strings.TrimSpace(trustToken),
 		Cookies:    strings.TrimSpace(cookies),
 	}, nil

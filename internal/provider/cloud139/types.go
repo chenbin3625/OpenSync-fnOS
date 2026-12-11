@@ -485,6 +485,44 @@ func normalizeRootFolderID(raw string) string {
 	return s
 }
 
+// NormalizeRootFolderID canonicalizes the configured personal-cloud root.
+func NormalizeRootFolderID(raw string) string {
+	return normalizeRootFolderID(raw)
+}
+
+// ValidateConfig validates the credential and enum fields accepted by the API and UI.
+func ValidateConfig(config map[string]string) error {
+	auth := firstNonEmpty(config["authorization"], config["access_token"])
+	if auth == "" || auth == "********" {
+		return fmt.Errorf("%w: Authorization 不能为空", ErrInvalidConfig)
+	}
+	if _, err := ParseAuthorization(auth); err != nil {
+		return err
+	}
+	if raw := strings.TrimSpace(config["token_expires_at"]); raw != "" {
+		if _, err := time.Parse(time.RFC3339Nano, raw); err != nil {
+			if _, err = time.Parse(time.RFC3339, raw); err != nil {
+				return fmt.Errorf("%w: token_expires_at 必须为 RFC3339 时间", ErrInvalidConfig)
+			}
+		}
+	}
+	if raw := strings.TrimSpace(config["client_type"]); raw != "" {
+		switch strings.ToLower(raw) {
+		case ClientTypePC, ClientTypeWeb, "9", "13":
+		default:
+			return fmt.Errorf("%w: client_type 必须为 pc 或 web", ErrInvalidConfig)
+		}
+	}
+	if raw := strings.TrimSpace(config["remove_way"]); raw != "" {
+		switch strings.ToLower(raw) {
+		case RemoveWayTrash, RemoveWayDelete:
+		default:
+			return fmt.Errorf("%w: remove_way 必须为 trash 或 delete", ErrInvalidConfig)
+		}
+	}
+	return nil
+}
+
 func normalizeClientType(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case ClientTypeWeb, "9":

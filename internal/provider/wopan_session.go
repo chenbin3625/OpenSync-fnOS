@@ -10,6 +10,15 @@ import (
 
 const WopanMinAccessTokenLength = 16
 
+// NormalizeWopanToken treats masked values as missing credentials.
+func NormalizeWopanToken(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.Trim(value, "*") == "" || value == "[REDACTED]" {
+		return ""
+	}
+	return value
+}
+
 // WopanSession coordinates rotating credentials and file publication across
 // backend instances opened for the same saved connection revision.
 type WopanSession struct {
@@ -21,8 +30,8 @@ type WopanSession struct {
 }
 
 func NewWopanSession(token OAuthToken, persist func(map[string]string) error) *WopanSession {
-	token.AccessToken = strings.TrimSpace(token.AccessToken)
-	token.RefreshToken = strings.TrimSpace(token.RefreshToken)
+	token.AccessToken = NormalizeWopanToken(token.AccessToken)
+	token.RefreshToken = NormalizeWopanToken(token.RefreshToken)
 	return &WopanSession{token: token, persist: persist}
 }
 

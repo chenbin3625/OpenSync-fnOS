@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,11 +21,17 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/aliyundrive"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud189"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/ctfile"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/guangyapan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan115"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wopan"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/wps"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/xunlei"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
@@ -37,6 +45,7 @@ type oneDriveDeviceSession struct {
 	Region     string
 	TenantID   string
 	ClientID   string
+	DriveID    string
 	DeviceCode string
 	ProxyURL   string
 	ExpiresAt  time.Time
@@ -47,6 +56,7 @@ type oneDrivePKCESession struct {
 	TenantID     string
 	ClientID     string
 	ClientSecret string
+	DriveID      string
 	RedirectURI  string
 	State        string
 	Verifier     string
@@ -313,11 +323,7 @@ func (s *Server) openRemoteBackendWithProxyOptions(
 	if err != nil {
 		return nil, err
 	}
-	factory := s.factory
-	if !persistCredentialRefresh && (driver == provider.DriverOneDrive || driver == provider.DriverGDrive) {
-		factory = provider.NewFactory(s.factory.Storage(), nil, nil)
-	}
-	return factory.Open(ctx, provider.RemoteSpec{
+	return s.factory.Open(ctx, provider.RemoteSpec{
 		ID:                    rem.ID,
 		Revision:              rem.Revision,
 		Driver:                driver,
@@ -333,6 +339,84 @@ func (s *Server) openRemoteBackendWithProxyOptions(
 		RemoteRoot:            remotePath,
 		SkipCredentialRefresh: !persistCredentialRefresh,
 	})
+}
+
+func (s *Server) validateSMBTaskRoot(ctx context.Context, rem store.Remote, remotePath string) error {
+	if rem.Driver != string(provider.DriverSMB) {
+		return nil
+	}
+	clean := strings.Trim(strings.TrimSpace(remotePath), "/")
+	if clean == "" {
+		return errors.New("SMB 任务根必须包含共享名称，请从顶层共享列表中选择")
+	}
+	share := strings.SplitN(clean, "/", 2)[0]
+	proxyURL, _, err := s.remoteProxySnapshot(ctx, rem)
+	if err != nil {
+		return err
+	}
+	probe := withoutCrypt(rem)
+	backend, err := s.openRemoteBackendWithProxyOptions(ctx, probe, "", &proxyURL, false, false, "", 0)
+	if err != nil {
+		return fmt.Errorf("SMB 共享校验失败: %w", err)
+	}
+	defer backend.Close()
+	entries, err := backend.List(ctx, "")
+	if err != nil {
+		return fmt.Errorf("SMB 共享校验失败: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir && strings.EqualFold(strings.TrimSpace(entry.Name), share) {
+			return nil
+		}
+	}
+	return fmt.Errorf("SMB 共享 %q 不可用，请从顶层共享列表中选择", share)
+}
+
+func withoutCrypt(rem store.Remote) store.Remote {
+	rem.CryptEnabled = false
+	rem.CryptConfig = nil
+	return rem
+}
+
+// validateTaskSMBRoot rejects task roots that do not name an existing SMB
+// share. Non-SMB remotes and missing remotes are left to the normal task path.
+func (s *Server) validateTaskSMBRoot(ctx context.Context, remoteID, remotePath string) error {
+	rem, err := s.store.GetRemote(ctx, s.cipher, strings.TrimSpace(remoteID))
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("读取网盘配置失败: %w", err)
+	}
+	if rem.Driver != string(provider.DriverSMB) {
+		return nil
+	}
+	if !provider.ValidSMBTaskRoot(remotePath) {
+		return errors.New("SMB 任务根必须包含共享名称，请从顶层共享列表中选择")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return s.validateSMBTaskRoot(probeCtx, rem, remotePath)
+}
+
+func (s *Server) openSMBBrowseBackend(
+	ctx context.Context,
+	rem store.Remote,
+	browsePath string,
+	resolvedProxyURL *string,
+) (provider.Backend, string, bool, error) {
+	if rem.Driver != string(provider.DriverSMB) || !rem.CryptEnabled {
+		backend, err := s.openRemoteBackendWithProxy(ctx, rem, "", resolvedProxyURL)
+		return backend, browsePath, false, err
+	}
+	clean := strings.Trim(strings.TrimSpace(browsePath), "/")
+	if clean == "" {
+		probe := withoutCrypt(rem)
+		backend, err := s.openRemoteBackendWithProxy(ctx, probe, "", resolvedProxyURL)
+		return backend, "", true, err
+	}
+	backend, err := s.openRemoteBackendWithProxy(ctx, rem, clean, resolvedProxyURL)
+	return backend, "", true, err
 }
 
 func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +468,16 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	edit := func(existing *store.Remote) error {
+		if req.RateLimitQPS != nil && *req.RateLimitQPS != existing.RateLimitQPS {
+			if err := provider.ValidateConfiguredQPS(*req.RateLimitQPS); err != nil {
+				return err
+			}
+		}
+		if raw, ok := req.Config["rate_limit_qps"]; ok && raw != existing.Config["rate_limit_qps"] {
+			if err := validateRemoteQPS(nil, req.Config); err != nil {
+				return err
+			}
+		}
 		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
 			existing.Name = strings.TrimSpace(*req.Name)
 		}
@@ -412,27 +506,51 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			existing.ScheduleGrid = *scheduleGrid
 		}
 
-		oldProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
+		oldProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		oldClientID, oldClientSecret := existing.Config["client_id"], existing.Config["client_secret"]
+		oldPCloudHostname := strings.ToLower(strings.TrimSpace(existing.Config["hostname"]))
+		oldPCloudToken, oldPCloudPassword := existing.Config["token"], existing.Config["password"]
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
+		var oldHuaweiConfig map[string]string
+		if updateHuaweiConfig {
+			oldHuaweiConfig = maps.Clone(existing.Config)
+		}
+		isWopan := existing.Driver == string(provider.DriverWopan)
+		oldAppleID, oldICloudRegion := existing.Config["apple_id"], existing.Config["region"]
+		var oldPan123 pan123.Options
+		if existing.Driver == string(provider.DriverPan123) && req.Config != nil {
+			oldPan123 = pan123RemoteOptions(existing.Config)
+		}
+		oldAuthorization := firstNonEmptyTrimmed(existing.Config["authorization"], existing.Config["access_token"])
+		oldRootFolderID := ""
+		oldCloud139Account := ""
+		if existing.Driver == string(provider.DriverCloud139) {
+			oldRootFolderID = cloud139.NormalizeRootFolderID(existing.Config["root_folder_id"])
+			if info, err := cloud139.ParseAuthorization(oldAuthorization); err == nil {
+				oldCloud139Account = info.Account
+			}
+		}
+		oldMegaUser, oldMegaPass, oldMegaTwoFA := existing.Config["user"], existing.Config["pass"], existing.Config["2fa"]
 		credentialsChanged := false
 		if req.Config != nil {
 			if existing.Config == nil {
 				existing.Config = map[string]string{}
 			}
 			for k, v := range req.Config {
+				if isWopan && (k == "access_token" || k == "refresh_token" || k == "token_expires_at") {
+					v = provider.NormalizeWopanToken(v)
+					if v == "" {
+						continue
+					}
+				}
 				// Preserve existing stored secrets if the UI sent a mask placeholder or empty secret.
 				if v == "********" {
 					continue
 				}
-				if (k == "pass" || k == "password" || k == "cookie" || k == "token" || k == "client_secret" ||
-					k == "access_token" || k == "authorization" || k == "web_password" || k == "direct_link_key" ||
-					k == "refresh_token" || k == "bearer_token" ||
-					k == "secret_access_key" || k == "session_token" || k == "session" ||
-					k == "key_pem" || k == "key_file_pass" || k == "cookies" || k == "trust_token" ||
-					k == "session_id" || k == "master_key" || k == "2fa" || k == "captcha_token") &&
-					strings.TrimSpace(v) == "" {
+				if store.IsRemoteSecretKey(k) && strings.TrimSpace(v) == "" {
 					continue
 				}
 				if existing.Config[k] != v {
@@ -441,16 +559,61 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				existing.Config[k] = v
 			}
 		}
-		newProtocol := strings.ToLower(strings.TrimSpace(existing.Config["protocol"]))
+		if req.RateLimitQPS != nil && *req.RateLimitQPS == 0 {
+			if _, explicitLegacy := req.Config["rate_limit_qps"]; !explicitLegacy {
+				delete(existing.Config, "rate_limit_qps")
+			}
+		}
+		newProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		newAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		newAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+		newPCloudHostname := strings.ToLower(strings.TrimSpace(existing.Config["hostname"]))
 		clearCredential := func(key string) {
 			if _, ok := existing.Config[key]; ok {
 				delete(existing.Config, key)
 				credentialsChanged = true
 			}
 		}
-		if existing.Driver == string(provider.DriverWopan) || existing.Driver == string(provider.DriverBaiduPan) {
+		provided := func(key string) bool {
+			v := strings.TrimSpace(req.Config[key])
+			return v != "" && v != "********"
+		}
+		if isWopan && req.Config != nil {
+			refreshChanged := provider.NormalizeWopanToken(existing.Config["refresh_token"]) != provider.NormalizeWopanToken(oldRefreshToken)
+			accessChanged := provider.NormalizeWopanToken(existing.Config["access_token"]) != provider.NormalizeWopanToken(oldAccessToken)
+			if refreshChanged && provider.NormalizeWopanToken(req.Config["access_token"]) == "" {
+				clearCredential("access_token")
+			}
+			if (refreshChanged || accessChanged) && provider.NormalizeWopanToken(req.Config["token_expires_at"]) == "" {
+				clearCredential("token_expires_at")
+			}
+			if err := wopan.ValidateConfig(existing.Config, req.Config["access_token"]); err != nil {
+				return err
+			}
+		}
+		if existing.Driver == string(provider.DriverICloudDrive) && req.Config != nil {
+			accountChanged := !strings.EqualFold(strings.TrimSpace(oldAppleID), strings.TrimSpace(existing.Config["apple_id"]))
+			if accountChanged && !provided("trust_token") {
+				return errors.New("更换 Apple ID 时，请提交新账号的 trust token")
+			}
+			previousRegion, _ := provider.NormalizeICloudRegion(oldICloudRegion)
+			nextRegion, _ := provider.NormalizeICloudRegion(existing.Config["region"])
+			if (accountChanged || previousRegion != nextRegion || provided("trust_token")) && !provided("cookies") {
+				clearCredential("cookies")
+			}
+		}
+		if existing.Driver == string(provider.DriverDropbox) && req.Config != nil {
+			newClientID := strings.TrimSpace(existing.Config["client_id"])
+			if newClientID == "" {
+				clearCredential("client_id")
+				clearCredential("client_secret")
+			} else if newClientID != strings.TrimSpace(oldClientID) {
+				if raw, ok := req.Config["client_secret"]; !ok || raw == "********" || strings.TrimSpace(raw) == "" {
+					clearCredential("client_secret")
+				}
+			}
+		}
+		if existing.Driver == string(provider.DriverBaiduPan) || existing.Driver == string(provider.DriverPan115) {
 			refreshChanged := existing.Config["refresh_token"] != oldRefreshToken
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
 				clearCredential("access_token")
@@ -464,7 +627,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			if refreshChanged && (strings.TrimSpace(req.Config["access_token"]) == "" || req.Config["access_token"] == "********") {
 				clearCredential("access_token")
 			}
-			if refreshChanged && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
+			if (refreshChanged || existing.Config["access_token"] != oldAccessToken) && strings.TrimSpace(req.Config["token_expires_at"]) == "" {
 				clearCredential("token_expires_at")
 			}
 		}
@@ -477,23 +640,171 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				clearCredential("token_expires_at")
 			}
 		}
-		if oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
+		if existing.Driver == string(provider.DriverPan123) && req.Config != nil {
+			next := pan123RemoteOptions(existing.Config)
+			protocolChanged := oldPan123.Protocol != next.Protocol
+			if protocolChanged {
+				s.factory.ResetPacer(existing.ID)
+				credentialKeys := []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "username", "web_password", "password"}
+				for _, key := range credentialKeys {
+					if value := strings.TrimSpace(req.Config[key]); value == "" || value == "********" {
+						clearCredential(key)
+					}
+				}
+			}
+			token := strings.TrimSpace(req.Config["access_token"])
+			newTokenSupplied := token != "" && token != "********"
+			loginChanged := next.ClientID != oldPan123.ClientID || next.ClientSecret != oldPan123.ClientSecret
+			if next.Protocol == pan123.ProtocolWeb {
+				loginChanged = next.Username != oldPan123.Username || next.Password != oldPan123.Password
+			}
+			if !newTokenSupplied && loginChanged {
+				clearCredential("access_token")
+			}
+			expiry := strings.TrimSpace(req.Config["token_expires_at"])
+			if next.Protocol == pan123.ProtocolWeb || (!newTokenSupplied && (protocolChanged || loginChanged)) ||
+				(newTokenSupplied && (protocolChanged || token != oldAccessToken) && (expiry == "" || expiry == "********")) {
+				clearCredential("token_expires_at")
+			}
+			if err := pan123RemoteOptions(existing.Config).Validate(); err != nil {
+				return err
+			}
+		}
+		if existing.Driver == string(provider.DriverCloud139) {
+			if req.Config != nil {
+				if raw, ok := req.Config["root_folder_id"]; ok {
+					existing.Config["root_folder_id"] = cloud139.NormalizeRootFolderID(raw)
+				}
+			}
+			if raw, ok := existing.Config["root_folder_id"]; ok {
+				existing.Config["root_folder_id"] = cloud139.NormalizeRootFolderID(raw)
+			}
+			newAuthorization := firstNonEmptyTrimmed(existing.Config["authorization"], existing.Config["access_token"])
+			authChanged := newAuthorization != oldAuthorization
+			tokenExpiry, expiryProvided := req.Config["token_expires_at"]
+			if authChanged || !expiryProvided || strings.TrimSpace(tokenExpiry) == "" {
+				if info, err := cloud139.ParseAuthorization(newAuthorization); err == nil && !info.ExpiresAt.IsZero() {
+					existing.Config["token_expires_at"] = info.ExpiresAt.UTC().Format(time.RFC3339)
+				} else if authChanged || expiryProvided {
+					delete(existing.Config, "token_expires_at")
+				}
+			}
+			if err := cloud139.ValidateConfig(existing.Config); err != nil {
+				return err
+			}
+			if req.PreserveSyncHistory {
+				if oldCloud139Account != "" && newAuthorization != "" {
+					if info, err := cloud139.ParseAuthorization(newAuthorization); err == nil &&
+						info.Account != "" && info.Account != oldCloud139Account {
+						return fmt.Errorf("%w: 保留同步历史时只能更新同一账号的 Authorization", cloud139.ErrInvalidConfig)
+					}
+				}
+				if cloud139.NormalizeRootFolderID(existing.Config["root_folder_id"]) != oldRootFolderID {
+					return fmt.Errorf("%w: 保留同步历史时不能更换根目录", cloud139.ErrInvalidConfig)
+				}
+			}
+		}
+		if existing.Driver != string(provider.DriverPan123) && oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
 			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
 				clearCredential(key)
 			}
 		}
-		if oldAuthFlow != "" && newAuthFlow != "" && oldAuthFlow != newAuthFlow {
-			for _, key := range []string{"token", "refresh_token"} {
-				clearCredential(key)
+		if (existing.Driver == string(provider.DriverOneDrive) && oldAuthFlow != newAuthFlow) ||
+			(existing.Driver == string(provider.DriverGDrive) && oldAuthMode != newAuthMode) {
+			if !provided("token") {
+				return errors.New("切换授权方式时，请提交新方式生成的 Token")
+			}
+			for _, key := range []string{"refresh_token", "access_token", "token_expires_at"} {
+				if !provided(key) {
+					clearCredential(key)
+				}
 			}
 		}
-		if oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
-			for _, key := range []string{"token", "refresh_token"} {
-				clearCredential(key)
+		if existing.Driver == string(provider.DriverGDrive) && req.Config != nil {
+			modeChanged := newAuthMode != oldAuthMode
+			clientIDChanged := strings.TrimSpace(oldClientID) != strings.TrimSpace(existing.Config["client_id"])
+			clientSecretChanged := strings.TrimSpace(oldClientSecret) != strings.TrimSpace(existing.Config["client_secret"])
+			if modeChanged || clientIDChanged || clientSecretChanged {
+				if token := strings.TrimSpace(req.Config["token"]); token == "" || token == "********" {
+					return errors.New("修改 Google Drive 授权方式或客户端凭据时，请提供本次授权的 Token")
+				}
+				if modeChanged {
+					clearCredential("refresh_token")
+				}
+				if modeChanged && newAuthMode == provider.GDriveAuthModeRclone {
+					if req.Config["client_id"] == "" || req.Config["client_id"] == "********" {
+						clearCredential("client_id")
+					}
+					clearCredential("redirect_uri")
+				}
+				if modeChanged || clientIDChanged {
+					if secret := strings.TrimSpace(req.Config["client_secret"]); secret == "" || secret == "********" {
+						clearCredential("client_secret")
+					}
+				}
+			}
+			if err := provider.ValidateGDriveConfig(existing.Config); err != nil {
+				return err
+			}
+			clearCredential("callback_url")
+			clearCredential("auth_code")
+		}
+		if updateHuaweiConfig {
+			if strings.TrimSpace(oldHuaweiConfig["client_id"]) != strings.TrimSpace(existing.Config["client_id"]) && !provided("client_secret") {
+				return errors.New("更新华为云空间 Client ID 时，请同时填写该应用的 Client Secret")
+			}
+			if err := provider.ValidateHuaweiDriveConfigUpdate(oldHuaweiConfig, existing.Config); err != nil {
+				return err
+			}
+		}
+		if existing.Driver == string(provider.DriverMega) {
+			userChanged := !strings.EqualFold(strings.TrimSpace(existing.Config["user"]), strings.TrimSpace(oldMegaUser))
+			if userChanged || existing.Config["pass"] != oldMegaPass || existing.Config["2fa"] != oldMegaTwoFA {
+				sessionID := strings.TrimSpace(req.Config["session_id"])
+				masterKey := strings.TrimSpace(req.Config["master_key"])
+				if (sessionID == "" || sessionID == "********") && (masterKey == "" || masterKey == "********") {
+					clearCredential("session_id")
+					clearCredential("master_key")
+				}
+			}
+		}
+		if existing.Driver == string(provider.DriverPCloud) && oldAuthMode != "" && newAuthMode != "" && oldAuthMode != newAuthMode {
+			// pCloud token mode carries a freshly supplied token that must be kept.
+			if newAuthMode != "token" {
+				for _, key := range []string{"token", "refresh_token"} {
+					clearCredential(key)
+				}
+			}
+		}
+		if existing.Driver == string(provider.DriverPCloud) {
+			if oldAuthMode != newAuthMode {
+				switch newAuthMode {
+				case "password":
+					// Force a fresh userinfo login for the new account/mode.
+					clearCredential("token")
+				case "token":
+					clearCredential("username")
+					clearCredential("password")
+				}
+			}
+			if oldPCloudHostname != "" && newPCloudHostname != "" && oldPCloudHostname != newPCloudHostname {
+				// Drop stale region-bound credentials unless the request supplied
+				// replacements for the new region.
+				if existing.Config["token"] == oldPCloudToken {
+					clearCredential("token")
+				}
+				if existing.Config["password"] == oldPCloudPassword {
+					clearCredential("password")
+				}
 			}
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive) {
 			if err := provider.ValidateHuaweiDriveConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverWPS) {
+			if err := wps.ValidateConfig(existing.Config); err != nil {
 				return err
 			}
 		}
@@ -507,12 +818,49 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		if req.Config != nil && existing.Driver == string(provider.DriverWebDAV) {
+			if err := provider.ValidateWebDAVConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverPan115) {
+			if err := pan115.ValidateConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverAliyunDrive) {
+			if err := aliyundrive.ValidateConfig(existing.Config); err != nil {
+				return err
+			}
+		}
 		if req.Config != nil {
 			switch provider.DriverType(existing.Driver) {
+			case provider.DriverUC:
+				if err := quark.ValidateUCConfig(existing.Config["cookie"], existing.Config["root_folder_id"], existing.Config["base_url"]); err != nil {
+					return err
+				}
+			case provider.DriverBaiduPan:
+				if err := provider.ValidateBaiduPanConfig(existing.Config); err != nil {
+					return err
+				}
+			case provider.DriverCloud189:
+				if err := cloud189.ValidateConfig(existing.Config); err != nil {
+					return err
+				}
 			case provider.DriverDropbox, provider.DriverMega, provider.DriverPCloud, provider.DriverICloudDrive:
 				if err := provider.ValidateInternationalRcloneConfig(provider.DriverType(existing.Driver), existing.Config); err != nil {
 					return err
 				}
+			}
+			if existing.Driver == string(provider.DriverSMB) {
+				if err := provider.ValidateSMBConfig(existing.Config); err != nil {
+					return err
+				}
+			}
+		}
+		if req.Config != nil && provider.IsNutstoreWebDAV(provider.DriverType(existing.Driver), existing.Config["vendor"]) {
+			if err := provider.ValidateNutstoreConfig(existing.Config); err != nil {
+				return err
 			}
 		}
 		if req.CryptConfig != nil {
@@ -528,6 +876,23 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if existing.Driver == string(provider.DriverCtFile) && req.Config != nil {
 			if err := ctfile.ValidateConfig(existing.Config["session"], existing.Config["cloud_type"], existing.Config["root_folder_id"]); err != nil {
+				return err
+			}
+		}
+		if existing.Driver == string(provider.DriverSFTP) && req.Config != nil {
+			if authMode, ok := req.Config["auth_mode"]; ok {
+				switch strings.ToLower(strings.TrimSpace(authMode)) {
+				case "password":
+					clearCredential("key_pem")
+					clearCredential("key_file")
+					clearCredential("key_file_pass")
+					clearCredential("pubkey")
+					clearCredential("pubkey_file")
+				case "key":
+					clearCredential("pass")
+				}
+			}
+			if err := provider.NormalizeSFTPConfig(existing.Config); err != nil {
 				return err
 			}
 		}
@@ -556,6 +921,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, engine.ErrTaskAlreadyRunning) || errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "REMOTE_UPDATE_CONFLICT", "有任务正在运行或网盘配置已变化，请刷新后重试")
+		return
+	}
+	if errors.Is(err, provider.ErrInvalidWebDAVConfig) {
+		writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
 		return
 	}
 	if err != nil {
@@ -708,6 +1077,12 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, runs)
 }
 
+func (s *Server) savedRemotePacer(rem store.Remote) *provider.AdaptivePacer {
+	return s.factory.PacerForSpec(provider.RemoteSpec{
+		ID: rem.ID, Driver: provider.DriverType(rem.Driver), Config: rem.Config, RateLimitQPS: rem.RateLimitQPS,
+	})
+}
+
 func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, proxyURL string, persistCredentialRefresh bool) (accountInfo map[string]any, latencyMs int64, testErr error) {
 	start := time.Now()
 	defer func() {
@@ -716,6 +1091,9 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 	if !persistCredentialRefresh && rem.Driver == string(provider.DriverWopan) {
 		ctx = provider.WithoutWopanRefresh(ctx)
 	}
+	rem.RateLimitQPS = provider.EffectiveQPS(provider.RemoteSpec{
+		Driver: provider.DriverType(rem.Driver), Config: rem.Config, RateLimitQPS: rem.RateLimitQPS,
+	})
 
 	var updateCredentials func(map[string]string) error
 	if persistCredentialRefresh {
@@ -728,7 +1106,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 
 	switch rem.Driver {
 	case string(provider.DriverQuark), string(provider.DriverUC):
-		httpClient, herr := provider.NewHTTPClient(proxyURL, rem.Config["insecure_skip_verify"] == "true", 20*time.Second)
+		httpClient, herr := provider.NewHTTPClient(proxyURL, parseAPIBool(rem.Config["insecure_skip_verify"]), 20*time.Second)
 		if herr != nil {
 			testErr = herr
 		} else {
@@ -739,7 +1117,7 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 					_ = updateCredentials(map[string]string{"cookie": newCookie})
 				}
 			}
-			qc, cerr := quark.NewClient(quark.Config{
+			qcfg := quark.Config{
 				Provider:       rem.Driver,
 				BaseURL:        rem.Config["base_url"],
 				RootFolderID:   strings.TrimSpace(rem.Config["root_folder_id"]),
@@ -747,8 +1125,15 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				UserAgent:      rem.Config["user_agent"],
 				HTTPClient:     httpClient,
 				RateLimitQPS:   rem.RateLimitQPS,
+				Pacer:          s.savedRemotePacer(rem),
 				OnCookieUpdate: onCookieUpdate,
-			})
+			}
+			if rem.Driver == string(provider.DriverUC) {
+				qcfg.Backoff = &quark.BackoffConfig{
+					Initial: time.Millisecond, Max: time.Millisecond, MaxRetries: 1,
+				}
+			}
+			qc, cerr := quark.NewClient(qcfg)
 			if cerr != nil {
 				testErr = cerr
 			} else {
@@ -767,52 +1152,28 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 			}
 		}
 	case string(provider.DriverPan123):
-		insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-		httpClient, herr := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
+		opts := pan123RemoteOptions(rem.Config)
+		opts.ProxyURL = proxyURL
+		if rem.RateLimitQPS > 0 {
+			opts.TPSLimit = rem.RateLimitQPS
+		}
+		opts.Pacer = s.savedRemotePacer(rem)
+		httpClient, herr := provider.NewHTTPClient(proxyURL, opts.InsecureSkipVerify, 20*time.Second)
 		if herr != nil {
 			testErr = herr
 		} else {
 			defer httpClient.CloseIdleConnections()
-			username := firstNonEmptyTrimmed(rem.Config["web_user"], rem.Config["web_username"], rem.Config["username"])
-			password := rem.Config["web_password"]
-			if password == "" {
-				password = rem.Config["password"]
-			}
-			var onTokenUpdate func(string, time.Time)
+			opts.HTTPClient = httpClient
+			var refreshed map[string]string
 			if updateCredentials != nil {
-				onTokenUpdate = func(accessToken string, expiresAt time.Time) {
-					updated := map[string]string{"access_token": accessToken}
+				opts.OnTokenUpdate = func(accessToken string, expiresAt time.Time) {
+					refreshed = map[string]string{"access_token": accessToken, "token_expires_at": ""}
 					if !expiresAt.IsZero() {
-						updated["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+						refreshed["token_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 					}
-					_ = updateCredentials(updated)
 				}
 			}
-			pc, cerr := pan123.NewClient(pan123.Options{
-				Protocol:           pan123.NormalizeProtocol(rem.Config["protocol"]),
-				ClientID:           strings.TrimSpace(rem.Config["client_id"]),
-				ClientSecret:       strings.TrimSpace(rem.Config["client_secret"]),
-				AccessToken:        strings.TrimSpace(rem.Config["access_token"]),
-				TokenExpiresAt:     parseAPIRFC3339(rem.Config["token_expires_at"]),
-				UseDirectLink:      parseAPIBool(rem.Config["use_direct_link"]),
-				DirectLinkKey:      strings.TrimSpace(rem.Config["direct_link_key"]),
-				DirectLinkTTL:      parseAPIPosInt(rem.Config["direct_link_ttl"]),
-				Username:           username,
-				Password:           password,
-				Platform:           strings.TrimSpace(rem.Config["platform"]),
-				RootFolderID:       strings.TrimSpace(rem.Config["root_folder_id"]),
-				UserAgent:          strings.TrimSpace(rem.Config["user_agent"]),
-				HTTPClient:         httpClient,
-				ProxyURL:           proxyURL,
-				InsecureSkipVerify: insecure,
-				TPSLimit:           rem.RateLimitQPS,
-				UploadConcurrency:  parseAPIPosInt(rem.Config["upload_concurrency"]),
-				OpenAPIBaseURL:     strings.TrimSpace(rem.Config["open_api_base_url"]),
-				WebLoginURL:        strings.TrimSpace(rem.Config["web_login_url"]),
-				WebAPIURL:          strings.TrimSpace(rem.Config["web_api_url"]),
-				WebOrigin:          strings.TrimSpace(rem.Config["web_origin"]),
-				OnTokenUpdate:      onTokenUpdate,
-			})
+			pc, cerr := pan123.NewClient(opts)
 			if cerr != nil {
 				testErr = cerr
 			} else {
@@ -821,11 +1182,15 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				if verr != nil {
 					testErr = verr
 				} else {
+					if refreshed != nil {
+						_ = updateCredentials(refreshed)
+					}
 					accountInfo = map[string]any{
 						"uid":         info.UID,
 						"nickname":    info.Nickname,
 						"used_bytes":  quota.Used,
 						"total_bytes": quota.Total,
+						"free_bytes":  quota.Free,
 					}
 				}
 			}
@@ -866,6 +1231,16 @@ func (s *Server) probeRemoteConnection(ctx context.Context, rem store.Remote, pr
 				}
 				accountInfo = info
 			}
+		}
+	case string(provider.DriverSMB):
+		// SMB mounts the server root here; crypt only applies once a share and
+		// task root are known, so test the plain SMB connection and shares.
+		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, withoutCrypt(rem), "", &proxyURL, persistCredentialRefresh, false, "", 0)
+		if oerr != nil {
+			testErr = oerr
+		} else {
+			defer backend.Close()
+			testErr = backend.TestConnection(ctx)
 		}
 	default:
 		backend, oerr := s.openRemoteBackendWithProxyOptions(ctx, rem, "", &proxyURL, persistCredentialRefresh, false, "", 0)
@@ -925,6 +1300,9 @@ func (s *Server) handleTestRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if testErr != nil {
+		if rem.Driver == string(provider.DriverPan123) {
+			setPan123RetryAfter(w, testErr)
+		}
 		writeData(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latency,
@@ -970,14 +1348,14 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
-	backend, err := s.openRemoteBackendWithProxy(ctx, rem, "", &proxyURL)
+	backend, backendPath, smbCryptRoot, err := s.openSMBBrowseBackend(ctx, rem, browsePath, &proxyURL)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BACKEND_OPEN_FAILED", err.Error())
 		return
 	}
 	defer backend.Close()
 
-	entries, err := backend.List(ctx, browsePath)
+	entries, err := backend.List(ctx, backendPath)
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
 			if updateErr := s.store.UpdateRemoteStatusIfCurrent(r.Context(), rem, inheritedProxy, "auth_expired", err.Error()); errors.Is(updateErr, store.ErrConflict) {
@@ -1011,9 +1389,13 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 		if !e.ModTime.IsZero() {
 			mt = e.ModTime.UTC().Format(time.RFC3339)
 		}
+		relPath := e.RelPath
+		if smbCryptRoot && strings.TrimSpace(browsePath) != "" {
+			relPath = path.Join(strings.Trim(browsePath, "/"), relPath)
+		}
 		out = append(out, browseEntry{
 			Name:    e.Name,
-			RelPath: e.RelPath,
+			RelPath: relPath,
 			IsDir:   e.IsDir,
 			Size:    e.Size,
 			ModTime: mt,
@@ -1031,6 +1413,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		Region   string `json:"region"`
 		TenantID string `json:"tenant_id"`
 		ClientID string `json:"client_id"`
+		DriveID  string `json:"drive_id"`
 		ProxyURL string `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1070,6 +1453,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		Region:     req.Region,
 		TenantID:   req.TenantID,
 		ClientID:   req.ClientID,
+		DriveID:    strings.TrimSpace(req.DriveID),
 		DeviceCode: dc.DeviceCode,
 		ProxyURL:   proxyURL,
 		ExpiresAt:  time.Now().Add(time.Duration(expSec) * time.Second),
@@ -1124,24 +1508,9 @@ func (s *Server) handleOneDrivePollDevice(w http.ResponseWriter, r *http.Request
 		if !res.Token.Expiry.IsZero() {
 			out["expiry"] = res.Token.Expiry.UTC().Format(time.RFC3339)
 		}
-		if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", res.Token.AccessToken); derr == nil && driveInfo != nil {
-			out["drive_id"] = driveInfo.DriveID
-			out["drive_type"] = driveInfo.DriveType
-			if driveInfo.DriveName != "" {
-				out["drive_name"] = driveInfo.DriveName
-			}
-			if driveInfo.OwnerName != "" {
-				out["owner_name"] = driveInfo.OwnerName
-			}
-			if driveInfo.TotalBytes > 0 {
-				out["used_bytes"] = driveInfo.UsedBytes
-				out["total_bytes"] = driveInfo.TotalBytes
-			}
-		}
-		s.oauthSessions.mu.Lock()
-		delete(s.oauthSessions.onedrive, sid)
-		s.oauthSessions.mu.Unlock()
-	} else if res.Status == provider.DevicePollExpired || res.Status == provider.DevicePollDenied {
+		addOneDriveDriveInfo(r.Context(), httpClient, sess.Region, sess.DriveID, res.Token.AccessToken, out)
+	}
+	if res.Status == provider.DevicePollAuthorized || res.Status == provider.DevicePollExpired || res.Status == provider.DevicePollDenied {
 		s.oauthSessions.mu.Lock()
 		delete(s.oauthSessions.onedrive, sid)
 		s.oauthSessions.mu.Unlock()
@@ -1155,6 +1524,7 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		TenantID     string `json:"tenant_id"`
 		ClientID     string `json:"client_id"`
 		ClientSecret string `json:"client_secret"`
+		DriveID      string `json:"drive_id"`
 		RedirectURI  string `json:"redirect_uri"`
 		ProxyURL     string `json:"proxy_url"`
 	}
@@ -1198,6 +1568,7 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		TenantID:     req.TenantID,
 		ClientID:     req.ClientID,
 		ClientSecret: req.ClientSecret,
+		DriveID:      strings.TrimSpace(req.DriveID),
 		RedirectURI:  redirectURI,
 		State:        state,
 		Verifier:     pkce.Verifier,
@@ -1279,21 +1650,27 @@ func (s *Server) handleOneDriveExchange(w http.ResponseWriter, r *http.Request) 
 		"token_json": string(raw),
 		"expiry":     expiry,
 	}
-	if driveInfo, derr := provider.DiscoverOneDriveDrive(r.Context(), httpClient, sess.Region, "", tok.AccessToken); derr == nil && driveInfo != nil {
-		resp["drive_id"] = driveInfo.DriveID
-		resp["drive_type"] = driveInfo.DriveType
-		if driveInfo.DriveName != "" {
-			resp["drive_name"] = driveInfo.DriveName
-		}
-		if driveInfo.OwnerName != "" {
-			resp["owner_name"] = driveInfo.OwnerName
-		}
-		if driveInfo.TotalBytes > 0 {
-			resp["used_bytes"] = driveInfo.UsedBytes
-			resp["total_bytes"] = driveInfo.TotalBytes
-		}
-	}
+	addOneDriveDriveInfo(r.Context(), httpClient, sess.Region, sess.DriveID, tok.AccessToken, resp)
 	writeData(w, http.StatusOK, resp)
+}
+
+func addOneDriveDriveInfo(ctx context.Context, client *http.Client, region, driveID, accessToken string, out map[string]any) {
+	info, err := provider.DiscoverOneDriveDriveByID(ctx, client, region, "", driveID, accessToken)
+	if err != nil {
+		return
+	}
+	out["drive_id"] = info.DriveID
+	out["drive_type"] = info.DriveType
+	if info.DriveName != "" {
+		out["drive_name"] = info.DriveName
+	}
+	if info.OwnerName != "" {
+		out["owner_name"] = info.OwnerName
+	}
+	if info.TotalBytes > 0 {
+		out["used_bytes"] = info.UsedBytes
+		out["total_bytes"] = info.TotalBytes
+	}
 }
 
 func (s *Server) handleGDriveAuthURL(w http.ResponseWriter, r *http.Request) {
@@ -1360,8 +1737,9 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
+	sid := strings.TrimSpace(req.SessionID)
 	s.oauthSessions.mu.Lock()
-	sess, ok := s.oauthSessions.gdrive[strings.TrimSpace(req.SessionID)]
+	sess, ok := s.oauthSessions.gdrive[sid]
 	s.oauthSessions.mu.Unlock()
 	if !ok || time.Now().After(sess.ExpiresAt) {
 		writeError(w, http.StatusBadRequest, "SESSION_EXPIRED", "授权会话不存在或已过期，请重新生成授权链接")
@@ -1388,7 +1766,7 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.oauthSessions.mu.Lock()
-	delete(s.oauthSessions.gdrive, req.SessionID)
+	delete(s.oauthSessions.gdrive, sid)
 	s.oauthSessions.mu.Unlock()
 
 	raw, _ := json.Marshal(tok)
@@ -1624,31 +2002,23 @@ func (s *Server) handleBaiduPanExchange(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleICloudDriveAuthStart(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		AppleID  string `json:"apple_id"`
-		Password string `json:"password"`
-		ClientID string `json:"client_id"`
-	}
+	var req provider.ICloudDriveAuthOptions
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	sid := ulid.Make().String()
-	session, err := provider.NewICloudDriveAuthSession(
-		"opensync-icloud-"+sid,
-		req.AppleID,
-		req.Password,
-		req.ClientID,
-	)
+	req.ProxyURL = s.resolveProxy(r.Context(), req.ProxyURL)
+	session, err := provider.NewICloudDriveAuthSession(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_ICLOUD_AUTH", err.Error())
 		return
 	}
 	step, err := session.Start(r.Context())
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "ICLOUD_AUTH_FAILED", err.Error())
+		writeICloudDriveAuthFailure(w, "ICLOUD_AUTH_FAILED", err)
 		return
 	}
+	sid := ulid.Make().String()
 	if !step.Done {
 		s.oauthSessions.mu.Lock()
 		s.oauthSessions.pruneLocked(time.Now())
@@ -1688,7 +2058,7 @@ func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Reques
 
 	step, err := entry.Session.Continue(r.Context(), req.Result)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "ICLOUD_AUTH_STEP_FAILED", err.Error())
+		writeICloudDriveAuthFailure(w, "ICLOUD_AUTH_STEP_FAILED", err)
 		return
 	}
 	if step.Done {
@@ -1706,12 +2076,29 @@ func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Reques
 	writeData(w, http.StatusOK, map[string]any{"step": step})
 }
 
+func writeICloudDriveAuthFailure(w http.ResponseWriter, code string, err error) {
+	err = provider.ClassifyError(err)
+	status := http.StatusBadGateway
+	if errors.Is(err, provider.ErrRateLimited) {
+		status = http.StatusTooManyRequests
+		if retryAfter := provider.RateLimitRetryAfter(err); retryAfter > 0 {
+			seconds := (retryAfter-1)/time.Second + 1
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		}
+	}
+	writeError(w, status, code, err.Error())
+}
+
 func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Cookie       string `json:"cookie"`
-		Provider     string `json:"provider"`
-		RootFolderID string `json:"root_folder_id"`
-		ProxyURL     string `json:"proxy_url"`
+		Cookie             string  `json:"cookie"`
+		Provider           string  `json:"provider"`
+		RootFolderID       string  `json:"root_folder_id"`
+		ProxyURL           string  `json:"proxy_url"`
+		RateLimitQPS       float64 `json:"rate_limit_qps"`
+		BaseURL            string  `json:"base_url"`
+		UserAgent          string  `json:"user_agent"`
+		InsecureSkipVerify bool    `json:"insecure_skip_verify"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
@@ -1730,13 +2117,6 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "UNSUPPORTED_PROVIDER", fmt.Sprintf("不支持的网盘类型: %s（仅支持 quark 或 uc）", req.Provider))
 		return
 	}
-	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
-	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
-		return
-	}
-
 	var (
 		refMu     sync.Mutex
 		refreshed string
@@ -1745,14 +2125,37 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 		Provider:     providerName,
 		RootFolderID: strings.TrimSpace(req.RootFolderID),
 		Cookie:       req.Cookie,
-		HTTPClient:   httpClient,
-		RateLimitQPS: 2.0,
+		RateLimitQPS: quark.DefaultQPS,
 		OnCookieUpdate: func(newCookie string) {
 			refMu.Lock()
 			refreshed = newCookie
 			refMu.Unlock()
 		},
 	}
+	insecure := false
+	if providerName == quark.ProviderUC {
+		if err := provider.ValidateConfiguredQPS(req.RateLimitQPS); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_RATE_LIMIT_QPS", err.Error())
+			return
+		}
+		cfg.RateLimitQPS = provider.EffectiveQPS(provider.RemoteSpec{Driver: provider.DriverUC, RateLimitQPS: req.RateLimitQPS})
+		// Keep the one-shot 401 cookie refresh retry, but do not block verification
+		// on the transfer-layer backoff for tens of seconds.
+		cfg.Backoff = &quark.BackoffConfig{
+			Initial: time.Millisecond, Max: time.Millisecond, MaxRetries: 1,
+		}
+		cfg.BaseURL = req.BaseURL
+		cfg.UserAgent = req.UserAgent
+		insecure = req.InsecureSkipVerify
+	}
+	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
+	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 15*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	defer httpClient.CloseIdleConnections()
+	cfg.HTTPClient = httpClient
 	if s.quarkVerifyConfigHook != nil {
 		s.quarkVerifyConfigHook(&cfg)
 	}
@@ -1763,13 +2166,22 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	defer qc.Close()
 
-	info, err := qc.VerifyAccount(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	info, err := qc.VerifyAccount(ctx)
 	if err != nil {
 		code := http.StatusBadGateway
 		errCode := "QUARK_VERIFY_FAILED"
 		if errors.Is(err, provider.ErrAuthExpired) {
 			code = http.StatusUnauthorized
 			errCode = "QUARK_AUTH_EXPIRED"
+		} else if providerName == quark.ProviderUC && errors.Is(err, provider.ErrRateLimited) {
+			code = http.StatusTooManyRequests
+			errCode = "UC_RATE_LIMITED"
+			if retryAfter := provider.RateLimitRetryAfter(err); retryAfter > 0 {
+				seconds := (retryAfter-1)/time.Second + 1
+				w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+			}
 		}
 		writeError(w, code, errCode, err.Error())
 		return
@@ -1892,6 +2304,47 @@ func (s *Server) handleQuarkQRCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func pan123RemoteOptions(config map[string]string) pan123.Options {
+	password := config["web_password"]
+	if password == "" {
+		password = config["password"]
+	}
+	qps, _ := strconv.ParseFloat(strings.TrimSpace(config["rate_limit_qps"]), 64)
+	if !(qps > 0) {
+		qps = provider.DefaultCapabilities(provider.DriverPan123).DefaultQPS
+	}
+	return pan123.Options{
+		Protocol:           pan123.NormalizeProtocol(config["protocol"]),
+		ClientID:           strings.TrimSpace(config["client_id"]),
+		ClientSecret:       strings.TrimSpace(config["client_secret"]),
+		AccessToken:        strings.TrimSpace(config["access_token"]),
+		TokenExpiresAt:     parseAPIRFC3339(config["token_expires_at"]),
+		UseDirectLink:      parseAPIBool(config["use_direct_link"]),
+		DirectLinkKey:      strings.TrimSpace(config["direct_link_key"]),
+		DirectLinkTTL:      parseAPIPosInt(config["direct_link_ttl"]),
+		Username:           firstNonEmptyTrimmed(config["web_user"], config["web_username"], config["username"]),
+		Password:           password,
+		Platform:           strings.TrimSpace(config["platform"]),
+		RootFolderID:       strings.TrimSpace(config["root_folder_id"]),
+		UserAgent:          strings.TrimSpace(config["user_agent"]),
+		InsecureSkipVerify: parseAPIBool(config["insecure_skip_verify"]),
+		TPSLimit:           qps,
+		UploadConcurrency:  parseAPIPosInt(config["upload_concurrency"]),
+		OpenAPIBaseURL:     strings.TrimSpace(config["open_api_base_url"]),
+		WebLoginURL:        strings.TrimSpace(config["web_login_url"]),
+		WebAPIURL:          strings.TrimSpace(config["web_api_url"]),
+		WebOrigin:          strings.TrimSpace(config["web_origin"]),
+	}
+}
+
+func setPan123RetryAfter(w http.ResponseWriter, err error) {
+	var limit *provider.RateLimitError
+	if errors.As(err, &limit) && limit.RetryAfter > 0 {
+		seconds := (limit.RetryAfter-1)/time.Second + 1
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+	}
+}
+
 func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Protocol       string `json:"protocol"`
@@ -1919,7 +2372,11 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parsedExp := parseAPIRFC3339(req.TokenExpiresAt)
+	protocol := pan123.NormalizeProtocol(req.Protocol)
+	parsedExp := time.Time{}
+	if protocol == pan123.ProtocolOpenAPI {
+		parsedExp = parseAPIRFC3339(req.TokenExpiresAt)
+	}
 	var (
 		tokMu        sync.Mutex
 		latestToken  = strings.TrimSpace(req.AccessToken)
@@ -1927,7 +2384,7 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	)
 
 	opts := pan123.Options{
-		Protocol:       pan123.NormalizeProtocol(req.Protocol),
+		Protocol:       protocol,
 		ClientID:       strings.TrimSpace(req.ClientID),
 		ClientSecret:   strings.TrimSpace(req.ClientSecret),
 		AccessToken:    strings.TrimSpace(req.AccessToken),
@@ -1940,7 +2397,7 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 		RootFolderID:   strings.TrimSpace(req.RootFolderID),
 		HTTPClient:     httpClient,
 		ProxyURL:       proxyURL,
-		TPSLimit:       3.0,
+		TPSLimit:       provider.DefaultCapabilities(provider.DriverPan123).DefaultQPS,
 		OnTokenUpdate: func(accessToken string, expiresAt time.Time) {
 			tokMu.Lock()
 			latestToken = accessToken
@@ -1951,6 +2408,9 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	if s.pan123VerifyOptionsHook != nil {
 		s.pan123VerifyOptionsHook(&opts)
 	}
+	if opts.Pacer == nil {
+		opts.Pacer = provider.NewAdaptivePacer(opts.TPSLimit, 0)
+	}
 
 	pc, err := pan123.NewClient(opts)
 	if err != nil {
@@ -1959,11 +2419,17 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 	}
 	defer pc.Close()
 
-	info, quota, err := pc.VerifyAccount(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	info, quota, err := pc.VerifyAccount(ctx)
 	if err != nil {
 		code := http.StatusBadGateway
 		errCode := "PAN123_VERIFY_FAILED"
-		if errors.Is(err, provider.ErrAuthExpired) {
+		if errors.Is(err, provider.ErrRateLimited) {
+			code = http.StatusTooManyRequests
+			errCode = "PAN123_RATE_LIMITED"
+			setPan123RetryAfter(w, err)
+		} else if errors.Is(err, provider.ErrAuthExpired) {
 			code = http.StatusUnauthorized
 			errCode = "PAN123_AUTH_EXPIRED"
 		}
@@ -1995,26 +2461,12 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Host string          `json:"host"`
-		Port json.RawMessage `json:"port"`
+		Host     string          `json:"host"`
+		Port     json.RawMessage `json:"port"`
+		ProxyURL string          `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
-
-	host := strings.TrimSpace(req.Host)
-	if host == "" || strings.ContainsAny(host, "/\\ \t\r\n") {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
-		return
-	}
-	if strings.HasPrefix(host, "[") != strings.HasSuffix(host, "]") {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
-		return
-	}
-	cleanHost := strings.TrimSpace(strings.Trim(host, "[]"))
-	if cleanHost == "" || strings.ContainsAny(cleanHost, "/\\ \t\r\n[]") {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", "SFTP 主机地址格式不正确")
 		return
 	}
 
@@ -2036,23 +2488,40 @@ func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	if portNum, err := strconv.ParseUint(port, 10, 16); err != nil || portNum == 0 {
-		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", fmt.Sprintf("SFTP 端口无效: %s（须为 1-65535）", port))
+	cleanHost, cleanPort, err := provider.NormalizeSFTPHostPort(req.Host, port)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", err.Error())
 		return
 	}
 
-	fetchFn := provider.FetchSFTPHostKey
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	if proxyURL == "" {
+		proxyURL = s.resolveProxy(r.Context(), "")
+	}
+	if err := provider.ValidateProxySetting(proxyURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct")
+		return
+	}
+
+	fetchFn := func(ctx context.Context, host, port, proxyURL string) (provider.SFTPHostKeyResult, error) {
+		return provider.FetchSFTPHostKeyWithProxy(ctx, host, port, proxyURL)
+	}
 	if s.sftpHostKeyFn != nil {
 		fetchFn = s.sftpHostKeyFn
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	res, err := fetchFn(ctx, host, port)
+	res, err := fetchFn(ctx, cleanHost, cleanPort, proxyURL)
 	if err != nil {
 		lower := strings.ToLower(err.Error())
 		if strings.Contains(lower, "invalid sftp host") || strings.Contains(lower, "invalid sftp port") {
 			writeError(w, http.StatusBadRequest, "INVALID_SFTP_HOST", err.Error())
+			return
+		}
+		if strings.Contains(lower, "invalid proxy") || strings.Contains(lower, "unsupported proxy") ||
+			strings.Contains(lower, "missing host") {
+			writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 			return
 		}
 		writeError(w, http.StatusBadGateway, "SFTP_HOSTKEY_FETCH_FAILED", err.Error())

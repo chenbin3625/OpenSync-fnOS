@@ -33,6 +33,9 @@ func newTestClient(t *testing.T, handler http.HandlerFunc, options provider.CtFi
 	t.Cleanup(server.Close)
 	options.Session, options.APIBaseURL = testSession, server.URL+"/v1"
 	options.HTTPClient = server.Client()
+	if options.RateLimitQPS <= 0 {
+		options.RateLimitQPS = 1000
+	}
 	c, err := NewClient(options)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +146,8 @@ func TestControlErrorsAndSessionRedirect(t *testing.T) {
 		want       error
 	}{
 		{"expired", `{"code":401,"message":"` + testSession + `"}`, 200, provider.ErrAuthExpired},
+		{"expired forbidden", `{"code":403,"message":"Session invalid"}`, 200, provider.ErrAuthExpired},
+		{"expired bad request", `{"code":400,"message":"登录已过期"}`, 200, provider.ErrAuthExpired},
 		{"rate limit", `{"code":429}`, 200, provider.ErrRateLimited},
 		{"redirect", "", 307, nil},
 	} {
@@ -170,5 +175,43 @@ func TestControlErrorsAndSessionRedirect(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDefaultPacerAndCapabilities(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":200}`)
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct{ qps, want float64 }{
+		{qps: 0, want: provider.DefaultCapabilities(provider.DriverCtFile).DefaultQPS},
+		{qps: 1.25, want: 1.25},
+	} {
+		client, err := NewClient(provider.CtFileOptions{
+			Session: testSession, APIBaseURL: server.URL + "/v1", HTTPClient: server.Client(), RateLimitQPS: tc.qps,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if client.Pacer() == nil || client.Pacer().BaseQPS() != tc.want {
+			t.Fatalf("configured %v: default client pacer QPS = %v, want %v", tc.qps, client.Pacer(), tc.want)
+		}
+		if got := client.Capabilities().DefaultQPS; got != tc.want {
+			t.Fatalf("configured %v: capability QPS = %v, want %v", tc.qps, got, tc.want)
+		}
+		_ = client.Close()
+	}
+
+	shared := provider.NewAdaptivePacer(2.5, 4)
+	client, err := NewClient(provider.CtFileOptions{
+		Session: testSession, APIBaseURL: server.URL + "/v1", HTTPClient: server.Client(), Pacer: shared,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if client.Pacer() != shared || client.Capabilities().DefaultQPS != 2.5 {
+		t.Fatalf("shared pacer was replaced or capability QPS is stale: %v %+v", client.Pacer(), client.Capabilities())
 	}
 }

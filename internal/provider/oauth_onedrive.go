@@ -98,6 +98,20 @@ func normalizeOneDriveTenant(tenant string) string {
 	return tenant
 }
 
+// Device-code authorization uses a public client. Importing a token without an
+// app ID uses rclone's client even when the connection has an older app secret.
+func oneDriveClientSecret(cfg map[string]string) string {
+	switch strings.ToLower(strings.TrimSpace(cfg["auth_flow"])) {
+	case "device_code":
+		return ""
+	case "rclone_token":
+		if strings.TrimSpace(cfg["client_id"]) == "" {
+			return ""
+		}
+	}
+	return strings.TrimSpace(cfg["client_secret"])
+}
+
 type oauthErrorPayload struct {
 	Error            string `json:"error"`
 	ErrorDescription string `json:"error_description"`
@@ -260,6 +274,11 @@ func ExchangeOneDriveAuthCode(
 // DiscoverOneDriveDrive queries Microsoft Graph /me/drive to obtain drive_id, drive_type,
 // display name, owner, and quota information needed by rclone's OneDrive backend.
 func DiscoverOneDriveDrive(ctx context.Context, client *http.Client, region, graphBaseOverride, accessToken string) (*OneDriveDriveInfo, error) {
+	return DiscoverOneDriveDriveByID(ctx, client, region, graphBaseOverride, "", accessToken)
+}
+
+// DiscoverOneDriveDriveByID looks up the selected drive, or the account default when driveID is empty.
+func DiscoverOneDriveDriveByID(ctx context.Context, client *http.Client, region, graphBaseOverride, driveID, accessToken string) (*OneDriveDriveInfo, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
 		return nil, fmt.Errorf("%w: missing OneDrive access token", ErrAuthExpired)
@@ -276,7 +295,12 @@ func DiscoverOneDriveDrive(ctx context.Context, client *http.Client, region, gra
 		client = http.DefaultClient
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/me/drive", nil)
+	driveID = strings.TrimSpace(driveID)
+	drivePath := "/me/drive"
+	if driveID != "" {
+		drivePath = "/drives/" + url.PathEscape(driveID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+drivePath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build onedrive drive discovery request: %w", err)
 	}
@@ -285,16 +309,16 @@ func DiscoverOneDriveDrive(ctx context.Context, client *http.Client, region, gra
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request onedrive /me/drive: %w", err)
+		return nil, fmt.Errorf("request onedrive %s: %w", drivePath, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read onedrive /me/drive response: %w", err)
+		return nil, fmt.Errorf("read onedrive %s response: %w", drivePath, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseHTTPStatusError(resp, body, "onedrive /me/drive")
+		return nil, parseHTTPStatusError(resp, body, "onedrive "+drivePath)
 	}
 
 	var payload struct {
@@ -313,15 +337,20 @@ func DiscoverOneDriveDrive(ctx context.Context, client *http.Client, region, gra
 		} `json:"quota"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("decode onedrive /me/drive response: %w", err)
+		return nil, fmt.Errorf("decode onedrive %s response: %w", drivePath, err)
 	}
-	if strings.TrimSpace(payload.ID) == "" || strings.TrimSpace(payload.DriveType) == "" {
-		return nil, errors.New("onedrive /me/drive response missing id or driveType")
+	payload.ID = strings.TrimSpace(payload.ID)
+	payload.DriveType = strings.TrimSpace(payload.DriveType)
+	if payload.ID == "" || payload.DriveType == "" {
+		return nil, fmt.Errorf("onedrive %s response missing id or driveType", drivePath)
+	}
+	if driveID != "" && payload.ID != driveID {
+		return nil, fmt.Errorf("onedrive %s response returned a different drive ID", drivePath)
 	}
 
 	return &OneDriveDriveInfo{
-		DriveID:    strings.TrimSpace(payload.ID),
-		DriveType:  strings.TrimSpace(payload.DriveType),
+		DriveID:    payload.ID,
+		DriveType:  payload.DriveType,
 		DriveName:  strings.TrimSpace(payload.Name),
 		OwnerName:  strings.TrimSpace(payload.Owner.User.DisplayName),
 		WebURL:     strings.TrimSpace(payload.WebURL),
@@ -403,8 +432,7 @@ func PollDeviceToken(ctx context.Context, client *http.Client, region, clientID,
 
 // PollDeviceTokenWithTenant checks once whether the user has completed authorization for the given deviceCode
 // against the specified tenant (defaulting to "common" when empty).
-// Expected transitional states ("pending", "slow_down", "expired") are returned with a nil error so
-// callers can branch on res.Status cleanly.
+// Expected authorization states, including expiration and denial, return a nil error.
 func PollDeviceTokenWithTenant(ctx context.Context, client *http.Client, region, tenant, clientID, deviceCode string) (*DevicePollResult, error) {
 	clientID = strings.TrimSpace(clientID)
 	deviceCode = strings.TrimSpace(deviceCode)
@@ -488,7 +516,7 @@ func PollDeviceTokenWithTenant(ctx context.Context, client *http.Client, region,
 		return &DevicePollResult{
 			Status:  DevicePollDenied,
 			Message: errBody.ErrorDescription,
-		}, fmt.Errorf("%w: %s", ErrAuthExpired, errBody.ErrorDescription)
+		}, nil
 	default:
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return nil, &RateLimitError{Message: errBody.ErrorDescription}

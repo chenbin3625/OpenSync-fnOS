@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +75,7 @@ func newPan123Opener() provider.Pan123Opener {
 			ProxyURL:           opts.ProxyURL,
 			InsecureSkipVerify: opts.InsecureSkipVerify,
 			TPSLimit:           opts.RateLimitQPS,
+			Pacer:              opts.Pacer,
 			UploadConcurrency:  opts.UploadConcurrency,
 			OnTokenUpdate:      opts.OnTokenUpdate,
 			OpenAPIBaseURL:     opts.OpenAPIBaseURL,
@@ -105,6 +107,7 @@ func newS3Opener() provider.S3Opener {
 			ProxyURL:             opts.ProxyURL,
 			InsecureSkipVerify:   opts.InsecureSkipVerify,
 			RateLimitQPS:         opts.RateLimitQPS,
+			Pacer:                opts.Pacer,
 		})
 	}
 }
@@ -251,6 +254,12 @@ type memWebDAVNode struct {
 	modTime time.Time
 }
 
+type memWebDAVRequest struct {
+	Method string
+	Path   string
+	At     time.Time
+}
+
 type memWebDAVServer struct {
 	mu       sync.RWMutex
 	user     string
@@ -258,6 +267,9 @@ type memWebDAVServer struct {
 	nodes    map[string]*memWebDAVNode
 	fixedMod time.Time // simulates WebDAV servers overriding client mtime on PUT
 	srv      *httptest.Server
+
+	reqMu    sync.Mutex
+	requests []memWebDAVRequest
 }
 
 func newMemWebDAVServer(user, pass string, fixedMod time.Time) *memWebDAVServer {
@@ -302,7 +314,22 @@ func (s *memWebDAVServer) relFromURLPath(p string) string {
 	return p
 }
 
+func (s *memWebDAVServer) recordRequest(r *http.Request) {
+	s.reqMu.Lock()
+	s.requests = append(s.requests, memWebDAVRequest{Method: r.Method, Path: r.URL.Path, At: time.Now()})
+	s.reqMu.Unlock()
+}
+
+func (s *memWebDAVServer) takeRequests() []memWebDAVRequest {
+	s.reqMu.Lock()
+	defer s.reqMu.Unlock()
+	out := s.requests
+	s.requests = nil
+	return out
+}
+
 func (s *memWebDAVServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.recordRequest(r)
 	if s.user != "" || s.pass != "" {
 		u, p, ok := r.BasicAuth()
 		if !ok || u != s.user || p != s.pass {
@@ -928,6 +955,79 @@ func TestWebDAVBackendPlainAndCrypt(t *testing.T) {
 	})
 }
 
+func TestWebDAVPacesEveryHTTPRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	base := newMemWebDAVServer("", "", time.Now())
+	defer base.Close()
+	base.nodes["audit.txt"] = &memWebDAVNode{data: []byte("data"), modTime: time.Now()}
+	var mu sync.Mutex
+	var calls []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, time.Now())
+		mu.Unlock()
+		base.serveHTTP(w, r)
+	}))
+	defer server.Close()
+	f := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	spec := provider.RemoteSpec{ID: "paced-webdav", Driver: provider.DriverWebDAV, ProxyURL: "direct", RateLimitQPS: 1,
+		Config: map[string]string{"url": server.URL + "/dav", "vendor": "other"}}
+	for range 2 {
+		backend, err := f.Open(ctx, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer backend.Close()
+		r, err := backend.Open(ctx, "audit.txt", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(r)
+		r.Close()
+		if err != nil || string(body) != "data" {
+			t.Fatalf("body = %q, error = %v", body, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 HTTP requests, got %d", len(calls))
+	}
+	for i := 1; i < len(calls); i++ {
+		if gap := calls[i].Sub(calls[i-1]); gap < 900*time.Millisecond {
+			t.Fatalf("gap before request %d: %s", i+1, gap)
+		}
+	}
+}
+
+func TestWebDAVCryptRetainsRequestPacerAndRetryAfter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", time.Now().Add(20*time.Minute).UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	f := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	spec := provider.RemoteSpec{ID: "paced-crypt", Driver: provider.DriverWebDAV, ProxyURL: "direct", RateLimitQPS: 3,
+		Config: map[string]string{"url": server.URL, "vendor": "other"}, CryptEnabled: true, CryptConfig: map[string]string{"password": "test-only"}}
+	backend, err := f.Open(ctx, spec)
+	if err == nil {
+		defer backend.Close()
+		err = backend.TestConnection(ctx)
+	}
+	if !errors.Is(err, provider.ErrRateLimited) || provider.RateLimitRetryAfter(err) < 19*time.Minute {
+		t.Fatalf("expected HTTP-date cooldown, got %v", err)
+	}
+	p := f.PacerFor(spec.ID)
+	if requests.Load() != 1 || p.CurrentQPS() != 1.5 || p.ConsecutiveRateLimits() != 1 {
+		t.Fatalf("requests=%d QPS=%g feedback=%d", requests.Load(), p.CurrentQPS(), p.ConsecutiveRateLimits())
+	}
+}
+
 // --- 3. OneDrive Delta Client Tests ---
 
 func TestOneDriveDeltaPreservesScopeAndIdentity(t *testing.T) {
@@ -937,7 +1037,7 @@ func TestOneDriveDeltaPreservesScopeAndIdentity(t *testing.T) {
 			{"id":"moved","name":"moved.txt","parentReference":{"id":"other","path":"/drive/root:/Other"}},
 			{"id":"nested","name":"nested.txt","parentReference":{"id":"sub"}},
 			{"id":"inside","name":"inside.txt","parentReference":{"id":"root","path":"/drive/root:/PHOTOS"}},
-			{"id":"deleted","deleted":{"state":"deleted"}}
+			{"id":"deleted","parentReference":{"id":"root"},"deleted":{"state":"deleted"}}
 		],"@odata.deltaLink":"next"}`)
 	}))
 	defer server.Close()
@@ -2466,6 +2566,9 @@ func TestPan123BackendDirectAndRcloneCrypt(t *testing.T) {
 		opener := newPan123Opener()
 		factory.SetPan123Opener(func(ctx context.Context, opts provider.Pan123Options) (provider.Backend, error) {
 			openerCalls++
+			if opts.Pacer == nil || opts.Pacer != factory.PacerFor("pan123-crypt") || opts.RateLimitQPS != 1000 {
+				t.Errorf("OpenAPI crypt did not receive the factory pacer and configured rate: %v QPS", opts.RateLimitQPS)
+			}
 			return opener(ctx, opts)
 		})
 		t.Cleanup(func() { factory.SetPan123Opener(nil) })
@@ -2473,12 +2576,12 @@ func TestPan123BackendDirectAndRcloneCrypt(t *testing.T) {
 			ID:           "pan123-crypt",
 			Driver:       provider.DriverPan123,
 			CryptEnabled: true,
-			RateLimitQPS: 1000,
 			Config: map[string]string{
 				"protocol":          "open_api",
 				"client_id":         "cid-pan123",
 				"client_secret":     "csec-pan123",
 				"open_api_base_url": mock.URL(),
+				"rate_limit_qps":    "1000",
 			},
 			CryptConfig: map[string]string{
 				"password":  "pan123-crypt-master-password",
@@ -2495,7 +2598,7 @@ func TestPan123BackendDirectAndRcloneCrypt(t *testing.T) {
 		}
 
 		caps := be.Capabilities()
-		if caps.PreferredHash != provider.HashNone || !caps.HasFileID || !caps.SupportsServerMove || caps.SupportsDelta {
+		if caps.PreferredHash != provider.HashNone || !caps.HasFileID || !caps.SupportsServerMove || caps.SupportsDelta || caps.DefaultQPS != 1000 {
 			t.Fatalf("unexpected crypt pan123 capabilities: %+v", caps)
 		}
 
@@ -2633,6 +2736,122 @@ func TestPan123BackendDirectAndRcloneCrypt(t *testing.T) {
 			t.Fatalf("direct pan123 read mismatch: got %q", string(got))
 		}
 	})
+}
+
+func TestPan123WebDirectAndCryptShareAccountPacer(t *testing.T) {
+	var mu sync.Mutex
+	var filename string
+	var encrypted []byte
+	var published, limited bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/file/list/new":
+			var records []map[string]any
+			if published {
+				records = append(records, map[string]any{"FileId": 42, "FileName": filename, "Size": len(encrypted)})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"Next": "-1", "Total": len(records), "InfoList": records}})
+		case "/file/upload_request":
+			var body struct{ FileName string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			filename = body.FileName
+			_, _ = io.WriteString(w, `{"code":0,"data":{"FileId":42,"Bucket":"b","Key":"k","StorageNode":"n","UploadId":"u","SliceSize":"1048576"}}`)
+		case "/file/s3_upload_object/auth":
+			_, _ = fmt.Fprintf(w, `{"code":0,"data":{"presignedUrls":{"1":"http://%s/put"}}}`, r.Host)
+		case "/put":
+			var err error
+			encrypted, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		case "/file/upload_complete/v2":
+			published = true
+			_, _ = io.WriteString(w, `{"code":0,"data":{"file_info":{"FileId":42}}}`)
+		case "/file/download_info":
+			_, _ = fmt.Fprintf(w, `{"code":0,"data":{"DownloadUrl":"http://%s/redirect"}}`, r.Host)
+		case "/redirect":
+			http.Redirect(w, r, "/download", http.StatusFound)
+		case "/download":
+			if limited {
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(encrypted))
+		default:
+			t.Errorf("unexpected Web endpoint %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ctx := t.Context()
+	factory := provider.NewFactory(provider.NewSQLiteConfigStorage(), nil, nil)
+	opener := newPan123Opener()
+	factory.SetPan123Opener(func(ctx context.Context, opts provider.Pan123Options) (provider.Backend, error) {
+		if opts.Pacer == nil || opts.Pacer != factory.PacerFor("pan123-web") || opts.RateLimitQPS != 100 {
+			t.Errorf("unexpected Web pacing options: %v QPS", opts.RateLimitQPS)
+		}
+		return opener(ctx, opts)
+	})
+	spec := provider.RemoteSpec{
+		ID: "pan123-web", Driver: provider.DriverPan123, ProxyURL: "direct",
+		Config: map[string]string{
+			"protocol": "web", "access_token": "fixture", "web_api_url": server.URL, "rate_limit_qps": "100",
+		},
+		CryptConfig: map[string]string{"password": "fixture-key", "password2": "fixture-salt"},
+	}
+	direct, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	spec.CryptEnabled = true
+	crypt, err := factory.Open(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypt.Close()
+	data := bytes.Repeat([]byte("pan123 Web crypt"), 5000)
+	if _, err := crypt.Put(ctx, "document.bin", bytes.NewReader(data), int64(len(data)), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	plainExposed := filename == "document.bin" || bytes.Contains(encrypted, data)
+	mu.Unlock()
+	if plainExposed {
+		t.Fatal("crypt sent plaintext to the Web backend")
+	}
+	const offset = 65539
+	rc, err := crypt.Open(ctx, "document.bin", offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, data[offset:]) {
+		t.Fatalf("Web crypt range read returned %d bytes: %v", len(got), err)
+	}
+	mu.Lock()
+	limited = true
+	mu.Unlock()
+	_, err = crypt.Open(ctx, "document.bin", 0)
+	pacer := factory.PacerFor(spec.ID)
+	var limit *provider.RateLimitError
+	if !errors.As(err, &limit) || limit.RetryAfter != 7*time.Second || pacer.ConsecutiveRateLimits() != 1 || pacer.CooldownRemaining() < 6*time.Second {
+		t.Fatalf("crypt CDN rate limit = %v, cooldown=%v, events=%d", err, pacer.CooldownRemaining(), pacer.ConsecutiveRateLimits())
+	}
+	directCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	if _, err := direct.List(directCtx, ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("direct listing during crypt cooldown: %v", err)
+	}
 }
 
 // --- 5b. Pure-Go S3 Backend (Direct + Real rclone crypt) & SFTP/SMB Section Config Tests ---

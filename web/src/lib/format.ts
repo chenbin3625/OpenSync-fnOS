@@ -28,6 +28,12 @@ export type DriverKey =
   | 's3';
 export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional';
 
+export const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
+
+export function isNutstoreWebDAV(driver: DriverKey | undefined, vendor?: string): boolean {
+  return driver === 'webdav' && vendor?.trim().toLowerCase() === 'nutstore';
+}
+
 const DELTA_CAPABLE_DRIVERS = new Set<DriverKey>(['onedrive', 'gdrive', 'huaweidrive']);
 
 export function defaultConnectionPollingIntervalSec(
@@ -364,7 +370,7 @@ export function formatTimestamp(ts: number): string {
 }
 
 export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): string {
-  if (drv === 'webdav' && webDavVendor === 'nutstore') return '0 使用坚果云默认的 0.3 QPS（约每 30 分钟 540 次请求）';
+  if (isNutstoreWebDAV(drv, webDavVendor)) return '0 使用坚果云默认的 0.3 QPS（约每 30 分钟 540 次请求）。同一服务上的同账号连接共享限频。';
   if (drv === 'quark') return '夸克默认 2.0 QPS，过高易触发风控';
   if (drv === 'uc') return 'UC 网盘默认 2.0 QPS，过高易触发风控';
   if (drv === 'pan123') return '123 云盘默认 3.0 QPS，建议保持 2~5 QPS';
@@ -385,7 +391,15 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'pcloud') return '0 表示按 rclone 默认节流；请确认账号属于美国或欧洲区域';
   if (drv === 'iclouddrive') return '0 表示按 rclone 默认节流；trust token 约 30 天后需重新授权';
   if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
-  if (drv === 'smb') return '0 表示不限速（局域网共享建议保持 0）';
+  if (drv === 'smb') return '0 表示不额外限制请求频率（局域网共享建议保持 0）';
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
   return '0 表示使用默认速率（不额外限制 API 请求频率）';
+}
+
+export const MAX_CONNECTION_QPS = 100;
+
+export function defaultTaskConcurrency(driver?: DriverKey, vendor?: string): number {
+  if (isNutstoreWebDAV(driver, vendor)) return 1;
+  if (driver && ['mega', 'quark', 'uc', 'cloud139', 'pan115', 'wopan', 'aliyundrive', 'huaweidrive', 'wps'].includes(driver)) return 2;
+  return 3;
 }

@@ -77,6 +77,11 @@ var (
 // directory TTL + singleflight caching, download URL caching, and path LRU cache.
 func NewClient(cfg Config) (*Client, error) {
 	profile := ProfileFor(cfg.Provider)
+	if profile.Name == ProviderUC {
+		if err := ValidateUCConfig(cfg.Cookie, cfg.RootFolderID, cfg.BaseURL); err != nil {
+			return nil, err
+		}
+	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {
@@ -227,10 +232,37 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// TestConnection verifies cookie validity against /1/clouddrive/member.
+// TestConnection verifies cookie validity and the configured root folder.
 func (c *Client) TestConnection(ctx context.Context) error {
-	_, err := c.VerifyAccount(ctx)
-	return err
+	if _, err := c.VerifyAccount(ctx); err != nil {
+		return err
+	}
+	if c.profile.Name == ProviderUC {
+		// VerifyAccount already lists the configured root; UC has no path lookup
+		// API that verifyRootFolder could use for a non-root FID.
+		return nil
+	}
+	if err := c.verifyRootFolder(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Client) verifyRootFolder(ctx context.Context) error {
+	if c.rootFID == RootFID {
+		if _, err := c.ListDir(ctx, c.rootFID); err != nil {
+			return fmt.Errorf("verify quark root folder %q: %w", c.rootFID, err)
+		}
+		return nil
+	}
+	item, err := c.lookupFileFID(ctx, c.rootFID)
+	if err != nil {
+		return fmt.Errorf("verify quark root folder %q: %w", c.rootFID, err)
+	}
+	if !item.IsDir() {
+		return fmt.Errorf("configured quark root folder %q is a file", c.rootFID)
+	}
+	return nil
 }
 
 // DeltaList is unsupported by Quark/UC Pan; callers should use paginated List.
@@ -376,6 +408,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			inlineRetry := retryAfter <= provider.MaxInlineRetryAfter
 			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
 			if c.backoff.Max > 0 && delay > c.backoff.Max {
 				delay = c.backoff.Max
@@ -386,7 +419,7 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 					delay = pacerDelay
 				}
 			}
-			if attempt < maxAttempts-1 {
+			if attempt < maxAttempts-1 && inlineRetry {
 				if err := SleepBackoff(ctx, delay); err != nil {
 					return nil, err
 				}
@@ -432,17 +465,22 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 
 		if apiErr := classifyAPIError(resp.StatusCode, env, endpoint); apiErr != nil {
 			if errors.Is(apiErr, provider.ErrRateLimited) {
-				delay := provider.JitterDuration(c.backoff.NextDelay(attempt, 0))
+				retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+				if rlErr, ok := apiErr.(*provider.RateLimitError); ok && retryAfter > rlErr.RetryAfter {
+					rlErr.RetryAfter = retryAfter
+				}
+				inlineRetry := retryAfter <= provider.MaxInlineRetryAfter
+				delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
 				if c.backoff.Max > 0 && delay > c.backoff.Max {
 					delay = c.backoff.Max
 				}
 				if c.pacer != nil {
-					pacerDelay := c.pacer.OnRateLimit(delay)
+					pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay))
 					if pacerDelay > delay {
 						delay = pacerDelay
 					}
 				}
-				if attempt < maxAttempts-1 {
+				if attempt < maxAttempts-1 && inlineRetry {
 					if err := SleepBackoff(ctx, delay); err != nil {
 						return nil, err
 					}
@@ -585,6 +623,13 @@ func (c *Client) VerifyAccount(ctx context.Context) (*AccountInfo, error) {
 			if prof.Avatar != "" {
 				info.Avatar = prof.Avatar
 			}
+		}
+	}
+	// UC has no path lookup API, so listing the configured root is the only way
+	// to prove the FID is accessible before saving or running tasks.
+	if c.profile.Name == ProviderUC {
+		if _, err := c.ListDir(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
+			return nil, fmt.Errorf("verify UC root folder %q: %w", c.rootFID, err)
 		}
 	}
 	return info, nil
@@ -785,23 +830,22 @@ func (c *Client) ResolvePath(ctx context.Context, remotePath string) (string, er
 		}
 	}
 	segments := strings.Split(norm, "/")
-	// Walk backwards to find the deepest cached ancestor.
-	// Even when FreshMetadataRequired is set, reuse cached parent directory FIDs
-	// and only force a fresh listing of the leaf's immediate parent directory
-	// (falling back to a full root walk if the cached parent is stale).
+	// Walk backwards to find the deepest cached ancestor only for ordinary reads.
+	// A fresh mutation precondition must resolve every parent from the root, since
+	// an old directory FID can remain reachable after that directory was replaced.
 	startIdx := 0
 	curFID := c.rootFID
 	if !provider.FreshMetadataRequired(ctx) {
 		if fid, ok := c.fidCache.Get(norm); ok {
 			return fid, nil
 		}
-	}
-	for i := len(segments) - 1; i >= 1; i-- {
-		prefix := strings.Join(segments[:i], "/")
-		if fid, ok := c.fidCache.Get(prefix); ok {
-			curFID = fid
-			startIdx = i
-			break
+		for i := len(segments) - 1; i >= 1; i-- {
+			prefix := strings.Join(segments[:i], "/")
+			if fid, ok := c.fidCache.Get(prefix); ok {
+				curFID = fid
+				startIdx = i
+				break
+			}
 		}
 	}
 
@@ -819,12 +863,18 @@ func (c *Client) ResolvePath(ctx context.Context, remotePath string) (string, er
 			var foundFID string
 			for _, item := range items {
 				childPath := joinRelPath(parentPrefix, item.FileName)
+				if previous, cached := c.fidCache.Get(childPath); cached && previous != item.FID {
+					c.fidCache.DeletePrefix(childPath)
+				}
 				c.fidCache.Put(childPath, item.FID)
 				if item.FileName == targetName && foundFID == "" {
 					foundFID = item.FID
 				}
 			}
 			if foundFID == "" {
+				if provider.FreshMetadataRequired(ctx) {
+					c.fidCache.DeletePrefix(norm)
+				}
 				return "", fmt.Errorf("%w: %s", provider.ErrNotFound, norm)
 			}
 			fid = foundFID
@@ -833,11 +883,6 @@ func (c *Client) ResolvePath(ctx context.Context, remotePath string) (string, er
 	}
 
 	fid, err := resolveFrom(startIdx, curFID)
-	if err != nil && startIdx > 0 && provider.FreshMetadataRequired(ctx) && errors.Is(err, provider.ErrNotFound) {
-		// Cached ancestor may have been moved/replaced externally; fall back to full root walk.
-		c.fidCache.DeletePrefix(strings.Join(segments[:startIdx], "/"))
-		return resolveFrom(0, c.rootFID)
-	}
 	return fid, err
 }
 

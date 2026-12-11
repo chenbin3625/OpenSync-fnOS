@@ -45,7 +45,7 @@ type Cloud189Options struct {
 	InsecureSkipVerify bool
 	RateLimitQPS       float64
 	Pacer              *AdaptivePacer
-	OnCredentialUpdate func(changes map[string]string)
+	OnCredentialUpdate func(changes map[string]string) error
 
 	// Optional endpoint overrides (for tests).
 	APIBaseURL    string
@@ -59,19 +59,21 @@ type Cloud189Opener func(ctx context.Context, opts Cloud189Options) (Backend, er
 // Cloud139Options carries all settings required to construct a China Mobile Cloud Drive
 // (139 new personal cloud) backend.
 type Cloud139Options struct {
-	Authorization         string // base64("pc:<account>:<token>") with or without "Basic "
-	RootFolderID          string // defaults to "/"
-	ClientType            string // "pc" (default, 500GB cap) or "web" (50GB cap)
-	RemoveWay             string // "trash" (default) or "delete"
-	CustomUploadPartSize  int64
-	UploadConcurrency     int
-	UserAgent             string
-	HTTPClient            *http.Client
-	ProxyURL              string
-	InsecureSkipVerify    bool
-	RateLimitQPS          float64
-	Pacer                 *AdaptivePacer
-	OnAuthorizationUpdate func(authorization string, expiresAt time.Time)
+	Authorization              string // base64("pc:<account>:<token>") with or without "Basic "
+	TokenExpiresAt             time.Time
+	RootFolderID               string // defaults to "/"
+	ClientType                 string // "pc" (default, 500GB cap) or "web" (50GB cap)
+	RemoveWay                  string // "trash" (default) or "delete"
+	CustomUploadPartSize       int64
+	UploadConcurrency          int
+	UserAgent                  string
+	HTTPClient                 *http.Client
+	ProxyURL                   string
+	InsecureSkipVerify         bool
+	RateLimitQPS               float64
+	Pacer                      *AdaptivePacer
+	OnAuthorizationUpdate      func(authorization string, expiresAt time.Time)
+	OnAuthorizationUpdateError func(authorization string, expiresAt time.Time) error
 
 	// Optional endpoint overrides (for tests).
 	RouteBaseURL    string
@@ -462,7 +464,8 @@ func resolveRcloneHTTPClient(ctx context.Context, m configmap.Mapper, timeout ti
 }
 
 func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).cloud189
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.cloud189
 	if opener == nil {
 		opener = GetCloud189Opener()
 	}
@@ -501,15 +504,17 @@ func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
+		Pacer:              openers.pacer,
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		AuthBaseURL:        strings.TrimSpace(get("auth_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
-		OnCredentialUpdate: func(changes map[string]string) {
+		OnCredentialUpdate: func(changes map[string]string) error {
 			for k, v := range changes {
 				if v != "" {
 					m.Set(k, v)
 				}
 			}
+			return nil
 		},
 	}
 
@@ -521,7 +526,8 @@ func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 }
 
 func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).cloud139
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.cloud139
 	if opener == nil {
 		opener = GetCloud139Opener()
 	}
@@ -541,6 +547,7 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 	}
 	opts := Cloud139Options{
 		Authorization:        auth,
+		TokenExpiresAt:       parseRFC3339Time(get("token_expires_at")),
 		RootFolderID:         strings.TrimSpace(get("root_folder_id")),
 		ClientType:           strings.TrimSpace(get("client_type")),
 		RemoveWay:            strings.TrimSpace(get("remove_way")),
@@ -551,6 +558,7 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 		ProxyURL:             proxyURL,
 		InsecureSkipVerify:   insecure,
 		RateLimitQPS:         parsePositiveFloat(get("rate_limit_qps")),
+		Pacer:                openers.pacer,
 		RouteBaseURL:         strings.TrimSpace(get("route_base_url")),
 		PersonalBaseURL:      strings.TrimSpace(get("personal_base_url")),
 		RefreshURL:           strings.TrimSpace(get("refresh_url")),
@@ -561,6 +569,8 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 			}
 			if !exp.IsZero() {
 				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
+			} else {
+				m.Set("token_expires_at", "")
 			}
 		},
 	}
@@ -573,7 +583,8 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 }
 
 func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).pan115
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.pan115
 	if opener == nil {
 		opener = GetPan115Opener()
 	}
@@ -601,6 +612,7 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
+		Pacer:              openers.pacer,
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		PassportBaseURL:    strings.TrimSpace(get("passport_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
@@ -611,6 +623,7 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 			if refreshTok != "" {
 				m.Set("refresh_token", refreshTok)
 			}
+			m.Set("token_expires_at", "")
 			if !exp.IsZero() {
 				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
 			}
@@ -625,7 +638,8 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 }
 
 func newAliyunDriveFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	opener := globalStorageRouter.openersFor(name).aliyundrive
+	openers := globalStorageRouter.openersFor(name)
+	opener := openers.aliyundrive
 	if opener == nil {
 		opener = GetAliyunDriveOpener()
 	}
@@ -662,6 +676,7 @@ func newAliyunDriveFs(ctx context.Context, name, root string, m configmap.Mapper
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
 		RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
+		Pacer:              openers.pacer,
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		OAuthBaseURL:       strings.TrimSpace(get("oauth_base_url")),
 		OnCredentialUpdate: func(changes map[string]string) {
@@ -740,6 +755,7 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 		OAuthBaseURL:         strings.TrimSpace(get("oauth_base_url")),
 		UploadBaseURL:        strings.TrimSpace(get("upload_base_url")),
 		Session:              session,
+		Pacer:                openers.baidupanPacer,
 	}
 
 	backend, err := opener(ctx, opts)
@@ -982,13 +998,13 @@ func (f *providerFs) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (o *providerObject) Fs() fs.Info                   { return o.fs }
-func (o *providerObject) String() string                { return o.remote }
-func (o *providerObject) Remote() string                { return o.remote }
+func (o *providerObject) Fs() fs.Info                           { return o.fs }
+func (o *providerObject) String() string                        { return o.remote }
+func (o *providerObject) Remote() string                        { return o.remote }
 func (o *providerObject) ModTime(ctx context.Context) time.Time { return o.entry.ModTime }
-func (o *providerObject) Size() int64                   { return o.entry.Size }
-func (o *providerObject) ID() string                    { return o.entry.RemoteID }
-func (o *providerObject) Storable() bool                { return true }
+func (o *providerObject) Size() int64                           { return o.entry.Size }
+func (o *providerObject) ID() string                            { return o.entry.RemoteID }
+func (o *providerObject) Storable() bool                        { return true }
 func (o *providerObject) SetModTime(ctx context.Context, t time.Time) error {
 	return fs.ErrorCantSetModTime
 }
