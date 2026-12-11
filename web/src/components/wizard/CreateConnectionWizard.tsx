@@ -130,6 +130,7 @@ import GuangYaPanAuthFields, {
 } from './GuangYaPanAuthFields';
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
 import { buildCloud189Config } from './cloud189Config';
+import { CapabilityRecommendations } from '../ProviderCapabilities';
 
 const { Text } = Typography;
 
@@ -5752,6 +5753,19 @@ export default function CreateConnectionWizard({
                   跳过个人保管库（按根目录名称匹配：{PERSONAL_VAULT_FOLDERS.join('、')}）
                 </Checkbox>
               )}
+
+              <CapabilityRecommendations
+                remote={draftRemote}
+                current={{ conflict_policy: conflictPolicy }}
+                onApply={(field, value) => {
+                  if (field === 'conflict_policy' && typeof value === 'string') setConflictPolicy(value);
+                }}
+                note={
+                  cryptEnabled
+                    ? '启用数据加密后，云盘的 Delta 与内容 Hash 将不可用；创建完成后可在连接总览查看加密后的能力。'
+                    : undefined
+                }
+              />
 
               {/* Sync Direction */}
               <div style={FIELD_STYLE}>

@@ -55,6 +55,7 @@ import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import FolderPickerModal from '../FolderPickerModal';
+import { CapabilityRecommendations } from '../ProviderCapabilities';
 import { EmptyState, ListSkeleton } from '../SemiFeedback';
 
 const { Text } = Typography;
@@ -1106,6 +1107,20 @@ export default function TaskEditModal({
 
   const settingsSection = (
     <>
+      {!isEditing && (
+        <CapabilityRecommendations
+          remote={remote}
+          current={{ concurrency, conflict_policy: conflictPolicy }}
+          onApply={(field, value) => {
+            if (field === 'concurrency' && typeof value === 'number') {
+              setConcurrency(Math.max(1, Math.min(16, value)));
+            } else if (field === 'conflict_policy' && typeof value === 'string') {
+              setConflictPolicy(value);
+            }
+          }}
+        />
+      )}
+
       <div className="cs-field">
         <label className="cs-field-label">同步方向</label>
         <RadioGroup

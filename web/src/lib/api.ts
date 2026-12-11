@@ -272,6 +272,60 @@ export interface RemoteBrowseResult {
   entries: RemoteBrowseEntry[];
 }
 
+export interface ProviderCapabilities {
+  has_file_id: boolean;
+  supports_server_move: boolean;
+  supports_delta: boolean;
+  supports_set_mod_time: boolean;
+  preferred_hash: string;
+  case_insensitive: boolean;
+  allows_duplicate_name: boolean;
+  default_concurrency: number;
+  default_qps: number;
+  compression_enabled: boolean;
+  supports_multipart_upload: boolean;
+  supports_upload_resume: boolean;
+}
+
+/** One rendered capability row; the list is driven entirely by the backend. */
+export interface CapabilityItem {
+  key: string;
+  label: string;
+  supported: boolean;
+  value: string;
+  impact: string;
+}
+
+/** A task setting suggestion; field/value are present when it maps to a task field. */
+export interface CapabilityRecommendation {
+  key: string;
+  title: string;
+  detail: string;
+  field?: string;
+  value?: string | number | boolean;
+}
+
+export interface RemoteCapabilityReport {
+  remote_id: string;
+  driver: string;
+  /** backend: read from the opened backend; driver_default: driver defaults (backend could not be opened). */
+  source: 'backend' | 'driver_default';
+  probe_error?: string;
+  capabilities: ProviderCapabilities;
+  polling_interval_sec: number;
+  remote_detect_delay_sec: number;
+  full_rescan_interval_sec: number;
+  task_intervals: {
+    task_id: string;
+    local_path: string;
+    mode: string;
+    scan_interval_sec: number;
+    delta_interval_sec: number;
+  }[];
+  items: CapabilityItem[];
+  recommendations: CapabilityRecommendation[];
+}
+
 export interface OneDriveDeviceStartResult {
   session_id: string;
   user_code: string;
@@ -1136,6 +1190,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getRemoteCapabilities: (id: string, signal?: AbortSignal) =>
+    request<RemoteCapabilityReport>(`api/v1/remotes/${encodeURIComponent(id)}/capabilities`, { signal }),
   browseRemote: (id: string, path = '') =>
     request<RemoteBrowseResult>(
       `api/v1/remotes/${encodeURIComponent(id)}/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`,
