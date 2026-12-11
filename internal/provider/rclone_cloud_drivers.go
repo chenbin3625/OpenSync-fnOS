@@ -85,8 +85,12 @@ type Cloud139Options struct {
 // Cloud139Opener constructs a China Mobile Cloud Drive Backend from Cloud139Options.
 type Cloud139Opener func(ctx context.Context, opts Cloud139Options) (Backend, error)
 
-// Pan115Options carries all settings required to construct a 115 Open backend.
+const Pan115LoginCookie = "cookie"
+
+// Pan115Options carries the settings for the 115 Open or Cookie backend.
 type Pan115Options struct {
+	LoginMode          string
+	Cookie             string
 	ClientID           string
 	ClientSecret       string
 	AccessToken        string
@@ -107,9 +111,10 @@ type Pan115Options struct {
 	APIBaseURL      string
 	PassportBaseURL string
 	UploadBaseURL   string
+	CookieBaseURL   string
 }
 
-// Pan115Opener constructs a 115 Open Backend from Pan115Options.
+// Pan115Opener constructs a 115 backend from Pan115Options.
 type Pan115Opener func(ctx context.Context, opts Pan115Options) (Backend, error)
 
 // AliyunDriveOptions carries all settings required to construct an AliyunDrive Open backend.
@@ -319,10 +324,12 @@ func init() {
 
 	fs.Register(&fs.RegInfo{
 		Name:        string(DriverPan115),
-		Description: "115 Pan OpenAPI (opensync pure-Go backend)",
+		Description: "115 Pan (opensync pure-Go backend)",
 		NewFs:       newPan115Fs,
 		Overview:    &overview.BackendConfig{},
 		Options: []fs.Option{
+			{Name: "login_mode", Help: "115 login mode: open (default) or cookie."},
+			{Name: "cookie", Help: "115 account Cookie.", Sensitive: true},
 			{Name: "client_id", Help: "115 OpenAPI Client ID (AppID)."},
 			{Name: "client_secret", Help: "115 OpenAPI Client Secret.", Sensitive: true},
 			{Name: "access_token", Help: "115 OpenAPI Access Token.", Sensitive: true},
@@ -599,6 +606,8 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 
 	get := func(k string) string { v, _ := m.Get(k); return v }
 	opts := Pan115Options{
+		LoginMode:          get("login_mode"),
+		Cookie:             get("cookie"),
 		ClientID:           strings.TrimSpace(get("client_id")),
 		ClientSecret:       strings.TrimSpace(get("client_secret")),
 		AccessToken:        strings.TrimSpace(get("access_token")),

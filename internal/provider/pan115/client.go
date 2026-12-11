@@ -27,7 +27,7 @@ var (
 	_ provider.PacerProvider = (*Client)(nil)
 )
 
-// Client is a pure-Go 115 Open Platform storage backend implementing provider.Backend.
+// Client implements provider.Backend for 115 Open and Cookie connections.
 type Client struct {
 	clientID     string
 	clientSecret string
@@ -37,7 +37,8 @@ type Client struct {
 
 	apiBaseURL      string
 	passportBaseURL string
-	uploadBaseURL   string
+	cookieBaseURL   string
+	cookie          string
 
 	uploadConcurrency  int
 	rateLimitQPS       float64
@@ -60,19 +61,11 @@ type Client struct {
 	mkdirMu sync.Mutex
 }
 
-// NewClient constructs a 115 Open client from provider.Pan115Options.
+// NewClient constructs a 115 client from provider.Pan115Options.
 func NewClient(opts provider.Pan115Options) (*Client, error) {
-	accessToken := strings.TrimSpace(opts.AccessToken)
-	refreshToken := strings.TrimSpace(opts.RefreshToken)
-	validationConfig := map[string]string{
-		"access_token":   accessToken,
-		"refresh_token":  refreshToken,
-		"root_folder_id": opts.RootFolderID,
-	}
-	if !opts.TokenExpiresAt.IsZero() {
-		validationConfig["token_expires_at"] = opts.TokenExpiresAt.UTC().Format(time.RFC3339Nano)
-	}
-	if err := ValidateConfig(validationConfig); err != nil {
+	loginMode := strings.ToLower(strings.TrimSpace(opts.LoginMode))
+	cookie, err := validateCredentials(loginMode, opts.Cookie, opts.AccessToken, opts.RefreshToken)
+	if err != nil {
 		return nil, err
 	}
 
@@ -98,6 +91,9 @@ func NewClient(opts provider.Pan115Options) (*Client, error) {
 	ua := strings.TrimSpace(opts.UserAgent)
 	if ua == "" {
 		ua = DefaultUserAgent
+		if cookie != "" {
+			ua = "Mozilla/5.0 115Browser/" + cookieAppVersion
+		}
 	}
 
 	qps := opts.RateLimitQPS
@@ -138,6 +134,33 @@ func NewClient(opts provider.Pan115Options) (*Client, error) {
 		passportBase = DefaultPassportBaseURL
 	}
 	uploadBase := strings.TrimRight(strings.TrimSpace(opts.UploadBaseURL), "/")
+	cookieBase := strings.TrimRight(strings.TrimSpace(opts.CookieBaseURL), "/")
+	accessToken := strings.TrimSpace(opts.AccessToken)
+	refreshToken := strings.TrimSpace(opts.RefreshToken)
+	if cookie != "" {
+		accessToken, refreshToken = "", ""
+		if cookieBase == "" {
+			uploadBase = ""
+		}
+		// Account cookies are attached to fixed 115 API endpoints. Do not replay
+		// these requests on redirects, including redirects to another 115 host.
+		cloned := *httpClient
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &cloned
+		originalRedirect := streamClient.CheckRedirect
+		streamClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Cookie")
+			}
+			if originalRedirect != nil {
+				return originalRedirect(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("pan115 download: too many redirects")
+			}
+			return nil
+		}
+	}
 
 	c := &Client{
 		clientID:          strings.TrimSpace(opts.ClientID),
@@ -147,7 +170,8 @@ func NewClient(opts provider.Pan115Options) (*Client, error) {
 		userAgent:         ua,
 		apiBaseURL:        apiBase,
 		passportBaseURL:   passportBase,
-		uploadBaseURL:     uploadBase,
+		cookieBaseURL:     cookieBase,
+		cookie:            cookie,
 		uploadConcurrency: conc,
 		rateLimitQPS:      qps,
 		pacer:             pacer,
@@ -191,10 +215,13 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// Verify checks/refreshes the active OAuth token, queries /open/user/info,
-// verifies root folder accessibility, and returns account details plus the
-// latest token pair.
+// Verify checks the selected credential and root folder, then returns account
+// details and the active tokens for Open connections.
 func (c *Client) Verify(ctx context.Context) (*VerifyResult, error) {
+	if c.cookie != "" {
+		res, err := c.verifyCookie(ctx)
+		return res, mapError(err)
+	}
 	if _, err := c.ensureAccessToken(ctx); err != nil {
 		return nil, mapError(err)
 	}
@@ -316,16 +343,20 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		dlURL, err := c.apiDownURL(ctx, entry.FID, entry.PickCode)
+		var req *http.Request
+		if c.cookie != "" {
+			req, err = c.cookieDownloadRequest(ctx, entry.FID, entry.PickCode)
+		} else {
+			var dlURL string
+			dlURL, err = c.apiDownURL(ctx, entry.FID, entry.PickCode)
+			if err == nil {
+				req, err = http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+			}
+		}
 		if err != nil {
 			return nil, mapError(err)
 		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		// 115 binds download URLs to the exact User-Agent used in /open/ufile/downurl.
+		// 115 binds download URLs to the User-Agent used to request them.
 		req.Header.Set("User-Agent", c.userAgent)
 		if offset > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
@@ -336,6 +367,12 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 		}
 		resp, err := c.streamClient.Do(req)
 		if err != nil {
+			if c.cookie != "" {
+				var urlErr *url.Error
+				if errors.As(err, &urlErr) {
+					return nil, fmt.Errorf("pan115 download: %w", urlErr.Err)
+				}
+			}
 			return nil, err
 		}
 
@@ -363,6 +400,10 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 		}
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			if c.cookie != "" {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("pan115 download %q returned HTTP %d", clean, resp.StatusCode)
+			}
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("pan115 download %q returned HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(snippet)))
@@ -887,9 +928,12 @@ func (c *Client) mkdirAll(ctx context.Context, relPath string) (string, error) {
 	return curFID, nil
 }
 
-// --- 115 Open API calls ---
+// --- 115 storage API calls ---
 
 func (c *Client) apiGetFilesPage(ctx context.Context, cid string, limit, offset int64) (*filesListResp, error) {
+	if c.cookie != "" {
+		return c.cookieFilesPage(ctx, cid, limit, offset)
+	}
 	query := url.Values{
 		"cid":      {cid},
 		"limit":    {strconv.FormatInt(limit, 10)},
@@ -906,6 +950,21 @@ func (c *Client) apiGetFilesPage(ctx context.Context, cid string, limit, offset 
 }
 
 func (c *Client) apiMkdir(ctx context.Context, parentID, dirName string) (string, error) {
+	if c.cookie != "" {
+		form := url.Values{"pid": {parentID}, "cname": {dirName}}
+		var out struct {
+			CategoryID flexString `json:"cid"`
+			FileID     flexString `json:"file_id"`
+		}
+		if _, err := c.cookieJSON(ctx, http.MethodPost, cookieWebAPI+"/files/add", nil, form, false, &out); err != nil {
+			return "", err
+		}
+		id := firstNonEmpty(string(out.CategoryID), string(out.FileID))
+		if id == "" {
+			return "", errors.New("pan115 files/add returned an empty directory ID")
+		}
+		return id, nil
+	}
 	form := url.Values{
 		"pid":       {parentID},
 		"file_name": {dirName},
@@ -922,6 +981,14 @@ func (c *Client) apiMkdir(ctx context.Context, parentID, dirName string) (string
 }
 
 func (c *Client) apiDeleteFiles(ctx context.Context, fileIDs, parentID string) error {
+	if c.cookie != "" {
+		form := url.Values{}
+		for i, id := range strings.Split(fileIDs, ",") {
+			form.Set("fid["+strconv.Itoa(i)+"]", id)
+		}
+		_, err := c.cookieJSON(ctx, http.MethodPost, cookieWebAPI+"/rb/delete", nil, form, false, nil)
+		return err
+	}
 	form := url.Values{
 		"file_ids":  {fileIDs},
 		"parent_id": {parentID},
@@ -930,6 +997,11 @@ func (c *Client) apiDeleteFiles(ctx context.Context, fileIDs, parentID string) e
 }
 
 func (c *Client) apiUpdateFile(ctx context.Context, fileID, newName string) error {
+	if c.cookie != "" {
+		form := url.Values{"fid": {fileID}, "file_name": {newName}, "files_new_name[" + fileID + "]": {newName}}
+		_, err := c.cookieJSON(ctx, http.MethodPost, cookieWebAPI+"/files/batch_rename", nil, form, false, nil)
+		return err
+	}
 	form := url.Values{
 		"file_id":   {fileID},
 		"file_name": {newName},
@@ -938,6 +1010,14 @@ func (c *Client) apiUpdateFile(ctx context.Context, fileID, newName string) erro
 }
 
 func (c *Client) apiMoveFiles(ctx context.Context, fileIDs, toCID string) error {
+	if c.cookie != "" {
+		form := url.Values{"pid": {toCID}}
+		for i, id := range strings.Split(fileIDs, ",") {
+			form.Set("fid["+strconv.Itoa(i)+"]", id)
+		}
+		_, err := c.cookieJSON(ctx, http.MethodPost, cookieWebAPI+"/files/move", nil, form, false, nil)
+		return err
+	}
 	form := url.Values{
 		"file_ids": {fileIDs},
 		"to_cid":   {toCID},
@@ -953,6 +1033,10 @@ func (c *Client) apiDownURL(ctx context.Context, fileID, pickCode string) (strin
 	if err := c.doAPIFormWithUA(ctx, http.MethodPost, pathFileDownURL, nil, form, &rawData, c.userAgent); err != nil {
 		return "", err
 	}
+	return decodeDownloadURL(rawData, fileID)
+}
+
+func decodeDownloadURL(rawData []byte, fileID string) (string, error) {
 	trimmed := bytes.TrimSpace(rawData)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
 		return "", fmt.Errorf("%w: empty downurl response for file %s", provider.ErrNotFound, fileID)

@@ -121,6 +121,13 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
+	var cookieAccount *cookieUploadAccount
+	if c.cookie != "" {
+		cookieAccount, err = c.cookieUploadInfo(ctx, actualSize)
+		if err != nil {
+			return provider.RemoteEntry{}, mapError(err)
+		}
+	}
 	if found {
 		if existing.IsDir {
 			return provider.RemoteEntry{}, fmt.Errorf("pan115 put %q: cannot overwrite existing directory", clean)
@@ -139,8 +146,8 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	fullSHA1Upper := strings.ToUpper(fullSHA1Lower)
 	preSHA1Upper := strings.ToUpper(preSHA1Lower)
 
-	// Step 1: /open/upload/init
-	initResp, err := c.apiUploadInit(ctx, parentID, fileName, actualSize, fullSHA1Upper, preSHA1Upper, "", "")
+	// Step 1: Initialize the upload using the selected 115 protocol.
+	initResp, err := c.apiUploadInit(ctx, cookieAccount, parentID, fileName, actualSize, fullSHA1Upper, preSHA1Upper, "", "")
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
@@ -155,7 +162,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		if hashErr != nil {
 			return provider.RemoteEntry{}, mapError(hashErr)
 		}
-		initResp, err = c.apiUploadInit(ctx, parentID, fileName, actualSize, fullSHA1Upper, preSHA1Upper, initResp.SignKey, strings.ToUpper(signValLower))
+		initResp, err = c.apiUploadInit(ctx, cookieAccount, parentID, fileName, actualSize, fullSHA1Upper, preSHA1Upper, initResp.SignKey, strings.ToUpper(signValLower))
 		if err != nil {
 			return provider.RemoteEntry{}, mapError(err)
 		}
@@ -167,8 +174,18 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 			reportProgress(actualSize)
 		}
 		c.cache.invalidateDir(parentID, parentRel)
+		fileID := string(initResp.FileID)
+		if cookieAccount != nil && initResp.PickCode != "" {
+			var files []struct {
+				FID flexString `json:"fid"`
+			}
+			query := url.Values{"pick_code": {initResp.PickCode}}
+			if _, err := c.cookieJSON(ctx, http.MethodGet, cookieWebAPI+"/files/get_info", query, nil, true, &files); err == nil && len(files) > 0 {
+				fileID = string(files[0].FID)
+			}
+		}
 		return provider.RemoteEntry{
-			RemoteID: string(initResp.FileID),
+			RemoteID: fileID,
 			ParentID: parentID,
 			Name:     fileName,
 			RelPath:  clean,
@@ -184,7 +201,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, fmt.Errorf("pan115 upload init returned unexpected status %d", initResp.Status)
 	}
 
-	// Step 3: Acquire STS token from /open/upload/get_token.
+	// Step 3: Acquire the OSS STS token.
 	sts, err := c.fetchOSSCredentials(ctx)
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
@@ -222,7 +239,10 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	}, nil
 }
 
-func (c *Client) apiUploadInit(ctx context.Context, parentID, fileName string, fileSize int64, fullSHA1Upper, preSHA1Upper, signKey, signVal string) (*uploadInitData, error) {
+func (c *Client) apiUploadInit(ctx context.Context, account *cookieUploadAccount, parentID, fileName string, fileSize int64, fullSHA1Upper, preSHA1Upper, signKey, signVal string) (*uploadInitData, error) {
+	if account != nil {
+		return c.cookieUploadInit(ctx, account, parentID, fileName, fileSize, fullSHA1Upper, signKey, signVal)
+	}
 	form := url.Values{
 		"file_name": {fileName},
 		"file_size": {strconv.FormatInt(fileSize, 10)},
@@ -244,6 +264,9 @@ func (c *Client) apiUploadInit(ctx context.Context, parentID, fileName string, f
 }
 
 func (c *Client) fetchOSSCredentials(ctx context.Context) (ossCredentials, error) {
+	if c.cookie != "" {
+		return c.cookieOSSCredentials(ctx)
+	}
 	var tok uploadTokenData
 	if err := c.doAPIForm(ctx, http.MethodGet, pathUploadGetToken, nil, nil, &tok); err != nil {
 		return ossCredentials{}, err

@@ -382,16 +382,15 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 
 ---
 
-## 十一、115 网盘开放平台（115 Open）配置指南
+## 十一、115 网盘配置指南
 
-`opensync` 内置纯 Go 的 **115 Open 驱动（`internal/provider/pan115`）**，支持扫码授权、Token 模式、SHA1 秒传与 OSS 分片上传。
+在 **网盘管理 → 添加网盘 → 115 网盘** 中选择登录方式。
 
-1. 在 115 开放平台申请应用，获得 **AppID（`client_id`）** 与 **AppSecret（`client_secret`）**。
-2. 进入 **网盘管理 → 添加网盘 → 115 网盘**，填写 `client_id`，点击 **「获取扫码二维码」**，使用 115 App 扫码并确认授权。
-3. 扫码成功后会自动回填 `access_token`、`refresh_token` 与过期时间；也可切换到「Token」页签手动填写。
-4. 可选填写 `root_folder_id`（默认 `0` 表示根目录）与上传并发数。
+- **个人 Cookie（CK）**。在 115 网页版登录本人账号，从浏览器开发者工具的网络请求头复制 Cookie，粘贴包含 `UID`、`CID`、`SEID` 的内容。有 `KID` 时一并粘贴。点击「校验 Cookie 并查看容量」。Cookie 失效后，在连接设置中粘贴新的 Cookie。
+- **115 App 扫码授权（PKCE）**。填写 115 开放平台应用的 AppID，获取二维码后用 115 App 扫码确认。向导自动回填 Token。
+- **手动填写 Token**。点击「获取 Token」打开 OpenList Token，在页面选择 115 网盘授权。将取得的开放平台令牌粘贴回向导。仅填写 Access Token 时，过期后需手动替换。填写 Refresh Token 可以自动续期。 [OpenList Token](https://api.oplist.org/)
 
-> 115 的大文件分片依赖 OSS **sequential** 模式按分片顺序累计文件哈希，驱动会强制串行发送分片；请勿通过修改并发数绕过该限制。
+根目录 CID 默认为 `0`。两种协议都支持 SHA1 秒传和 OSS 分片上传，分片按顺序发送。编辑已有连接时，切换 Cookie 和开放平台协议需在同步历史选项中选择重建基线。
 
 ---
 

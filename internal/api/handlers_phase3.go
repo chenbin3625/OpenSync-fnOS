@@ -37,7 +37,7 @@ var (
 	reURLCredentials  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s"']+?)@`)
 	reAuthHeader      = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s"',;}\]]+)`)
 	reBearerToken     = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9\-._~+/]+=*)`)
-	reCookieKV        = regexp.MustCompile(`(?i)(__puus|__pus|__kp|__kps|__ktd|__uid|b-user-id)\s*=\s*([^\s;"',}\]]+)`)
+	reCookieKV        = regexp.MustCompile(`(?i)\b(__puus|__pus|__kp|__kps|__ktd|__uid|b-user-id|uid|cid|seid|kid)\s*=\s*([^\s;"',}\]]+)`)
 	reCookieHeader    = regexp.MustCompile(`(?i)((?:set-)?cookie\s*[:=]\s*["']?)([^"'\r\n}]+)`)
 	reJSONSecretField = regexp.MustCompile(`(?i)(\\?"?\b(?:` + loggedSecretFields + `)\\?"?\s*:\s*\\?")((?:[^"\\]|\\[^"])+)(\\?")`)
 	reKVSecretField   = regexp.MustCompile(`(?i)(\b(?:` + loggedSecretFields + `)\s*=\s*["']?)([^\s"',;}\]]+)`)

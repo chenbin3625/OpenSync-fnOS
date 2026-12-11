@@ -326,7 +326,7 @@ func (f *Factory) SetWopanOpener(opener WopanOpener) {
 	f.wopanOpener = opener
 }
 
-// SetPan115Opener overrides the 115 Open backend opener for this Factory instance.
+// SetPan115Opener overrides the 115 backend opener for this Factory instance.
 func (f *Factory) SetPan115Opener(opener Pan115Opener) {
 	f.pan115Opener = opener
 }
@@ -471,7 +471,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		return f.openDirectWopan(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
 
-	// Direct 115 Open (no crypt).
+	// Direct 115 (no crypt).
 	if spec.Driver == DriverPan115 && !spec.CryptEnabled && !compressionEnabled {
 		return f.openDirectPan115(ctx, spec, effectiveProxy, insecureSkipVerify, remoteRoot, pacer)
 	}
@@ -1206,6 +1206,8 @@ func (f *Factory) openDirectPan115(
 		}
 	}
 	backend, err := opener(ctx, Pan115Options{
+		LoginMode:          spec.Config["login_mode"],
+		Cookie:             spec.Config["cookie"],
 		ClientID:           strings.TrimSpace(spec.Config["client_id"]),
 		ClientSecret:       strings.TrimSpace(spec.Config["client_secret"]),
 		AccessToken:        strings.TrimSpace(spec.Config["access_token"]),
