@@ -787,6 +787,8 @@ export interface ConflictItem {
   status: string;
   created_at: number;
   resolved_at?: number;
+  reason?: string;
+  suggestion?: string;
 }
 
 export interface TodayStats {

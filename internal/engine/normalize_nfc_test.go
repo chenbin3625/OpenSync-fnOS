@@ -215,8 +215,18 @@ func TestScanNormalizeNFCRejectsCollision(t *testing.T) {
 	now := time.Now().UTC()
 	backend.seedFile("cafe\u0301.txt", []byte("nfd"), now)
 	backend.seedFile("caf\u00e9.txt", []byte("nfc"), now)
-	if _, _, _, err := scanRemoteWithNFC(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true); err == nil || !strings.Contains(err.Error(), "NFC") {
-		t.Fatalf("expected remote NFC collision error, got %v", err)
+	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true)
+	if err != nil {
+		t.Fatalf("remote NFC collision must be quarantined, got error: %v", err)
+	}
+	if len(issues) != 1 || issues[0].Kind != PathIssueNFCConflict {
+		t.Fatalf("expected one NFC quarantine issue, got %+v", issues)
+	}
+	if len(issues[0].AffectedPaths) != 2 {
+		t.Fatalf("expected both colliding paths in issue, got %+v", issues[0].AffectedPaths)
+	}
+	if !strings.Contains(issues[0].Reason, "NFC") || issues[0].Suggestion == "" {
+		t.Fatalf("expected reason and suggestion, got %+v", issues[0])
 	}
 }
 

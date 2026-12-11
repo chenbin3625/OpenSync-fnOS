@@ -393,6 +393,14 @@ ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 16,
+		name:    "conflict_path_quarantine_details",
+		sql: `
+ALTER TABLE conflicts ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE conflicts ADD COLUMN suggestion TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

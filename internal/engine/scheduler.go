@@ -1708,15 +1708,16 @@ func (s *Scheduler) executeTaskRun(
 	scanCtx, cancelScan := context.WithCancel(runCtx)
 	defer cancelScan()
 	var (
-		localSnap   map[string]LocalEntry
-		localReport LocalScanReport
-		localErr    error
-		localFull   bool
-		remoteSnap  map[string]RemoteEntry
-		nextCursor  string
-		remoteErr   error
-		remoteFull  bool
-		scanWG      sync.WaitGroup
+		localSnap    map[string]LocalEntry
+		localReport  LocalScanReport
+		localErr     error
+		localFull    bool
+		remoteSnap   map[string]RemoteEntry
+		nextCursor   string
+		remoteErr    error
+		remoteFull   bool
+		remoteIssues []PathIssue
+		scanWG       sync.WaitGroup
 	)
 	runLocalScan := func() {
 		if canUseCachedLocal && triggerType != TriggerManual && !dirtyOverflow {
@@ -1759,14 +1760,18 @@ func (s *Scheduler) executeTaskRun(
 				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 				remoteFull = false
 			case len(changedDirs) <= maxPartialWatchDirs:
-				remoteSnap, remoteErr = scanRemotePartialDirsWithNFC(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC)
+				var partialIssues []PathIssue
+				remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC)
+				remoteIssues = append(remoteIssues, partialIssues...)
 				remoteFull = false
 			case spec.ConflictPolicy == ConflictLocalWins:
 				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
 				remoteFull = false
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-				remoteSnap, nextCursor, remoteFull, remoteErr = scanRemoteWithNFC(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
+				var scanIssues []PathIssue
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
+				remoteIssues = append(remoteIssues, scanIssues...)
 			}
 		}
 	} else {
@@ -1784,7 +1789,9 @@ func (s *Scheduler) executeTaskRun(
 				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
 				dirtyDirs := collectDirtyParentDirs(dirtyPaths, spec.NormalizeNFC)
 				if !dirtyOverflow && len(dirtyDirs) > 0 && len(dirtyDirs) <= maxPartialWatchDirs {
-					remoteSnap, remoteErr = scanRemotePartialDirsWithNFC(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC)
+					var partialIssues []PathIssue
+					remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC)
+					remoteIssues = append(remoteIssues, partialIssues...)
 					remoteFull = false
 					if remoteErr != nil {
 						cancelScan()
@@ -1798,7 +1805,9 @@ func (s *Scheduler) executeTaskRun(
 				}
 			}
 			allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
-			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemoteWithNFC(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
+			var scanIssues []PathIssue
+			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC)
+			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
 				cancelScan()
 			}
@@ -1865,6 +1874,7 @@ func (s *Scheduler) executeTaskRun(
 		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: 50,
 		StrictHashVerification: spec.StrictHashVerification,
 		MassDeleteThreshold:    spec.MassDeleteThreshold, Now: time.Now().UTC(),
+		Quarantine: quarantineRoots(remoteIssues),
 	}
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && (!remoteFull || !localFull) {
@@ -1880,7 +1890,9 @@ func (s *Scheduler) executeTaskRun(
 			localFull = true
 		}
 		if !remoteFull {
-			remoteSnap, nextCursor, remoteFull, remoteErr = scanRemoteWithNFC(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC)
+			var scanIssues []PathIssue
+			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC)
+			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
 				if finishIfCanceled() {
 					return
@@ -1889,12 +1901,14 @@ func (s *Scheduler) executeTaskRun(
 				return
 			}
 		}
+		diffOpts.Quarantine = quarantineRoots(remoteIssues)
 		diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	}
 	if spec.LocalRootIno == 0 && len(localSnap) == 0 && diffRes.RemoteDeleteCount > 0 {
 		diffRes.CircuitOpen = true
 		diffRes.CircuitReason = "当前本地目录为空，尚未验证它是原同步目录，请确认远端删除计划"
 	}
+	diffRes.Conflicts = append(diffRes.Conflicts, pathIssueConflicts(remoteIssues)...)
 	run.FilesScanned = len(localSnap) + len(remoteSnap)
 
 	if err := s.persistLocalTreeDiff(runCtx, spec.ID, existingLocal, localSnap, hasLocalTreeLoad); err != nil {
@@ -1955,6 +1969,7 @@ func (s *Scheduler) executeTaskRun(
 		tr.circuitOpen = true
 		tr.deletePlan = plan
 		s.mu.Unlock()
+		s.recordPathIssueConflicts(runCtx, spec.ID, run.ID, remoteIssues)
 
 		if s.events != nil {
 			s.events.Broadcast("system.alert", map[string]any{
@@ -2067,18 +2082,23 @@ func (s *Scheduler) executeTaskRun(
 			"samples", localReport.PermissionDeniedPaths,
 		)
 	}
+	issueSummary := formatPathIssueSummary(remoteIssues)
+	if len(remoteIssues) > 0 {
+		slog.Warn("remote scan quarantined ambiguous paths",
+			"task_id", spec.ID,
+			"run_id", run.ID,
+			"count", len(remoteIssues),
+			"paths", pathIssueDisplayPaths(remoteIssues),
+		)
+	}
 
 	if execRes.err != nil || run.FailedCnt > 0 {
 		errSummary := run.ErrorSummary
 		if errSummary == "" && execRes.err != nil {
 			errSummary = execRes.err.Error()
 		}
-		if permSummary != "" {
-			if errSummary == "" {
-				errSummary = permSummary
-			} else {
-				errSummary = errSummary + "；" + permSummary
-			}
+		errSummary = joinSummaryParts(errSummary, permSummary, issueSummary)
+		if errSummary != "" {
 			run.ErrorSummary = errSummary
 		}
 		succeeded := run.UploadedCnt + run.DownloadedCnt + run.MovedCnt + run.DeletedCnt
@@ -2097,8 +2117,10 @@ func (s *Scheduler) executeTaskRun(
 	tr.retryAfter = time.Time{}
 	tr.partialRetryPending = false
 	s.mu.Unlock()
-	if localReport.PermissionDeniedCount > 0 {
-		finishRun(RunStatusPartial, StatusIdle, permSummary)
+	if localReport.PermissionDeniedCount > 0 || len(remoteIssues) > 0 {
+		summary := joinSummaryParts(permSummary, issueSummary)
+		run.ErrorSummary = summary
+		finishRun(RunStatusPartial, StatusIdle, summary)
 		return
 	}
 	finishRun(RunStatusSuccess, StatusIdle, "")

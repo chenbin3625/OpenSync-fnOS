@@ -140,6 +140,7 @@ export const CONFLICT_TYPE_TEXT: Record<string, string> = {
   modify_delete: '一端修改一端删除',
   type_mismatch: '文件与目录类型冲突',
   move_move: '双端同时移动',
+  path_quarantine: '路径隔离（已跳过）',
 };
 
 export const TRIGGER_TYPE_TEXT: Record<string, string> = {

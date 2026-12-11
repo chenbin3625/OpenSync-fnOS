@@ -138,8 +138,27 @@ func scanRemoteWithNFC(
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
+	entries, nextCursor, full, _, err = scanRemoteWithNFCAndIssues(
+		ctx, backend, ignore, existing, cursor, allowMissingRoot, baseline, sizeFilter, normalizeNFC,
+	)
+	return entries, nextCursor, full, err
+}
+
+// scanRemoteWithNFCAndIssues is scanRemoteWithNFC plus the list of remote paths
+// that were quarantined for this pass instead of aborting the whole scan.
+func scanRemoteWithNFCAndIssues(
+	ctx context.Context,
+	backend provider.Backend,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	cursor string,
+	allowMissingRoot bool,
+	baseline map[string]BaselineEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+) (entries map[string]RemoteEntry, nextCursor string, full bool, issues []PathIssue, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, err
 	}
 	caps := backend.Capabilities()
 
@@ -157,7 +176,7 @@ func scanRemoteWithNFC(
 		})
 		if deltaErr != nil {
 			if !errors.Is(deltaErr, provider.ErrCursorExpired) {
-				return nil, cursor, false, deltaErr
+				return nil, cursor, false, nil, deltaErr
 			}
 			// Expired cursor triggers full BFS fallback below.
 			resetRequired = true
@@ -168,7 +187,7 @@ func scanRemoteWithNFC(
 				if deltaNext == "" {
 					deltaNext = cursor
 				}
-				return merged, deltaNext, false, nil
+				return merged, deltaNext, false, nil, nil
 			}
 		}
 	}
@@ -186,7 +205,7 @@ func scanRemoteWithNFC(
 		})
 		if deltaErr != nil {
 			if errors.Is(deltaErr, provider.ErrAuthExpired) {
-				return nil, "", false, deltaErr
+				return nil, "", false, nil, deltaErr
 			}
 			// Non-auth cursor initialization failure degrades cleanly to BFS next run.
 		} else if !resetRequired {
@@ -194,11 +213,11 @@ func scanRemoteWithNFC(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC)
+	entries, issues, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC, existing)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, issues, err
 	}
-	return entries, nextCursor, true, nil
+	return entries, nextCursor, true, issues, nil
 }
 
 // scanRemotePartialDirs refreshes only the specified parent directories in existing
@@ -229,7 +248,28 @@ func scanRemotePartialDirsWithNFC(
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
 ) (map[string]RemoteEntry, error) {
+	out, _, err := scanRemotePartialDirsWithIssues(
+		ctx, backend, caps, ignore, existing, dirtyDirs, baseline, sizeFilter, normalizeNFC,
+	)
+	return out, err
+}
+
+// scanRemotePartialDirsWithIssues refreshes dirty parent directories and
+// quarantines individual paths that cannot be represented safely, leaving the
+// cached entries for those subtrees untouched so nothing looks deleted.
+func scanRemotePartialDirsWithIssues(
+	ctx context.Context,
+	backend provider.Backend,
+	caps provider.Capabilities,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	dirtyDirs []string,
+	baseline map[string]BaselineEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+) (map[string]RemoteEntry, []PathIssue, error) {
 	out := applyRemoteSizeLimit(existing, sizeFilter)
+	var issues []PathIssue
 
 	checked := make(map[string]bool, len(dirtyDirs))
 	for _, rawDirArg := range dirtyDirs {
@@ -265,16 +305,31 @@ func scanRemotePartialDirsWithNFC(
 				}
 				continue
 			}
-			return nil, fmt.Errorf("list remote %q: %w", rawDir, err)
+			return nil, issues, fmt.Errorf("list remote %q: %w", rawDir, err)
 		}
 
 		filtered, err := normalizeListedItems(rawDir, rawItems, caps)
 		if err != nil {
-			return nil, err
+			return nil, issues, err
 		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, rawDir, dir, filtered, baseline, out, sizeFilter, normalizeNFC)
+		resolved, swapIssues, err := recoverRemoteSwaps(ctx, backend, rawDir, dir, filtered, baseline, out, sizeFilter, normalizeNFC)
 		if err != nil {
-			return nil, err
+			return nil, issues, err
+		}
+		if len(swapIssues) > 0 {
+			// The target of an unresolved swap is unknown, so keep the whole
+			// directory's cached state and let the next pass reconcile it.
+			issues = append(issues, swapIssues...)
+			continue
+		}
+
+		conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
+		if len(conflicts) > 0 {
+			issues = append(issues, conflicts...)
+		}
+		conflictRels := make(map[string]bool, len(conflicts))
+		for _, issue := range conflicts {
+			conflictRels[issue.RelPath] = true
 		}
 
 		// Record previous direct children of dir so removed files/subdirs can be pruned.
@@ -285,7 +340,6 @@ func scanRemotePartialDirsWithNFC(
 			}
 		}
 		seenNow := make(map[string]bool, len(filtered))
-		seenRaw := make(map[string]string, len(filtered))
 		for _, it := range filtered {
 			rawRel := it.RelPath
 			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
@@ -293,7 +347,8 @@ func scanRemotePartialDirsWithNFC(
 				if _, ok := resolved[rawRel]; ok {
 					continue
 				}
-				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
+				// recoverRemoteSwaps reports every unresolvable swap above.
+				continue
 			}
 			if isReservedRemotePath(rel) {
 				continue
@@ -301,10 +356,11 @@ func scanRemotePartialDirsWithNFC(
 			if ignore != nil && ignore.Match(rel, it.IsDir) {
 				continue
 			}
-			if prevRaw, dup := seenRaw[rel]; dup && prevRaw != rawRel {
-				return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prevRaw, rawRel, rel)
+			if conflictRels[rel] {
+				// Keep the cached entry (if any) but never the ambiguous listing.
+				seenNow[rel] = true
+				continue
 			}
-			seenRaw[rel] = rawRel
 			seenNow[rel] = true
 			out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
 		}
@@ -328,7 +384,7 @@ func scanRemotePartialDirsWithNFC(
 			}
 		}
 	}
-	return out, nil
+	return out, issues, nil
 }
 
 func normalizeListedItems(dir string, rawItems []provider.RemoteEntry, caps provider.Capabilities) ([]provider.RemoteEntry, error) {
@@ -704,17 +760,23 @@ func scanRemoteFullBFS(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
-) (map[string]RemoteEntry, error) {
+	existing map[string]RemoteEntry,
+) (map[string]RemoteEntry, []PathIssue, error) {
 	out := make(map[string]RemoteEntry)
+	var issues []PathIssue
+	quarantinedDirs := make(map[string]string)
 	queue := []bfsRemoteDir{{rawDir: "", logicalDir: ""}}
 	visited := map[string]bool{"": true}
 
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, issues, err
 		}
 		cur := queue[0]
 		queue = queue[1:]
+		if isQuarantinedRelPath(cur.logicalDir, quarantinedDirs) {
+			continue
+		}
 
 		var rawItems []provider.RemoteEntry
 		err := scanRemoteRetry(ctx, backend, func() error {
@@ -724,34 +786,47 @@ func scanRemoteFullBFS(
 		})
 		if err != nil {
 			if cur.rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
-				return out, nil
+				return out, issues, nil
 			}
-			return nil, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
+			return nil, issues, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
 		}
 
 		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps)
 		if err != nil {
-			return nil, err
+			return nil, issues, err
 		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
+		resolved, swapIssues, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
 		if err != nil {
-			return nil, err
+			return nil, issues, err
+		}
+		if len(swapIssues) > 0 {
+			issues = append(issues, swapIssues...)
+			for _, issue := range swapIssues {
+				quarantinedDirs[issue.RelPath] = issue.Reason
+			}
+			continue
+		}
+
+		conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
+		conflictRels := make(map[string]bool, len(conflicts))
+		for _, issue := range conflicts {
+			issues = append(issues, issue)
+			conflictRels[issue.RelPath] = true
+			quarantinedDirs[issue.RelPath] = issue.Reason
 		}
 
 		for _, it := range filtered {
 			rawRel := it.RelPath
 			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
-			if prev, exists := out[rel]; exists {
-				if prev.ActualPath() != rawRel {
-					return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
-				}
-				return nil, fmt.Errorf("duplicate remote path %q", rel)
+			if conflictRels[rel] {
+				continue
 			}
 			if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
 				if _, ok := resolved[rawRel]; ok {
 					continue
 				}
-				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
+				// recoverRemoteSwaps reports every unresolvable swap above.
+				continue
 			}
 			if isReservedRemotePath(rel) {
 				continue
@@ -768,7 +843,101 @@ func scanRemoteFullBFS(
 		}
 	}
 
-	return out, nil
+	retainQuarantinedRemoteEntries(out, existing, issues)
+	return out, issues, nil
+}
+
+// detectRemoteListingConflicts finds listings that cannot be represented as a
+// single logical path: NFC-normalized name collisions and exact duplicate
+// entries. The affected logical root is quarantined for this pass.
+func detectRemoteListingConflicts(items []provider.RemoteEntry, ignore *IgnoreMatcher, normalizeNFC bool) []PathIssue {
+	seen := make(map[string]string, len(items))
+	var order []string
+	grouped := make(map[string][]string)
+	for _, it := range items {
+		rawRel := it.RelPath
+		if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
+			continue
+		}
+		rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
+		if isReservedRemotePath(rel) {
+			continue
+		}
+		if ignore != nil && ignore.Match(rel, it.IsDir) {
+			continue
+		}
+		prev, exists := seen[rel]
+		if !exists {
+			seen[rel] = rawRel
+			continue
+		}
+		if _, groupedAlready := grouped[rel]; !groupedAlready {
+			order = append(order, rel)
+			grouped[rel] = []string{prev}
+		}
+		dup := false
+		for _, p := range grouped[rel] {
+			if p == rawRel {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			grouped[rel] = append(grouped[rel], rawRel)
+		}
+	}
+
+	issues := make([]PathIssue, 0, len(order))
+	for _, rel := range order {
+		paths := grouped[rel]
+		if len(paths) > 1 {
+			issues = append(issues, PathIssue{
+				Kind:          PathIssueNFCConflict,
+				RelPath:       rel,
+				AffectedPaths: append([]string(nil), paths...),
+				Reason:        fmt.Sprintf("远端存在多个名称在 NFC 规范化后相同的条目：%s（规范化后均为 %q）", quoteRelPaths(paths), rel),
+				Suggestion:    "请重命名其中一个条目，使其规范化后的名称唯一；本轮已跳过这些路径及其子树，不会删除或覆盖任何一侧文件。",
+			})
+			continue
+		}
+		issues = append(issues, PathIssue{
+			Kind:          PathIssueDuplicatePath,
+			RelPath:       rel,
+			AffectedPaths: append([]string(nil), paths...),
+			Reason:        fmt.Sprintf("远端目录重复列出了同一路径 %q", paths[0]),
+			Suggestion:    "请检查云端同名条目并删除或重命名重复项；本轮已跳过该路径及其子树，不会删除或覆盖任何一侧文件。",
+		})
+	}
+	return issues
+}
+
+func quoteRelPaths(paths []string) string {
+	quoted := make([]string, len(paths))
+	for i, p := range paths {
+		quoted[i] = fmt.Sprintf("%q", p)
+	}
+	return strings.Join(quoted, "、")
+}
+
+// retainQuarantinedRemoteEntries carries the cached state of quarantined
+// subtrees into the new snapshot so persistence and diffing never observe the
+// path as missing.
+func retainQuarantinedRemoteEntries(out, existing map[string]RemoteEntry, issues []PathIssue) {
+	if len(existing) == 0 || len(issues) == 0 {
+		return
+	}
+	roots := make(map[string]string, len(issues))
+	for _, issue := range issues {
+		roots[issue.RelPath] = issue.Reason
+	}
+	for p, e := range existing {
+		if _, present := out[p]; present {
+			continue
+		}
+		if isQuarantinedRelPath(p, roots) {
+			out[p] = e
+		}
+	}
 }
 
 // recoverRemoteSwaps resolves leftover overwrite staging files found while listing
@@ -780,7 +949,8 @@ func scanRemoteFullBFS(
 //
 // Swaps without a baseline FID match are only removed when every baseline file in
 // the directory is still present; that proves no publication was left half-done.
-// Otherwise the scan stops so an operator can decide instead of guessing.
+// Otherwise the affected directory is reported as a PathIssue so the caller can
+// quarantine it for this pass instead of guessing or aborting the whole scan.
 //
 // The returned map contains each consumed swap path mapped to the target path it
 // was restored to (empty when the swap was deleted).
@@ -794,7 +964,7 @@ func recoverRemoteSwaps(
 	out map[string]RemoteEntry,
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
-) (map[string]string, error) {
+) (map[string]string, []PathIssue, error) {
 	swaps := make([]provider.RemoteEntry, 0, 1)
 	current := make(map[string]bool, len(listed))
 	for _, it := range listed {
@@ -805,7 +975,7 @@ func recoverRemoteSwaps(
 		current[NormalizeRelPathNFC(it.RelPath, normalizeNFC)] = true
 	}
 	if len(swaps) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	baselineByFID := make(map[string]BaselineEntry)
@@ -834,7 +1004,7 @@ func recoverRemoteSwaps(
 			if err := scanRemoteRetry(ctx, backend, func() error {
 				return backend.Delete(ctx, it.RelPath)
 			}); err != nil && !errors.Is(err, provider.ErrNotFound) {
-				return nil, fmt.Errorf("remove published remote swap %q (replacement %q kept): %w", it.RelPath, b.RelPath, err)
+				return nil, nil, fmt.Errorf("remove published remote swap %q (replacement %q kept): %w", it.RelPath, b.RelPath, err)
 			}
 			resolved[it.RelPath] = ""
 			slog.Info("removed leftover remote swap", "path", it.RelPath, "replacement", b.RelPath)
@@ -847,7 +1017,7 @@ func recoverRemoteSwaps(
 		if err := scanRemoteRetry(ctx, backend, func() error {
 			return backend.Move(ctx, it.RelPath, targetRaw)
 		}); err != nil {
-			return nil, fmt.Errorf("restore remote swap %q to %q: %w", it.RelPath, targetRaw, err)
+			return nil, nil, fmt.Errorf("restore remote swap %q to %q: %w", it.RelPath, targetRaw, err)
 		}
 		out[b.RelPath] = remoteEntryFromListed(b.RelPath, targetRaw, it, sizeFilter)
 		current[b.RelPath] = true
@@ -855,7 +1025,7 @@ func recoverRemoteSwaps(
 		slog.Warn("restored interrupted remote overwrite", "path", b.RelPath, "swap", it.RelPath)
 	}
 	if len(unmatched) == 0 {
-		return resolved, nil
+		return resolved, nil, nil
 	}
 
 	missing := 0
@@ -868,19 +1038,29 @@ func recoverRemoteSwaps(
 		}
 	}
 	if baselineInDir == 0 || missing > 0 {
-		return nil, fmt.Errorf("unresolved remote swap at %q; cannot confirm its replacement was published (baseline incomplete); restore or remove it manually before syncing", unmatched[0].RelPath)
+		paths := make([]string, 0, len(unmatched))
+		for _, it := range unmatched {
+			paths = append(paths, it.RelPath)
+		}
+		return resolved, []PathIssue{{
+			Kind:          PathIssueUnresolvedSwap,
+			RelPath:       logicalDir,
+			AffectedPaths: paths,
+			Reason:        fmt.Sprintf("远端存在未完成的覆盖暂存文件：%s，且无法确认其对应的目标文件（基线不完整）", quoteRelPaths(paths)),
+			Suggestion:    "请先在云端恢复这些暂存文件或删除它们，再重新同步；本轮已跳过该目录及其子树，不会删除或覆盖任何一侧文件。",
+		}}, nil
 	}
 	for _, it := range unmatched {
 		if err := scanRemoteRetry(ctx, backend, func() error {
 			return backend.Delete(ctx, it.RelPath)
 		}); err != nil && !errors.Is(err, provider.ErrNotFound) {
-			return nil, fmt.Errorf("remove leftover remote swap %q: %w", it.RelPath, err)
+			return nil, nil, fmt.Errorf("remove leftover remote swap %q: %w", it.RelPath, err)
 		}
 		delete(out, it.RelPath)
 		resolved[it.RelPath] = ""
 		slog.Info("removed leftover remote swap", "path", it.RelPath)
 	}
-	return resolved, nil
+	return resolved, nil, nil
 }
 
 func remoteEntryFromListed(rel, rawRel string, it provider.RemoteEntry, sizeFilter FileSizeFilter) RemoteEntry {

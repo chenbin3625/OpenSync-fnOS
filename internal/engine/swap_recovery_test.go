@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -124,7 +123,7 @@ func TestScanRemoteDeletesUnmatchedSwapWithCompleteBaseline(t *testing.T) {
 	}
 }
 
-func TestScanRemoteRejectsUnmatchedSwapWithIncompleteBaseline(t *testing.T) {
+func TestScanRemoteQuarantinesUnmatchedSwapWithIncompleteBaseline(t *testing.T) {
 	ctx := context.Background()
 	backend := newMockBackend(provider.Capabilities{})
 	swap := "dir/" + swapTempPrefix + "quark.ambiguous"
@@ -137,9 +136,15 @@ func TestScanRemoteRejectsUnmatchedSwapWithIncompleteBaseline(t *testing.T) {
 			RemoteID:  "missing-fid",
 		},
 	}
-	_, _, _, err := scanRemote(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{})
-	if err == nil || !strings.Contains(err.Error(), "cannot confirm its replacement was published") {
-		t.Fatalf("expected ambiguous swap error, got %v", err)
+	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{}, false)
+	if err != nil {
+		t.Fatalf("ambiguous swap must be quarantined, got error: %v", err)
+	}
+	if len(issues) != 1 || issues[0].Kind != PathIssueUnresolvedSwap || issues[0].RelPath != "dir" {
+		t.Fatalf("expected an unresolved-swap issue for dir, got %+v", issues)
+	}
+	if len(issues[0].AffectedPaths) != 1 || issues[0].AffectedPaths[0] != swap {
+		t.Fatalf("expected swap path in issue, got %+v", issues[0].AffectedPaths)
 	}
 	if _, ok := backend.readFile(swap); !ok {
 		t.Fatal("ambiguous swap must not be deleted")

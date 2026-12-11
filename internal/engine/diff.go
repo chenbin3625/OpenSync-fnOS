@@ -34,13 +34,17 @@ func ComputeDiff(
 ) DiffResult {
 	opts = normalizeDiffOptions(opts)
 
+	quarantined := func(p string) bool {
+		return isQuarantinedRelPath(p, opts.Quarantine)
+	}
+
 	baseMap := make(map[string]BaselineEntry, len(baseline))
 	for k, e := range baseline {
 		p := NormalizeRelPath(e.RelPath)
 		if p == "" {
 			p = NormalizeRelPath(k)
 		}
-		if p == "" || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+		if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
 			continue
 		}
 		e.RelPath = p
@@ -53,7 +57,7 @@ func ComputeDiff(
 		if p == "" {
 			p = NormalizeRelPath(k)
 		}
-		if p == "" || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+		if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
 			continue
 		}
 		e.RelPath = p
@@ -66,7 +70,7 @@ func ComputeDiff(
 		if p == "" {
 			p = NormalizeRelPath(k)
 		}
-		if p == "" || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+		if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
 			continue
 		}
 		e.RelPath = p

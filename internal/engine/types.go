@@ -69,7 +69,31 @@ const (
 	ConflictTypeModifyDelete ConflictType = "modify_delete"
 	ConflictTypeTypeMismatch ConflictType = "type_mismatch"
 	ConflictTypeMoveMove     ConflictType = "move_move"
+	// ConflictTypePathQuarantine marks a remote path that a scan pass skipped
+	// without treating it as deleted, because its on-cloud state was ambiguous.
+	ConflictTypePathQuarantine ConflictType = "path_quarantine"
 )
+
+// PathIssueKind categorizes a remote path problem that quarantines a subtree
+// for the current scan pass instead of aborting the whole sync task.
+type PathIssueKind string
+
+const (
+	PathIssueNFCConflict    PathIssueKind = "nfc_conflict"
+	PathIssueDuplicatePath  PathIssueKind = "duplicate_path"
+	PathIssueUnresolvedSwap PathIssueKind = "unresolved_swap"
+)
+
+// PathIssue is a remote path (and its subtree) skipped by one scan pass. The
+// scheduler passes RelPath to the diff as a quarantine root so the path is
+// never interpreted as deleted and no upload/overwrite touches it.
+type PathIssue struct {
+	Kind          PathIssueKind `json:"kind"`
+	RelPath       string        `json:"rel_path"`
+	AffectedPaths []string      `json:"affected_paths,omitempty"`
+	Reason        string        `json:"reason"`
+	Suggestion    string        `json:"suggestion"`
+}
 
 // ActionPhase enforces the strict 5-phase topological execution order.
 type ActionPhase int
@@ -208,6 +232,11 @@ type DiffOptions struct {
 	// configured conflict policy instead of silently converging.
 	StrictHashVerification bool
 
+	// Quarantine lists logical paths (and implicitly their subtrees) whose
+	// current remote state is ambiguous. Every side's entries under these roots
+	// are excluded from classification so no delete or overwrite is planned.
+	Quarantine map[string]string
+
 	Now time.Time
 }
 
@@ -261,6 +290,10 @@ type Conflict struct {
 	ConflictCopyPath  string        `json:"conflict_copy_path,omitempty"`
 	LocalMeta         EntrySnapshot `json:"local_meta"`
 	RemoteMeta        EntrySnapshot `json:"remote_meta"`
+	// Reason and Suggestion explain path-level quarantine records so the
+	// problem list can tell the user what happened and how to recover.
+	Reason     string `json:"reason,omitempty"`
+	Suggestion string `json:"suggestion,omitempty"`
 }
 
 // DiffResult is the complete, deterministic output of ComputeDiff.
@@ -313,6 +346,25 @@ func NormalizeRelPathNFC(relPath string, normalizeNFC bool) string {
 		return relPath
 	}
 	return norm.NFC.String(relPath)
+}
+
+// isQuarantinedRelPath reports whether relPath is one of the quarantine roots
+// or lives inside one of their subtrees. An empty root would quarantine the
+// whole tree; callers use that only when the ambiguity covers the sync root.
+func isQuarantinedRelPath(relPath string, quarantine map[string]string) bool {
+	if len(quarantine) == 0 {
+		return false
+	}
+	if _, ok := quarantine[relPath]; ok {
+		return true
+	}
+	for _, anc := range AncestorDirs(relPath) {
+		if _, ok := quarantine[anc]; ok {
+			return true
+		}
+	}
+	_, ok := quarantine[""]
+	return ok
 }
 
 func rawPathIfDiff(rawRelPath, logicalRelPath string) string {
