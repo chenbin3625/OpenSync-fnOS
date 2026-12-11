@@ -82,8 +82,11 @@ type TaskSpec struct {
 	CompressionLevel    int            `json:"compression_level"`
 	NormalizeNFC        bool           `json:"normalize_nfc"`
 	SupportsDelta       bool           `json:"-"`
-	RemoteCursor        string         `json:"remote_cursor"`
-	LastFullScanAt      int64          `json:"last_full_scan_at,omitempty"`
+	// RemoteHashAvailable is false when the connection's provider exposes no
+	// per-file content hash, so scheduled sampling audits should protect it.
+	RemoteHashAvailable bool   `json:"-"`
+	RemoteCursor        string `json:"remote_cursor"`
+	LastFullScanAt      int64  `json:"last_full_scan_at,omitempty"`
 
 	// StrictHashVerification is resolved from global settings and disables the
 	// hashless create-create size+mtime fallback for this task.

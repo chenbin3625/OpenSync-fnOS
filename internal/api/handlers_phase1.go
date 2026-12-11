@@ -565,7 +565,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
-	writeData(w, http.StatusOK, store.MaskRemoteSecrets(saved))
+	writeData(w, http.StatusOK, newRemoteResponse(saved))
 }
 
 func (s *Server) handlePauseRemote(w http.ResponseWriter, r *http.Request) {

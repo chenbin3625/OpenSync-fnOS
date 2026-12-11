@@ -276,6 +276,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		CompressionLevel:       t.CompressionLevel,
 		NormalizeNFC:           t.NormalizeNFC,
 		SupportsDelta:          supportsDelta,
+		RemoteHashAvailable:    remoteHashAvailable(rem),
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,
 		StrictHashVerification: strictHashVerification,
@@ -294,6 +295,17 @@ func remoteDeltaCapability(rem store.Remote) bool {
 		return false
 	}
 	return provider.DefaultCapabilities(driver).SupportsDelta
+}
+
+// remoteHashAvailable reports whether the connection's driver exposes content
+// hashes. Unknown drivers are treated as hashless so the UI and scheduled
+// sampling audits stay on the safe side.
+func remoteHashAvailable(rem store.Remote) bool {
+	driver, err := provider.ParseDriverType(rem.Driver)
+	if err != nil {
+		return false
+	}
+	return provider.DefaultCapabilities(driver).HasContentHash()
 }
 
 // effectiveTaskIntervals uses the connection processing period as the default
@@ -586,12 +598,29 @@ func (a *StoreEngineAdapter) LatestAuditRun(ctx context.Context, taskID string) 
 	return engine.AuditRun(row), true, nil
 }
 
+func (a *StoreEngineAdapter) LatestAuditRunByMode(ctx context.Context, taskID, mode string) (engine.AuditRun, bool, error) {
+	row, found, err := a.store.LatestAuditRunByMode(ctx, taskID, mode)
+	if err != nil || !found {
+		return engine.AuditRun{}, found, err
+	}
+	return engine.AuditRun(row), true, nil
+}
+
 func (a *StoreEngineAdapter) GlobalAuditInterval(ctx context.Context) (time.Duration, error) {
 	settings, err := a.store.GetSettings(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return settings.EffectiveAuditInterval(), nil
+}
+
+func (a *StoreEngineAdapter) GlobalHashlessAuditConfig(ctx context.Context) (time.Duration, int, error) {
+	settings, err := a.store.GetSettings(ctx)
+	if err != nil {
+		return 0, config.DefaultHashlessAuditSamplePercent, err
+	}
+	interval, percent := settings.EffectiveHashlessAudit()
+	return interval, percent, nil
 }
 
 func (a *StoreEngineAdapter) CreateRun(ctx context.Context, run engine.RunRecord) error {

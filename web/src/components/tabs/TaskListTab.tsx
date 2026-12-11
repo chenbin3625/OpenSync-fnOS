@@ -40,6 +40,7 @@ import { SYNOLOGY_MODE_LABELS, getSyncDirectionArrow } from '../../lib/cloudsync
 import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
+  DRIVER_META,
   formatTimestamp,
   getStatusTagMeta,
 } from '../../lib/format';
@@ -118,6 +119,10 @@ export default function TaskListTab({
   const isSelectedBusy = selectedTask
     ? ['queued', 'running', 'scanning', 'diffing'].includes(selectedTask.status)
     : false;
+  // Connections whose driver exposes no content hash cannot rely on
+  // size+mtime alone; surface the blind spot on the task page.
+  const hashlessRemote = remote.hash_available === false;
+  const driverLabel = DRIVER_META[remote.driver]?.label ?? remote.driver;
 
   const activeTransferByTask = useMemo(() => {
     const map = new Map<string, ActiveTransfer>();
@@ -238,6 +243,30 @@ export default function TaskListTab({
     }
   };
 
+  const handleTriggerSamplingAudit = (task: SyncTaskItem) => {
+    Modal.confirm({
+      title: `开始「${task.local_path}」的抽样内容审计？`,
+      content:
+        '抽样审计会从容积未变化的基准文件中抽取一部分，下载云端内容并与本地逐字节比对，用于发现同大小同修改时间的替换。发现不一致只会生成冲突记录，不会自动覆盖任何一侧。',
+      okText: '开始抽样审计',
+      cancelText: '取消',
+      onOk: async () => {
+        setBusyKey(`sample-audit:${task.id}`);
+        try {
+          await api.startTaskAudit(task.id, { mode: 'sample' });
+          notify.success(`已开始「${task.local_path}」的抽样内容审计`);
+          setSelectedId(task.id);
+          setAuditTask(task);
+          onRefresh();
+        } catch (err) {
+          notify.error(err instanceof Error ? err.message : '启动抽样审计失败');
+        } finally {
+          setBusyKey(null);
+        }
+      },
+    });
+  };
+
   const handleTriggerRescan = (task: SyncTaskItem) => {
     setConfirmAction({ kind: 'rescan', task });
   };
@@ -356,6 +385,13 @@ export default function TaskListTab({
               {remote.crypt_enabled && (
                 <Tooltip content="继承此连接的 rclone crypt 端到端加密">
                   <IconLock size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
+                </Tooltip>
+              )}
+              {hashlessRemote && (
+                <Tooltip content="此云盘不提供文件内容哈希；同大小同修改时间的内容替换可能被漏检，建议开启无哈希云盘抽样审计。">
+                  <Tag size="small" color="amber" type="light" style={{ flexShrink: 0 }}>
+                    无内容哈希
+                  </Tag>
                 </Tooltip>
               )}
             </div>
@@ -564,6 +600,18 @@ export default function TaskListTab({
                   >
                     哈希校验
                   </Dropdown.Item>
+                  {hashlessRemote && (
+                    <Dropdown.Item
+                      icon={<IconRedo />}
+                      disabled={isBusy || Boolean(record.audit_running)}
+                      onClick={() => {
+                        setSelectedId(record.id);
+                        handleTriggerSamplingAudit(record);
+                      }}
+                    >
+                      抽样审计
+                    </Dropdown.Item>
+                  )}
                   <Dropdown.Item
                     icon={<IconHistory />}
                     onClick={() => {
@@ -838,6 +886,21 @@ export default function TaskListTab({
         />
       ))}
 
+      {hashlessRemote && (
+        <Banner
+          fullMode={false}
+          type="info"
+          bordered
+          closeIcon={null}
+          description={
+            <span>
+              <strong>{driverLabel} 不提供文件内容哈希：</strong>
+              仅靠大小和修改时间判断时，同大小同修改时间的内容替换可能被漏检。可在「全局设置 → 同步与校验」开启无哈希云盘抽样审计，或点击任务的「抽样审计」手动检查；发现不一致会生成冲突记录，不会自动覆盖任何一侧。
+            </span>
+          }
+        />
+      )}
+
       {!isMobile && activeAclErrorTask && (
         <TrimAclHint
           error={activeAclErrorTask.last_error}
@@ -937,6 +1000,13 @@ export default function TaskListTab({
                                 哈希校验中
                               </Tag>
                             )}
+                            {hashlessRemote && (
+                              <Tooltip content="此云盘不提供文件内容哈希；同大小同修改时间的内容替换可能被漏检。">
+                                <Tag size="small" color="amber" type="light">
+                                  无内容哈希
+                                </Tag>
+                              </Tooltip>
+                            )}
                             <Text size="small" type="tertiary" className="cs-mono">
                               {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
                             </Text>
@@ -1033,6 +1103,18 @@ export default function TaskListTab({
                                   >
                                     哈希校验
                                   </Dropdown.Item>
+                                  {hashlessRemote && (
+                                    <Dropdown.Item
+                                      icon={<IconRedo />}
+                                      disabled={isBusy || Boolean(record.audit_running)}
+                                      onClick={() => {
+                                        setSelectedId(record.id);
+                                        handleTriggerSamplingAudit(record);
+                                      }}
+                                    >
+                                      抽样审计
+                                    </Dropdown.Item>
+                                  )}
                                   <Dropdown.Item
                                     icon={<IconHistory />}
                                     onClick={() => {

@@ -37,6 +37,11 @@ const DefaultFullRescanIntervalDays = 3
 const (
 	DefaultSyncFoldersPerRemote = 1
 	MaxSyncFoldersPerRemote     = 3
+
+	// DefaultHashlessAuditSamplePercent is the share of unchanged baseline
+	// files compared byte-for-byte when a hashless sampling audit runs and no
+	// explicit percentage has been configured.
+	DefaultHashlessAuditSamplePercent = 20
 )
 
 // AppSettings represents persisted global settings in SQLite app_settings.
@@ -55,8 +60,14 @@ type AppSettings struct {
 	SyncFoldersPerRemote   int                `json:"sync_folders_per_remote"`
 	AuditIntervalDays      int                `json:"audit_interval_days"`
 	StrictHashVerification bool               `json:"strict_hash_verification"`
-	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
-	AutoCheckUpdates       bool               `json:"auto_check_updates"`
+	// HashlessAuditIntervalDays schedules content-sampling audits for tasks whose
+	// remote exposes no usable content hash. Zero disables them.
+	HashlessAuditIntervalDays int `json:"hashless_audit_interval_days"`
+	// HashlessAuditSamplePercent is the share (1-100) of unchanged baseline
+	// files whose local and remote bytes are compared in each sampling audit.
+	HashlessAuditSamplePercent int  `json:"hashless_audit_sample_percent"`
+	EnableBetaBidiSync         bool `json:"enable_beta_bidi_sync"`
+	AutoCheckUpdates           bool `json:"auto_check_updates"`
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
@@ -82,6 +93,29 @@ func (s AppSettings) EffectiveAuditInterval() time.Duration {
 		days = 365
 	}
 	return time.Duration(days) * 24 * time.Hour
+}
+
+// EffectiveHashlessAudit returns the content-sampling audit cadence and sample
+// percent for hashless remotes. A zero interval disables scheduled sampling.
+func (s AppSettings) EffectiveHashlessAudit() (time.Duration, int) {
+	percent := NormalizeHashlessAuditSamplePercent(s.HashlessAuditSamplePercent)
+	days := s.HashlessAuditIntervalDays
+	if days <= 0 {
+		return 0, percent
+	}
+	if days > 365 {
+		days = 365
+	}
+	return time.Duration(days) * 24 * time.Hour, percent
+}
+
+// NormalizeHashlessAuditSamplePercent clamps a sample percent into 1-100,
+// mapping unset values to DefaultHashlessAuditSamplePercent.
+func NormalizeHashlessAuditSamplePercent(percent int) int {
+	if percent <= 0 {
+		return DefaultHashlessAuditSamplePercent
+	}
+	return min(percent, 100)
 }
 
 // EffectiveBandwidthLimits returns the active upload/download KB/s caps at now.
@@ -116,20 +150,22 @@ func (s AppSettings) EffectiveBandwidthLimits(now time.Time) (upKBps int, downKB
 // DefaultAppSettings returns sensible defaults for NAS deployments.
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
-		ProxyURL:               "",
-		BandwidthUpKBps:        0,
-		BandwidthDownKBps:      0,
-		LogRetentionDays:       30,
-		LogRetentionMaxEntries: 100000,
-		TrashRetentionDays:     14,
-		VersionHistoryEnabled:  true,
-		VersionRetentionDays:   30,
-		VersionMaxPerPath:      15,
-		FullRescanIntervalDays: DefaultFullRescanIntervalDays,
-		SyncFoldersPerRemote:   DefaultSyncFoldersPerRemote,
-		AuditIntervalDays:      0,
-		StrictHashVerification: false,
-		EnableBetaBidiSync:     true,
-		AutoCheckUpdates:       true,
+		ProxyURL:                   "",
+		BandwidthUpKBps:            0,
+		BandwidthDownKBps:          0,
+		LogRetentionDays:           30,
+		LogRetentionMaxEntries:     100000,
+		TrashRetentionDays:         14,
+		VersionHistoryEnabled:      true,
+		VersionRetentionDays:       30,
+		VersionMaxPerPath:          15,
+		FullRescanIntervalDays:     DefaultFullRescanIntervalDays,
+		SyncFoldersPerRemote:       DefaultSyncFoldersPerRemote,
+		AuditIntervalDays:          0,
+		StrictHashVerification:     false,
+		HashlessAuditIntervalDays:  0,
+		HashlessAuditSamplePercent: DefaultHashlessAuditSamplePercent,
+		EnableBetaBidiSync:         true,
+		AutoCheckUpdates:           true,
 	}
 }

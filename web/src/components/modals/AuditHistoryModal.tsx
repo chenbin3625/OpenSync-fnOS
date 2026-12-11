@@ -45,6 +45,11 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   cancelled: '已取消',
 };
 
+const RUN_MODE_LABELS: Record<string, string> = {
+  full: '全量哈希校验',
+  hashless_sample: '无哈希抽样审计',
+};
+
 function shortHash(value: string): string {
   if (!value) return '—';
   return value.length <= 16 ? value : `${value.slice(0, 12)}…`;
@@ -152,9 +157,9 @@ export default function AuditHistoryModal({
 
   const runOptions = runs.map((run) => ({
     value: run.id,
-    label: `${formatTimestamp(run.started_at)} · ${RUN_STATUS_LABELS[run.status] ?? run.status} · ${
-      run.mismatch_files
-    } 个不一致`,
+    label: `${formatTimestamp(run.started_at)} · ${
+      RUN_MODE_LABELS[run.audit_mode] ?? run.audit_mode ?? '全量哈希校验'
+    } · ${RUN_STATUS_LABELS[run.status] ?? run.status} · ${run.mismatch_files} 个不一致`,
   }));
 
   const page = itemsQuery.data;
@@ -315,6 +320,9 @@ export default function AuditHistoryModal({
               <Tag size="small" color={summary.status === 'success' ? 'green' : summary.status === 'running' ? 'blue' : 'amber'} type="light">
                 {RUN_STATUS_LABELS[summary.status] ?? summary.status}
               </Tag>
+              <Tag size="small" color="blue" type="light">
+                {RUN_MODE_LABELS[summary.audit_mode] ?? summary.audit_mode ?? '全量哈希校验'}
+              </Tag>
               <Text size="small" type="tertiary">
                 {formatTimestamp(summary.started_at)} 开始
                 {summary.finished_at ? ` · ${formatTimestamp(summary.finished_at)} 结束` : ''}
@@ -339,6 +347,16 @@ export default function AuditHistoryModal({
               <Tag size="small" color="red" type="light">
                 失败 {summary.error_files}
               </Tag>
+              {summary.audit_mode === 'hashless_sample' && (
+                <>
+                  <Tag size="small" color="grey" type="light">
+                    候选 {summary.candidate_files ?? 0} · 抽样 {summary.sample_percent ?? 0}%
+                  </Tag>
+                  <Tag size="small" color="red" type="light">
+                    冲突 {summary.conflict_files ?? 0}
+                  </Tag>
+                </>
+              )}
             </Space>
             {summary.local_hash_algo && (
               <Text size="small" type="tertiary">

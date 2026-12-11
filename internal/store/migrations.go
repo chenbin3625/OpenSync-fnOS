@@ -393,6 +393,16 @@ ALTER TABLE tree_local ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE tree_remote ADD COLUMN raw_rel_path TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 16,
+		name:    "hashless_sample_audit",
+		sql: `
+ALTER TABLE audit_runs ADD COLUMN audit_mode TEXT NOT NULL DEFAULT 'full';
+ALTER TABLE audit_runs ADD COLUMN sample_percent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN candidate_files INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN conflict_files INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

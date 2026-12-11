@@ -121,6 +121,7 @@ type taskRuntime struct {
 	lastPollAt          time.Time
 	lastDeltaAt         time.Time
 	lastAuditAt         time.Time
+	lastHashlessAuditAt time.Time
 	localWatchSynced    bool
 	localWatchEpoch     uint64
 	consecutiveFailures int
@@ -454,16 +455,17 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				lastFull = time.Unix(spec.LastFullScanAt, 0)
 			}
 			tr = &taskRuntime{
-				spec:             spec,
-				paused:           spec.Status == StatusPaused,
-				circuitOpen:      spec.Status == StatusCircuitOpen,
-				authExpired:      spec.Status == StatusAuthExpired,
-				lastFullAt:       lastFull,
-				hasCompletedFull: spec.LastFullScanAt > 0,
-				lastPollAt:       now,
-				lastDeltaAt:      now,
-				lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
-				supportsDelta:    spec.SupportsDelta,
+				spec:                spec,
+				paused:              spec.Status == StatusPaused,
+				circuitOpen:         spec.Status == StatusCircuitOpen,
+				authExpired:         spec.Status == StatusAuthExpired,
+				lastFullAt:          lastFull,
+				hasCompletedFull:    spec.LastFullScanAt > 0,
+				lastPollAt:          now,
+				lastDeltaAt:         now,
+				lastAuditAt:         s.latestAuditTime(ctx, spec.ID, AuditModeFull),
+				lastHashlessAuditAt: s.latestAuditTime(ctx, spec.ID, AuditModeHashlessSample),
+				supportsDelta:       spec.SupportsDelta,
 			}
 			s.tasks[spec.ID] = tr
 		} else {
@@ -890,15 +892,16 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 			lastFull = time.Unix(spec.LastFullScanAt, 0)
 		}
 		tr = &taskRuntime{
-			paused:           spec.Status == StatusPaused,
-			circuitOpen:      spec.Status == StatusCircuitOpen,
-			authExpired:      spec.Status == StatusAuthExpired,
-			lastFullAt:       lastFull,
-			hasCompletedFull: spec.LastFullScanAt > 0,
-			lastPollAt:       now,
-			lastDeltaAt:      now,
-			lastAuditAt:      s.latestAuditTime(ctx, spec.ID),
-			supportsDelta:    spec.SupportsDelta,
+			paused:              spec.Status == StatusPaused,
+			circuitOpen:         spec.Status == StatusCircuitOpen,
+			authExpired:         spec.Status == StatusAuthExpired,
+			lastFullAt:          lastFull,
+			hasCompletedFull:    spec.LastFullScanAt > 0,
+			lastPollAt:          now,
+			lastDeltaAt:         now,
+			lastAuditAt:         s.latestAuditTime(ctx, spec.ID, AuditModeFull),
+			lastHashlessAuditAt: s.latestAuditTime(ctx, spec.ID, AuditModeHashlessSample),
+			supportsDelta:       spec.SupportsDelta,
 		}
 		s.tasks[taskID] = tr
 	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
@@ -1244,6 +1247,11 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		taskID   string
 		priority string
 	}
+	type dueSamplingAudit struct {
+		taskID        string
+		priority      string
+		samplePercent int
+	}
 	var jobs []dueJob
 	var toCancel []context.CancelFunc
 	var toFinalize []*taskRuntime
@@ -1255,6 +1263,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 
 	fullInterval := s.effectiveFullRescanInterval(ctx)
 	auditInterval := s.effectiveAuditInterval(ctx)
+	hashlessInterval, hashlessPercent := s.effectiveHashlessAudit(ctx)
 	completeWatches := w.CompleteTasks()
 
 	s.mu.Lock()
@@ -1310,7 +1319,8 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		}
 	}
 	var dueAudits []dueAudit
-	if auditInterval > 0 {
+	var dueSamplingAudits []dueSamplingAudit
+	if auditInterval > 0 || hashlessInterval > 0 {
 		scheduledSync := make(map[string]bool, len(jobs))
 		for _, job := range jobs {
 			scheduledSync[job.taskID] = true
@@ -1328,8 +1338,15 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
 				continue
 			}
-			if tr.lastAuditAt.IsZero() || now.Sub(tr.lastAuditAt) >= auditInterval {
+			if auditInterval > 0 && (tr.lastAuditAt.IsZero() || now.Sub(tr.lastAuditAt) >= auditInterval) {
 				dueAudits = append(dueAudits, dueAudit{taskID: id, priority: tr.spec.Priority})
+				continue
+			}
+			if hashlessInterval > 0 && !tr.spec.RemoteHashAvailable &&
+				(tr.lastHashlessAuditAt.IsZero() || now.Sub(tr.lastHashlessAuditAt) >= hashlessInterval) {
+				dueSamplingAudits = append(dueSamplingAudits, dueSamplingAudit{
+					taskID: id, priority: tr.spec.Priority, samplePercent: hashlessPercent,
+				})
 			}
 		}
 	}
@@ -1366,6 +1383,19 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		for _, audit := range dueAudits {
 			if _, err := s.StartAudit(ctx, audit.taskID, TriggerSchedule); err != nil && !errors.Is(err, ErrTaskAlreadyRunning) {
 				slog.Warn("could not start scheduled hash audit", "task_id", audit.taskID, "error", err)
+			}
+		}
+	}
+	if len(dueSamplingAudits) > 0 {
+		slices.SortFunc(dueSamplingAudits, func(a, b dueSamplingAudit) int {
+			if d := cmp.Compare(taskPriorityRank(a.priority), taskPriorityRank(b.priority)); d != 0 {
+				return d
+			}
+			return cmp.Compare(a.taskID, b.taskID)
+		})
+		for _, audit := range dueSamplingAudits {
+			if _, err := s.StartSamplingAudit(ctx, audit.taskID, TriggerSchedule, audit.samplePercent); err != nil && !errors.Is(err, ErrTaskAlreadyRunning) {
+				slog.Warn("could not start scheduled hashless sampling audit", "task_id", audit.taskID, "error", err)
 			}
 		}
 	}

@@ -366,11 +366,20 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 	} else if settings.AuditIntervalDays > 365 {
 		settings.AuditIntervalDays = 365
 	}
+	if settings.HashlessAuditIntervalDays < 0 {
+		settings.HashlessAuditIntervalDays = 0
+	} else if settings.HashlessAuditIntervalDays > 365 {
+		settings.HashlessAuditIntervalDays = 365
+	}
+	settings.HashlessAuditSamplePercent = config.NormalizeHashlessAuditSamplePercent(settings.HashlessAuditSamplePercent)
 	return settings, nil
 }
 
 // SaveSettings persists global settings.
 func (s *Store) SaveSettings(ctx context.Context, settings config.AppSettings) error {
+	settings.AuditIntervalDays = max(0, min(365, settings.AuditIntervalDays))
+	settings.HashlessAuditIntervalDays = max(0, min(365, settings.HashlessAuditIntervalDays))
+	settings.HashlessAuditSamplePercent = config.NormalizeHashlessAuditSamplePercent(settings.HashlessAuditSamplePercent)
 	raw, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)

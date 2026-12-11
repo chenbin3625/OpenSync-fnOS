@@ -2,10 +2,15 @@ package engine
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"io"
 	"io/fs"
 	"log/slog"
+	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +20,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
@@ -30,6 +36,15 @@ const (
 var (
 	ErrAuditUnsupported = errors.New("audit store is not supported")
 	ErrAuditNotRunning  = errors.New("hash audit is not running")
+)
+
+// Audit run modes. A full audit checks every baseline path against metadata
+// and remote hash evidence. A hashless sample audit periodically re-reads a
+// configurable share of unchanged baseline files, downloads the remote bytes,
+// and compares content so same-size/same-mtime replacements cannot hide.
+const (
+	AuditModeFull           = "full"
+	AuditModeHashlessSample = "hashless_sample"
 )
 
 const (
@@ -54,6 +69,10 @@ type AuditRun struct {
 	SkippedFiles      int    `json:"skipped_files"`
 	ErrorFiles        int    `json:"error_files"`
 	LocalHashAlgo     string `json:"local_hash_algo"`
+	AuditMode         string `json:"audit_mode"`
+	SamplePercent     int    `json:"sample_percent"`
+	CandidateFiles    int    `json:"candidate_files"`
+	ConflictFiles     int    `json:"conflict_files"`
 	ErrorSummary      string `json:"error_summary"`
 	StartedAt         int64  `json:"started_at"`
 	FinishedAt        int64  `json:"finished_at"`
@@ -91,19 +110,35 @@ type AuditStore interface {
 	AppendAuditItems(ctx context.Context, items []AuditItem) error
 	ListAuditRuns(ctx context.Context, taskID string, limit int) ([]AuditRun, error)
 	LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bool, error)
+	LatestAuditRunByMode(ctx context.Context, taskID, mode string) (AuditRun, bool, error)
 	GlobalAuditInterval(ctx context.Context) (time.Duration, error)
+	// GlobalHashlessAuditConfig returns the sampling cadence and percentage for
+	// hashless remotes. A zero cadence disables scheduled sampling audits.
+	GlobalHashlessAuditConfig(ctx context.Context) (time.Duration, int, error)
 }
 
 type auditLocalEntry struct {
-	RelPath   string
-	IsDir     bool
-	Size      int64
-	ModTimeNs int64
-	HashAlgo  provider.HashAlgo
-	Hash      string
-	Skipped   bool
-	Reason    string
-	ErrMsg    string
+	RelPath string
+	// RawRelPath keeps the on-disk path when NFC normalization changes the
+	// logical rel path, so byte-level reads use the real file name.
+	RawRelPath string
+	IsDir      bool
+	Size       int64
+	ModTimeNs  int64
+	Dev        uint64
+	Ino        uint64
+	HashAlgo   provider.HashAlgo
+	Hash       string
+	Skipped    bool
+	Reason     string
+	ErrMsg     string
+}
+
+func (e *auditLocalEntry) localPath() string {
+	if e.RawRelPath != "" {
+		return e.RawRelPath
+	}
+	return e.RelPath
 }
 
 type auditProgress struct {
@@ -184,6 +219,10 @@ func auditEventPayload(run AuditRun, phase string) map[string]any {
 		"skipped_files":      run.SkippedFiles,
 		"error_files":        run.ErrorFiles,
 		"local_hash_algo":    run.LocalHashAlgo,
+		"audit_mode":         run.AuditMode,
+		"sample_percent":     run.SamplePercent,
+		"candidate_files":    run.CandidateFiles,
+		"conflict_files":     run.ConflictFiles,
 		"error_summary":      run.ErrorSummary,
 		"started_at":         run.StartedAt,
 		"finished_at":        run.FinishedAt,
@@ -201,12 +240,33 @@ func (s *Scheduler) broadcastAuditState(run AuditRun, phase string) {
 // task-level reservation as sync/conflict operations, so sync and restore cannot
 // race with the audit while it captures baseline, local, and remote evidence.
 func (s *Scheduler) StartAudit(ctx context.Context, taskID, triggerType string) (AuditRun, error) {
+	return s.startAudit(ctx, taskID, triggerType, AuditModeFull, 0)
+}
+
+// StartSamplingAudit submits an asynchronous content-sampling audit for a
+// hashless remote. It re-reads a configurable percentage of unchanged baseline
+// files, downloads the remote bytes, and records a conflict on any content
+// mismatch without modifying either side.
+func (s *Scheduler) StartSamplingAudit(ctx context.Context, taskID, triggerType string, samplePercent int) (AuditRun, error) {
+	return s.startAudit(ctx, taskID, triggerType, AuditModeHashlessSample, samplePercent)
+}
+
+func (s *Scheduler) startAudit(ctx context.Context, taskID, triggerType, mode string, samplePercent int) (AuditRun, error) {
 	auditStore, ok := s.store.(AuditStore)
 	if !ok {
 		return AuditRun{}, ErrAuditUnsupported
 	}
 	if triggerType == "" {
 		triggerType = TriggerManual
+	}
+	if mode == "" {
+		mode = AuditModeFull
+	}
+	if mode == AuditModeHashlessSample && samplePercent <= 0 {
+		samplePercent = config.DefaultHashlessAuditSamplePercent
+	}
+	if mode == AuditModeFull {
+		samplePercent = 0
 	}
 
 	s.mu.Lock()
@@ -224,11 +284,13 @@ func (s *Scheduler) StartAudit(ctx context.Context, taskID, triggerType string) 
 
 	now := time.Now()
 	run := AuditRun{
-		ID:          ulid.Make().String(),
-		TaskID:      taskID,
-		TriggerType: triggerType,
-		Status:      RunStatusRunning,
-		StartedAt:   now.Unix(),
+		ID:            ulid.Make().String(),
+		TaskID:        taskID,
+		TriggerType:   triggerType,
+		Status:        RunStatusRunning,
+		AuditMode:     mode,
+		SamplePercent: samplePercent,
+		StartedAt:     now.Unix(),
 	}
 	if err := auditStore.CreateAuditRun(ctx, run); err != nil {
 		return AuditRun{}, fmt.Errorf("create audit run: %w", err)
@@ -245,17 +307,21 @@ func (s *Scheduler) StartAudit(ctx context.Context, taskID, triggerType string) 
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
-		defer s.finishAudit(tr)
+		defer s.finishAudit(tr, run.AuditMode)
 		s.executeAudit(runCtx, spec, run, auditStore)
 	}()
 	return run, nil
 }
 
-func (s *Scheduler) finishAudit(tr *taskRuntime) {
+func (s *Scheduler) finishAudit(tr *taskRuntime, mode string) {
 	s.mu.Lock()
 	tr.auditRunning = false
 	tr.auditCancel = nil
-	tr.lastAuditAt = time.Now()
+	if mode == AuditModeHashlessSample {
+		tr.lastHashlessAuditAt = time.Now()
+	} else {
+		tr.lastAuditAt = time.Now()
+	}
 	if tr.auditIdleCh != nil {
 		close(tr.auditIdleCh)
 		tr.auditIdleCh = nil
@@ -298,7 +364,7 @@ func (s *Scheduler) effectiveAuditInterval(ctx context.Context) time.Duration {
 	return d
 }
 
-func (s *Scheduler) latestAuditTime(ctx context.Context, taskID string) time.Time {
+func (s *Scheduler) latestAuditTime(ctx context.Context, taskID, mode string) time.Time {
 	store, ok := s.store.(AuditStore)
 	if !ok {
 		return time.Time{}
@@ -306,7 +372,7 @@ func (s *Scheduler) latestAuditTime(ctx context.Context, taskID string) time.Tim
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	run, found, err := store.LatestAuditRun(ctx, taskID)
+	run, found, err := store.LatestAuditRunByMode(ctx, taskID, mode)
 	if err != nil || !found {
 		return time.Time{}
 	}
@@ -318,6 +384,21 @@ func (s *Scheduler) latestAuditTime(ctx context.Context, taskID string) time.Tim
 		return time.Time{}
 	}
 	return time.Unix(ts, 0)
+}
+
+func (s *Scheduler) effectiveHashlessAudit(ctx context.Context) (time.Duration, int) {
+	store, ok := s.store.(AuditStore)
+	if !ok {
+		return 0, config.DefaultHashlessAuditSamplePercent
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d, percent, err := store.GlobalHashlessAuditConfig(ctx)
+	if err != nil || d <= 0 {
+		return 0, config.NormalizeHashlessAuditSamplePercent(percent)
+	}
+	return d, config.NormalizeHashlessAuditSamplePercent(percent)
 }
 
 func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run AuditRun, auditStore AuditStore) {
@@ -389,6 +470,11 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		return
 	}
 
+	if run.AuditMode == AuditModeHashlessSample {
+		s.executeHashlessSampleAudit(runCtx, spec, localRoot, backend, caps, crypt, ignore, sizeFilter, baseline, progress, finish)
+		return
+	}
+
 	scanCtx, cancelScan := context.WithCancel(runCtx)
 	defer cancelScan()
 	var (
@@ -402,7 +488,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	go func() {
 		defer wg.Done()
 		var discovered, processed int
-		localSnap, localErr = scanLocalForAudit(scanCtx, localRoot, ignore, sizeFilter, algo, spec.NormalizeNFC, func() {
+		localSnap, localErr = scanLocalForAudit(scanCtx, localRoot, ignore, sizeFilter, algo, spec.NormalizeNFC, true, func() {
 			discovered++
 			processed++
 			progress.setScanned(discovered, processed)
@@ -484,6 +570,367 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	finish(status, summary)
 }
 
+// executeHashlessSampleAudit re-reads a deterministic sample of baseline files
+// whose local and remote metadata still match the synced baseline. It compares
+// local bytes with downloaded remote bytes, because same-size/same-mtime
+// content replacement is invisible to hashless metadata comparison. The audit
+// is strictly read-only: a content mismatch becomes an open "skipped" conflict
+// and both sides keep their data.
+func (s *Scheduler) executeHashlessSampleAudit(
+	runCtx context.Context,
+	spec TaskSpec,
+	localRoot *os.Root,
+	backend provider.Backend,
+	caps provider.Capabilities,
+	crypt bool,
+	ignore *IgnoreMatcher,
+	sizeFilter FileSizeFilter,
+	baseline map[string]BaselineEntry,
+	progress *auditProgress,
+	finish func(status, summary string),
+) {
+	run := progress.run
+	// Sampling compares plaintext bytes downloaded through the backend layer,
+	// so SHA-256 is a stable choice regardless of the provider's preferred hash.
+	algo := provider.HashSHA256
+	run.AuditMode = AuditModeHashlessSample
+	run.LocalHashAlgo = string(algo)
+	if run.SamplePercent <= 0 {
+		run.SamplePercent = config.DefaultHashlessAuditSamplePercent
+	}
+	progress.flush(true)
+
+	scanCtx, cancelScan := context.WithCancel(runCtx)
+	defer cancelScan()
+	var (
+		localSnap  map[string]*auditLocalEntry
+		remoteSnap map[string]RemoteEntry
+		localErr   error
+		remoteErr  error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		var discovered int
+		localSnap, localErr = scanLocalForAudit(scanCtx, localRoot, ignore, sizeFilter, algo, spec.NormalizeNFC, false, func() {
+			discovered++
+			progress.setScanned(discovered, discovered)
+		})
+		if localErr != nil {
+			cancelScan()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		allowMissingRoot := len(baseline) == 0 && spec.Mode != ModeDownloadOnly
+		remoteSnap, remoteErr = scanRemoteForAudit(scanCtx, backend, caps, ignore, allowMissingRoot, spec.NormalizeNFC)
+		if remoteErr != nil {
+			cancelScan()
+		}
+	}()
+	wg.Wait()
+
+	if runCtx.Err() != nil {
+		finish(RunStatusCancelled, "抽样审计已取消")
+		return
+	}
+	if localErr != nil {
+		finish(RunStatusFailed, fmt.Sprintf("本地抽样扫描: %v", localErr))
+		return
+	}
+	if remoteErr != nil {
+		if errors.Is(remoteErr, provider.ErrAuthExpired) {
+			s.markRemoteAuthExpiredForAudit(runCtx, spec, remoteErr)
+		}
+		finish(RunStatusFailed, fmt.Sprintf("远端抽样扫描: %v", remoteErr))
+		return
+	}
+
+	candidates := make([]string, 0, len(baseline))
+	for relPath, base := range baseline {
+		if base.EntryType != EntryFile {
+			continue
+		}
+		loc := localSnap[relPath]
+		rem, remOK := remoteSnap[relPath]
+		if loc == nil || loc.IsDir || loc.ErrMsg != "" || loc.Skipped {
+			continue
+		}
+		if !remOK || rem.EntryType != EntryFile || rem.Skipped {
+			continue
+		}
+		if !hashlessSampleCandidate(loc, rem, base, crypt, caps, sizeFilter) {
+			continue
+		}
+		candidates = append(candidates, relPath)
+	}
+	sort.Strings(candidates)
+	run.CandidateFiles = len(candidates)
+
+	sampled := sampleAuditPaths(candidates, run.SamplePercent, run.ID)
+	progress.beginCompare(len(sampled))
+
+	pending := make([]AuditItem, 0, auditItemBatchSize)
+	flushItems := func(force bool) {
+		if len(pending) == 0 {
+			return
+		}
+		if !force && len(pending) < auditItemBatchSize {
+			return
+		}
+		items := append([]AuditItem(nil), pending...)
+		pending = pending[:0]
+		if err := progress.store.AppendAuditItems(context.WithoutCancel(runCtx), items); err != nil {
+			slog.Warn("could not persist sampling audit items", "audit_id", run.ID, "error", err)
+		}
+	}
+
+	for _, relPath := range sampled {
+		if runCtx.Err() != nil {
+			flushItems(true)
+			finish(RunStatusCancelled, "抽样审计已取消")
+			return
+		}
+		loc := localSnap[relPath]
+		rem := remoteSnap[relPath]
+		item := buildSamplingAuditItem(run.ID, spec.ID, relPath, loc, rem, baseline[relPath], algo)
+
+		localSum, matches, hashErr := computeVerifiedFileHash(
+			runCtx, localRoot, filepath.FromSlash(loc.localPath()), algo, loc.Size, loc.ModTimeNs,
+		)
+		if hashErr != nil || !matches {
+			item.Status = AuditItemError
+			item.Reason = "本地文件在校验过程中发生变化"
+			if hashErr != nil {
+				item.Reason = fmt.Sprintf("读取本地文件失败: %v", hashErr)
+			}
+			pending = append(pending, item)
+			progress.count(item.Status)
+			flushItems(false)
+			continue
+		}
+		item.LocalHashAlgo = string(algo)
+		item.LocalHash = localSum
+
+		remoteSum, remoteSize, readErr := hashRemoteContent(runCtx, backend, rem.ActualPath(), algo)
+		if readErr != nil {
+			item.Status = AuditItemError
+			item.Reason = fmt.Sprintf("下载远端文件失败: %v", readErr)
+			pending = append(pending, item)
+			progress.count(item.Status)
+			flushItems(false)
+			continue
+		}
+		item.RemoteHashAlgo = string(algo)
+		item.RemoteHash = remoteSum
+		if remoteSize != loc.Size {
+			// Downloaded plaintext size must equal the local plaintext size.
+			// For crypt/compression, rem.Size is the representation size and
+			// is intentionally not used here.
+			item.Status = AuditItemError
+			item.Reason = "远端文件在校验过程中发生变化"
+			pending = append(pending, item)
+			progress.count(item.Status)
+			flushItems(false)
+			continue
+		}
+
+		if strings.EqualFold(localSum, remoteSum) {
+			item.Status = AuditItemMatch
+			item.Reason = "抽样内容一致"
+		} else {
+			item.Status = AuditItemMismatch
+			item.Reason = "同大小同修改时间的文件内容不一致，已生成冲突记录（未自动覆盖）"
+			if err := s.recordHashlessAuditConflict(runCtx, spec.ID, run.ID, relPath, loc, rem, localSum); err != nil {
+				slog.Warn("could not record hashless audit conflict", "audit_id", run.ID, "rel_path", relPath, "error", err)
+			} else {
+				run.ConflictFiles++
+			}
+		}
+		pending = append(pending, item)
+		progress.count(item.Status)
+		flushItems(false)
+	}
+	flushItems(true)
+
+	status := RunStatusSuccess
+	summary := fmt.Sprintf("抽样审计完成：候选 %d 个，抽样 %d 个", run.CandidateFiles, len(sampled))
+	switch {
+	case run.MismatchFiles > 0:
+		status = RunStatusPartial
+		summary = fmt.Sprintf("抽样审计发现 %d 个文件内容不一致，已生成冲突记录（未自动覆盖）", run.MismatchFiles)
+	case run.ErrorFiles > 0:
+		status = RunStatusPartial
+		summary = fmt.Sprintf("抽样审计中有 %d 个文件读取失败", run.ErrorFiles)
+	}
+	finish(status, summary)
+}
+
+// hashlessSampleCandidate reports whether a baseline file still looks unchanged
+// on both sides. Only these files need byte-level sampling: any metadata drift
+// would already be handled by the regular sync pass.
+func hashlessSampleCandidate(
+	loc *auditLocalEntry,
+	rem RemoteEntry,
+	base BaselineEntry,
+	crypt bool,
+	caps provider.Capabilities,
+	filter FileSizeFilter,
+) bool {
+	if filter.Excludes(base.Size) {
+		return false
+	}
+	if loc.Size != base.Size {
+		return false
+	}
+	if base.LocalModTimeNs != 0 && loc.ModTimeNs != base.LocalModTimeNs {
+		return false
+	}
+	if base.LocalIno != 0 && loc.Ino != 0 && (loc.Dev != base.LocalDev || loc.Ino != base.LocalIno) {
+		return false
+	}
+
+	expSize := base.RemoteSize
+	expMod := base.RemoteModTimeNs
+	if !crypt && !caps.CompressionEnabled {
+		if expSize == 0 && base.Size > 0 && base.RemoteModTimeNs == 0 && base.RemoteETag == "" && base.RemoteHash == "" {
+			expSize = base.Size
+		}
+		if expMod == 0 && base.LocalModTimeNs != 0 {
+			expMod = base.LocalModTimeNs
+		}
+	}
+	if rem.Size != expSize {
+		return false
+	}
+	if caps.HasFileID && rem.RemoteID != "" && base.RemoteID != "" && rem.RemoteID != base.RemoteID {
+		return false
+	}
+	if rem.ETag != "" && base.RemoteETag != "" && rem.ETag != base.RemoteETag {
+		return false
+	}
+	if expMod != 0 && !mtimeEqual(rem.ModTimeNs, expMod, 1) {
+		return false
+	}
+	return true
+}
+
+func buildSamplingAuditItem(runID, taskID, relPath string, loc *auditLocalEntry, rem RemoteEntry, base BaselineEntry, algo provider.HashAlgo) AuditItem {
+	item := AuditItem{
+		RunID:                  runID,
+		TaskID:                 taskID,
+		RelPath:                relPath,
+		Size:                   loc.Size,
+		LocalHashAlgo:          string(algo),
+		BaselineLocalHashAlgo:  base.LocalHashAlgo,
+		BaselineLocalHash:      base.LocalHash,
+		BaselineRemoteHashAlgo: base.RemoteHashAlgo,
+		BaselineRemoteHash:     base.RemoteHash,
+		BaselineRemoteETag:     base.RemoteETag,
+		RemoteETag:             rem.ETag,
+		CreatedAt:              time.Now().Unix(),
+	}
+	if item.Size == 0 {
+		item.Size = base.Size
+	}
+	if item.Size == 0 {
+		item.Size = rem.Size
+	}
+	return item
+}
+
+// sampleAuditPaths chooses a deterministic sample of percent% from sorted paths.
+// Seeding from the audit run ID keeps a single run reproducible while varying
+// which files are sampled between runs.
+func sampleAuditPaths(paths []string, percent int, seed string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	if percent <= 0 {
+		percent = config.DefaultHashlessAuditSamplePercent
+	}
+	if percent >= 100 {
+		return append([]string(nil), paths...)
+	}
+	count := int(math.Ceil(float64(len(paths)) * float64(percent) / 100))
+	if count < 1 {
+		count = 1
+	}
+	if count >= len(paths) {
+		return append([]string(nil), paths...)
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seed))
+	rng := rand.New(rand.NewSource(int64(h.Sum64())))
+	out := append([]string(nil), paths...)
+	rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out[:count]
+}
+
+func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath string, algo provider.HashAlgo) (string, int64, error) {
+	hasher := newContentHasher(algo)
+	if hasher == nil {
+		return "", 0, fmt.Errorf("unsupported hash algorithm %q", algo)
+	}
+	rc, err := backend.Open(ctx, relPath, 0)
+	if err != nil {
+		return "", 0, err
+	}
+	defer rc.Close()
+
+	buf := make([]byte, 128*1024)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", total, err
+		}
+		n, readErr := rc.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			_, _ = hasher.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", total, readErr
+		}
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), total, nil
+}
+
+func (s *Scheduler) recordHashlessAuditConflict(
+	ctx context.Context,
+	taskID, runID, relPath string,
+	loc *auditLocalEntry,
+	rem RemoteEntry,
+	localHash string,
+) error {
+	state, ok := s.store.(StateStore)
+	if !ok {
+		return fmt.Errorf("conflict store is not available")
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), baselineCommitTimeout)
+	defer cancel()
+	return state.RecordConflict(writeCtx, taskID, runID, Conflict{
+		RelPath:           relPath,
+		ConflictType:      ConflictTypeModifyModify,
+		ResolutionApplied: "skipped",
+		LocalMeta: EntrySnapshot{
+			Present: true, EntryType: EntryFile, Size: loc.Size, ModTimeNs: loc.ModTimeNs,
+			HashAlgo: string(provider.HashSHA256), Hash: localHash,
+		},
+		RemoteMeta: EntrySnapshot{
+			// Hashless remotes have no provider-side hash to re-verify, so keep
+			// the snapshot hash empty; otherwise later conflict resolution would
+			// treat the provider's empty hash as remote drift.
+			Present: true, EntryType: EntryFile, Size: rem.Size, ModTimeNs: rem.ModTimeNs,
+			RemoteID: rem.RemoteID, ETag: rem.ETag,
+		},
+	})
+}
+
 func (s *Scheduler) markRemoteAuthExpiredForAudit(ctx context.Context, spec TaskSpec, err error) bool {
 	if s.store == nil {
 		return false
@@ -513,7 +960,9 @@ func auditHashAlgo(caps provider.Capabilities) provider.HashAlgo {
 }
 
 // scanLocalForAudit hashes every regular file regardless of cached tree hashes,
-// while still honoring ignore rules, reserved paths, and file-size filters.
+// while still honoring ignore rules, reserved paths, and file-size filters. When
+// hashContent is false only size/mtime/identity metadata is captured, which is
+// enough to pick sampling-audit candidates without reading every file.
 func scanLocalForAudit(
 	ctx context.Context,
 	root *os.Root,
@@ -521,6 +970,7 @@ func scanLocalForAudit(
 	sizeFilter FileSizeFilter,
 	algo provider.HashAlgo,
 	normalizeNFC bool,
+	hashContent bool,
 	afterFile func(),
 ) (map[string]*auditLocalEntry, error) {
 	if err := ctx.Err(); err != nil {
@@ -591,10 +1041,20 @@ func scanLocalForAudit(
 			afterFile()
 			return nil
 		}
-		entry := &auditLocalEntry{RelPath: relPath, Size: info.Size(), ModTimeNs: info.ModTime().UnixNano(), HashAlgo: algo}
+		dev, ino := extractDevIno(info)
+		entry := &auditLocalEntry{
+			RelPath: relPath, RawRelPath: rawRelPath,
+			Size: info.Size(), ModTimeNs: info.ModTime().UnixNano(),
+			Dev: dev, Ino: ino, HashAlgo: algo,
+		}
 		if sizeFilter.Excludes(info.Size()) {
 			entry.Skipped = true
 			entry.Reason = "文件大小超出任务同步范围"
+			out[relPath] = entry
+			afterFile()
+			return nil
+		}
+		if !hashContent {
 			out[relPath] = entry
 			afterFile()
 			return nil
