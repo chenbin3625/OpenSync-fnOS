@@ -757,6 +757,8 @@ func (a *StoreEngineAdapter) FinalizeRun(ctx context.Context, run engine.RunReco
 func (a *StoreEngineAdapter) RecordConflict(ctx context.Context, taskID, runID string, c engine.Conflict) error {
 	localJSON, _ := json.Marshal(c.LocalMeta)
 	remoteJSON, _ := json.Marshal(c.RemoteMeta)
+	now := time.Now().Unix()
+	status, resolvedAt := conflictInitialState(c.ResolutionApplied, now)
 	_, err := a.store.RecordConflict(ctx, store.ConflictRecord{
 		ID:                ulid.Make().String(),
 		TaskID:            taskID,
@@ -767,12 +769,24 @@ func (a *StoreEngineAdapter) RecordConflict(ctx context.Context, taskID, runID s
 		ConflictCopyPath:  c.ConflictCopyPath,
 		LocalMetaJSON:     string(localJSON),
 		RemoteMetaJSON:    string(remoteJSON),
-		Status:            "open",
-		CreatedAt:         time.Now().Unix(),
+		Status:            status,
+		CreatedAt:         now,
+		ResolvedAt:        resolvedAt,
 		Reason:            c.Reason,
 		Suggestion:        c.Suggestion,
 	})
 	return err
+}
+
+// conflictInitialState closes conflicts whose policy already applied a winner:
+// local_wins overwrites the remote side in the same run, so leaving the record
+// open would keep the conflict center permanently populated. Skipped conflicts
+// still need attention and keep their open state.
+func conflictInitialState(resolution string, now int64) (status string, resolvedAt int64) {
+	if resolution == string(engine.ConflictLocalWins) {
+		return "acknowledged", now
+	}
+	return "open", 0
 }
 
 func (a *StoreEngineAdapter) RecordConflicts(ctx context.Context, taskID, runID string, conflicts []engine.Conflict) (int, int, error) {
@@ -784,6 +798,7 @@ func (a *StoreEngineAdapter) RecordConflicts(ctx context.Context, taskID, runID 
 	for i, c := range conflicts {
 		localJSON, _ := json.Marshal(c.LocalMeta)
 		remoteJSON, _ := json.Marshal(c.RemoteMeta)
+		status, resolvedAt := conflictInitialState(c.ResolutionApplied, now)
 		records[i] = store.ConflictRecord{
 			ID:                ulid.Make().String(),
 			TaskID:            taskID,
@@ -794,8 +809,9 @@ func (a *StoreEngineAdapter) RecordConflicts(ctx context.Context, taskID, runID 
 			ConflictCopyPath:  c.ConflictCopyPath,
 			LocalMetaJSON:     string(localJSON),
 			RemoteMetaJSON:    string(remoteJSON),
-			Status:            "open",
+			Status:            status,
 			CreatedAt:         now,
+			ResolvedAt:        resolvedAt,
 			Reason:            c.Reason,
 			Suggestion:        c.Suggestion,
 		}
