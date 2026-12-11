@@ -100,6 +100,7 @@ type TaskSpec struct {
 	PreferredHash  provider.HashAlgo `json:"-"`
 	RemoteCursor   string            `json:"remote_cursor"`
 	LastFullScanAt int64             `json:"last_full_scan_at,omitempty"`
+	LastSyncAt     int64             `json:"last_sync_at,omitempty"`
 
 	// StrictHashVerification is resolved from global settings and disables the
 	// hashless create-create size+mtime fallback for this task.
@@ -199,6 +200,23 @@ type ActionProgressStore interface {
 // content verification can reuse cached local entries and hashes.
 type LocalTreeLoader interface {
 	LoadLocalTree(ctx context.Context, taskID string) (map[string]LocalEntry, error)
+}
+
+// LocalSnapshotRecord is one raw shared local scan persisted across restarts.
+type LocalSnapshotRecord struct {
+	Key        string
+	CreatedAt  int64
+	Entries    []LocalEntry
+	ReportJSON []byte
+}
+
+// LocalSnapshotStore is an optional extension of StateStore for persisting raw
+// shared local scans. Persisted snapshots are only used behind the scheduler's
+// restart safety gates.
+type LocalSnapshotStore interface {
+	SaveLocalSnapshot(ctx context.Context, record LocalSnapshotRecord) error
+	LoadLocalSnapshot(ctx context.Context, key string) (LocalSnapshotRecord, bool, error)
+	PruneLocalSnapshots(ctx context.Context, before int64, maxSnapshots int) error
 }
 
 // TreeDeltaStore is an optional extension of StateStore for persisting incremental

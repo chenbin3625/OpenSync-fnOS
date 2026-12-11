@@ -24,6 +24,33 @@ type localInodeKey struct {
 	ino uint64
 }
 
+func baselinePathsNormalized(m map[string]BaselineEntry) bool {
+	for k, e := range m {
+		if k == "" || e.RelPath != k || !isCleanRelPath(k) {
+			return false
+		}
+	}
+	return true
+}
+
+func localPathsNormalized(m map[string]LocalEntry) bool {
+	for k, e := range m {
+		if k == "" || e.RelPath != k || !isCleanRelPath(k) {
+			return false
+		}
+	}
+	return true
+}
+
+func remotePathsNormalized(m map[string]RemoteEntry) bool {
+	for k, e := range m {
+		if k == "" || e.RelPath != k || !isCleanRelPath(k) {
+			return false
+		}
+	}
+	return true
+}
+
 // ComputeDiff runs the Three-Tree Diff algorithm across baseline, local, and
 // remote snapshots and emits a deterministic, topologically ordered DiffResult.
 func ComputeDiff(
@@ -38,64 +65,77 @@ func ComputeDiff(
 		return isQuarantinedRelPath(p, opts.Quarantine)
 	}
 
-	baseMap := make(map[string]BaselineEntry, len(baseline))
-	for k, e := range baseline {
-		p := NormalizeRelPath(e.RelPath)
-		if p == "" {
-			p = NormalizeRelPath(k)
+	reuseSnapshots := opts.SnapshotsPreFiltered && len(opts.Quarantine) == 0
+	baseMap := baseline
+	if !(opts.Ignore.Empty() && len(opts.Quarantine) == 0 && baselinePathsNormalized(baseline)) {
+		baseMap = make(map[string]BaselineEntry, len(baseline))
+		for k, e := range baseline {
+			p := NormalizeRelPath(e.RelPath)
+			if p == "" {
+				p = NormalizeRelPath(k)
+			}
+			if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+				continue
+			}
+			e.RelPath = p
+			baseMap[p] = e
 		}
-		if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
-			continue
-		}
-		e.RelPath = p
-		baseMap[p] = e
 	}
 
-	localMap := make(map[string]LocalEntry, len(local))
-	for k, e := range local {
-		p := NormalizeRelPath(e.RelPath)
-		if p == "" {
-			p = NormalizeRelPath(k)
+	localMap := local
+	if !(reuseSnapshots && localPathsNormalized(local)) {
+		localMap = make(map[string]LocalEntry, len(local))
+		for k, e := range local {
+			p := NormalizeRelPath(e.RelPath)
+			if p == "" {
+				p = NormalizeRelPath(k)
+			}
+			if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+				continue
+			}
+			e.RelPath = p
+			localMap[p] = e
 		}
-		if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
-			continue
-		}
-		e.RelPath = p
-		localMap[p] = e
 	}
 
-	remoteMap := make(map[string]RemoteEntry, len(remote))
-	for k, e := range remote {
-		p := NormalizeRelPath(e.RelPath)
-		if p == "" {
-			p = NormalizeRelPath(k)
+	remoteMap := remote
+	if !(reuseSnapshots && remotePathsNormalized(remote)) {
+		remoteMap = make(map[string]RemoteEntry, len(remote))
+		for k, e := range remote {
+			p := NormalizeRelPath(e.RelPath)
+			if p == "" {
+				p = NormalizeRelPath(k)
+			}
+			if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+				continue
+			}
+			e.RelPath = p
+			remoteMap[p] = e
 		}
-		if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
-			continue
-		}
-		e.RelPath = p
-		remoteMap[p] = e
 	}
 
-	pathSet := make(map[string]struct{}, len(baseMap)+len(localMap)+len(remoteMap))
+	allPaths := make([]string, 0, max(len(baseMap), len(localMap), len(remoteMap)))
 	for p := range baseMap {
-		pathSet[p] = struct{}{}
+		allPaths = append(allPaths, p)
 	}
 	for p := range localMap {
-		pathSet[p] = struct{}{}
+		if _, ok := baseMap[p]; !ok {
+			allPaths = append(allPaths, p)
+		}
 	}
 	for p := range remoteMap {
-		pathSet[p] = struct{}{}
-	}
-
-	allPaths := make([]string, 0, len(pathSet))
-	for p := range pathSet {
+		if _, ok := baseMap[p]; ok {
+			continue
+		}
+		if _, ok := localMap[p]; ok {
+			continue
+		}
 		allPaths = append(allPaths, p)
 	}
 	sort.Strings(allPaths)
 
 	// Track occupied paths across both trees for collision-free conflict/temp naming.
-	occupied := make(map[string]bool, len(localMap)+len(remoteMap))
+	occupied := make(map[string]bool, max(len(localMap), len(remoteMap)))
 	markOccupied := func(p string) {
 		occupied[pathKey(p, opts.Caps.CaseInsensitive)] = true
 	}
@@ -109,16 +149,30 @@ func ComputeDiff(
 	// Stage 1: Independent per-side change classification.
 	localStat := make(map[string]sideStatus, len(allPaths))
 	remoteStat := make(map[string]sideStatus, len(allPaths))
-	localDrifted := make(map[string]bool)
-	remoteDrifted := make(map[string]bool)
+	var localDrifted, remoteDrifted map[string]bool
 
 	for _, p := range allPaths {
 		base, hasBase := baseMap[p]
 		loc, hasLoc := localMap[p]
 		rem, hasRem := remoteMap[p]
 
-		localStat[p], localDrifted[p] = classifyLocal(base, hasBase, loc, hasLoc, opts.Caps)
-		remoteStat[p], remoteDrifted[p] = classifyRemote(base, hasBase, rem, hasRem, opts.Caps)
+		localStatus, localWasDrifted := classifyLocal(base, hasBase, loc, hasLoc, opts.Caps)
+		localStat[p] = localStatus
+		if localWasDrifted {
+			if localDrifted == nil {
+				localDrifted = make(map[string]bool)
+			}
+			localDrifted[p] = true
+		}
+
+		remoteStatus, remoteWasDrifted := classifyRemote(base, hasBase, rem, hasRem, opts.Caps)
+		remoteStat[p] = remoteStatus
+		if remoteWasDrifted {
+			if remoteDrifted == nil {
+				remoteDrifted = make(map[string]bool)
+			}
+			remoteDrifted[p] = true
+		}
 	}
 
 	var (

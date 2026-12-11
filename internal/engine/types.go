@@ -159,6 +159,7 @@ type LocalEntry struct {
 	Ino        uint64    `json:"ino"`
 	HashAlgo   string    `json:"hash_algo,omitempty"`
 	Hash       string    `json:"hash,omitempty"`
+	SnapshotID string    `json:"snapshot_id,omitempty"`
 	Skipped    bool      `json:"-"`
 }
 
@@ -237,6 +238,12 @@ type DiffOptions struct {
 	// current remote state is ambiguous. Every side's entries under these roots
 	// are excluded from classification so no delete or overwrite is planned.
 	Quarantine map[string]string
+
+	// SnapshotsPreFiltered indicates local and remote snapshots were produced
+	// with the same ignore matcher, so they do not need to be filtered again.
+	// Baseline entries are filtered separately by the caller or by ComputeDiff
+	// when Ignore is set, because rules may have changed.
+	SnapshotsPreFiltered bool
 
 	Now time.Time
 }
@@ -333,12 +340,39 @@ func NormalizeRelPath(p string) string {
 	if p == "" || p == "." || p == "/" {
 		return ""
 	}
+	if isCleanRelPath(p) {
+		return p
+	}
 	cleaned := path.Clean("/" + p)
 	cleaned = strings.TrimPrefix(cleaned, "/")
 	if cleaned == "." {
 		return ""
 	}
 	return cleaned
+}
+
+// isCleanRelPath reports whether p is already a normalized POSIX relative path.
+// It avoids the allocation performed by path.Clean for the overwhelmingly
+// common case where scanner and database paths are already canonical.
+func isCleanRelPath(p string) bool {
+	if p == "" || p == "." || p == "/" {
+		return false
+	}
+	if p[0] == '/' || p[len(p)-1] == '/' {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i < len(p) && p[i] != '/' {
+			continue
+		}
+		segment := p[start:i]
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+		start = i + 1
+	}
+	return true
 }
 
 // NormalizeRelPathNFC converts relPath to Unicode NFC when normalizeNFC is true.

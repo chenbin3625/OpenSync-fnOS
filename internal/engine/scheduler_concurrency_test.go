@@ -8,6 +8,47 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
+func TestGlobalRunConcurrencyForMemory(t *testing.T) {
+	const gib = int64(1) << 30
+	cases := []struct {
+		memory int64
+		want   int
+	}{
+		{0, 2},
+		{2 * gib, 1},
+		{4 * gib, 2},
+		{8 * gib, 3},
+		{16 * gib, 0},
+	}
+	for _, tc := range cases {
+		if got := globalRunConcurrencyForMemory(tc.memory); got != tc.want {
+			t.Errorf("globalRunConcurrencyForMemory(%d) = %d, want %d", tc.memory, got, tc.want)
+		}
+	}
+}
+
+func TestAcquireGlobalRunSlotHonorsLimitAndCancellation(t *testing.T) {
+	s := &Scheduler{globalRunSem: make(chan struct{}, 1)}
+	release, err := s.acquireGlobalRunSlot(t.Context())
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := s.acquireGlobalRunSlot(waitCtx); err == nil {
+		t.Fatal("second acquire succeeded while the only slot was held")
+	}
+
+	release()
+	release()
+	releaseAgain, err := s.acquireGlobalRunSlot(t.Context())
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	releaseAgain()
+}
+
 func TestSchedulerLimitsParallelFoldersPerRemote(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

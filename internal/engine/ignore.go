@@ -81,10 +81,15 @@ func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 	return &IgnoreMatcher{rules: rules}
 }
 
+// Empty reports whether the matcher has no active rules.
+func (m *IgnoreMatcher) Empty() bool {
+	return m == nil || len(m.rules) == 0
+}
+
 // Match reports whether relPath should be ignored.
 // If any ancestor directory of relPath is ignored, relPath is also ignored.
 func (m *IgnoreMatcher) Match(relPath string, isDir bool) bool {
-	if m == nil || len(m.rules) == 0 {
+	if m.Empty() {
 		return false
 	}
 	p := NormalizeRelPath(relPath)
@@ -93,8 +98,8 @@ func (m *IgnoreMatcher) Match(relPath string, isDir bool) bool {
 	}
 
 	// If any ancestor directory is ignored, all descendants are ignored.
-	for _, anc := range AncestorDirs(p) {
-		if m.matchSingle(anc, true) {
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' && m.matchSingle(p[:i], true) {
 			return true
 		}
 	}
@@ -111,7 +116,13 @@ func (m *IgnoreMatcher) matchSingle(p string, isDir bool) bool {
 		}
 		var matched bool
 		if r.anchored {
-			matched = matchGlobPath(r.pattern, p)
+			if !strings.ContainsAny(r.pattern, "*?[") {
+				matched = r.pattern == p
+			} else {
+				matched = matchGlobPath(r.pattern, p)
+			}
+		} else if !strings.ContainsAny(r.pattern, "*?[") {
+			matched = r.pattern == base
 		} else {
 			matched = matchGlobSegment(r.pattern, base)
 		}

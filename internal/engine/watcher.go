@@ -123,18 +123,21 @@ type LocalWatcher struct {
 	maxWatchRatio   float64
 	maxUserWatches  int
 
-	mu             sync.Mutex
-	thresholds     WatchThresholds
-	tasks          map[string]*watchedTask
-	dirRefCount    map[string]int
-	suppressed     map[string]time.Time
-	nextWatchEpoch uint64
-	quotaAlerted   bool
-	started        bool
-	closed         bool
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
+	mu              sync.Mutex
+	thresholds      WatchThresholds
+	tasks           map[string]*watchedTask
+	dirRefCount     map[string]int
+	rootSeqs        map[string]uint64
+	rootWatchStart  map[string]uint64
+	rootGenerations map[string]uint64
+	suppressed      map[string]time.Time
+	nextWatchEpoch  uint64
+	quotaAlerted    bool
+	started         bool
+	closed          bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
 }
 
 // NewLocalWatcher constructs a LocalWatcher. Call Start(ctx) to begin processing events
@@ -188,6 +191,9 @@ func NewLocalWatcher(onDirty func(taskID string), events EventSink, cfgs ...Watc
 		maxUserWatches:  maxWatches,
 		tasks:           make(map[string]*watchedTask),
 		dirRefCount:     make(map[string]int),
+		rootSeqs:        make(map[string]uint64),
+		rootWatchStart:  make(map[string]uint64),
+		rootGenerations: make(map[string]uint64),
 		suppressed:      make(map[string]time.Time),
 		ctx:             ctx,
 		cancel:          cancel,
@@ -339,10 +345,12 @@ func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
 	prefix := root + string(filepath.Separator)
 	for _, task := range w.tasks {
 		droppedRoot := false
+		droppedAny := false
 		for dir := range task.dirs {
 			if dir != root && !strings.HasPrefix(dir, prefix) {
 				continue
 			}
+			droppedAny = true
 			if dir == task.rootDir {
 				droppedRoot = true
 			}
@@ -354,12 +362,76 @@ func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
 				w.dirRefCount[dir]--
 			}
 		}
+		if droppedAny {
+			w.bumpRootSeqLocked(watchRootKey(task))
+		}
 		if droppedRoot {
 			task.watchIncomplete = true
 			w.nextWatchEpoch++
 			task.watchEpoch = w.nextWatchEpoch
 		}
 	}
+}
+
+func watchRootKey(task *watchedTask) string {
+	if task == nil {
+		return ""
+	}
+	if task.evalRoot != "" {
+		return task.evalRoot
+	}
+	return filepath.Clean(task.rootDir)
+}
+
+func (w *LocalWatcher) bumpRootSeqLocked(root string) {
+	if root == "" {
+		return
+	}
+	if w.rootSeqs == nil {
+		w.rootSeqs = make(map[string]uint64)
+	}
+	w.rootSeqs[root]++
+}
+
+func (w *LocalWatcher) bumpAllRootSeqsLocked() {
+	for root := range w.rootSeqs {
+		w.rootSeqs[root]++
+	}
+}
+
+// RootQuietSinceWatch reports whether rootDir has had no filesystem events or
+// watch loss since the current watch registration began.
+func (w *LocalWatcher) RootQuietSinceWatch(rootDir string) bool {
+	if w == nil {
+		return false
+	}
+	clean := filepath.Clean(rootDir)
+	canonical := resolveCanonicalPath(clean)
+	if canonical == "" {
+		canonical = clean
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	start, ok := w.rootWatchStart[canonical]
+	return ok && w.rootGenerations[canonical] == 1 && w.rootSeqs[canonical] == start
+}
+
+// RootSequence returns the change sequence for rootDir's canonical watch root.
+// It advances on any filesystem event, watch loss, or watch re-registration so
+// a completed local scan snapshot can only be reused while the tree is quiet.
+func (w *LocalWatcher) RootSequence(rootDir string) (uint64, bool) {
+	if w == nil {
+		return 0, false
+	}
+	clean := filepath.Clean(rootDir)
+	canonical := resolveCanonicalPath(clean)
+	if canonical == "" {
+		canonical = clean
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	seq, ok := w.rootSeqs[canonical]
+	return seq, ok
 }
 
 // TaskWatchState reports whether taskID has complete recursive inotify coverage
@@ -499,6 +571,12 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 	w.nextWatchEpoch++
 	wt.watchEpoch = w.nextWatchEpoch
 	w.tasks[taskID] = wt
+	if !w.hasOtherTaskForRootLocked(taskID, watchRootKey(wt)) {
+		root := watchRootKey(wt)
+		w.bumpRootSeqLocked(root)
+		w.rootGenerations[root]++
+		w.rootWatchStart[root] = w.rootSeqs[root]
+	}
 	w.mu.Unlock()
 
 	if err := w.watchSubtree(taskID, cleanRoot); err != nil {
@@ -535,6 +613,7 @@ func (w *LocalWatcher) RemoveTask(taskID string) {
 		w.mu.Unlock()
 		return
 	}
+	root := watchRootKey(wt)
 	delete(w.tasks, taskID)
 	if wt.timer != nil {
 		wt.timer.Stop()
@@ -551,11 +630,24 @@ func (w *LocalWatcher) RemoveTask(taskID string) {
 			w.dirRefCount[dir] = cnt - 1
 		}
 	}
+	if !w.hasOtherTaskForRootLocked(taskID, root) {
+		w.bumpRootSeqLocked(root)
+		delete(w.rootWatchStart, root)
+	}
 	w.mu.Unlock()
 
 	for _, dir := range toRemove {
 		_ = w.fsw.Remove(dir)
 	}
+}
+
+func (w *LocalWatcher) hasOtherTaskForRootLocked(taskID, root string) bool {
+	for id, task := range w.tasks {
+		if id != taskID && watchRootKey(task) == root {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
@@ -574,6 +666,7 @@ func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
 			if os.IsNotExist(err) {
 				return nil
 			}
+			w.markTaskWatchIncomplete(taskID)
 			return nil
 		}
 		if !d.IsDir() {
@@ -623,6 +716,7 @@ func (w *LocalWatcher) markTaskWatchIncomplete(taskID string) {
 		wt.watchIncomplete = true
 		w.nextWatchEpoch++
 		wt.watchEpoch = w.nextWatchEpoch
+		w.bumpRootSeqLocked(watchRootKey(wt))
 	}
 }
 
@@ -713,6 +807,7 @@ func (w *LocalWatcher) eventLoop() {
 				w.nextWatchEpoch++
 				wt.watchEpoch = w.nextWatchEpoch
 			}
+			w.bumpAllRootSeqsLocked()
 			w.mu.Unlock()
 		}
 	}
@@ -736,6 +831,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		taskID  string
 		relPath string
 		ignore  *IgnoreMatcher
+		rootKey string
 	}
 	var matches []taskMatch
 
@@ -757,7 +853,11 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 			taskID:  wt.taskID,
 			relPath: rel,
 			ignore:  wt.ignore,
+			rootKey: watchRootKey(wt),
 		})
+	}
+	for _, match := range matches {
+		w.bumpRootSeqLocked(match.rootKey)
 	}
 	w.mu.Unlock()
 

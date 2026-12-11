@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 func engineBytesToMB(b uint64) float64 {
@@ -116,7 +119,8 @@ func TestScale100KComputeDiff(t *testing.T) {
 			CaseInsensitive:    false,
 			CryptEnabled:       false,
 		},
-		Now: time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
+		SnapshotsPreFiltered: true,
+		Now:                  time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
 	}
 
 	// Subtest 1: Steady-state unchanged files -> 0 actions, 0 conflicts.
@@ -291,4 +295,111 @@ func TestScale100KComputeDiff(t *testing.T) {
 			counts[ActionDeleteRemote], counts[ActionMoveRemote], counts[ActionConflictKeepBoth],
 			len(res.Conflicts))
 	})
+}
+
+// TestScale100KSharedLocalSnapshot measures the second-task path at scale:
+// clone the shared raw scan and materialize a task view instead of walking the
+// filesystem again. Run with OPENSYNC_PERF_100K=1 for the full 100K corpus.
+func TestScale100KSharedLocalSnapshot(t *testing.T) {
+	fileCount := 5000
+	if os.Getenv("OPENSYNC_PERF_100K") == "1" {
+		fileCount = 100000
+	}
+	const dirCount = 1000
+	baseModTimeNs := int64(1730000000) * int64(time.Second)
+
+	raw := make(map[string]LocalEntry, fileCount+dirCount)
+	baseline := make(map[string]BaselineEntry, fileCount+dirCount)
+	existing := make(map[string]LocalEntry, fileCount+dirCount)
+	for d := 0; d < dirCount; d++ {
+		rel := fmt.Sprintf("dir_%04d", d)
+		raw[rel] = LocalEntry{RelPath: rel, EntryType: EntryDir}
+		baseline[rel] = BaselineEntry{RelPath: rel, EntryType: EntryDir}
+		existing[rel] = LocalEntry{RelPath: rel, EntryType: EntryDir}
+	}
+	for i := 0; i < fileCount; i++ {
+		rel := fmt.Sprintf("dir_%04d/file_%06d.dat", i%dirCount, i)
+		size := int64(4096 + i%1024)
+		modTime := baseModTimeNs + int64(i)*int64(time.Millisecond)
+		ino := uint64(i + 1)
+		hash := fmt.Sprintf("%040x", i+1)
+		raw[rel] = LocalEntry{
+			RelPath: rel, EntryType: EntryFile, Size: size, ModTimeNs: modTime, Dev: 1, Ino: ino,
+		}
+		baseline[rel] = BaselineEntry{
+			RelPath: rel, EntryType: EntryFile, Size: size,
+			LocalModTimeNs: modTime, LocalDev: 1, LocalIno: ino,
+			LocalHashAlgo: string(provider.HashMD5), LocalHash: hash,
+		}
+		existing[rel] = LocalEntry{
+			RelPath: rel, EntryType: EntryFile, Size: size, ModTimeNs: modTime, Dev: 1, Ino: ino,
+			HashAlgo: string(provider.HashMD5), Hash: hash,
+		}
+	}
+
+	cache := newLocalSnapshotCache()
+	key := localSnapshotKey{
+		scannerVersion: localSnapshotScannerVersion,
+		canonicalRoot:  "/perf/local",
+		rootDev:        1,
+		rootIno:        2,
+	}
+	scanCalls := 0
+	scan := func() (map[string]LocalEntry, LocalScanReport, error) {
+		scanCalls++
+		return raw, LocalScanReport{}, nil
+	}
+	valid := func(uint64) bool { return true }
+
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	t0 := time.Now()
+	first, report, reused, err := cache.acquire(context.Background(), key, 1, valid, scan)
+	if err != nil || reused {
+		t.Fatalf("first acquire reused=%v err=%v", reused, err)
+	}
+	firstView, _, err := materializeLocalSnapshot(
+		context.Background(), nil, first, report, baseline, existing, provider.HashMD5, key.storeKey(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstElapsed := time.Since(t0)
+	var afterFirst runtime.MemStats
+	runtime.ReadMemStats(&afterFirst)
+
+	runtime.GC()
+	var beforeHit runtime.MemStats
+	runtime.ReadMemStats(&beforeHit)
+	t1 := time.Now()
+	second, report, reused, err := cache.acquire(context.Background(), key, 1, valid, scan)
+	if err != nil || !reused {
+		t.Fatalf("second acquire reused=%v err=%v", reused, err)
+	}
+	secondView, _, err := materializeLocalSnapshot(
+		context.Background(), nil, second, report, baseline, existing, provider.HashMD5, key.storeKey(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitElapsed := time.Since(t1)
+	var afterHit runtime.MemStats
+	runtime.ReadMemStats(&afterHit)
+
+	if scanCalls != 1 {
+		t.Fatalf("scan calls = %d, want 1", scanCalls)
+	}
+	if len(firstView) != fileCount+dirCount || len(secondView) != fileCount+dirCount {
+		t.Fatalf("materialized entries: first=%d second=%d, want %d",
+			len(firstView), len(secondView), fileCount+dirCount)
+	}
+	runtime.KeepAlive(firstView)
+	runtime.KeepAlive(secondView)
+	t.Logf("[scale=%d files / %d dirs] shared_scan first=scan+materialize %s (HeapAlloc=%.2f MB, delta TotalAlloc=%.2f MB); second=cache-hit+materialize %s (HeapAlloc=%.2f MB, delta TotalAlloc=%.2f MB)",
+		fileCount, dirCount,
+		firstElapsed.Round(time.Millisecond), engineBytesToMB(afterFirst.HeapAlloc),
+		engineBytesToMB(afterFirst.TotalAlloc-before.TotalAlloc),
+		hitElapsed.Round(time.Millisecond), engineBytesToMB(afterHit.HeapAlloc),
+		engineBytesToMB(afterHit.TotalAlloc-beforeHit.TotalAlloc))
 }

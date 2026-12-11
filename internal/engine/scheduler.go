@@ -3,12 +3,10 @@ package engine
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +16,7 @@ import (
 	"github.com/oklog/ulid/v2"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
@@ -46,6 +45,7 @@ type schedulerOptions struct {
 	validateLocalPath  func(string) (string, error)
 	uploadResumeDir    string
 	versionManager     VersionManager
+	maxConcurrentRuns  int
 }
 
 // WithFullRescanInterval overrides the periodic full local+remote reconciliation
@@ -99,6 +99,13 @@ func WithVersionManager(manager VersionManager) SchedulerOption {
 	return func(o *schedulerOptions) { o.versionManager = manager }
 }
 
+// WithMaxConcurrentRuns overrides the process-wide limit on simultaneous sync
+// runs. A negative value disables the limit; zero keeps the memory-derived
+// default.
+func WithMaxConcurrentRuns(limit int) SchedulerOption {
+	return func(o *schedulerOptions) { o.maxConcurrentRuns = limit }
+}
+
 type taskRuntime struct {
 	// Serialize task status writes and their events, including pause and finalization.
 	statusMu            sync.Mutex
@@ -130,6 +137,7 @@ type taskRuntime struct {
 	retryAfter          time.Time
 	partialRetryPending bool
 	resumePending       bool
+	verificationPending bool
 	supportsDelta       bool
 	watchedRoot         string
 	auditRunning        bool
@@ -234,8 +242,9 @@ type Scheduler struct {
 	executor          *Executor
 	// hashCache shares local content hashes between tasks backing up the same
 	// local tree to different remotes.
-	hashCache         *LocalHashCache
-	initialLocalScans map[initialLocalScanKey]*initialLocalScan
+	hashCache      *LocalHashCache
+	localSnapshots *localSnapshotCache
+	globalRunSem   chan struct{}
 
 	reloadMu             sync.Mutex
 	mu                   sync.Mutex
@@ -284,14 +293,48 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 		remoteRuns:           make(map[string]*remoteRunQueue),
 		syncFoldersPerRemote: limit,
 		hashCache:            NewLocalHashCache(0),
+		localSnapshots:       newLocalSnapshotCache(),
 		ctx:                  ctx,
 		cancel:               cancel,
+	}
+	if snapshots, ok := store.(LocalSnapshotStore); ok {
+		s.localSnapshots.persist = snapshots
+	}
+	runLimit := defaultGlobalRunConcurrency()
+	if cfg.maxConcurrentRuns != 0 {
+		runLimit = cfg.maxConcurrentRuns
+	}
+	if runLimit > 0 {
+		s.globalRunSem = make(chan struct{}, runLimit)
 	}
 	s.executor = NewExecutor(store, events, nil, progress, gUp, gDown, ExecutorConfig{
 		UploadResumeDir: cfg.uploadResumeDir,
 		VersionManager:  cfg.versionManager,
 	})
 	return s
+}
+
+// defaultGlobalRunConcurrency bounds simultaneous sync runs on memory-constrained
+// devices. Each 100K-file run can hold roughly 200 MB of tree/diff state, so
+// allowing every remote to run independently can exceed the process memory
+// budget. Larger hosts keep the previous unlimited behavior.
+func defaultGlobalRunConcurrency() int {
+	return globalRunConcurrencyForMemory(membudget.SystemMemoryBytes())
+}
+
+func globalRunConcurrencyForMemory(total int64) int {
+	switch {
+	case total <= 0:
+		return 2
+	case total <= 2<<30:
+		return 1
+	case total <= 4<<30:
+		return 2
+	case total <= 8<<30:
+		return 3
+	default:
+		return 0
+	}
 }
 
 // Start initializes the LocalWatcher, loads enabled tasks, and starts the periodic
@@ -443,6 +486,9 @@ func (s *Scheduler) Stop() {
 		_ = watcher.Close()
 	}
 	s.wg.Wait()
+	if s.localSnapshots != nil {
+		s.localSnapshots.Close()
+	}
 	s.progress.Close()
 }
 
@@ -581,59 +627,6 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-type initialLocalScanKey struct {
-	rootPath, rules string
-	dev, ino        uint64
-	sizeFilter      FileSizeFilter
-	normalizeNFC    bool
-}
-
-type initialLocalScan struct {
-	done    chan struct{}
-	shared  bool
-	entries map[string]LocalEntry
-	report  LocalScanReport
-	err     error
-}
-
-// scanInitialLocalTree shares a walk only while it is in progress. With empty
-// baselines, sibling upload tasks have the same scan inputs and can each take
-// ownership of a copy before diffing, prechecks and execution mutate it.
-func (s *Scheduler) scanInitialLocalTree(ctx context.Context, key initialLocalScanKey, canReuse func() bool, scan func() (map[string]LocalEntry, LocalScanReport, error)) (map[string]LocalEntry, LocalScanReport, error) {
-	s.mu.Lock()
-	if pending := s.initialLocalScans[key]; pending != nil {
-		pending.shared = true
-		s.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, LocalScanReport{}, ctx.Err()
-		case <-pending.done:
-		}
-		if pending.err == nil && pending.report.PermissionDeniedCount == 0 && canReuse() {
-			return maps.Clone(pending.entries), LocalScanReport{}, nil
-		}
-		return scan()
-	}
-	pending := &initialLocalScan{done: make(chan struct{})}
-	if s.initialLocalScans == nil {
-		s.initialLocalScans = make(map[initialLocalScanKey]*initialLocalScan)
-	}
-	s.initialLocalScans[key] = pending
-	s.mu.Unlock()
-
-	pending.entries, pending.report, pending.err = scan()
-	s.mu.Lock()
-	shared := pending.shared
-	delete(s.initialLocalScans, key)
-	close(pending.done)
-	s.mu.Unlock()
-	entries := pending.entries
-	if shared {
-		entries = maps.Clone(entries)
-	}
-	return entries, pending.report, pending.err
 }
 
 // LocalHashPasses reports how many times local file content was read for hashing
@@ -1036,6 +1029,8 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			fullScanReason = "从配置备份导入后首次全量核对"
 		case tr.resumePending:
 			// Reconcile checkpoints with the existing cursor before periodic verification.
+		case tr.verificationPending:
+			fullScanReason = persistedLocalSnapshotCheckReason
 		case tr.fullScanDue(now, fullInterval):
 			fullScanReason = "已到目录树全量重扫周期"
 		case forceFull:
@@ -1050,6 +1045,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		tr.partialRetryPending = false
 		tr.conflictScanPending = false
 		tr.resumePending = false
+		tr.verificationPending = false
 		s.mu.Unlock()
 
 		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, fullScanReason, fullInterval, executor)
@@ -1583,6 +1579,10 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: false})
 			continue
 		}
+		if tr.verificationPending {
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: true})
+			continue
+		}
 		if tr.conflictScanPending || tr.fullScanDue(now, tr.effectiveFullScanInterval(fullInterval)) {
 			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: true})
 			continue
@@ -1718,6 +1718,12 @@ func (s *Scheduler) executeTaskRun(
 	fullInterval time.Duration,
 	executor *Executor,
 ) {
+	releaseSlot, err := s.acquireGlobalRunSlot(runCtx)
+	if err != nil {
+		return
+	}
+	defer releaseSlot()
+
 	forceFullScan := fullScanReason != ""
 	now := time.Now()
 	run := RunRecord{
@@ -2112,8 +2118,18 @@ func (s *Scheduler) executeTaskRun(
 		remoteFull   bool
 		remoteIssues []PathIssue
 		scanWG       sync.WaitGroup
+
+		committedSnapshotKey   localSnapshotKey
+		committedSnapshotSeq   uint64
+		committedSnapshotValid func(uint64) bool
+		committedFromPersisted bool
 	)
 	runLocalScan := func() {
+		if fullScanReason == persistedLocalSnapshotCheckReason && s.localSnapshots != nil {
+			// Do not leave a snapshot that still needs verification in memory
+			// if this run fails before reaching the successful-verification path.
+			s.localSnapshots.removeKey(localSnapshotKeyForTask(spec, localRoot.Name(), rootDev, rootIno, sizeFilter))
+		}
 		if localFullReason == "" {
 			var (
 				partialSnap   map[string]LocalEntry
@@ -2134,7 +2150,7 @@ func (s *Scheduler) executeTaskRun(
 				run.LocalScanType = LocalScanIncremental
 				run.LocalScanReason = fmt.Sprintf("实时监听记录 %d 个变更路径，逐个刷新", len(dirtyPaths))
 			default:
-				localSnap = applyLocalSizeLimit(existingLocal, sizeFilter)
+				localSnap = filterLocalIgnored(applyLocalSizeLimit(existingLocal, sizeFilter), ignore)
 				localFull = false
 				run.LocalScanType, run.LocalScanReason = LocalScanIncremental, "本地无变更，复用目录树缓存"
 				return
@@ -2157,14 +2173,59 @@ func (s *Scheduler) executeTaskRun(
 		scan := func() (map[string]LocalEntry, LocalScanReport, error) {
 			return scanLocalRootWithNFC(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
 		}
-		if spec.Mode == ModeUploadOnly && !hasCompletedFull && len(baseline) == 0 && len(existingLocal) == 0 &&
-			!forceFullScan && triggerType != TriggerWatch && rootIno != 0 && watchComplete && !w.HasDirty(spec.ID) {
-			rules, _ := json.Marshal(spec.IgnoreRules)
-			key := initialLocalScanKey{rootPath: localRoot.Name(), rules: string(rules), dev: rootDev, ino: rootIno, sizeFilter: sizeFilter, normalizeNFC: spec.NormalizeNFC}
-			localSnap, localReport, localErr = s.scanInitialLocalTree(scanCtx, key, func() bool {
-				complete, epoch := w.TaskWatchState(spec.ID)
-				return complete && epoch == watchEpoch && !w.HasDirty(spec.ID) && verifyOpenedLocalRoot(localRoot) == nil
-			}, scan)
+		rawScan := func() (map[string]LocalEntry, LocalScanReport, error) {
+			return scanLocalRootWithNFC(scanCtx, localRoot, ignore, nil, provider.HashNone, sizeFilter, spec.NormalizeNFC)
+		}
+		if !forceFullScan && triggerType != TriggerWatch &&
+			!resumeLocalMutated && rootIno != 0 && watchComplete && !w.HasDirty(spec.ID) {
+			rootSeq, rootWatched := w.RootSequence(localRoot.Name())
+			if rootWatched && s.localSnapshots != nil {
+				key := localSnapshotKeyForTask(spec, localRoot.Name(), rootDev, rootIno, sizeFilter)
+				valid := func(seq uint64) bool {
+					current, ok := w.RootSequence(localRoot.Name())
+					if !ok || current != seq {
+						return false
+					}
+					complete, epoch := w.TaskWatchState(spec.ID)
+					return complete && epoch == watchEpoch && !w.HasDirty(spec.ID) && verifyOpenedLocalRoot(localRoot) == nil
+				}
+				committedSnapshotKey = key
+				committedSnapshotSeq = rootSeq
+				committedSnapshotValid = valid
+				usedPersisted := false
+				if spec.Mode == ModeUploadOnly && !s.localSnapshots.has(key) && w.RootQuietSinceWatch(localRoot.Name()) {
+					persisted, ok, loadErr := s.localSnapshots.loadPersisted(scanCtx, key)
+					if loadErr != nil {
+						slog.Warn("could not load persisted local snapshot", "task_id", spec.ID, "error", loadErr)
+					} else if ok && persistedLocalSnapshotUsable(persisted, baseline, ignore, time.Now(), spec.LastSyncAt) {
+						usedPersisted = s.localSnapshots.seed(key, persisted, rootSeq)
+					}
+				}
+				var reused bool
+				var rawSnap map[string]LocalEntry
+				var rawReport LocalScanReport
+				rawSnap, rawReport, reused, localErr = s.localSnapshots.acquireWithPolicy(
+					scanCtx, key, rootSeq, valid, spec.Mode == ModeUploadOnly, rawScan,
+				)
+				if localErr == nil {
+					localSnap, localReport, localErr = materializeLocalSnapshot(
+						scanCtx, localRoot, rawSnap, rawReport, baseline, existingLocal, caps.PreferredHash, key.storeKey(),
+					)
+				}
+				if reused {
+					reason := localSnapshotReuseReason
+					if usedPersisted || s.localSnapshots.needsVerification(key) {
+						committedFromPersisted = true
+						reason = persistedLocalSnapshotReuseReason
+						s.mu.Lock()
+						tr.verificationPending = true
+						s.mu.Unlock()
+					}
+					run.LocalScanType, run.LocalScanReason = LocalScanFull, reason
+				}
+			} else {
+				localSnap, localReport, localErr = scan()
+			}
 		} else {
 			localSnap, localReport, localErr = scan()
 		}
@@ -2180,7 +2241,7 @@ func (s *Scheduler) executeTaskRun(
 			changedDirs := diffLocalChangedParentDirs(existingLocal, localSnap, baseline)
 			switch {
 			case len(changedDirs) == 0:
-				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
+				remoteSnap = filterRemoteIgnored(applyRemoteSizeLimit(existingRemote, sizeFilter), ignore)
 				remoteFull = false
 			case len(changedDirs) <= maxPartialWatchDirs:
 				var partialIssues []PathIssue
@@ -2188,7 +2249,7 @@ func (s *Scheduler) executeTaskRun(
 				remoteIssues = append(remoteIssues, partialIssues...)
 				remoteFull = false
 			case spec.ConflictPolicy == ConflictLocalWins:
-				remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
+				remoteSnap = filterRemoteIgnored(applyRemoteSizeLimit(existingRemote, sizeFilter), ignore)
 				remoteFull = false
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && spec.Mode != ModeDownloadOnly
@@ -2222,7 +2283,7 @@ func (s *Scheduler) executeTaskRun(
 					return
 				}
 				if spec.Mode == ModeUploadOnly && spec.ConflictPolicy == ConflictLocalWins {
-					remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
+					remoteSnap = filterRemoteIgnored(applyRemoteSizeLimit(existingRemote, sizeFilter), ignore)
 					remoteFull = false
 					return
 				}
@@ -2306,12 +2367,19 @@ func (s *Scheduler) executeTaskRun(
 
 	diffOpts := DiffOptions{
 		Mode: spec.Mode, ConflictPolicy: spec.ConflictPolicy, DeletePolicy: spec.DeletePolicy,
-		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: spec.MassDeleteMinCount,
+		Caps: diffCaps, MassDeleteMinCount: spec.MassDeleteMinCount,
 		DirDeleteMinCount:      spec.DirDeleteMinCount,
 		StrictHashVerification: spec.StrictHashVerification,
 		MassDeleteThreshold:    spec.MassDeleteThreshold, Now: time.Now().UTC(),
-		Quarantine: quarantineRoots(remoteIssues),
+		Quarantine:           quarantineRoots(remoteIssues),
+		SnapshotsPreFiltered: true,
 	}
+	// Cached remote subtrees and partial scans can reintroduce paths that the
+	// current rules ignore. Filter the final snapshots unconditionally before
+	// asking ComputeDiff to reuse them without its own filtering copies.
+	localSnap = filterLocalIgnored(localSnap, ignore)
+	remoteSnap = filterRemoteIgnored(remoteSnap, ignore)
+	filterBaselineIgnored(baseline, ignore)
 	diffRes := ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	if diffRes.CircuitOpen && (!remoteFull || !localFull) {
 		if !localFull {
@@ -2375,6 +2443,11 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist remote tree: %v", err))
 		return
 	}
+	// The previous snapshots are no longer needed once the new trees are
+	// persisted. Release them before the executor starts so their maps can be
+	// collected while transfers run.
+	existingLocal = nil
+	existingRemote = nil
 	if localFull {
 		stillComplete, epochNow := false, uint64(0)
 		if watchComplete && w != nil {
@@ -2503,6 +2576,10 @@ func (s *Scheduler) executeTaskRun(
 		}
 		cancelPersist()
 	}
+	baseline = nil
+	localSnap = nil
+	remoteSnap = nil
+	diffRes = DiffResult{}
 	if execRes.authExpired {
 		s.mu.Lock()
 		tr.authExpired = true
@@ -2589,7 +2666,35 @@ func (s *Scheduler) executeTaskRun(
 			}
 		}
 	}
+	snapshotReady := committedSnapshotValid != nil && !committedFromPersisted &&
+		committedSnapshotValid(committedSnapshotSeq)
 	finishRun(RunStatusSuccess, StatusIdle, "")
+	if snapshotReady && s.localSnapshots != nil {
+		rootPath := localRoot.Name()
+		validRootSequence := func(seq uint64) bool {
+			current, ok := w.RootSequence(rootPath)
+			return ok && current == seq
+		}
+		s.localSnapshots.persistSnapshotByKey(runCtx, committedSnapshotKey, time.Now(), validRootSequence)
+	}
+}
+
+// acquireGlobalRunSlot waits for one of the process-wide sync run slots. The
+// slot is held for the whole run because the executor still references the
+// local/remote/baseline trees while applying actions.
+func (s *Scheduler) acquireGlobalRunSlot(ctx context.Context) (func(), error) {
+	if s.globalRunSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.globalRunSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-s.globalRunSem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func joinSummaries(parts ...string) string {
@@ -2776,6 +2881,47 @@ func buildTaskIgnoreMatcher(userRules []string) *IgnoreMatcher {
 	return NewIgnoreMatcher(combined)
 }
 
+// filterLocalIgnored removes paths that are no longer covered by the task's
+// current ignore rules. It mutates and returns the map, which is always a
+// private clone produced by applyLocalSizeLimit.
+func filterLocalIgnored(entries map[string]LocalEntry, ignore *IgnoreMatcher) map[string]LocalEntry {
+	if ignore.Empty() {
+		return entries
+	}
+	for p, e := range entries {
+		if ignore.Match(p, e.EntryType == EntryDir) {
+			delete(entries, p)
+		}
+	}
+	return entries
+}
+
+// filterRemoteIgnored is the remote-side counterpart of filterLocalIgnored.
+func filterRemoteIgnored(entries map[string]RemoteEntry, ignore *IgnoreMatcher) map[string]RemoteEntry {
+	if ignore.Empty() {
+		return entries
+	}
+	for p, e := range entries {
+		if ignore.Match(p, e.EntryType == EntryDir) {
+			delete(entries, p)
+		}
+	}
+	return entries
+}
+
+// filterBaselineIgnored removes entries that the current task rules ignore.
+// The baseline map is loaded per run and is not shared with other tasks.
+func filterBaselineIgnored(entries map[string]BaselineEntry, ignore *IgnoreMatcher) {
+	if ignore.Empty() {
+		return
+	}
+	for p, e := range entries {
+		if ignore.Match(p, e.EntryType == EntryDir) {
+			delete(entries, p)
+		}
+	}
+}
+
 // collectDirtyRemoteDirs lists the remote directories whose direct children may
 // differ after the given local changes: parents of changed paths, merged dirty
 // dirs, and the parents of recursively changed dirs.
@@ -2826,7 +2972,8 @@ func localPersistedEqual(a, b LocalEntry) bool {
 		a.Dev == b.Dev &&
 		a.Ino == b.Ino &&
 		a.HashAlgo == b.HashAlgo &&
-		a.Hash == b.Hash
+		a.Hash == b.Hash &&
+		a.SnapshotID == b.SnapshotID
 }
 
 func remotePersistedEqual(a, b RemoteEntry) bool {

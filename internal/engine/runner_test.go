@@ -118,6 +118,9 @@ func (s *mockStateStore) GetTaskSpec(_ context.Context, taskID string) (TaskSpec
 	if !ok {
 		return TaskSpec{}, fmt.Errorf("task %q not found", taskID)
 	}
+	if lastSync, ok := s.taskLastSync[taskID]; ok {
+		t.LastSyncAt = lastSync
+	}
 	return t, nil
 }
 

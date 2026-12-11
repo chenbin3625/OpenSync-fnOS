@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -23,7 +25,9 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
-	writeDSN := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)", dbPath)
+	writeCacheKiB, readCacheKiB, readConns, tempStore := sqliteMemoryProfile()
+	writeDSN := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(%d)&_pragma=temp_store(%s)",
+		dbPath, writeCacheKiB, tempStore)
 	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open write db: %w", err)
@@ -35,14 +39,15 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping write db: %w", err)
 	}
 
-	readDSN := fmt.Sprintf("file:%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)", dbPath)
+	readDSN := fmt.Sprintf("file:%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(%d)&_pragma=temp_store(%s)",
+		dbPath, readCacheKiB, tempStore)
 	readDB, err := sql.Open("sqlite", readDSN)
 	if err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("open read db: %w", err)
 	}
-	readDB.SetMaxOpenConns(4)
-	readDB.SetMaxIdleConns(4)
+	readDB.SetMaxOpenConns(readConns)
+	readDB.SetMaxIdleConns(readConns)
 	if err := readDB.PingContext(ctx); err != nil {
 		_ = writeDB.Close()
 		_ = readDB.Close()
@@ -59,6 +64,24 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate db: %w", err)
 	}
 	return s, nil
+}
+
+// sqliteMemoryProfile keeps SQLite page caches proportional to the device
+// memory. The previous 16 MiB write + 4x8 MiB read configuration could pin
+// roughly 48 MiB before any tree/diff allocations.
+func sqliteMemoryProfile() (writeCacheKiB, readCacheKiB, readConns int, tempStore string) {
+	return sqliteMemoryProfileFor(membudget.SystemMemoryBytes())
+}
+
+func sqliteMemoryProfileFor(total int64) (writeCacheKiB, readCacheKiB, readConns int, tempStore string) {
+	switch {
+	case total > 0 && total <= 2<<30:
+		return -4000, -2000, 2, "FILE"
+	case total > 0 && total <= 4<<30:
+		return -8000, -4000, 4, "MEMORY"
+	default:
+		return -16000, -8000, 4, "MEMORY"
+	}
 }
 
 // Close closes both read and write SQLite pools.

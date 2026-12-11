@@ -28,14 +28,27 @@ const (
 	trimACLRemediationHint     = "可能是 fnOS TrimACL 存在 <exclude inheritance permissions> 导致继承权限被截断，可在 SSH 执行 sudo /usr/trim/bin/trimacl -b <目标路径> 或在飞牛「文件管理」重新应用父目录权限"
 )
 
+type permissionDeniedPath struct {
+	RawRelPath string `json:"raw_rel_path"`
+	RelPath    string `json:"rel_path"`
+	IsDir      bool   `json:"is_dir"`
+}
+
+type unsupportedPath struct {
+	RawRelPath string `json:"raw_rel_path"`
+	RelPath    string `json:"rel_path"`
+}
+
 // LocalScanReport summarizes non-fatal issues encountered during a local scan.
 type LocalScanReport struct {
 	PermissionDeniedCount int      `json:"permission_denied_count,omitempty"`
 	PermissionDeniedPaths []string `json:"permission_denied_paths,omitempty"`
 	seenDenied            map[string]struct{}
+	denied                []permissionDeniedPath
+	unsupported           []unsupportedPath
 }
 
-func (r *LocalScanReport) recordPermissionDenied(relPath string) {
+func (r *LocalScanReport) recordPermissionDenied(rawRelPath, relPath string, isDir bool) {
 	if r == nil {
 		return
 	}
@@ -46,10 +59,35 @@ func (r *LocalScanReport) recordPermissionDenied(relPath string) {
 		return
 	}
 	r.seenDenied[relPath] = struct{}{}
+	r.denied = append(r.denied, permissionDeniedPath{RawRelPath: rawRelPath, RelPath: relPath, IsDir: isDir})
 	r.PermissionDeniedCount++
 	if len(r.PermissionDeniedPaths) < maxPermissionDeniedSamples {
 		r.PermissionDeniedPaths = append(r.PermissionDeniedPaths, relPath)
 	}
+}
+
+func (r *LocalScanReport) recordUnsupported(rawRelPath, relPath string) {
+	if r == nil {
+		return
+	}
+	r.unsupported = append(r.unsupported, unsupportedPath{RawRelPath: rawRelPath, RelPath: relPath})
+}
+
+func (r LocalScanReport) clone() LocalScanReport {
+	out := r
+	if len(r.PermissionDeniedPaths) > 0 {
+		out.PermissionDeniedPaths = append([]string(nil), r.PermissionDeniedPaths...)
+	}
+	if len(r.denied) > 0 {
+		out.denied = append([]permissionDeniedPath(nil), r.denied...)
+	}
+	if len(r.unsupported) > 0 {
+		out.unsupported = append([]unsupportedPath(nil), r.unsupported...)
+	}
+	if r.seenDenied != nil {
+		out.seenDenied = maps.Clone(r.seenDenied)
+	}
+	return out
 }
 
 func isPermissionError(err error) bool {
@@ -258,7 +296,7 @@ func walkLocalSubtree(
 					}
 					return nil
 				}
-				report.recordPermissionDenied(relPath)
+				report.recordPermissionDenied(rawRelPath, relPath, isDir)
 				preserveSkippedBaselineEntries(entries, baseline, relPath, isDir)
 				if entry, ok := entries[relPath]; ok && rawRelPath != relPath {
 					entry.RawRelPath = rawRelPath
@@ -291,6 +329,7 @@ func walkLocalSubtree(
 		// Skip symlinks, sockets, pipes, and device nodes to prevent escaping authorized roots.
 		modeType := d.Type()
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
+			report.recordUnsupported(rawRelPath, relPath)
 			if baseEntry, ok := baseline[relPath]; ok {
 				entries[relPath] = LocalEntry{
 					RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath),
@@ -324,7 +363,7 @@ func walkLocalSubtree(
 				return nil
 			}
 			if isPermissionError(err) {
-				report.recordPermissionDenied(relPath)
+				report.recordPermissionDenied(rawRelPath, relPath, isDir)
 				preserveSkippedBaselineEntries(entries, baseline, relPath, isDir)
 				if entry, ok := entries[relPath]; ok && rawRelPath != relPath {
 					entry.RawRelPath = rawRelPath
@@ -409,7 +448,7 @@ func buildLocalEntryFromInfo(
 							return LocalEntry{}, true, nil
 						}
 						if isPermissionError(hashErr) {
-							report.recordPermissionDenied(relPath)
+							report.recordPermissionDenied(rawRelPath, relPath, false)
 							preserveSkippedBaselineEntries(map[string]LocalEntry{}, baseline, relPath, false)
 							if base, hasBase := baseline[relPath]; hasBase {
 								return LocalEntry{
@@ -438,6 +477,150 @@ func buildLocalEntryFromInfo(
 		}
 	}
 	return entry, false, nil
+}
+
+// materializeLocalSnapshot expands a shared raw scan into one task's local
+// view. entries must be a private map returned by the snapshot cache; this
+// function mutates it. Permission placeholders, cached hashes, and
+// baseline-dependent lazy hashes are applied here, never to the shared snapshot.
+func materializeLocalSnapshot(
+	ctx context.Context,
+	root *os.Root,
+	entries map[string]LocalEntry,
+	rawReport LocalScanReport,
+	baseline map[string]BaselineEntry,
+	existing map[string]LocalEntry,
+	preferredHash provider.HashAlgo,
+	snapshotID string,
+) (map[string]LocalEntry, LocalScanReport, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, LocalScanReport{}, err
+	}
+	if entries == nil {
+		entries = make(map[string]LocalEntry)
+	}
+	report := rawReport.clone()
+
+	for _, denied := range rawReport.denied {
+		preserveSkippedBaselineEntries(entries, baseline, denied.RelPath, denied.IsDir)
+		if entry, ok := entries[denied.RelPath]; ok {
+			if raw := rawPathIfDiff(denied.RawRelPath, denied.RelPath); raw != "" {
+				entry.RawRelPath = raw
+			}
+			entries[denied.RelPath] = entry
+		}
+	}
+	for _, unsupported := range rawReport.unsupported {
+		baseEntry, ok := baseline[unsupported.RelPath]
+		if !ok {
+			continue
+		}
+		entries[unsupported.RelPath] = LocalEntry{
+			RelPath:    unsupported.RelPath,
+			RawRelPath: rawPathIfDiff(unsupported.RawRelPath, unsupported.RelPath),
+			EntryType:  baseEntry.EntryType,
+			Size:       baseEntry.Size,
+			ModTimeNs:  baseEntry.LocalModTimeNs,
+			Dev:        baseEntry.LocalDev,
+			Ino:        baseEntry.LocalIno,
+			HashAlgo:   baseEntry.LocalHashAlgo,
+			Hash:       baseEntry.LocalHash,
+			Skipped:    true,
+		}
+	}
+
+	// Reuse hashes persisted by this task when the file identity and metadata
+	// are unchanged. The shared raw snapshot deliberately carries no hashes.
+	for rel, entry := range entries {
+		if entry.EntryType != EntryFile || entry.Skipped {
+			continue
+		}
+		prev, ok := existing[rel]
+		if !ok || prev.EntryType != EntryFile || prev.Size != entry.Size ||
+			prev.ModTimeNs != entry.ModTimeNs || prev.Dev != entry.Dev ||
+			prev.Ino != entry.Ino || prev.Hash == "" {
+			continue
+		}
+		entry.HashAlgo = prev.HashAlgo
+		entry.Hash = prev.Hash
+		entries[rel] = entry
+	}
+
+	candidates := make([]string, 0)
+	for rel, entry := range entries {
+		if entry.Skipped || entry.EntryType != EntryFile {
+			continue
+		}
+		base, ok := baseline[rel]
+		if !ok || base.EntryType != EntryFile || base.Size != entry.Size {
+			continue
+		}
+		inodeChanged := base.LocalIno != 0 && entry.Ino != 0 &&
+			(entry.Dev != base.LocalDev || entry.Ino != base.LocalIno)
+		if entry.ModTimeNs == base.LocalModTimeNs && !inodeChanged {
+			continue
+		}
+		algo := selectLocalHashAlgo(preferredHash, base.LocalHashAlgo)
+		if algo == provider.HashNone || (entry.Hash != "" && strings.EqualFold(entry.HashAlgo, string(algo))) {
+			continue
+		}
+		candidates = append(candidates, rel)
+	}
+	sort.Strings(candidates)
+
+	for _, rel := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, report, err
+		}
+		entry, ok := entries[rel]
+		if !ok {
+			continue
+		}
+		base := baseline[rel]
+		algo := selectLocalHashAlgo(preferredHash, base.LocalHashAlgo)
+		if algo == provider.HashNone {
+			continue
+		}
+		sum, matches, err := computeVerifiedFileHash(
+			ctx, root, filepath.FromSlash(entry.ActualPath()), algo, entry.Size, entry.ModTimeNs,
+		)
+		if err != nil {
+			if os.IsNotExist(err) {
+				delete(entries, rel)
+				continue
+			}
+			if isPermissionError(err) {
+				report.recordPermissionDenied(entry.ActualPath(), rel, false)
+				preserveSkippedBaselineEntries(entries, baseline, rel, false)
+				if current, ok := entries[rel]; ok {
+					if raw := rawPathIfDiff(entry.ActualPath(), rel); raw != "" {
+						current.RawRelPath = raw
+					}
+					entries[rel] = current
+				}
+				continue
+			}
+			return nil, report, err
+		}
+		if !matches {
+			continue
+		}
+		entry.HashAlgo = string(algo)
+		entry.Hash = sum
+		entries[rel] = entry
+	}
+	if snapshotID != "" {
+		for rel, entry := range entries {
+			entry.SnapshotID = snapshotID
+			entries[rel] = entry
+		}
+	}
+	if root != nil {
+		if err := verifyOpenedLocalRoot(root); err != nil {
+			return nil, report, err
+		}
+	}
+	return entries, report, nil
 }
 
 // applyLocalSizeLimit normalizes Skipped flags on cached LocalEntry maps loaded
@@ -581,7 +764,7 @@ func scanLocalPartialPathsWithNFC(
 					pruneLocalEntrySubtree(out, relPath)
 					continue
 				}
-				report.recordPermissionDenied(relPath)
+				report.recordPermissionDenied(rawRelPath, relPath, isDir)
 				preserveSkippedBaselineEntries(out, baseline, relPath, isDir)
 				if entry, ok := out[relPath]; ok && rawRelPath != relPath {
 					entry.RawRelPath = rawRelPath
@@ -933,7 +1116,7 @@ func populateCrossSideLocalHashes(
 				continue
 			}
 			if isPermissionError(err) {
-				report.recordPermissionDenied(p)
+				report.recordPermissionDenied(loc.ActualPath(), p, false)
 				preserveSkippedBaselineEntries(localSnap, baseline, p, false)
 				continue
 			}

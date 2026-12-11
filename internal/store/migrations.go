@@ -461,6 +461,40 @@ ALTER TABLE sync_tasks ADD COLUMN restore_pending INTEGER NOT NULL DEFAULT 0;
 		name:    "task_sort_order",
 		sql:     `ALTER TABLE sync_tasks ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0);`,
 	},
+	{
+		version: 25,
+		name:    "local_snapshot_cache",
+		sql: `
+CREATE TABLE IF NOT EXISTS local_snapshots (
+    key          TEXT PRIMARY KEY,
+    created_at   INTEGER NOT NULL,
+    entry_count  INTEGER NOT NULL DEFAULT 0,
+    report_json  TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_local_snapshots_created ON local_snapshots(created_at);
+
+CREATE TABLE IF NOT EXISTS local_snapshot_entries (
+    snapshot_key TEXT NOT NULL REFERENCES local_snapshots(key) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    raw_rel_path TEXT NOT NULL DEFAULT '',
+    entry_type   TEXT NOT NULL,
+    size         INTEGER NOT NULL DEFAULT 0,
+    mod_time_ns  INTEGER NOT NULL DEFAULT 0,
+    dev          INTEGER NOT NULL DEFAULT 0,
+    ino          INTEGER NOT NULL DEFAULT 0,
+    skipped      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (snapshot_key, rel_path)
+);
+`,
+	},
+	{
+		version: 26,
+		name:    "tree_local_snapshot_id",
+		sql: `
+ALTER TABLE tree_local ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_local_snapshot ON tree_local(task_id, snapshot_id) WHERE snapshot_id != '';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

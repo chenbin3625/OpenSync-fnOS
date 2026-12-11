@@ -307,6 +307,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		PreferredHash:          preferredHash,
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,
+		LastSyncAt:             t.LastSyncAt,
 		StrictHashVerification: strictHashVerification,
 	}, nil
 }
@@ -450,9 +451,62 @@ func (a *StoreEngineAdapter) LoadLocalTree(ctx context.Context, taskID string) (
 			Ino:        r.Ino,
 			HashAlgo:   r.HashAlgo,
 			Hash:       r.Hash,
+			SnapshotID: r.SnapshotID,
 		}
 	}
 	return out, nil
+}
+
+func (a *StoreEngineAdapter) SaveLocalSnapshot(ctx context.Context, record engine.LocalSnapshotRecord) error {
+	rows := make([]store.LocalSnapshotEntryRow, 0, len(record.Entries))
+	for _, entry := range record.Entries {
+		rows = append(rows, store.LocalSnapshotEntryRow{
+			RelPath:    entry.RelPath,
+			RawRelPath: entry.RawRelPath,
+			EntryType:  string(entry.EntryType),
+			Size:       entry.Size,
+			ModTimeNs:  entry.ModTimeNs,
+			Dev:        entry.Dev,
+			Ino:        entry.Ino,
+			Skipped:    entry.Skipped,
+		})
+	}
+	return a.store.SaveLocalSnapshot(ctx, store.LocalSnapshotRow{
+		Key:        record.Key,
+		CreatedAt:  record.CreatedAt,
+		EntryCount: len(rows),
+		ReportJSON: string(record.ReportJSON),
+	}, rows)
+}
+
+func (a *StoreEngineAdapter) LoadLocalSnapshot(ctx context.Context, key string) (engine.LocalSnapshotRecord, bool, error) {
+	meta, rows, ok, err := a.store.LoadLocalSnapshot(ctx, key)
+	if err != nil || !ok {
+		return engine.LocalSnapshotRecord{}, ok, err
+	}
+	entries := make([]engine.LocalEntry, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, engine.LocalEntry{
+			RelPath:    row.RelPath,
+			RawRelPath: row.RawRelPath,
+			EntryType:  engine.EntryType(row.EntryType),
+			Size:       row.Size,
+			ModTimeNs:  row.ModTimeNs,
+			Dev:        row.Dev,
+			Ino:        row.Ino,
+			Skipped:    row.Skipped,
+		})
+	}
+	return engine.LocalSnapshotRecord{
+		Key:        meta.Key,
+		CreatedAt:  meta.CreatedAt,
+		Entries:    entries,
+		ReportJSON: []byte(meta.ReportJSON),
+	}, true, nil
+}
+
+func (a *StoreEngineAdapter) PruneLocalSnapshots(ctx context.Context, before int64, maxSnapshots int) error {
+	return a.store.PruneLocalSnapshots(ctx, before, maxSnapshots)
 }
 
 func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string, entries map[string]engine.LocalEntry) error {
@@ -474,6 +528,7 @@ func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string
 			Ino:        e.Ino,
 			HashAlgo:   e.HashAlgo,
 			Hash:       e.Hash,
+			SnapshotID: e.SnapshotID,
 			ScanGen:    gen,
 		})
 	}
@@ -502,6 +557,7 @@ func (a *StoreEngineAdapter) ApplyLocalTreeDelta(ctx context.Context, taskID str
 			Ino:        e.Ino,
 			HashAlgo:   e.HashAlgo,
 			Hash:       e.Hash,
+			SnapshotID: e.SnapshotID,
 			ScanGen:    gen,
 		})
 	}

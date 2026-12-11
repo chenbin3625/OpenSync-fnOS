@@ -444,13 +444,13 @@ func TestThreeTreesReplacePruneAndDelta(t *testing.T) {
 		t.Fatalf("NextLocalScanGen: %v", err)
 	}
 	if err := st.ReplaceLocalTree(ctx, task.ID, gen1, []TreeLocalRow{
-		{RelPath: "a.txt", EntryType: "file", Size: 10, ModTimeNs: 100, Dev: 7, Ino: 101, Dirty: true},
+		{RelPath: "a.txt", EntryType: "file", Size: 10, ModTimeNs: 100, Dev: 7, Ino: 101, SnapshotID: "snap-a", Dirty: true},
 		{RelPath: "stale.txt", EntryType: "file", Size: 20, ModTimeNs: 200, Dev: 7, Ino: 102},
 	}); err != nil {
 		t.Fatalf("ReplaceLocalTree gen1: %v", err)
 	}
 	loc1, err := st.LoadLocalTree(ctx, task.ID)
-	if err != nil || len(loc1) != 2 || !loc1["a.txt"].Dirty || loc1["a.txt"].ScanGen != gen1 {
+	if err != nil || len(loc1) != 2 || !loc1["a.txt"].Dirty || loc1["a.txt"].ScanGen != gen1 || loc1["a.txt"].SnapshotID != "snap-a" {
 		t.Fatalf("unexpected LoadLocalTree gen1: %+v err=%v", loc1, err)
 	}
 
@@ -459,7 +459,7 @@ func TestThreeTreesReplacePruneAndDelta(t *testing.T) {
 		t.Fatalf("NextLocalScanGen gen2: %v", err)
 	}
 	if err := st.ReplaceLocalTree(ctx, task.ID, gen2, []TreeLocalRow{
-		{RelPath: "a.txt", EntryType: "file", Size: 11, ModTimeNs: 101, Dev: 7, Ino: 101, Dirty: false},
+		{RelPath: "a.txt", EntryType: "file", Size: 11, ModTimeNs: 101, Dev: 7, Ino: 101, SnapshotID: "snap-b", Dirty: false},
 		{RelPath: "dir/new.txt", EntryType: "file", Size: 30, ModTimeNs: 300, Dev: 7, Ino: 103},
 	}); err != nil {
 		t.Fatalf("ReplaceLocalTree gen2: %v", err)
@@ -471,7 +471,8 @@ func TestThreeTreesReplacePruneAndDelta(t *testing.T) {
 	if _, exists := loc2["stale.txt"]; exists {
 		t.Fatalf("stale.txt was not pruned by ReplaceLocalTree")
 	}
-	if loc2["a.txt"].Size != 11 || loc2["a.txt"].Dirty || loc2["a.txt"].ScanGen != gen2 || loc2["dir/new.txt"].ParentPath != "dir" {
+	if loc2["a.txt"].Size != 11 || loc2["a.txt"].Dirty || loc2["a.txt"].ScanGen != gen2 ||
+		loc2["a.txt"].SnapshotID != "snap-b" || loc2["dir/new.txt"].ParentPath != "dir" {
 		t.Fatalf("unexpected loc2 rows: %+v", loc2)
 	}
 

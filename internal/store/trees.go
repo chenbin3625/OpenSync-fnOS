@@ -49,6 +49,7 @@ type TreeLocalRow struct {
 	Ino        uint64 `json:"ino"`
 	HashAlgo   string `json:"hash_algo"`
 	Hash       string `json:"hash"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
 	ScanGen    int64  `json:"scan_gen"`
 	Dirty      bool   `json:"dirty"`
 }
@@ -133,7 +134,7 @@ const upsertBaselineSQL = upsertBaselinePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 const upsertLocalTreePrefix = `
 	INSERT INTO tree_local(
 		task_id, rel_path, raw_rel_path, parent_path, entry_type, size, mtime_ns,
-		dev, ino, hash_algo, hash, scan_gen, dirty
+		dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty
 	) VALUES `
 
 const upsertLocalTreeSuffix = `
@@ -147,11 +148,12 @@ const upsertLocalTreeSuffix = `
 		ino          = excluded.ino,
 		hash_algo    = excluded.hash_algo,
 		hash         = excluded.hash,
+		snapshot_id  = excluded.snapshot_id,
 		scan_gen     = excluded.scan_gen,
 		dirty        = excluded.dirty;
 `
 
-const upsertLocalTreeSQL = upsertLocalTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsertLocalTreeSuffix
+const upsertLocalTreeSQL = upsertLocalTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsertLocalTreeSuffix
 
 const upsertRemoteTreePrefix = `
 	INSERT INTO tree_remote(
@@ -178,7 +180,7 @@ const upsertRemoteTreeSQL = upsertRemoteTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?
 
 var (
 	upsertBaselineBatchSQL   = buildMultiRowUpsertSQL(upsertBaselinePrefix, 17, multiRowUpsertBatchSize, upsertBaselineSuffix)
-	upsertLocalTreeBatchSQL  = buildMultiRowUpsertSQL(upsertLocalTreePrefix, 13, multiRowUpsertBatchSize, upsertLocalTreeSuffix)
+	upsertLocalTreeBatchSQL  = buildMultiRowUpsertSQL(upsertLocalTreePrefix, 14, multiRowUpsertBatchSize, upsertLocalTreeSuffix)
 	upsertRemoteTreeBatchSQL = buildMultiRowUpsertSQL(upsertRemoteTreePrefix, 13, multiRowUpsertBatchSize, upsertRemoteTreeSuffix)
 
 	deleteBaselineBatchSQL   = buildBatchDeleteSQL("tree_baseline", batchDeleteChunkSize)
@@ -325,6 +327,7 @@ func appendLocalTreeUpsertArgs(dst []any, taskID string, scanGen int64, row *Tre
 		int64(row.Ino),
 		row.HashAlgo,
 		row.Hash,
+		row.SnapshotID,
 		scanGen,
 		boolToInt(row.Dirty),
 	)
@@ -1158,8 +1161,8 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 	}
 
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT rel_path, raw_rel_path, parent_path, entry_type, size, mtime_ns,
-		       dev, ino, hash_algo, hash, scan_gen, dirty
+			SELECT rel_path, raw_rel_path, parent_path, entry_type, size, mtime_ns,
+			       dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty
 		FROM tree_local WHERE task_id = ?;
 	`, taskID)
 	if err != nil {
@@ -1174,7 +1177,7 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 	var dirtyFlag int
 	dest := []any{
 		&row.RelPath, &row.RawRelPath, &row.ParentPath, &row.EntryType, &row.Size, &row.ModTimeNs,
-		&dev, &ino, &row.HashAlgo, &row.Hash, &row.ScanGen, &dirtyFlag,
+		&dev, &ino, &row.HashAlgo, &row.Hash, &row.SnapshotID, &row.ScanGen, &dirtyFlag,
 	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {

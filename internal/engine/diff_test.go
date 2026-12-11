@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,37 @@ func defaultTestOpts() DiffOptions {
 	}
 }
 
+func TestComputeDiffPreFilteredSnapshotsMatchCopyPath(t *testing.T) {
+	base := map[string]BaselineEntry{
+		"keep.txt":         baseFile("keep.txt", 4, 100, "aaaa", 1, "r1"),
+		"local-change.txt": baseFile("local-change.txt", 4, 100, "bbbb", 2, "r2"),
+		"remote-change.txt": baseFile(
+			"remote-change.txt", 4, 100, "cccc", 3, "r3",
+		),
+		"deleted-local.txt": baseFile("deleted-local.txt", 4, 100, "dddd", 4, "r4"),
+	}
+	local := map[string]LocalEntry{
+		"keep.txt":          locFile("keep.txt", 4, 100, "aaaa", 1),
+		"local-change.txt":  locFile("local-change.txt", 4, 101, "eeee", 2),
+		"remote-change.txt": locFile("remote-change.txt", 4, 100, "cccc", 3),
+	}
+	remote := map[string]RemoteEntry{
+		"keep.txt":          remFile("keep.txt", 4, 100, "aaaa", "r1"),
+		"local-change.txt":  remFile("local-change.txt", 4, 100, "bbbb", "r2"),
+		"remote-change.txt": remFile("remote-change.txt", 4, 101, "ffff", "r3"),
+		"deleted-local.txt": remFile("deleted-local.txt", 4, 100, "dddd", "r4"),
+	}
+
+	opts := defaultTestOpts()
+	opts.Ignore = NewIgnoreMatcher(DefaultIgnoreRules())
+	copied := ComputeDiff(base, local, remote, opts)
+	opts.SnapshotsPreFiltered = true
+	reused := ComputeDiff(base, local, remote, opts)
+	if !reflect.DeepEqual(copied, reused) {
+		t.Fatalf("pre-filtered snapshots produced a different diff:\ncopied=%+v\nreused=%+v", copied, reused)
+	}
+}
+
 func TestIgnoreMatcher(t *testing.T) {
 	m := NewIgnoreMatcher(append(DefaultIgnoreRules(),
 		"# comment line should be ignored",
@@ -131,12 +163,12 @@ func TestIgnoreMatcher(t *testing.T) {
 	res := ComputeDiff(
 		nil,
 		map[string]LocalEntry{
-			".DS_Store":                     locFile(".DS_Store", 10, 100, "h1", 1),
-			"photos/@eaDir/thumb.jpg":       locFile("photos/@eaDir/thumb.jpg", 20, 100, "h2", 2),
+			".DS_Store":                  locFile(".DS_Store", 10, 100, "h1", 1),
+			"photos/@eaDir/thumb.jpg":    locFile("photos/@eaDir/thumb.jpg", 20, 100, "h2", 2),
 			".opensync.tmp.swap.9":       locFile(".opensync.tmp.swap.9", 30, 100, "h3", 3),
 			".opensync_trash/backup.txt": locFile(".opensync_trash/backup.txt", 40, 100, "h4", 4),
-			"#recycle/old.txt":              locFile("#recycle/old.txt", 50, 100, "h5", 5),
-			"keep.txt":                      locFile("keep.txt", 60, 100, "h6", 6),
+			"#recycle/old.txt":           locFile("#recycle/old.txt", 50, 100, "h5", 5),
+			"keep.txt":                   locFile("keep.txt", 60, 100, "h6", 6),
 		},
 		nil,
 		defaultTestOpts(),
