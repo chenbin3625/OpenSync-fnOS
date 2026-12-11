@@ -156,6 +156,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/{id}/pause", s.handlePauseRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/resume", s.handleResumeRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/run", s.handleRunRemote)
+	protected.HandleFunc("PUT /api/v1/remotes/{id}/task-order", s.handleReorderTasks)
 	protected.HandleFunc("GET /api/v1/remotes/{id}/browse", s.handleBrowseRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/crypt-export", s.handleExportRemoteCrypt)
 	protected.HandleFunc("GET /api/v1/remotes/{id}/capabilities", s.handleRemoteCapabilities)
@@ -1125,6 +1126,36 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, response)
 }
 
+func (s *Server) handleReorderTasks(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TaskIDs []string `json:"task_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	remoteID := r.PathValue("id")
+	save := func() error { return s.store.ReorderTasks(r.Context(), remoteID, req.TaskIDs) }
+	var err error
+	if s.scheduler != nil {
+		err = s.scheduler.UpdateTaskOrder(remoteID, req.TaskIDs, save)
+	} else {
+		err = save()
+	}
+	switch {
+	case errors.Is(err, store.ErrInvalidTaskOrder):
+		writeError(w, http.StatusBadRequest, "INVALID_TASK_ORDER", "任务顺序必须包含有效且不重复的任务 ID")
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
+	case errors.Is(err, store.ErrConflict):
+		writeError(w, http.StatusConflict, "TASK_ORDER_CONFLICT", "任务列表已变化，请刷新后重新排序")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "TASK_ORDER_FAILED", err.Error())
+	default:
+		writeData(w, http.StatusOK, req)
+	}
+}
+
 func resolveCanonicalPathForCompare(p string) string {
 	clean := store.NormalizeLocalPath(p)
 	if clean == "" {
@@ -1265,6 +1296,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	req.LocalPath = validLocal
 	req.ID = ulid.Make().String()
 	req.Enabled = true
+	req.SortOrder = 0
 	if err := s.store.CreateTask(r.Context(), req); err != nil {
 		if writeTaskPathConflictError(w, err) {
 			return

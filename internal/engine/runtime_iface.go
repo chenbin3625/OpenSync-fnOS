@@ -64,6 +64,7 @@ type TaskSpec struct {
 	RemotePath          string         `json:"remote_path"`
 	Mode                SyncMode       `json:"mode"`
 	Priority            string         `json:"priority"`
+	SortOrder           int            `json:"sort_order"`
 	ConflictPolicy      ConflictPolicy `json:"conflict_policy"`
 	DeletePolicy        DeletePolicy   `json:"delete_policy"`
 	IgnoreRules         []string       `json:"ignore_rules"`

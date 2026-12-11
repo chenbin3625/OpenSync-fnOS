@@ -768,6 +768,7 @@ export interface SyncTaskItem {
   local_path: string;
   remote_path: string;
   priority?: 'high' | 'medium' | 'low';
+  sort_order?: number;
   mode: 'upload_only' | 'download_only' | 'bidirectional';
   conflict_policy: string;
   delete_policy: string;
@@ -1464,6 +1465,11 @@ export const api = {
     request<PathPrecheckReport>('api/v1/tasks/precheck', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  reorderTasks: (remoteId: string, taskIds: string[]) =>
+    request<{ task_ids: string[] }>(`api/v1/remotes/${encodeURIComponent(remoteId)}/task-order`, {
+      method: 'PUT',
+      body: JSON.stringify({ task_ids: taskIds }),
     }),
   createTask: (payload: Partial<SyncTaskItem>) =>
     request<SyncTaskItem>('api/v1/tasks', {

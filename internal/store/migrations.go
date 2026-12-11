@@ -456,6 +456,11 @@ ALTER TABLE sync_tasks ADD COLUMN excluded_categories_json TEXT NOT NULL DEFAULT
 ALTER TABLE sync_tasks ADD COLUMN restore_pending INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 24,
+		name:    "task_sort_order",
+		sql:     `ALTER TABLE sync_tasks ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0);`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

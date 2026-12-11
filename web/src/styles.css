@@ -809,6 +809,34 @@ h4.semi-typography.cs-kpi-value {
   background-color: var(--semi-color-primary-light-default) !important;
 }
 
+.cs-task-drag-handle {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--semi-border-radius-small);
+  background: transparent;
+  color: var(--semi-color-text-2);
+  cursor: grab;
+  touch-action: none;
+}
+
+.cs-task-drag-handle:hover:not([aria-disabled='true']) {
+  background: var(--semi-color-fill-0);
+}
+
+.cs-task-drag-handle:active:not([aria-disabled='true']) {
+  cursor: grabbing;
+}
+
+.cs-task-drag-handle[aria-disabled='true'] {
+  color: var(--semi-color-disabled-text);
+  cursor: default;
+}
+
 /* =========================================================
    Responsive Layout Primitives (Grids, Filters, Mobile Cards)
    ========================================================= */

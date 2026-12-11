@@ -115,9 +115,9 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, task := range []store.SyncTask{
-		{ID: "src-task-photos", RemoteID: remote.ID, LocalPath: photos, RemotePath: "/photos", Mode: "bidirectional", Enabled: true, Priority: "high"},
+		{ID: "src-task-photos", RemoteID: remote.ID, LocalPath: photos, RemotePath: "/photos", Mode: "bidirectional", Enabled: true, Priority: "high", SortOrder: 2},
 		{ID: "src-task-docs", RemoteID: remote.ID, LocalPath: docs, RemotePath: "/docs", Mode: "upload_only", Enabled: true,
-			ExcludedCategories: []string{"video"}, FullScanIntervalSec: 3600, MassDeleteMinCount: 24, DirDeleteMinCount: 6},
+			ExcludedCategories: []string{"video"}, FullScanIntervalSec: 3600, MassDeleteMinCount: 24, DirDeleteMinCount: 6, SortOrder: 1},
 	} {
 		if err := src.srv.store.CreateTask(ctx, task); err != nil {
 			t.Fatal(err)
@@ -240,6 +240,7 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 	if err != nil || len(tasks) != 2 {
 		t.Fatalf("restored tasks = %d, err %v", len(tasks), err)
 	}
+	wantOrder := map[string]int{"/docs": 1, "/photos": 2}
 	for _, task := range tasks {
 		if task.Status != engine.StatusPaused || !task.RestorePending || task.RemoteID != restored.ID {
 			t.Fatalf("restored task %+v must be paused with restore_pending on the new remote", task)
@@ -252,7 +253,7 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !spec.RestorePending || spec.Status != engine.StatusPaused {
+		if !spec.RestorePending || spec.Status != engine.StatusPaused || spec.SortOrder != wantOrder[task.RemotePath] {
 			t.Fatalf("engine spec for %s = %+v", task.ID, spec)
 		}
 	}

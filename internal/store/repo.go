@@ -19,6 +19,7 @@ var (
 	ErrNotFound                = errors.New("record not found")
 	ErrConflict                = errors.New("record conflict or in use")
 	ErrCompressionLayoutLocked = errors.New("compression layout cannot be changed after the task has synced")
+	ErrInvalidTaskOrder        = errors.New("task order must contain distinct, non-empty task IDs")
 )
 
 const (
@@ -265,7 +266,8 @@ type SyncTask struct {
 	LocalPath           string   `json:"local_path"`
 	RemotePath          string   `json:"remote_path"`
 	Priority            string   `json:"priority"`
-	Mode                string   `json:"mode"` // upload_only | download_only | bidirectional
+	SortOrder           int      `json:"sort_order"` // Zero uses the legacy priority.
+	Mode                string   `json:"mode"`       // upload_only | download_only | bidirectional
 	ConflictPolicy      string   `json:"conflict_policy"`
 	DeletePolicy        string   `json:"delete_policy"`
 	IgnoreRules         []string `json:"ignore_rules"`
@@ -825,8 +827,17 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 			mass_delete_min_count, dir_delete_min_count,
 			compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
-			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			enabled, status, last_error, created_at, updated_at, sort_order
+		) VALUES (
+			?, ?, ?, ?, ?,
+			?, ?, ?, ?, ?, ?,
+			?, ?, ?, ?,
+			?, ?, ?, ?, ?,
+			?, ?,
+			?, ?, ?, ?, ?,
+			?, ?, ?, ?, ?,
+			COALESCE(NULLIF(?, 0), (SELECT COALESCE(NULLIF(MAX(sort_order), 0) + 1, 0) FROM sync_tasks WHERE remote_id = ?))
+		);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), categoriesJSON, watchFlag,
@@ -834,7 +845,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
 		t.MassDeleteMinCount, t.DirDeleteMinCount,
 		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC), boolToInt(t.RestorePending),
-		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
+		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt, t.SortOrder, t.RemoteID,
 	)
 	return err
 }
@@ -871,7 +882,7 @@ func (s *Store) ImportConfig(ctx context.Context, cipher *config.Cipher, remotes
 // ListTasks returns all sync tasks.
 func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-			SELECT id, remote_id, local_path, remote_path, priority, mode,
+		SELECT id, remote_id, local_path, remote_path, priority, sort_order, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
@@ -891,7 +902,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		var rulesRaw, categoriesRaw string
 		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag int
 		if err := rows.Scan(
-			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.Mode,
+			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.SortOrder, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &categoriesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.FullScanIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
@@ -916,6 +927,55 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		res = append(res, t)
 	}
 	return res, rows.Err()
+}
+
+// ReorderTasks replaces the sync order for all tasks on a connection in one transaction.
+func (s *Store) ReorderTasks(ctx context.Context, remoteID string, taskIDs []string) error {
+	if len(taskIDs) == 0 {
+		return ErrInvalidTaskOrder
+	}
+	seen := make(map[string]bool, len(taskIDs))
+	for _, id := range taskIDs {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			return ErrInvalidTaskOrder
+		}
+		seen[id] = true
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var taskCount int
+	err = tx.QueryRowContext(ctx, `
+		SELECT (SELECT COUNT(*) FROM sync_tasks WHERE remote_id = remotes.id)
+		FROM remotes WHERE id = ?`, remoteID).Scan(&taskCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if taskCount != len(taskIDs) {
+		return ErrConflict
+	}
+
+	for i, id := range taskIDs {
+		res, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET sort_order = ? WHERE remote_id = ? AND id = ?`, i+1, remoteID, id)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return ErrConflict
+		}
+	}
+	return tx.Commit()
 }
 
 // DeleteTask deletes a sync task (cascading its trees, runs, actions, and conflicts).

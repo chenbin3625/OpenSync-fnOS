@@ -56,6 +56,7 @@ type backupTask struct {
 	LocalPath           string   `json:"local_path"`
 	RemotePath          string   `json:"remote_path"`
 	Priority            string   `json:"priority"`
+	SortOrder           int      `json:"sort_order,omitempty"`
 	Mode                string   `json:"mode"`
 	ConflictPolicy      string   `json:"conflict_policy"`
 	DeletePolicy        string   `json:"delete_policy"`
@@ -156,7 +157,7 @@ func (s *Server) buildConfigBackupPayload(ctx context.Context, includeSettings b
 	for _, t := range tasks {
 		payload.Tasks = append(payload.Tasks, backupTask{
 			ID: t.ID, RemoteID: t.RemoteID, LocalPath: t.LocalPath, RemotePath: t.RemotePath,
-			Priority: t.Priority, Mode: t.Mode, ConflictPolicy: t.ConflictPolicy, DeletePolicy: t.DeletePolicy,
+			Priority: t.Priority, SortOrder: t.SortOrder, Mode: t.Mode, ConflictPolicy: t.ConflictPolicy, DeletePolicy: t.DeletePolicy,
 			IgnoreRules: t.IgnoreRules, WatchEnabled: t.WatchEnabled, ScanIntervalSec: t.ScanIntervalSec,
 			ExcludedCategories: t.ExcludedCategories, FullScanIntervalSec: t.FullScanIntervalSec,
 			DeltaIntervalSec: t.DeltaIntervalSec, Concurrency: t.Concurrency, BandwidthUpKBps: t.BandwidthUpKBps,
@@ -486,7 +487,7 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 		item.ID = ulid.Make().String()
 		plan.tasks = append(plan.tasks, store.SyncTask{
 			ID: item.ID, RemoteID: rp.ID, LocalPath: validLocal, RemotePath: bt.RemotePath,
-			Priority: bt.Priority, Mode: bt.Mode, ConflictPolicy: bt.ConflictPolicy, DeletePolicy: bt.DeletePolicy,
+			Priority: bt.Priority, SortOrder: bt.SortOrder, Mode: bt.Mode, ConflictPolicy: bt.ConflictPolicy, DeletePolicy: bt.DeletePolicy,
 			IgnoreRules: bt.IgnoreRules, WatchEnabled: bt.WatchEnabled, ScanIntervalSec: bt.ScanIntervalSec,
 			ExcludedCategories: bt.ExcludedCategories, FullScanIntervalSec: bt.FullScanIntervalSec,
 			DeltaIntervalSec: bt.DeltaIntervalSec, Concurrency: bt.Concurrency, BandwidthUpKBps: bt.BandwidthUpKBps,
@@ -517,6 +518,9 @@ func validateBackupTask(bt backupTask, rp *configImportRemotePlan) string {
 	}
 	if _, err := store.NormalizeTaskPriority(bt.Priority); err != nil {
 		return "任务优先级无效"
+	}
+	if bt.SortOrder < 0 {
+		return "任务排序无效"
 	}
 	if bt.CompressionEnabled {
 		driver, err := provider.ParseDriverType(rp.Driver)

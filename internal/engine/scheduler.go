@@ -686,6 +686,27 @@ func (s *Scheduler) UpdateTaskConfig(taskID string, update func() error) error {
 	return update()
 }
 
+// UpdateTaskOrder saves the connection's task order and reprioritizes waiting runs.
+func (s *Scheduler) UpdateTaskOrder(remoteID string, taskIDs []string, save func() error) error {
+	// ReloadTasks must finish applying its snapshot before the new order is saved.
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := save(); err != nil {
+		return err
+	}
+	for i, id := range taskIDs {
+		if tr := s.tasks[id]; tr != nil {
+			tr.spec.SortOrder = i + 1
+		}
+	}
+	if queue := s.remoteRuns[remoteID]; queue != nil {
+		slices.SortStableFunc(queue.waiting, compareTaskRunOrder)
+	}
+	return nil
+}
+
 // UpdateRemoteSettings prevents settings and baselines from changing under an active run.
 func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) error {
 	s.mu.Lock()
@@ -1048,10 +1069,22 @@ func taskPriorityRank(priority string) int {
 	}
 }
 
+func compareTaskRunOrder(a, b *taskRuntime) int {
+	switch {
+	case a.spec.SortOrder > 0 && b.spec.SortOrder > 0:
+		return cmp.Compare(a.spec.SortOrder, b.spec.SortOrder)
+	case a.spec.SortOrder > 0:
+		return -1
+	case b.spec.SortOrder > 0:
+		return 1
+	default:
+		return cmp.Compare(taskPriorityRank(a.spec.Priority), taskPriorityRank(b.spec.Priority))
+	}
+}
+
 func enqueueRemoteRunLocked(queue *remoteRunQueue, tr *taskRuntime) {
-	rank := taskPriorityRank(tr.spec.Priority)
 	index := len(queue.waiting)
-	for index > 0 && taskPriorityRank(queue.waiting[index-1].spec.Priority) > rank {
+	for index > 0 && compareTaskRunOrder(queue.waiting[index-1], tr) > 0 {
 		index--
 	}
 	queue.waiting = append(queue.waiting, nil)
