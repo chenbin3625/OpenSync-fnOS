@@ -207,6 +207,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | [华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md) | 应用授权、Token 导入和同步限制 |
 | [Google Drive BYOC 教程](docs/GDRIVE_BYOC_GUIDE.md) | 自建 GCP 凭证、发布应用、PKCE 回调与代理配置 |
 | [rclone crypt 恢复指南](docs/RCLONE_CRYPT_DECRYPT.md) | 不依赖本应用，使用官方 rclone 解密恢复 |
+| [性能基准](docs/PERF_BENCHMARK.md) | 端到端基准：场景、指标、连续运行稳定性与版本回归对比 |
 | [技术设计](docs/DESIGN.md) | 架构、三树同步模型、数据库与 API 设计 |
 | [更新日志](CHANGELOG.md) | 版本变化记录 |
 
