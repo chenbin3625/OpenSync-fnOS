@@ -396,13 +396,15 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 	}
 	type claimedPath struct {
 		path, canon, owner string
+		remoteID, mode     string
 	}
 	claimed := make([]claimedPath, 0, len(existingTasks)+len(payload.Tasks))
 	for _, t := range existingTasks {
 		claimed = append(claimed, claimedPath{
-			path:  store.NormalizeLocalPath(t.LocalPath),
-			canon: resolveCanonicalPathForCompare(t.LocalPath),
-			owner: "已有任务",
+			path:     store.NormalizeLocalPath(t.LocalPath),
+			canon:    resolveCanonicalPathForCompare(t.LocalPath),
+			owner:    "已有任务",
+			remoteID: t.RemoteID, mode: t.Mode,
 		})
 	}
 	selected := selectionSet(req.TaskIDs)
@@ -452,15 +454,15 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 		item.LocalPath = validLocal
 		candCanon := resolveCanonicalPathForCompare(validLocal)
 		for _, c := range claimed {
-			kind := store.CheckLocalPathConflict(candCanon, c.canon)
+			kind, overlap := store.ClassifyTaskPathConflict(candCanon, rp.ID, bt.Mode, c.canon, c.remoteID, c.mode, true)
 			if kind == store.PathConflictNone {
-				kind = store.CheckLocalPathConflict(validLocal, c.path)
+				kind, overlap = store.ClassifyTaskPathConflict(validLocal, rp.ID, bt.Mode, c.path, c.remoteID, c.mode, true)
 			}
 			if kind == store.PathConflictNone {
 				continue
 			}
 			item.Status = "conflict"
-			switch kind {
+			switch overlap {
 			case store.PathConflictDuplicate:
 				item.Message = fmt.Sprintf("本地目录与%s（%s）相同", c.owner, c.path)
 			case store.PathConflictSubdir:
@@ -474,7 +476,9 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 			plan.Tasks = append(plan.Tasks, item)
 			continue
 		}
-		claimed = append(claimed, claimedPath{path: validLocal, canon: candCanon, owner: "本次导入的其他任务"})
+		claimed = append(claimed, claimedPath{
+			path: validLocal, canon: candCanon, owner: "本次导入的其他任务", remoteID: rp.ID, mode: bt.Mode,
+		})
 		item.ID = ulid.Make().String()
 		plan.tasks = append(plan.tasks, store.SyncTask{
 			ID: item.ID, RemoteID: rp.ID, LocalPath: validLocal, RemotePath: bt.RemotePath,

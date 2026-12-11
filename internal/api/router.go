@@ -1131,7 +1131,10 @@ func resolveCanonicalPathForCompare(p string) string {
 	return clean
 }
 
-func (s *Server) validateTaskLocalPathConflict(ctx context.Context, remoteID, validLocal, excludeTaskID string) error {
+// validateTaskLocalPathConflict applies the task overlap rules (see
+// store.ClassifyTaskPathConflict) against every other task, comparing both the
+// symlink-resolved and the cleaned form of each path.
+func (s *Server) validateTaskLocalPathConflict(ctx context.Context, remoteID, validLocal, mode, excludeTaskID string, checkCrossRemote bool) error {
 	tasks, err := s.store.ListTasks(ctx)
 	if err != nil {
 		return err
@@ -1139,31 +1142,25 @@ func (s *Server) validateTaskLocalPathConflict(ctx context.Context, remoteID, va
 	rid := strings.TrimSpace(remoteID)
 	candCanon := resolveCanonicalPathForCompare(validLocal)
 	for _, existing := range tasks {
-		if existing.RemoteID != rid {
-			continue
-		}
 		if excludeTaskID != "" && existing.ID == excludeTaskID {
 			continue
 		}
 		existingClean := store.NormalizeLocalPath(existing.LocalPath)
 		existingCanon := resolveCanonicalPathForCompare(existing.LocalPath)
-		if kind := store.CheckLocalPathConflict(candCanon, existingCanon); kind != store.PathConflictNone {
-			return &store.LocalPathConflictError{
-				Kind:           kind,
-				RemoteID:       rid,
-				CandidatePath:  validLocal,
-				ExistingTaskID: existing.ID,
-				ExistingPath:   existingClean,
-			}
-		}
+		pairs := [][2]string{{candCanon, existingCanon}}
 		if existingCanon != existingClean || candCanon != validLocal {
-			if kind := store.CheckLocalPathConflict(validLocal, existingClean); kind != store.PathConflictNone {
+			pairs = append(pairs, [2]string{validLocal, existingClean})
+		}
+		for _, pair := range pairs {
+			kind, overlap := store.ClassifyTaskPathConflict(pair[0], rid, mode, pair[1], existing.RemoteID, existing.Mode, checkCrossRemote)
+			if kind != store.PathConflictNone {
 				return &store.LocalPathConflictError{
 					Kind:           kind,
 					RemoteID:       rid,
 					CandidatePath:  validLocal,
 					ExistingTaskID: existing.ID,
 					ExistingPath:   existingClean,
+					ExistingKind:   overlap,
 				}
 			}
 		}
@@ -1177,8 +1174,11 @@ func writeTaskPathConflictError(w http.ResponseWriter, err error) bool {
 		return false
 	}
 	code := "LOCAL_PATH_NESTED"
-	if pathErr.Kind == store.PathConflictDuplicate {
+	switch pathErr.Kind {
+	case store.PathConflictDuplicate:
 		code = "LOCAL_PATH_DUPLICATE"
+	case store.PathConflictModeExclusive:
+		code = "LOCAL_PATH_MODE_EXCLUSIVE"
 	}
 	writeError(w, http.StatusConflict, code, pathErr.Error())
 	return true
@@ -1233,7 +1233,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, "INVALID_LOCAL_PATH", err.Error())
 		return
 	}
-	if err := s.validateTaskLocalPathConflict(r.Context(), req.RemoteID, validLocal, ""); err != nil {
+	if err := s.validateTaskLocalPathConflict(r.Context(), req.RemoteID, validLocal, req.Mode, "", true); err != nil {
 		if writeTaskPathConflictError(w, err) {
 			return
 		}

@@ -977,11 +977,51 @@ func computeVerifiedFileHash(
 		return "", false, nil
 	}
 
+	// Sibling upload_only tasks on the same local tree share one hash per file version,
+	// and one read also fills the algorithms their remotes prefer.
+	if cache := localHashCacheFrom(ctx); cache != nil {
+		if key, ok := localHashKeyFromInfo(fi1, algo); ok {
+			return cache.compute(ctx, key, func() (string, bool, error) {
+				extras := cache.claimSiblings(fi1, algo, siblingHashAlgosFrom(ctx))
+				hs := []hash.Hash{h}
+				for _, e := range extras {
+					hs = append(hs, newContentHasher(e.key.algo))
+				}
+				mh := &multiHasher{hs: hs}
+				raw, matches, err := hashOpenedFile(ctx, f, mh, expectedSize, expectedModTimeNs)
+				parts := []string(nil)
+				if err == nil && matches {
+					parts = mh.split(raw)
+				}
+				for i, e := range extras {
+					sum := ""
+					if parts != nil {
+						sum = parts[i+1]
+					}
+					cache.finish(e.key, e.flight, sum, sum != "")
+				}
+				if parts == nil {
+					return "", false, err
+				}
+				return parts[0], true, nil
+			})
+		}
+	}
+	raw, matches, err := hashOpenedFile(ctx, f, h, expectedSize, expectedModTimeNs)
+	if err != nil || !matches {
+		return "", false, err
+	}
+	return hex.EncodeToString(raw), true, nil
+}
+
+// hashOpenedFile streams f into h, verifies the file did not change while hashing, and
+// returns the raw digest.
+func hashOpenedFile(ctx context.Context, f *os.File, h hash.Hash, expectedSize, expectedModTimeNs int64) ([]byte, bool, error) {
 	buf := make([]byte, 128*1024)
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", false, err
+			return nil, false, err
 		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
@@ -992,21 +1032,21 @@ func computeVerifiedFileHash(
 			break
 		}
 		if rerr != nil {
-			return "", false, rerr
+			return nil, false, rerr
 		}
 	}
 	if total != expectedSize {
-		return "", false, nil
+		return nil, false, nil
 	}
 
 	fi2, err := f.Stat()
 	if err != nil {
-		return "", false, err
+		return nil, false, err
 	}
 	if fi2.Size() != expectedSize || fi2.ModTime().UnixNano() != expectedModTimeNs {
-		return "", false, nil
+		return nil, false, nil
 	}
-	return hex.EncodeToString(h.Sum(nil)), true, nil
+	return h.Sum(nil), true, nil
 }
 
 func isSupportedHashAlgo(algo provider.HashAlgo) bool {

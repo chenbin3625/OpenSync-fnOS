@@ -374,16 +374,25 @@ func (t *teeReadSeeker) Seek(offset int64, whence int) (int64, error) {
 // preserving the digest captured before a Seek(0, io.SeekStart) rewind if the
 // provider short-circuited (e.g. rapid upload) without re-reading the stream.
 func (t *teeReadSeeker) SumHex(expectedSize int64) string {
-	if t == nil || t.h == nil {
-		return ""
-	}
-	if !t.invalidated && t.bytesHashed == expectedSize {
-		return hex.EncodeToString(t.h.Sum(nil))
-	}
-	if len(t.lastSum) > 0 && t.lastHashed == expectedSize {
-		return hex.EncodeToString(t.lastSum)
+	if sum := t.sumBytes(expectedSize); sum != nil {
+		return hex.EncodeToString(sum)
 	}
 	return ""
+}
+
+// sumBytes returns the raw digest of a complete sequential pass over expectedSize
+// bytes, or nil when no such pass happened.
+func (t *teeReadSeeker) sumBytes(expectedSize int64) []byte {
+	if t == nil || t.h == nil {
+		return nil
+	}
+	if !t.invalidated && t.bytesHashed == expectedSize {
+		return t.h.Sum(nil)
+	}
+	if len(t.lastSum) > 0 && t.lastHashed == expectedSize {
+		return t.lastSum
+	}
+	return nil
 }
 
 func (r *RateLimitedReader) effectiveMaxChunk() int {

@@ -66,6 +66,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
 		return
 	}
+	origLocalPath, origMode := existing.LocalPath, existing.Mode
 
 	var req struct {
 		LocalPath           *string   `json:"local_path"`
@@ -167,14 +168,19 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, code, "INVALID_LOCAL_PATH", verr.Error())
 			return
 		}
-		if cerr := s.validateTaskLocalPathConflict(r.Context(), existing.RemoteID, validLocal, id); cerr != nil {
+		existing.LocalPath = validLocal
+	}
+	// Re-validate overlaps when the folder or mode changes. The cross-remote mode rule
+	// only applies to such changes so legacy overlapping tasks stay editable.
+	pathOrModeChanged := existing.LocalPath != origLocalPath || existing.Mode != origMode
+	if pathOrModeChanged || req.LocalPath != nil {
+		if cerr := s.validateTaskLocalPathConflict(r.Context(), existing.RemoteID, existing.LocalPath, existing.Mode, id, pathOrModeChanged); cerr != nil {
 			if writeTaskPathConflictError(w, cerr) {
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", cerr.Error())
 			return
 		}
-		existing.LocalPath = validLocal
 	}
 	if req.IgnoreRules != nil {
 		if *req.IgnoreRules == nil {

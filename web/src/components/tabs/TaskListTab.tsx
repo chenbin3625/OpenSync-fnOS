@@ -34,7 +34,14 @@ import {
   IconRedo,
   IconSync,
 } from '@douyinfe/semi-icons';
-import { api, type ActiveTransfer, type RemoteItem, type SyncTaskItem } from '../../lib/api';
+import {
+  api,
+  type ActiveTransfer,
+  type RemoteItem,
+  type SyncTaskItem,
+  type TaskTransferProgress,
+} from '../../lib/api';
+import { groupTargetsByLocalPath, normalizeLocalPath } from '../../lib/localFolders';
 import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
 import { SYNOLOGY_MODE_LABELS, getSyncDirectionArrow } from '../../lib/cloudsync';
 import {
@@ -57,6 +64,7 @@ import {
 import TrimAclHint from '../TrimAclHint';
 import LocalScanTag from '../LocalScanTag';
 import AuditHistoryModal from '../modals/AuditHistoryModal';
+import LocalFolderTargetsSheet from '../modals/LocalFolderTargetsSheet';
 
 const { Text } = Typography;
 
@@ -65,6 +73,10 @@ export interface TaskListTabProps {
   tasks: SyncTaskItem[];
   loading?: boolean;
   activeTransfers?: ActiveTransfer[];
+  /** Tasks of every connection, used to find other cloud targets of the same local folder. */
+  allTasks?: SyncTaskItem[];
+  remotes?: RemoteItem[];
+  taskProgress?: TaskTransferProgress[];
   onRefresh: () => void;
   onCreateTask: () => void;
   onEditTask: (task: SyncTaskItem) => void;
@@ -77,6 +89,9 @@ export default function TaskListTab({
   tasks,
   loading = false,
   activeTransfers = [],
+  allTasks = [],
+  remotes = [],
+  taskProgress = [],
   onRefresh,
   onCreateTask,
   onEditTask,
@@ -88,6 +103,32 @@ export default function TaskListTab({
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
   const [auditTask, setAuditTask] = useState<SyncTaskItem | null>(null);
+  const [folderTargetsPath, setFolderTargetsPath] = useState<string | null>(null);
+
+  const targetsByLocalPath = useMemo(() => groupTargetsByLocalPath(allTasks), [allTasks]);
+
+  const renderTargetsTag = (task: SyncTaskItem) => {
+    const key = normalizeLocalPath(task.local_path);
+    const targets = targetsByLocalPath.get(key);
+    if (!targets) return null;
+    const failing = targets.some((t) => ['error', 'auth_expired', 'circuit_open'].includes(t.status));
+    return (
+      <Tooltip content="此本地目录同时同步到多个云盘，点击查看各目标的进度和错误">
+        <Tag
+          size="small"
+          color={failing ? 'red' : 'blue'}
+          type="light"
+          style={{ cursor: 'pointer', flexShrink: 0 }}
+          onClick={(e) => {
+            e.stopPropagation();
+            setFolderTargetsPath(key);
+          }}
+        >
+          {targets.length} 个目标
+        </Tag>
+      </Tooltip>
+    );
+  };
 
   useEffect(() => {
     if (tasks.length === 0) {
@@ -399,6 +440,7 @@ export default function TaskListTab({
               >
                 {record.local_path}
               </Text>
+              {renderTargetsTag(record)}
               {remote.crypt_enabled && (
                 <Tooltip content="继承此连接的 rclone crypt 端到端加密">
                   <IconLock size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
@@ -988,6 +1030,7 @@ export default function TaskListTab({
                               >
                                 {record.local_path}
                               </Text>
+                              {renderTargetsTag(record)}
                               {remote.crypt_enabled && (
                                 <IconLock size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
                               )}
@@ -1271,6 +1314,16 @@ export default function TaskListTab({
           </div>
         )}
       </SideSheet>
+
+      <LocalFolderTargetsSheet
+        visible={Boolean(folderTargetsPath)}
+        localPath={folderTargetsPath}
+        targets={folderTargetsPath ? targetsByLocalPath.get(folderTargetsPath) ?? [] : []}
+        remotes={remotes}
+        taskProgress={taskProgress}
+        activeTransfers={activeTransfers}
+        onClose={() => setFolderTargetsPath(null)}
+      />
 
       <AuditHistoryModal
         visible={Boolean(auditTask)}

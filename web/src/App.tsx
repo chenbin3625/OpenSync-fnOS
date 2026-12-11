@@ -1543,6 +1543,9 @@ export default function App() {
                         tasks={selectedTasks}
                         loading={tasksLoading}
                         activeTransfers={transferSnapshot.transfers}
+                        allTasks={tasks}
+                        remotes={remotes}
+                        taskProgress={transferSnapshot.task_progress ?? []}
                         onRefresh={refreshAll}
                         onCreateTask={() => {
                           setEditingTask(null);

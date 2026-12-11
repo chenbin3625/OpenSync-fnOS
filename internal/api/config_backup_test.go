@@ -109,7 +109,8 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 	}
 	for _, task := range []store.SyncTask{
 		{ID: "src-task-photos", RemoteID: remote.ID, LocalPath: photos, RemotePath: "/photos", Mode: "bidirectional", Enabled: true, Priority: "high"},
-		{ID: "src-task-docs", RemoteID: remote.ID, LocalPath: docs, RemotePath: "/docs", Mode: "upload_only", Enabled: true},
+		{ID: "src-task-docs", RemoteID: remote.ID, LocalPath: docs, RemotePath: "/docs", Mode: "upload_only", Enabled: true,
+			ExcludedCategories: []string{"video"}, FullScanIntervalSec: 3600, MassDeleteMinCount: 24, DirDeleteMinCount: 6},
 	} {
 		if err := src.srv.store.CreateTask(ctx, task); err != nil {
 			t.Fatal(err)
@@ -233,6 +234,10 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 		if task.Status != engine.StatusPaused || !task.RestorePending || task.RemoteID != restored.ID {
 			t.Fatalf("restored task %+v must be paused with restore_pending on the new remote", task)
 		}
+		if task.RemotePath == "/docs" && (len(task.ExcludedCategories) != 1 || task.ExcludedCategories[0] != "video" ||
+			task.FullScanIntervalSec != 3600 || task.MassDeleteMinCount != 24 || task.DirDeleteMinCount != 6) {
+			t.Fatalf("restored upload task lost filter or protection settings: %+v", task)
+		}
 		spec, err := NewStoreEngineAdapter(dst.srv.store, dst.srv.cipher, nil).GetTaskSpec(ctx, task.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -242,7 +247,7 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 		}
 	}
 
-	// Importing the same backup again: remote gets a new name, tasks conflict with existing paths.
+	// The copied connection can share the upload-only root. The bidirectional root stays exclusive.
 	rec = dst.do(t, http.MethodPost, "/api/v1/system/config/import/preview", map[string]any{"backup": backup, "passphrase": testBackupPassphrase})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second preview: %d %s", rec.Code, rec.Body.String())
@@ -254,6 +259,9 @@ func TestConfigBackupExportImportAcrossInstances(t *testing.T) {
 		t.Fatalf("duplicate remote name not renamed: %+v", preview.Data.Remotes[0])
 	}
 	for _, task := range preview.Data.Tasks {
+		if task.SourceID == "src-task-docs" && task.Status == "ready" {
+			continue
+		}
 		if task.Status != "conflict" || !strings.Contains(task.Message, "已有任务") {
 			t.Fatalf("second import task %s = %q %q, want conflict with existing task", task.SourceID, task.Status, task.Message)
 		}
@@ -303,7 +311,7 @@ func TestConfigBackupImportChecksLocalPaths(t *testing.T) {
 	if err := dst.srv.store.CreateRemote(ctx, dst.srv.cipher, other); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.srv.store.CreateTask(ctx, store.SyncTask{ID: "dst-existing", RemoteID: other.ID, LocalPath: existing, RemotePath: "/e", Mode: "upload_only", Enabled: true}); err != nil {
+	if err := dst.srv.store.CreateTask(ctx, store.SyncTask{ID: "dst-existing", RemoteID: other.ID, LocalPath: existing, RemotePath: "/e", Mode: "bidirectional", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 

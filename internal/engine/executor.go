@@ -1909,12 +1909,20 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 
 	// Compute preferred local hash on the fly at zero extra disk I/O cost while
 	// preserving io.ReadSeeker end-to-end so providers like Quark never spill to /tmp.
+	// When sibling upload_only tasks share this local tree, the same read also produces
+	// the hashes their remotes prefer, and hashes they already computed are reused.
 	var reader io.ReadSeeker = rl
 	var tee *teeReadSeeker
 	hashAlgo := s.caps.PreferredHash
-	hasher := newContentHasher(hashAlgo)
-	if hasher != nil {
-		tee = newTeeReadSeeker(rl, hasher)
+	siblingAlgos := siblingHashAlgosFrom(s.execCtx)
+	if s.task.CryptEnabled {
+		// Native crypt resume reads from a seekable ciphertext spool.
+		siblingAlgos = nil
+	}
+	hashPlan := planUploadHashes(s.execCtx, fi, hashAlgo, siblingAlgos)
+	defer hashPlan.finish(nil)
+	if hashPlan.hasher != nil {
+		tee = newTeeReadSeeker(rl, hashPlan.hasher)
 		reader = tee
 	}
 
@@ -1945,7 +1953,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 			// ciphertext spool and its native driver resumes multipart parts.
 			// A plaintext hasher cannot be fed from an unthrottled ReaderAt
 			// spool, so keep the streaming path in that case.
-			if cru, ok := s.backend.(provider.CryptResumableUploader); ok && hasher == nil && cru.CryptUploadResumeSupported() {
+			if cru, ok := s.backend.(provider.CryptResumableUploader); ok && hashPlan.hasher == nil && cru.CryptUploadResumeSupported() {
 				if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
 					sum := sha256.Sum256([]byte(relPath))
 					resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
@@ -2000,11 +2008,13 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	}
 
 	var localHashAlgo, localHash string
+	streamSum := []byte{}
 	if tee != nil {
-		if sumHex := tee.SumHex(size); sumHex != "" {
-			localHashAlgo = normalizeHashAlgo(hashAlgo)
-			localHash = sumHex
-		}
+		streamSum = tee.sumBytes(size)
+	}
+	if sumHex := hashPlan.finish(streamSum); sumHex != "" {
+		localHashAlgo = normalizeHashAlgo(hashAlgo)
+		localHash = sumHex
 	}
 	if localHash == "" && !s.task.CryptEnabled && !s.task.CompressionEnabled && remEntry.Hash != "" &&
 		hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {

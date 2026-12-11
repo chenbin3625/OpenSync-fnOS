@@ -93,9 +93,12 @@ type TaskSpec struct {
 	SupportsDelta  bool `json:"-"`
 	// RemoteHashAvailable is false when the connection's provider exposes no
 	// per-file content hash, so scheduled sampling audits should protect it.
-	RemoteHashAvailable bool   `json:"-"`
-	RemoteCursor        string `json:"remote_cursor"`
-	LastFullScanAt      int64  `json:"last_full_scan_at,omitempty"`
+	RemoteHashAvailable bool `json:"-"`
+	// PreferredHash seeds the remote's preferred content hash before the first run
+	// opens the backend (corrected from the live backend on every run).
+	PreferredHash  provider.HashAlgo `json:"-"`
+	RemoteCursor   string            `json:"remote_cursor"`
+	LastFullScanAt int64             `json:"last_full_scan_at,omitempty"`
 
 	// StrictHashVerification is resolved from global settings and disables the
 	// hashless create-create size+mtime fallback for this task.

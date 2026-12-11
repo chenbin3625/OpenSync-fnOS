@@ -245,6 +245,10 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		}
 	}
 	supportsDelta := !t.CompressionEnabled && remoteDeltaCapability(rem)
+	var preferredHash provider.HashAlgo
+	if driver, derr := provider.ParseDriverType(rem.Driver); derr == nil {
+		preferredHash = provider.DefaultCapabilities(driver).PreferredHash
+	}
 	scanInterval, deltaInterval := effectiveTaskIntervals(t.ScanIntervalSec, t.DeltaIntervalSec, rem.PollingIntervalSec)
 	strictHashVerification := false
 	ignoreRules := t.IgnoreRules
@@ -299,6 +303,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		RestorePending:         t.RestorePending,
 		SupportsDelta:          supportsDelta,
 		RemoteHashAvailable:    remoteHashAvailable(rem),
+		PreferredHash:          preferredHash,
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,
 		StrictHashVerification: strictHashVerification,

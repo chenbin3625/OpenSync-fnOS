@@ -3,10 +3,12 @@ package engine
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -133,6 +135,9 @@ type taskRuntime struct {
 	auditRunning        bool
 	auditCancel         context.CancelFunc
 	auditIdleCh         chan struct{}
+	// uploadHashAlgo is the hash the task's remote preferred on its last run; sibling
+	// upload_only tasks on the same local tree compute it while uploading.
+	uploadHashAlgo provider.HashAlgo
 }
 
 // effectiveFullScanInterval resolves the task-level full verification period,
@@ -227,6 +232,10 @@ type Scheduler struct {
 	globalDownLimiter *BandwidthLimiter
 	watcher           *LocalWatcher
 	executor          *Executor
+	// hashCache shares local content hashes between tasks backing up the same
+	// local tree to different remotes.
+	hashCache         *LocalHashCache
+	initialLocalScans map[initialLocalScanKey]*initialLocalScan
 
 	reloadMu             sync.Mutex
 	mu                   sync.Mutex
@@ -274,6 +283,7 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 		tasks:                make(map[string]*taskRuntime),
 		remoteRuns:           make(map[string]*remoteRunQueue),
 		syncFoldersPerRemote: limit,
+		hashCache:            NewLocalHashCache(0),
 		ctx:                  ctx,
 		cancel:               cancel,
 	}
@@ -487,6 +497,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				lastHashlessAuditAt: s.latestAuditTime(ctx, spec.ID, AuditModeHashlessSample),
 				supportsDelta:       spec.SupportsDelta,
 				resumePending:       hasResumableActions(ctx, s.store, spec.ID),
+				uploadHashAlgo:      spec.PreferredHash,
 			}
 			s.tasks[spec.ID] = tr
 		} else {
@@ -570,6 +581,99 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+type initialLocalScanKey struct {
+	rootPath, rules string
+	dev, ino        uint64
+	sizeFilter      FileSizeFilter
+	normalizeNFC    bool
+}
+
+type initialLocalScan struct {
+	done    chan struct{}
+	shared  bool
+	entries map[string]LocalEntry
+	report  LocalScanReport
+	err     error
+}
+
+// scanInitialLocalTree shares a walk only while it is in progress. With empty
+// baselines, sibling upload tasks have the same scan inputs and can each take
+// ownership of a copy before diffing, prechecks and execution mutate it.
+func (s *Scheduler) scanInitialLocalTree(ctx context.Context, key initialLocalScanKey, canReuse func() bool, scan func() (map[string]LocalEntry, LocalScanReport, error)) (map[string]LocalEntry, LocalScanReport, error) {
+	s.mu.Lock()
+	if pending := s.initialLocalScans[key]; pending != nil {
+		pending.shared = true
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, LocalScanReport{}, ctx.Err()
+		case <-pending.done:
+		}
+		if pending.err == nil && pending.report.PermissionDeniedCount == 0 && canReuse() {
+			return maps.Clone(pending.entries), LocalScanReport{}, nil
+		}
+		return scan()
+	}
+	pending := &initialLocalScan{done: make(chan struct{})}
+	if s.initialLocalScans == nil {
+		s.initialLocalScans = make(map[initialLocalScanKey]*initialLocalScan)
+	}
+	s.initialLocalScans[key] = pending
+	s.mu.Unlock()
+
+	pending.entries, pending.report, pending.err = scan()
+	s.mu.Lock()
+	shared := pending.shared
+	delete(s.initialLocalScans, key)
+	close(pending.done)
+	s.mu.Unlock()
+	entries := pending.entries
+	if shared {
+		entries = maps.Clone(entries)
+	}
+	return entries, pending.report, pending.err
+}
+
+// LocalHashPasses reports how many times local file content was read for hashing
+// through the shared hash cache (sibling targets of one local tree share this work).
+func (s *Scheduler) LocalHashPasses() int64 {
+	return s.hashCache.Passes()
+}
+
+// siblingUploadHashAlgosLocked returns the hash algorithms preferred by other enabled
+// upload_only tasks whose local tree overlaps spec's, excluding own. Caller holds s.mu.
+func (s *Scheduler) siblingUploadHashAlgosLocked(spec TaskSpec, own provider.HashAlgo) []provider.HashAlgo {
+	if spec.Mode != ModeUploadOnly {
+		return nil
+	}
+	var out []provider.HashAlgo
+	for id, other := range s.tasks {
+		if id == spec.ID || !other.spec.Enabled || other.spec.Mode != ModeUploadOnly {
+			continue
+		}
+		algo := other.uploadHashAlgo
+		if !isSupportedHashAlgo(algo) || algo == own || slices.Contains(out, algo) {
+			continue
+		}
+		if !localTreesOverlap(spec.LocalPath, other.spec.LocalPath) {
+			continue
+		}
+		out = append(out, algo)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// localTreesOverlap reports whether two task roots are the same directory or nested.
+func localTreesOverlap(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	inside := func(child, parent string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return inside(a, b) || inside(b, a)
 }
 
 // UpdateTaskConfig persists a task edit while preventing a run from using its old snapshot.
@@ -1812,7 +1916,12 @@ func (s *Scheduler) executeTaskRun(
 
 	s.mu.Lock()
 	tr.supportsDelta = caps.SupportsDelta
+	tr.uploadHashAlgo = caps.PreferredHash
+	siblingAlgos := s.siblingUploadHashAlgosLocked(spec, caps.PreferredHash)
 	s.mu.Unlock()
+	if spec.Mode == ModeUploadOnly {
+		runCtx = withSiblingHashAlgos(withLocalHashCache(runCtx, s.hashCache), siblingAlgos)
+	}
 
 	ignore := buildTaskIgnoreMatcher(spec.IgnoreRules)
 
@@ -2012,7 +2121,20 @@ func (s *Scheduler) executeTaskRun(
 			localFullReason = "同步根目录本身发生变化"
 		}
 		run.LocalScanType, run.LocalScanReason = LocalScanFull, localFullReason
-		localSnap, localReport, localErr = scanLocalRootWithNFC(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
+		scan := func() (map[string]LocalEntry, LocalScanReport, error) {
+			return scanLocalRootWithNFC(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
+		}
+		if spec.Mode == ModeUploadOnly && len(baseline) == 0 && len(existingLocal) == 0 &&
+			!forceFullScan && triggerType != TriggerWatch && rootIno != 0 && watchComplete && !w.HasDirty(spec.ID) {
+			rules, _ := json.Marshal(spec.IgnoreRules)
+			key := initialLocalScanKey{rootPath: localRoot.Name(), rules: string(rules), dev: rootDev, ino: rootIno, sizeFilter: sizeFilter, normalizeNFC: spec.NormalizeNFC}
+			localSnap, localReport, localErr = s.scanInitialLocalTree(scanCtx, key, func() bool {
+				complete, epoch := w.TaskWatchState(spec.ID)
+				return complete && epoch == watchEpoch && !w.HasDirty(spec.ID) && verifyOpenedLocalRoot(localRoot) == nil
+			}, scan)
+		} else {
+			localSnap, localReport, localErr = scan()
+		}
 		localFull = true
 		if localErr != nil {
 			cancelScan()
