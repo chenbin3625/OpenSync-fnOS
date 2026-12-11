@@ -190,6 +190,7 @@ func (s *Server) Handler() http.Handler {
 	// Tasks CRUD & runtime controls
 	protected.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
 	protected.HandleFunc("POST /api/v1/tasks", s.handleCreateTask)
+	protected.HandleFunc("POST /api/v1/tasks/precheck", s.handlePrecheckTask)
 	protected.HandleFunc("DELETE /api/v1/tasks/{id}", s.handleDeleteTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/run", s.handleRunTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/pause", s.handlePauseTask)
@@ -1086,6 +1087,75 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusCreated, created)
+}
+
+// taskPrecheckRequest mirrors the subset of task fields needed to validate a
+// local tree against the target remote driver's naming rules.
+type taskPrecheckRequest struct {
+	RemoteID     string   `json:"remote_id"`
+	LocalPath    string   `json:"local_path"`
+	RemotePath   string   `json:"remote_path"`
+	Mode         string   `json:"mode"`
+	IgnoreRules  []string `json:"ignore_rules"`
+	NormalizeNFC bool     `json:"normalize_nfc"`
+}
+
+func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
+	var req taskPrecheckRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	req.RemoteID = strings.TrimSpace(req.RemoteID)
+	req.LocalPath = strings.TrimSpace(req.LocalPath)
+	req.RemotePath = strings.TrimSpace(req.RemotePath)
+	if req.RemoteID == "" || req.LocalPath == "" || req.RemotePath == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_TASK", "关联网盘、源目录和远端路径均为必填项")
+		return
+	}
+	if !provider.ValidTaskRoot(req.RemotePath) {
+		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的路径分隔符或目录段")
+		return
+	}
+	switch req.Mode {
+	case "upload_only", "download_only", "bidirectional":
+	case "":
+		req.Mode = "upload_only"
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
+		return
+	}
+	rem, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "REMOTE_NOT_FOUND", "关联网盘不存在")
+		return
+	}
+	driver, err := provider.ParseDriverType(rem.Driver)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "UNSUPPORTED_DRIVER", err.Error())
+		return
+	}
+	validLocal, err := s.fnosMgr.ValidatePath(req.LocalPath)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, fnos.ErrPathNotAuthorized) {
+			code = http.StatusForbidden
+		}
+		writeError(w, code, "INVALID_LOCAL_PATH", err.Error())
+		return
+	}
+
+	report := engine.NewPathPrecheckReport(driver)
+	if req.Mode != "download_only" {
+		report, err = engine.PrecheckLocalDirectory(
+			r.Context(), validLocal, driver, req.RemotePath, req.IgnoreRules, req.NormalizeNFC,
+		)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "PRECHECK_FAILED", fmt.Sprintf("路径预检失败：%v", err))
+			return
+		}
+	}
+	writeData(w, http.StatusOK, report)
 }
 
 func (s *Server) validateTaskCompression(ctx context.Context, remoteID string, enabled bool) error {

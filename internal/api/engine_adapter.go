@@ -137,6 +137,7 @@ var (
 	_ engine.AuditStore           = (*StoreEngineAdapter)(nil)
 	_ engine.BackendOpener        = (*StoreEngineAdapter)(nil)
 	_ engine.TaskBackendOpener    = (*StoreEngineAdapter)(nil)
+	_ engine.PathPrecheckLogStore = (*StoreEngineAdapter)(nil)
 )
 
 // NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
@@ -226,6 +227,10 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 	if rerr != nil {
 		return engine.TaskSpec{}, fmt.Errorf("load remote %s for task %s: %w", t.RemoteID, taskID, rerr)
 	}
+	var remoteDriver string
+	if driver, derr := provider.ParseDriverType(rem.Driver); derr == nil {
+		remoteDriver = string(driver)
+	}
 	if rem.ID != "" {
 		cryptEnabled = rem.CryptEnabled
 		remoteRevision = rem.Revision
@@ -248,6 +253,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		ID:                     t.ID,
 		RemoteID:               t.RemoteID,
 		RemoteRevision:         remoteRevision,
+		RemoteDriver:           remoteDriver,
 		LocalPath:              t.LocalPath,
 		LocalRootDev:           rt.LocalRootDev,
 		LocalRootIno:           rt.LocalRootIno,
@@ -314,6 +320,23 @@ func effectiveTaskIntervals(scan, delta, connectionPolling int) (int, int) {
 
 func (a *StoreEngineAdapter) UpdateTaskStatus(ctx context.Context, taskID, status, lastError string) error {
 	return a.store.UpdateTaskStatus(ctx, taskID, status, lastError)
+}
+
+// AppendTransferLog persists one transfer-log row. The engine uses it for
+// path-precheck skip records so they appear in the file operation history.
+func (a *StoreEngineAdapter) AppendTransferLog(ctx context.Context, entry engine.TransferLogEntry) error {
+	return a.store.InsertTransferLog(ctx, store.TransferLog{
+		TaskID:     entry.TaskID,
+		RunID:      entry.RunID,
+		ActionType: entry.ActionType,
+		RelPath:    entry.RelPath,
+		TargetPath: entry.TargetPath,
+		Bytes:      entry.Bytes,
+		DurationMs: entry.DurationMs,
+		Status:     entry.Status,
+		ErrorMsg:   entry.ErrorMsg,
+		CreatedAt:  entry.CreatedAt,
+	})
 }
 
 func (a *StoreEngineAdapter) UpdateTaskCursor(ctx context.Context, taskID, cursor string) error {

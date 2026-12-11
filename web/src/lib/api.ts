@@ -689,6 +689,24 @@ export interface SyncTaskItem {
   created_at: number;
 }
 
+export interface PathPrecheckIssue {
+  rel_path: string;
+  component?: string;
+  kind?: string;
+  reason: string;
+}
+
+export interface PathPrecheckReport {
+  applicable: boolean;
+  driver: string;
+  driver_name: string;
+  rules_source: string;
+  driver_case_insensitive: boolean;
+  checked_paths: number;
+  incompatible_count: number;
+  items: PathPrecheckIssue[];
+}
+
 export type AuditItemStatus = 'match' | 'mismatch' | 'unverifiable' | 'skipped' | 'error';
 
 export interface AuditRunItem {
@@ -1229,6 +1247,18 @@ export const api = {
 
   // Tasks
   listTasks: () => request<SyncTaskItem[]>('api/v1/tasks'),
+  precheckTask: (payload: {
+    remote_id: string;
+    local_path: string;
+    remote_path: string;
+    mode: string;
+    ignore_rules?: string[];
+    normalize_nfc?: boolean;
+  }) =>
+    request<PathPrecheckReport>('api/v1/tasks/precheck', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   createTask: (payload: Partial<SyncTaskItem>) =>
     request<SyncTaskItem>('api/v1/tasks', {
       method: 'POST',

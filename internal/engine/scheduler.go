@@ -1860,6 +1860,24 @@ func (s *Scheduler) executeTaskRun(
 		}
 		return
 	}
+
+	// Path compatibility precheck: validate every path that this round may
+	// write to the remote before computing actions. Incompatible entries are
+	// marked Skipped, which ComputeDiff treats as deferred (no upload/mkdir/
+	// move and, critically, no baseline deletion propagation).
+	precheckDriver := provider.DriverType(spec.RemoteDriver)
+	precheckEnabled := precheckDriver.Valid() && spec.Mode != ModeDownloadOnly
+	pathPrecheckReport := PathPrecheckReport{Applicable: false, Items: []PathPrecheckIssue{}}
+	if precheckDriver.Valid() {
+		pathPrecheckReport = NewPathPrecheckReport(precheckDriver)
+	}
+	if precheckEnabled {
+		pathPrecheckReport = applyPathPrecheck(precheckDriver, spec.RemotePath, localSnap)
+		if pathPrecheckReport.IncompatibleCount > 0 {
+			s.recordPathPrecheckIssues(runCtx, spec, run.ID, pathPrecheckReport)
+		}
+	}
+
 	diffOpts := DiffOptions{
 		Mode: spec.Mode, ConflictPolicy: spec.ConflictPolicy, DeletePolicy: spec.DeletePolicy,
 		Caps: diffCaps, Ignore: ignore, MassDeleteMinCount: 50,
@@ -1888,6 +1906,11 @@ func (s *Scheduler) executeTaskRun(
 				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify remote deletion plan: %v", remoteErr))
 				return
 			}
+		}
+		// The circuit-verification rescan may replace localSnap; re-apply the
+		// precheck so skipped paths stay deferred and never look like deletions.
+		if precheckEnabled {
+			pathPrecheckReport = applyPathPrecheck(precheckDriver, spec.RemotePath, localSnap)
 		}
 		diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	}
@@ -2059,6 +2082,7 @@ func (s *Scheduler) executeTaskRun(
 	}
 
 	permSummary := formatPermissionDeniedSummary(localReport)
+	precheckSummary := FormatPathPrecheckSummary(pathPrecheckReport)
 	if localReport.PermissionDeniedCount > 0 {
 		slog.Warn("local scan skipped permission-denied paths",
 			"task_id", spec.ID,
@@ -2067,18 +2091,22 @@ func (s *Scheduler) executeTaskRun(
 			"samples", localReport.PermissionDeniedPaths,
 		)
 	}
+	if pathPrecheckReport.IncompatibleCount > 0 {
+		slog.Warn("path precheck skipped remote-incompatible paths",
+			"task_id", spec.ID,
+			"run_id", run.ID,
+			"driver", pathPrecheckReport.Driver,
+			"count", pathPrecheckReport.IncompatibleCount,
+		)
+	}
 
 	if execRes.err != nil || run.FailedCnt > 0 {
 		errSummary := run.ErrorSummary
 		if errSummary == "" && execRes.err != nil {
 			errSummary = execRes.err.Error()
 		}
-		if permSummary != "" {
-			if errSummary == "" {
-				errSummary = permSummary
-			} else {
-				errSummary = errSummary + "；" + permSummary
-			}
+		errSummary = joinSummaries(errSummary, permSummary, precheckSummary)
+		if errSummary != "" {
 			run.ErrorSummary = errSummary
 		}
 		succeeded := run.UploadedCnt + run.DownloadedCnt + run.MovedCnt + run.DeletedCnt
@@ -2097,11 +2125,69 @@ func (s *Scheduler) executeTaskRun(
 	tr.retryAfter = time.Time{}
 	tr.partialRetryPending = false
 	s.mu.Unlock()
-	if localReport.PermissionDeniedCount > 0 {
-		finishRun(RunStatusPartial, StatusIdle, permSummary)
+	if localReport.PermissionDeniedCount > 0 || pathPrecheckReport.IncompatibleCount > 0 {
+		finishRun(RunStatusPartial, StatusIdle, joinSummaries(permSummary, precheckSummary))
 		return
 	}
 	finishRun(RunStatusSuccess, StatusIdle, "")
+}
+
+func joinSummaries(parts ...string) string {
+	nonEmpty := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			nonEmpty = append(nonEmpty, trimmed)
+		}
+	}
+	return strings.Join(nonEmpty, "；")
+}
+
+func (s *Scheduler) recordPathPrecheckIssues(ctx context.Context, spec TaskSpec, runID string, report PathPrecheckReport) {
+	if report.IncompatibleCount == 0 {
+		return
+	}
+	createdAt := time.Now().Unix()
+	logStore, hasLogStore := s.store.(PathPrecheckLogStore)
+	failures := 0
+	for _, issue := range report.Items {
+		entry := TransferLogEntry{
+			TaskID:     spec.ID,
+			RunID:      runID,
+			ActionType: "path_precheck",
+			RelPath:    issue.RelPath,
+			Status:     "skipped",
+			ErrorMsg:   issue.Reason,
+			CreatedAt:  createdAt,
+		}
+		var err error
+		if hasLogStore {
+			err = logStore.AppendTransferLog(ctx, entry)
+		} else {
+			err = s.store.CommitFileBaseline(ctx, spec.ID, nil, "", entry)
+		}
+		if err != nil {
+			failures++
+		}
+	}
+	if failures > 0 {
+		slog.Warn("could not persist all path precheck skip records",
+			"task_id", spec.ID, "run_id", runID, "failed", failures, "total", report.IncompatibleCount)
+	}
+	if s.events != nil {
+		items := report.Items
+		const maxBroadcastItems = 50
+		if len(items) > maxBroadcastItems {
+			items = items[:maxBroadcastItems]
+		}
+		s.events.Broadcast("path.precheck", map[string]any{
+			"task_id":            spec.ID,
+			"run_id":             runID,
+			"driver":             report.Driver,
+			"driver_name":        report.DriverName,
+			"incompatible_count": report.IncompatibleCount,
+			"items":              items,
+		})
+	}
 }
 
 func (s *Scheduler) persistActiveStatus(ctx context.Context, tr *taskRuntime, taskID, status, lastErr string, run *RunRecord) error {

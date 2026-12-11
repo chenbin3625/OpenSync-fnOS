@@ -51,9 +51,12 @@ var (
 // TaskSpec carries all configuration fields required by the runtime sync engine
 // to execute a sync task without coupling internal/engine to internal/store.
 type TaskSpec struct {
-	ID                  string         `json:"id"`
-	RemoteID            string         `json:"remote_id"`
-	RemoteRevision      int64          `json:"-"`
+	ID             string `json:"id"`
+	RemoteID       string `json:"remote_id"`
+	RemoteRevision int64  `json:"-"`
+	// RemoteDriver is the configured cloud driver; the scheduler uses it for
+	// the pre-diff path compatibility precheck.
+	RemoteDriver        string         `json:"-"`
 	LocalPath           string         `json:"local_path"`
 	LocalRootDev        uint64         `json:"-"`
 	LocalRootIno        uint64         `json:"-"`
@@ -219,6 +222,13 @@ type StateStore interface {
 	RecordConflict(ctx context.Context, taskID, runID string, c Conflict) error
 	CommitFileBaseline(ctx context.Context, taskID string, upsert *BaselineEntry, deletePath string, log TransferLogEntry) error
 	GlobalBandwidthLimits(ctx context.Context) (upKBps int, downKBps int)
+}
+
+// PathPrecheckLogStore is an optional StateStore extension used to persist
+// per-path precheck skip records efficiently. When unavailable the scheduler
+// falls back to CommitFileBaseline.
+type PathPrecheckLogStore interface {
+	AppendTransferLog(ctx context.Context, entry TransferLogEntry) error
 }
 
 // BackendOpener instantiates a provider.Backend scoped to remotePath for a remoteID.
