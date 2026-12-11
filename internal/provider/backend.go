@@ -42,6 +42,9 @@ const (
 	DriverSFTP        DriverType = "sftp"
 	DriverSMB         DriverType = "smb"
 	DriverS3          DriverType = "s3"
+	DriverBox         DriverType = "box"
+	DriverAzureBlob   DriverType = "azureblob"
+	DriverSeafile     DriverType = "seafile"
 )
 
 // Valid reports whether d is a recognized driver type.
@@ -52,7 +55,7 @@ func (d DriverType) Valid() bool {
 		DriverHuaweiDrive, DriverWPS, DriverXunlei, DriverPikPak, DriverOneDrive, DriverGDrive,
 		DriverGuangYaPan,
 		DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive,
-		DriverSFTP, DriverSMB, DriverS3:
+		DriverSFTP, DriverSMB, DriverS3, DriverBox, DriverAzureBlob, DriverSeafile:
 		return true
 	default:
 		return false
@@ -82,15 +85,18 @@ const (
 
 // Sentinel errors returned by storage providers for consistent engine classification.
 var (
-	ErrAuthExpired      = errors.New("provider authentication expired or invalid")
-	ErrRateLimited      = errors.New("provider rate limited")
-	ErrQuotaExceeded    = errors.New("provider quota exceeded")
-	ErrPermissionDenied = errors.New("provider permission denied")
-	ErrNotFound         = errors.New("remote entry not found")
-	ErrCursorExpired    = errors.New("delta cursor expired")
-	ErrUnsupported      = errors.New("operation unsupported by provider")
-	ErrRecoveryRequired = errors.New("remote operation requires recovery before retrying")
-	ErrInvalidS3Config  = errors.New("invalid S3 configuration")
+	ErrAuthExpired            = errors.New("provider authentication expired or invalid")
+	ErrRateLimited            = errors.New("provider rate limited")
+	ErrQuotaExceeded          = errors.New("provider quota exceeded")
+	ErrPermissionDenied       = errors.New("provider permission denied")
+	ErrNotFound               = errors.New("remote entry not found")
+	ErrCursorExpired          = errors.New("delta cursor expired")
+	ErrUnsupported            = errors.New("operation unsupported by provider")
+	ErrRecoveryRequired       = errors.New("remote operation requires recovery before retrying")
+	ErrInvalidS3Config        = errors.New("invalid S3 configuration")
+	ErrInvalidBoxConfig       = errors.New("invalid Box configuration")
+	ErrInvalidAzureBlobConfig = errors.New("invalid Azure Blob configuration")
+	ErrInvalidSeafileConfig   = errors.New("invalid Seafile configuration")
 )
 
 // RateLimitError wraps ErrRateLimited with optional Retry-After metadata.
@@ -492,6 +498,48 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+		}
+	case DriverBox:
+		return Capabilities{
+			HasFileID:           true,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashSHA1,
+			CaseInsensitive:     true,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
+		}
+	case DriverAzureBlob:
+		return Capabilities{
+			HasFileID: false,
+			// Azure Blob has no native Move/DirMove. The adapter implements
+			// moves as server-side Copy followed by Delete for plain remotes.
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  true,
+			PreferredHash:       HashMD5,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
+
+			SupportsMultipartUpload: true,
+		}
+	case DriverSeafile:
+		return Capabilities{
+			HasFileID:           false,
+			SupportsServerMove:  true,
+			SupportsDelta:       false,
+			SupportsSetModTime:  false,
+			PreferredHash:       HashNone,
+			CaseInsensitive:     false,
+			AllowsDuplicateName: false,
+			DefaultConcurrency:  3,
+			DefaultQPS:          0,
 		}
 	default:
 		return Capabilities{

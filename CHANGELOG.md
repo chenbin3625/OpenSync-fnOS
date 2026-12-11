@@ -4,6 +4,23 @@
 
 ---
 
+## [Unreleased]
+
+### 新增
+
+- 新增 Box（JWT 服务账号 / OAuth Token）、Azure Blob（Account Key / SAS / Connection String / Entra / MSI）和 Seafile（账号 Token / 2FA / 加密资料库）三个 rclone 后端，复用既有 `RcloneBackend`。
+- Azure Blob 增加服务端 Copy + Delete 移动回退；文件与目录改名不重新上传内容，复制失败不删除源。
+- Seafile 增加 `POST /api/v1/remotes/seafile/auth-token`，支持两步验证换取账号 Auth Token，密码不落库。
+- 新增 Box / Azure Blob / Seafile 的连接验证、创建/编辑校验、能力说明、凭据脱敏与接入文档。
+
+### 优化与修正
+
+- Box JWT 由 OpenSync 在打开连接时自动签发首个 access token，避免 rclone `NewFs` 缺少 token 的问题；JWT token 不写回数据库。
+- Azure 在 crypt/compress 包裹下自动降级服务端移动能力，避免不完整的 Copy+Delete 状态。
+- 更新 rclone 裁剪子集，按需引入 `backend/box`、`backend/azureblob`、`backend/seafile` 及其依赖。
+
+---
+
 ## [v0.24.0] - 2026-12-11
 
 ### 新增

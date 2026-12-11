@@ -274,6 +274,7 @@ func TestDriversSystemInfoAndRemoteCRUDMasking(t *testing.T) {
 		"cloud189": true, "cloud139": true, "wopan": true, "pan115": true, "aliyundrive": true, "baidupan": true, "ctfile": true,
 		"huaweidrive": true, "wps": true, "xunlei": true, "guangyapan": true, "pikpak": true, "onedrive": true, "gdrive": true,
 		"dropbox": true, "mega": true, "pcloud": true, "iclouddrive": true, "sftp": true, "smb": true, "s3": true,
+		"box": true, "azureblob": true, "seafile": true,
 	}
 	if len(sysInfo.Data.SupportedDrivers) != len(wantDrivers) {
 		t.Fatalf("unexpected supported_drivers: %v", sysInfo.Data.SupportedDrivers)

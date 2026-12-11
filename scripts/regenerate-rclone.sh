@@ -50,6 +50,17 @@ LC_ALL=C sort -u "$scratch/files" | while IFS= read -r path; do
     mkdir -p "$generated/$(dirname -- "$path")"
     install -m 0644 "$source_dir/$path" "$generated/$path"
 done
+
+# Phase 2 storage backends must be present in the generated subset. Their
+# imports live in internal/provider/rclone_backend.go; this guard catches a
+# future import removal or a stale go.mod before packaging.
+for backend in box azureblob seafile; do
+    if [[ ! -d "$generated/backend/$backend" ]]; then
+        printf 'Required rclone backend missing from generated subset: %s\n' "$backend" >&2
+        exit 1
+    fi
+done
+
 patch -d "$generated" -p1 -F 0 -i "$repo_dir/scripts/rclone-v1.76.0-proxy.patch"
 mkdir "$output_dir"
 cp -R "$generated/." "$output_dir/"

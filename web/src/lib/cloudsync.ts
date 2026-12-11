@@ -25,6 +25,9 @@ export const DRIVER_ORDER: DriverKey[] = [
   'guangyapan',
   'webdav',
   's3',
+  'box',
+  'azureblob',
+  'seafile',
   'sftp',
   'smb',
 ];
@@ -53,6 +56,9 @@ export const PROVIDER_CATEGORIES: Record<DriverKey, 'cloud' | 'protocol'> = {
   iclouddrive: 'cloud',
   webdav: 'protocol',
   s3: 'protocol',
+  box: 'cloud',
+  azureblob: 'protocol',
+  seafile: 'cloud',
   sftp: 'protocol',
   smb: 'protocol',
 };
@@ -398,6 +404,20 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       const bucket = (cfg.bucket || '').trim();
       const endpoint = safeEndpointSummary(cfg.endpoint);
       return `${prov}${bucket ? ` / ${bucket}` : ''}${endpoint ? ` · ${endpoint}` : ''}`;
+    }
+    case 'box':
+      return cfg.root_folder_id && cfg.root_folder_id !== '0'
+        ? `Box · 根目录 ${cfg.root_folder_id}`
+        : 'Box';
+    case 'azureblob': {
+      const container = (cfg.container || '').trim();
+      const endpoint = safeEndpointSummary(cfg.endpoint);
+      return `Azure Blob${container ? ` / ${container}` : ''}${endpoint ? ` · ${endpoint}` : ''}`;
+    }
+    case 'seafile': {
+      const endpoint = safeEndpointSummary(cfg.url);
+      const library = (cfg.library || '').trim();
+      return `Seafile${endpoint ? ` · ${endpoint}` : ''}${library ? ` / ${library}` : ''}`;
     }
     default:
       return rm.driver;

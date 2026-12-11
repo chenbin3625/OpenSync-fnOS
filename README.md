@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/fnOS-x86%20%7C%20arm64-green.svg)](#安装)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
 
-**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、联通云盘、115 网盘、阿里云盘、百度网盘、城通网盘、光鸭云盘、华为云空间、OneDrive、Google Drive、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
+**OpenSync 是运行在 fnOS（飞牛 NAS）上的原生云盘同步应用。** 不需要 Docker，安装后即可把 NAS 共享目录与夸克、天翼云盘、移动云盘、联通云盘、115 网盘、阿里云盘、百度网盘、城通网盘、光鸭云盘、华为云空间、OneDrive、Google Drive、Box、Azure Blob、Seafile、WebDAV、S3 等云盘连接起来，支持双向同步、仅上传备份和仅下载恢复。
 
 ![OpenSync 主界面](docs/screenshots/dashboard.png)
 
@@ -12,7 +12,7 @@
 
 - **原生 fnOS 应用**：`.fpk` 直接安装，支持 x86 与 arm64，严格应用层目录沙箱（仅访问已授权路径），不额外暴露局域网端口。
 - **真正的双向同步**：本地与云端同时修改也能正确合并，改名、移动不会重复传输整个文件。
-- 公有网盘、WebDAV、SFTP、SMB、S3 兼容对象存储都在一个界面里管理。
+- 公有网盘、WebDAV、SFTP、SMB、S3 / Azure Blob 对象存储与 Seafile 都在一个界面里管理。
 - **默认不丢数据**：冲突文件自动保留两份；大批量删除会触发熔断，核实后才继续。
 - **端到端加密可选**：开启后云端只保存密文，必要时可用官方 `rclone` 独立解密恢复。
 - **大文件与弱网友好**：阿里云盘、百度网盘、115 网盘、天翼云盘支持秒传与分片上传；阿里云盘、百度网盘支持跨重启断点续传。
@@ -69,9 +69,12 @@
 - **Dropbox**：Dropbox 网页授权（BYOC App + 回调 URL），也支持导入 rclone Token。
 - **MEGA / pCloud**：账号密码、2FA 或 OAuth Token。
 - **iCloud Drive**：Apple ID + 主密码网页授权（支持设备推送 / 短信 2FA），也可导入 rclone 生成的 `trust_token`；约 30 天需要重新授权。
+- **Box**：推荐 Box App JWT 服务账号；也支持导入 rclone / BYOC OAuth Token。JWT 由 OpenSync 自动签发，避免 60 天 Refresh Token 失效。
+- **Azure Blob**：支持 Account Key、SAS URL、Connection String、Entra 服务主体和 Managed Identity；目录改名使用服务端 Copy + Delete。
+- **Seafile**：账号密码 + 2FA 换取 Auth Token，支持普通与加密资料库；加密库的 Range 下载会退化为整文件下载。[Box / Azure / Seafile 接入指南](docs/BOX_AZURE_SEAFILE_GUIDE.md)
 - **华为云空间**使用已启用云盘服务的华为应用完成网页 OAuth，也支持导入 rclone Token JSON。[华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md)
 - **光鸭云盘**：光鸭 App 扫码登录（推荐），也可导入 Access Token / Refresh Token；大文件走 OSS 分片上传。
-- **WebDAV / SFTP / SMB / S3**：填写地址、账号与密钥即可。
+- **WebDAV / SFTP / SMB / S3 / Azure Blob**：填写地址、账号与密钥即可。
 
 如果只想先添加网盘连接，可勾选 **「仅保存网盘连接，暂不创建同步任务」**；之后在连接页点击 **新建任务** 再选择本地目录和同步策略。
 
@@ -165,6 +168,9 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |
 | S3 | Access Key / Secret Key | 支持 | 支持 | AWS、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS、Backblaze B2、Ceph、SeaweedFS、Garage、RustFS、华为云 OBS、火山引擎 TOS 等 |
+| Box | JWT / OAuth Token | 支持 | 支持 | SHA1 校验、原生服务端移动；OAuth Refresh Token 60 天有效 |
+| Azure Blob | Account Key / SAS / Connection String / Entra / MSI | 支持 | 支持 | MD5、Range、分片；无原生 Move，使用 Copy + Delete |
+| Seafile | 账号 Token / 2FA | 支持 | 支持 | 普通与加密资料库；无内容 Hash、无 Delta、无断点续传 |
 
 详细的账号申请与参数填写说明见 [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md)。
 
@@ -205,6 +211,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | --- | --- |
 | [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md) | WebDAV、OneDrive、夸克、UC、123、天翼、移动云盘、沃盘、115、阿里云盘、百度网盘、城通网盘、SFTP、SMB、S3 配置 |
 | [华为云空间接入指南](docs/HUAWEI_DRIVE_GUIDE.md) | 应用授权、Token 导入和同步限制 |
+| [Box / Azure / Seafile 接入指南](docs/BOX_AZURE_SEAFILE_GUIDE.md) | JWT / Token、五种 Azure 认证、Seafile 2FA 与加密资料库 |
 | [Google Drive BYOC 教程](docs/GDRIVE_BYOC_GUIDE.md) | 自建 GCP 凭证、发布应用、PKCE 回调与代理配置 |
 | [rclone crypt 恢复指南](docs/RCLONE_CRYPT_DECRYPT.md) | 不依赖本应用，使用官方 rclone 解密恢复 |
 | [性能基准](docs/PERF_BENCHMARK.md) | 端到端基准：场景、指标、连续运行稳定性与版本回归对比 |

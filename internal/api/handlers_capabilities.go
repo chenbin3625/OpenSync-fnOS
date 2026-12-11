@@ -231,6 +231,9 @@ func capabilityItems(rem store.Remote, driver provider.DriverType, caps provider
 	if caps.SupportsServerMove {
 		move.Value = "支持"
 		move.Impact = "本地改名或移动会直接在云端执行，不重新上传文件内容。"
+		if driver == provider.DriverAzureBlob {
+			move.Impact = "Azure Blob 没有原生 Move：OpenSync 使用服务端 Copy + Delete，不重新上传文件内容；目录改名会先复制整棵子树。"
+		}
 	} else {
 		move.Value = "不支持"
 		move.Impact = "本地改名或移动会变成「重新上传 + 删除旧文件」，大目录改名会产生与目录体积相当的上传流量。"

@@ -13,6 +13,7 @@ func TestNamingRulesForEveryDriver(t *testing.T) {
 		DriverXunlei, DriverGuangYaPan, DriverPikPak, DriverOneDrive,
 		DriverGDrive, DriverDropbox, DriverMega, DriverPCloud,
 		DriverICloudDrive, DriverSFTP, DriverSMB, DriverS3,
+		DriverBox, DriverAzureBlob, DriverSeafile,
 	}
 	for _, driver := range drivers {
 		t.Run(string(driver), func(t *testing.T) {
@@ -64,6 +65,22 @@ func TestNamingRulesPerDriver(t *testing.T) {
 		{"s3 windows chars allowed", DriverS3, `a:b?*"<>|.txt`, false},
 		{"s3 period segment", DriverS3, "folder/../escape.txt", true},
 		{"s3 valid", DriverS3, "normal.txt", false},
+
+		// Box: case-insensitive, '/' and '\\' are invalid, trailing space is
+		// encoded by rclone but rejected for conservative interoperability.
+		{"box backslash", DriverBox, `bad\name.txt`, true},
+		{"box trailing space", DriverBox, "trail.txt ", true},
+		{"box valid", DriverBox, "normal.txt", false},
+
+		// Azure Blob: arbitrary UTF-8, 1024-character path limit, no period-only
+		// path segments.
+		{"azureblob period segment", DriverAzureBlob, "folder/../escape.txt", true},
+		{"azureblob valid", DriverAzureBlob, "normal.txt", false},
+
+		// Seafile: POSIX-style names.
+		{"seafile slash", DriverSeafile, "folder/file.txt", false},
+		{"seafile control", DriverSeafile, "bad\x01name.txt", true},
+		{"seafile valid", DriverSeafile, "normal.txt", false},
 
 		// 123云盘: name <256 chars, no " \ / : * ? | > <, not all spaces.
 		{"pan123 colon", DriverPan123, "bad:name.txt", true},
@@ -128,13 +145,16 @@ func TestNamingRulesLengthLimits(t *testing.T) {
 
 func TestNamingRulesCaseSensitivityFlags(t *testing.T) {
 	cases := map[DriverType]bool{
-		DriverOneDrive: true,
-		DriverGDrive:   false,
-		DriverWebDAV:   false,
-		DriverS3:       false,
-		DriverPan123:   false,
-		DriverQuark:    false,
-		DriverSMB:      true,
+		DriverOneDrive:  true,
+		DriverGDrive:    false,
+		DriverWebDAV:    false,
+		DriverS3:        false,
+		DriverPan123:    false,
+		DriverQuark:     false,
+		DriverSMB:       true,
+		DriverBox:       true,
+		DriverAzureBlob: false,
+		DriverSeafile:   false,
 	}
 	for driver, want := range cases {
 		if got := NamingRulesFor(driver).CaseInsensitive; got != want {

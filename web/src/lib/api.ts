@@ -659,6 +659,47 @@ export interface S3VerifyResult {
   disable_http2?: boolean;
 }
 
+export interface RcloneStorageVerifyPayload {
+  config: Record<string, string>;
+  proxy_url?: string;
+}
+
+export interface BoxVerifyResult {
+  valid: boolean;
+  auth_mode?: string;
+  root_folder_id?: string;
+  token?: string;
+}
+
+export interface AzureBlobVerifyResult {
+  valid: boolean;
+  container?: string;
+  endpoint?: string;
+}
+
+export interface SeafileVerifyResult {
+  valid: boolean;
+  url?: string;
+  library?: string;
+}
+
+export interface SeafileAuthTokenPayload {
+  url: string;
+  user: string;
+  pass: string;
+  otp?: string;
+  proxy_url?: string;
+  insecure_skip_verify?: boolean;
+}
+
+export interface SeafileAuthTokenResult {
+  valid: boolean;
+  requires_2fa?: boolean;
+  auth_token?: string;
+  url?: string;
+  message?: string;
+}
+
 export interface WPSVerifyPayload {
   cookie: string;
   mode?: string;
@@ -1440,6 +1481,26 @@ export const api = {
     }),
   verifyS3: (payload: S3VerifyPayload) =>
     request<S3VerifyResult>('api/v1/remotes/s3/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyBox: (payload: RcloneStorageVerifyPayload) =>
+    request<BoxVerifyResult>('api/v1/remotes/box/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyAzureBlob: (payload: RcloneStorageVerifyPayload) =>
+    request<AzureBlobVerifyResult>('api/v1/remotes/azureblob/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifySeafile: (payload: RcloneStorageVerifyPayload) =>
+    request<SeafileVerifyResult>('api/v1/remotes/seafile/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  seafileAuthToken: (payload: SeafileAuthTokenPayload) =>
+    request<SeafileAuthTokenResult>('api/v1/remotes/seafile/auth-token', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

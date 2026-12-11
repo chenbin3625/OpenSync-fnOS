@@ -14,11 +14,11 @@
 导出接口为 `POST /api/v1/remotes/{id}/crypt-export`，界面入口见上方提示。导出规则：
 
 - **需要二次验证**：必须再次输入当前登录 fnOS 的管理员账号密码（由系统 `unix_chkpwd` 校验）。连续输错 5 次会锁定 1 分钟。
-- **按同步任务生成**：该连接下每个同步任务对应一个 `opensync-xxxxxx-taskN` 远端，`remote =` 已精确指向任务的远端目录；S3 自动加上 Bucket 前缀。连接下还没有任务时，会生成一个指向网盘根目录的模板，需要手动改成实际目录。
+- **按同步任务生成**：该连接下每个同步任务对应一个 `opensync-xxxxxx-taskN` 远端，`remote =` 已精确指向任务的远端目录；S3 自动加上 Bucket 前缀，Azure Blob 自动加上 Container 前缀。连接下还没有任务时，会生成一个指向网盘根目录的模板，需要手动改成实际目录。
 - **自动叠加压缩层**：任务开启了客户端压缩时，会额外生成 `type = compress` 段，并把加密段改名为 `…-crypt`。**始终使用不带 `-crypt` 后缀的那个远端名**访问明文。
-- **不导出网盘账号凭证**：WebDAV / SFTP / SMB 密码、S3 Secret、OAuth Token 等不会写入导出内容。文件中以注释给出需要补全的项（例如 `pass = <用 rclone obscure 生成的 WebDAV 密码>`），请自行补全。
+- **不导出网盘账号凭证**：WebDAV / SFTP / SMB 密码、S3 Secret、Azure Key / SAS / Connection String、Box JWT / OAuth Token、Seafile Auth Token / Library Key 等不会写入导出内容。文件中以注释给出需要补全的项（例如 `pass = <用 rclone obscure 生成的 WebDAV 密码>`），请自行补全。
 - **两种模式**：
-  - **在线直连**（`remote`）：底层段为官方 rclone 原生驱动（WebDAV、SFTP、SMB、S3、OneDrive、Google Drive、Dropbox、MEGA、pCloud、iCloud Drive），补全凭证后可直接在线列举、下载或挂载。
+  - **在线直连**（`remote`）：底层段为官方 rclone 原生驱动（WebDAV、SFTP、SMB、S3、Azure Blob、Box、Seafile、OneDrive、Google Drive、Dropbox、MEGA、pCloud、iCloud Drive），补全凭证后可直接在线列举、下载或挂载。
   - **离线解密**（`local`）：底层段为 `type = local`，指向当前目录下的 `./opensync-encrypted/`。先用网盘客户端或网页把加密目录**按原路径**下载到 `./opensync-encrypted/` 下（例如任务远端目录为 `/NAS-Sync/Photos`，下载后应为 `./opensync-encrypted/NAS-Sync/Photos/…`），再在 `opensync-encrypted` 的上级目录运行 rclone。夸克、UC、123、天翼、115、阿里云盘、百度网盘等官方 rclone 未内置的网盘只能使用此模式。
 
 > [!WARNING]
@@ -100,7 +100,7 @@ rclone obscure -
 
 打开 `rclone config file` 显示的配置文件，先配置底层存储段 `[myremote]`，再追加加密包装段 `[myremote-crypt]`：
 
-- **支持官方 `rclone` CLI 在线直连解密（6 种）**：**WebDAV、OneDrive、Google Drive、SFTP、SMB、S3 对象存储**，官方上游 `rclone` 原生内置对应驱动，可直接流式列举与解密恢复。
+- **支持官方 `rclone` CLI 在线直连解密**：**WebDAV、OneDrive、Google Drive、SFTP、SMB、S3、Azure Blob、Box、Seafile**，官方上游 `rclone` 原生内置对应驱动，可直接流式列举与解密恢复。
 - **离线本地解密 / WebDAV 桥接解密**：**夸克网盘、UC 网盘、123 云盘、天翼云盘、115 网盘、阿里云盘、百度网盘、城通网盘**，官方上游 `rclone` 暂未内置对应驱动，可通过网盘客户端或网页将加密目录下载到本地后使用 `rclone` 的 `local` 后端离线解密，或通过支持对应网盘的 WebDAV 桥接在线解密。
 
 > **注意 `remote =` 路径对齐**：`opensync` 在同步任务级别将 `crypt` 挂载于任务指定的 `remote_path`（例如 `/NAS-Sync/Photos`）。因此下方 `[myremote-crypt]` 中的 `remote` 必须精确指向**该同步任务对应的远端目录**，不能多一层也不能少一层。
@@ -359,7 +359,7 @@ rclone mount myremote-crypt:/ /mnt/decrypted --read-only
 ## 常见问题排查
 
 1. **`rclone ls myremote-crypt:/` 输出为空，或提示 `Skipping undecryptable file name`**
-   - 检查 `[myremote-crypt]` 的 `remote =` 路径是否指向了正确的同步任务根目录（注意 S3 须包含 `<bucket>/` 前缀、SMB 须包含 `<share>/` 前缀，且避免拼错大小写）。
+   - 检查 `[myremote-crypt]` 的 `remote =` 路径是否指向了正确的同步任务根目录（注意 S3 须包含 `<bucket>/` 前缀、Azure Blob 须包含 `<container>/` 前缀、SMB 须包含 `<share>/` 前缀，且避免拼错大小写）。
    - 检查 `filename_encryption` 是否与在 `opensync` 中选择的一致（`standard` / `obfuscate` / `off`）。
    - 核对 `password` 与 `password2` 是否都经过了 `rclone obscure` 编码，且明文不含多余空格或换行符。
 2. **文件能列出明文名字，但复制下载时报 `failed to authenticate decrypted block - bad password?`**

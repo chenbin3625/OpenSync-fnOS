@@ -531,6 +531,13 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		if existing.Driver == string(provider.DriverS3) {
 			oldS3Provider = effectiveS3Provider(existing.Config)
 		}
+		oldBoxAuthMode := ""
+		if existing.Driver == string(provider.DriverBox) {
+			oldBoxAuthMode = provider.BoxAuthModeForConfig(existing.Config)
+		}
+		oldSeafileURL := strings.TrimSpace(existing.Config["url"])
+		oldSeafileUser := strings.TrimSpace(existing.Config["user"])
+		oldSeafileLibrary := strings.TrimSpace(existing.Config["library"])
 		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
 		var oldHuaweiConfig map[string]string
 		if updateHuaweiConfig {
@@ -933,6 +940,81 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			}
 			existing.Config = normalized
 		}
+		if existing.Driver == string(provider.DriverBox) {
+			nextMode := provider.BoxAuthModeForConfig(existing.Config)
+			if req.Config != nil && nextMode != oldBoxAuthMode {
+				switch nextMode {
+				case provider.BoxAuthModeJWT:
+					if raw := strings.TrimSpace(req.Config["config_credentials"]); raw == "" || raw == "********" {
+						return errors.New("切换 Box 授权方式时，请提交新的 JWT config.json")
+					}
+				case provider.BoxAuthModeToken:
+					if raw := strings.TrimSpace(req.Config["token"]); raw == "" || raw == "********" {
+						return errors.New("切换 Box 授权方式时，请提交新的 OAuth Token")
+					}
+				}
+				credentialsChanged = true
+			}
+			if nextMode == provider.BoxAuthModeToken && req.Config != nil {
+				newClientID := strings.TrimSpace(existing.Config["client_id"])
+				if newClientID != strings.TrimSpace(oldClientID) {
+					if secret := strings.TrimSpace(req.Config["client_secret"]); secret == "" || secret == "********" {
+						clearCredential("client_secret")
+					}
+				}
+			}
+			normalized, err := provider.NormalizeBoxConfig(existing.Config)
+			if err != nil {
+				return err
+			}
+			existing.Config = normalized
+		}
+		if existing.Driver == string(provider.DriverAzureBlob) {
+			nextMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
+			if req.Config != nil && nextMode != oldAuthMode {
+				for _, key := range []string{
+					"account", "key", "sas_url", "connection_string",
+					"tenant", "client_id", "client_secret",
+					"use_msi", "msi_object_id", "msi_client_id", "msi_mi_res_id", "env_auth",
+				} {
+					if _, explicit := req.Config[key]; !explicit {
+						delete(existing.Config, key)
+					}
+				}
+				credentialsChanged = true
+			}
+			normalized, err := provider.NormalizeAzureBlobConfig(existing.Config)
+			if err != nil {
+				return err
+			}
+			existing.Config = normalized
+		}
+		if existing.Driver == string(provider.DriverSeafile) {
+			if req.Config != nil {
+				oldURL, _ := provider.NormalizeSeafileURL(oldSeafileURL)
+				nextURL, _ := provider.NormalizeSeafileURL(existing.Config["url"])
+				urlChanged := oldURL != nextURL
+				userChanged := oldSeafileUser != strings.TrimSpace(existing.Config["user"])
+				libraryChanged := oldSeafileLibrary != strings.TrimSpace(existing.Config["library"])
+				if urlChanged || userChanged {
+					if token := strings.TrimSpace(req.Config["auth_token"]); token == "" || token == "********" {
+						clearCredential("auth_token")
+					}
+					credentialsChanged = true
+				}
+				if libraryChanged {
+					if key := strings.TrimSpace(req.Config["library_key"]); key == "" || key == "********" {
+						clearCredential("library_key")
+					}
+					credentialsChanged = true
+				}
+			}
+			normalized, err := provider.NormalizeSeafileConfig(existing.Config)
+			if err != nil {
+				return err
+			}
+			existing.Config = normalized
+		}
 		if credentialsChanged {
 			existing.Status = "ready"
 			existing.LastError = ""
@@ -966,6 +1048,18 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, provider.ErrInvalidS3Config) {
 		writeError(w, http.StatusBadRequest, "INVALID_S3_CONFIG", err.Error())
+		return
+	}
+	if errors.Is(err, provider.ErrInvalidBoxConfig) {
+		writeError(w, http.StatusBadRequest, "INVALID_BOX_CONFIG", err.Error())
+		return
+	}
+	if errors.Is(err, provider.ErrInvalidAzureBlobConfig) {
+		writeError(w, http.StatusBadRequest, "INVALID_AZUREBLOB_CONFIG", err.Error())
+		return
+	}
+	if errors.Is(err, provider.ErrInvalidSeafileConfig) {
+		writeError(w, http.StatusBadRequest, "INVALID_SEAFILE_CONFIG", err.Error())
 		return
 	}
 	if err != nil {

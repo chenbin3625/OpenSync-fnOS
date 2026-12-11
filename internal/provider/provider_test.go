@@ -130,6 +130,27 @@ func TestDefaultCapabilities(t *testing.T) {
 	if s3Caps.HasFileID || !s3Caps.SupportsServerMove || s3Caps.SupportsDelta || s3Caps.SupportsSetModTime || s3Caps.PreferredHash != HashMD5 || s3Caps.CaseInsensitive || s3Caps.DefaultConcurrency != 3 {
 		t.Fatalf("unexpected s3 capabilities: %+v", s3Caps)
 	}
+
+	boxCaps := DefaultCapabilities(DriverBox)
+	if !boxCaps.HasFileID || !boxCaps.SupportsServerMove || boxCaps.SupportsDelta || !boxCaps.SupportsSetModTime ||
+		boxCaps.PreferredHash != HashSHA1 || !boxCaps.CaseInsensitive || boxCaps.DefaultConcurrency != 3 ||
+		!boxCaps.SupportsMultipartUpload || boxCaps.SupportsUploadResume {
+		t.Fatalf("unexpected box capabilities: %+v", boxCaps)
+	}
+
+	azureCaps := DefaultCapabilities(DriverAzureBlob)
+	if azureCaps.HasFileID || !azureCaps.SupportsServerMove || azureCaps.SupportsDelta || !azureCaps.SupportsSetModTime ||
+		azureCaps.PreferredHash != HashMD5 || azureCaps.CaseInsensitive || azureCaps.DefaultConcurrency != 3 ||
+		!azureCaps.SupportsMultipartUpload || azureCaps.SupportsUploadResume {
+		t.Fatalf("unexpected azureblob capabilities: %+v", azureCaps)
+	}
+
+	seafileCaps := DefaultCapabilities(DriverSeafile)
+	if seafileCaps.HasFileID || !seafileCaps.SupportsServerMove || seafileCaps.SupportsDelta || seafileCaps.SupportsSetModTime ||
+		seafileCaps.PreferredHash != HashNone || seafileCaps.CaseInsensitive || seafileCaps.DefaultConcurrency != 3 ||
+		seafileCaps.SupportsMultipartUpload || seafileCaps.SupportsUploadResume {
+		t.Fatalf("unexpected seafile capabilities: %+v", seafileCaps)
+	}
 }
 
 func TestParseDriverType(t *testing.T) {
@@ -152,6 +173,9 @@ func TestParseDriverType(t *testing.T) {
 		{"  SFTP ", DriverSFTP},
 		{"  smb ", DriverSMB},
 		{" S3 ", DriverS3},
+		{" BOX ", DriverBox},
+		{" AzureBlob ", DriverAzureBlob},
+		{" SEAFILE ", DriverSeafile},
 	}
 	for _, tc := range cases {
 		got, err := ParseDriverType(tc.in)

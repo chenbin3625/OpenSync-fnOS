@@ -21,6 +21,9 @@ func TestRemoteHashAvailableByDriver(t *testing.T) {
 		{"gdrive", true},
 		{"huaweidrive", true},
 		{"s3", true},
+		{"box", true},
+		{"azureblob", true},
+		{"seafile", false},
 		{"not-a-driver", false},
 	}
 	for _, tc := range cases {
