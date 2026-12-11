@@ -1433,38 +1433,82 @@ func (c *Client) fetchDownloadURL(ctx context.Context, fid string) (*DownloadLin
 	return &links[0], nil
 }
 
+// defaultDownloadSegmentBytes caps each Range response. Quark's CDN throttles
+// single responses spanning hundreds of MiB to roughly 100 KB/s, so larger files
+// are fetched in bounded sequential segments.
+const defaultDownloadSegmentBytes int64 = 50 << 20
+
 // Download opens a streaming GET to the file's download URL with Cookie, Referer,
 // an explicit Range request, and automatic 1-time cache eviction + retry on CDN
-// HTTP 401/403/412.
+// HTTP 401/403/412. Files larger than one segment are read in bounded sequential
+// ranges to avoid the CDN's large-response throttling.
 func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, fmt.Errorf("invalid download offset %d", offset)
 	}
 
+	link, err := c.GetDownloadURL(ctx, fid)
+	if err != nil {
+		return nil, err
+	}
+	segmentBytes := c.downloadSegmentBytes
+	if segmentBytes <= 0 {
+		segmentBytes = defaultDownloadSegmentBytes
+	}
+	if link.Size <= segmentBytes {
+		body, _, err := c.openDownloadStream(ctx, fid, offset, -1)
+		return body, err
+	}
+
+	reader := &segmentedDownloadReader{
+		client:       c,
+		ctx:          ctx,
+		fid:          fid,
+		offset:       offset,
+		size:         link.Size,
+		segmentBytes: segmentBytes,
+	}
+	if err := reader.openNext(); err != nil {
+		if errors.Is(err, io.EOF) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		}
+		return nil, err
+	}
+	return reader, nil
+}
+
+// openDownloadStream issues one download request. end < offset requests an open
+// ended range; otherwise the request is bounded to [offset, end]. It returns the
+// body plus the total object size when the server discloses it.
+func (c *Client) openDownloadStream(ctx context.Context, fid string, offset, end int64) (io.ReadCloser, int64, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		link, err := c.GetDownloadURL(ctx, fid)
 		if err != nil {
-			return nil, err
+			return nil, -1, err
 		}
 
 		downloadURL, sameOrigin, validationErr := c.validateDownloadURL(link.DownloadURL)
 		if validationErr != nil {
-			return nil, validationErr
+			return nil, -1, validationErr
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL.String(), nil)
 		if err != nil {
-			return nil, fmt.Errorf("build quark download request: %w", err)
+			return nil, -1, fmt.Errorf("build quark download request: %w", err)
 		}
 		c.applyDownloadHeaders(req, downloadURL.Hostname(), sameOrigin)
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		if end >= offset {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
+		} else {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
 		req.Header.Set("Accept-Encoding", "identity")
 
 		if err := c.waitRateLimit(ctx); err != nil {
-			return nil, err
+			return nil, -1, err
 		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("execute quark download: %w", err)
+			return nil, -1, fmt.Errorf("execute quark download: %w", err)
 		}
 		c.cookies.UpdateFromResponse(resp)
 
@@ -1477,22 +1521,36 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 				// Server ignored Range header; advance safely to the requested offset.
 				if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
 					_ = resp.Body.Close()
-					return nil, fmt.Errorf("advance stream to offset %d: %w", offset, err)
+					return nil, -1, fmt.Errorf("advance stream to offset %d: %w", offset, err)
 				}
 			}
-			return resp.Body, nil
+			total := int64(-1)
+			if resp.ContentLength >= 0 {
+				total = offset + resp.ContentLength
+			}
+			return resp.Body, total, nil
 		case http.StatusPartialContent:
 			if c.pacer != nil {
 				c.pacer.OnSuccess()
 			}
-			return resp.Body, nil
+			total := link.Size
+			if start, _, parsed, ok := parseContentRange(resp.Header.Get("Content-Range")); ok {
+				if start != offset {
+					_ = resp.Body.Close()
+					return nil, -1, fmt.Errorf("quark download returned range start %d, want %d", start, offset)
+				}
+				if parsed >= 0 {
+					total = parsed
+				}
+			}
+			return resp.Body, total, nil
 		case http.StatusRequestedRangeNotSatisfiable:
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if offset == 0 && link.Size == 0 {
-				return io.NopCloser(bytes.NewReader(nil)), nil
+				return io.NopCloser(bytes.NewReader(nil)), 0, nil
 			}
-			return nil, fmt.Errorf("quark download failed with HTTP %d", resp.StatusCode)
+			return nil, -1, fmt.Errorf("quark download failed with HTTP %d", resp.StatusCode)
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusPreconditionFailed:
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
@@ -1506,7 +1564,7 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			// not that the saved cookie expired. Returning ErrAuthExpired
 			// here would mark the whole connection as expired and stop every
 			// task until the user manually tests it again.
-			return nil, fmt.Errorf("quark download failed with HTTP %d after refreshing the link", resp.StatusCode)
+			return nil, -1, fmt.Errorf("quark download failed with HTTP %d after refreshing the link", resp.StatusCode)
 		case http.StatusTooManyRequests:
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if c.pacer != nil {
@@ -1514,7 +1572,7 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			return nil, &provider.RateLimitError{
+			return nil, -1, &provider.RateLimitError{
 				RetryAfter: retryAfter,
 				Message:    "download HTTP 429",
 			}
@@ -1522,14 +1580,144 @@ func (c *Client) Download(ctx context.Context, fid string, offset int64) (io.Rea
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			c.evictDownloadURL(fid)
-			return nil, fmt.Errorf("%w: download HTTP 404", provider.ErrNotFound)
+			return nil, -1, fmt.Errorf("%w: download HTTP 404", provider.ErrNotFound)
 		default:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("quark download failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return nil, -1, fmt.Errorf("quark download failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 	}
-	return nil, errors.New("quark download failed after refreshing the link")
+	return nil, -1, errors.New("quark download failed after refreshing the link")
+}
+
+// segmentedDownloadReader presents a sequence of bounded Range responses as one
+// continuous io.ReadCloser.
+type segmentedDownloadReader struct {
+	client        *Client
+	ctx           context.Context
+	fid           string
+	offset        int64
+	size          int64
+	segmentBytes  int64
+	body          io.ReadCloser
+	emptySegments int
+	closed        bool
+}
+
+func (r *segmentedDownloadReader) openNext() error {
+	if r.size >= 0 && r.offset >= r.size {
+		return io.EOF
+	}
+	end := int64(-1)
+	if r.size >= 0 {
+		end = r.offset + r.segmentBytes - 1
+		if end >= r.size {
+			end = r.size - 1
+		}
+	}
+	body, total, err := r.client.openDownloadStream(r.ctx, r.fid, r.offset, end)
+	if err != nil {
+		return err
+	}
+	if total >= 0 {
+		r.size = total
+	}
+	r.body = body
+	return nil
+}
+
+func (r *segmentedDownloadReader) Read(p []byte) (int, error) {
+	if r.closed {
+		return 0, os.ErrClosed
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if r.body == nil {
+			if err := r.openNext(); err != nil {
+				return 0, err
+			}
+		}
+		start := r.offset
+		n, err := r.body.Read(p)
+		if n > 0 {
+			r.offset += int64(n)
+			r.emptySegments = 0
+		}
+		switch {
+		case err == nil:
+			return n, nil
+		case errors.Is(err, io.EOF):
+			_ = r.body.Close()
+			r.body = nil
+			if n > 0 {
+				return n, nil
+			}
+			if r.offset == start {
+				r.emptySegments++
+				if r.emptySegments >= 3 {
+					return 0, io.ErrUnexpectedEOF
+				}
+			}
+			// Fetch the next segment, or surface io.EOF from openNext.
+			continue
+		default:
+			_ = r.body.Close()
+			r.body = nil
+			return n, err
+		}
+	}
+}
+
+func (r *segmentedDownloadReader) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	if r.body != nil {
+		err := r.body.Close()
+		r.body = nil
+		return err
+	}
+	return nil
+}
+
+// parseContentRange parses "bytes start-end/total". total is -1 when the server
+// reports "*".
+func parseContentRange(raw string) (start, end, total int64, ok bool) {
+	raw = strings.TrimSpace(raw)
+	const prefix = "bytes "
+	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return 0, -1, -1, false
+	}
+	spec := strings.TrimSpace(raw[len(prefix):])
+	slash := strings.LastIndexByte(spec, '/')
+	if slash < 0 {
+		return 0, -1, -1, false
+	}
+	rangePart := strings.TrimSpace(spec[:slash])
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 {
+		return 0, -1, -1, false
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(rangePart[:dash]), 10, 64)
+	if err != nil || start < 0 {
+		return 0, -1, -1, false
+	}
+	end = -1
+	if tail := strings.TrimSpace(rangePart[dash+1:]); tail != "" {
+		if v, err := strconv.ParseInt(tail, 10, 64); err == nil && v >= start {
+			end = v
+		}
+	}
+	total = -1
+	if tail := strings.TrimSpace(spec[slash+1:]); tail != "*" {
+		if v, err := strconv.ParseInt(tail, 10, 64); err == nil && v >= 0 {
+			total = v
+		}
+	}
+	return start, end, total, true
 }
 
 func (c *Client) applyDownloadHeaders(req *http.Request, host string, sameOrigin bool) {

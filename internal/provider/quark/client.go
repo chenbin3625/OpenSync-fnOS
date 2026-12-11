@@ -53,6 +53,7 @@ type Client struct {
 	dlCache               map[string]cachedDownloadLink
 	dlInFlight            map[string]*dlFlight
 	dlTTL                 time.Duration
+	downloadSegmentBytes  int64
 	pathLookupUnavailable atomic.Bool
 }
 
@@ -145,7 +146,7 @@ func NewClient(cfg Config) (*Client, error) {
 		dlTTL = DefaultDownloadURLTTL
 	}
 
-	return &Client{
+	client := &Client{
 		profile:           profile,
 		baseURL:           baseURL,
 		accountURL:        accountURL,
@@ -169,7 +170,9 @@ func NewClient(cfg Config) (*Client, error) {
 		dlCache:           make(map[string]cachedDownloadLink),
 		dlInFlight:        make(map[string]*dlFlight),
 		dlTTL:             dlTTL,
-	}, nil
+	}
+	client.downloadSegmentBytes = defaultDownloadSegmentBytes
+	return client, nil
 }
 
 func isLocalOrIPURL(raw string) bool {

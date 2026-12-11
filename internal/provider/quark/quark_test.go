@@ -1844,6 +1844,67 @@ func TestDownloadSendsRangeIdentityAndSessionCookie(t *testing.T) {
 	}
 }
 
+func TestDownloadSegmentsLargeFilesIntoBoundedRanges(t *testing.T) {
+	srv := newTestQuarkServer(t)
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 512) // 8192 bytes
+	fid := srv.addFile(RootFID, "large.bin", payload, time.Now().UnixMilli())
+	client := srv.newClient()
+	client.downloadSegmentBytes = 2048
+
+	rc, err := client.Download(context.Background(), fid, 0)
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("segmented download mismatch: got %d bytes, err=%v", len(got), err)
+	}
+
+	srv.mu.Lock()
+	ranges := append([]string(nil), srv.seenRanges...)
+	srv.mu.Unlock()
+	want := "bytes=0-2047,bytes=2048-4095,bytes=4096-6143,bytes=6144-8191"
+	if strings.Join(ranges, ",") != want {
+		t.Fatalf("unexpected ranges:\n got %v\nwant %s", ranges, want)
+	}
+
+	// Resuming from the middle of a segment must start a new bounded range there.
+	rc, err = client.Download(context.Background(), fid, 5000)
+	if err != nil {
+		t.Fatalf("resumed Download failed: %v", err)
+	}
+	got, err = io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(got, payload[5000:]) {
+		t.Fatalf("resumed download mismatch: got %d bytes, err=%v", len(got), err)
+	}
+
+	srv.mu.Lock()
+	ranges = append([]string(nil), srv.seenRanges[4:]...)
+	srv.mu.Unlock()
+	want = "bytes=5000-7047,bytes=7048-8191"
+	if strings.Join(ranges, ",") != want {
+		t.Fatalf("unexpected resumed ranges:\n got %v\nwant %s", ranges, want)
+	}
+}
+
+func TestParseContentRange(t *testing.T) {
+	start, end, total, ok := parseContentRange("bytes 0-52428799/188774411")
+	if !ok || start != 0 || end != 52428799 || total != 188774411 {
+		t.Fatalf("parseContentRange = (%d,%d,%d,%v)", start, end, total, ok)
+	}
+	if _, _, total, ok := parseContentRange("bytes 0-99/*"); !ok || total != -1 {
+		t.Fatalf("wildcard total parse failed: total=%d ok=%v", total, ok)
+	}
+	if _, _, _, ok := parseContentRange("bytes */100"); ok {
+		t.Fatal("unsatisfied range must not report a byte span")
+	}
+	if _, _, _, ok := parseContentRange(""); ok {
+		t.Fatal("empty header must not parse")
+	}
+}
+
 func TestDownloadEmptyFileWithRangeRequest(t *testing.T) {
 	srv := newTestQuarkServer(t)
 	fid := srv.addFile(RootFID, "empty.txt", nil, time.Now().UnixMilli())
