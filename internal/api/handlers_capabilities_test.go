@@ -242,6 +242,7 @@ func TestCapabilityReportCoversEveryDriverWithSameKeys(t *testing.T) {
 		provider.DriverWPS, provider.DriverXunlei, provider.DriverPikPak, provider.DriverOneDrive,
 		provider.DriverGDrive, provider.DriverGuangYaPan, provider.DriverDropbox, provider.DriverMega,
 		provider.DriverPCloud, provider.DriverICloudDrive, provider.DriverSFTP, provider.DriverSMB, provider.DriverS3,
+		provider.DriverBox, provider.DriverAzureBlob, provider.DriverSeafile,
 	}
 	var wantKeys []string
 	for _, driver := range drivers {

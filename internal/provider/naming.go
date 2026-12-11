@@ -153,6 +153,25 @@ func NamingRulesFor(driver DriverType) NamingRules {
 			CaseInsensitive:          false,
 			Source:                   "AWS S3 Object key naming guidelines（任意 UTF-8，key ≤ 1024 字节）",
 		}
+	case DriverBox:
+		return NamingRules{
+			Driver:                  driver,
+			InvalidChars:            `\/`,
+			ControlChars:            true,
+			TrailingSpaceDisallowed: true,
+			MaxComponentRunes:       255,
+			CaseInsensitive:         true,
+			Source:                  "Box 命名限制（/ 与 \\ 不可用，名称 ≤255 字符，大小写不敏感）",
+		}
+	case DriverAzureBlob:
+		return NamingRules{
+			Driver:                   driver,
+			ControlChars:             true,
+			MaxPathRunes:             1024,
+			ForbidPeriodOnlySegments: true,
+			CaseInsensitive:          false,
+			Source:                   "Azure Blob 命名规则（任意 UTF-8，blob 名称 ≤1024 字符）",
+		}
 	case DriverPan123:
 		return NamingRules{
 			Driver:             driver,
@@ -194,7 +213,7 @@ func NamingRulesFor(driver DriverType) NamingRules {
 			CaseInsensitive:   true,
 			Source:            "云盘通用规则（/ 为路径分隔符，名称 ≤255 字符，大小写不敏感）",
 		}
-	case DriverSFTP, DriverPCloud:
+	case DriverSFTP, DriverPCloud, DriverSeafile:
 		return NamingRules{
 			Driver:            driver,
 			InvalidChars:      unixInvalidNameChars,

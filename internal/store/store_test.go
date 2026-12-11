@@ -144,6 +144,36 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 		}
 	}
 
+	boxAzureSeafileMasked := MaskRemoteSecrets(Remote{
+		ID:     "rem-storage",
+		Name:   "Box Azure Seafile Secrets",
+		Driver: "azureblob",
+		Config: map[string]string{
+			"config_credentials": "{\"boxAppSettings\":{}}",
+			"key":                "azure-key",
+			"connection_string":  "AccountKey=secret",
+			"sas_url":            "https://acct/container?sv=1&sig=secret",
+			"library_key":        "seafile-library-key",
+			"account":            "acct",
+			"container":          "photos-01",
+			"library":            "My Library",
+		},
+	})
+	for _, secretKey := range []string{"config_credentials", "key", "connection_string", "sas_url", "library_key"} {
+		if boxAzureSeafileMasked.Config[secretKey] != "********" {
+			t.Fatalf("expected %q to be masked, got %q", secretKey, boxAzureSeafileMasked.Config[secretKey])
+		}
+	}
+	for k, want := range map[string]string{
+		"account":   "acct",
+		"container": "photos-01",
+		"library":   "My Library",
+	} {
+		if boxAzureSeafileMasked.Config[k] != want {
+			t.Fatalf("expected non-secret %q=%q, got %q", k, want, boxAzureSeafileMasked.Config[k])
+		}
+	}
+
 	// Create task referencing remote -> deleting remote must fail with ErrConflict
 	task := SyncTask{
 		ID:          "task-1",

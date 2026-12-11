@@ -73,7 +73,8 @@ func OfficialRcloneSupports(driver DriverType) bool {
 func officialRcloneType(driver DriverType) (string, bool) {
 	switch driver {
 	case DriverWebDAV, DriverSFTP, DriverSMB, DriverS3, DriverOneDrive,
-		DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive:
+		DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive,
+		DriverBox, DriverAzureBlob, DriverSeafile:
 		return string(driver), true
 	case DriverGDrive:
 		return "drive", true
@@ -205,6 +206,13 @@ func cryptExportTarget(base string, req CryptExportRequest, mode, root string) s
 		}
 		return formatRemoteSpec(base, joinRemotePath(bucket, root))
 	}
+	if req.Driver == DriverAzureBlob {
+		container := strings.Trim(strings.TrimSpace(req.Config["container"]), "/")
+		if container == "" {
+			container = "<container>"
+		}
+		return formatRemoteSpec(base, joinRemotePath(container, root))
+	}
 	return formatRemoteSpec(base, root)
 }
 
@@ -289,6 +297,20 @@ func cryptExportBaseSection(req CryptExportRequest, mode string) (map[string]str
 	case DriverICloudDrive:
 		copyKeys("apple_id")
 		notes = append(notes, "iCloud 需运行 rclone config reconnect 完成双重认证")
+	case DriverBox:
+		copyKeys("root_folder_id", "box_sub_type", "impersonate", "owned_by")
+		placeholder("config_credentials", "Box App config.json 内容，或改用 token")
+		placeholder("token", `运行 rclone authorize "box" 获取的 Token JSON`)
+	case DriverAzureBlob:
+		copyKeys("account", "endpoint", "tenant", "client_id", "chunk_size", "upload_concurrency", "directory_markers")
+		placeholder("key", "Storage Account Key")
+		placeholder("sas_url", "容器级或账户级 SAS URL")
+		placeholder("connection_string", "Azure Storage Connection String")
+		placeholder("client_secret", "Entra Client Secret")
+	case DriverSeafile:
+		copyKeys("url", "user", "library", "create_library")
+		placeholder("auth_token", "Seafile 账号 auth_token")
+		placeholder("library_key", "加密资料库密码（用 rclone obscure 生成）")
 	}
 	return vals, notes
 }

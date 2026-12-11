@@ -13,6 +13,8 @@ import (
 	"time"
 
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
+	_ "github.com/rclone/rclone/backend/azureblob"
+	_ "github.com/rclone/rclone/backend/box"
 	_ "github.com/rclone/rclone/backend/compress"
 	_ "github.com/rclone/rclone/backend/crypt"
 	_ "github.com/rclone/rclone/backend/dropbox"
@@ -21,6 +23,7 @@ import (
 	_ "github.com/rclone/rclone/backend/mega"
 	_ "github.com/rclone/rclone/backend/onedrive"
 	_ "github.com/rclone/rclone/backend/pcloud"
+	_ "github.com/rclone/rclone/backend/seafile"
 	_ "github.com/rclone/rclone/backend/sftp"
 	_ "github.com/rclone/rclone/backend/smb"
 	_ "github.com/rclone/rclone/backend/webdav"
@@ -49,6 +52,7 @@ type RcloneBackend struct {
 	pacer              *AdaptivePacer
 	httpPaced          bool
 	nutstore           bool
+	copyThenDelete     bool
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
@@ -96,6 +100,7 @@ func NewRcloneBackend(
 		insecureSkipVerify: insecureSkipVerify,
 		pacer:              pacer,
 		httpPaced:          driver == DriverS3,
+		copyThenDelete:     driver == DriverAzureBlob && !cryptEnabled && !compressionEnabled,
 		caps:               caps,
 		delta:              delta,
 		onClose:            onClose,
@@ -141,6 +146,11 @@ func (b *RcloneBackend) recordPacerOutcome(err error) error {
 
 func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled, compressionEnabled bool, rateLimitQPS float64) Capabilities {
 	caps := DefaultCapabilities(driver)
+	if driver == DriverAzureBlob && (cryptEnabled || compressionEnabled) {
+		// Wrappers cannot expose a reliable server-side Copy primitive, so
+		// directory/file moves must fall back to the engine's re-upload path.
+		caps.SupportsServerMove = false
+	}
 
 	if rfs != nil {
 		if driver == DriverWebDAV || driver == DriverSFTP {
@@ -163,6 +173,38 @@ func computeCapabilities(driver DriverType, rfs fs.Fs, cryptEnabled, compression
 			hashes := rfs.Hashes()
 			if !hashes.Contains(hash.MD5) && hashes.Contains(hash.SHA1) {
 				caps.PreferredHash = HashSHA1
+			}
+		}
+		if driver == DriverBox || driver == DriverAzureBlob || driver == DriverSeafile {
+			feats := rfs.Features()
+			switch driver {
+			case DriverBox:
+				if feats != nil {
+					caps.SupportsServerMove = feats.Move != nil && feats.DirMove != nil
+				}
+			case DriverAzureBlob:
+				// Azure has no native Move/DirMove. The adapter supplies a
+				// Copy+Delete implementation for plain (non-wrapped) remotes.
+				caps.SupportsServerMove = !cryptEnabled && !compressionEnabled && feats != nil && feats.Copy != nil
+			case DriverSeafile:
+				// Seafile 6.x has no DirMove. Downgrade the pair so a directory
+				// rename falls back cleanly instead of failing after a move.
+				if feats != nil {
+					caps.SupportsServerMove = feats.Move != nil && feats.DirMove != nil
+				}
+			}
+			caps.SupportsSetModTime = rfs.Precision() != fs.ModTimeNotSupported
+			hashes := rfs.Hashes()
+			switch {
+			case hashes.Contains(hash.MD5):
+				caps.PreferredHash = HashMD5
+			case hashes.Contains(hash.SHA1):
+				caps.PreferredHash = HashSHA1
+			default:
+				caps.PreferredHash = HashNone
+			}
+			if feats != nil && feats.OpenChunkWriter != nil {
+				caps.SupportsMultipartUpload = true
 			}
 		}
 	}
@@ -300,7 +342,8 @@ func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify
 
 func usesRcloneHTTP(driver DriverType) bool {
 	switch driver {
-	case DriverWebDAV, DriverOneDrive, DriverGDrive, DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive:
+	case DriverWebDAV, DriverOneDrive, DriverGDrive, DriverDropbox, DriverMega, DriverPCloud, DriverICloudDrive,
+		DriverBox, DriverAzureBlob, DriverSeafile:
 		return true
 	default:
 		return false
@@ -678,6 +721,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	})
 	if err == nil {
 		if feats == nil || feats.Move == nil {
+			if b.copyThenDelete && feats != nil && feats.Copy != nil {
+				return b.moveFileByCopy(ctx, rctx, obj, dstRel)
+			}
 			return ErrUnsupported
 		}
 		if moveErr := b.retryTransientAuth(ctx, func() error {
@@ -709,6 +755,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	}
 
 	if feats == nil || feats.DirMove == nil {
+		if b.copyThenDelete && feats != nil && feats.Copy != nil {
+			return b.moveDirByCopy(ctx, rctx, srcRel, dstRel)
+		}
 		return ErrUnsupported
 	}
 	if dmErr := b.retryTransientAuth(ctx, func() error {
@@ -718,6 +767,100 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 			return ErrUnsupported
 		}
 		return b.recordPacerOutcome(ClassifyError(dmErr))
+	}
+	b.recordPacerOutcome(nil)
+	return nil
+}
+
+// moveFileByCopy implements a server-side rename for object stores that expose
+// Copy but not Move (Azure Blob). The source is deleted only after the copy
+// succeeds, so a failed copy never loses data.
+func (b *RcloneBackend) moveFileByCopy(ctx context.Context, rctx context.Context, src fs.Object, dstRel string) error {
+	if src == nil {
+		return fmt.Errorf("%w: source object is missing", ErrNotFound)
+	}
+	if _, err := b.rfs.Features().Copy(rctx, src, dstRel); err != nil {
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+	if err := src.Remove(rctx); err != nil {
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+	b.recordPacerOutcome(nil)
+	return nil
+}
+
+// moveDirByCopy implements Copy+Delete for a whole directory tree. Every object
+// is copied before any source object is removed. Deletion then runs bottom-up
+// so a failure leaves the source tree available for recovery.
+func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context, srcRel, dstRel string) error {
+	var dirs []string
+	var files []string
+	var walk func(string) error
+	walk = func(dir string) error {
+		entries, err := b.rfs.List(rctx, dir)
+		if err != nil {
+			return err
+		}
+		for _, de := range entries {
+			rel := normalizeRemotePath(de.Remote())
+			if rel == "" || !ValidRelativePath(rel) {
+				return fmt.Errorf("invalid rclone path %q while copying %q", de.Remote(), srcRel)
+			}
+			if _, ok := de.(fs.Directory); ok {
+				dirs = append(dirs, rel)
+				if err := walk(rel); err != nil {
+					return err
+				}
+				continue
+			}
+			files = append(files, rel)
+		}
+		return nil
+	}
+	if err := walk(srcRel); err != nil {
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+
+	// Create every destination directory first, including empty subdirectories.
+	if err := b.rfs.Mkdir(rctx, dstRel); err != nil {
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+	for _, dir := range dirs {
+		target := dstRel + strings.TrimPrefix(dir, srcRel)
+		if err := b.rfs.Mkdir(rctx, target); err != nil {
+			return b.recordPacerOutcome(ClassifyError(err))
+		}
+	}
+
+	// Copy all files. Any failure aborts before source deletion.
+	for _, file := range files {
+		obj, err := b.rfs.NewObject(rctx, file)
+		if err != nil {
+			return b.recordPacerOutcome(ClassifyError(err))
+		}
+		target := dstRel + strings.TrimPrefix(file, srcRel)
+		if _, err := b.rfs.Features().Copy(rctx, obj, target); err != nil {
+			return b.recordPacerOutcome(ClassifyError(err))
+		}
+	}
+
+	// Delete source files, then directories bottom-up, then the root.
+	for _, file := range files {
+		obj, err := b.rfs.NewObject(rctx, file)
+		if err != nil {
+			return b.recordPacerOutcome(ClassifyError(err))
+		}
+		if err := obj.Remove(rctx); err != nil {
+			return b.recordPacerOutcome(ClassifyError(err))
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := b.rfs.Rmdir(rctx, dirs[i]); err != nil {
+			return b.recordPacerOutcome(ClassifyError(err))
+		}
+	}
+	if err := b.rfs.Rmdir(rctx, srcRel); err != nil {
+		return b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 	return nil
@@ -943,6 +1086,14 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
 		}
+	case DriverBox:
+		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
+			return algo, h
+		}
+	case DriverAzureBlob:
+		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
+			return algo, h
+		}
 	case DriverWebDAV, DriverSFTP:
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
@@ -1015,6 +1166,9 @@ func ClassifyError(err error) error {
 
 	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
 		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	if errors.Is(err, fs.ErrorPermissionDenied) {
+		return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
 	}
 	if errors.Is(err, fs.ErrorCantMove) || errors.Is(err, fs.ErrorCantDirMove) || errors.Is(err, fs.ErrorNotImplemented) {
 		return fmt.Errorf("%w: %v", ErrUnsupported, err)

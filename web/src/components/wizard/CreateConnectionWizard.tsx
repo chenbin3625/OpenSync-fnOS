@@ -107,6 +107,15 @@ import InternationalRcloneAuthFields, {
   defaultInternationalRcloneAuthState,
   type InternationalRcloneAuthState,
 } from './InternationalRcloneAuthFields';
+import RcloneStorageAuthFields from './RcloneStorageAuthFields';
+import {
+  buildAzureBlobConfig,
+  buildBoxConfig,
+  buildSeafileConfig,
+  defaultRcloneStorageAuthState,
+  rcloneStorageAuthStateFromRemote,
+  type RcloneStorageAuthState,
+} from './rcloneStorageConfig';
 import PikPakAuthFields, {
   buildPikPakConfig,
   createDefaultPikPakAuthState,
@@ -635,6 +644,7 @@ export interface DriverAuthState extends Cloud139AuthState, Pan115AuthState {
   guangyapan: GuangYaPanAuthValues;
   pikpak: PikPakAuthState;
   intl: InternationalRcloneAuthState;
+  rcloneStorage: RcloneStorageAuthState;
 }
 
 export function createDefaultDriverAuthState(): DriverAuthState {
@@ -824,6 +834,7 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     guangyapan: { ...DEFAULT_GUANGYAPAN_AUTH_VALUES },
     pikpak: createDefaultPikPakAuthState(),
     intl: defaultInternationalRcloneAuthState(),
+    rcloneStorage: defaultRcloneStorageAuthState(),
   };
 }
 
@@ -1110,6 +1121,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
       icloudClientId: cfg.client_id || '',
       icloudRegion: cfg.region === 'china' ? 'china' : 'global',
     },
+    rcloneStorage: rcloneStorageAuthStateFromRemote(rm),
   };
 }
 
@@ -1276,6 +1288,18 @@ export function validateAndBuildDriverConfig(params: {
     driver === 'iclouddrive'
   ) {
     const built = buildInternationalRcloneConfig(driver, state.intl, existingConfig ?? {});
+    if ('error' in built) return { error: built.error };
+    return { config: built.config };
+  } else if (driver === 'box') {
+    const built = buildBoxConfig(state.rcloneStorage.box, isEdit, existingConfig ?? {});
+    if ('error' in built) return { error: built.error };
+    return { config: built.config };
+  } else if (driver === 'azureblob') {
+    const built = buildAzureBlobConfig(state.rcloneStorage.azureBlob, isEdit, existingConfig ?? {});
+    if ('error' in built) return { error: built.error };
+    return { config: built.config };
+  } else if (driver === 'seafile') {
+    const built = buildSeafileConfig(state.rcloneStorage.seafile, isEdit, existingConfig ?? {});
     if ('error' in built) return { error: built.error };
     return { config: built.config };
   } else if (driver === 'wopan') {
@@ -2480,6 +2504,20 @@ export function DriverAuthPanel({
         isEdit={isEdit}
         proxyUrl={proxyUrl}
         insecureSkipVerify={/^(1|true|yes|on)$/i.test(existingConfig?.insecure_skip_verify?.trim() ?? '')}
+      />
+    );
+  }
+
+  if (driver === 'box' || driver === 'azureblob' || driver === 'seafile') {
+    return (
+      <RcloneStorageAuthFields
+        driver={driver}
+        state={state.rcloneStorage}
+        onChange={(patch) => onChange({ rcloneStorage: { ...state.rcloneStorage, ...patch } })}
+        isEdit={isEdit}
+        existingConfig={existingConfig ?? {}}
+        proxyUrl={proxyUrl}
+        disabled={!active}
       />
     );
   }
@@ -5201,10 +5239,14 @@ export default function CreateConnectionWizard({
         return;
       }
       const editingWopanDraft = driver === 'wopan' && draftRemoteRef.current?.driver === driver;
+      const editingRcloneStorageDraft =
+        (driver === 'box' || driver === 'azureblob' || driver === 'seafile') &&
+        draftRemoteRef.current?.driver === driver;
       const built = validateAndBuildDriverConfig({
         driver,
-        mode: editingWopanDraft ? 'edit' : 'create',
+        mode: editingWopanDraft || editingRcloneStorageDraft ? 'edit' : 'create',
         state: authState,
+        existingConfig: editingRcloneStorageDraft ? draftRemoteRef.current?.config : undefined,
       });
       if ('error' in built) {
         notify.warning(built.error);
@@ -5264,6 +5306,17 @@ export default function CreateConnectionWizard({
             wopanAccessToken: '',
             wopanHasRefreshToken: Boolean(config?.refresh_token),
             wopanHasAccessToken: Boolean(config?.access_token),
+          }));
+        }
+        if (driver === 'box' && authState.rcloneStorage.box.authMode === 'token') {
+          // Box refresh tokens are single-use. Do not resend the old token after
+          // the draft has been opened/browsed and rclone may have rotated it.
+          setAuthState((prev) => ({
+            ...prev,
+            rcloneStorage: {
+              ...prev.rcloneStorage,
+              box: { ...prev.rcloneStorage.box, token: '', hasToken: true },
+            },
           }));
         }
         if (connectionOnly) {

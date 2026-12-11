@@ -202,6 +202,10 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/remotes/sftp/hostkey", s.handleSFTPFetchHostKey)
 	protected.HandleFunc("POST /api/v1/remotes/s3/verify", s.handleS3Verify)
 	protected.HandleFunc("POST /api/v1/remotes/pikpak/verify", s.handlePikPakVerify)
+	protected.HandleFunc("POST /api/v1/remotes/box/verify", s.handleBoxVerify)
+	protected.HandleFunc("POST /api/v1/remotes/azureblob/verify", s.handleAzureBlobVerify)
+	protected.HandleFunc("POST /api/v1/remotes/seafile/auth-token", s.handleSeafileAuthToken)
+	protected.HandleFunc("POST /api/v1/remotes/seafile/verify", s.handleSeafileVerify)
 
 	// Tasks CRUD & runtime controls
 	protected.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
@@ -277,6 +281,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
 			"huaweidrive", "wps", "xunlei", "guangyapan", "pikpak", "onedrive", "gdrive",
 			"dropbox", "mega", "pcloud", "iclouddrive", "sftp", "smb", "s3",
+			"box", "azureblob", "seafile",
 		},
 	})
 }
@@ -514,6 +519,35 @@ func remoteTargetSummary(rem store.Remote) string {
 		default:
 			return "S3"
 		}
+	case string(provider.DriverBox):
+		root := strings.TrimSpace(rem.Config["root_folder_id"])
+		if root != "" && root != "0" {
+			return "Box · 根目录 " + root
+		}
+		return "Box"
+	case string(provider.DriverAzureBlob):
+		container := strings.TrimSpace(rem.Config["container"])
+		endpoint := redactURLCredentials(strings.TrimSpace(rem.Config["endpoint"]))
+		switch {
+		case endpoint != "" && container != "":
+			return strings.TrimRight(endpoint, "/") + "/" + container
+		case endpoint != "":
+			return endpoint
+		case container != "":
+			return "azureblob://" + container
+		default:
+			return "Azure Blob"
+		}
+	case string(provider.DriverSeafile):
+		base := redactURLCredentials(strings.TrimSpace(rem.Config["url"]))
+		library := strings.TrimSpace(rem.Config["library"])
+		if base != "" && library != "" {
+			return strings.TrimRight(base, "/") + " · " + library
+		}
+		if base != "" {
+			return base
+		}
+		return "Seafile"
 	case string(provider.DriverSFTP):
 		host := strings.TrimSpace(rem.Config["host"])
 		port := strings.TrimSpace(rem.Config["port"])
@@ -987,6 +1021,27 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		normalized, err := provider.NormalizeS3Config(req.Config)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_S3_CONFIG", err.Error())
+			return
+		}
+		req.Config = normalized
+	case string(provider.DriverBox):
+		normalized, err := provider.NormalizeBoxConfig(req.Config)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_BOX_CONFIG", err.Error())
+			return
+		}
+		req.Config = normalized
+	case string(provider.DriverAzureBlob):
+		normalized, err := provider.NormalizeAzureBlobConfig(req.Config)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_AZUREBLOB_CONFIG", err.Error())
+			return
+		}
+		req.Config = normalized
+	case string(provider.DriverSeafile):
+		normalized, err := provider.NormalizeSeafileConfig(req.Config)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_SEAFILE_CONFIG", err.Error())
 			return
 		}
 		req.Config = normalized

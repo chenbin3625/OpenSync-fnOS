@@ -25,7 +25,10 @@ export type DriverKey =
   | 'iclouddrive'
   | 'sftp'
   | 'smb'
-  | 's3';
+  | 's3'
+  | 'box'
+  | 'azureblob'
+  | 'seafile';
 export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional';
 
 export const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
@@ -199,6 +202,24 @@ export const DRIVER_META: Record<
     shortLabel: 'S3',
     color: 'light-blue',
     subtitle: 'AWS / R2 / MinIO / OSS',
+  },
+  box: {
+    label: 'Box',
+    shortLabel: 'Box',
+    color: 'blue',
+    subtitle: 'JWT / OAuth Token · SHA1',
+  },
+  azureblob: {
+    label: 'Azure Blob',
+    shortLabel: 'Azure',
+    color: 'light-blue',
+    subtitle: '连接串 / SAS / Entra · MD5',
+  },
+  seafile: {
+    label: 'Seafile',
+    shortLabel: 'Seafile',
+    color: 'teal',
+    subtitle: '账号 Token / 2FA · 加密资料库',
   },
 };
 
@@ -393,6 +414,9 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'sftp') return '0 表示不限速（局域网 / 自建 SSH 建议保持 0）';
   if (drv === 'smb') return '0 表示不额外限制请求频率（局域网共享建议保持 0）';
   if (drv === 's3') return '0 表示按默认速率（可按对象存储配额设置限频）';
+  if (drv === 'box') return '0 表示按 rclone 自适应退避；Box 共享 OAuth client 已进入退役期，建议使用 JWT';
+  if (drv === 'azureblob') return '0 表示按 Azure 存储账户限流自适应退避；大量小文件可适当降低并发';
+  if (drv === 'seafile') return '0 表示按 Seafile 服务端能力自适应；自建服务器建议保持默认';
   return '0 表示使用默认速率（不额外限制 API 请求频率）';
 }
 

@@ -6,12 +6,22 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 Box（JWT 服务账号 / OAuth Token）、Azure Blob（Account Key / SAS / Connection String / Entra / MSI）和 Seafile（账号 Token / 2FA / 加密资料库）三个 rclone 后端，复用既有 `RcloneBackend`。
+- Azure Blob 增加服务端 Copy + Delete 移动回退；文件与目录改名不重新上传内容，复制失败不删除源。
+- Seafile 增加 `POST /api/v1/remotes/seafile/auth-token`，支持两步验证换取账号 Auth Token，密码不落库。
+- 新增 Box / Azure Blob / Seafile 的连接验证、创建/编辑校验、能力说明、凭据脱敏与接入文档。
+
 ### 优化与修正
 
 - 同一本地目录的多个任务在首次同步及后续完整本地扫描时复用已完成的扫描快照（强制全量重扫除外）；本地变更、监听重建或过滤配置变化会自动失效。
 - 原始扫描快照可持久化到 SQLite。应用重启后仅「仅上传」任务在短期 TTL、监听静默、最近成功同步时间和 baseline 防误删门禁全部通过时复用，并自动补一次全量校验；双向与仅下载任务启动后强制重新扫描本地目录。
 - `tree_local` 新增 `snapshot_id` 溯源字段；进程内共享扫描覆盖上传、双向和下载任务，跨重启持久化复用仅用于仅上传任务。Schema 升至 v26。
 - 新增 10 万文件规模的共享扫描缓存基准，记录首次扫描与缓存命中后 materialize 的耗时和内存。
+- Box JWT 由 OpenSync 在打开连接时自动签发首个 access token，避免 rclone `NewFs` 缺少 token 的问题；JWT token 不写回数据库。
+- Azure 在 crypt/compress 包裹下自动降级服务端移动能力，避免不完整的 Copy+Delete 状态。
+- 更新 rclone 裁剪子集，按需引入 `backend/box`、`backend/azureblob`、`backend/seafile` 及其依赖。
 
 ---
 

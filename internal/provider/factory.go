@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,9 @@ type Factory struct {
 	huaweiCredentials  map[string]*huaweiDriveCredentials
 	rcloneOpen         func(context.Context, string) (fs.Fs, error)
 	pcloudTokenFetcher func(context.Context, string, string, string, string, bool) (string, error)
+	boxJWTTokenFunc    func(context.Context, string, map[string]string) (string, error)
+	boxJWTMu           sync.Mutex
+	boxJWTTokens       map[string]boxJWTCacheEntry
 
 	pacerMu        sync.Mutex
 	pacers         map[string]remotePacer
@@ -96,6 +100,11 @@ type remotePacer struct {
 	nutstore bool
 }
 
+type boxJWTCacheEntry struct {
+	token     string
+	expiresAt time.Time
+}
+
 // NewFactory creates a Backend Factory sharing storage (defaults to GlobalConfigStorage when nil),
 // optional global proxy resolver, and credential persistence callback.
 func NewFactory(
@@ -115,6 +124,7 @@ func NewFactory(
 		pacers:             make(map[string]remotePacer),
 		rcloneOpen:         fs.NewFs,
 		pcloudTokenFetcher: fetchPCloudAuthToken,
+		boxJWTTokens:       make(map[string]boxJWTCacheEntry),
 	}
 }
 
@@ -252,6 +262,10 @@ func NewCredentialUpdater(spec RemoteSpec, persist CredentialPersistFunc) func(m
 		keys = []string{"token"}
 	case DriverDropbox, DriverPCloud:
 		keys = []string{"token"}
+	case DriverBox:
+		if BoxAuthModeForConfig(spec.Config) == BoxAuthModeToken {
+			keys = []string{"token"}
+		}
 	case DriverMega:
 		keys = []string{"session_id", "master_key"}
 	case DriverICloudDrive:
@@ -416,7 +430,31 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 			return nil, err
 		}
 	}
+	if spec.Driver == DriverBox {
+		normalized, err := NormalizeBoxConfig(spec.Config)
+		if err != nil {
+			return nil, err
+		}
+		spec.Config = normalized
+	}
+	if spec.Driver == DriverAzureBlob {
+		normalized, err := NormalizeAzureBlobConfig(spec.Config)
+		if err != nil {
+			return nil, err
+		}
+		spec.Config = normalized
+	}
+	if spec.Driver == DriverSeafile {
+		normalized, err := NormalizeSeafileConfig(spec.Config)
+		if err != nil {
+			return nil, err
+		}
+		spec.Config = normalized
+	}
 	remoteRoot := normalizeRemotePath(spec.RemoteRoot)
+	if spec.Driver == DriverAzureBlob {
+		remoteRoot = normalizeRemotePath(AzureBlobRoot(spec.Config["container"], remoteRoot))
+	}
 
 	var persistFn ConfigPersistFunc
 	var persistUpdate func(map[string]string) error
@@ -560,7 +598,8 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		}
 		if spec.SkipCredentialRefresh {
 			baseValues["skip_credential_refresh"] = "true"
-			if spec.Driver == DriverOneDrive || spec.Driver == DriverGDrive || spec.Driver == DriverDropbox {
+			if spec.Driver == DriverOneDrive || spec.Driver == DriverGDrive ||
+				spec.Driver == DriverDropbox || spec.Driver == DriverBox {
 				var token OAuthToken
 				if json.Unmarshal([]byte(baseValues["token"]), &token) == nil {
 					token.RefreshToken = ""
@@ -569,6 +608,63 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 				}
 			}
 		}
+	}
+	if spec.Driver == DriverBox && BoxAuthModeForConfig(spec.Config) == BoxAuthModeJWT {
+		// rclone's Box NewFs expects a token in the section even for JWT auth;
+		// the backend's config callback is what signs the assertion and obtains
+		// the first access token. Reuse that callback so JWT semantics stay
+		// identical to the official rclone client.
+		cacheKey := fmt.Sprintf("%x", sha256.Sum256([]byte(
+			baseValues["config_credentials"]+"|"+baseValues["box_sub_type"]+"|"+baseValues["impersonate"],
+		)))
+		f.boxJWTMu.Lock()
+		cached := f.boxJWTTokens[cacheKey]
+		f.boxJWTMu.Unlock()
+		token := ""
+		if cached.token != "" && time.Now().Before(cached.expiresAt) {
+			token = cached.token
+		} else {
+			if f.boxJWTTokenFunc != nil {
+				token, err = f.boxJWTTokenFunc(ctx, baseSection, baseValues)
+			} else {
+				reg, findErr := fs.Find("box")
+				if findErr != nil || reg == nil || reg.Config == nil {
+					return nil, fmt.Errorf("box backend is not registered")
+				}
+				mapper := configmap.Simple(cloneStringMap(baseValues))
+				boxCtx := buildRcloneContext(ctx, effectiveProxy, insecureSkipVerify)
+				out, configErr := reg.Config(boxCtx, baseSection, mapper, fs.ConfigIn{})
+				if configErr != nil {
+					return nil, ClassifyError(fmt.Errorf("box JWT authentication: %w", configErr))
+				}
+				if out != nil {
+					return nil, fmt.Errorf("box JWT authentication unexpectedly requested interactive configuration")
+				}
+				token, _ = mapper.Get("token")
+			}
+			if strings.TrimSpace(token) != "" {
+				expiresAt := time.Now().Add(5 * time.Minute)
+				var oauthToken OAuthToken
+				if json.Unmarshal([]byte(token), &oauthToken) == nil && !oauthToken.Expiry.IsZero() {
+					expiresAt = oauthToken.Expiry
+				}
+				if refreshAt := expiresAt.Add(-time.Minute); refreshAt.After(time.Now()) {
+					expiresAt = refreshAt
+				} else {
+					expiresAt = time.Now().Add(30 * time.Second)
+				}
+				f.boxJWTMu.Lock()
+				if f.boxJWTTokens == nil {
+					f.boxJWTTokens = make(map[string]boxJWTCacheEntry)
+				}
+				f.boxJWTTokens[cacheKey] = boxJWTCacheEntry{token: token, expiresAt: expiresAt}
+				f.boxJWTMu.Unlock()
+			}
+		}
+		if strings.TrimSpace(token) == "" {
+			return nil, fmt.Errorf("%w: Box JWT authentication did not return a token", ErrAuthExpired)
+		}
+		baseValues["token"] = token
 	}
 	openers := rcloneOpeners{pacer: pacer, nutstore: nutstore}
 	switch spec.Driver {
@@ -2247,6 +2343,71 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 		}
 		if raw := strings.TrimSpace(spec.Config["etag_md5"]); raw != "" {
 			vals["etag_md5"] = canonicalS3ETagMD5Mode(raw)
+		}
+		if spec.RateLimitQPS > 0 {
+			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
+		}
+		if effectiveProxy != "" {
+			vals["proxy_url"] = effectiveProxy
+		}
+		if insecureSkipVerify {
+			vals["insecure_skip_verify"] = "true"
+		}
+
+	case DriverBox:
+		normalized, err := NormalizeBoxConfig(spec.Config)
+		if err != nil {
+			return nil, err
+		}
+		vals = cloneStringMap(normalized)
+		vals["type"] = "box"
+		delete(vals, "auth_mode")
+		delete(vals, "box_config_file")
+		delete(vals, "insecure_skip_verify")
+		if spec.RateLimitQPS > 0 {
+			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
+		}
+		if effectiveProxy != "" {
+			vals["proxy_url"] = effectiveProxy
+		}
+		if insecureSkipVerify {
+			vals["insecure_skip_verify"] = "true"
+		}
+
+	case DriverAzureBlob:
+		normalized, err := NormalizeAzureBlobConfig(spec.Config)
+		if err != nil {
+			return nil, err
+		}
+		vals = cloneStringMap(normalized)
+		vals["type"] = "azureblob"
+		delete(vals, "auth_mode")
+		delete(vals, "container")
+		delete(vals, "insecure_skip_verify")
+		if spec.RateLimitQPS > 0 {
+			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
+		}
+		if effectiveProxy != "" {
+			vals["proxy_url"] = effectiveProxy
+		}
+		if insecureSkipVerify {
+			vals["insecure_skip_verify"] = "true"
+		}
+
+	case DriverSeafile:
+		normalized, err := NormalizeSeafileConfig(spec.Config)
+		if err != nil {
+			return nil, err
+		}
+		vals = cloneStringMap(normalized)
+		vals["type"] = "seafile"
+		delete(vals, "insecure_skip_verify")
+		if rawKey := spec.Config["library_key"]; rawKey != "" {
+			obscured, err := EnsureObscured(rawKey)
+			if err != nil {
+				return nil, fmt.Errorf("obscure seafile library key: %w", err)
+			}
+			vals["library_key"] = obscured
 		}
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)
