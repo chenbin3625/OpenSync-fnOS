@@ -702,6 +702,21 @@ func (c *Client) findChildFresh(ctx context.Context, parentFID, name string) (En
 }
 
 func (c *Client) statEntry(ctx context.Context, relPath string) (Entry, error) {
+	return c.statEntryWithAncestors(ctx, relPath, false)
+}
+
+func (c *Client) resolveBatchParent(ctx context.Context, rel string) (string, error) {
+	entry, err := c.statEntryWithAncestors(ctx, rel, true)
+	if err != nil {
+		return "", mapError(err)
+	}
+	if !entry.IsDir {
+		return "", provider.ErrNotFound
+	}
+	return entry.FID, nil
+}
+
+func (c *Client) statEntryWithAncestors(ctx context.Context, relPath string, freshAncestors bool) (Entry, error) {
 	clean := cleanRelPath(relPath)
 	if clean == "" {
 		return Entry{
@@ -783,8 +798,8 @@ func (c *Client) statEntry(ctx context.Context, relPath string) (Entry, error) {
 		return Entry{}, os.ErrNotExist
 	}
 
-	entry, err := resolve(false)
-	if err != nil && fresh && len(parts) > 1 && errors.Is(err, os.ErrNotExist) {
+	entry, err := resolve(freshAncestors)
+	if err != nil && !freshAncestors && fresh && len(parts) > 1 && errors.Is(err, os.ErrNotExist) {
 		return resolve(true)
 	}
 	return entry, err

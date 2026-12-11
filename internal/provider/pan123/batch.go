@@ -42,15 +42,20 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 	ctx = provider.WithFreshMetadata(ctx)
 
 	groups := make(map[int64][]pan123BatchItem)
+	parents := make(map[string]string)
 	var order []int64
 	for i, req := range reqs {
 		if _, ok := parseBatchFID(req.Expected.RemoteID); !ok {
 			errs[i] = provider.ErrUnsupported
 			continue
 		}
-		parentFID, ok := parseBatchFID(req.Expected.ParentID)
-		if !ok {
+		parentFID, parseErr := strconv.ParseInt(strings.TrimSpace(req.Expected.ParentID), 10, 64)
+		if parseErr != nil || parentFID < 0 {
 			errs[i] = provider.ErrUnsupported
+			continue
+		}
+		if err := provider.CheckBatchSourceParent(ctx, parents, cleanRelPath(req.Path), strconv.FormatInt(parentFID, 10), c.resolveBatchParent); err != nil {
+			errs[i] = err
 			continue
 		}
 		if _, seen := groups[parentFID]; !seen {
@@ -69,14 +74,17 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 			}
 			continue
 		}
-		byID := make(map[int64]Entry, len(entries))
+		byName := make(map[string]Entry, len(entries))
 		for _, e := range entries {
-			byID[e.FID] = e
+			if _, duplicate := byName[e.Name]; duplicate {
+				byName[e.Name] = Entry{}
+				continue
+			}
+			byName[e.Name] = e
 		}
 		var submit []pan123BatchItem
 		for _, it := range items {
-			fid, _ := parseBatchFID(it.req.Expected.RemoteID)
-			current, ok := byID[fid]
+			current, ok := byName[path.Base(cleanRelPath(it.req.Path))]
 			if !ok {
 				// Already gone; the executor treats ErrNotFound as success.
 				errs[it.idx] = provider.ErrNotFound
@@ -141,15 +149,20 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	groups := make(map[[2]int64][]pan123MoveItem)
 	var order [][2]int64
 	dstFIDs := make(map[string]int64)
+	srcFIDs := make(map[string]string)
 
 	for i, req := range reqs {
 		if _, ok := parseBatchFID(req.Expected.RemoteID); !ok {
 			out[i].Err = provider.ErrUnsupported
 			continue
 		}
-		srcParentFID, ok := parseBatchFID(req.Expected.ParentID)
-		if !ok {
+		srcParentFID, parseErr := strconv.ParseInt(strings.TrimSpace(req.Expected.ParentID), 10, 64)
+		if parseErr != nil || srcParentFID < 0 {
 			out[i].Err = provider.ErrUnsupported
+			continue
+		}
+		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, cleanRelPath(req.Src), strconv.FormatInt(srcParentFID, 10), c.resolveBatchParent); err != nil {
+			out[i].Err = err
 			continue
 		}
 		dstParentRel := parentRelPath(req.Dst)
@@ -180,9 +193,13 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			}
 			continue
 		}
-		byID := make(map[int64]Entry, len(srcEntries))
+		byName := make(map[string]Entry, len(srcEntries))
 		for _, e := range srcEntries {
-			byID[e.FID] = e
+			if _, duplicate := byName[e.Name]; duplicate {
+				byName[e.Name] = Entry{}
+				continue
+			}
+			byName[e.Name] = e
 		}
 		var dstNames map[string]struct{}
 		if dstParentFID == srcParentFID {
@@ -200,8 +217,7 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 		}
 		var submit []pan123MoveItem
 		for _, it := range items {
-			fid, _ := parseBatchFID(it.req.Expected.RemoteID)
-			current, ok := byID[fid]
+			current, ok := byName[path.Base(cleanRelPath(it.req.Src))]
 			if !ok {
 				out[it.idx].Err = provider.ErrNotFound
 				continue
@@ -244,6 +260,17 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 		}
 	}
 	return out
+}
+
+func (c *Client) resolveBatchParent(ctx context.Context, rel string) (string, error) {
+	entry, err := c.StatEntry(ctx, rel)
+	if err != nil {
+		return "", mapError(err)
+	}
+	if !entry.IsDir {
+		return "", provider.ErrNotFound
+	}
+	return strconv.FormatInt(entry.FID, 10), nil
 }
 
 func parseBatchFID(raw string) (int64, bool) {

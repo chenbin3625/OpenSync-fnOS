@@ -34,12 +34,17 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 	ctx = provider.WithFreshMetadata(ctx)
 
 	groups := make(map[string][]int)
+	parents := make(map[string]string)
 	var order []string
 	for i, req := range reqs {
 		parentFID := strings.TrimSpace(req.Expected.ParentID)
 		fid := strings.TrimSpace(req.Expected.RemoteID)
 		if parentFID == "" || fid == "" {
 			errs[i] = provider.ErrUnsupported
+			continue
+		}
+		if err := provider.CheckBatchSourceParent(ctx, parents, normalizePath(req.Path), parentFID, c.ResolvePath); err != nil {
+			errs[i] = err
 			continue
 		}
 		if _, seen := groups[parentFID]; !seen {
@@ -58,15 +63,19 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 			}
 			continue
 		}
-		byID := make(map[string]FileItem, len(items))
+		byName := make(map[string]FileItem, len(items))
 		for _, item := range items {
-			byID[item.FID] = item
+			if _, duplicate := byName[item.FileName]; duplicate {
+				byName[item.FileName] = FileItem{}
+				continue
+			}
+			byName[item.FileName] = item
 		}
 		var submit []string
 		submitIdx := make(map[string]int)
 		for _, idx := range indexes {
 			req := reqs[idx]
-			current, ok := byID[strings.TrimSpace(req.Expected.RemoteID)]
+			current, ok := byName[path.Base(normalizePath(req.Path))]
 			if !ok {
 				errs[idx] = provider.ErrNotFound
 				continue
@@ -115,6 +124,7 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	groups := make(map[groupKey][]int)
 	var order []groupKey
 	dstFIDs := make(map[string]string)
+	srcFIDs := make(map[string]string)
 
 	for i, req := range reqs {
 		src := normalizePath(req.Src)
@@ -123,16 +133,15 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			out[i].Err = provider.ErrUnsupported
 			continue
 		}
-		srcParent, _ := splitParentBase(src)
 		dstParent, _ := splitParentBase(dst)
 		srcParentFID := strings.TrimSpace(req.Expected.ParentID)
 		if srcParentFID == "" {
-			fid, err := c.ResolvePath(provider.WithoutFreshMetadata(ctx), srcParent)
-			if err != nil {
-				out[i].Err = err
-				continue
-			}
-			srcParentFID = fid
+			out[i].Err = provider.ErrUnsupported
+			continue
+		}
+		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, src, srcParentFID, c.ResolvePath); err != nil {
+			out[i].Err = err
+			continue
 		}
 		dstParentFID, cached := dstFIDs[dstParent]
 		if !cached {
@@ -161,9 +170,13 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			}
 			continue
 		}
-		srcByID := make(map[string]FileItem, len(srcItems))
+		srcByName := make(map[string]FileItem, len(srcItems))
 		for _, item := range srcItems {
-			srcByID[item.FID] = item
+			if _, duplicate := srcByName[item.FileName]; duplicate {
+				srcByName[item.FileName] = FileItem{}
+				continue
+			}
+			srcByName[item.FileName] = item
 		}
 		var dstNames map[string]struct{}
 		if k.dstParent == k.srcParent {
@@ -184,7 +197,7 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 		submitIdx := make(map[string]int)
 		for _, idx := range indexes {
 			req := reqs[idx]
-			current, ok := srcByID[strings.TrimSpace(req.Expected.RemoteID)]
+			current, ok := srcByName[path.Base(normalizePath(req.Src))]
 			if !ok {
 				out[idx].Err = provider.ErrNotFound
 				continue

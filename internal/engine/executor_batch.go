@@ -227,7 +227,7 @@ func (s *execState) runRemoteDeleteBatch(batch []queuedAction) []queuedAction {
 		for i, qa := range submit {
 			err := errs[i]
 			switch {
-			case err == nil || errors.Is(err, provider.ErrNotFound):
+			case err == nil:
 				// The remote entry is gone; only the local bookkeeping is left.
 				a := qa.action
 				if commitErr := s.execWithRetry(func() error { return s.commitRemoteDelete(a, started) }); commitErr != nil {
@@ -236,6 +236,9 @@ func (s *execState) runRemoteDeleteBatch(batch []queuedAction) []queuedAction {
 					continue
 				}
 				s.succeedAction(qa)
+			case errors.Is(err, provider.ErrNotFound):
+				// A batch-level 404 may also be reported on individual results.
+				fallback = append(fallback, qa)
 			case isNonRetryableError(err):
 				s.failAction(qa, started, err)
 				failed = append(failed, qa)

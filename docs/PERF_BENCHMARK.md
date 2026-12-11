@@ -74,15 +74,15 @@ make bench-e2e-full
 
 ## 与上一版本对比（验收标准 3）
 
-```bash
-# 1. 在上一版本上生成基线
-git checkout v0.20.0
-go run -tags e2e_bench ./cmd/perfbench --scale=ci --runs=3 --label=v0.20.0 --out=baseline-v0.20.0.json
+在同一台机器上，用相同规模和场景分别记录两个版本的报告。首次使用性能基准时，先保存一份报告供下个版本对比。
 
-# 2. 回到新版本运行，并指向基线
-git checkout -
+```bash
+# 保存当前版本的基线
+go run -tags e2e_bench ./cmd/perfbench --scale=ci --runs=3 --label=v0.23.0 --out=baseline-v0.23.0.json
+
+# 在后续包含基准工具的版本中读取基线
 go run -tags e2e_bench ./cmd/perfbench --scale=ci --runs=3 \
-  --label=v0.21.0 --baseline=baseline-v0.20.0.json \
+  --baseline=baseline-v0.23.0.json \
   --out=perf-report.json --compare-out=perf-comparison.json
 ```
 

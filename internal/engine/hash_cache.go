@@ -15,12 +15,13 @@ import (
 const defaultLocalHashCacheEntries = 50000
 
 // localHashKey identifies one version of a local file's content for one hash
-// algorithm. It relies on the same identity tuple (dev, ino, size, mtime) that the
-// scanner already trusts when it reuses hashes from tree_local.
+// algorithm. On Linux, ctime also invalidates a cached hash when a writer
+// restores the original mtime after replacing the content.
 type localHashKey struct {
 	dev, ino uint64
 	size     int64
 	mtimeNs  int64
+	ctimeNs  int64
 	algo     provider.HashAlgo
 }
 
@@ -33,7 +34,10 @@ func localHashKeyFromInfo(fi os.FileInfo, algo provider.HashAlgo) (localHashKey,
 		// Without a stable inode the tuple could alias unrelated files.
 		return localHashKey{}, false
 	}
-	return localHashKey{dev: dev, ino: ino, size: fi.Size(), mtimeNs: fi.ModTime().UnixNano(), algo: algo}, true
+	return localHashKey{
+		dev: dev, ino: ino, size: fi.Size(), mtimeNs: fi.ModTime().UnixNano(),
+		ctimeNs: localChangeTimeNs(fi), algo: algo,
+	}, true
 }
 
 type localHashFlight struct {

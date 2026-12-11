@@ -2,6 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"path"
 	"strings"
 )
@@ -92,6 +95,28 @@ func BatchParentPath(rel string) string {
 		return rel[:i]
 	}
 	return ""
+}
+
+// CheckBatchSourceParent resolves each source directory path against the live
+// backend once per request group. An ID from the scan can still be accessible
+// after its directory has been moved or replaced.
+func CheckBatchSourceParent(ctx context.Context, parents map[string]string, source, expected string, resolve func(context.Context, string) (string, error)) error {
+	parent := BatchParentPath(source)
+	current, ok := parents[parent]
+	if !ok {
+		var err error
+		current, err = resolve(WithFreshMetadata(ctx), parent)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+			current = ""
+		} else if err != nil {
+			return err
+		}
+		parents[parent] = current
+	}
+	if expected != current {
+		return fmt.Errorf("%w: parent of %q has been replaced", ErrRemoteChanged, source)
+	}
+	return nil
 }
 
 // BatchGroup is a set of request indexes that share one or two parent paths.

@@ -475,6 +475,21 @@ func (c *Client) statChildFresh(ctx context.Context, parentID, name string) (fil
 }
 
 func (c *Client) statEntry(ctx context.Context, relPath string) (fileEntry, error) {
+	return c.statEntryWithAncestors(ctx, relPath, false)
+}
+
+func (c *Client) resolveBatchParent(ctx context.Context, rel string) (string, error) {
+	entry, err := c.statEntryWithAncestors(ctx, rel, true)
+	if err != nil {
+		return "", mapError(err)
+	}
+	if !entry.IsDir {
+		return "", provider.ErrNotFound
+	}
+	return entry.FileID, nil
+}
+
+func (c *Client) statEntryWithAncestors(ctx context.Context, relPath string, freshAncestors bool) (fileEntry, error) {
 	clean := cleanRelPath(relPath)
 	if clean == "" {
 		return fileEntry{
@@ -557,8 +572,8 @@ func (c *Client) statEntry(ctx context.Context, relPath string) (fileEntry, erro
 		return fileEntry{}, provider.ErrNotFound
 	}
 
-	entry, err := resolve(false)
-	if err != nil && fresh && len(parts) > 1 && errors.Is(err, provider.ErrNotFound) {
+	entry, err := resolve(freshAncestors)
+	if err != nil && !freshAncestors && fresh && len(parts) > 1 && errors.Is(err, provider.ErrNotFound) {
 		return resolve(true)
 	}
 	return entry, err

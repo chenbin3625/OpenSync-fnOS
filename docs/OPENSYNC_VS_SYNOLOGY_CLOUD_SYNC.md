@@ -2,6 +2,8 @@
 
 ## 研究口径
 
+本文记录 v0.23.0 差距改进之前的功能和测试基线。已交付的改进见 [v0.23.0 更新日志](../CHANGELOG.md#v0230---2026-12-11)。
+
 本文基于当前工作区中的 OpenSync-fnOS 源码、测试和实际运行结果，结合 Synology 当前公开规格、帮助中心、冲突 FAQ、文件属性说明、不同云服务限制说明、白皮书和发布日志整理。
 
 OpenSync-fnOS 的结论以源码行为为准。Cloud Sync 是闭源软件，公开资料只能证明官方声明和可观察行为，不能证明其私有队列、锁、事务、重试和崩溃恢复实现。涉及 Cloud Sync 内部实现的内容均使用“公开资料显示”“官方未公开”这类表述。
@@ -348,5 +350,4 @@ go test ./internal/engine -run TestScale100KComputeDiff -count=1 -v
 go test ./internal/store -run TestScale100KSQLiteTrees -count=1 -v
 ```
 
-三组命令均通过。当前工作区在报告生成前已有多处未提交修改，报告只新增了本文件，没有覆盖或回退这些已有修改。
-
+三组命令均通过。测试使用当时的 OpenSync-fnOS 工作区。

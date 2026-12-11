@@ -2503,3 +2503,45 @@ func TestBatchDeleteAndMoveIfUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchMutationsRequireObservedSourcePath(t *testing.T) {
+	ctx := t.Context()
+	mock := newTestQuarkServer(t)
+	top := mock.addDir(RootFID, "top")
+	src := mock.addDir(top, "src")
+	empty := mock.addDir(src, "empty")
+	mock.addDir(RootFID, "dst")
+	client := mock.newClient()
+	const observedPath = "top/src/empty"
+	expected, err := client.Stat(ctx, observedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs := []provider.BatchDeleteRequest{{Path: observedPath, Expected: expected}}
+
+	mock.mu.Lock()
+	mock.files[empty].Name = "renamed"
+	mock.mu.Unlock()
+	if err := client.BatchDeleteIfUnchanged(ctx, reqs)[0]; !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("delete through old name: %v", err)
+	}
+	mock.addDir(src, "empty")
+	if err := client.BatchDeleteIfUnchanged(ctx, reqs)[0]; !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("delete through replaced path: %v", err)
+	}
+
+	mock.mu.Lock()
+	mock.files[empty].Name = "other"
+	mock.files[top].Name = "moved"
+	mock.mu.Unlock()
+	if err := client.BatchDeleteIfUnchanged(ctx, reqs)[0]; !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("delete through moved ancestor: %v", err)
+	}
+	move := []provider.BatchMoveRequest{{Src: observedPath, Dst: "dst/empty", Expected: expected}}
+	if err := client.BatchMoveIfUnchanged(ctx, move)[0].Err; !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("move through moved ancestor: %v", err)
+	}
+	if mock.deleteCalls.Load() != 0 || mock.moveCalls.Load() != 0 {
+		t.Fatal("stale paths reached a mutation endpoint")
+	}
+}

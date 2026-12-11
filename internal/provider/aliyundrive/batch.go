@@ -75,12 +75,17 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 	}
 
 	groups := make(map[string][]aliyunDeleteItem)
+	parents := make(map[string]string)
 	var order []string
 	for i, req := range reqs {
 		fid := strings.TrimSpace(req.Expected.RemoteID)
 		parentID := strings.TrimSpace(req.Expected.ParentID)
 		if fid == "" || parentID == "" {
 			errs[i] = provider.ErrUnsupported
+			continue
+		}
+		if err := provider.CheckBatchSourceParent(ctx, parents, cleanRelPath(req.Path), parentID, c.resolveBatchParent); err != nil {
+			errs[i] = err
 			continue
 		}
 		if _, seen := groups[parentID]; !seen {
@@ -99,13 +104,17 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 			}
 			continue
 		}
-		byID := make(map[string]fileEntry, len(entries))
+		byName := make(map[string]fileEntry, len(entries))
 		for _, e := range entries {
-			byID[e.FileID] = e
+			if _, duplicate := byName[e.Name]; duplicate {
+				byName[e.Name] = fileEntry{}
+				continue
+			}
+			byName[e.Name] = e
 		}
 		var submit []aliyunDeleteItem
 		for _, it := range items {
-			current, ok := byID[strings.TrimSpace(it.req.Expected.RemoteID)]
+			current, ok := byName[path.Base(cleanRelPath(it.req.Path))]
 			if !ok {
 				errs[it.idx] = provider.ErrNotFound
 				continue
@@ -189,10 +198,16 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	}
 
 	dstFIDs := make(map[string]string)
+	srcFIDs := make(map[string]string)
 	items := make([]aliyunMoveItem, 0, len(reqs))
 	for i, req := range reqs {
-		if strings.TrimSpace(req.Expected.RemoteID) == "" {
+		srcParent := strings.TrimSpace(req.Expected.ParentID)
+		if strings.TrimSpace(req.Expected.RemoteID) == "" || srcParent == "" {
 			out[i].Err = provider.ErrUnsupported
+			continue
+		}
+		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, cleanRelPath(req.Src), srcParent, c.resolveBatchParent); err != nil {
+			out[i].Err = err
 			continue
 		}
 		dstParentRel := parentRelPath(cleanRelPath(req.Dst))
@@ -213,10 +228,6 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	srcByParent := make(map[string][]int)
 	for j, it := range items {
 		parentID := strings.TrimSpace(it.req.Expected.ParentID)
-		if parentID == "" {
-			out[it.idx].Err = provider.ErrUnsupported
-			continue
-		}
 		srcByParent[parentID] = append(srcByParent[parentID], j)
 	}
 	verified := make([]bool, len(items))
@@ -229,13 +240,17 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			}
 			continue
 		}
-		byID := make(map[string]fileEntry, len(entries))
+		byName := make(map[string]fileEntry, len(entries))
 		for _, e := range entries {
-			byID[e.FileID] = e
+			if _, duplicate := byName[e.Name]; duplicate {
+				byName[e.Name] = fileEntry{}
+				continue
+			}
+			byName[e.Name] = e
 		}
 		for _, j := range indexes {
 			it := items[j]
-			current, ok := byID[strings.TrimSpace(it.req.Expected.RemoteID)]
+			current, ok := byName[path.Base(cleanRelPath(it.req.Src))]
 			if !ok {
 				out[it.idx].Err = provider.ErrNotFound
 				continue

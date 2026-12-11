@@ -2124,7 +2124,7 @@ func (s *Scheduler) executeTaskRun(
 		scan := func() (map[string]LocalEntry, LocalScanReport, error) {
 			return scanLocalRootWithNFC(scanCtx, localRoot, ignore, baseline, caps.PreferredHash, sizeFilter, spec.NormalizeNFC)
 		}
-		if spec.Mode == ModeUploadOnly && len(baseline) == 0 && len(existingLocal) == 0 &&
+		if spec.Mode == ModeUploadOnly && !hasCompletedFull && len(baseline) == 0 && len(existingLocal) == 0 &&
 			!forceFullScan && triggerType != TriggerWatch && rootIno != 0 && watchComplete && !w.HasDirty(spec.ID) {
 			rules, _ := json.Marshal(spec.IgnoreRules)
 			key := initialLocalScanKey{rootPath: localRoot.Name(), rules: string(rules), dev: rootDev, ino: rootIno, sizeFilter: sizeFilter, normalizeNFC: spec.NormalizeNFC}
