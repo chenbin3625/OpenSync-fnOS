@@ -35,6 +35,20 @@ func decodeCapabilityReport(t *testing.T, rec *httptest.ResponseRecorder) capabi
 	return resp.Data
 }
 
+func decodeDriverCapabilityReport(t *testing.T, rec *httptest.ResponseRecorder) driverCapabilityReport {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("driver capabilities status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Data driverCapabilityReport `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode driver capabilities: %v", err)
+	}
+	return resp.Data
+}
+
 func capabilityItemByKey(t *testing.T, report capabilityReport, key string) capabilityItem {
 	t.Helper()
 	for _, item := range report.Items {
@@ -44,6 +58,35 @@ func capabilityItemByKey(t *testing.T, report capabilityReport, key string) capa
 	}
 	t.Fatalf("capability item %q missing from %+v", key, report.Items)
 	return capabilityItem{}
+}
+
+func TestDriverCapabilitiesUseDriverDefaults(t *testing.T) {
+	srv, _ := setupTestServer(t, true)
+	handler := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/drivers/onedrive/capabilities", nil))
+	report := decodeDriverCapabilityReport(t, rec)
+
+	if report.Driver != string(provider.DriverOneDrive) || report.Source != capabilitySourceStatic {
+		t.Fatalf("driver capabilities = %+v", report)
+	}
+	if report.PollingIntervalSec != 120 {
+		t.Fatalf("polling = %d, want 120 for a delta-capable driver", report.PollingIntervalSec)
+	}
+	if len(report.Items) == 0 {
+		t.Fatal("driver capabilities returned no items")
+	}
+	delta := capabilityItemByKey(t, capabilityReport{Items: report.Items}, "delta")
+	if !delta.Supported {
+		t.Fatalf("onedrive delta item = %+v", delta)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/drivers/unknown/capabilities", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown driver status = %d, want 400", rec.Code)
+	}
 }
 
 func TestRemoteCapabilitiesReflectOpenedBackend(t *testing.T) {

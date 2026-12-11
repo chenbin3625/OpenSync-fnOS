@@ -160,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/v1/remotes/{id}/browse", s.handleBrowseRemote)
 	protected.HandleFunc("POST /api/v1/remotes/{id}/crypt-export", s.handleExportRemoteCrypt)
 	protected.HandleFunc("GET /api/v1/remotes/{id}/capabilities", s.handleRemoteCapabilities)
+	protected.HandleFunc("GET /api/v1/drivers/{driver}/capabilities", s.handleDriverCapabilities)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/device", s.handleOneDriveStartDevice)
 	protected.HandleFunc("GET /api/v1/remotes/oauth/onedrive/device/{sid}", s.handleOneDrivePollDevice)
 	protected.HandleFunc("POST /api/v1/remotes/oauth/onedrive/auth-url", s.handleOneDriveAuthURL)

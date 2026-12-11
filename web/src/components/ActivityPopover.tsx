@@ -170,9 +170,7 @@ export default function ActivityPopover({
 
         <div className="cs-popover-section">
           <div className="cs-popover-section-head">
-            <Text strong>
-              正在传输（{activeTransfers.length}）
-            </Text>
+            <Text strong>正在传输</Text>
             {activeTransfers.length > 4 && (
               <Text size="small" type="tertiary">
                 仅展示前 4 项

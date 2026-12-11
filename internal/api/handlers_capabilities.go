@@ -64,6 +64,48 @@ type capabilityReport struct {
 	Recommendations       []capabilityRecommendation `json:"recommendations"`
 }
 
+// driverCapabilityReport describes a driver's default capabilities before a
+// connection exists. It intentionally omits connection-specific task data.
+type driverCapabilityReport struct {
+	Driver                string           `json:"driver"`
+	Source                string           `json:"source"`
+	PollingIntervalSec    int              `json:"polling_interval_sec"`
+	FullRescanIntervalSec int              `json:"full_rescan_interval_sec"`
+	Items                 []capabilityItem `json:"items"`
+}
+
+func (s *Server) handleDriverCapabilities(w http.ResponseWriter, r *http.Request) {
+	driver, err := provider.ParseDriverType(r.PathValue("driver"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "UNSUPPORTED_DRIVER", err.Error())
+		return
+	}
+
+	var fullRescan time.Duration
+	if settings, serr := s.store.GetSettings(r.Context()); serr == nil {
+		fullRescan = settings.EffectiveFullRescanInterval()
+	}
+	writeData(w, http.StatusOK, buildDriverCapabilityReport(driver, fullRescan))
+}
+
+func buildDriverCapabilityReport(driver provider.DriverType, fullRescan time.Duration) driverCapabilityReport {
+	rem := store.Remote{Driver: string(driver)}
+	caps := staticRemoteCapabilities(rem, driver)
+	polling := 1800
+	if caps.SupportsDelta {
+		polling = 120
+	}
+	rem.PollingIntervalSec = polling
+
+	return driverCapabilityReport{
+		Driver:                string(driver),
+		Source:                capabilitySourceStatic,
+		PollingIntervalSec:    polling,
+		FullRescanIntervalSec: int(fullRescan / time.Second),
+		Items:                 capabilityItems(rem, driver, caps, polling, fullRescan),
+	}
+}
+
 // handleRemoteCapabilities reports the storage capabilities of a connection
 // and what they mean for syncing. It opens the backend to read the resolved
 // capabilities (WebDAV/SFTP probe hashes and mtime support at open time) and

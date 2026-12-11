@@ -841,21 +841,6 @@ h4.semi-typography.cs-kpi-value {
    Responsive Layout Primitives (Grids, Filters, Mobile Cards)
    ========================================================= */
 
-.cs-cap-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 24px;
-}
-
-.cs-cap-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--semi-color-border);
-  min-width: 0;
-}
-
 .cs-cap-head {
   display: flex;
   align-items: center;
@@ -863,8 +848,50 @@ h4.semi-typography.cs-kpi-value {
   gap: 8px;
 }
 
-.cs-cap-impact {
-  word-break: break-word;
+.cs-cap-tip-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--semi-color-text-2);
+  cursor: help;
+}
+
+.cs-cap-tip-icon:hover {
+  color: var(--semi-color-primary);
+}
+
+.cs-cap-tooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-width: 80vw;
+}
+
+.cs-cap-tooltip-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cs-cap-tooltip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+}
+
+.cs-cap-tooltip-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cs-cap-tooltip-item .semi-typography {
+  min-width: 0;
 }
 
 .cs-cap-recs {
@@ -878,12 +905,6 @@ h4.semi-typography.cs-kpi-value {
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-@media (max-width: 767px) {
-  .cs-cap-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 .cs-grid-2 {

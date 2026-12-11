@@ -140,7 +140,7 @@ import {
   type S3EtagMd5Default,
   type S3ListVersionDefault,
 } from './s3Config';
-import { CapabilityRecommendations } from '../ProviderCapabilities';
+import { CapabilityRecommendations, DriverCapabilityTip } from '../ProviderCapabilities';
 
 const { Text } = Typography;
 
@@ -4816,16 +4816,21 @@ export function ProviderPickerWall({
                 <Card.Meta
                   avatar={<ProviderIcon driver={drv} size="md" framed />}
                   title={
-                    <Text
-                      strong
-                      ellipsis={{ showTooltip: true }}
-                      style={{
-                        display: 'block',
-                        color: isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-text-0)',
-                      }}
-                    >
-                      {meta.label}
-                    </Text>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Text
+                        strong
+                        ellipsis={{ showTooltip: true }}
+                        style={{
+                          display: 'block',
+                          flex: 1,
+                          minWidth: 0,
+                          color: isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-text-0)',
+                        }}
+                      >
+                        {meta.label}
+                      </Text>
+                      <DriverCapabilityTip driver={drv} />
+                    </span>
                   }
                   description={
                     <Text size="small" type="tertiary" ellipsis={{ showTooltip: true }}>

@@ -326,6 +326,14 @@ export interface RemoteCapabilityReport {
   recommendations: CapabilityRecommendation[];
 }
 
+export interface DriverCapabilityReport {
+  driver: string;
+  source: 'driver_default';
+  polling_interval_sec: number;
+  full_rescan_interval_sec: number;
+  items: CapabilityItem[];
+}
+
 export interface OneDriveDeviceStartResult {
   session_id: string;
   user_code: string;
@@ -1215,6 +1223,8 @@ export const api = {
     }),
   getRemoteCapabilities: (id: string, signal?: AbortSignal) =>
     request<RemoteCapabilityReport>(`api/v1/remotes/${encodeURIComponent(id)}/capabilities`, { signal }),
+  getDriverCapabilities: (driver: DriverKey, signal?: AbortSignal) =>
+    request<DriverCapabilityReport>(`api/v1/drivers/${encodeURIComponent(driver)}/capabilities`, { signal }),
   browseRemote: (id: string, path = '') =>
     request<RemoteBrowseResult>(
       `api/v1/remotes/${encodeURIComponent(id)}/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`,

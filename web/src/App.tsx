@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Badge,
@@ -23,7 +23,6 @@ import {
   IconChevronDown,
   IconClose,
   IconHistory,
-  IconKey,
   IconLock,
   IconMenu,
   IconMoon,
@@ -56,26 +55,38 @@ import {
   getBadgeTypeForStatus,
   type StatusTone,
 } from './components/SemiFeedback';
-import CryptGuideModal from './components/modals/CryptGuideModal';
-import ConflictDiffModal from './components/modals/ConflictDiffModal';
-import GlobalHistoryModal from './components/modals/GlobalHistoryModal';
-import GlobalSettingsModal from './components/modals/GlobalSettingsModal';
-import ReauthRemoteModal from './components/modals/ReauthRemoteModal';
-import TaskEditModal from './components/modals/TaskEditModal';
-import UpdateModal from './components/modals/UpdateModal';
-import ConnectionHistoryTab from './components/tabs/ConnectionHistoryTab';
-import ConnectionSettingsTab from './components/tabs/ConnectionSettingsTab';
-import OverviewTab from './components/tabs/OverviewTab';
-import TaskListTab from './components/tabs/TaskListTab';
-import CreateConnectionWizard, {
-  ProviderPickerWall,
-} from './components/wizard/CreateConnectionWizard';
+
+const CreateConnectionWizard = lazy(() => import('./components/wizard/CreateConnectionWizard'));
+const ProviderPickerWall = lazy(() =>
+  import('./components/wizard/CreateConnectionWizard').then((module) => ({
+    default: module.ProviderPickerWall,
+  })),
+);
+const CryptGuideModal = lazy(() => import('./components/modals/CryptGuideModal'));
+const ConflictDiffModal = lazy(() => import('./components/modals/ConflictDiffModal'));
+const GlobalHistoryModal = lazy(() => import('./components/modals/GlobalHistoryModal'));
+const GlobalSettingsModal = lazy(() => import('./components/modals/GlobalSettingsModal'));
+const ReauthRemoteModal = lazy(() => import('./components/modals/ReauthRemoteModal'));
+const TaskEditModal = lazy(() => import('./components/modals/TaskEditModal'));
+const UpdateModal = lazy(() => import('./components/modals/UpdateModal'));
+const ConnectionHistoryTab = lazy(() => import('./components/tabs/ConnectionHistoryTab'));
+const ConnectionSettingsTab = lazy(() => import('./components/tabs/ConnectionSettingsTab'));
+const OverviewTab = lazy(() => import('./components/tabs/OverviewTab'));
+const TaskListTab = lazy(() => import('./components/tabs/TaskListTab'));
 
 const { Text } = Typography;
 
 const THEME_STORAGE_KEY = 'opensync-theme';
 const SELECTED_REMOTE_KEY = 'opensync-selected-remote';
 const DISMISSED_UPDATE_KEY = 'opensync-dismissed-update';
+
+function TabLoading(): JSX.Element {
+  return (
+    <div className="cs-tab-pane" style={{ padding: 24, color: 'var(--semi-color-text-2)' }}>
+      正在加载…
+    </div>
+  );
+}
 
 type ConnectionTabKey = 'overview' | 'tasks' | 'schedule' | 'settings' | 'history';
 type GlobalHistoryTabKey = 'logs' | 'conflicts' | 'runs';
@@ -982,17 +993,6 @@ export default function App() {
                 >
                   恢复全部连接
                 </Dropdown.Item>
-                <Dropdown.Divider />
-                <Dropdown.Item
-                  icon={<IconKey />}
-                  disabled={!selectedRemote}
-                  onClick={() => {
-                    if (inDrawer) setMobileDrawerOpen(false);
-                    if (selectedRemote) setReauthRemote(selectedRemote);
-                  }}
-                >
-                  编辑连接与凭据
-                </Dropdown.Item>
                 {selectedRemote?.crypt_enabled && (
                   <Dropdown.Item
                     icon={<IconLock />}
@@ -1008,7 +1008,7 @@ export default function App() {
             }
           >
             <span>
-              <Tooltip content="批量管理与凭据维护" position="top">
+              <Tooltip content="全局操作" position="top">
                 <Button
                   size="small"
                   theme="borderless"
@@ -1016,9 +1016,9 @@ export default function App() {
                   icon={<IconChevronDown />}
                   iconPosition="right"
                   loading={bulkActionLoading}
-                  aria-label="管理连接"
+                  aria-label="全局操作"
                 >
-                  管理
+                  全局
                 </Button>
               </Tooltip>
             </span>
@@ -1149,11 +1149,13 @@ export default function App() {
               className="cs-cold-start-card"
               style={{ borderColor: 'var(--semi-color-border)' }}
             >
-              <ProviderPickerWall
-                title="选择云提供商以创建第一个同步连接"
-                subtitle="选择提供商后，可在向导中填写账号凭据、选择同步目录和配置加密。"
-                onSelectDriver={(driver) => openWizard(driver)}
-              />
+              <Suspense fallback={<TabLoading />}>
+                <ProviderPickerWall
+                  title="选择云提供商以创建第一个同步连接"
+                  subtitle="选择提供商后，可在向导中填写账号凭据、选择同步目录和配置加密。"
+                  onSelectDriver={(driver) => openWizard(driver)}
+                />
+              </Suspense>
             </Card>
 
             <div className="cs-cold-start-footer">
@@ -1301,7 +1303,7 @@ export default function App() {
                             }
                             onClick={() => void handleRunRemote(selectedRemote)}
                           >
-                            立即同步
+                            启动
                           </Button>
                           {selectedHealth.allPaused ? (
                             <Button
@@ -1312,7 +1314,7 @@ export default function App() {
                               loading={bulkActionLoading}
                               onClick={() => void handleResumeRemote(selectedRemote)}
                             >
-                              全部恢复
+                              恢复
                             </Button>
                           ) : (
                             <Button
@@ -1324,7 +1326,7 @@ export default function App() {
                               disabled={selectedTasks.length === 0}
                               onClick={() => void handlePauseRemote(selectedRemote)}
                             >
-                              全部暂停
+                              暂停
                             </Button>
                           )}
                         </>
@@ -1356,7 +1358,7 @@ export default function App() {
                         }
                         onClick={() => void handleRunRemote(selectedRemote)}
                       >
-                        立即同步
+                        启动
                       </Button>
                       {selectedHealth.allPaused ? (
                         <Button
@@ -1367,7 +1369,7 @@ export default function App() {
                           loading={bulkActionLoading}
                           onClick={() => void handleResumeRemote(selectedRemote)}
                         >
-                          全部恢复
+                          恢复
                         </Button>
                       ) : (
                         <Button
@@ -1379,7 +1381,7 @@ export default function App() {
                           disabled={selectedTasks.length === 0}
                           onClick={() => void handlePauseRemote(selectedRemote)}
                         >
-                          全部暂停
+                          暂停
                         </Button>
                       )}
                     </div>
@@ -1454,7 +1456,7 @@ export default function App() {
                           }
                           onClick={() => void handleRunRemote(selectedRemote)}
                         >
-                          立即同步
+                          启动
                         </Button>
                         {selectedHealth.allPaused ? (
                           <Button
@@ -1465,7 +1467,7 @@ export default function App() {
                             loading={bulkActionLoading}
                             onClick={() => void handleResumeRemote(selectedRemote)}
                           >
-                            全部恢复
+                            恢复
                           </Button>
                         ) : (
                           <Button
@@ -1477,7 +1479,7 @@ export default function App() {
                             disabled={selectedTasks.length === 0}
                             onClick={() => void handlePauseRemote(selectedRemote)}
                           >
-                            全部暂停
+                            暂停
                           </Button>
                         )}
                         <Tooltip content="刷新连接与任务状态" position="bottomRight">
@@ -1497,27 +1499,29 @@ export default function App() {
                 >
                   <TabPane tab="总览" itemKey="overview">
                     <div className="cs-tab-pane">
-                      <OverviewTab
-                        remote={selectedRemote}
-                        tasks={selectedTasks}
-                        tasksLoading={tasksLoading}
-                        stats={stats}
-                        statsLoading={statsLoading}
-                        activeTransfers={transferSnapshot.transfers}
-                        taskProgress={transferSnapshot.task_progress ?? []}
-                        conflictCount={selectedConflictCount}
-                        onRefreshAll={refreshAll}
-                        onOpenReauth={(r) => setReauthRemote(r)}
-                        onSwitchTab={handleSwitchTab}
-                        onCreateTask={() => {
-                          setEditingTask(null);
-                          setTaskModalOpen(true);
-                        }}
-                        onEditTask={(task) => {
-                          setEditingTask(task);
-                          setTaskModalOpen(true);
-                        }}
-                      />
+                      <Suspense fallback={<TabLoading />}>
+                        <OverviewTab
+                          remote={selectedRemote}
+                          tasks={selectedTasks}
+                          tasksLoading={tasksLoading}
+                          stats={stats}
+                          statsLoading={statsLoading}
+                          activeTransfers={transferSnapshot.transfers}
+                          taskProgress={transferSnapshot.task_progress ?? []}
+                          conflictCount={selectedConflictCount}
+                          onRefreshAll={refreshAll}
+                          onOpenReauth={(r) => setReauthRemote(r)}
+                          onSwitchTab={handleSwitchTab}
+                          onCreateTask={() => {
+                            setEditingTask(null);
+                            setTaskModalOpen(true);
+                          }}
+                          onEditTask={(task) => {
+                            setEditingTask(task);
+                            setTaskModalOpen(true);
+                          }}
+                        />
+                      </Suspense>
                     </div>
                   </TabPane>
 
@@ -1538,24 +1542,26 @@ export default function App() {
                     itemKey="tasks"
                   >
                     <div className="cs-tab-pane">
-                      <TaskListTab
-                        remote={selectedRemote}
-                        tasks={selectedTasks}
-                        loading={tasksLoading}
-                        activeTransfers={transferSnapshot.transfers}
-                        allTasks={tasks}
-                        remotes={remotes}
-                        taskProgress={transferSnapshot.task_progress ?? []}
-                        onRefresh={refreshAll}
-                        onCreateTask={() => {
-                          setEditingTask(null);
-                          setTaskModalOpen(true);
-                        }}
-                        onEditTask={(task) => {
-                          setEditingTask(task);
-                          setTaskModalOpen(true);
-                        }}
-                      />
+                      <Suspense fallback={<TabLoading />}>
+                        <TaskListTab
+                          remote={selectedRemote}
+                          tasks={selectedTasks}
+                          loading={tasksLoading}
+                          activeTransfers={transferSnapshot.transfers}
+                          allTasks={tasks}
+                          remotes={remotes}
+                          taskProgress={transferSnapshot.task_progress ?? []}
+                          onRefresh={refreshAll}
+                          onCreateTask={() => {
+                            setEditingTask(null);
+                            setTaskModalOpen(true);
+                          }}
+                          onEditTask={(task) => {
+                            setEditingTask(task);
+                            setTaskModalOpen(true);
+                          }}
+                        />
+                      </Suspense>
                     </div>
                   </TabPane>
 
@@ -1571,13 +1577,15 @@ export default function App() {
 
                   <TabPane tab="设置" itemKey="settings">
                     <div className="cs-tab-pane">
-                      <ConnectionSettingsTab
-                        remote={selectedRemote}
-                        onSaved={refreshAll}
-                        onDirtyChange={setSettingsDirty}
-                        onOpenReauth={(r) => setReauthRemote(r)}
-                        onOpenCryptGuide={(r) => setCryptGuideRemote(r)}
-                      />
+                      <Suspense fallback={<TabLoading />}>
+                        <ConnectionSettingsTab
+                          remote={selectedRemote}
+                          onSaved={refreshAll}
+                          onDirtyChange={setSettingsDirty}
+                          onOpenReauth={(r) => setReauthRemote(r)}
+                          onOpenCryptGuide={(r) => setCryptGuideRemote(r)}
+                        />
+                      </Suspense>
                     </div>
                   </TabPane>
 
@@ -1593,13 +1601,15 @@ export default function App() {
                     itemKey="history"
                   >
                     <div className="cs-tab-pane">
-                      <ConnectionHistoryTab
-                        remote={selectedRemote}
-                        tasks={selectedTasks}
-                        initialSubView={historySubView}
-                        onInspectConflict={(c) => setInspectingConflict(c)}
-                        onConflictsChanged={refreshAll}
-                      />
+                      <Suspense fallback={<TabLoading />}>
+                        <ConnectionHistoryTab
+                          remote={selectedRemote}
+                          tasks={selectedTasks}
+                          initialSubView={historySubView}
+                          onInspectConflict={(c) => setInspectingConflict(c)}
+                          onConflictsChanged={refreshAll}
+                        />
+                      </Suspense>
                     </div>
                   </TabPane>
                 </Tabs>
@@ -1610,99 +1620,131 @@ export default function App() {
       )}
 
       {/* Modals Mounted at Root */}
-      <CreateConnectionWizard
-        visible={wizardOpen}
-        initialDriver={wizardDriver}
-        existingRemoteCount={remotes.length}
-        existingTasks={tasks}
-        onCancel={() => {
-          setWizardOpen(false);
-          setWizardDriver(null);
-        }}
-        onCreated={({ remote }) => {
-          setWizardOpen(false);
-          setWizardDriver(null);
-          setSelectedRemoteId(remote.id);
-          setActiveTab('overview');
-          refreshAll();
-        }}
-      />
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <CreateConnectionWizard
+            visible={wizardOpen}
+            initialDriver={wizardDriver}
+            existingRemoteCount={remotes.length}
+            existingTasks={tasks}
+            onCancel={() => {
+              setWizardOpen(false);
+              setWizardDriver(null);
+            }}
+            onCreated={({ remote }) => {
+              setWizardOpen(false);
+              setWizardDriver(null);
+              setSelectedRemoteId(remote.id);
+              setActiveTab('overview');
+              refreshAll();
+            }}
+          />
+        </Suspense>
+      )}
 
-      <TaskEditModal
-        visible={taskModalOpen}
-        remote={selectedRemote}
-        task={editingTask}
-        allTasks={tasks}
-        onCancel={() => {
-          setTaskModalOpen(false);
-          setEditingTask(null);
-        }}
-        onSaved={() => {
-          setTaskModalOpen(false);
-          setEditingTask(null);
-          refreshAll();
-        }}
-      />
+      {taskModalOpen && (
+        <Suspense fallback={null}>
+          <TaskEditModal
+            visible={taskModalOpen}
+            remote={selectedRemote}
+            task={editingTask}
+            allTasks={tasks}
+            onCancel={() => {
+              setTaskModalOpen(false);
+              setEditingTask(null);
+            }}
+            onSaved={() => {
+              setTaskModalOpen(false);
+              setEditingTask(null);
+              refreshAll();
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ReauthRemoteModal
-        visible={Boolean(reauthRemote)}
-        remote={reauthRemote}
-        onCancel={() => setReauthRemote(null)}
-        onSaved={() => {
-          setReauthRemote(null);
-          refreshAll();
-        }}
-      />
+      {reauthRemote && (
+        <Suspense fallback={null}>
+          <ReauthRemoteModal
+            visible
+            remote={reauthRemote}
+            onCancel={() => setReauthRemote(null)}
+            onSaved={() => {
+              setReauthRemote(null);
+              refreshAll();
+            }}
+          />
+        </Suspense>
+      )}
 
-      <CryptGuideModal
-        visible={Boolean(cryptGuideRemote)}
-        remote={cryptGuideRemote}
-        onCancel={() => setCryptGuideRemote(null)}
-      />
+      {cryptGuideRemote && (
+        <Suspense fallback={null}>
+          <CryptGuideModal
+            visible
+            remote={cryptGuideRemote}
+            onCancel={() => setCryptGuideRemote(null)}
+          />
+        </Suspense>
+      )}
 
-      <GlobalHistoryModal
-        visible={globalHistoryOpen}
-        initialTab={globalHistoryTab}
-        remotes={remotes}
-        tasks={tasks}
-        conflictCount={totalOpenConflicts}
-        onCancel={() => setGlobalHistoryOpen(false)}
-        onInspectConflict={(c) => setInspectingConflict(c)}
-        onConflictsChanged={refreshAll}
-      />
+      {globalHistoryOpen && (
+        <Suspense fallback={null}>
+          <GlobalHistoryModal
+            visible
+            initialTab={globalHistoryTab}
+            remotes={remotes}
+            tasks={tasks}
+            conflictCount={totalOpenConflicts}
+            onCancel={() => setGlobalHistoryOpen(false)}
+            onInspectConflict={(c) => setInspectingConflict(c)}
+            onConflictsChanged={refreshAll}
+          />
+        </Suspense>
+      )}
 
-      <GlobalSettingsModal
-        visible={globalSettingsOpen}
-        onCancel={() => setGlobalSettingsOpen(false)}
-        onSaved={() => {
-          setGlobalSettingsOpen(false);
-          void queryClient.invalidateQueries({ queryKey: ['app-settings'] });
-          void queryClient.invalidateQueries({ queryKey: ['system-update'] });
-          refreshAll();
-        }}
-      />
+      {globalSettingsOpen && (
+        <Suspense fallback={null}>
+          <GlobalSettingsModal
+            visible
+            onCancel={() => setGlobalSettingsOpen(false)}
+            onSaved={() => {
+              setGlobalSettingsOpen(false);
+              void queryClient.invalidateQueries({ queryKey: ['app-settings'] });
+              void queryClient.invalidateQueries({ queryKey: ['system-update'] });
+              refreshAll();
+            }}
+          />
+        </Suspense>
+      )}
 
-      <UpdateModal
-        visible={updateModalOpen}
-        currentVersion={currentVersion}
-        githubRepo={sysInfo?.github_repo || updateInfo?.repo}
-        updateInfo={updateInfo}
-        checking={checkingUpdate}
-        isDismissed={isUpdateDismissed}
-        onCancel={() => setUpdateModalOpen(false)}
-        onRecheck={() => void handleManualCheckUpdate()}
-        onDismissVersion={handleDismissVersion}
-      />
+      {updateModalOpen && (
+        <Suspense fallback={null}>
+          <UpdateModal
+            visible
+            currentVersion={currentVersion}
+            githubRepo={sysInfo?.github_repo || updateInfo?.repo}
+            updateInfo={updateInfo}
+            checking={checkingUpdate}
+            isDismissed={isUpdateDismissed}
+            onCancel={() => setUpdateModalOpen(false)}
+            onRecheck={() => void handleManualCheckUpdate()}
+            onDismissVersion={handleDismissVersion}
+          />
+        </Suspense>
+      )}
 
-      <ConflictDiffModal
-        visible={Boolean(inspectingConflict)}
-        conflict={inspectingConflict}
-        onCancel={() => setInspectingConflict(null)}
-        onResolved={() => {
-          setInspectingConflict(null);
-          refreshAll();
-        }}
-      />
+      {inspectingConflict && (
+        <Suspense fallback={null}>
+          <ConflictDiffModal
+            visible
+            conflict={inspectingConflict}
+            onCancel={() => setInspectingConflict(null)}
+            onResolved={() => {
+              setInspectingConflict(null);
+              refreshAll();
+            }}
+          />
+        </Suspense>
+      )}
     </Layout>
   );
 }

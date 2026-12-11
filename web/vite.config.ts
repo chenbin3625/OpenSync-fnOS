@@ -26,9 +26,9 @@ export default defineConfig(({ command }) => ({
           if (pkgPath.startsWith('@douyinfe/semi-icons') || pkgPath.startsWith('classnames/')) {
             return 'semi-icons';
           }
-          if (pkgPath.startsWith('@douyinfe/')) {
-            return 'semi-ui';
-          }
+          // Keep Semi components in Rollup's normal import graph. Forcing every
+          // @douyinfe module into one chunk pulls modal-only components into the
+          // initial load and defeats React.lazy code splitting.
           if (pkgPath.startsWith('@tanstack/')) {
             return 'tanstack-query';
           }

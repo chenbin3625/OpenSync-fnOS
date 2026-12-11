@@ -1,7 +1,9 @@
-import { Banner, Button, Card, Skeleton, Tag, Tooltip, Typography } from '@douyinfe/semi-ui';
-import { IconRefresh } from '@douyinfe/semi-icons';
+import { useState } from 'react';
+import { Banner, Button, Tag, Tooltip, Typography } from '@douyinfe/semi-ui';
+import { IconInfoCircle } from '@douyinfe/semi-icons';
 import { useQuery } from '@tanstack/react-query';
 import { api, type CapabilityRecommendation, type RemoteItem, type SyncTaskItem } from '../lib/api';
+import type { DriverKey } from '../lib/format';
 
 const { Text } = Typography;
 
@@ -27,71 +29,71 @@ export function useRemoteCapabilities(
 }
 
 /**
- * Connection capability list. Items come straight from the backend, so a new
- * driver shows its capabilities without frontend changes.
+ * Hover hint shown while choosing a driver. The capability list comes from the
+ * backend driver defaults; the saved connection re-probes the real backend.
  */
-export function ProviderCapabilitiesCard({ remote, tasks }: { remote: RemoteItem; tasks: SyncTaskItem[] }) {
-  const { data, isLoading, isError, error, isFetching, refetch } = useRemoteCapabilities(remote, tasks);
+export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
+  const [visible, setVisible] = useState(false);
+  const { data, isLoading, isError, error } = useQuery({
+    queryKey: ['driver-capabilities', driver],
+    queryFn: ({ signal }) => api.getDriverCapabilities(driver, signal),
+    enabled: visible,
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
 
   return (
-    <Card
-      title="云盘能力"
-      headerExtraContent={
-        <Tooltip content="重新读取云盘能力" position="left">
-          <Button
-            size="small"
-            theme="borderless"
-            type="tertiary"
-            icon={<IconRefresh />}
-            loading={isFetching}
-            onClick={() => void refetch()}
-            aria-label="重新读取云盘能力"
-          />
-        </Tooltip>
-      }
-      bodyStyle={{ padding: '8px 16px 12px' }}
-    >
-      {isLoading ? (
-        <Skeleton loading active placeholder={<Skeleton.Paragraph rows={4} />} />
-      ) : isError || !data ? (
-        <Text type="danger" size="small">
-          读取云盘能力失败：{error instanceof Error ? error.message : '未知错误'}
-        </Text>
-      ) : (
-        <>
-          {data.source === 'driver_default' && (
-            <Banner
-              type="info"
-              fullMode={false}
-              bordered
-              style={{ marginBottom: 8 }}
-              description={
-                data.probe_error
-                  ? `暂时无法连接云盘，以下为该驱动的默认能力（${data.probe_error}）`
-                  : '以下为该驱动的默认能力'
-              }
-            />
-          )}
-          <div className="cs-cap-list">
-            {data.items.map((item) => (
-              <div key={item.key} className="cs-cap-row">
-                <div className="cs-cap-head">
-                  <Text strong size="small">
-                    {item.label}
-                  </Text>
-                  <Tag size="small" type="light" color={item.supported ? 'green' : 'orange'}>
-                    {item.value}
-                  </Tag>
-                </div>
-                <Text size="small" type="tertiary" className="cs-cap-impact">
-                  {item.impact}
-                </Text>
-              </div>
-            ))}
+    <Tooltip
+      position="right"
+      mouseEnterDelay={0.2}
+      onVisibleChange={setVisible}
+      content={
+        <div className="cs-cap-tooltip">
+          <div className="cs-cap-tooltip-head">
+            <Text strong>云盘能力</Text>
+            <Text size="small" type="tertiary">
+              驱动默认
+            </Text>
           </div>
-        </>
-      )}
-    </Card>
+          {isLoading ? (
+            <Text size="small" type="tertiary">
+              正在读取…
+            </Text>
+          ) : isError || !data ? (
+            <Text size="small" type="danger">
+              读取失败：{error instanceof Error ? error.message : '未知错误'}
+            </Text>
+          ) : (
+            <>
+              <div className="cs-cap-tooltip-grid">
+                {data.items.map((item) => (
+                  <div key={item.key} className="cs-cap-tooltip-item" title={item.impact}>
+                    <Text size="small" type="tertiary" ellipsis={{ showTooltip: false }}>
+                      {item.label}
+                    </Text>
+                    <Tag size="small" type="light" color={item.supported ? 'green' : 'orange'}>
+                      {item.value}
+                    </Tag>
+                  </div>
+                ))}
+              </div>
+              <Text size="small" type="tertiary">
+                添加连接后会根据账号与网络环境重新探测。
+              </Text>
+            </>
+          )}
+        </div>
+      }
+    >
+      <span
+        className="cs-cap-tip-icon"
+        role="img"
+        aria-label={`查看 ${driver} 云盘能力`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <IconInfoCircle size="small" />
+      </span>
+    </Tooltip>
   );
 }
 

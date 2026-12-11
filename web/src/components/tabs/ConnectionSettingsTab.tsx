@@ -222,6 +222,34 @@ export default function ConnectionSettingsTab({
             title="基本设置"
             headerStyle={cardHeaderStyle}
             bodyStyle={{ padding: cardBodyPadding }}
+            headerExtraContent={
+              <Space spacing={8} align="center" wrap>
+                {isDirty && !isMobile && (
+                  <Tag size="small" color="amber" type="light">
+                    未保存
+                  </Tag>
+                )}
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  disabled={!isDirty || saving}
+                  onClick={() => setDraft(initialDraft)}
+                >
+                  重置
+                </Button>
+                <Button
+                  size="small"
+                  theme="solid"
+                  type="primary"
+                  disabled={!isDirty}
+                  loading={saving}
+                  onClick={() => void handleApply()}
+                >
+                  保存
+                </Button>
+              </Space>
+            }
           >
           <Row gutter={[16, 12]}>
             <Col xs={24} sm={12}>
@@ -567,52 +595,6 @@ export default function ConnectionSettingsTab({
           </div>
         </Card>
         </div>
-
-        {/* Footer Action Bar */}
-        <Card
-          bodyStyle={{
-            padding: isMobile ? '10px 12px' : isWide ? '12px 18px' : '10px 16px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div>
-            {isDirty ? (
-              <Tag size="small" color="amber" type="light">
-                有未保存的连接设置
-              </Tag>
-            ) : (
-              <Text size="small" type="tertiary">
-                连接设置已保存
-              </Text>
-            )}
-          </div>
-
-          <Space spacing={8}>
-            <Button
-              size="small"
-              theme="light"
-              type="tertiary"
-              disabled={!isDirty || saving}
-              onClick={() => setDraft(initialDraft)}
-            >
-              重置
-            </Button>
-            <Button
-              size="small"
-              theme="solid"
-              type="primary"
-              disabled={!isDirty}
-              loading={saving}
-              onClick={() => void handleApply()}
-            >
-              应用
-            </Button>
-          </Space>
-        </Card>
       </div>
     </Spin>
   );

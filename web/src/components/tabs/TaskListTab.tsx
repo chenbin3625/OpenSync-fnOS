@@ -296,13 +296,7 @@ export default function TaskListTab({
     const isRunning = ['running', 'scanning', 'diffing'].includes(task.status);
     if (!isRunning) return null;
     const transfer = activeTransferByTask.get(task.id);
-    if (!transfer) {
-      return (
-        <Text size="small" type="tertiary">
-          正在扫描 / 比对
-        </Text>
-      );
-    }
+    if (!transfer) return null;
     const percent =
       transfer.bytes_total > 0
         ? Math.min(100, Math.round((transfer.bytes_done / transfer.bytes_total) * 100))

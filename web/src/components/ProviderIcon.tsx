@@ -4,29 +4,29 @@ import { Avatar } from '@douyinfe/semi-ui';
 import { IconCloud } from '@douyinfe/semi-icons';
 import { DRIVER_META, type DriverKey } from '../lib/format';
 
-import aliyundriveIcon from '../assets/providers/aliyundrive.png';
-import baidupanIcon from '../assets/providers/baidupan.png';
-import cloud139Icon from '../assets/providers/cloud139.png';
-import cloud189Icon from '../assets/providers/cloud189.png';
-import ctfileIcon from '../assets/providers/ctfile.png';
-import dropboxIcon from '../assets/providers/dropbox.png';
+import aliyundriveIcon from '../assets/providers/aliyundrive.webp';
+import baidupanIcon from '../assets/providers/baidupan.webp';
+import cloud139Icon from '../assets/providers/cloud139.webp';
+import cloud189Icon from '../assets/providers/cloud189.webp';
+import ctfileIcon from '../assets/providers/ctfile.webp';
+import dropboxIcon from '../assets/providers/dropbox.webp';
 import gdriveIcon from '../assets/providers/gdrive.svg';
-import guangyapanIcon from '../assets/providers/guangyapan.png';
-import huaweidriveIcon from '../assets/providers/huaweidrive.png';
-import iclouddriveIcon from '../assets/providers/icloud.png';
-import megaIcon from '../assets/providers/mega.png';
-import nutstoreIcon from '../assets/providers/nutstore.png';
+import guangyapanIcon from '../assets/providers/guangyapan.webp';
+import huaweidriveIcon from '../assets/providers/huaweidrive.webp';
+import iclouddriveIcon from '../assets/providers/icloud.webp';
+import megaIcon from '../assets/providers/mega.webp';
+import nutstoreIcon from '../assets/providers/nutstore.webp';
 import onedriveIcon from '../assets/providers/onedrive.svg';
 import pan115Icon from '../assets/providers/pan115.svg';
-import pan123Icon from '../assets/providers/pan123.png';
-import pcloudIcon from '../assets/providers/pcloud.png';
-import pikpakIcon from '../assets/providers/pikpak.png';
-import quarkIcon from '../assets/providers/quark.png';
+import pan123Icon from '../assets/providers/pan123.webp';
+import pcloudIcon from '../assets/providers/pcloud.webp';
+import pikpakIcon from '../assets/providers/pikpak.webp';
+import quarkIcon from '../assets/providers/quark.webp';
 import s3Icon from '../assets/providers/s3.svg';
-import ucIcon from '../assets/providers/uc.png';
-import wopanIcon from '../assets/providers/wopan.png';
-import wpsIcon from '../assets/providers/wps.png';
-import xunleiIcon from '../assets/providers/xunlei.png';
+import ucIcon from '../assets/providers/uc.webp';
+import wopanIcon from '../assets/providers/wopan.webp';
+import wpsIcon from '../assets/providers/wps.webp';
+import xunleiIcon from '../assets/providers/xunlei.webp';
 
 export interface ProviderIconProps {
   driver: DriverKey;
@@ -185,6 +185,8 @@ export default function ProviderIcon({
           alt={label}
           width={iconPx}
           height={iconPx}
+          loading="lazy"
+          decoding="async"
           draggable={false}
           style={{
             width: iconPx,
