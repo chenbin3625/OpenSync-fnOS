@@ -139,7 +139,7 @@ func NewWPSOpener() provider.WPSOpener {
 	}
 }
 
-// NewPan115Opener returns a provider.Pan115Opener backed by the pure-Go 115 Open client.
+// NewPan115Opener returns the native 115 client for direct and wrapped connections.
 func NewPan115Opener() provider.Pan115Opener {
 	return func(_ context.Context, opts provider.Pan115Options) (provider.Backend, error) {
 		if opts.HTTPClient == nil {
@@ -291,6 +291,8 @@ func (s *Server) testPan115Remote(
 		}
 	}
 	opts := provider.Pan115Options{
+		LoginMode:          rem.Config["login_mode"],
+		Cookie:             rem.Config["cookie"],
 		ClientID:           strings.TrimSpace(rem.Config["client_id"]),
 		ClientSecret:       strings.TrimSpace(rem.Config["client_secret"]),
 		AccessToken:        strings.TrimSpace(rem.Config["access_token"]),
@@ -607,8 +609,24 @@ func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// keepPan115Credentials removes credentials for the inactive mode after validation.
+func keepPan115Credentials(cfg map[string]string) {
+	if strings.EqualFold(strings.TrimSpace(cfg["login_mode"]), provider.Pan115LoginCookie) {
+		cfg["login_mode"] = provider.Pan115LoginCookie
+		for _, key := range []string{"client_id", "client_secret", "access_token", "refresh_token", "token_expires_at"} {
+			delete(cfg, key)
+		}
+		return
+	}
+	// A missing mode is the original Open configuration.
+	delete(cfg, "login_mode")
+	delete(cfg, "cookie")
+}
+
 func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		LoginMode      string `json:"login_mode"`
+		Cookie         string `json:"cookie"`
 		ClientID       string `json:"client_id"`
 		ClientSecret   string `json:"client_secret"`
 		AccessToken    string `json:"access_token"`
@@ -621,11 +639,14 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	if strings.TrimSpace(req.AccessToken) == "" && strings.TrimSpace(req.RefreshToken) == "" {
+	mode := strings.ToLower(strings.TrimSpace(req.LoginMode))
+	if (mode == "" || mode == "open") && strings.TrimSpace(req.AccessToken) == "" && strings.TrimSpace(req.RefreshToken) == "" {
 		writeError(w, http.StatusBadRequest, "MISSING_CREDENTIALS", "请先扫码授权或填写 115 开放平台 Access Token / Refresh Token")
 		return
 	}
 	if err := pan115.ValidateConfig(map[string]string{
+		"login_mode":       mode,
+		"cookie":           req.Cookie,
 		"access_token":     strings.TrimSpace(req.AccessToken),
 		"refresh_token":    strings.TrimSpace(req.RefreshToken),
 		"token_expires_at": strings.TrimSpace(req.TokenExpiresAt),
@@ -644,6 +665,8 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 	defer httpClient.CloseIdleConnections()
 
 	opts := provider.Pan115Options{
+		LoginMode:      mode,
+		Cookie:         req.Cookie,
 		ClientID:       strings.TrimSpace(req.ClientID),
 		ClientSecret:   strings.TrimSpace(req.ClientSecret),
 		AccessToken:    strings.TrimSpace(req.AccessToken),
@@ -678,19 +701,21 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"valid":            true,
-		"user_id":          res.UserID,
-		"user_name":        res.UserName,
-		"vip_level":        res.VIPLevel,
-		"total_space":      res.TotalSpace,
-		"used_space":       res.UsedSpace,
-		"remain_space":     res.RemainSpace,
-		"access_token":     res.AccessToken,
-		"refresh_token":    res.RefreshToken,
-		"token_expires_at": "",
+		"valid":        true,
+		"user_id":      res.UserID,
+		"user_name":    res.UserName,
+		"vip_level":    res.VIPLevel,
+		"total_space":  res.TotalSpace,
+		"used_space":   res.UsedSpace,
+		"remain_space": res.RemainSpace,
 	}
-	if !res.TokenExpiresAt.IsZero() {
-		resp["token_expires_at"] = res.TokenExpiresAt.UTC().Format(time.RFC3339)
+	if mode != provider.Pan115LoginCookie {
+		resp["access_token"] = res.AccessToken
+		resp["refresh_token"] = res.RefreshToken
+		resp["token_expires_at"] = ""
+		if !res.TokenExpiresAt.IsZero() {
+			resp["token_expires_at"] = res.TokenExpiresAt.UTC().Format(time.RFC3339)
+		}
 	}
 	writeData(w, http.StatusOK, resp)
 }

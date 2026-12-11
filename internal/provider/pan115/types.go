@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 const (
@@ -61,16 +59,11 @@ var (
 	ErrInconsistentListing = errors.New("pan115: directory listing invalidated during read")
 )
 
-// ValidateConfig checks the minimum persisted settings required to construct a
-// 115 Open client without contacting the service.
+// ValidateConfig checks persisted 115 settings without contacting the service.
 func ValidateConfig(config map[string]string) error {
-	if config == nil {
-		return fmt.Errorf("%w: pan115 requires access_token or refresh_token", provider.ErrAuthExpired)
-	}
-	accessToken := strings.TrimSpace(config["access_token"])
-	refreshToken := strings.TrimSpace(config["refresh_token"])
-	if !usableCredential(accessToken) && !usableCredential(refreshToken) {
-		return fmt.Errorf("%w: pan115 requires access_token or refresh_token", provider.ErrAuthExpired)
+	mode := strings.ToLower(strings.TrimSpace(config["login_mode"]))
+	if _, err := validateCredentials(mode, config["cookie"], config["access_token"], config["refresh_token"]); err != nil {
+		return err
 	}
 	if rawExpiresAt := strings.TrimSpace(config["token_expires_at"]); rawExpiresAt != "" {
 		if _, err := time.Parse(time.RFC3339Nano, rawExpiresAt); err != nil {
@@ -414,7 +407,7 @@ type downURLValue struct {
 
 func (v *downURLValue) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
 		return nil
 	}
 	if trimmed[0] == '"' {

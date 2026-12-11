@@ -464,6 +464,7 @@ func TestPhase3DiagnosticsExportStrictRedaction(t *testing.T) {
 		"2026-11-27T09:01:00Z ERROR proxy=http://user:proxypass@127.0.0.1:7890 failed",
 		"2026-11-27T09:02:00Z WARN Authorization: Bearer bearer_secret_777 expired",
 		"2026-11-27T09:03:00Z WARN cookie=__puus=secret_cookie_999 pass=super-secret-pass",
+		"2026-11-27T09:04:00Z WARN 115 authentication failed UID=pan115-uid; CID=pan115-cid; SEID=pan115-seid; KID=pan115-kid",
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(logDir, "app.log"), []byte(rawLog), 0o600); err != nil {
 		t.Fatalf("write app.log: %v", err)
@@ -575,6 +576,10 @@ func TestPhase3DiagnosticsExportStrictRedaction(t *testing.T) {
 		"proxypass",
 		"trim-api-top-secret-token",
 		"bearer_secret_777",
+		"pan115-uid",
+		"pan115-cid",
+		"pan115-seid",
+		"pan115-kid",
 	}
 
 	filesContent := make(map[string]string, len(zr.File))

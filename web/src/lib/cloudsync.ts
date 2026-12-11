@@ -357,10 +357,11 @@ export function getRemoteAccountSummary(rm: RemoteItem): string {
       const root = cfg.root_folder_id && cfg.root_folder_id !== '0' ? ` · 目录 ${cfg.root_folder_id}` : '';
       return `${space}${root}`;
     }
-    case 'pan115':
-      return cfg.root_folder_id && cfg.root_folder_id !== '0'
-        ? `115 开放平台 · 目录 ${cfg.root_folder_id}`
-        : '115 开放平台';
+    case 'pan115': {
+      const mode = cfg.login_mode === 'cookie' ? '115 Cookie' : '115 开放平台';
+      const root = cfg.root_folder_id && cfg.root_folder_id !== '0' ? ` · 目录 ${cfg.root_folder_id}` : '';
+      return `${mode}${root}`;
+    }
     case 'aliyundrive': {
       const space =
         cfg.drive_type === 'backup'

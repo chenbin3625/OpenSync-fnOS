@@ -293,10 +293,16 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 	mem115 := newMemCloudBackend(provider.DriverPan115)
 	memAli := newMemCloudBackend(provider.DriverAliyunDrive)
 	memBaidu := newMemCloudBackend(provider.DriverBaiduPan)
+	const pan115Cookie = "UID=42; CID=cid; SEID=seid"
 
 	factory.SetCloud189Opener(func(context.Context, provider.Cloud189Options) (provider.Backend, error) { return mem189, nil })
 	factory.SetCloud139Opener(func(context.Context, provider.Cloud139Options) (provider.Backend, error) { return mem139, nil })
-	factory.SetPan115Opener(func(context.Context, provider.Pan115Options) (provider.Backend, error) { return mem115, nil })
+	factory.SetPan115Opener(func(_ context.Context, opts provider.Pan115Options) (provider.Backend, error) {
+		if opts.LoginMode != provider.Pan115LoginCookie || opts.Cookie != pan115Cookie {
+			return nil, errors.New("115 factory did not pass Cookie options")
+		}
+		return mem115, nil
+	})
 	factory.SetAliyunDriveOpener(func(context.Context, provider.AliyunDriveOptions) (provider.Backend, error) { return memAli, nil })
 	factory.SetBaiduPanOpener(func(context.Context, provider.BaiduPanOptions) (provider.Backend, error) { return memBaidu, nil })
 
@@ -309,11 +315,16 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 	}
 
 	for _, drv := range drivers {
+		config := map[string]string{}
+		if drv == provider.DriverPan115 {
+			config["login_mode"] = provider.Pan115LoginCookie
+			config["cookie"] = pan115Cookie
+		}
 		t.Run(string(drv)+"_direct", func(t *testing.T) {
 			b, err := factory.Open(ctx, provider.RemoteSpec{
 				ID:         "rem-" + string(drv) + "-direct",
 				Driver:     drv,
-				Config:     map[string]string{},
+				Config:     config,
 				RemoteRoot: "/sync-root",
 			})
 			if err != nil {
@@ -343,7 +354,7 @@ func TestNewCloudDriversDirectAndCryptRoundTrip(t *testing.T) {
 			b, err := factory.Open(ctx, provider.RemoteSpec{
 				ID:           "rem-" + string(drv) + "-crypt",
 				Driver:       drv,
-				Config:       map[string]string{},
+				Config:       config,
 				CryptEnabled: true,
 				CryptConfig: map[string]string{
 					"password":            "super-secret-pass",

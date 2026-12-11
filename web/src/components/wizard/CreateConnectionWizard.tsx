@@ -130,6 +130,7 @@ import GuangYaPanAuthFields, {
 } from './GuangYaPanAuthFields';
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
 import { buildCloud189Config } from './cloud189Config';
+import { buildPan115Config, type Pan115AuthState } from './pan115Config';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
 
 const { Text } = Typography;
@@ -503,7 +504,7 @@ function useQuarkQRSession({ active, getProxyUrl, onConfirmed }: UseQuarkQROptio
    Shared Driver Auth State & Validation (Reused by ReauthRemoteModal)
    ===================================================================== */
 
-export interface DriverAuthState extends Cloud139AuthState {
+export interface DriverAuthState extends Cloud139AuthState, Pan115AuthState {
   // WebDAV
   wdUrl: string;
   wdVendor: string;
@@ -559,17 +560,6 @@ export interface DriverAuthState extends Cloud139AuthState {
   wopanRootFolderId: string;
   wopanFamilyId: string;
   wopanUserAgent: string;
-  // Pan115 (115 开放平台)
-  p115Tab: 'qr' | 'token';
-  p115ClientId: string;
-  p115ClientSecret: string;
-  p115AccessToken: string;
-  p115HasAccessToken: boolean;
-  p115RefreshToken: string;
-  p115HasRefreshToken: boolean;
-  p115TokenExpiresAt: string;
-  p115RootFolderId: string;
-  p115UploadConcurrency: number;
   // AliyunDrive (阿里云盘 OpenAPI)
   aliDriveType: 'resource' | 'backup' | 'default';
   aliDriveId: string;
@@ -742,7 +732,9 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     wopanFamilyId: '',
     wopanUserAgent: '',
 
-    p115Tab: 'qr',
+    p115Tab: 'cookie',
+    p115Cookie: '',
+    p115HasCookie: false,
     p115ClientId: '',
     p115ClientSecret: '',
     p115AccessToken: '',
@@ -947,7 +939,9 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     wopanFamilyId: cfg.family_id || '',
     wopanUserAgent: cfg.user_agent || '',
 
-    p115Tab: cfg.client_id ? 'qr' : 'token',
+    p115Tab: cfg.login_mode === 'cookie' ? 'cookie' : cfg.client_id ? 'qr' : 'token',
+    p115Cookie: '',
+    p115HasCookie: Boolean(cfg.cookie),
     p115ClientId: isMaskedPlaceholder(cfg.client_id) ? '' : (cfg.client_id ?? ''),
     p115ClientSecret: '',
     p115AccessToken: '',
@@ -1323,16 +1317,7 @@ export function validateAndBuildDriverConfig(params: {
     config.family_id = familyId;
     config.user_agent = state.wopanUserAgent.trim();
   } else if (driver === 'pan115') {
-    if (!isEdit && !state.p115RefreshToken.trim() && !state.p115AccessToken.trim()) {
-      return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
-    }
-    if (state.p115ClientId.trim()) config.client_id = state.p115ClientId.trim();
-    if (state.p115ClientSecret.trim()) config.client_secret = state.p115ClientSecret.trim();
-    if (state.p115AccessToken.trim()) config.access_token = state.p115AccessToken.trim();
-    if (state.p115RefreshToken.trim()) config.refresh_token = state.p115RefreshToken.trim();
-    if (state.p115TokenExpiresAt.trim()) config.token_expires_at = state.p115TokenExpiresAt.trim();
-    if (state.p115RootFolderId.trim()) config.root_folder_id = state.p115RootFolderId.trim();
-    config.upload_concurrency = String(Math.min(6, Math.max(1, Math.round(state.p115UploadConcurrency || 2))));
+    return buildPan115Config(state, mode, existingConfig);
   } else if (driver === 'aliyundrive') {
     if (!isEdit && !state.aliRefreshToken.trim() && !state.aliAccessToken.trim()) {
       return { error: '请填写阿里云盘 OpenAPI 的 Refresh Token 或 Access Token' };

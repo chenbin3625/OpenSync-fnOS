@@ -518,6 +518,8 @@ export interface Pan115QRPollResult {
 }
 
 export interface Pan115VerifyPayload {
+  login_mode?: 'open' | 'cookie';
+  cookie?: string;
   client_id?: string;
   client_secret?: string;
   access_token?: string;
@@ -1383,10 +1385,11 @@ export const api = {
     request<{ cancelled: string }>(`api/v1/remotes/cloud139/qr/${encodeURIComponent(sid)}`, {
       method: 'DELETE',
     }),
-  verifyPan115: (payload: Pan115VerifyPayload) =>
+  verifyPan115: (payload: Pan115VerifyPayload, signal?: AbortSignal) =>
     request<Pan115VerifyResult>('api/v1/remotes/pan115/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
   startPan115QR: (payload: { client_id: string; proxy_url?: string }) =>
     request<Pan115QRStartResult>('api/v1/remotes/pan115/qr/start', {

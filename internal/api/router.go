@@ -573,6 +573,9 @@ func remoteTargetSummary(rem store.Remote) string {
 	case string(provider.DriverWopan):
 		return "联通云盘 (沃盘)"
 	case string(provider.DriverPan115):
+		if strings.EqualFold(strings.TrimSpace(rem.Config["login_mode"]), provider.Pan115LoginCookie) {
+			return "115 网盘 (Cookie)"
+		}
 		return "115 网盘 (开放平台)"
 	case string(provider.DriverAliyunDrive):
 		switch strings.ToLower(strings.TrimSpace(rem.Config["drive_type"])) {
@@ -905,11 +908,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_CLOUD139_CONFIG", err.Error())
 			return
 		}
-	case "pan115":
+	case string(provider.DriverPan115):
 		if err := pan115.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_PAN115_CONFIG", err.Error())
 			return
 		}
+		keepPan115Credentials(req.Config)
 	case string(provider.DriverAliyunDrive):
 		if err := aliyundrive.ValidateConfig(req.Config); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_ALIYUNDRIVE_CONFIG", err.Error())

@@ -96,7 +96,7 @@ export const DRIVER_META: Record<
     label: '115 网盘',
     shortLabel: '115',
     color: 'light-blue',
-    subtitle: '开放平台 · 扫码 / Token',
+    subtitle: '个人 Cookie / 开放平台扫码与 Token',
   },
   aliyundrive: {
     label: '阿里云盘',
@@ -377,7 +377,7 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
   if (drv === 'cloud189') return '天翼云盘默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'cloud139') return '移动云盘默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'wopan') return '沃盘默认 3.0 QPS';
-  if (drv === 'pan115') return '115 开放平台限频严格，默认 1.5 QPS，建议保持 1~2 QPS';
+  if (drv === 'pan115') return '115 网盘默认 1.5 QPS，建议保持 1~2 QPS';
   if (drv === 'aliyundrive') return '阿里云盘 OpenAPI 默认 3.0 QPS，建议保持 2~4 QPS';
   if (drv === 'baidupan') return '百度网盘 OpenAPI 默认 3.0 QPS，建议保持 2~5 QPS';
   if (drv === 'ctfile') return '城通网盘 OpenAPI 默认 3.0 QPS';

@@ -38,9 +38,11 @@ import { formatBytes } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { copyText } from '../../lib/clipboard';
 import { openExternalUrl } from '../../lib/fnosSdk';
+import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import type { DriverAuthState } from './CreateConnectionWizard';
 
 const { Text } = Typography;
+const OPENLIST_TOKEN_URL = 'https://api.oplist.org/';
 
 const SECTION_STYLE: React.CSSProperties = {
   display: 'flex',
@@ -229,14 +231,21 @@ export default function CloudDriversAuthFields({
   const c139SidRef = useRef<string | null>(null);
 
   // Pan115 verify + QR state
-  const [p115Verifying, setP115Verifying] = useState(false);
-  const [p115VerifyResult, setP115VerifyResult] = useState<Pan115VerifyResult | null>(null);
+  const p115CookieMode = state.p115Tab === 'cookie';
+  const { result: p115VerifyResult, testing: p115Verifying, run: runPan115Verify } = useConnectivityTest<Pan115VerifyResult>(
+    active && driver === 'pan115'
+      ? JSON.stringify([state.p115Tab, p115CookieMode && state.p115Cookie, state.p115RootFolderId, proxyUrl])
+      : null,
+  );
   const [p115QrSession, setP115QrSession] = useState<Pan115QRStartResult | null>(null);
   const [p115QrStarting, setP115QrStarting] = useState(false);
   const [p115QrStatus, setP115QrStatus] = useState<'idle' | 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error'>('idle');
   const [p115QrMessage, setP115QrMessage] = useState('');
   const [p115QrRemain, setP115QrRemain] = useState(0);
   const p115SidRef = useRef<string | null>(null);
+  const p115QrActive = active && driver === 'pan115' && state.p115Tab === 'qr';
+  const p115QrActiveRef = useRef(p115QrActive);
+  p115QrActiveRef.current = p115QrActive;
 
   // AliyunDrive verify state
   const [aliVerifying, setAliVerifying] = useState(false);
@@ -284,6 +293,7 @@ export default function CloudDriversAuthFields({
   // Cancel any active QR sessions when unmounting
   useEffect(() => {
     return () => {
+      p115QrActiveRef.current = false;
       if (p115SidRef.current) {
         void api.cancelPan115QR(p115SidRef.current).catch(() => {});
         p115SidRef.current = null;
@@ -294,6 +304,14 @@ export default function CloudDriversAuthFields({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (p115QrActive || !p115SidRef.current) return;
+    void api.cancelPan115QR(p115SidRef.current).catch(() => {});
+    p115SidRef.current = null;
+    setP115QrSession(null);
+    setP115QrStatus('idle');
+  }, [p115QrActive]);
 
   // Poll Cloud139 QR status while waiting/scanned
   useEffect(() => {
@@ -343,7 +361,7 @@ export default function CloudDriversAuthFields({
 
   // Poll 115 QR status while waiting/scanned
   useEffect(() => {
-    if (!active || driver !== 'pan115' || !p115QrSession) return;
+    if (!p115QrActive || !p115QrSession) return;
     if (p115QrStatus !== 'waiting' && p115QrStatus !== 'scanned') return;
 
     let cancelled = false;
@@ -352,7 +370,7 @@ export default function CloudDriversAuthFields({
     const timer = window.setInterval(async () => {
       try {
         const res = await api.pollPan115QR(sid);
-        if (cancelled) return;
+        if (cancelled || !p115QrActiveRef.current) return;
         setP115QrStatus(res.status);
         setP115QrMessage(res.message || '');
         if (res.status === 'confirmed') {
@@ -382,7 +400,7 @@ export default function CloudDriversAuthFields({
       window.clearInterval(timer);
       window.clearInterval(countdown);
     };
-  }, [active, driver, p115QrSession, p115QrStatus]);
+  }, [p115QrActive, p115QrSession, p115QrStatus]);
 
   const handleStartCloud139QR = async () => {
     if (c139SidRef.current) {
@@ -450,6 +468,10 @@ export default function CloudDriversAuthFields({
     setP115QrMessage('');
     try {
       const res = await api.startPan115QR({ client_id: cid, proxy_url: proxyUrl });
+      if (!p115QrActiveRef.current) {
+        void api.cancelPan115QR(res.session_id).catch(() => {});
+        return;
+      }
       p115SidRef.current = res.session_id;
       setP115QrSession(res);
       setP115QrStatus('waiting');
@@ -503,32 +525,31 @@ export default function CloudDriversAuthFields({
     }
   };
 
-  const handleVerifyPan115 = async () => {
-    setP115Verifying(true);
-    try {
-      const res = await api.verifyPan115({
+  const handleVerifyPan115 = () => runPan115Verify(
+    (signal) => api.verifyPan115({
+      login_mode: p115CookieMode ? 'cookie' : 'open',
+      ...(p115CookieMode ? { cookie: state.p115Cookie.trim() } : {
         client_id: state.p115ClientId.trim() || undefined,
         client_secret: state.p115ClientSecret.trim() || undefined,
         access_token: state.p115AccessToken.trim() || undefined,
         refresh_token: state.p115RefreshToken.trim() || undefined,
         token_expires_at: state.p115TokenExpiresAt.trim() || undefined,
-        root_folder_id: state.p115RootFolderId.trim() || undefined,
-        proxy_url: proxyUrl,
-      });
-      setP115VerifyResult(res);
-      const patch: Partial<DriverAuthState> = {};
-      if (res.access_token) patch.p115AccessToken = res.access_token;
-      if (res.refresh_token) patch.p115RefreshToken = res.refresh_token;
-      if (res.token_expires_at) patch.p115TokenExpiresAt = res.token_expires_at;
-      if (Object.keys(patch).length > 0) onChange(patch);
-      notify.success('115 网盘开放平台校验成功');
-    } catch (err) {
-      setP115VerifyResult(null);
-      notify.error(err instanceof Error ? err.message : '115 网盘校验失败');
-    } finally {
-      setP115Verifying(false);
-    }
-  };
+      }),
+      root_folder_id: state.p115RootFolderId.trim() || undefined,
+      proxy_url: proxyUrl,
+    }, signal),
+    (res) => {
+      if (!p115CookieMode) {
+        onChangeRef.current({
+          p115AccessToken: res.access_token || state.p115AccessToken,
+          p115RefreshToken: res.refresh_token || state.p115RefreshToken,
+          p115TokenExpiresAt: res.token_expires_at || '',
+        });
+      }
+      notify.success('115 网盘校验成功');
+    },
+    (err) => notify.error(err instanceof Error ? err.message : '115 网盘校验失败'),
+  );
 
   const handleVerifyAliyunDrive = async () => {
     setAliVerifying(true);
@@ -1040,13 +1061,13 @@ export default function CloudDriversAuthFields({
     );
   }
 
-  // ==================== 2. Pan115 (115 开放平台) ====================
+  // ==================== 2. Pan115 ====================
   if (driver === 'pan115') {
     return (
       <div style={SECTION_STYLE}>
         <div style={FIELD_HEADER_STYLE}>
           <Text size="small" type="tertiary">
-            基于 115 官方开放平台（115 Open）协议
+            {p115CookieMode ? '使用本人 115 账号的 Cookie' : '使用 115 开放平台授权'}
           </Text>
           <Button
             size="small"
@@ -1054,18 +1075,42 @@ export default function CloudDriversAuthFields({
             theme="light"
             icon={<IconCheckCircleStroked />}
             loading={p115Verifying}
-            disabled={!state.p115AccessToken.trim() && !state.p115RefreshToken.trim()}
+            disabled={p115CookieMode ? !state.p115Cookie.trim() : !state.p115AccessToken.trim() && !state.p115RefreshToken.trim()}
             onClick={() => void handleVerifyPan115()}
           >
-            校验 Token 并查看容量
+            {p115CookieMode ? '校验 Cookie 并查看容量' : '校验 Token 并查看容量'}
           </Button>
         </div>
 
         <Tabs
           type="card"
           activeKey={state.p115Tab}
-          onChange={(k) => onChange({ p115Tab: k as 'qr' | 'token' })}
+          onChange={(k) => onChange({ p115Tab: k as DriverAuthState['p115Tab'] })}
         >
+          <TabPane tab="个人 Cookie（CK）" itemKey="cookie">
+            <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <div style={FIELD_STYLE}>
+                <div style={FIELD_HEADER_STYLE}>
+                  <label htmlFor="pan115-cookie" style={LABEL_STYLE}>Cookie（CK）</label>
+                  {isEdit && state.p115HasCookie && (
+                    <Tag size="small" color="grey" type="light">已配置</Tag>
+                  )}
+                </div>
+                <Input
+                  id="pan115-cookie"
+                  mode="password"
+                  className="cs-mono"
+                  value={state.p115Cookie}
+                  onChange={(val) => onChange({ p115Cookie: val })}
+                  placeholder={state.p115HasCookie ? '留空保留已保存的 Cookie' : 'UID=…; CID=…; SEID=…'}
+                  autoComplete="off"
+                />
+                <Text size="small" type="tertiary">
+                  登录 115 网页版后，从浏览器开发者工具的网络请求头复制 Cookie。需包含 UID、CID、SEID，有 KID 时一并粘贴。
+                </Text>
+              </div>
+            </div>
+          </TabPane>
           <TabPane tab="115 App 扫码授权（PKCE）" itemKey="qr">
             <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
               <div style={FIELD_STYLE}>
@@ -1081,6 +1126,7 @@ export default function CloudDriversAuthFields({
                     type="primary"
                     icon={p115QrSession ? <IconRefresh /> : <IconSync />}
                     loading={p115QrStarting}
+                    disabled={p115Verifying}
                     onClick={() => void handleStartPan115QR()}
                   >
                     {p115QrSession ? '刷新二维码' : '获取扫码二维码'}
@@ -1133,35 +1179,53 @@ export default function CloudDriversAuthFields({
 
           <TabPane tab="手动填写 Token" itemKey="token">
             <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
+              <div style={FIELD_HEADER_STYLE}>
+                <Text size="small" type="tertiary">在 OpenList Token 页面选择 115 网盘授权，随后粘贴令牌。</Text>
+                <Button
+                  size="small"
+                  theme="light"
+                  icon={<IconExternalOpen />}
+                  onClick={() => void openExternalUrl(OPENLIST_TOKEN_URL)}
+                >
+                  获取 Token
+                </Button>
+              </div>
               <div style={FIELD_STYLE}>
                 <div style={FIELD_HEADER_STYLE}>
-                  <label style={LABEL_STYLE}>Refresh Token *</label>
+                  <label htmlFor="pan115-refresh-token" style={LABEL_STYLE}>Refresh Token</label>
                   {isEdit && state.p115HasRefreshToken && (
                     <Tag size="small" color="grey" type="light">已配置</Tag>
                   )}
                 </div>
                 <Input
+                  id="pan115-refresh-token"
                   mode="password"
                   className="cs-mono"
                   value={state.p115RefreshToken}
-                  onChange={(val) => onChange({ p115RefreshToken: val })}
-                  placeholder={isEdit ? '留空保持原有 Refresh Token' : '粘贴 115 开放平台 Refresh Token'}
+                  disabled={p115Verifying}
+                  onChange={(val) => onChange({ p115RefreshToken: val, p115TokenExpiresAt: '' })}
+                  placeholder={state.p115HasRefreshToken ? '留空保持原有 Refresh Token' : '粘贴 115 开放平台 Refresh Token'}
                 />
               </div>
               <div style={FIELD_STYLE}>
                 <div style={FIELD_HEADER_STYLE}>
-                  <label style={LABEL_STYLE}>Access Token（可选）</label>
+                  <label htmlFor="pan115-access-token" style={LABEL_STYLE}>Access Token</label>
                   {isEdit && state.p115HasAccessToken && (
                     <Tag size="small" color="grey" type="light">已配置</Tag>
                   )}
                 </div>
                 <Input
+                  id="pan115-access-token"
                   mode="password"
                   className="cs-mono"
                   value={state.p115AccessToken}
-                  onChange={(val) => onChange({ p115AccessToken: val })}
-                  placeholder={isEdit ? '留空保持原有 Access Token' : '留空则自动用 Refresh Token 换取'}
+                  disabled={p115Verifying}
+                  onChange={(val) => onChange({ p115AccessToken: val, p115TokenExpiresAt: '' })}
+                  placeholder={state.p115HasAccessToken ? '留空保持原有 Access Token' : '粘贴 115 开放平台 Access Token'}
                 />
+                <Text size="small" type="tertiary">
+                  填写至少一种 Token。Refresh Token 可自动续期，仅填 Access Token 时过期后需手动更新。
+                </Text>
               </div>
             </div>
           </TabPane>

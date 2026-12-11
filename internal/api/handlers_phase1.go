@@ -513,6 +513,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldPCloudHostname := strings.ToLower(strings.TrimSpace(existing.Config["hostname"]))
 		oldPCloudToken, oldPCloudPassword := existing.Config["token"], existing.Config["password"]
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
+		oldPan115Cookie := existing.Config["cookie"]
 		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
 		var oldHuaweiConfig map[string]string
 		if updateHuaweiConfig {
@@ -826,6 +827,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		if req.Config != nil && existing.Driver == string(provider.DriverPan115) {
 			if err := pan115.ValidateConfig(existing.Config); err != nil {
 				return err
+			}
+			keepPan115Credentials(existing.Config)
+			if newCookie := existing.Config["cookie"]; req.PreserveSyncHistory && oldPan115Cookie != "" && newCookie != "" &&
+				newCookie != oldPan115Cookie && !pan115.SameCookieAccount(oldPan115Cookie, newCookie) {
+				return errors.New("保留同步历史时只能更新同一 115 账号的 Cookie，请选择更换账号或目录")
 			}
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverAliyunDrive) {
