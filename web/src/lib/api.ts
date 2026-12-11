@@ -146,6 +146,8 @@ export interface AppSettings {
   full_rescan_interval_days: number;
   sync_folders_per_remote: number;
   audit_interval_days: number;
+  hashless_audit_interval_days: number;
+  hashless_audit_sample_percent: number;
   strict_hash_verification: boolean;
   enable_beta_bidi_sync: boolean;
   auto_check_updates?: boolean;
@@ -197,6 +199,8 @@ export interface RemoteItem {
   config?: Record<string, string>;
   proxy_url: string;
   crypt_enabled: boolean;
+  /** False when the cloud driver exposes no per-file content hash. */
+  hash_available?: boolean;
   crypt_config?: Record<string, string>;
   rate_limit_qps: number;
 	polling_interval_sec?: number;
@@ -706,6 +710,10 @@ export interface AuditRunItem {
   skipped_files: number;
   error_files: number;
   local_hash_algo: string;
+  audit_mode: 'full' | 'hashless_sample' | string;
+  sample_percent: number;
+  candidate_files: number;
+  conflict_files: number;
   error_summary: string;
   started_at: number;
   finished_at: number;
@@ -1261,10 +1269,17 @@ export const api = {
     request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/rescan`, {
       method: 'POST',
     }),
-  startTaskAudit: (id: string) =>
-    request<AuditRunItem>(`api/v1/tasks/${encodeURIComponent(id)}/audit`, {
+  startTaskAudit: (id: string, opts?: { mode?: 'full' | 'sample'; samplePercent?: number }) => {
+    const query = new URLSearchParams();
+    if (opts?.mode === 'sample') {
+      query.set('mode', 'sample');
+      if (opts.samplePercent) query.set('sample_percent', String(opts.samplePercent));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request<AuditRunItem>(`api/v1/tasks/${encodeURIComponent(id)}/audit${suffix}`, {
       method: 'POST',
-    }),
+    });
+  },
   cancelTaskAudit: (id: string) =>
     request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/audit/cancel`, {
       method: 'POST',

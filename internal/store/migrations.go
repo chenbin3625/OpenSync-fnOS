@@ -401,6 +401,16 @@ ALTER TABLE sync_tasks ADD COLUMN mass_delete_min_count INTEGER NOT NULL DEFAULT
 ALTER TABLE sync_tasks ADD COLUMN dir_delete_min_count INTEGER NOT NULL DEFAULT 10;
 `,
 	},
+	{
+		version: 17,
+		name:    "hashless_sample_audit",
+		sql: `
+ALTER TABLE audit_runs ADD COLUMN audit_mode TEXT NOT NULL DEFAULT 'full';
+ALTER TABLE audit_runs ADD COLUMN sample_percent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN candidate_files INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN conflict_files INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

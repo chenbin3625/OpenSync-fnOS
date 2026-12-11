@@ -283,7 +283,7 @@ func TestAuditNormalizeNFCMatch(t *testing.T) {
 	}
 	defer root.Close()
 
-	localAudit, err := scanLocalForAudit(ctx, root, nil, FileSizeFilter{}, provider.HashMD5, true, func() {})
+	localAudit, err := scanLocalForAudit(ctx, root, nil, FileSizeFilter{}, provider.HashMD5, true, true, func() {})
 	if err != nil {
 		t.Fatal(err)
 	}

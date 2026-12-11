@@ -360,6 +360,14 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_INTERVAL", "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验")
 		return
 	}
+	if settings.HashlessAuditIntervalDays < 0 || settings.HashlessAuditIntervalDays > 365 {
+		writeError(w, http.StatusBadRequest, "INVALID_HASHLESS_AUDIT_INTERVAL", "无哈希云盘抽样审计周期必须在 0 到 365 天之间，0 表示关闭抽样审计")
+		return
+	}
+	if settings.HashlessAuditSamplePercent < 1 || settings.HashlessAuditSamplePercent > 100 {
+		writeError(w, http.StatusBadRequest, "INVALID_HASHLESS_AUDIT_SAMPLE", "抽样比例必须为 1 到 100 之间的整数")
+		return
+	}
 	settings.EnableBetaBidiSync = true
 	save := func() error { return s.store.SaveSettings(r.Context(), settings) }
 	var err error
@@ -638,17 +646,31 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// remoteResponse adds read-only capability hints to a stored remote. It is
+// derived from the driver's declared capabilities and never persisted.
+type remoteResponse struct {
+	store.Remote
+	HashAvailable bool `json:"hash_available"`
+}
+
+func newRemoteResponse(rem store.Remote) remoteResponse {
+	return remoteResponse{
+		Remote:        store.MaskRemoteSecrets(rem),
+		HashAvailable: remoteHashAvailable(rem),
+	}
+}
+
 func (s *Server) handleListRemotes(w http.ResponseWriter, r *http.Request) {
 	remotes, err := s.store.ListRemotes(r.Context(), s.cipher)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "REMOTES_LIST_FAILED", err.Error())
 		return
 	}
-	masked := make([]store.Remote, 0, len(remotes))
+	views := make([]remoteResponse, 0, len(remotes))
 	for _, rm := range remotes {
-		masked = append(masked, store.MaskRemoteSecrets(rm))
+		views = append(views, newRemoteResponse(rm))
 	}
-	writeData(w, http.StatusOK, masked)
+	writeData(w, http.StatusOK, views)
 }
 
 func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
@@ -846,7 +868,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusCreated, store.MaskRemoteSecrets(created))
+	writeData(w, http.StatusCreated, newRemoteResponse(created))
 }
 
 func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {

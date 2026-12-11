@@ -127,6 +127,13 @@ type Capabilities struct {
 	CompressionEnabled  bool     `json:"compression_enabled"`
 }
 
+// HasContentHash reports whether the provider exposes per-file content hashes.
+// Hashless providers (WebDAV, SFTP, SMB, several cloud drives) must compare
+// bytes out of band to detect same-size/same-mtime content replacement.
+func (c Capabilities) HasContentHash() bool {
+	return c.PreferredHash != "" && c.PreferredHash != HashNone
+}
+
 // DefaultCapabilities returns the baseline capabilities for a given driver.
 func DefaultCapabilities(driver DriverType) Capabilities {
 	switch driver {

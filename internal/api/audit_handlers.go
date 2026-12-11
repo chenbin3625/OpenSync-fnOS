@@ -17,7 +17,37 @@ func (s *Server) handleStartTaskAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("id")
-	run, err := s.scheduler.StartAudit(r.Context(), taskID, engine.TriggerManual)
+	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+	var (
+		run engine.AuditRun
+		err error
+	)
+	switch mode {
+	case "", "full":
+		run, err = s.scheduler.StartAudit(r.Context(), taskID, engine.TriggerManual)
+	case "sample":
+		percent := 0
+		if raw := strings.TrimSpace(r.URL.Query().Get("sample_percent")); raw != "" {
+			parsed, parseErr := strconv.Atoi(raw)
+			if parseErr != nil || parsed < 1 || parsed > 100 {
+				writeError(w, http.StatusBadRequest, "INVALID_SAMPLE_PERCENT", "sample_percent 必须为 1 到 100 之间的整数")
+				return
+			}
+			percent = parsed
+		}
+		if percent == 0 {
+			settings, settingsErr := s.store.GetSettings(r.Context())
+			if settingsErr != nil {
+				writeError(w, http.StatusInternalServerError, "AUDIT_START_FAILED", settingsErr.Error())
+				return
+			}
+			_, percent = settings.EffectiveHashlessAudit()
+		}
+		run, err = s.scheduler.StartSamplingAudit(r.Context(), taskID, engine.TriggerManual, percent)
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_MODE", "mode 仅支持 full 或 sample")
+		return
+	}
 	switch {
 	case err == nil:
 		writeData(w, http.StatusAccepted, run)

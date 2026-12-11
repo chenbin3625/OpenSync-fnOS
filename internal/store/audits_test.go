@@ -77,3 +77,70 @@ func TestAuditRunAndItemCRUD(t *testing.T) {
 		t.Fatalf("filtered mismatch page = %+v, %v", page, err)
 	}
 }
+
+func TestAuditRunSamplingModePersistenceAndLatestByMode(t *testing.T) {
+	ctx := context.Background()
+	st, cipher := openTestStore(t)
+	seedRemoteAndTask(t, st, cipher, "remote-sampling", "task-sampling")
+
+	full := AuditRun{
+		ID: "audit-full", TaskID: "task-sampling", TriggerType: "schedule",
+		Status: "success", AuditMode: "full", StartedAt: 100, FinishedAt: 110,
+	}
+	sample := AuditRun{
+		ID: "audit-sample", TaskID: "task-sampling", TriggerType: "schedule",
+		Status: "partial", AuditMode: "hashless_sample", SamplePercent: 35,
+		CandidateFiles: 40, ConflictFiles: 2, MismatchFiles: 2,
+		StartedAt: 200, FinishedAt: 210,
+	}
+	if err := st.CreateAuditRun(ctx, full); err != nil {
+		t.Fatalf("CreateAuditRun(full): %v", err)
+	}
+	if err := st.CreateAuditRun(ctx, sample); err != nil {
+		t.Fatalf("CreateAuditRun(sample): %v", err)
+	}
+
+	got, found, err := st.LatestAuditRunByMode(ctx, "task-sampling", "full")
+	if err != nil || !found || got.ID != full.ID {
+		t.Fatalf("LatestAuditRunByMode(full) = %+v, %v, %v", got, found, err)
+	}
+	got, found, err = st.LatestAuditRunByMode(ctx, "task-sampling", "hashless_sample")
+	if err != nil || !found {
+		t.Fatalf("LatestAuditRunByMode(sample) = %+v, %v, %v", got, found, err)
+	}
+	if got.SamplePercent != 35 || got.CandidateFiles != 40 || got.ConflictFiles != 2 || got.AuditMode != "hashless_sample" {
+		t.Fatalf("sampling run fields not persisted: %+v", got)
+	}
+	// Unset mode is treated as the legacy full mode.
+	got, found, err = st.LatestAuditRunByMode(ctx, "task-sampling", "")
+	if err != nil || !found || got.ID != full.ID {
+		t.Fatalf("LatestAuditRunByMode(default) = %+v, %v, %v", got, found, err)
+	}
+	if _, found, err := st.LatestAuditRunByMode(ctx, "task-sampling", "unknown"); err != nil || found {
+		t.Fatalf("unknown mode should have no run: found=%v err=%v", found, err)
+	}
+}
+
+func TestSettingsNormalizeHashlessAuditFields(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	settings, err := st.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	settings.HashlessAuditIntervalDays = 999
+	settings.HashlessAuditSamplePercent = 0
+	if err := st.SaveSettings(ctx, settings); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	got, err := st.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings after save: %v", err)
+	}
+	if got.HashlessAuditIntervalDays != 365 {
+		t.Fatalf("interval = %d, want 365", got.HashlessAuditIntervalDays)
+	}
+	if got.HashlessAuditSamplePercent != 20 {
+		t.Fatalf("sample percent = %d, want default 20", got.HashlessAuditSamplePercent)
+	}
+}

@@ -90,6 +90,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
   audit_interval_days: 0,
+  hashless_audit_interval_days: 0,
+  hashless_audit_sample_percent: 20,
   strict_hash_verification: false,
   enable_beta_bidi_sync: true,
   auto_check_updates: true,
@@ -138,6 +140,14 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
       raw.audit_interval_days === undefined
         ? 0
         : Math.max(0, Math.min(365, raw.audit_interval_days)),
+    hashless_audit_interval_days:
+      raw.hashless_audit_interval_days === undefined
+        ? 0
+        : Math.max(0, Math.min(365, raw.hashless_audit_interval_days)),
+    hashless_audit_sample_percent:
+      raw.hashless_audit_sample_percent === undefined
+        ? 20
+        : Math.max(1, Math.min(100, raw.hashless_audit_sample_percent)),
     strict_hash_verification: Boolean(raw.strict_hash_verification),
     enable_beta_bidi_sync: true,
     auto_check_updates: raw.auto_check_updates ?? true,
@@ -762,6 +772,48 @@ export default function GlobalSettingsModal({
                       />
                       <Text size="small" type="tertiary">
                         0 表示关闭。开启后会按周期完整读取本地文件内容做哈希校验，并核对云端哈希/ETag，占用较多磁盘 IO 与 CPU。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">无哈希云盘抽样审计周期（天）</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={0}
+                        max={365}
+                        value={form.hashless_audit_interval_days}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            hashless_audit_interval_days: Math.max(0, Math.min(365, Number(val) || 0)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        0 表示关闭。针对不提供内容哈希的云盘，按周期抽样下载并比对文件内容，发现同大小同修改时间的替换后生成冲突记录，不会自动覆盖任何一侧。
+                      </Text>
+                    </div>
+                  </Col>
+
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">抽样比例（%）</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={100}
+                        value={form.hashless_audit_sample_percent}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            hashless_audit_sample_percent: Math.max(1, Math.min(100, Number(val) || 20)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        每次审计从容积未变化的基准文件中抽取的比例，比例越高越可靠，但下载流量和耗时也越高（默认 20%）。
                       </Text>
                     </div>
                   </Col>
