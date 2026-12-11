@@ -97,6 +97,10 @@ type customTestBackend struct {
 	openFn  func(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error)
 	mkdirFn func(ctx context.Context, remotePath string) (provider.RemoteEntry, error)
 	moveFn  func(ctx context.Context, srcPath, dstPath string) error
+
+	logicalFn            func(ctx context.Context, remotePath string, rawSize int64) (provider.LogicalFileInfo, error)
+	cryptResumeSupported bool
+	putCryptResumableFn  func(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time, spoolPath, statePath string) (provider.RemoteEntry, error)
 }
 
 func newCustomTestBackend(caps provider.Capabilities) *customTestBackend {
@@ -151,6 +155,23 @@ func (b *customTestBackend) Move(ctx context.Context, srcPath, dstPath string) e
 		return b.moveFn(ctx, srcPath, dstPath)
 	}
 	return b.mockBackend.Move(ctx, srcPath, dstPath)
+}
+
+func (b *customTestBackend) LogicalInfo(ctx context.Context, remotePath string, rawSize int64) (provider.LogicalFileInfo, error) {
+	if b.logicalFn != nil {
+		return b.logicalFn(ctx, remotePath, rawSize)
+	}
+	return provider.LogicalFileInfo{}, provider.ErrUnsupported
+}
+
+func (b *customTestBackend) CryptUploadResumeSupported() bool { return b.cryptResumeSupported }
+
+func (b *customTestBackend) PutCryptResumable(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time, spoolPath, statePath string) (provider.RemoteEntry, error) {
+	b.putCalls.Add(1)
+	if b.putCryptResumableFn != nil {
+		return b.putCryptResumableFn(ctx, remotePath, r, size, modTime, spoolPath, statePath)
+	}
+	return b.mockBackend.Put(ctx, remotePath, r, size, modTime)
 }
 
 // --- 1. Google Drive ParentID Multi-Pass Delta Reconstruction ---
@@ -854,8 +875,10 @@ func TestExecutorResumableDownloadMidStreamDrop(t *testing.T) {
 		return nil
 	})
 
-	// Ciphertext metadata cannot verify a resumed plaintext download.
-	t.Run("CryptRestartsWithoutPlaintextHash", func(t *testing.T) {
+	// Crypt downloads can resume from a plaintext offset because the logical
+	// size/hash are resolved through LogicalStatter instead of the ciphertext
+	// metadata recorded in the remote snapshot.
+	t.Run("CryptResumesAtPlaintextOffset", func(t *testing.T) {
 		cryptRoot := t.TempDir()
 		cryptStore := newMockStateStore()
 		cryptBackend := newCustomTestBackend(provider.Capabilities{
@@ -864,6 +887,9 @@ func TestExecutorResumableDownloadMidStreamDrop(t *testing.T) {
 		})
 		cryptPayload := []byte("encrypted-plaintext-stream-0123456789")
 		cryptHalf := len(cryptPayload) / 2
+		cryptBackend.logicalFn = func(context.Context, string, int64) (provider.LogicalFileInfo, error) {
+			return provider.LogicalFileInfo{Size: int64(len(cryptPayload))}, nil
+		}
 
 		var cMu sync.Mutex
 		var cOffsets []int64
@@ -874,12 +900,15 @@ func TestExecutorResumableDownloadMidStreamDrop(t *testing.T) {
 			cMu.Unlock()
 
 			if n == 1 {
+				if offset != 0 {
+					return nil, errors.New("first attempt must start at zero")
+				}
 				return &truncatedErrorReader{data: cryptPayload[:cryptHalf], err: io.ErrUnexpectedEOF}, nil
 			}
-			if offset > 0 {
-				return nil, errors.New("crypt offset unsupported")
+			if offset < 0 || int(offset) > len(cryptPayload) {
+				return nil, errors.New("crypt offset out of range")
 			}
-			return io.NopCloser(bytes.NewReader(cryptPayload)), nil
+			return io.NopCloser(bytes.NewReader(cryptPayload[offset:])), nil
 		}
 
 		cExec := NewExecutor(cryptStore, nil, nil, nil, nil, nil)
@@ -916,10 +945,70 @@ func TestExecutorResumableDownloadMidStreamDrop(t *testing.T) {
 		cMu.Lock()
 		gotCOffsets := append([]int64(nil), cOffsets...)
 		cMu.Unlock()
-		if len(gotCOffsets) != 2 || gotCOffsets[0] != 0 || gotCOffsets[1] != 0 {
-			t.Fatalf("crypt Open offsets = %v, want [0 0]", gotCOffsets)
+		if len(gotCOffsets) != 2 || gotCOffsets[0] != 0 || gotCOffsets[1] != int64(cryptHalf) {
+			t.Fatalf("crypt Open offsets = %v, want [0 %d]", gotCOffsets, cryptHalf)
 		}
 	})
+}
+
+func TestCompressionDownloadResumesAndVerifiesPlaintextHash(t *testing.T) {
+	localRoot := t.TempDir()
+	backend := newCustomTestBackend(provider.Capabilities{PreferredHash: provider.HashMD5})
+	payload := []byte("compressed-plaintext-stream-that-must-round-trip-across-resume")
+	half := len(payload) / 2
+	wantMD5 := md5.Sum(payload)
+	backend.logicalFn = func(context.Context, string, int64) (provider.LogicalFileInfo, error) {
+		return provider.LogicalFileInfo{
+			Size:     int64(len(payload)),
+			HashAlgo: provider.HashMD5,
+			Hash:     hex.EncodeToString(wantMD5[:]),
+		}, nil
+	}
+
+	var mu sync.Mutex
+	var offsets []int64
+	backend.openFn = func(_ context.Context, _ string, offset int64) (io.ReadCloser, error) {
+		mu.Lock()
+		offsets = append(offsets, offset)
+		n := len(offsets)
+		mu.Unlock()
+		if n == 1 {
+			return &truncatedErrorReader{data: payload[:half], err: io.ErrUnexpectedEOF}, nil
+		}
+		if offset < 0 || int(offset) > len(payload) {
+			return nil, errors.New("compression offset out of range")
+		}
+		return io.NopCloser(bytes.NewReader(payload[offset:])), nil
+	}
+
+	exec := NewExecutor(newMockStateStore(), nil, nil, nil, nil, nil)
+	exec.retryBaseBackoff = time.Millisecond
+	task := TaskSpec{ID: "task-compress-dl", LocalPath: localRoot, CompressionEnabled: true, Concurrency: 1}
+	run := &RunRecord{ID: "run-compress-1", TaskID: task.ID}
+	remote := map[string]RemoteEntry{
+		"doc.bin": {
+			RelPath:   "doc.bin",
+			EntryType: EntryFile,
+			Size:      int64(len(payload) - 20), // stored compressed size differs from plaintext
+			HashAlgo:  "md5",
+			Hash:      "raw-compressed-hash-that-must-not-be-compared",
+			ModTimeNs: time.Now().UnixNano(),
+		},
+	}
+	diff := DiffResult{Actions: []Action{{Phase: PhaseTransfer, Type: ActionDownload, RelPath: "doc.bin", EntryType: EntryFile}}}
+	if aExp, err := exec.Execute(context.Background(), task, run, backend, diff, nil, remote, nil); aExp || err != nil {
+		t.Fatalf("compression Execute failed: authExp=%v err=%v", aExp, err)
+	}
+	got, err := os.ReadFile(filepath.Join(localRoot, "doc.bin"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("compression download = %q, %v; want %q", string(got), err, string(payload))
+	}
+	mu.Lock()
+	gotOffsets := append([]int64(nil), offsets...)
+	mu.Unlock()
+	if len(gotOffsets) != 2 || gotOffsets[0] != 0 || gotOffsets[1] != int64(half) {
+		t.Fatalf("compression Open offsets = %v, want [0 %d]", gotOffsets, half)
+	}
 }
 
 // --- 4. OneDrive Illegal Filename Pre-check ---
@@ -1327,6 +1416,94 @@ func TestExecutorUploadResumeDirPlumbing(t *testing.T) {
 		}
 		if _, err := os.Stat(pathRun2); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected resume state file cleaned up after retry completion, stat err=%v", err)
+		}
+	})
+
+	t.Run("CryptResumePlumbsSpoolAndPreservesStateAcrossRuns", func(t *testing.T) {
+		localRoot := t.TempDir()
+		resumeDir := filepath.Join(t.TempDir(), "upload-resume-crypt")
+		writeLocalFile(t, localRoot, "big/secret.bin", strings.Repeat("ciphertext-source", 512))
+
+		store := newMockStateStore()
+		backend := newCustomTestBackend(provider.Capabilities{PreferredHash: provider.HashNone})
+		backend.cryptResumeSupported = true
+
+		var run1Spool, run1State string
+		var cancelRun1 context.CancelFunc
+		backend.putCryptResumableFn = func(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time, spoolPath, statePath string) (provider.RemoteEntry, error) {
+			run1Spool, run1State = spoolPath, statePath
+			if got := provider.UploadResumePathFromContext(ctx); got != statePath {
+				return provider.RemoteEntry{}, errors.New("resume context path does not match spool state path")
+			}
+			if err := os.WriteFile(statePath, []byte(`{"resumed":true}`), 0o600); err != nil {
+				return provider.RemoteEntry{}, err
+			}
+			if err := os.WriteFile(spoolPath, []byte("ciphertext-spool"), 0o600); err != nil {
+				return provider.RemoteEntry{}, err
+			}
+			cancelRun1()
+			return provider.RemoteEntry{}, context.Canceled
+		}
+
+		task := TaskSpec{
+			ID:           "task-crypt-resume",
+			RemoteID:     "rem-s3",
+			LocalPath:    localRoot,
+			CryptEnabled: true,
+			Concurrency:  1,
+		}
+		diff := DiffResult{
+			Actions: []Action{
+				{Phase: PhaseTransfer, Type: ActionUpload, RelPath: "big/secret.bin", EntryType: EntryFile},
+			},
+		}
+		exec := NewExecutor(store, nil, nil, nil, nil, nil, ExecutorConfig{UploadResumeDir: resumeDir})
+		exec.retryBaseBackoff = time.Millisecond
+
+		run1Ctx, cancel1 := context.WithCancel(context.Background())
+		cancelRun1 = cancel1
+		defer cancelRun1()
+		run1 := &RunRecord{ID: "run-crypt-1", TaskID: task.ID}
+		if _, err := exec.Execute(run1Ctx, task, run1, backend, diff, nil, nil, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on run 1, got %v", err)
+		}
+		if run1Spool == "" || run1State == "" || run1Spool != run1State+".cipher" {
+			t.Fatalf("unexpected crypt resume paths: spool=%q state=%q", run1Spool, run1State)
+		}
+		if !strings.HasPrefix(run1Spool, resumeDir) || !strings.HasPrefix(run1State, resumeDir) {
+			t.Fatalf("crypt resume paths not under upload resume dir: spool=%q state=%q", run1Spool, run1State)
+		}
+		if _, err := os.Stat(run1State); err != nil {
+			t.Fatalf("crypt resume state not preserved after cancellation: %v", err)
+		}
+		if _, err := os.Stat(run1Spool); err != nil {
+			t.Fatalf("crypt spool not preserved after cancellation: %v", err)
+		}
+
+		var run2Spool, run2State string
+		var sawState bool
+		backend.putCryptResumableFn = func(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time, spoolPath, statePath string) (provider.RemoteEntry, error) {
+			run2Spool, run2State = spoolPath, statePath
+			if data, err := os.ReadFile(statePath); err == nil && string(data) == `{"resumed":true}` {
+				sawState = true
+			}
+			return backend.mockBackend.Put(ctx, remotePath, r, size, modTime)
+		}
+		run2 := &RunRecord{ID: "run-crypt-2", TaskID: task.ID}
+		if aExp, err := exec.Execute(context.Background(), task, run2, backend, diff, nil, nil, nil); aExp || err != nil {
+			t.Fatalf("crypt retry Execute failed: authExp=%v err=%v", aExp, err)
+		}
+		if run2Spool != run1Spool || run2State != run1State {
+			t.Fatalf("crypt resume paths not deterministic: run1=(%q,%q) run2=(%q,%q)", run1Spool, run1State, run2Spool, run2State)
+		}
+		if !sawState {
+			t.Fatalf("retry upload did not observe preserved crypt resume state")
+		}
+		if _, err := os.Stat(run2State); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("crypt resume state not cleaned up after success: %v", err)
+		}
+		if _, err := os.Stat(run2Spool); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("crypt spool not cleaned up after success: %v", err)
 		}
 	})
 }

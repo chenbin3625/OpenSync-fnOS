@@ -1850,32 +1850,54 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	// Do NOT force WithFreshMetadata on Put: parent directory FIDs should reuse
 	// in-run provider caches instead of re-enumerating every ancestor per file.
 	putCtx := s.execCtx
-	var resumePath string
-	// Compressed remotes are wrapped by rclone compress, which streams a
-	// transformed representation and cannot reuse native plaintext multipart
-	// upload state. Degrade to a full retry instead of resuming unsafely.
-	if s.exec.uploadResumeDir != "" && !s.task.CryptEnabled && !s.task.CompressionEnabled {
-		if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
+	var resumePath, cryptSpoolPath string
+	var cryptUploader provider.CryptResumableUploader
+	if s.exec.uploadResumeDir != "" && !s.task.CompressionEnabled {
+		if s.task.CryptEnabled {
+			// Crypt tasks can resume when the backend can persist a local
+			// ciphertext spool and its native driver resumes multipart parts.
+			// A plaintext hasher cannot be fed from an unthrottled ReaderAt
+			// spool, so keep the streaming path in that case.
+			if cru, ok := s.backend.(provider.CryptResumableUploader); ok && hasher == nil && cru.CryptUploadResumeSupported() {
+				if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
+					sum := sha256.Sum256([]byte(relPath))
+					resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
+					cryptSpoolPath = resumePath + ".cipher"
+					cryptUploader = cru
+					putCtx = provider.WithUploadResumePath(putCtx, resumePath)
+				}
+			}
+		} else if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
 			sum := sha256.Sum256([]byte(relPath))
 			resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
 			putCtx = provider.WithUploadResumePath(putCtx, resumePath)
 		}
 	}
 
-	remEntry, err := s.backend.Put(putCtx, remoteActual, reader, size, modTime)
+	cleanupResume := func() {
+		if resumePath != "" {
+			_ = os.Remove(resumePath)
+		}
+		provider.RemoveCryptSpool(cryptSpoolPath)
+	}
+
+	var remEntry provider.RemoteEntry
+	if cryptUploader != nil {
+		remEntry, err = cryptUploader.PutCryptResumable(putCtx, remoteActual, reader, size, modTime, cryptSpoolPath, resumePath)
+	} else {
+		remEntry, err = s.backend.Put(putCtx, remoteActual, reader, size, modTime)
+	}
 	if err != nil {
 		if resumePath != "" &&
 			isNonRetryableError(err) &&
 			!errors.Is(err, context.Canceled) &&
 			!errors.Is(err, context.DeadlineExceeded) &&
 			s.execCtx.Err() == nil {
-			_ = os.Remove(resumePath)
+			cleanupResume()
 		}
 		return BaselineEntry{}, 0, fmt.Errorf("upload %q: %w", relPath, err)
 	}
-	if resumePath != "" {
-		_ = os.Remove(resumePath)
-	}
+	cleanupResume()
 	if later, err := f.Stat(); err != nil || later.Size() != size || !later.ModTime().Equal(modTime) {
 		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q changed during upload", relPath)}
 	}
@@ -1986,6 +2008,23 @@ func downloadTempPath(dirPath, taskID, relPath, hashAlgo, hash string) string {
 	return filepath.Join(dirPath, downloadTempPrefix+hex.EncodeToString(sum[:16]))
 }
 
+// downloadStagingVersionKey derives a stable fingerprint for a staged partial
+// download when the remote snapshot hash describes a transformed representation
+// (ciphertext/compressed bytes). The fingerprint must change whenever the
+// remote object changes so a stale prefix is never appended to new content.
+func downloadStagingVersionKey(rem RemoteEntry) (string, string) {
+	if h := strings.ToLower(strings.TrimSpace(rem.Hash)); h != "" {
+		return "hash:" + strings.ToLower(strings.TrimSpace(rem.HashAlgo)), h
+	}
+	if etag := strings.TrimSpace(rem.ETag); etag != "" {
+		return "etag", etag
+	}
+	if rem.ModTimeNs > 0 {
+		return "mtime", fmt.Sprintf("%d:%d", rem.ModTimeNs, rem.Size)
+	}
+	return "", ""
+}
+
 func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (BaselineEntry, int64, error) {
 	remoteActual := s.actualRemotePath(relPath)
 	localActual := s.actualLocalPath(relPath)
@@ -2021,9 +2060,34 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 
 	remoteHashAlgo := provider.HashAlgo(normalizeHashAlgo(provider.HashAlgo(remMeta.HashAlgo)))
 	remoteHash := strings.ToLower(strings.TrimSpace(remMeta.Hash))
-	verifyHash := !s.task.CryptEnabled && !s.task.CompressionEnabled &&
-		isSupportedHashAlgo(remoteHashAlgo) && remoteHash != ""
-	tmpName := downloadTempPath(dirName, s.task.ID, relPath, string(remoteHashAlgo), remoteHash)
+	transformed := s.task.CryptEnabled || s.task.CompressionEnabled
+	verifyHash := !transformed && isSupportedHashAlgo(remoteHashAlgo) && remoteHash != ""
+	// sizeLimit is the plaintext byte count. For crypt/compression the remote
+	// snapshot records the stored representation size, so the logical size is
+	// resolved separately before any resume decision is made.
+	sizeLimit := remMeta.Size
+	sizeKnown := !transformed && hasRem && remMeta.Size >= 0
+	tmpAlgo, tmpKey := string(remoteHashAlgo), remoteHash
+	canResume := verifyHash
+	if transformed {
+		tmpAlgo, tmpKey = downloadStagingVersionKey(remMeta)
+		canResume = false
+		if hasRem && tmpKey != "" {
+			if logical, ok := s.backend.(provider.LogicalStatter); ok {
+				if info, infoErr := logical.LogicalInfo(s.execCtx, remoteActual, remMeta.Size); infoErr == nil && info.Size >= 0 {
+					sizeLimit = info.Size
+					sizeKnown = true
+					canResume = true
+					if info.Hash != "" && isSupportedHashAlgo(info.HashAlgo) {
+						remoteHashAlgo = info.HashAlgo
+						remoteHash = strings.ToLower(strings.TrimSpace(info.Hash))
+						verifyHash = true
+					}
+				}
+			}
+		}
+	}
+	tmpName := downloadTempPath(dirName, s.task.ID, relPath, tmpAlgo, tmpKey)
 	tmpPath := localAbsPath(s.task.LocalPath, tmpName)
 	s.suppress(tmpPath)
 	s.suppress(absPath)
@@ -2033,7 +2097,8 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	var partialInfo os.FileInfo
 	partialInfo, statErr := s.localRoot.Lstat(tmpName)
 	if statErr == nil {
-		if verifyHash && partialInfo.Mode().IsRegular() && partialInfo.Size() > 0 && partialInfo.Size() < remMeta.Size {
+		if canResume && sizeKnown && sizeLimit > 0 &&
+			partialInfo.Mode().IsRegular() && partialInfo.Size() > 0 && partialInfo.Size() < sizeLimit {
 			offset = partialInfo.Size()
 		} else if err := s.localRoot.Remove(tmpName); err != nil {
 			return BaselineEntry{}, 0, wrapPermissionHint("remove unusable download staging file", relPath, err)
@@ -2042,7 +2107,11 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		return BaselineEntry{}, 0, wrapPermissionHint("inspect download staging file", relPath, statErr)
 	}
 
-	txID := s.exec.progress.StartTransfer(s.task.ID, relPath, "download", remMeta.Size)
+	progressTotal := remMeta.Size
+	if sizeKnown {
+		progressTotal = sizeLimit
+	}
+	txID := s.exec.progress.StartTransfer(s.task.ID, relPath, "download", progressTotal)
 	defer s.exec.progress.FinishTransfer(txID)
 
 	rc, err := s.backend.Open(s.execCtx, remoteActual, offset)
@@ -2106,7 +2175,7 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	totalWritten := offset + written
 
 	if copyErr != nil {
-		if !verifyHash || isNonRetryableError(copyErr) || totalWritten == 0 {
+		if !canResume || isNonRetryableError(copyErr) || totalWritten == 0 {
 			_ = s.localRoot.Remove(tmpName)
 		}
 		return BaselineEntry{}, 0, fmt.Errorf("download %q: %w", relPath, copyErr)
@@ -2116,11 +2185,11 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		return BaselineEntry{}, 0, fmt.Errorf("close temp file %q: %w", relPath, closeErr)
 	}
 
-	// Verify plaintext byte length when known. Crypt/compression expose a remote
-	// representation size, so plaintext byte counts cannot be compared to it.
-	if !s.task.CryptEnabled && !s.task.CompressionEnabled && hasRem && remMeta.Size >= 0 && totalWritten != remMeta.Size {
+	// Verify the plaintext byte length when known. This is the logical size for
+	// crypt/compression and the stored size for plaintext remotes.
+	if sizeKnown && sizeLimit >= 0 && totalWritten != sizeLimit {
 		_ = s.localRoot.Remove(tmpName)
-		return BaselineEntry{}, 0, fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, remMeta.Size)
+		return BaselineEntry{}, 0, fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, sizeLimit)
 	}
 
 	var localHashAlgo, localHash string

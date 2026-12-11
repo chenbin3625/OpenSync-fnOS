@@ -1339,6 +1339,16 @@ export default function TaskEditModal({
         )}
       </div>
 
+      {(remote?.crypt_enabled || compressionEnabled) && (
+        <Banner
+          fullMode={false}
+          type="info"
+          bordered
+          closeIcon={null}
+          description="大文件中断恢复：下载支持从已下载位置 Range 续传；加密上传在支持分片续传的驱动上可跨重启继续，否则中断后需整文件重传；压缩上传受流式压缩格式限制，中断后需整文件重传。"
+        />
+      )}
+
       <div className="cs-field">
         <div className="cs-field-header">
           <label className="cs-field-label">NFD 文件名规范化为 NFC</label>

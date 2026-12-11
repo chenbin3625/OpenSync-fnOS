@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/rclone/rclone/backend/crypt"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 )
@@ -618,6 +620,22 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		rb.caps = nutstore.Capabilities()
 	}
 	rb.SetPacer(pacer)
+
+	// Crypt-only remotes can persist a local ciphertext spool and let the
+	// underlying native backend resume multipart uploads across restarts. The
+	// compression wrapper is deliberately excluded: its stream format has no
+	// seekable representation that could be resumed safely.
+	if spec.CryptEnabled && !compressionEnabled && cryptSection != "" {
+		if section, ok := f.storage.GetSection(cryptSection); ok {
+			if cipher, cipherErr := crypt.NewCipher(configmap.Simple(section)); cipherErr == nil {
+				if unwrapper, ok := rfs.(interface{ UnWrap() fs.Fs }); ok {
+					if rawFS := unwrapper.UnWrap(); rawFS != nil {
+						rb.EnableCryptSpoolUpload(cipher, rawFS)
+					}
+				}
+			}
+		}
+	}
 	return rb, nil
 }
 
