@@ -841,11 +841,30 @@ h4.semi-typography.cs-kpi-value {
    Responsive Layout Primitives (Grids, Filters, Mobile Cards)
    ========================================================= */
 
+.cs-cap-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 24px;
+}
+
+.cs-cap-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--semi-color-border);
+  min-width: 0;
+}
+
 .cs-cap-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.cs-cap-impact {
+  word-break: break-word;
 }
 
 .cs-cap-tip-icon {
@@ -892,6 +911,12 @@ h4.semi-typography.cs-kpi-value {
 
 .cs-cap-tooltip-item .semi-typography {
   min-width: 0;
+}
+
+@media (max-width: 767px) {
+  .cs-cap-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .cs-cap-recs {

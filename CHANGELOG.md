@@ -4,7 +4,7 @@
 
 ---
 
-## [Unreleased]
+## [v0.25.0] - 2026-12-11
 
 ### 新增
 
@@ -12,6 +12,9 @@
 - Azure Blob 增加服务端 Copy + Delete 移动回退；文件与目录改名不重新上传内容，复制失败不删除源。
 - Seafile 增加 `POST /api/v1/remotes/seafile/auth-token`，支持两步验证换取账号 Auth Token，密码不落库。
 - 新增 Box / Azure Blob / Seafile 的连接验证、创建/编辑校验、能力说明、凭据脱敏与接入文档。
+- S3 兼容对象存储新增 13 个服务商预设（AWS、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS、Backblaze B2、Ceph、SeaweedFS、Garage、RustFS、华为云 OBS、火山引擎 TOS 及其他），按预设填充端点、区域、路径风格、List 版本、ETag 与 HTTP/2 兼容选项。
+- S3 增加服务端 Copy 与分片 Copy 路径，兼容厂商 `CopyObject` / `UploadPartCopy` 差异；支持的服务端移动不再重新上传内容。
+- 新增驱动默认能力接口 `GET /api/v1/drivers/{driver}/capabilities`。创建连接向导可查看驱动默认能力，已保存连接仍展示实际探测结果。
 
 ### 优化与修正
 
@@ -19,9 +22,20 @@
 - 原始扫描快照可持久化到 SQLite。应用重启后仅「仅上传」任务在短期 TTL、监听静默、最近成功同步时间和 baseline 防误删门禁全部通过时复用，并自动补一次全量校验；双向与仅下载任务启动后强制重新扫描本地目录。
 - `tree_local` 新增 `snapshot_id` 溯源字段；进程内共享扫描覆盖上传、双向和下载任务，跨重启持久化复用仅用于仅上传任务。Schema 升至 v26。
 - 新增 10 万文件规模的共享扫描缓存基准，记录首次扫描与缓存命中后 materialize 的耗时和内存。
+- 本地与远端快照在进入 diff 前统一应用当前忽略规则，避免新增忽略规则后仍从远端缓存恢复并下载被忽略路径。
+- 快照持久化前校验根目录变更序列；缓存失效判断使用扫描时间与同步时间，避免把已变化或被替换的快照误标为最新。
+- 按设备内存限制同时运行的同步任务数量，并随设备内存调整 SQLite 页缓存与临时存储策略，降低 10 万文件场景的内存峰值。
+- 前端按标签页和弹窗拆分加载，Semi 组件不再强制打入单一 chunk；内嵌 WebUI 对哈希资源启用 gzip、ETag 与 immutable 缓存，驱动图标改用 WebP。
+- 连接设置保存/重置按钮移至设置卡片头部，同步操作文案统一为「启动 / 恢复 / 暂停」，减少首屏和长页面滚动操作。
 - Box JWT 由 OpenSync 在打开连接时自动签发首个 access token，避免 rclone `NewFs` 缺少 token 的问题；JWT token 不写回数据库。
 - Azure 在 crypt/compress 包裹下自动降级服务端移动能力，避免不完整的 Copy+Delete 状态。
+- Seafile 认证识别 HTTP 400 + `X-Seafile-OTP: required` 的两步验证契约，并拒绝认证请求跨主机或从 HTTPS 降级到 HTTP 的重定向。
+- Box / Azure / Seafile 验证错误统一映射认证失效、权限不足、配额、限流与配置错误，补齐 rclone `fs.ErrorPermissionDenied` 分类。
 - 更新 rclone 裁剪子集，按需引入 `backend/box`、`backend/azureblob`、`backend/seafile` 及其依赖。
+
+### 测试
+
+- `go test ./internal/...`、前端生产构建与 36 项前端单测通过。
 
 ---
 
