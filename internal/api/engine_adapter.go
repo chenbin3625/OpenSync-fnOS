@@ -296,6 +296,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		CompressionMode:        t.CompressionMode,
 		CompressionLevel:       t.CompressionLevel,
 		NormalizeNFC:           t.NormalizeNFC,
+		RestorePending:         t.RestorePending,
 		SupportsDelta:          supportsDelta,
 		RemoteHashAvailable:    remoteHashAvailable(rem),
 		RemoteCursor:           rt.RemoteCursor,
@@ -604,6 +605,10 @@ func WatchThresholdsFromSettings(settings config.AppSettings) engine.WatchThresh
 		DirtyDirLimit:  settings.WatchDirtyDirLimit,
 		QuotaPercent:   settings.WatchQuotaPercent,
 	}
+}
+
+func (a *StoreEngineAdapter) ClearTaskRestorePending(ctx context.Context, taskID string) error {
+	return a.store.ClearTaskRestorePending(ctx, taskID)
 }
 
 func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {

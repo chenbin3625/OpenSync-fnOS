@@ -449,6 +449,13 @@ ALTER TABLE sync_tasks ADD COLUMN full_scan_interval_sec INTEGER NOT NULL DEFAUL
 ALTER TABLE sync_tasks ADD COLUMN excluded_categories_json TEXT NOT NULL DEFAULT '[]';
 `,
 	},
+	{
+		version: 23,
+		name:    "task_restore_pending",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN restore_pending INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

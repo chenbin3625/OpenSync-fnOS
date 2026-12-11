@@ -53,6 +53,7 @@ type Server struct {
 	versions      *FileVersionManager
 	oauthSessions *oauthSessionStore
 	updateChecker *UpdateChecker
+	settingsMu    sync.Mutex
 
 	// Optional test hooks for injecting mock upstream URLs without exposing SSRF parameters.
 	quarkVerifyConfigHook          func(*quark.Config)
@@ -230,6 +231,9 @@ func (s *Server) Handler() http.Handler {
 	// P1 endpoints (task action history, Google Drive web OAuth callback)
 	s.RegisterP1Routes(protected)
 
+	// Encrypted configuration backup export/import (connections, tasks, global settings)
+	s.RegisterConfigBackupRoutes(protected)
+
 	// Real-time WebSocket stream
 	protected.Handle("GET /api/v1/ws", s.wsHub)
 
@@ -309,25 +313,24 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, settings)
 }
 
-func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
-	settings := config.DefaultAppSettings()
-	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-		return
-	}
+type settingsValidationError struct {
+	code    string
+	message string
+}
+
+// normalizeAppSettings validates user-supplied global settings and clamps optional fields in place.
+func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError {
 	settings.ProxyURL = strings.TrimSpace(settings.ProxyURL)
 	if strings.EqualFold(settings.ProxyURL, "direct") {
 		settings.ProxyURL = "direct"
 	}
 	if err := provider.ValidateProxySetting(settings.ProxyURL); err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct")
-		return
+		return &settingsValidationError{code: "INVALID_PROXY_URL", message: "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct"}
 	}
 	if settings.BandwidthSchedule != nil {
 		if settings.BandwidthSchedule.StartHour < 0 || settings.BandwidthSchedule.StartHour > 23 ||
 			settings.BandwidthSchedule.EndHour < 0 || settings.BandwidthSchedule.EndHour > 23 {
-			writeError(w, http.StatusBadRequest, "INVALID_BANDWIDTH_SCHEDULE", "定时限速时间段的小时数必须在 0-23 之间")
-			return
+			return &settingsValidationError{code: "INVALID_BANDWIDTH_SCHEDULE", message: "定时限速时间段的小时数必须在 0-23 之间"}
 		}
 		if settings.BandwidthSchedule.UpKBps < 0 {
 			settings.BandwidthSchedule.UpKBps = 0
@@ -340,19 +343,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		settings.LogRetentionDays = 30
 	}
 	if settings.LogRetentionMaxEntries < 5 || settings.LogRetentionMaxEntries > 100000 {
-		writeError(w, http.StatusBadRequest, "INVALID_LOG_RETENTION_MAX", "日志条数上限必须在 5 到 100000 之间")
-		return
+		return &settingsValidationError{code: "INVALID_LOG_RETENTION_MAX", message: "日志条数上限必须在 5 到 100000 之间"}
 	}
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
 	}
 	if settings.VersionRetentionDays < 1 || settings.VersionRetentionDays > 3650 {
-		writeError(w, http.StatusBadRequest, "INVALID_VERSION_RETENTION_DAYS", "版本历史保留天数必须在 1 到 3650 天之间")
-		return
+		return &settingsValidationError{code: "INVALID_VERSION_RETENTION_DAYS", message: "版本历史保留天数必须在 1 到 3650 天之间"}
 	}
 	if settings.VersionMaxPerPath < 1 || settings.VersionMaxPerPath > 100 {
-		writeError(w, http.StatusBadRequest, "INVALID_VERSION_MAX_PER_PATH", "每个文件保留的版本数必须在 1 到 100 之间")
-		return
+		return &settingsValidationError{code: "INVALID_VERSION_MAX_PER_PATH", message: "每个文件保留的版本数必须在 1 到 100 之间"}
 	}
 	if settings.FullRescanIntervalDays < 1 {
 		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays
@@ -360,65 +360,61 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		settings.FullRescanIntervalDays = 365
 	}
 	if settings.SyncFoldersPerRemote < 1 || settings.SyncFoldersPerRemote > config.MaxSyncFoldersPerRemote {
-		writeError(w, http.StatusBadRequest, "INVALID_SYNC_FOLDERS_PER_REMOTE", "同一存储的并行同步文件夹数必须为 1 到 3")
-		return
+		return &settingsValidationError{code: "INVALID_SYNC_FOLDERS_PER_REMOTE", message: "同一存储的并行同步文件夹数必须为 1 到 3"}
 	}
 	if settings.TransferMemoryMB < 0 {
-		writeError(w, http.StatusBadRequest, "INVALID_TRANSFER_MEMORY", "传输内存预算不能为负数")
-		return
+		return &settingsValidationError{code: "INVALID_TRANSFER_MEMORY", message: "传输内存预算不能为负数"}
 	}
 	if settings.TransferMemoryMB > 0 &&
 		(settings.TransferMemoryMB < membudget.MinLimitMB || settings.TransferMemoryMB > membudget.MaxLimitMB) {
-		writeError(w, http.StatusBadRequest, "INVALID_TRANSFER_MEMORY",
-			fmt.Sprintf("传输内存预算必须为 0（自动）或 %d 到 %d MB 之间的值", membudget.MinLimitMB, membudget.MaxLimitMB))
-		return
+		return &settingsValidationError{code: "INVALID_TRANSFER_MEMORY",
+			message: fmt.Sprintf("传输内存预算必须为 0（自动）或 %d 到 %d MB 之间的值", membudget.MinLimitMB, membudget.MaxLimitMB)}
 	}
 	if settings.RemoteBatchSize < 1 || settings.RemoteBatchSize > config.MaxRemoteBatchSize {
-		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_BATCH_SIZE",
-			fmt.Sprintf("云端批量操作数量必须为 1 到 %d（1 表示逐个提交）", config.MaxRemoteBatchSize))
-		return
+		return &settingsValidationError{code: "INVALID_REMOTE_BATCH_SIZE",
+			message: fmt.Sprintf("云端批量操作数量必须为 1 到 %d（1 表示逐个提交）", config.MaxRemoteBatchSize)}
 	}
 	if settings.AuditIntervalDays < 0 {
 		settings.AuditIntervalDays = 0
 	} else if settings.AuditIntervalDays > 365 {
-		writeError(w, http.StatusBadRequest, "INVALID_AUDIT_INTERVAL", "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验")
-		return
+		return &settingsValidationError{code: "INVALID_AUDIT_INTERVAL", message: "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验"}
 	}
 	if settings.HashlessAuditIntervalDays < 0 || settings.HashlessAuditIntervalDays > 365 {
-		writeError(w, http.StatusBadRequest, "INVALID_HASHLESS_AUDIT_INTERVAL", "无哈希云盘抽样审计周期必须在 0 到 365 天之间，0 表示关闭抽样审计")
-		return
+		return &settingsValidationError{code: "INVALID_HASHLESS_AUDIT_INTERVAL", message: "无哈希云盘抽样审计周期必须在 0 到 365 天之间，0 表示关闭抽样审计"}
 	}
 	if settings.HashlessAuditSamplePercent < 1 || settings.HashlessAuditSamplePercent > 100 {
-		writeError(w, http.StatusBadRequest, "INVALID_HASHLESS_AUDIT_SAMPLE", "抽样比例必须为 1 到 100 之间的整数")
-		return
+		return &settingsValidationError{code: "INVALID_HASHLESS_AUDIT_SAMPLE", message: "抽样比例必须为 1 到 100 之间的整数"}
 	}
 	if settings.WatchDirtyPathLimit < 0 || settings.WatchDirtyDirLimit < 0 || settings.WatchQuotaPercent < 0 {
-		writeError(w, http.StatusBadRequest, "INVALID_WATCH_THRESHOLD", "本地监听阈值不能为负数，0 表示自动")
-		return
+		return &settingsValidationError{code: "INVALID_WATCH_THRESHOLD", message: "本地监听阈值不能为负数，0 表示自动"}
 	}
 	if settings.WatchQuotaPercent > config.MaxWatchQuotaPercent {
-		writeError(w, http.StatusBadRequest, "INVALID_WATCH_QUOTA_PERCENT", "inotify 配额占用比例不能超过 100%")
-		return
+		return &settingsValidationError{code: "INVALID_WATCH_QUOTA_PERCENT", message: "inotify 配额占用比例不能超过 100%"}
 	}
 	settings.NormalizeWatchThresholds()
 	categoryExtensions, err := filecategory.NormalizeCustomExtensions(settings.CategoryExtensions)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_CATEGORY_EXTENSIONS", err.Error())
-		return
+		return &settingsValidationError{code: "INVALID_CATEGORY_EXTENSIONS", message: err.Error()}
 	}
 	settings.CategoryExtensions = categoryExtensions
 	settings.EnableBetaBidiSync = true
-	resetTaskIDs, err := s.tasksAffectedByCategoryExtensions(r.Context(), categoryExtensions)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
+	return nil
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	settings := config.DefaultAppSettings()
+	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	save := func() error { return s.store.SaveSettingsAndResetTasks(r.Context(), settings, resetTaskIDs) }
-	if s.scheduler != nil {
-		err = s.scheduler.UpdateGlobalSettings(settings.SyncFoldersPerRemote, resetTaskIDs, save)
-	} else {
-		err = save()
+	if verr := normalizeAppSettings(&settings); verr != nil {
+		writeError(w, http.StatusBadRequest, verr.code, verr.message)
+		return
 	}
+	ctx := r.Context()
+	err := s.applyGlobalSettings(ctx, settings, func(resetTaskIDs []string) error {
+		return s.store.SaveSettingsAndResetTasks(ctx, settings, resetTaskIDs)
+	})
 	if err != nil {
 		if errors.Is(err, engine.ErrTaskAlreadyRunning) {
 			writeError(w, http.StatusConflict, "TASK_ALREADY_RUNNING", "修改文件类别扩展名会影响正在同步的任务，请等待同步结束后再保存")
@@ -427,14 +423,32 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_SAVE_FAILED", err.Error())
 		return
 	}
+	writeData(w, http.StatusOK, settings)
+}
+
+func (s *Server) applyGlobalSettings(ctx context.Context, settings config.AppSettings, persist func([]string) error) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	resetTaskIDs, err := s.tasksAffectedByCategoryExtensions(ctx, settings.CategoryExtensions)
+	if err != nil {
+		return err
+	}
+	if s.scheduler != nil {
+		err = s.scheduler.UpdateGlobalSettings(settings.SyncFoldersPerRemote, resetTaskIDs, func() error { return persist(resetTaskIDs) })
+	} else {
+		err = persist(resetTaskIDs)
+	}
+	if err != nil {
+		return err
+	}
 	membudget.Configure(settings.TransferMemoryMB)
 	if s.scheduler != nil {
 		s.scheduler.UpdateWatchThresholds(WatchThresholdsFromSettings(settings))
+		if len(resetTaskIDs) > 0 {
+			_ = s.scheduler.ReloadTasks(context.Background())
+		}
 	}
-	if len(resetTaskIDs) > 0 && s.scheduler != nil {
-		_ = s.scheduler.ReloadTasks(context.Background())
-	}
-	writeData(w, http.StatusOK, settings)
+	return nil
 }
 
 // tasksAffectedByCategoryExtensions lists tasks excluding a category whose

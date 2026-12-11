@@ -88,7 +88,9 @@ type TaskSpec struct {
 	CompressionMode     string         `json:"compression_mode"`
 	CompressionLevel    int            `json:"compression_level"`
 	NormalizeNFC        bool           `json:"normalize_nfc"`
-	SupportsDelta       bool           `json:"-"`
+	// RestorePending requires a clean full sync and confirmation of any deletion after import.
+	RestorePending bool `json:"restore_pending"`
+	SupportsDelta  bool `json:"-"`
 	// RemoteHashAvailable is false when the connection's provider exposes no
 	// per-file content hash, so scheduled sampling audits should protect it.
 	RemoteHashAvailable bool   `json:"-"`
@@ -213,6 +215,12 @@ type FullRescanStore interface {
 // WatchThresholdStore loads the saved local watch thresholds when the scheduler starts.
 type WatchThresholdStore interface {
 	GlobalWatchThresholds(ctx context.Context) (WatchThresholds, error)
+}
+
+// RestorePendingStore is an optional extension of StateStore that clears a task's
+// restore_pending flag after its first clean full sync following a config import.
+type RestorePendingStore interface {
+	ClearTaskRestorePending(ctx context.Context, taskID string) error
 }
 
 // SyncFolderLimitStore loads the saved per-remote limit when the scheduler is initialized.

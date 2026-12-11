@@ -34,6 +34,7 @@ import {
   IconPlus,
   IconRefresh,
   IconTickCircle,
+  IconUpload,
 } from '@douyinfe/semi-icons';
 import {
   api,
@@ -53,6 +54,7 @@ import {
 } from '../../lib/fnosSdk';
 import { notify } from '../../lib/notify';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
+import ConfigBackupModal, { type ConfigBackupMode } from './ConfigBackupModal';
 import { useViewport } from '../../lib/useViewport';
 import {
   EmptyState,
@@ -208,6 +210,7 @@ export default function GlobalSettingsModal({
   const testedProxyUrl = proxyTest?.proxy_url ?? '';
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
+  const [backupMode, setBackupMode] = useState<ConfigBackupMode | null>(null);
   const [authorizingRoot, setAuthorizingRoot] = useState(false);
   const [openingSettings, setOpeningSettings] = useState(false);
 
@@ -1666,6 +1669,43 @@ export default function GlobalSettingsModal({
                           </Button>
                         }
                       />
+
+                      <List.Item
+                        className="cs-list-item-responsive"
+                        style={{ padding: '12px 16px' }}
+                        main={
+                          <div style={{ minWidth: 0 }}>
+                            <Text strong style={{ display: 'block' }}>
+                              配置备份与恢复
+                            </Text>
+                            <Text size="small" type="tertiary">
+                              将网盘连接、同步任务和全局设置导出为口令加密的备份文件，重装或换机后导入即可恢复，无需重新授权。
+                            </Text>
+                          </div>
+                        }
+                        extra={
+                          <Space spacing={8}>
+                            <Button
+                              size="small"
+                              theme="light"
+                              type="tertiary"
+                              icon={<IconDownload />}
+                              onClick={() => setBackupMode('export')}
+                            >
+                              导出备份
+                            </Button>
+                            <Button
+                              size="small"
+                              theme="light"
+                              type="tertiary"
+                              icon={<IconUpload />}
+                              onClick={() => setBackupMode('import')}
+                            >
+                              导入备份
+                            </Button>
+                          </Space>
+                        }
+                      />
                     </List>
                   </Card>
                 </>
@@ -1674,6 +1714,11 @@ export default function GlobalSettingsModal({
           </TabPane>
         </Tabs>
       )}
+      <ConfigBackupModal
+        visible={backupMode !== null}
+        mode={backupMode ?? 'export'}
+        onCancel={() => setBackupMode(null)}
+      />
     </SideSheet>
   );
 }
