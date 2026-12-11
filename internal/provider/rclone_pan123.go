@@ -408,6 +408,70 @@ func (f *pan123Fs) fullPath(rel string) string {
 	return f.root + "/" + norm
 }
 
+func (f *pan123Fs) stripRoot(rel string) string {
+	norm := normalizeRemotePath(rel)
+	if f.root == "" {
+		return norm
+	}
+	return strings.TrimPrefix(norm, f.root+"/")
+}
+
+// BatchDeleteLimit/IfUnchanged expose the native backend's multi-ID deletion
+// capability through the rclone fs wrapper.
+func (f *pan123Fs) BatchDeleteLimit() int {
+	if bd, ok := f.backend.(BatchDeleter); ok {
+		return bd.BatchDeleteLimit()
+	}
+	return 0
+}
+
+func (f *pan123Fs) BatchDeleteIfUnchanged(ctx context.Context, reqs []BatchDeleteRequest) []error {
+	bd, ok := f.backend.(BatchDeleter)
+	if !ok {
+		errs := make([]error, len(reqs))
+		for i := range errs {
+			errs[i] = ErrUnsupported
+		}
+		return errs
+	}
+	scoped := make([]BatchDeleteRequest, len(reqs))
+	for i, req := range reqs {
+		scoped[i] = BatchDeleteRequest{Path: f.fullPath(req.Path), Expected: req.Expected}
+	}
+	return bd.BatchDeleteIfUnchanged(ctx, scoped)
+}
+
+// BatchMoveLimit/IfUnchanged expose the native backend's multi-ID move
+// capability through the rclone fs wrapper.
+func (f *pan123Fs) BatchMoveLimit() int {
+	if bm, ok := f.backend.(BatchMover); ok {
+		return bm.BatchMoveLimit()
+	}
+	return 0
+}
+
+func (f *pan123Fs) BatchMoveIfUnchanged(ctx context.Context, reqs []BatchMoveRequest) []BatchMoveResult {
+	bm, ok := f.backend.(BatchMover)
+	if !ok {
+		out := make([]BatchMoveResult, len(reqs))
+		for i := range out {
+			out[i].Err = ErrUnsupported
+		}
+		return out
+	}
+	scoped := make([]BatchMoveRequest, len(reqs))
+	for i, req := range reqs {
+		scoped[i] = BatchMoveRequest{Src: f.fullPath(req.Src), Dst: f.fullPath(req.Dst), Expected: req.Expected}
+	}
+	out := bm.BatchMoveIfUnchanged(ctx, scoped)
+	for i := range out {
+		if out[i].Err == nil {
+			out[i].Entry.RelPath = f.stripRoot(out[i].Entry.RelPath)
+		}
+	}
+	return out
+}
+
 func (f *pan123Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	dirNorm := normalizeRemotePath(dir)
 	entries, err := f.backend.List(ctx, f.fullPath(dirNorm))

@@ -69,6 +69,13 @@ func (s *AppSettings) NormalizeWatchThresholds() {
 	s.WatchQuotaPercent = ClampWatchThreshold(s.WatchQuotaPercent, MinWatchQuotaPercent, MaxWatchQuotaPercent)
 }
 
+// Remote batch submission bounds for deletions and moves on backends with a
+// server-side batch API. A size of 1 submits every action on its own.
+const (
+	DefaultRemoteBatchSize = 100
+	MaxRemoteBatchSize     = 1000
+)
+
 // AppSettings represents persisted global settings in SQLite app_settings.
 type AppSettings struct {
 	ProxyURL               string             `json:"proxy_url"`
@@ -98,6 +105,16 @@ type AppSettings struct {
 	WatchDirtyPathLimit int `json:"watch_dirty_path_limit"`
 	WatchDirtyDirLimit  int `json:"watch_dirty_dir_limit"`
 	WatchQuotaPercent   int `json:"watch_quota_percent"`
+	RemoteBatchSize     int `json:"remote_batch_size"`
+}
+
+// EffectiveRemoteBatchSize returns the configured remote delete/move batch
+// size, defaulting to DefaultRemoteBatchSize when unset.
+func (s AppSettings) EffectiveRemoteBatchSize() int {
+	if s.RemoteBatchSize < 1 {
+		return DefaultRemoteBatchSize
+	}
+	return min(s.RemoteBatchSize, MaxRemoteBatchSize)
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
@@ -198,5 +215,6 @@ func DefaultAppSettings() AppSettings {
 		TransferMemoryMB:           0,
 		EnableBetaBidiSync:         true,
 		AutoCheckUpdates:           true,
+		RemoteBatchSize:            DefaultRemoteBatchSize,
 	}
 }

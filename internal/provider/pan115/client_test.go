@@ -672,55 +672,64 @@ func (m *mock115Server) handleFileUpdate(w http.ResponseWriter, r *http.Request)
 
 func (m *mock115Server) handleFileMove(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
-	fid := r.FormValue("file_ids")
+	fids := strings.Split(r.FormValue("file_ids"), ",")
 	toCID := r.FormValue("to_cid")
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.moveCalls++
-	n, ok := m.nodes[fid]
-	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 430004, "message": "not found"})
-		return
-	}
-	if _, ok := m.nodes[toCID]; !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 430004, "message": "dest folder not found"})
-		return
-	}
-	for _, other := range m.nodes {
-		if other.ParentID == toCID && other.Name == n.Name && other.FID != fid {
-			writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 20004, "message": "dest name collision"})
+	for _, fid := range fids {
+		fid = strings.TrimSpace(fid)
+		n, ok := m.nodes[fid]
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 430004, "message": "not found"})
 			return
 		}
+		if _, ok := m.nodes[toCID]; !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 430004, "message": "dest folder not found"})
+			return
+		}
+		for _, other := range m.nodes {
+			if other.ParentID == toCID && other.Name == n.Name && other.FID != fid {
+				writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 20004, "message": "dest name collision"})
+				return
+			}
+		}
+		n.ParentID = toCID
 	}
-	n.ParentID = toCID
 	writeJSON(w, http.StatusOK, map[string]any{"state": true, "code": 0, "data": []any{}})
 }
 
 func (m *mock115Server) handleFileDelete(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
-	fid := r.FormValue("file_ids")
+	fids := strings.Split(r.FormValue("file_ids"), ",")
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.deleteCalls++
-	if _, ok := m.nodes[fid]; !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 430004, "message": "not found"})
-		return
+	for _, fid := range fids {
+		fid = strings.TrimSpace(fid)
+		if _, ok := m.nodes[fid]; !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"state": false, "code": 430004, "message": "not found"})
+			return
+		}
 	}
-	// Delete node and descendants.
-	toDelete := []string{fid}
-	for len(toDelete) > 0 {
-		cur := toDelete[0]
-		toDelete = toDelete[1:]
-		delete(m.nodes, cur)
-		for id, n := range m.nodes {
-			if n.ParentID == cur {
-				toDelete = append(toDelete, id)
+	for _, fid := range fids {
+		fid = strings.TrimSpace(fid)
+		// Delete node and descendants.
+		toDelete := []string{fid}
+		for len(toDelete) > 0 {
+			cur := toDelete[0]
+			toDelete = toDelete[1:]
+			delete(m.nodes, cur)
+			for id, n := range m.nodes {
+				if n.ParentID == cur {
+					toDelete = append(toDelete, id)
+				}
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"state": true, "code": 0, "data": []string{fid}})
+	writeJSON(w, http.StatusOK, map[string]any{"state": true, "code": 0, "data": fids})
 }
 
 func (m *mock115Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
@@ -1944,5 +1953,79 @@ func TestParseOSSCallbackFileIDRequiresCallbackPayload(t *testing.T) {
 	}
 	if id, err := parseOSSCallbackFileID(nil, "fallback", false); err != nil || id != "fallback" {
 		t.Fatalf("non-callback fallback = %q, %v; want fallback, nil", id, err)
+	}
+}
+
+func TestBatchDeleteAndMoveIfUnchanged(t *testing.T) {
+	ctx := provider.WithFreshMetadata(context.Background())
+	srv := newMock115Server(t)
+
+	dirA := srv.seedDir("0", "dirA")
+	dirB := srv.seedDir("0", "dirB")
+	for i := 0; i < 5; i++ {
+		srv.seedFile(dirA, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("payload-%d", i)))
+	}
+	c := srv.newClient(t)
+
+	entries, err := c.List(ctx, "dirA")
+	if err != nil || len(entries) != 5 {
+		t.Fatalf("List dirA: %v (len=%d)", err, len(entries))
+	}
+	byName := make(map[string]provider.RemoteEntry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+
+	// f0 has a stale version and must be rejected; f1/f2 are deleted in one call.
+	stale := byName["f0.txt"]
+	stale.Size++
+	errs := c.BatchDeleteIfUnchanged(ctx, []provider.BatchDeleteRequest{
+		{Path: "dirA/f0.txt", Expected: stale},
+		{Path: "dirA/f1.txt", Expected: byName["f1.txt"]},
+		{Path: "dirA/f2.txt", Expected: byName["f2.txt"]},
+	})
+	if !errors.Is(errs[0], provider.ErrRemoteChanged) {
+		t.Fatalf("f0 err = %v, want ErrRemoteChanged", errs[0])
+	}
+	if errs[1] != nil || errs[2] != nil {
+		t.Fatalf("unexpected batch delete errors: %v", errs)
+	}
+	if srv.deleteCalls != 1 {
+		t.Fatalf("delete API calls = %d, want 1 for the whole batch", srv.deleteCalls)
+	}
+	if _, err := c.Stat(ctx, "dirA/f0.txt"); err != nil {
+		t.Fatalf("f0 should remain: %v", err)
+	}
+
+	// Move the three survivors to dirB in one request.
+	survivors, err := c.List(ctx, "dirA")
+	if err != nil || len(survivors) != 3 {
+		t.Fatalf("List survivors: %v (len=%d)", err, len(survivors))
+	}
+	moveReqs := make([]provider.BatchMoveRequest, 0, len(survivors))
+	for _, e := range survivors {
+		moveReqs = append(moveReqs, provider.BatchMoveRequest{
+			Src:      "dirA/" + e.Name,
+			Dst:      "dirB/" + e.Name,
+			Expected: e,
+		})
+	}
+	results := c.BatchMoveIfUnchanged(ctx, moveReqs)
+	for i, res := range results {
+		if res.Err != nil {
+			t.Fatalf("move %d error: %v", i, res.Err)
+		}
+		if res.Entry.ParentID != dirB {
+			t.Fatalf("move %d returned parent %q, want %q", i, res.Entry.ParentID, dirB)
+		}
+	}
+	if srv.moveCalls != 1 {
+		t.Fatalf("move API calls = %d, want 1 for the whole batch", srv.moveCalls)
+	}
+	for _, e := range survivors {
+		st, err := c.Stat(ctx, "dirB/"+e.Name)
+		if err != nil || st.ParentID != dirB {
+			t.Fatalf("Stat moved %q: %+v err=%v", e.Name, st, err)
+		}
 	}
 }

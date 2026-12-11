@@ -515,8 +515,20 @@ func (b *openAPIBackend) Mkdir(ctx context.Context, parentID int64, name string)
 }
 
 func (b *openAPIBackend) Move(ctx context.Context, entry Entry, dstParentID int64) error {
+	return b.MoveMany(ctx, []Entry{entry}, dstParentID)
+}
+
+// MoveMany moves several files/directories into dstParentID in one request.
+func (b *openAPIBackend) MoveMany(ctx context.Context, entries []Entry, dstParentID int64) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.FID)
+	}
 	return b.doJSON(ctx, http.MethodPost, "/api/v1/file/move", nil, map[string]any{
-		"fileIDs":        []int64{entry.FID},
+		"fileIDs":        ids,
 		"toParentFileID": dstParentID,
 	}, nil, false)
 }
@@ -529,8 +541,20 @@ func (b *openAPIBackend) Rename(ctx context.Context, entry Entry, newName string
 }
 
 func (b *openAPIBackend) Delete(ctx context.Context, entry Entry) error {
+	return b.DeleteMany(ctx, []Entry{entry})
+}
+
+// DeleteMany trashes several files/directories in one request.
+func (b *openAPIBackend) DeleteMany(ctx context.Context, entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.FID)
+	}
 	return b.doJSON(ctx, http.MethodPost, "/api/v1/file/trash", nil, map[string]any{
-		"fileIDs": []int64{entry.FID},
+		"fileIDs": ids,
 	}, nil, false)
 }
 

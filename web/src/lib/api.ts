@@ -147,6 +147,7 @@ export interface AppSettings {
   full_rescan_interval_days: number;
   sync_folders_per_remote: number;
   transfer_memory_mb: number;
+  remote_batch_size: number;
   audit_interval_days: number;
   hashless_audit_interval_days: number;
   hashless_audit_sample_percent: number;

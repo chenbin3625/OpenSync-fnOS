@@ -370,6 +370,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("传输内存预算必须为 0（自动）或 %d 到 %d MB 之间的值", membudget.MinLimitMB, membudget.MaxLimitMB))
 		return
 	}
+	if settings.RemoteBatchSize < 1 || settings.RemoteBatchSize > config.MaxRemoteBatchSize {
+		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_BATCH_SIZE",
+			fmt.Sprintf("云端批量操作数量必须为 1 到 %d（1 表示逐个提交）", config.MaxRemoteBatchSize))
+		return
+	}
 	if settings.AuditIntervalDays < 0 {
 		settings.AuditIntervalDays = 0
 	} else if settings.AuditIntervalDays > 365 {

@@ -90,6 +90,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
   transfer_memory_mb: 0,
+  remote_batch_size: 100,
   audit_interval_days: 0,
   hashless_audit_interval_days: 0,
   hashless_audit_sample_percent: 20,
@@ -149,6 +150,10 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
     transfer_memory_mb:
       raw.transfer_memory_mb === undefined ? 0 : Math.max(0, raw.transfer_memory_mb),
+    remote_batch_size:
+      raw.remote_batch_size === undefined
+        ? 100
+        : Math.max(1, Math.min(1000, raw.remote_batch_size)),
     audit_interval_days:
       raw.audit_interval_days === undefined
         ? 0
@@ -1004,6 +1009,26 @@ export default function GlobalSettingsModal({
                       <Text size="small" type="tertiary">
                         所有任务与云盘分片共享的总缓冲上限。0 表示自动（按设备内存的 1/8，128 MB–1 GB）；
                         预算耗尽时分片缓冲会排队等待，传输变慢但不会报错。
+                      </Text>
+                    </div>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">云端批量操作数量</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={1000}
+                        value={form.remote_batch_size}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            remote_batch_size: Math.max(1, Math.min(1000, Number(val) || 100)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        支持批量接口的云盘（如 115、123、夸克、阿里云盘）会把删除和移动按该数量合并提交，减少请求数；1 表示逐个提交。
                       </Text>
                     </div>
                   </Col>

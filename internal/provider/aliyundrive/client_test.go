@@ -77,6 +77,7 @@ type mockAliyunServer struct {
 	deleteCalls        atomic.Int32
 	updateCalls        atomic.Int32
 	moveCalls          atomic.Int32
+	batchCalls         atomic.Int32
 	getUploadURLCalls  atomic.Int32
 	completeCalls      atomic.Int32
 	partPUTCalls       atomic.Int32
@@ -209,6 +210,8 @@ func (m *mockAliyunServer) handle(w http.ResponseWriter, r *http.Request) {
 		m.handleDelete(w, r, false)
 	case r.URL.Path == "/adrive/v1.0/openFile/delete":
 		m.handleDelete(w, r, true)
+	case r.URL.Path == "/adrive/v3/batch":
+		m.handleBatch(w, r)
 	case strings.HasPrefix(r.URL.Path, "/oss/upload/"):
 		m.handleOSSUpload(w, r)
 	case strings.HasPrefix(r.URL.Path, "/oss/download/"):
@@ -767,6 +770,77 @@ func (m *mockAliyunServer) handleMove(w http.ResponseWriter, r *http.Request) {
 		FileID:  n.FileID,
 		Exist:   false,
 	})
+}
+
+func (m *mockAliyunServer) handleBatch(w http.ResponseWriter, r *http.Request) {
+	if _, ok := m.checkAuth(w, r); !ok {
+		return
+	}
+	m.batchCalls.Add(1)
+	var env struct {
+		Requests []struct {
+			ID     string          `json:"id"`
+			Method string          `json:"method"`
+			URL    string          `json:"url"`
+			Body   json.RawMessage `json:"body"`
+		} `json:"requests"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&env)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type subResp struct {
+		ID     string `json:"id"`
+		Status int    `json:"status"`
+		Body   string `json:"body"`
+	}
+	responses := make([]subResp, 0, len(env.Requests))
+	for _, sub := range env.Requests {
+		resp := subResp{ID: sub.ID, Status: http.StatusOK}
+		switch sub.URL {
+		case "/file/recyclebin/trash", "/file/delete":
+			var body struct {
+				FileID string `json:"file_id"`
+			}
+			_ = json.Unmarshal(sub.Body, &body)
+			if _, ok := m.nodes[body.FileID]; !ok {
+				resp.Status = http.StatusNotFound
+				resp.Body = `{"code":"NotFound.File","message":"file not found"}`
+			} else {
+				delete(m.nodes, body.FileID)
+				resp.Status = http.StatusNoContent
+			}
+		case "/file/move":
+			var body struct {
+				FileID         string `json:"file_id"`
+				ToParentFileID string `json:"to_parent_file_id"`
+			}
+			_ = json.Unmarshal(sub.Body, &body)
+			n, ok := m.nodes[body.FileID]
+			if !ok {
+				resp.Status = http.StatusNotFound
+				resp.Body = `{"code":"NotFound.File","message":"file not found"}`
+				break
+			}
+			if _, ok := m.nodes[body.ToParentFileID]; !ok {
+				resp.Status = http.StatusNotFound
+				resp.Body = `{"code":"NotFound.ParentFileId","message":"target dir not found"}`
+				break
+			}
+			if existing := m.findChildLocked(body.ToParentFileID, n.Name); existing != nil && existing.FileID != n.FileID {
+				resp.Status = http.StatusConflict
+				resp.Body = `{"code":"AlreadyExist.File","message":"target already exists"}`
+				break
+			}
+			n.ParentFileID = body.ToParentFileID
+			resp.Body = `{"exist":false}`
+		default:
+			resp.Status = http.StatusNotFound
+			resp.Body = `{"code":"NotFound","message":"unknown batch url"}`
+		}
+		responses = append(responses, resp)
+	}
+	m.writeJSON(w, http.StatusOK, map[string]any{"responses": responses})
 }
 
 func (m *mockAliyunServer) handleDelete(w http.ResponseWriter, r *http.Request, permanent bool) {
@@ -1867,4 +1941,78 @@ func TestErrorClassificationAndPacerIntegration(t *testing.T) {
 			t.Fatalf("expected opaque tokens to succeed, got %v", err)
 		}
 	})
+}
+
+func TestBatchDeleteAndMoveIfUnchanged(t *testing.T) {
+	mock := newMockAliyunServer(t)
+	src := mock.addDir("root", "src")
+	dst := mock.addDir("root", "dst")
+	for i := 0; i < 4; i++ {
+		mock.addFile(src.FileID, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("payload-%d", i)))
+	}
+	client, err := NewClient(provider.AliyunDriveOptions{
+		AccessToken: mock.validAccessToken,
+		DriveID:     "drive-resource",
+		APIBaseURL:  mock.url(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx := provider.WithFreshMetadata(context.Background())
+
+	entries, err := client.List(ctx, "src")
+	if err != nil || len(entries) != 4 {
+		t.Fatalf("List src: %v (len=%d)", err, len(entries))
+	}
+	byName := make(map[string]provider.RemoteEntry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+
+	stale := byName["f0.txt"]
+	stale.Size++
+	errs := client.BatchDeleteIfUnchanged(ctx, []provider.BatchDeleteRequest{
+		{Path: "src/f0.txt", Expected: stale},
+		{Path: "src/f1.txt", Expected: byName["f1.txt"]},
+		{Path: "src/f2.txt", Expected: byName["f2.txt"]},
+	})
+	if !errors.Is(errs[0], provider.ErrRemoteChanged) {
+		t.Fatalf("f0 err = %v, want ErrRemoteChanged", errs[0])
+	}
+	if errs[1] != nil || errs[2] != nil {
+		t.Fatalf("unexpected batch delete errors: %v", errs)
+	}
+	if got := mock.batchCalls.Load(); got != 1 {
+		t.Fatalf("batch calls = %d, want 1 for the whole delete batch", got)
+	}
+
+	survivors := []provider.RemoteEntry{byName["f0.txt"], byName["f3.txt"]}
+	moveReqs := make([]provider.BatchMoveRequest, 0, len(survivors))
+	for _, e := range survivors {
+		moveReqs = append(moveReqs, provider.BatchMoveRequest{
+			Src:      "src/" + e.Name,
+			Dst:      "dst/" + e.Name,
+			Expected: e,
+		})
+	}
+	results := client.BatchMoveIfUnchanged(ctx, moveReqs)
+	for i, res := range results {
+		if res.Err != nil {
+			t.Fatalf("move %d error: %v", i, res.Err)
+		}
+		if res.Entry.ParentID != dst.FileID {
+			t.Fatalf("move %d parent = %q, want %q", i, res.Entry.ParentID, dst.FileID)
+		}
+	}
+	if got := mock.batchCalls.Load(); got != 2 {
+		t.Fatalf("batch calls = %d, want 2 (delete + move)", got)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	for _, e := range survivors {
+		if node := mock.nodes[e.RemoteID]; node == nil || node.ParentFileID != dst.FileID {
+			t.Fatalf("file %s not moved to dst", e.RemoteID)
+		}
+	}
 }
