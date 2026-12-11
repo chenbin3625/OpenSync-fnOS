@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Badge,
   Button,
@@ -65,6 +66,7 @@ import {
   TableSkeleton,
   type StatusTone,
 } from '../SemiFeedback';
+import ClearHistoryButton from '../ClearHistoryButton';
 import TrimAclHint from '../TrimAclHint';
 import LocalScanTag from '../LocalScanTag';
 
@@ -104,6 +106,7 @@ export default function ConnectionHistoryTab({
   onInspectConflict,
   onConflictsChanged,
 }: ConnectionHistoryTabProps) {
+  const queryClient = useQueryClient();
   const { isMobile, isCompact, isNarrow } = useViewport();
   const showCardLayout = isMobile || isNarrow;
   const [subView, setSubView] = useState<HistorySubView>(initialSubView);
@@ -119,15 +122,7 @@ export default function ConnectionHistoryTab({
   const [logQuery, setLogQuery] = useState<string>('');
   const [debouncedQuery, setDebouncedQuery] = useState<string>('');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [logs, setLogs] = useState<TransferLogItem[]>([]);
-  const [totalLogs, setTotalLogs] = useState<number>(0);
-  const [hasMoreLogs, setHasMoreLogs] = useState<boolean>(false);
-  const [nextBeforeId, setNextBeforeId] = useState<number>(0);
-  const [logsLoading, setLogsLoading] = useState<boolean>(true);
-  const [logsLoadingMore, setLogsLoadingMore] = useState<boolean>(false);
-  const logsRequestSeq = useRef(0);
   const conflictsRequestSeq = useRef(0);
-  const runsRequestSeq = useRef(0);
   const versionsRequestSeq = useRef(0);
 
   // Conflicts state
@@ -138,8 +133,6 @@ export default function ConnectionHistoryTab({
 
   // Runs state
   const [runTaskFilter, setRunTaskFilter] = useState<string>('all');
-  const [runs, setRuns] = useState<SyncRunItem[]>([]);
-  const [runsLoading, setRunsLoading] = useState<boolean>(true);
 
   // Version history state
   const [versionTaskFilter, setVersionTaskFilter] = useState<string>('all');
@@ -205,66 +198,40 @@ export default function ConnectionHistoryTab({
     [],
   );
 
-  // Fetch logs (first page)
-  const fetchLogsFirstPage = useCallback(async () => {
-    const requestSeq = ++logsRequestSeq.current;
-    setLogsLoading(true);
-    try {
-      const res = await api.searchLogs({
-        remote_id: remote.id,
-        task_id: logTaskFilter,
-        action_type: logActionFilter,
-        status: logStatusFilter,
-        q: debouncedQuery || undefined,
-        limit: 50,
-      });
-      if (requestSeq !== logsRequestSeq.current) return;
-      setLogs(res.items ?? []);
-      setTotalLogs(res.total ?? 0);
-      setHasMoreLogs(Boolean(res.has_more));
-      setNextBeforeId(res.next_before_id ?? 0);
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '加载文件操作历史失败');
-    } finally {
-      if (requestSeq === logsRequestSeq.current) setLogsLoading(false);
-    }
-  }, [remote.id, logTaskFilter, logActionFilter, logStatusFilter, debouncedQuery]);
-
-  const fetchMoreLogs = async () => {
-    if (!hasMoreLogs || nextBeforeId <= 0 || logsLoadingMore) return;
-    const requestSeq = logsRequestSeq.current;
-    setLogsLoadingMore(true);
-    try {
-      const res = await api.searchLogs({
-        remote_id: remote.id,
-        task_id: logTaskFilter,
-        action_type: logActionFilter,
-        status: logStatusFilter,
-        q: debouncedQuery || undefined,
-        before_id: nextBeforeId,
-        limit: 50,
-      });
-      if (requestSeq !== logsRequestSeq.current) return;
-      setLogs((prev) => {
-        const seen = new Set(prev.map((item) => item.id));
-        const merged = [...prev];
-        for (const item of res.items ?? []) {
-          if (!seen.has(item.id)) {
-            seen.add(item.id);
-            merged.push(item);
-          }
-        }
-        return merged;
-      });
-      setTotalLogs(res.total ?? totalLogs);
-      setHasMoreLogs(Boolean(res.has_more));
-      setNextBeforeId(res.next_before_id ?? 0);
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '加载更多记录失败');
-    } finally {
-      if (requestSeq === logsRequestSeq.current) setLogsLoadingMore(false);
-    }
+  const logFilters = {
+    remote_id: remote.id,
+    task_id: logTaskFilter === 'all' ? undefined : logTaskFilter,
+    action_type: logActionFilter === 'all' ? undefined : logActionFilter,
+    status: logStatusFilter === 'all' ? undefined : logStatusFilter,
+    q: debouncedQuery || undefined,
   };
+  const logsQueryKey = ['transfer-logs', 'connection', logFilters];
+  const {
+    data: logsPages,
+    error: logsError,
+    isFetching: logsFetching,
+    isFetchingNextPage: logsLoadingMore,
+    hasNextPage: hasMoreLogs,
+    fetchNextPage: fetchMoreLogs,
+  } = useInfiniteQuery({
+    queryKey: logsQueryKey,
+    initialPageParam: 0,
+    staleTime: 0,
+    queryFn: ({ pageParam, signal }) => api.searchLogs({
+      ...logFilters,
+      limit: 50,
+      before_id: pageParam > 0 ? pageParam : undefined,
+    }, signal),
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more && lastPage.next_before_id > 0 ? lastPage.next_before_id : undefined,
+  });
+  const logs = useMemo(() => logsPages?.pages.flatMap((page) => page.items ?? []) ?? [], [logsPages]);
+  const totalLogs = logsPages?.pages[0]?.total ?? 0;
+  const logsLoading = logsFetching && !logsLoadingMore;
+
+  useEffect(() => {
+    if (logsError) notify.error(logsError.message);
+  }, [logsError]);
 
   // Fetch conflicts
   const fetchConflicts = useCallback(async () => {
@@ -283,23 +250,22 @@ export default function ConnectionHistoryTab({
     }
   }, [remote.id, onlyOpenConflicts]);
 
-  // Fetch runs
-  const fetchRuns = useCallback(async () => {
-    const requestSeq = ++runsRequestSeq.current;
-    setRunsLoading(true);
-    try {
-      const items = await api.listRuns({
-        remote_id: remote.id,
-        task_id: runTaskFilter !== 'all' ? runTaskFilter : undefined,
-        limit: 50,
-      });
-      if (requestSeq === runsRequestSeq.current) setRuns(Array.isArray(items) ? items : []);
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '加载执行批次失败');
-    } finally {
-      if (requestSeq === runsRequestSeq.current) setRunsLoading(false);
-    }
-  }, [remote.id, runTaskFilter]);
+  const runFilters = { remote_id: remote.id, task_id: runTaskFilter === 'all' ? undefined : runTaskFilter };
+  const {
+    data: runs = [],
+    error: runsError,
+    isFetching: runsLoading,
+    refetch: fetchRuns,
+  } = useQuery({
+    queryKey: ['sync-runs', 'connection', runFilters],
+    enabled: subView === 'runs',
+    staleTime: 0,
+    queryFn: ({ signal }) => api.listRuns({ ...runFilters, limit: 50 }, signal),
+  });
+
+  useEffect(() => {
+    if (runsError) notify.error(runsError.message);
+  }, [runsError]);
 
   const fetchVersionsFirstPage = useCallback(async () => {
     const requestSeq = ++versionsRequestSeq.current;
@@ -400,18 +366,8 @@ export default function ConnectionHistoryTab({
   };
 
   useEffect(() => {
-    void fetchLogsFirstPage();
-  }, [fetchLogsFirstPage]);
-
-  useEffect(() => {
     void fetchConflicts();
   }, [fetchConflicts]);
-
-  useEffect(() => {
-    if (subView === 'runs') {
-      void fetchRuns();
-    }
-  }, [subView, fetchRuns]);
 
   useEffect(() => {
     if (subView === 'versions') {
@@ -419,9 +375,7 @@ export default function ConnectionHistoryTab({
     }
   }, [subView, fetchVersionsFirstPage]);
 
-  const visibleLogs = useMemo(() => {
-    return logs;
-  }, [logs]);
+  const visibleLogs = logs;
 
   const hasLogFilter =
     logTaskFilter !== 'all' ||
@@ -987,7 +941,7 @@ export default function ConnectionHistoryTab({
                 : versionsLoading
         }
         onClick={() => {
-          if (subView === 'logs') void fetchLogsFirstPage();
+          if (subView === 'logs') void queryClient.resetQueries({ queryKey: logsQueryKey, exact: true });
           else if (subView === 'conflicts') void fetchConflicts();
           else if (subView === 'runs') void fetchRuns();
           else void fetchVersionsFirstPage();
@@ -1063,7 +1017,7 @@ export default function ConnectionHistoryTab({
                 )}
               </div>
 
-              <Space spacing={8} style={isMobile ? { width: '100%', justifyContent: 'space-between' } : undefined}>
+              <Space spacing={8} wrap style={isMobile ? { width: '100%', justifyContent: 'space-between' } : undefined}>
                 <Text size="small" type="tertiary" className="cs-mono">
                   {logActionFilter === 'all'
                     ? `已加载 ${logs.length} / ${totalLogs}`
@@ -1079,6 +1033,12 @@ export default function ConnectionHistoryTab({
                 >
                   导出 CSV
                 </Button>
+                <ClearHistoryButton
+                  filters={{ kind: 'logs', ...logFilters }}
+                  remoteName={remote.name}
+                  taskPath={logFilters.task_id && (taskPathMap.get(logFilters.task_id) ?? logFilters.task_id)}
+                  disabled={totalLogs === 0 || logQuery.trim() !== debouncedQuery}
+                />
               </Space>
             </div>
 
@@ -1383,9 +1343,17 @@ export default function ConnectionHistoryTab({
                 onChange={(v) => setRunTaskFilter(String(v ?? 'all'))}
                 optionList={taskOptions}
               />
-              <Text size="small" type="tertiary" className="cs-mono">
-                最近 {runs.length} 个执行批次
-              </Text>
+              <Space spacing={8} wrap>
+                <Text size="small" type="tertiary" className="cs-mono">
+                  最近 {runs.length} 个执行批次
+                </Text>
+                <ClearHistoryButton
+                  filters={{ kind: 'runs', ...runFilters }}
+                  remoteName={remote.name}
+                  taskPath={runFilters.task_id && (taskPathMap.get(runFilters.task_id) ?? runFilters.task_id)}
+                  disabled={runs.length === 0}
+                />
+              </Space>
             </div>
 
             {runsLoading && runs.length === 0 ? (

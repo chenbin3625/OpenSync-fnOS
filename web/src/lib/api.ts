@@ -1087,6 +1087,21 @@ export interface LogSearchResult {
   next_before_id: number;
 }
 
+interface HistoryScope {
+  remote_id?: string;
+  task_id?: string;
+}
+
+interface TransferLogFilters extends HistoryScope {
+  action_type?: string;
+  status?: string;
+  q?: string;
+}
+
+export type ClearHistoryRequest =
+  | (TransferLogFilters & { kind: 'logs' })
+  | (HistoryScope & { kind: 'runs' });
+
 export type ConflictResolveAction = 'acknowledge' | 'delete_copy' | 'keep_local' | 'keep_remote';
 
 export interface TransferLogItem {
@@ -1539,13 +1554,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plan_id: planId }),
     }),
-  listRuns: (params?: { remote_id?: string; task_id?: string; limit?: number }) => {
+  listRuns: (params?: HistoryScope & { limit?: number }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params?.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
     if (params?.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
     if (params?.limit && params.limit > 0) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<SyncRunItem[]>(`api/v1/runs${suffix}`);
+    return request<SyncRunItem[]>(`api/v1/runs${suffix}`, { signal });
   },
   listTaskRuns: (id: string, limit = 20) =>
     request<SyncRunItem[]>(`api/v1/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`),
@@ -1588,15 +1603,7 @@ export const api = {
       body: JSON.stringify(params ?? {}),
     }),
   listLogs: () => request<TransferLogItem[]>('api/v1/logs'),
-  searchLogs: (params: {
-    task_id?: string;
-    remote_id?: string;
-    action_type?: string;
-    status?: string;
-    q?: string;
-    before_id?: number;
-    limit?: number;
-  }) => {
+  searchLogs: (params: TransferLogFilters & { before_id?: number; limit?: number }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
     if (params.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
@@ -1606,8 +1613,13 @@ export const api = {
     if (params.before_id && params.before_id > 0) qs.set('before_id', String(params.before_id));
     if (params.limit && params.limit > 0) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<LogSearchResult>(`api/v1/logs/search${suffix}`);
+    return request<LogSearchResult>(`api/v1/logs/search${suffix}`, { signal });
   },
+  clearHistory: (params: ClearHistoryRequest) =>
+    request<{ deleted: number }>('api/v1/history/clear', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
   listFileVersions: (params?: {
     remote_id?: string;
     task_id?: string;

@@ -46,10 +46,11 @@ var (
 const loggedSecretFields = `access_token|refresh_token|id_token|bearer_token|session_token|session_id|session_key|session_secret|session|master_key|authorization|auth_code|client_secret|secret_access_key|key_pem|key_file_pass|api_token|trim_api_token|auth_token|captcha_token|trust_token|token|web_password|direct_link_key|password|password2|passwd|pass|secret|cookie|cookies|user_finger|device_sign|sub|2fa`
 
 // RegisterPhase3Routes wires Phase 3 task editing, log search, system stats,
-// diagnostics export, and maintenance cleanup endpoints onto mux.
+// history clearing, diagnostics export, and maintenance cleanup endpoints onto mux.
 func (s *Server) RegisterPhase3Routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/tasks/{id}", s.handleUpdateTask)
 	mux.HandleFunc("GET /api/v1/logs/search", s.handleSearchLogs)
+	mux.HandleFunc("POST /api/v1/history/clear", s.handleClearHistory)
 	mux.HandleFunc("GET /api/v1/system/stats", s.handleSystemStats)
 	mux.HandleFunc("GET /api/v1/system/diagnostics", s.handleDiagnosticsExport)
 	mux.HandleFunc("POST /api/v1/system/maintenance/cleanup", s.handleMaintenanceCleanup)
@@ -369,6 +370,47 @@ func (s *Server) handleSearchLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, http.StatusOK, page)
+}
+
+func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind       string `json:"kind"`
+		RemoteID   string `json:"remote_id"`
+		TaskID     string `json:"task_id"`
+		ActionType string `json:"action_type"`
+		Status     string `json:"status"`
+		Query      string `json:"q"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(any)) != io.EOF {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "清除历史记录的请求格式无效")
+		return
+	}
+
+	var deleted int64
+	var err error
+	switch req.Kind {
+	case "logs":
+		deleted, err = s.store.ClearTransferLogs(r.Context(), store.LogFilter{
+			RemoteID: req.RemoteID, TaskID: req.TaskID, ActionType: req.ActionType,
+			Status: req.Status, Query: req.Query,
+		})
+	case "runs":
+		if req.ActionType != "" || req.Status != "" || req.Query != "" {
+			writeError(w, http.StatusBadRequest, "INVALID_HISTORY_FILTER", "执行批次仅支持按连接和任务筛选")
+			return
+		}
+		deleted, err = s.store.ClearSyncRuns(r.Context(), strings.TrimSpace(req.TaskID), strings.TrimSpace(req.RemoteID))
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_HISTORY_KIND", "请选择要清除的历史记录类型")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "HISTORY_CLEAR_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]int64{"deleted": deleted})
 }
 
 func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Banner,
   Button,
@@ -123,39 +124,12 @@ export default function OverviewTab({
     JSON.stringify([remote.id, remote.proxy_url]),
   );
   const [triggeringTaskId, setTriggeringTaskId] = useState<string | null>(null);
-  const [recentLogs, setRecentLogs] = useState<TransferLogItem[]>([]);
-  const [logsLoading, setLogsLoading] = useState<boolean>(true);
-
-  const loadRecentLogs = useCallback(async () => {
-    setLogsLoading(true);
-    try {
-      const res = await api.searchLogs({ remote_id: remote.id, limit: 12 });
-      setRecentLogs(res.items ?? []);
-    } catch {
-      setRecentLogs([]);
-    } finally {
-      setLogsLoading(false);
-    }
-  }, [remote.id]);
-
-  useEffect(() => {
-    let active = true;
-    setLogsLoading(true);
-    api
-      .searchLogs({ remote_id: remote.id, limit: 12 })
-      .then((res) => {
-        if (active) setRecentLogs(res.items ?? []);
-      })
-      .catch(() => {
-        if (active) setRecentLogs([]);
-      })
-      .finally(() => {
-        if (active) setLogsLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [remote.id, tasks.length]);
+  const { data: recentLogsPage, isFetching: logsLoading, refetch: loadRecentLogs } = useQuery({
+    queryKey: ['transfer-logs', 'overview', remote.id, tasks.length],
+    staleTime: 0,
+    queryFn: ({ signal }) => api.searchLogs({ remote_id: remote.id, limit: 12 }, signal),
+  });
+  const recentLogs = recentLogsPage?.items ?? [];
 
   const taskIdSet = useMemo(() => new Set(tasks.map((t) => t.id)), [tasks]);
   const taskPathMap = useMemo(() => {

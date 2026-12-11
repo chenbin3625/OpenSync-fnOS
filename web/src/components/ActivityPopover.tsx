@@ -70,8 +70,8 @@ export default function ActivityPopover({
     isLoading: logsLoading,
     isFetching: logsFetching,
   } = useQuery({
-    queryKey: ['activity-popover-logs'],
-    queryFn: () => api.searchLogs({ limit: 5 }),
+    queryKey: ['transfer-logs', 'activity'],
+    queryFn: ({ signal }) => api.searchLogs({ limit: 5 }, signal),
     enabled: open,
     staleTime: 4_000,
     refetchOnMount: 'always',
