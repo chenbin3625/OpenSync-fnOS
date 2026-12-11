@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,6 +20,21 @@ type persistentSnapshotStore struct {
 	*mockStateStore
 	mu      sync.Mutex
 	records map[string]LocalSnapshotRecord
+}
+
+type metaOnlySnapshotStore struct {
+	*persistentSnapshotStore
+	createdAt int64
+	loadCalls int
+}
+
+func (s *metaOnlySnapshotStore) LoadLocalSnapshotMeta(context.Context, string) (int64, bool, error) {
+	return s.createdAt, true, nil
+}
+
+func (s *metaOnlySnapshotStore) LoadLocalSnapshot(context.Context, string) (LocalSnapshotRecord, bool, error) {
+	s.loadCalls++
+	return LocalSnapshotRecord{}, false, nil
 }
 
 func newPersistentSnapshotStore() *persistentSnapshotStore {
@@ -47,6 +63,16 @@ func (s *persistentSnapshotStore) LoadLocalSnapshot(_ context.Context, key strin
 	record.Entries = append([]LocalEntry(nil), record.Entries...)
 	record.ReportJSON = append([]byte(nil), record.ReportJSON...)
 	return record, true, nil
+}
+
+func (s *persistentSnapshotStore) LoadLocalSnapshotMeta(_ context.Context, key string) (int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.records[key]
+	if !ok {
+		return 0, false, nil
+	}
+	return record.CreatedAt, true, nil
 }
 
 func (s *persistentSnapshotStore) PruneLocalSnapshots(context.Context, int64, int) error {
@@ -337,6 +363,43 @@ func TestLocalSnapshotCacheEvictsOldSnapshots(t *testing.T) {
 	}
 }
 
+func TestLocalSnapshotCacheRemoveIfSameKeepsReplacement(t *testing.T) {
+	cache := newLocalSnapshotCache()
+	key := localSnapshotKey{scannerVersion: 1, canonicalRoot: "/data"}
+	oldSnap := &localSnapshot{entries: map[string]LocalEntry{"old.txt": {RelPath: "old.txt"}}, createdAt: time.Now()}
+	newSnap := &localSnapshot{entries: map[string]LocalEntry{"new.txt": {RelPath: "new.txt"}}, createdAt: time.Now()}
+
+	cache.mu.Lock()
+	cache.storeLocked(key, oldSnap)
+	cache.mu.Unlock()
+	cache.mu.Lock()
+	cache.storeLocked(key, newSnap)
+	cache.mu.Unlock()
+
+	cache.removeIfSame(key, oldSnap)
+	if got := cache.snapshot(key); got != newSnap {
+		t.Fatalf("removeIfSame deleted a replacement snapshot: got %p want %p", got, newSnap)
+	}
+}
+
+func TestLocalSnapshotCacheRejectsExpiredPersistedMetaBeforeLoad(t *testing.T) {
+	cache := newLocalSnapshotCache()
+	store := &metaOnlySnapshotStore{
+		persistentSnapshotStore: newPersistentSnapshotStore(),
+		createdAt:               time.Now().Add(-2 * time.Minute).Unix(),
+	}
+	cache.persist = store
+	cache.ttl = time.Minute
+
+	key := localSnapshotKey{scannerVersion: 1, canonicalRoot: "/data"}
+	if _, ok, err := cache.loadPersisted(context.Background(), key); err != nil || ok {
+		t.Fatalf("loadPersisted = ok=%v err=%v, want false/nil", ok, err)
+	}
+	if store.loadCalls != 0 {
+		t.Fatalf("expired snapshot loaded %d entry sets; want 0", store.loadCalls)
+	}
+}
+
 func TestLocalSnapshotCachePersistsAndLoads(t *testing.T) {
 	store := newPersistentSnapshotStore()
 	key := localSnapshotKey{
@@ -423,6 +486,22 @@ func TestPersistedLocalSnapshotUsableBaselineGate(t *testing.T) {
 	}
 	if persistedLocalSnapshotUsable(snap, safe, ignore, now, now.Add(time.Minute).Unix()) {
 		t.Fatal("snapshot older than the last successful sync must be rejected")
+	}
+}
+
+func TestPersistedLocalSnapshotRejectsOverflowReport(t *testing.T) {
+	now := time.Now()
+	report := LocalScanReport{}
+	for i := 0; i <= maxPersistedPermissionDeniedPaths; i++ {
+		report.recordPermissionDenied("", fmt.Sprintf("blocked/%d", i), false)
+	}
+	snap := &localSnapshot{
+		entries:   map[string]LocalEntry{},
+		report:    report,
+		createdAt: now,
+	}
+	if persistedLocalSnapshotUsable(snap, nil, nil, now, 0) {
+		t.Fatal("persisted snapshot with an overflowing denied-path report must be rejected")
 	}
 }
 
@@ -513,6 +592,22 @@ func snapshotTestTaskMode(id, remoteID, localRoot string, mode SyncMode) TaskSpe
 	return spec
 }
 
+func runScheduledAndWait(t *testing.T, sched *Scheduler, taskID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sched.runNow(ctx, taskID, TriggerSchedule, "", false); err != nil {
+		t.Fatalf("runNow(%s): %v", taskID, err)
+	}
+	if err := sched.WaitTaskIdle(ctx, taskID); err != nil {
+		t.Fatalf("WaitTaskIdle(%s): %v", taskID, err)
+	}
+}
+
+func isLocalTreeReuseReason(reason string) bool {
+	return reason == localSnapshotReuseReason || strings.Contains(reason, "复用目录树缓存")
+}
+
 func TestInitialLocalScanSnapshotSharedAcrossUploadTargets(t *testing.T) {
 	localRoot := t.TempDir()
 	writeLocalFile(t, localRoot, "docs/a.txt", "shared-payload")
@@ -530,7 +625,7 @@ func TestInitialLocalScanSnapshotSharedAcrossUploadTargets(t *testing.T) {
 	}
 	defer sched.Stop()
 
-	runAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-a")
 	if got := store.lastRun().LocalScanReason; got == localSnapshotReuseReason {
 		t.Fatalf("first task reused a snapshot: %q", got)
 	}
@@ -541,7 +636,7 @@ func TestInitialLocalScanSnapshotSharedAcrossUploadTargets(t *testing.T) {
 	if err := sched.ReloadTasks(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	runAndWait(t, sched, "task-b")
+	runScheduledAndWait(t, sched, "task-b")
 	runB := store.lastRun()
 	if runB.LocalScanReason != localSnapshotReuseReason {
 		t.Fatalf("second task scan reason = %q, want %q", runB.LocalScanReason, localSnapshotReuseReason)
@@ -551,6 +646,57 @@ func TestInitialLocalScanSnapshotSharedAcrossUploadTargets(t *testing.T) {
 	}
 	if _, ok := cloudB.readFile("docs/a.txt"); !ok {
 		t.Fatal("second target did not upload docs/a.txt")
+	}
+}
+
+func TestManualSyncForcesFullLocalScan(t *testing.T) {
+	localRoot := t.TempDir()
+	writeLocalFile(t, localRoot, "docs/a.txt", "payload")
+	store := newMockStateStore()
+	cloud := newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, DefaultConcurrency: 2})
+	store.addTask(snapshotTestTask("task-a", "rem-a", localRoot))
+
+	sched := NewScheduler(store, routingOpener{"rem-a": cloud}, nil,
+		WithTickInterval(time.Hour),
+		WithWatcherConfig(WatcherConfig{DebounceWindow: time.Hour}),
+	)
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop()
+
+	runScheduledAndWait(t, sched, "task-a")
+	runAndWait(t, sched, "task-a")
+	if got := store.lastRun().LocalScanReason; got != "手动同步执行完整本地扫描" {
+		t.Fatalf("manual sync scan reason = %q", got)
+	}
+}
+
+func TestFullLocalScanStampsSnapshotID(t *testing.T) {
+	localRoot := t.TempDir()
+	writeLocalFile(t, localRoot, "docs/a.txt", "payload")
+	store := newMockStateStore()
+	cloud := newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, DefaultConcurrency: 2})
+	spec := snapshotTestTask("task-a", "rem-a", localRoot)
+	spec.WatchEnabled = false
+	store.addTask(spec)
+
+	sched := NewScheduler(store, routingOpener{"rem-a": cloud}, nil,
+		WithTickInterval(time.Hour),
+		WithWatcherConfig(WatcherConfig{DebounceWindow: time.Hour}),
+	)
+	if err := sched.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop()
+
+	runAndWait(t, sched, "task-a")
+	tree, err := store.LoadLocalTree(context.Background(), "task-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree["docs/a.txt"].SnapshotID == "" {
+		t.Fatal("full local scan did not stamp snapshot_id")
 	}
 }
 
@@ -572,18 +718,18 @@ func TestExistingBaselineSnapshotSharedAcrossUploadTargets(t *testing.T) {
 	}
 	defer sched.Stop()
 
-	runAndWait(t, sched, "task-a")
-	runAndWait(t, sched, "task-b")
+	runScheduledAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-b")
 	putsB := cloudB.putCount.Load()
-	runAndWait(t, sched, "task-a")
-	runAndWait(t, sched, "task-b")
+	runScheduledAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-b")
 
 	run := store.lastRun()
 	if run.Status != RunStatusSuccess {
 		t.Fatalf("existing-baseline run status = %q (err=%q)", run.Status, run.ErrorSummary)
 	}
-	if run.LocalScanReason != localSnapshotReuseReason {
-		t.Fatalf("existing-baseline scan reason = %q, want %q", run.LocalScanReason, localSnapshotReuseReason)
+	if !isLocalTreeReuseReason(run.LocalScanReason) {
+		t.Fatalf("existing-baseline scan reason = %q, want a local tree reuse reason", run.LocalScanReason)
 	}
 	if _, ok := cloudB.readFile("docs/a.txt"); !ok {
 		t.Fatal("second target lost docs/a.txt")
@@ -620,15 +766,15 @@ func TestLocalScanSnapshotSharedAcrossNonUploadModes(t *testing.T) {
 			}
 			defer sched.Stop()
 
-			runAndWait(t, sched, "task-a")
-			runAndWait(t, sched, "task-b")
+			runScheduledAndWait(t, sched, "task-a")
+			runScheduledAndWait(t, sched, "task-b")
 			if got := store.lastRun().LocalScanReason; got != localSnapshotReuseReason {
 				t.Fatalf("%s second task scan reason = %q, want %q", mode, got, localSnapshotReuseReason)
 			}
-			runAndWait(t, sched, "task-a")
-			runAndWait(t, sched, "task-b")
-			if got := store.lastRun().LocalScanReason; got != localSnapshotReuseReason {
-				t.Fatalf("%s existing-baseline scan reason = %q, want %q", mode, got, localSnapshotReuseReason)
+			runScheduledAndWait(t, sched, "task-a")
+			runScheduledAndWait(t, sched, "task-b")
+			if got := store.lastRun().LocalScanReason; !isLocalTreeReuseReason(got) {
+				t.Fatalf("%s existing-baseline scan reason = %q, want a local tree reuse reason", mode, got)
 			}
 		})
 	}
@@ -652,7 +798,7 @@ func TestPersistedSnapshotReuseAcrossSchedulerRestart(t *testing.T) {
 	if err := first.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	runAndWait(t, first, "task-a")
+	runScheduledAndWait(t, first, "task-a")
 	first.Stop()
 
 	second := newScheduler()
@@ -660,7 +806,7 @@ func TestPersistedSnapshotReuseAcrossSchedulerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Stop()
-	runAndWait(t, second, "task-a")
+	runScheduledAndWait(t, second, "task-a")
 	if got := store.lastRun().LocalScanReason; got != persistedLocalSnapshotReuseReason {
 		t.Fatalf("restart scan reason = %q, want %q", got, persistedLocalSnapshotReuseReason)
 	}
@@ -704,7 +850,7 @@ func TestPersistedSnapshotNotReusedByNonUploadModesAfterRestart(t *testing.T) {
 			if err := first.Start(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			runAndWait(t, first, "task-a")
+			runScheduledAndWait(t, first, "task-a")
 			if got := store.lastRun().Status; got != RunStatusSuccess {
 				t.Fatalf("first %s run status = %q (err=%q)", mode, got, store.lastRun().ErrorSummary)
 			}
@@ -715,7 +861,7 @@ func TestPersistedSnapshotNotReusedByNonUploadModesAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer second.Stop()
-			runAndWait(t, second, "task-a")
+			runScheduledAndWait(t, second, "task-a")
 			if got := store.lastRun().LocalScanReason; got == persistedLocalSnapshotReuseReason {
 				t.Fatalf("%s reused a persisted snapshot after restart", mode)
 			}
@@ -764,7 +910,7 @@ func TestPersistedSnapshotCannotHideNewLocalFileOnRestart(t *testing.T) {
 	}
 	defer sched.Stop()
 
-	runAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-a")
 	if got := store.lastRun().LocalScanReason; got == persistedLocalSnapshotReuseReason {
 		t.Fatalf("polluted persisted snapshot was reused: %q", got)
 	}
@@ -795,7 +941,7 @@ func TestRemoteIgnoredPathStaysIgnoredAfterScan(t *testing.T) {
 	}
 	defer sched.Stop()
 
-	runAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-a")
 	if _, err := os.Stat(filepath.Join(localRoot, "secret", "a.txt")); !os.IsNotExist(err) {
 		t.Fatalf("ignored remote path was materialized locally: %v", err)
 	}
@@ -816,7 +962,7 @@ func TestPersistedSnapshotRejectedAfterLaterSuccessfulSync(t *testing.T) {
 	if err := first.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	runAndWait(t, first, "task-a")
+	runScheduledAndWait(t, first, "task-a")
 	first.Stop()
 
 	store.mu.Lock()
@@ -831,7 +977,7 @@ func TestPersistedSnapshotRejectedAfterLaterSuccessfulSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Stop()
-	runAndWait(t, second, "task-a")
+	runScheduledAndWait(t, second, "task-a")
 	if got := store.lastRun().LocalScanReason; got == persistedLocalSnapshotReuseReason {
 		t.Fatalf("snapshot older than the last successful sync was reused: %q", got)
 	}
@@ -855,7 +1001,7 @@ func TestInitialLocalScanSnapshotInvalidatedByLocalChange(t *testing.T) {
 	}
 	defer sched.Stop()
 
-	runAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-a")
 	seq, ok := sched.watcher.RootSequence(localRoot)
 	if !ok {
 		t.Fatal("root sequence missing")
@@ -876,7 +1022,7 @@ func TestInitialLocalScanSnapshotInvalidatedByLocalChange(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	runAndWait(t, sched, "task-b")
+	runScheduledAndWait(t, sched, "task-b")
 	runB := store.lastRun()
 	if strings.Contains(runB.LocalScanReason, "复用同目录任务") {
 		t.Fatalf("second task reused a stale snapshot: %q", runB.LocalScanReason)
@@ -903,7 +1049,7 @@ func TestInitialLocalScanSnapshotNotSharedWithDifferentRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sched.Stop()
-	runAndWait(t, sched, "task-a")
+	runScheduledAndWait(t, sched, "task-a")
 
 	taskB := snapshotTestTask("task-b", "rem-b", localRoot)
 	taskB.IgnoreRules = []string{"*.tmp"}
@@ -911,7 +1057,7 @@ func TestInitialLocalScanSnapshotNotSharedWithDifferentRules(t *testing.T) {
 	if err := sched.ReloadTasks(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	runAndWait(t, sched, "task-b")
+	runScheduledAndWait(t, sched, "task-b")
 	if got := store.lastRun().LocalScanReason; got == localSnapshotReuseReason {
 		t.Fatalf("task with different rules reused the snapshot: %q", got)
 	}
@@ -929,5 +1075,23 @@ func TestLocalSnapshotRulesHashOrderSensitive(t *testing.T) {
 	}
 	if localSnapshotRulesHash([]string{"a", "b"}) == localSnapshotRulesHash([]string{"b", "a"}) {
 		t.Fatal("rule order must affect the snapshot key")
+	}
+}
+
+func TestLocalSnapshotKeyIncludesDefaultIgnoreRules(t *testing.T) {
+	spec := snapshotTestTask("task", "remote", t.TempDir())
+	key := localSnapshotKeyForTask(spec, spec.LocalPath, 1, 2, FileSizeFilter{})
+	want := localSnapshotRulesHash(append(DefaultIgnoreRules(), spec.IgnoreRules...))
+	if key.rulesHash != want {
+		t.Fatalf("rules hash = %s, want %s", key.rulesHash, want)
+	}
+}
+
+func TestLocalPersistedEqualIgnoresSnapshotID(t *testing.T) {
+	a := LocalEntry{RelPath: "a.txt", EntryType: EntryFile, Size: 1, ModTimeNs: 2, SnapshotID: "scan-a"}
+	b := a
+	b.SnapshotID = "scan-b"
+	if !localPersistedEqual(a, b) {
+		t.Fatal("snapshot provenance changed persisted equality")
 	}
 }

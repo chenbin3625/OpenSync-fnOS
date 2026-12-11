@@ -241,9 +241,11 @@ type DiffOptions struct {
 
 	// SnapshotsPreFiltered indicates local and remote snapshots were produced
 	// with the same ignore matcher, so they do not need to be filtered again.
-	// Baseline entries are filtered separately by the caller or by ComputeDiff
-	// when Ignore is set, because rules may have changed.
 	SnapshotsPreFiltered bool
+
+	// BaselinePreFiltered indicates the baseline was already filtered with the
+	// current ignore matcher and can be reused without another full copy.
+	BaselinePreFiltered bool
 
 	Now time.Time
 }

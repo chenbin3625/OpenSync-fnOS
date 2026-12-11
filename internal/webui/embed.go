@@ -136,7 +136,8 @@ func cacheControlFor(name string) string {
 
 func etagMatches(r *http.Request, etag string) bool {
 	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
-		if strings.TrimSpace(candidate) == etag || strings.TrimSpace(candidate) == "*" {
+		candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "W/")
+		if candidate == etag || candidate == "*" {
 			return true
 		}
 	}
@@ -153,6 +154,11 @@ func Handler() http.Handler {
 	cache := newAssetCache()
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		if cleanPath == "" {
 			cleanPath = "index.html"

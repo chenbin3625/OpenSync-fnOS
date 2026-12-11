@@ -505,6 +505,10 @@ func (a *StoreEngineAdapter) LoadLocalSnapshot(ctx context.Context, key string) 
 	}, true, nil
 }
 
+func (a *StoreEngineAdapter) LoadLocalSnapshotMeta(ctx context.Context, key string) (int64, bool, error) {
+	return a.store.LoadLocalSnapshotMeta(ctx, key)
+}
+
 func (a *StoreEngineAdapter) PruneLocalSnapshots(ctx context.Context, before int64, maxSnapshots int) error {
 	return a.store.PruneLocalSnapshots(ctx, before, maxSnapshots)
 }

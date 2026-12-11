@@ -120,12 +120,13 @@ func localSnapshotKeyForTask(spec TaskSpec, rootPath string, rootDev, rootIno ui
 	if canonicalRoot == "" {
 		canonicalRoot = filepath.Clean(rootPath)
 	}
+	rules := append(DefaultIgnoreRules(), spec.IgnoreRules...)
 	return localSnapshotKey{
 		scannerVersion: localSnapshotScannerVersion,
 		canonicalRoot:  canonicalRoot,
 		rootDev:        rootDev,
 		rootIno:        rootIno,
-		rulesHash:      localSnapshotRulesHash(spec.IgnoreRules),
+		rulesHash:      localSnapshotRulesHash(rules),
 		sizeFilter:     sizeFilter,
 		normalizeNFC:   spec.NormalizeNFC,
 	}
@@ -136,6 +137,9 @@ type localScanReportPersisted struct {
 	PermissionDeniedPaths []string               `json:"permission_denied_paths,omitempty"`
 	Denied                []permissionDeniedPath `json:"denied,omitempty"`
 	Unsupported           []unsupportedPath      `json:"unsupported,omitempty"`
+	UnsupportedCount      int                    `json:"unsupported_count,omitempty"`
+	DeniedOverflow        bool                   `json:"denied_overflow,omitempty"`
+	UnsupportedOverflow   bool                   `json:"unsupported_overflow,omitempty"`
 }
 
 func (r LocalScanReport) marshalForSnapshot() ([]byte, error) {
@@ -144,6 +148,9 @@ func (r LocalScanReport) marshalForSnapshot() ([]byte, error) {
 		PermissionDeniedPaths: r.PermissionDeniedPaths,
 		Denied:                r.denied,
 		Unsupported:           r.unsupported,
+		UnsupportedCount:      r.unsupportedCount,
+		DeniedOverflow:        r.deniedOverflow,
+		UnsupportedOverflow:   r.unsupportedOverflow,
 	})
 }
 
@@ -160,6 +167,9 @@ func localScanReportFromSnapshot(data []byte) (LocalScanReport, error) {
 		PermissionDeniedPaths: persisted.PermissionDeniedPaths,
 		denied:                persisted.Denied,
 		unsupported:           persisted.Unsupported,
+		unsupportedCount:      persisted.UnsupportedCount,
+		deniedOverflow:        persisted.DeniedOverflow,
+		unsupportedOverflow:   persisted.UnsupportedOverflow,
 	}
 	if len(report.denied) > 0 {
 		report.seenDenied = make(map[string]struct{}, len(report.denied))
@@ -198,6 +208,9 @@ func persistedLocalSnapshotUsable(
 	if snap == nil || snap.createdAt.IsZero() {
 		return false
 	}
+	if snap.report.deniedOverflow || snap.report.unsupportedOverflow {
+		return false
+	}
 	if defaultLocalSnapshotTTL > 0 && now.Sub(snap.createdAt) > defaultLocalSnapshotTTL {
 		return false
 	}
@@ -226,11 +239,25 @@ func persistedLocalSnapshotUsable(
 	return true
 }
 
-func localSnapshotSize(entries map[string]LocalEntry) int64 {
-	total := int64(0)
+func localSnapshotSize(entries map[string]LocalEntry, report LocalScanReport) int64 {
+	total := localSnapshotReportSize(report)
 	for key, entry := range entries {
 		total += localSnapshotEntryOverheadBytes +
 			int64(len(key)+len(entry.RelPath)+len(entry.RawRelPath)+len(entry.HashAlgo)+len(entry.Hash))
+	}
+	return total
+}
+
+func localSnapshotReportSize(report LocalScanReport) int64 {
+	total := int64(0)
+	for _, relPath := range report.PermissionDeniedPaths {
+		total += 32 + int64(len(relPath))
+	}
+	for _, denied := range report.denied {
+		total += 64 + int64(len(denied.RawRelPath)+len(denied.RelPath))
+	}
+	for _, unsupported := range report.unsupported {
+		total += 64 + int64(len(unsupported.RawRelPath)+len(unsupported.RelPath))
 	}
 	return total
 }
@@ -267,6 +294,14 @@ func (c *localSnapshotCache) remove(key localSnapshotKey) {
 	c.mu.Unlock()
 }
 
+func (c *localSnapshotCache) removeIfSame(key localSnapshotKey, snap *localSnapshot) {
+	c.mu.Lock()
+	if c.snapshots[key] == snap {
+		c.removeLocked(key)
+	}
+	c.mu.Unlock()
+}
+
 func (c *localSnapshotCache) touch(key localSnapshotKey) {
 	c.mu.Lock()
 	c.touchLocked(key)
@@ -300,7 +335,7 @@ func (c *localSnapshotCache) seed(key localSnapshotKey, snap *localSnapshot, roo
 		return false
 	}
 	snap.rootSeq = rootSeq
-	snap.sizeBytes = localSnapshotSize(snap.entries)
+	snap.sizeBytes = localSnapshotSize(snap.entries, snap.report)
 	c.storeLocked(key, snap)
 	return true
 }
@@ -308,6 +343,15 @@ func (c *localSnapshotCache) seed(key localSnapshotKey, snap *localSnapshot, roo
 func (c *localSnapshotCache) loadPersisted(ctx context.Context, key localSnapshotKey) (*localSnapshot, bool, error) {
 	if c.persist == nil {
 		return nil, false, nil
+	}
+	if meta, ok := c.persist.(LocalSnapshotMetaStore); ok {
+		createdAt, found, err := meta.LoadLocalSnapshotMeta(ctx, key.storeKey())
+		if err != nil || !found {
+			return nil, found, err
+		}
+		if c.ttl > 0 && c.clock().Sub(time.Unix(createdAt, 0)) > c.ttl {
+			return nil, false, nil
+		}
 	}
 	record, ok, err := c.persist.LoadLocalSnapshot(ctx, key.storeKey())
 	if err != nil || !ok {
@@ -376,7 +420,6 @@ func (c *localSnapshotCache) persistSnapshot(ctx context.Context, key localSnaps
 		}
 		if err := c.persist.SaveLocalSnapshot(persistCtx, record); err != nil {
 			slog.Warn("could not persist local snapshot", "error", err)
-			return
 		}
 		before := int64(0)
 		if ttl > 0 {
@@ -469,7 +512,7 @@ func (c *localSnapshotCache) publishableSnapshot(
 		rootSeq:   rootSeq,
 		createdAt: c.clock(),
 	}
-	snap.sizeBytes = localSnapshotSize(snap.entries)
+	snap.sizeBytes = localSnapshotSize(snap.entries, snap.report)
 	if valid != nil && !valid(rootSeq) {
 		return nil
 	}
@@ -504,7 +547,8 @@ func (c *localSnapshotCache) acquire(
 	valid func(uint64) bool,
 	scan func() (map[string]LocalEntry, LocalScanReport, error),
 ) (map[string]LocalEntry, LocalScanReport, bool, error) {
-	return c.acquireWithPolicy(ctx, key, rootSeq, valid, true, scan)
+	entries, report, reused, _, err := c.acquireWithPolicy(ctx, key, rootSeq, valid, true, scan)
+	return entries, report, reused, err
 }
 
 // acquireWithPolicy is acquire with control over whether a snapshot restored
@@ -518,13 +562,13 @@ func (c *localSnapshotCache) acquireWithPolicy(
 	valid func(uint64) bool,
 	allowUnverified bool,
 	scan func() (map[string]LocalEntry, LocalScanReport, error),
-) (map[string]LocalEntry, LocalScanReport, bool, error) {
+) (map[string]LocalEntry, LocalScanReport, bool, bool, error) {
 	if c == nil {
 		entries, report, err := scan()
-		return entries, report, false, err
+		return entries, report, false, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, LocalScanReport{}, false, err
+		return nil, LocalScanReport{}, false, false, err
 	}
 
 	if snap := c.snapshot(key); snap != nil {
@@ -532,15 +576,15 @@ func (c *localSnapshotCache) acquireWithPolicy(
 			entries := maps.Clone(snap.entries)
 			if c.usable(snap, rootSeq, valid, allowUnverified) {
 				c.touch(key)
-				return entries, snap.report.clone(), true, nil
+				return entries, snap.report.clone(), true, snap.needsVerification, nil
 			}
 		}
-		c.remove(key)
+		c.removeIfSame(key, snap)
 	}
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, LocalScanReport{}, false, err
+			return nil, LocalScanReport{}, false, false, err
 		}
 
 		c.mu.Lock()
@@ -550,27 +594,28 @@ func (c *localSnapshotCache) acquireWithPolicy(
 				entries := maps.Clone(snap.entries)
 				if c.usable(snap, rootSeq, valid, allowUnverified) {
 					c.touch(key)
-					return entries, snap.report.clone(), true, nil
+					return entries, snap.report.clone(), true, snap.needsVerification, nil
 				}
 			}
-			c.remove(key)
+			c.removeIfSame(key, snap)
 			continue
 		}
 		if flight := c.inflight[key]; flight != nil {
 			c.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				return nil, LocalScanReport{}, false, ctx.Err()
+				return nil, LocalScanReport{}, false, false, ctx.Err()
 			case <-flight.done:
 			}
 			if flight.err == nil && flight.snapshot != nil && c.usable(flight.snapshot, rootSeq, valid, allowUnverified) {
 				entries := maps.Clone(flight.snapshot.entries)
 				if c.usable(flight.snapshot, rootSeq, valid, allowUnverified) {
 					c.touch(key)
-					return entries, flight.snapshot.report.clone(), true, nil
+					return entries, flight.snapshot.report.clone(), true, flight.snapshot.needsVerification, nil
 				}
 			}
-			return c.scanAndPublish(key, rootSeq, valid, scan)
+			entries, report, reused, err := c.scanAndPublish(key, rootSeq, valid, scan)
+			return entries, report, reused, false, err
 		}
 
 		flight := &localSnapshotFlight{done: make(chan struct{})}
@@ -592,6 +637,6 @@ func (c *localSnapshotCache) acquireWithPolicy(
 		}
 		close(flight.done)
 		c.mu.Unlock()
-		return entries, report, false, err
+		return entries, report, false, false, err
 	}
 }

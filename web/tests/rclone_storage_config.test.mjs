@@ -52,6 +52,44 @@ test('box edit preserves masked credentials and requires a new mode credential',
   assert.ok('error' in switched);
 });
 
+test('box and azure edit can clear optional fields', () => {
+  const box = defaultRcloneStorageAuthState().box;
+  box.impersonate = '';
+  box.ownedBy = '';
+  box.uploadCutoff = '';
+  box.commitRetries = '';
+  box.listChunk = '';
+  const boxBuilt = buildBoxConfig(box, true, {
+    auth_mode: 'jwt',
+    config_credentials: '********',
+  });
+  assert.equal(boxBuilt.config.impersonate, '');
+  assert.equal(boxBuilt.config.owned_by, '');
+  assert.equal(boxBuilt.config.upload_cutoff, '');
+  assert.equal(boxBuilt.config.commit_retries, '');
+  assert.equal(boxBuilt.config.list_chunk, '');
+
+  const azure = defaultRcloneStorageAuthState().azureBlob;
+  azure.authMode = 'msi';
+  azure.container = 'photos-01';
+  azure.account = 'acct';
+  azure.endpoint = '';
+  azure.copyCutoff = '';
+  azure.copyConcurrency = '';
+  const azureBuilt = buildAzureBlobConfig(azure, true, {
+    auth_mode: 'msi',
+    container: 'photos-01',
+    account: 'acct',
+    endpoint: 'https://old.example.com',
+    msi_client_id: 'old-client',
+  });
+  assert.equal(azureBuilt.config.endpoint, '');
+  assert.equal(azureBuilt.config.copy_cutoff, '');
+  assert.equal(azureBuilt.config.copy_concurrency, '');
+  assert.equal(azureBuilt.config.msi_client_id, '');
+  assert.equal(azureBuilt.config.msi_mi_res_id, '');
+});
+
 test('azure blob config builders and validation', () => {
   const state = defaultRcloneStorageAuthState();
   state.azureBlob.container = 'photos-01';

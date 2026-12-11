@@ -841,6 +841,19 @@ h4.semi-typography.cs-kpi-value {
    Responsive Layout Primitives (Grids, Filters, Mobile Cards)
    ========================================================= */
 
+.cs-modal-loading {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: var(--semi-color-overlay-bg);
+  color: var(--semi-color-text-2);
+  font-size: 14px;
+}
+
 .cs-cap-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -872,6 +885,7 @@ h4.semi-typography.cs-kpi-value {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  padding: 0;
   color: var(--semi-color-text-2);
   cursor: help;
 }

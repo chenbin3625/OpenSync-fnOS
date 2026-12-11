@@ -70,6 +70,11 @@ func writeRcloneStorageVerifyError(w http.ResponseWriter, driver provider.Driver
 	}
 }
 
+func writeNoStoreData(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeData(w, status, data)
+}
+
 func (s *Server) handleBoxVerify(w http.ResponseWriter, r *http.Request) {
 	var req rcloneStorageVerifyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -101,7 +106,7 @@ func (s *Server) handleBoxVerify(w http.ResponseWriter, r *http.Request) {
 	if token := strings.TrimSpace(captured["token"]); token != "" {
 		data["token"] = token
 	}
-	writeData(w, http.StatusOK, data)
+	writeNoStoreData(w, http.StatusOK, data)
 }
 
 func (s *Server) handleAzureBlobVerify(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +132,7 @@ func (s *Server) handleAzureBlobVerify(w http.ResponseWriter, r *http.Request) {
 		writeRcloneStorageVerifyError(w, provider.DriverAzureBlob, err)
 		return
 	}
-	writeData(w, http.StatusOK, map[string]any{
+	writeNoStoreData(w, http.StatusOK, map[string]any{
 		"valid":     true,
 		"container": normalized["container"],
 		"endpoint":  normalized["endpoint"],
@@ -157,7 +162,7 @@ func (s *Server) handleSeafileVerify(w http.ResponseWriter, r *http.Request) {
 		writeRcloneStorageVerifyError(w, provider.DriverSeafile, err)
 		return
 	}
-	writeData(w, http.StatusOK, map[string]any{
+	writeNoStoreData(w, http.StatusOK, map[string]any{
 		"valid":   true,
 		"url":     normalized["url"],
 		"library": normalized["library"],
@@ -199,7 +204,7 @@ func (s *Server) handleSeafileAuthToken(w http.ResponseWriter, r *http.Request) 
 	token, err := provider.ExchangeSeafileAuthToken(ctx, client, url, req.User, req.Pass, req.OTP)
 	if err != nil {
 		if provider.SeafileRequires2FA(err) {
-			writeData(w, http.StatusOK, map[string]any{
+			writeNoStoreData(w, http.StatusOK, map[string]any{
 				"valid":        false,
 				"requires_2fa": true,
 				"message":      err.Error(),
@@ -223,7 +228,7 @@ func (s *Server) handleSeafileAuthToken(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
-	writeData(w, http.StatusOK, map[string]any{
+	writeNoStoreData(w, http.StatusOK, map[string]any{
 		"valid":        true,
 		"requires_2fa": false,
 		"auth_token":   token,

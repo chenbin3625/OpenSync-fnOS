@@ -2176,7 +2176,7 @@ func (s *Scheduler) executeTaskRun(
 		rawScan := func() (map[string]LocalEntry, LocalScanReport, error) {
 			return scanLocalRootWithNFC(scanCtx, localRoot, ignore, nil, provider.HashNone, sizeFilter, spec.NormalizeNFC)
 		}
-		if !forceFullScan && triggerType != TriggerWatch &&
+		if !forceFullScan && triggerType != TriggerWatch && triggerType != TriggerManual && triggerType != TriggerResume &&
 			!resumeLocalMutated && rootIno != 0 && watchComplete && !w.HasDirty(spec.ID) {
 			rootSeq, rootWatched := w.RootSequence(localRoot.Name())
 			if rootWatched && s.localSnapshots != nil {
@@ -2202,9 +2202,10 @@ func (s *Scheduler) executeTaskRun(
 					}
 				}
 				var reused bool
+				var unverified bool
 				var rawSnap map[string]LocalEntry
 				var rawReport LocalScanReport
-				rawSnap, rawReport, reused, localErr = s.localSnapshots.acquireWithPolicy(
+				rawSnap, rawReport, reused, unverified, localErr = s.localSnapshots.acquireWithPolicy(
 					scanCtx, key, rootSeq, valid, spec.Mode == ModeUploadOnly, rawScan,
 				)
 				if localErr == nil {
@@ -2214,7 +2215,7 @@ func (s *Scheduler) executeTaskRun(
 				}
 				if reused {
 					reason := localSnapshotReuseReason
-					if usedPersisted || s.localSnapshots.needsVerification(key) {
+					if usedPersisted || unverified {
 						committedFromPersisted = true
 						reason = persistedLocalSnapshotReuseReason
 						s.mu.Lock()
@@ -2323,6 +2324,11 @@ func (s *Scheduler) executeTaskRun(
 		return
 	}
 
+	// Full scans that bypass the shared snapshot cache still need provenance
+	// for tree_local rows. Give all rows from this local scan one stable ID;
+	// entries materialized from the cache already carry their snapshot key.
+	stampLocalSnapshotIDs(localSnap)
+
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled)
 	diffCaps.CompressionEnabled = compressionEnabled
 	if !spec.CryptEnabled && !compressionEnabled {
@@ -2373,6 +2379,7 @@ func (s *Scheduler) executeTaskRun(
 		MassDeleteThreshold:    spec.MassDeleteThreshold, Now: time.Now().UTC(),
 		Quarantine:           quarantineRoots(remoteIssues),
 		SnapshotsPreFiltered: true,
+		BaselinePreFiltered:  true,
 	}
 	// Cached remote subtrees and partial scans can reintroduce paths that the
 	// current rules ignore. Filter the final snapshots unconditionally before
@@ -2922,6 +2929,23 @@ func filterBaselineIgnored(entries map[string]BaselineEntry, ignore *IgnoreMatch
 	}
 }
 
+func stampLocalSnapshotIDs(entries map[string]LocalEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	scanID := ""
+	for rel, entry := range entries {
+		if entry.SnapshotID != "" {
+			continue
+		}
+		if scanID == "" {
+			scanID = ulid.Make().String()
+		}
+		entry.SnapshotID = scanID
+		entries[rel] = entry
+	}
+}
+
 // collectDirtyRemoteDirs lists the remote directories whose direct children may
 // differ after the given local changes: parents of changed paths, merged dirty
 // dirs, and the parents of recursively changed dirs.
@@ -2972,8 +2996,10 @@ func localPersistedEqual(a, b LocalEntry) bool {
 		a.Dev == b.Dev &&
 		a.Ino == b.Ino &&
 		a.HashAlgo == b.HashAlgo &&
-		a.Hash == b.Hash &&
-		a.SnapshotID == b.SnapshotID
+		a.Hash == b.Hash
+	// SnapshotID is provenance for the last persisted scan, not file content.
+	// Treating an ID-only change as a row update would rewrite the whole tree
+	// after every full scan.
 }
 
 func remotePersistedEqual(a, b RemoteEntry) bool {

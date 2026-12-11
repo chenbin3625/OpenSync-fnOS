@@ -67,7 +67,7 @@ func ComputeDiff(
 
 	reuseSnapshots := opts.SnapshotsPreFiltered && len(opts.Quarantine) == 0
 	baseMap := baseline
-	if !(opts.Ignore.Empty() && len(opts.Quarantine) == 0 && baselinePathsNormalized(baseline)) {
+	if !(opts.BaselinePreFiltered && opts.Ignore.Empty() && len(opts.Quarantine) == 0 && baselinePathsNormalized(baseline)) {
 		baseMap = make(map[string]BaselineEntry, len(baseline))
 		for k, e := range baseline {
 			p := NormalizeRelPath(e.RelPath)

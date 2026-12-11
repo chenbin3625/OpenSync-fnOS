@@ -287,11 +287,15 @@ export function buildBoxConfig(
     root_folder_id: rootFolderId,
     box_sub_type: state.boxSubType,
   };
-  if (state.impersonate.trim()) config.impersonate = state.impersonate.trim();
-  if (state.ownedBy.trim()) config.owned_by = state.ownedBy.trim();
-  if (state.uploadCutoff.trim()) config.upload_cutoff = state.uploadCutoff.trim();
-  if (state.commitRetries.trim()) config.commit_retries = state.commitRetries.trim();
-  if (state.listChunk.trim()) config.list_chunk = state.listChunk.trim();
+  const setOptional = (key: string, value: string) => {
+    const trimmed = value.trim();
+    if (isEdit || trimmed) config[key] = trimmed;
+  };
+  setOptional('impersonate', state.impersonate);
+  setOptional('owned_by', state.ownedBy);
+  setOptional('upload_cutoff', state.uploadCutoff);
+  setOptional('commit_retries', state.commitRetries);
+  setOptional('list_chunk', state.listChunk);
 
   if (state.authMode === 'jwt') {
     const credentials = extractJsonObject(state.configCredentials);
@@ -332,9 +336,9 @@ export function buildAzureBlobConfig(
     upload_concurrency: state.uploadConcurrency.trim() || '16',
     directory_markers: state.directoryMarkers ? 'true' : 'false',
   };
-  if (state.endpoint.trim()) config.endpoint = state.endpoint.trim();
-  if (state.copyCutoff.trim()) config.copy_cutoff = state.copyCutoff.trim();
-  if (state.copyConcurrency.trim()) config.copy_concurrency = state.copyConcurrency.trim();
+  if (isEdit || state.endpoint.trim()) config.endpoint = state.endpoint.trim();
+  if (isEdit || state.copyCutoff.trim()) config.copy_cutoff = state.copyCutoff.trim();
+  if (isEdit || state.copyConcurrency.trim()) config.copy_concurrency = state.copyConcurrency.trim();
 
   const hasExisting = (key: string) => Boolean(existingConfig[key]);
   switch (state.authMode) {
@@ -372,6 +376,8 @@ export function buildAzureBlobConfig(
       config.use_msi = 'true';
       if (state.msiClientId.trim()) config.msi_client_id = state.msiClientId.trim();
       if (state.msiMiResId.trim()) config.msi_mi_res_id = state.msiMiResId.trim();
+      if (isEdit && !state.msiClientId.trim()) config.msi_client_id = '';
+      if (isEdit && !state.msiMiResId.trim()) config.msi_mi_res_id = '';
       if (config.msi_client_id && config.msi_mi_res_id) {
         return { error: 'MSI Client ID 与 Resource ID 只能填写一个' };
       }

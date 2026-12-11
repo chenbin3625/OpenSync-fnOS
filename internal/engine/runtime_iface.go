@@ -219,6 +219,12 @@ type LocalSnapshotStore interface {
 	PruneLocalSnapshots(ctx context.Context, before int64, maxSnapshots int) error
 }
 
+// LocalSnapshotMetaStore is an optional extension that lets the scheduler
+// reject an expired persisted snapshot before loading all of its entries.
+type LocalSnapshotMetaStore interface {
+	LoadLocalSnapshotMeta(ctx context.Context, key string) (createdAt int64, ok bool, err error)
+}
+
 // TreeDeltaStore is an optional extension of StateStore for persisting incremental
 // tree_local and tree_remote changes (upserts + deletes) instead of rewriting the
 // full persisted tree on every sync pass.

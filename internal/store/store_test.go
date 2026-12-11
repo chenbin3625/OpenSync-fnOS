@@ -150,6 +150,7 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 		Driver: "azureblob",
 		Config: map[string]string{
 			"config_credentials": "{\"boxAppSettings\":{}}",
+			"impersonate":        "user-123",
 			"key":                "azure-key",
 			"connection_string":  "AccountKey=secret",
 			"sas_url":            "https://acct/container?sv=1&sig=secret",
@@ -159,7 +160,7 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 			"library":            "My Library",
 		},
 	})
-	for _, secretKey := range []string{"config_credentials", "key", "connection_string", "sas_url", "library_key"} {
+	for _, secretKey := range []string{"config_credentials", "impersonate", "key", "connection_string", "sas_url", "library_key"} {
 		if boxAzureSeafileMasked.Config[secretKey] != "********" {
 			t.Fatalf("expected %q to be masked, got %q", secretKey, boxAzureSeafileMasked.Config[secretKey])
 		}

@@ -13,6 +13,7 @@ export default defineConfig(({ command }) => ({
     outDir: path.resolve(__dirname, '../internal/webui/dist'),
     emptyOutDir: true,
     sourcemap: false,
+    assetsInlineLimit: 1024,
     chunkSizeWarningLimit: 750,
     rollupOptions: {
       output: {

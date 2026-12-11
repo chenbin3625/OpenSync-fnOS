@@ -203,6 +203,9 @@ func TestSeafileAuthTokenEndpoint(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "seafile-auth-token") {
 		t.Fatalf("auth token endpoint: %d %s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("auth token Cache-Control = %q, want no-store", got)
+	}
 
 	payload = fmt.Sprintf(`{"url":%q,"user":"2fa","pass":"pass"}`, seafile.URL)
 	rec = request(payload)

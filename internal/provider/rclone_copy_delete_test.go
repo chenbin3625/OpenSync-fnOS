@@ -35,26 +35,31 @@ func (o *copyDeleteObject) Update(context.Context, io.Reader, fs.ObjectInfo, ...
 	return nil
 }
 func (o *copyDeleteObject) Remove(context.Context) error {
+	if o.fs.failRemove[o.remote] {
+		return errors.New("remove failed")
+	}
 	delete(o.fs.files, o.remote)
 	o.fs.removed = append(o.fs.removed, o.remote)
 	return nil
 }
 
 type copyDeleteFs struct {
-	files    map[string]*copyDeleteObject
-	dirs     map[string]bool
-	features *fs.Features
-	copied   []string
-	removed  []string
-	putCalls int
-	failCopy map[string]bool
+	files      map[string]*copyDeleteObject
+	dirs       map[string]bool
+	features   *fs.Features
+	copied     []string
+	removed    []string
+	putCalls   int
+	failCopy   map[string]bool
+	failRemove map[string]bool
 }
 
 func newCopyDeleteFs() *copyDeleteFs {
 	f := &copyDeleteFs{
-		files:    map[string]*copyDeleteObject{},
-		dirs:     map[string]bool{},
-		failCopy: map[string]bool{},
+		files:      map[string]*copyDeleteObject{},
+		dirs:       map[string]bool{},
+		failCopy:   map[string]bool{},
+		failRemove: map[string]bool{},
 	}
 	f.features = (&fs.Features{}).Fill(context.Background(), f)
 	return f
@@ -211,5 +216,57 @@ func TestAzureMoveDirectoryCopyFailureKeepsSource(t *testing.T) {
 	}
 	if _, ok := f.files["src/b.txt"]; !ok {
 		t.Fatal("source b.txt was deleted after a failed copy")
+	}
+}
+
+func TestAzureMoveFileDeleteFailureReturnsRecoveryRequired(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.files["src.txt"] = &copyDeleteObject{fs: f, remote: "src.txt", size: 5}
+	f.failRemove["src.txt"] = true
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.Move(context.Background(), "src.txt", "dst.txt")
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("err = %v, want ErrRecoveryRequired", err)
+	}
+	if _, ok := f.files["dst.txt"]; !ok {
+		t.Fatal("destination copy must remain for recovery")
+	}
+	if _, ok := f.files["src.txt"]; !ok {
+		t.Fatal("source file must remain when delete fails")
+	}
+}
+
+func TestAzureMoveDirectoryRejectsMovingIntoItself(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.dirs["src"] = true
+	f.files["src/a.txt"] = &copyDeleteObject{fs: f, remote: "src/a.txt", size: 1}
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.Move(context.Background(), "src", "src/dst")
+	if err == nil || !strings.Contains(err.Error(), "into itself") {
+		t.Fatalf("err = %v, want self-subdirectory rejection", err)
+	}
+	if len(f.copied) != 0 {
+		t.Fatalf("self-subdirectory move copied files: %v", f.copied)
+	}
+}
+
+func TestAzureMoveDirectoryDeleteFailureReturnsRecoveryRequired(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.dirs["src"] = true
+	f.files["src/a.txt"] = &copyDeleteObject{fs: f, remote: "src/a.txt", size: 1}
+	f.failRemove["src/a.txt"] = true
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.Move(context.Background(), "src", "dst")
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("err = %v, want ErrRecoveryRequired", err)
+	}
+	if _, ok := f.files["dst/a.txt"]; !ok {
+		t.Fatal("destination copy must remain for recovery")
+	}
+	if _, ok := f.files["src/a.txt"]; !ok {
+		t.Fatal("source file must remain when delete fails")
 	}
 }

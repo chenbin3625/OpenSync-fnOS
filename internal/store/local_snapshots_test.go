@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -25,6 +26,9 @@ func TestLocalSnapshotSaveLoadReplaceAndPrune(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotMeta, meta) {
 		t.Fatalf("meta = %+v, want %+v", gotMeta, meta)
+	}
+	if createdAt, ok, err := st.LoadLocalSnapshotMeta(ctx, meta.Key); err != nil || !ok || createdAt != meta.CreatedAt {
+		t.Fatalf("LoadLocalSnapshotMeta = (%d, %v, %v), want (%d, true, nil)", createdAt, ok, err, meta.CreatedAt)
 	}
 	if !reflect.DeepEqual(gotEntries, entries) {
 		t.Fatalf("entries = %+v, want %+v", gotEntries, entries)
@@ -76,5 +80,30 @@ func TestLocalSnapshotSaveLoadReplaceAndPrune(t *testing.T) {
 	}
 	if _, _, ok, err := st.LoadLocalSnapshot(ctx, newest.Key); err != nil || !ok {
 		t.Fatalf("newest snapshot removed: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestLocalSnapshotSaveLoadLargeEntrySet(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	entries := make([]LocalSnapshotEntryRow, 0, 250)
+	for i := 0; i < 250; i++ {
+		entries = append(entries, LocalSnapshotEntryRow{
+			RelPath: fmt.Sprintf("dir/%03d.txt", i), EntryType: "file", Size: int64(i),
+		})
+	}
+	meta := LocalSnapshotRow{Key: "large", CreatedAt: 100}
+	if err := st.SaveLocalSnapshot(ctx, meta, entries); err != nil {
+		t.Fatal(err)
+	}
+	_, got, ok, err := st.LoadLocalSnapshot(ctx, meta.Key)
+	if err != nil || !ok {
+		t.Fatalf("LoadLocalSnapshot: ok=%v err=%v", ok, err)
+	}
+	if len(got) != len(entries) {
+		t.Fatalf("loaded %d entries, want %d", len(got), len(entries))
+	}
+	if got[249].RelPath != "dir/249.txt" {
+		t.Fatalf("last entry = %+v", got[249])
 	}
 }

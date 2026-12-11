@@ -406,6 +406,8 @@ func (c *Client) parseErrorResponse(op string, resp *http.Response, body []byte)
 		}
 	case "NoSuchKey", "NoSuchBucket", "NotFound":
 		return fmt.Errorf("%w: %w", provider.ErrNotFound, apiErr)
+	case "AccessDenied", "AllAccessDisabled":
+		return fmt.Errorf("%w: %w", provider.ErrPermissionDenied, apiErr)
 	}
 
 	switch resp.StatusCode {

@@ -35,7 +35,11 @@ func deletionPlanDigest(spec TaskSpec, dev, ino uint64, actions []Action, local 
 	for _, action := range actions {
 		switch action.Type {
 		case ActionDeleteLocal, ActionTrashLocal, ActionDeleteRemote:
-			entries = append(entries, deletion{action, local[action.RelPath], remote[action.RelPath]})
+			entry := local[action.RelPath]
+			// Provenance IDs change on every fresh scan and must not invalidate
+			// an otherwise identical deletion plan.
+			entry.SnapshotID = ""
+			entries = append(entries, deletion{action, entry, remote[action.RelPath]})
 		}
 	}
 	slices.SortFunc(entries, func(a, b deletion) int {

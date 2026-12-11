@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // LocalSnapshotRow is the persisted metadata for one raw shared local scan.
@@ -48,30 +49,44 @@ func (s *Store) SaveLocalSnapshot(ctx context.Context, meta LocalSnapshotRow, en
 	if _, err := tx.ExecContext(ctx, `DELETE FROM local_snapshot_entries WHERE snapshot_key = ?;`, meta.Key); err != nil {
 		return fmt.Errorf("clear local snapshot entries %s: %w", meta.Key, err)
 	}
-	if len(entries) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO local_snapshot_entries(
-				snapshot_key, rel_path, raw_rel_path, entry_type, size,
-				mod_time_ns, dev, ino, skipped
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);
-		`)
-		if err != nil {
-			return fmt.Errorf("prepare local snapshot entries: %w", err)
-		}
-		defer stmt.Close()
-		for _, entry := range entries {
-			if _, err := stmt.ExecContext(ctx,
+	const insertBatchSize = 100
+	for start := 0; start < len(entries); start += insertBatchSize {
+		end := min(start+insertBatchSize, len(entries))
+		placeholders := make([]string, 0, end-start)
+		args := make([]any, 0, (end-start)*9)
+		for _, entry := range entries[start:end] {
+			placeholders = append(placeholders, "(?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			args = append(args,
 				meta.Key, entry.RelPath, entry.RawRelPath, entry.EntryType, entry.Size,
 				entry.ModTimeNs, int64(entry.Dev), int64(entry.Ino), boolToInt(entry.Skipped),
-			); err != nil {
-				return fmt.Errorf("insert local snapshot entry %q: %w", entry.RelPath, err)
-			}
+			)
+		}
+		query := `INSERT INTO local_snapshot_entries(
+				snapshot_key, rel_path, raw_rel_path, entry_type, size,
+				mod_time_ns, dev, ino, skipped
+			) VALUES ` + strings.Join(placeholders, ", ") + `;`
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("insert local snapshot entries starting at %d: %w", start, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit local snapshot %s: %w", meta.Key, err)
 	}
 	return nil
+}
+
+// LoadLocalSnapshotMeta loads only the metadata needed to reject an expired
+// snapshot before reading every entry row.
+func (s *Store) LoadLocalSnapshotMeta(ctx context.Context, key string) (int64, bool, error) {
+	var createdAt int64
+	err := s.readDB.QueryRowContext(ctx, `SELECT created_at FROM local_snapshots WHERE key = ?;`, key).Scan(&createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("load local snapshot meta %s: %w", key, err)
+	}
+	return createdAt, true, nil
 }
 
 // LoadLocalSnapshot loads one persisted raw scan by its stable key.

@@ -12,6 +12,7 @@ import {
   Popconfirm,
   SideSheet,
   Space,
+  Spin,
   TabPane,
   Tabs,
   Tag,
@@ -57,11 +58,7 @@ import {
 } from './components/SemiFeedback';
 
 const CreateConnectionWizard = lazy(() => import('./components/wizard/CreateConnectionWizard'));
-const ProviderPickerWall = lazy(() =>
-  import('./components/wizard/CreateConnectionWizard').then((module) => ({
-    default: module.ProviderPickerWall,
-  })),
-);
+const ProviderPickerWall = lazy(() => import('./components/wizard/ProviderPickerWall'));
 const CryptGuideModal = lazy(() => import('./components/modals/CryptGuideModal'));
 const ConflictDiffModal = lazy(() => import('./components/modals/ConflictDiffModal'));
 const GlobalHistoryModal = lazy(() => import('./components/modals/GlobalHistoryModal'));
@@ -84,6 +81,15 @@ function TabLoading(): JSX.Element {
   return (
     <div className="cs-tab-pane" style={{ padding: 24, color: 'var(--semi-color-text-2)' }}>
       正在加载…
+    </div>
+  );
+}
+
+function ModalLoading(): JSX.Element {
+  return (
+    <div className="cs-modal-loading" role="status" aria-live="polite">
+      <Spin size="large" />
+      <span>正在加载…</span>
     </div>
   );
 }
@@ -1621,7 +1627,7 @@ export default function App() {
 
       {/* Modals Mounted at Root */}
       {wizardOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <CreateConnectionWizard
             visible={wizardOpen}
             initialDriver={wizardDriver}
@@ -1643,7 +1649,7 @@ export default function App() {
       )}
 
       {taskModalOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <TaskEditModal
             visible={taskModalOpen}
             remote={selectedRemote}
@@ -1663,7 +1669,7 @@ export default function App() {
       )}
 
       {reauthRemote && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <ReauthRemoteModal
             visible
             remote={reauthRemote}
@@ -1677,7 +1683,7 @@ export default function App() {
       )}
 
       {cryptGuideRemote && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <CryptGuideModal
             visible
             remote={cryptGuideRemote}
@@ -1687,7 +1693,7 @@ export default function App() {
       )}
 
       {globalHistoryOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <GlobalHistoryModal
             visible
             initialTab={globalHistoryTab}
@@ -1702,7 +1708,7 @@ export default function App() {
       )}
 
       {globalSettingsOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <GlobalSettingsModal
             visible
             onCancel={() => setGlobalSettingsOpen(false)}
@@ -1717,7 +1723,7 @@ export default function App() {
       )}
 
       {updateModalOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <UpdateModal
             visible
             currentVersion={currentVersion}
@@ -1733,7 +1739,7 @@ export default function App() {
       )}
 
       {inspectingConflict && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <ConflictDiffModal
             visible
             conflict={inspectingConflict}

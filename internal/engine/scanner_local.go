@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	maxPermissionDeniedSamples = 20
-	trimACLRemediationHint     = "可能是 fnOS TrimACL 存在 <exclude inheritance permissions> 导致继承权限被截断，可在 SSH 执行 sudo /usr/trim/bin/trimacl -b <目标路径> 或在飞牛「文件管理」重新应用父目录权限"
+	maxPermissionDeniedSamples        = 20
+	maxPersistedPermissionDeniedPaths = 10_000
+	maxPersistedUnsupportedPaths      = 10_000
+	trimACLRemediationHint            = "可能是 fnOS TrimACL 存在 <exclude inheritance permissions> 导致继承权限被截断，可在 SSH 执行 sudo /usr/trim/bin/trimacl -b <目标路径> 或在飞牛「文件管理」重新应用父目录权限"
 )
 
 type permissionDeniedPath struct {
@@ -46,6 +48,9 @@ type LocalScanReport struct {
 	seenDenied            map[string]struct{}
 	denied                []permissionDeniedPath
 	unsupported           []unsupportedPath
+	unsupportedCount      int
+	deniedOverflow        bool
+	unsupportedOverflow   bool
 }
 
 func (r *LocalScanReport) recordPermissionDenied(rawRelPath, relPath string, isDir bool) {
@@ -59,8 +64,12 @@ func (r *LocalScanReport) recordPermissionDenied(rawRelPath, relPath string, isD
 		return
 	}
 	r.seenDenied[relPath] = struct{}{}
-	r.denied = append(r.denied, permissionDeniedPath{RawRelPath: rawRelPath, RelPath: relPath, IsDir: isDir})
 	r.PermissionDeniedCount++
+	if len(r.denied) < maxPersistedPermissionDeniedPaths {
+		r.denied = append(r.denied, permissionDeniedPath{RawRelPath: rawRelPath, RelPath: relPath, IsDir: isDir})
+	} else {
+		r.deniedOverflow = true
+	}
 	if len(r.PermissionDeniedPaths) < maxPermissionDeniedSamples {
 		r.PermissionDeniedPaths = append(r.PermissionDeniedPaths, relPath)
 	}
@@ -70,7 +79,12 @@ func (r *LocalScanReport) recordUnsupported(rawRelPath, relPath string) {
 	if r == nil {
 		return
 	}
-	r.unsupported = append(r.unsupported, unsupportedPath{RawRelPath: rawRelPath, RelPath: relPath})
+	r.unsupportedCount++
+	if len(r.unsupported) < maxPersistedUnsupportedPaths {
+		r.unsupported = append(r.unsupported, unsupportedPath{RawRelPath: rawRelPath, RelPath: relPath})
+	} else {
+		r.unsupportedOverflow = true
+	}
 }
 
 func (r LocalScanReport) clone() LocalScanReport {

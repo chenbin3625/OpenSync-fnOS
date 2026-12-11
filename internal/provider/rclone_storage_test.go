@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/hash"
@@ -322,6 +323,62 @@ func TestBuildRcloneSectionValuesBoxAzureSeafile(t *testing.T) {
 			t.Fatalf("library_key not obscured: %q, %v", values["library_key"], err)
 		}
 	})
+}
+
+func TestClassifyAzureResponseErrors(t *testing.T) {
+	cases := []struct {
+		status int
+		target error
+	}{
+		{http.StatusUnauthorized, ErrAuthExpired},
+		{http.StatusForbidden, ErrPermissionDenied},
+		{http.StatusNotFound, ErrNotFound},
+		{http.StatusTooManyRequests, ErrRateLimited},
+		{http.StatusInsufficientStorage, ErrQuotaExceeded},
+	}
+	for _, tc := range cases {
+		err := ClassifyError(&azcore.ResponseError{
+			StatusCode:  tc.status,
+			RawResponse: &http.Response{Header: http.Header{}},
+		})
+		if !errors.Is(err, tc.target) {
+			t.Fatalf("status %d err = %v, want %v", tc.status, err, tc.target)
+		}
+	}
+}
+
+func TestNormalizeAzureAuthModesKeepRequiredIdentity(t *testing.T) {
+	entra, err := NormalizeAzureBlobConfig(map[string]string{
+		"auth_mode":     "entra",
+		"container":     "photos",
+		"account":       "acct",
+		"tenant":        "tenant",
+		"client_id":     "client",
+		"client_secret": "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entra["tenant"] != "tenant" || entra["client_id"] != "client" || entra["client_secret"] != "secret" {
+		t.Fatalf("entra identity fields were dropped: %+v", entra)
+	}
+
+	env, err := NormalizeAzureBlobConfig(map[string]string{
+		"auth_mode":     "env",
+		"container":     "photos",
+		"account":       "acct",
+		"tenant":        "tenant",
+		"client_id":     "client",
+		"client_secret": "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"tenant", "client_id", "client_secret"} {
+		if env[key] != "" {
+			t.Fatalf("env mode retained %s: %+v", key, env)
+		}
+	}
 }
 
 func TestAzureBlobRoot(t *testing.T) {

@@ -410,7 +410,7 @@ func IsRemoteSecretKey(key string) bool {
 		return false
 	case "pass", "passwd", "direct_link_key", "session", "session_key", "session_id", "master_key",
 		"key_pem", "key_file_pass", "2fa", "user_finger", "device_sign", "sub",
-		"key", "connection_string", "sas_url", "config_credentials", "library_key":
+		"key", "connection_string", "sas_url", "config_credentials", "library_key", "impersonate":
 		return true
 	}
 	for _, part := range []string{"token", "secret", "password", "cookie", "api_key", "private_key", "auth"} {

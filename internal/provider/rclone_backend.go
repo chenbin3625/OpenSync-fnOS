@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+
 	// Selectively import ONLY the required lightweight rclone backends (NEVER backend/all!).
 	_ "github.com/rclone/rclone/backend/azureblob"
 	_ "github.com/rclone/rclone/backend/box"
@@ -783,7 +785,7 @@ func (b *RcloneBackend) moveFileByCopy(ctx context.Context, rctx context.Context
 		return b.recordPacerOutcome(ClassifyError(err))
 	}
 	if err := src.Remove(rctx); err != nil {
-		return b.recordPacerOutcome(ClassifyError(err))
+		return b.recordPacerOutcome(recoveryAfterCopy("delete source file", err))
 	}
 	b.recordPacerOutcome(nil)
 	return nil
@@ -793,6 +795,9 @@ func (b *RcloneBackend) moveFileByCopy(ctx context.Context, rctx context.Context
 // is copied before any source object is removed. Deletion then runs bottom-up
 // so a failure leaves the source tree available for recovery.
 func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context, srcRel, dstRel string) error {
+	if dstRel == srcRel || strings.HasPrefix(dstRel, srcRel+"/") {
+		return fmt.Errorf("cannot move directory %q into itself", srcRel)
+	}
 	var dirs []string
 	var files []string
 	var walk func(string) error
@@ -851,19 +856,23 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 			return b.recordPacerOutcome(ClassifyError(err))
 		}
 		if err := obj.Remove(rctx); err != nil {
-			return b.recordPacerOutcome(ClassifyError(err))
+			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file, err))
 		}
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if err := b.rfs.Rmdir(rctx, dirs[i]); err != nil {
-			return b.recordPacerOutcome(ClassifyError(err))
+			return b.recordPacerOutcome(recoveryAfterCopy("remove source directory "+dirs[i], err))
 		}
 	}
 	if err := b.rfs.Rmdir(rctx, srcRel); err != nil {
-		return b.recordPacerOutcome(ClassifyError(err))
+		return b.recordPacerOutcome(recoveryAfterCopy("remove source root "+srcRel, err))
 	}
 	b.recordPacerOutcome(nil)
 	return nil
+}
+
+func recoveryAfterCopy(stage string, err error) error {
+	return fmt.Errorf("%w: %s failed after a successful copy: %v", ErrRecoveryRequired, stage, ClassifyError(err))
 }
 
 // DeltaList delegates to the configured DeltaProvider (OneDrive Graph Delta or Google Drive Changes),
@@ -1185,6 +1194,25 @@ func ClassifyError(err error) error {
 			return fmt.Errorf("%w: %v", ErrNotFound, err)
 		}
 		return err
+	}
+	var azureErr *azcore.ResponseError
+	if errors.As(err, &azureErr) {
+		switch azureErr.StatusCode {
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %v", ErrNotFound, err)
+		case http.StatusTooManyRequests:
+			retryAfter := time.Duration(0)
+			if azureErr.RawResponse != nil {
+				retryAfter = ParseRetryAfter(azureErr.RawResponse.Header.Get("Retry-After"), time.Now())
+			}
+			return &RateLimitError{RetryAfter: retryAfter, Message: err.Error()}
+		case http.StatusInsufficientStorage:
+			return fmt.Errorf("%w: %v", ErrQuotaExceeded, err)
+		}
 	}
 	var icloudResponse *icloudapi.ResponseError
 	if errors.As(err, &icloudResponse) {

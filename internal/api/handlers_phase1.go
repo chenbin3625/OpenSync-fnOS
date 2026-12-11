@@ -538,6 +538,9 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldSeafileURL := strings.TrimSpace(existing.Config["url"])
 		oldSeafileUser := strings.TrimSpace(existing.Config["user"])
 		oldSeafileLibrary := strings.TrimSpace(existing.Config["library"])
+		oldAzureAccount := strings.TrimSpace(existing.Config["account"])
+		oldAzureTenant := strings.TrimSpace(existing.Config["tenant"])
+		oldAzureClientID := strings.TrimSpace(existing.Config["client_id"])
 		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
 		var oldHuaweiConfig map[string]string
 		if updateHuaweiConfig {
@@ -963,6 +966,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			if req.Config != nil {
+				if raw, explicit := req.Config["impersonate"]; explicit && strings.TrimSpace(raw) == "" {
+					clearCredential("impersonate")
+				}
+			}
 			normalized, err := provider.NormalizeBoxConfig(existing.Config)
 			if err != nil {
 				return err
@@ -982,6 +990,16 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				credentialsChanged = true
+			}
+			if req.Config != nil {
+				nextAccount := strings.TrimSpace(existing.Config["account"])
+				nextTenant := strings.TrimSpace(existing.Config["tenant"])
+				nextClientID := strings.TrimSpace(existing.Config["client_id"])
+				if nextAccount != oldAzureAccount || nextTenant != oldAzureTenant || nextClientID != oldAzureClientID {
+					if secret := strings.TrimSpace(req.Config["client_secret"]); secret == "" || secret == "********" {
+						clearCredential("client_secret")
+					}
+				}
 			}
 			normalized, err := provider.NormalizeAzureBlobConfig(existing.Config)
 			if err != nil {

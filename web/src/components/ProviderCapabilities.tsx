@@ -115,6 +115,8 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
     <Tooltip
       position="right"
       mouseEnterDelay={0.2}
+      trigger="custom"
+      visible={visible}
       onVisibleChange={setVisible}
       content={
         <div className="cs-cap-tooltip">
@@ -154,14 +156,22 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
         </div>
       }
     >
-      <span
+      <Button
         className="cs-cap-tip-icon"
-        role="img"
+        theme="borderless"
+        type="tertiary"
+        size="small"
+        icon={<IconInfoCircle size="small" />}
         aria-label={`查看 ${driver} 云盘能力`}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <IconInfoCircle size="small" />
-      </span>
+        onClick={(event) => {
+          event.stopPropagation();
+          setVisible((current) => !current);
+        }}
+        onMouseEnter={() => setVisible(true)}
+        onMouseLeave={() => setVisible(false)}
+        onFocus={() => setVisible(true)}
+        onBlur={() => setVisible(false)}
+      />
     </Tooltip>
   );
 }

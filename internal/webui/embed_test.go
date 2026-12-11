@@ -86,6 +86,45 @@ func TestHandlerSupportsETagRevalidation(t *testing.T) {
 	}
 }
 
+func TestHandlerSupportsWeakETagRevalidation(t *testing.T) {
+	handler, sub := testHandler(t)
+	assets, err := fs.Glob(sub, "assets/*.css")
+	if err != nil || len(assets) == 0 {
+		t.Fatalf("find asset: %v (assets=%d)", err, len(assets))
+	}
+	path := "/" + assets[0]
+
+	first := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	handler.ServeHTTP(first, req)
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag")
+	}
+
+	second := httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("If-None-Match", "W/"+etag)
+	handler.ServeHTTP(second, req)
+	if second.Code != http.StatusNotModified {
+		t.Fatalf("weak ETag status = %d, want 304", second.Code)
+	}
+}
+
+func TestHandlerRejectsNonGetMethods(t *testing.T) {
+	handler, _ := testHandler(t)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status = %d, want 405", rec.Code)
+	}
+	if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
+		t.Fatalf("Allow = %q", got)
+	}
+}
+
 func TestHandlerFallsBackToIndexWithoutCaching(t *testing.T) {
 	handler, _ := testHandler(t)
 	req := httptest.NewRequest(http.MethodGet, "/connections/123", nil)
