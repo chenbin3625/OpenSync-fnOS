@@ -122,6 +122,7 @@ type testQuarkServer struct {
 	ossCommitCalls    atomic.Int32
 	finishCalls       atomic.Int32
 	deleteCalls       atomic.Int32
+	moveCalls         atomic.Int32
 	renameCalls       atomic.Int32
 
 	emptyMemberNickname bool
@@ -548,6 +549,7 @@ func (m *testQuarkServer) handleRename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *testQuarkServer) handleMove(w http.ResponseWriter, r *http.Request) {
+	m.moveCalls.Add(1)
 	var body struct {
 		Filelist  []string `json:"filelist"`
 		ToPdirFID string   `json:"to_pdir_fid"`
@@ -2364,5 +2366,71 @@ func TestPathFIDCacheLRU(t *testing.T) {
 	}
 	if fid, ok := cache2.Get("other/file"); !ok || fid != "f4" {
 		t.Fatalf("other/file should survive DeletePrefix(dir)")
+	}
+}
+
+func TestBatchDeleteAndMoveIfUnchanged(t *testing.T) {
+	ctx := provider.WithFreshMetadata(context.Background())
+	mock := newTestQuarkServer(t)
+	src := mock.addDir("0", "src")
+	dst := mock.addDir("0", "dst")
+	for i := 0; i < 4; i++ {
+		mock.addFile(src, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("payload-%d", i)), 0)
+	}
+	client := mock.newClient()
+
+	entries, err := client.List(ctx, "src")
+	if err != nil || len(entries) != 4 {
+		t.Fatalf("List src: %v (len=%d)", err, len(entries))
+	}
+	byName := make(map[string]provider.RemoteEntry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+
+	stale := byName["f0.txt"]
+	stale.Size++
+	errs := client.BatchDeleteIfUnchanged(ctx, []provider.BatchDeleteRequest{
+		{Path: "src/f0.txt", Expected: stale},
+		{Path: "src/f1.txt", Expected: byName["f1.txt"]},
+		{Path: "src/f2.txt", Expected: byName["f2.txt"]},
+	})
+	if !errors.Is(errs[0], provider.ErrRemoteChanged) {
+		t.Fatalf("f0 err = %v, want ErrRemoteChanged", errs[0])
+	}
+	if errs[1] != nil || errs[2] != nil {
+		t.Fatalf("unexpected batch delete errors: %v", errs)
+	}
+	if got := mock.deleteCalls.Load(); got != 1 {
+		t.Fatalf("delete API calls = %d, want 1 for the whole batch", got)
+	}
+
+	survivors := []provider.RemoteEntry{byName["f0.txt"], byName["f3.txt"]}
+	moveReqs := make([]provider.BatchMoveRequest, 0, len(survivors))
+	for _, e := range survivors {
+		moveReqs = append(moveReqs, provider.BatchMoveRequest{
+			Src:      "src/" + e.Name,
+			Dst:      "dst/" + e.Name,
+			Expected: e,
+		})
+	}
+	results := client.BatchMoveIfUnchanged(ctx, moveReqs)
+	for i, res := range results {
+		if res.Err != nil {
+			t.Fatalf("move %d error: %v", i, res.Err)
+		}
+		if res.Entry.ParentID != dst {
+			t.Fatalf("move %d parent = %q, want %q", i, res.Entry.ParentID, dst)
+		}
+	}
+	if got := mock.moveCalls.Load(); got != 1 {
+		t.Fatalf("move API calls = %d, want 1 for the whole batch", got)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	for _, e := range survivors {
+		if node := mock.files[e.RemoteID]; node == nil || node.ParentFID != dst {
+			t.Fatalf("file %s not moved to dst", e.RemoteID)
+		}
 	}
 }

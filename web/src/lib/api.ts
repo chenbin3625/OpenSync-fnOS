@@ -145,6 +145,7 @@ export interface AppSettings {
   version_max_per_path: number;
   full_rescan_interval_days: number;
   sync_folders_per_remote: number;
+  remote_batch_size: number;
   audit_interval_days: number;
   strict_hash_verification: boolean;
   enable_beta_bidi_sync: boolean;

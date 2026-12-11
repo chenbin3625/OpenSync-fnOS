@@ -361,6 +361,7 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 		settings.VersionMaxPerPath = 100
 	}
 	settings.SyncFoldersPerRemote = min(max(1, settings.SyncFoldersPerRemote), config.MaxSyncFoldersPerRemote)
+	settings.RemoteBatchSize = settings.EffectiveRemoteBatchSize()
 	if settings.AuditIntervalDays < 0 {
 		settings.AuditIntervalDays = 0
 	} else if settings.AuditIntervalDays > 365 {

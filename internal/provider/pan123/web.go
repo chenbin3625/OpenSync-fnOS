@@ -535,13 +535,13 @@ func (b *webBackend) About(ctx context.Context) (Quota, AccountInfo, error) {
 		free = 0
 	}
 	return Quota{
-		Total: total,
-		Used:  data.SpaceUsed,
-		Free:  free,
-	}, AccountInfo{
-		UID:      data.UID,
-		Nickname: strings.TrimSpace(data.Nickname),
-	}, nil
+			Total: total,
+			Used:  data.SpaceUsed,
+			Free:  free,
+		}, AccountInfo{
+			UID:      data.UID,
+			Nickname: strings.TrimSpace(data.Nickname),
+		}, nil
 }
 
 // ListDir implements strict fail-closed pagination:
@@ -677,8 +677,20 @@ func (b *webBackend) Mkdir(ctx context.Context, parentID int64, name string) (in
 }
 
 func (b *webBackend) Move(ctx context.Context, entry Entry, dstParentID int64) error {
+	return b.MoveMany(ctx, []Entry{entry}, dstParentID)
+}
+
+// MoveMany moves several entries into dstParentID in one request.
+func (b *webBackend) MoveMany(ctx context.Context, entries []Entry, dstParentID int64) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	list := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		list = append(list, map[string]any{"FileId": e.FID})
+	}
 	return b.doJSON(ctx, http.MethodPost, webMovePath, nil, map[string]any{
-		"fileIdList":   []map[string]any{{"FileId": entry.FID}},
+		"fileIdList":   list,
 		"parentFileId": dstParentID,
 	}, nil, false, true)
 }
@@ -692,14 +704,21 @@ func (b *webBackend) Rename(ctx context.Context, entry Entry, newName string) er
 }
 
 func (b *webBackend) Delete(ctx context.Context, entry Entry) error {
-	itemType := entry.Type
-	if entry.IsDir {
-		itemType = 1
+	return b.DeleteMany(ctx, []Entry{entry})
+}
+
+// DeleteMany trashes several entries in one request.
+func (b *webBackend) DeleteMany(ctx context.Context, entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
 	}
-	return b.doJSON(ctx, http.MethodPost, webTrashPath, nil, map[string]any{
-		"driveId":   0,
-		"operation": true,
-		"fileTrashInfoList": []map[string]any{{
+	list := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		itemType := entry.Type
+		if entry.IsDir {
+			itemType = 1
+		}
+		list = append(list, map[string]any{
 			"FileId":       entry.FID,
 			"FileName":     entry.Name,
 			"Size":         entry.Size,
@@ -707,7 +726,12 @@ func (b *webBackend) Delete(ctx context.Context, entry Entry) error {
 			"Etag":         entry.MD5,
 			"S3KeyFlag":    entry.S3KeyFlag,
 			"ParentFileId": entry.ParentFID,
-		}},
+		})
+	}
+	return b.doJSON(ctx, http.MethodPost, webTrashPath, nil, map[string]any{
+		"driveId":           0,
+		"operation":         true,
+		"fileTrashInfoList": list,
 	}, nil, false, true)
 }
 

@@ -39,6 +39,13 @@ const (
 	MaxSyncFoldersPerRemote     = 3
 )
 
+// Remote batch submission bounds for deletions and moves on backends with a
+// server-side batch API. A size of 1 submits every action on its own.
+const (
+	DefaultRemoteBatchSize = 100
+	MaxRemoteBatchSize     = 1000
+)
+
 // AppSettings represents persisted global settings in SQLite app_settings.
 type AppSettings struct {
 	ProxyURL               string             `json:"proxy_url"`
@@ -57,6 +64,16 @@ type AppSettings struct {
 	StrictHashVerification bool               `json:"strict_hash_verification"`
 	EnableBetaBidiSync     bool               `json:"enable_beta_bidi_sync"`
 	AutoCheckUpdates       bool               `json:"auto_check_updates"`
+	RemoteBatchSize        int                `json:"remote_batch_size"`
+}
+
+// EffectiveRemoteBatchSize returns the configured remote delete/move batch
+// size, defaulting to DefaultRemoteBatchSize when unset.
+func (s AppSettings) EffectiveRemoteBatchSize() int {
+	if s.RemoteBatchSize < 1 {
+		return DefaultRemoteBatchSize
+	}
+	return min(s.RemoteBatchSize, MaxRemoteBatchSize)
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
@@ -131,5 +148,6 @@ func DefaultAppSettings() AppSettings {
 		StrictHashVerification: false,
 		EnableBetaBidiSync:     true,
 		AutoCheckUpdates:       true,
+		RemoteBatchSize:        DefaultRemoteBatchSize,
 	}
 }

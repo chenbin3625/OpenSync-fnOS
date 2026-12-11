@@ -40,7 +40,7 @@ type readSeekerOnly struct {
 	br *bytes.Reader
 }
 
-func (r *readSeekerOnly) Read(p []byte) (int, error)             { return r.br.Read(p) }
+func (r *readSeekerOnly) Read(p []byte) (int, error)                { return r.br.Read(p) }
 func (r *readSeekerOnly) Seek(off int64, whence int) (int64, error) { return r.br.Seek(off, whence) }
 
 // readerOnly wraps io.Reader while intentionally implementing neither io.ReaderAt nor io.Seeker.
@@ -1223,6 +1223,9 @@ type mockOpenAPIServer struct {
 	expireDownloadOnce   bool
 	failRenameTo         string
 	failRenameAfterWrite bool
+	trashCalls           int
+	moveCalls            int
+	listCalls            int
 	srv                  *httptest.Server
 }
 
@@ -1307,7 +1310,7 @@ func newMockOpenAPIServer() *mockOpenAPIServer {
 	return m
 }
 
-func (m *mockOpenAPIServer) close() { m.srv.Close() }
+func (m *mockOpenAPIServer) close()      { m.srv.Close() }
 func (m *mockOpenAPIServer) url() string { return m.srv.URL }
 
 func (m *mockOpenAPIServer) upsertFileLocked(parentID int64, name string, data []byte) *mockNode {
@@ -1381,6 +1384,7 @@ func (m *mockOpenAPIServer) handle(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "/api/v2/file/list":
+		m.listCalls++
 		pid, _ := strconv.ParseInt(r.URL.Query().Get("parentFileId"), 10, 64)
 		var list []map[string]any
 		for _, n := range m.nodes {
@@ -1423,6 +1427,7 @@ func (m *mockOpenAPIServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"dirID": n.FID}})
 
 	case "/api/v1/file/move":
+		m.moveCalls++
 		var req struct {
 			FileIDs        []int64 `json:"fileIDs"`
 			ToParentFileID int64   `json:"toParentFileID"`
@@ -1459,6 +1464,7 @@ func (m *mockOpenAPIServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 
 	case "/api/v1/file/trash":
+		m.trashCalls++
 		var req struct {
 			FileIDs []int64 `json:"fileIDs"`
 		}
@@ -1909,8 +1915,10 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 			})
 		case "/b/api/file/mod_pid":
 			var req struct {
-				FileIDList   []struct{ FileID int64 `json:"FileId"` } `json:"fileIdList"`
-				ParentFileID int64                                      `json:"parentFileId"`
+				FileIDList []struct {
+					FileID int64 `json:"FileId"`
+				} `json:"fileIdList"`
+				ParentFileID int64 `json:"parentFileId"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			for _, f := range req.FileIDList {
@@ -1931,7 +1939,9 @@ func TestBackendCompliance_WebZeroByteAndMutations(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 		case "/b/api/file/trash":
 			var req struct {
-				FileTrashInfoList []struct{ FileID int64 `json:"FileId"` } `json:"fileTrashInfoList"`
+				FileTrashInfoList []struct {
+					FileID int64 `json:"FileId"`
+				} `json:"fileTrashInfoList"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			for _, f := range req.FileTrashInfoList {
@@ -2305,5 +2315,100 @@ func TestPutWithUploadResumePathSkipsUploadedSlices(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected resume state removed after completion, stat err=%v", err)
+	}
+}
+
+func TestBatchDeleteAndMoveIfUnchanged(t *testing.T) {
+	ctx := provider.WithFreshMetadata(context.Background())
+	mock := newMockOpenAPIServer()
+	defer mock.close()
+	client, err := NewClient(Options{OpenAPIBaseURL: mock.url(), AccessToken: "fixture", TPSLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Mkdir(ctx, "src"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Mkdir(ctx, "dst"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := client.StatEntry(ctx, "src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := client.StatEntry(ctx, "dst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	for i := 0; i < 4; i++ {
+		mock.upsertFileLocked(src.FID, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("payload-%d", i)))
+	}
+	mock.mu.Unlock()
+	client.cache.invalidateSubtree(src.FID, "src")
+
+	entries, err := client.List(ctx, "src")
+	if err != nil || len(entries) != 4 {
+		t.Fatalf("List src: %v (len=%d)", err, len(entries))
+	}
+	byName := make(map[string]provider.RemoteEntry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+
+	stale := byName["f0.txt"]
+	stale.Size++
+	mock.mu.Lock()
+	mock.trashCalls = 0
+	mock.moveCalls = 0
+	mock.mu.Unlock()
+	errs := client.BatchDeleteIfUnchanged(ctx, []provider.BatchDeleteRequest{
+		{Path: "src/f0.txt", Expected: stale},
+		{Path: "src/f1.txt", Expected: byName["f1.txt"]},
+		{Path: "src/f2.txt", Expected: byName["f2.txt"]},
+	})
+	if !errors.Is(errs[0], provider.ErrRemoteChanged) {
+		t.Fatalf("f0 err = %v, want ErrRemoteChanged", errs[0])
+	}
+	if errs[1] != nil || errs[2] != nil {
+		t.Fatalf("unexpected delete errors: %v", errs)
+	}
+	mock.mu.Lock()
+	trashCalls := mock.trashCalls
+	mock.mu.Unlock()
+	if trashCalls != 1 {
+		t.Fatalf("trash calls = %d, want 1 batch call", trashCalls)
+	}
+
+	survivors := []provider.RemoteEntry{byName["f0.txt"], byName["f3.txt"]}
+	moveReqs := make([]provider.BatchMoveRequest, 0, len(survivors))
+	for _, e := range survivors {
+		moveReqs = append(moveReqs, provider.BatchMoveRequest{
+			Src:      "src/" + e.Name,
+			Dst:      "dst/" + e.Name,
+			Expected: e,
+		})
+	}
+	results := client.BatchMoveIfUnchanged(ctx, moveReqs)
+	for i, res := range results {
+		if res.Err != nil {
+			t.Fatalf("move %d error: %v", i, res.Err)
+		}
+		if res.Entry.ParentID != strconv.FormatInt(dst.FID, 10) {
+			t.Fatalf("move %d parent = %q, want %d", i, res.Entry.ParentID, dst.FID)
+		}
+	}
+	mock.mu.Lock()
+	moveCalls := mock.moveCalls
+	for _, e := range survivors {
+		fid, _ := strconv.ParseInt(e.RemoteID, 10, 64)
+		if node := mock.nodes[fid]; node == nil || node.ParentFID != dst.FID {
+			mock.mu.Unlock()
+			t.Fatalf("node %d not moved to dst", fid)
+		}
+	}
+	mock.mu.Unlock()
+	if moveCalls != 1 {
+		t.Fatalf("move calls = %d, want 1 batch call", moveCalls)
 	}
 }

@@ -26,8 +26,10 @@ type protocolBackend interface {
 	ListDir(ctx context.Context, parentID int64) ([]Entry, error)
 	Mkdir(ctx context.Context, parentID int64, name string) (int64, error)
 	Move(ctx context.Context, entry Entry, dstParentID int64) error
+	MoveMany(ctx context.Context, entries []Entry, dstParentID int64) error
 	Rename(ctx context.Context, entry Entry, newName string) error
 	Delete(ctx context.Context, entry Entry) error
+	DeleteMany(ctx context.Context, entries []Entry) error
 	DownloadURL(ctx context.Context, entry Entry) (string, http.Header, time.Duration, error)
 	UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions, existing *Entry) (*UploadResult, error)
 }

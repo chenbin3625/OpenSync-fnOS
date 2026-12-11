@@ -404,7 +404,8 @@ func (e *Executor) executeWithOutcome(
 		st.runAction(qa, nil)
 	}
 
-	// Phase 20: Move (sequential, preserving cycle-breaking / chain order).
+	// Phase 20: Move (preserving cycle-breaking / chain order; plain remote
+	// reparents may be batched, and any related action flushes the batch first).
 	localSnapCloned := false
 	remoteSnapCloned := false
 	if len(moves) != 0 {
@@ -431,13 +432,30 @@ func (e *Executor) executeWithOutcome(
 		}
 		return false
 	}
+	deleteBatchLimit, moveBatchLimit := e.remoteBatchLimits(execCtx, backend)
+	var moveQueue remoteBatchQueue
+	flushMoves := func() {
+		for _, qa := range st.runRemoteMoveBatch(moveQueue.take(), writtenRemoteTargets) {
+			failedMovePaths[qa.action.RelPath] = true
+			failedMovePaths[qa.action.TargetPath] = true
+		}
+	}
 	for _, qa := range moves {
+		if moveQueue.relatedTo(qa.action) {
+			flushMoves()
+		}
 		if st.aborted() {
 			break
 		}
 		a := qa.action
 		if blockedByMove(a.RelPath) || blockedByMove(a.TargetPath) {
 			st.setActionState(qa.id, "skipped", "a related move failed")
+		} else if moveBatchLimit > 0 && st.batchableRemoteMove(a) {
+			moveQueue.add(qa)
+			if len(moveQueue.items) >= moveBatchLimit {
+				flushMoves()
+			}
+			continue
 		} else {
 			writtenTargets := writtenLocalTargets
 			if a.Type == ActionMoveRemote {
@@ -449,6 +467,11 @@ func (e *Executor) executeWithOutcome(
 		}
 		failedMovePaths[a.RelPath] = true
 		failedMovePaths[a.TargetPath] = true
+	}
+	if st.aborted() {
+		st.deferPending(moveQueue.take())
+	} else {
+		flushMoves()
 	}
 
 	// Phase 30: Transfers & conflict_keep_both (bounded concurrency worker pool).
@@ -496,37 +519,47 @@ func (e *Executor) executeWithOutcome(
 		wg.Wait()
 	}
 
-	// Phase 40: File deletions (sequential).
+	// Phase 40: File deletions.
 	// Protect decomposed renames (download+delete_local, or upload+delete_remote in
 	// bidirectional mode) while allowing unrelated remote deletions in upload_only.
-	for _, qa := range delFiles {
-		if st.aborted() {
-			if st.isRateLimitTripped() {
-				st.setActionState(qa.id, "skipped", "remote rate limited; deferred to next sync")
+	// Backends implementing provider.BatchDeleter receive remote deletions in
+	// batches; an action related to a queued path flushes the queue first so
+	// failure guards (and Phase 50's deepest-first order) still apply.
+	runDeletePhase := func(actions []queuedAction) {
+		var queue remoteBatchQueue
+		flush := func() { st.runRemoteDeleteBatch(queue.take()) }
+		for i, qa := range actions {
+			if queue.relatedTo(qa.action) {
+				flush()
 			}
-			break
+			if st.aborted() {
+				st.deferPending(queue.take())
+				st.deferPending(actions[i : i+1])
+				break
+			}
+			if blockedByMove(qa.action.RelPath) || st.shouldSkipDeletion(qa.action) {
+				st.setActionState(qa.id, "skipped", "an earlier action failed")
+				continue
+			}
+			if deleteBatchLimit > 0 && st.batchableRemoteDelete(qa.action) {
+				queue.add(qa)
+				if len(queue.items) >= deleteBatchLimit {
+					flush()
+				}
+				continue
+			}
+			st.runAction(qa, nil)
 		}
-		if blockedByMove(qa.action.RelPath) || st.shouldSkipDeletion(qa.action) {
-			st.setActionState(qa.id, "skipped", "an earlier action failed")
-			continue
+		if st.aborted() {
+			st.deferPending(queue.take())
+		} else {
+			flush()
 		}
-		st.runAction(qa, nil)
 	}
+	runDeletePhase(delFiles)
 
-	// Phase 50: Rmdir (sequential, deepest-first).
-	for _, qa := range rmdirs {
-		if st.aborted() {
-			if st.isRateLimitTripped() {
-				st.setActionState(qa.id, "skipped", "remote rate limited; deferred to next sync")
-			}
-			break
-		}
-		if blockedByMove(qa.action.RelPath) || st.shouldSkipDeletion(qa.action) {
-			st.setActionState(qa.id, "skipped", "an earlier action failed")
-			continue
-		}
-		st.runAction(qa, nil)
-	}
+	// Phase 50: Rmdir (deepest-first; batches only group unrelated directories).
+	runDeletePhase(rmdirs)
 
 	st.localSnapMu.RLock()
 	locMutated := st.localMutated
@@ -1229,18 +1262,25 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 		return true
 	}
 
+	s.failAction(qa, started, err)
+	return false
+}
+
+// failAction records a terminal action failure (auth expiry, cancellation, or
+// a regular error) exactly like the tail of runAction.
+func (s *execState) failAction(qa queuedAction, started time.Time, err error) {
+	a := qa.action
 	if s.handleAuthError(err) {
 		s.setActionState(qa.id, "failed", err.Error())
-		return false
+		return
 	}
 	// Do not log spurious failure rows when cancelled externally (Pause/Stop).
 	if errors.Is(err, context.Canceled) && s.execCtx.Err() != nil {
-		return false
+		return
 	}
 	s.setActionState(qa.id, "failed", err.Error())
 	s.recordActionFailure(a.Type, a.RelPath, err)
 	s.logFailure(a, started, err)
-	return false
 }
 
 func (s *execState) verifyLocalDeletion(rel string) error {
@@ -1611,7 +1651,12 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		}
 		s.moveRemoteSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
 	}
+	return s.finishRemoteMove(a, started, writtenTargets, dstActual, performed, nil)
+}
 
+// finishRemoteMove commits an applied remote move. moved carries destination
+// metadata already observed by the caller (batch moves); nil means Stat it.
+func (s *execState) finishRemoteMove(a Action, started time.Time, writtenTargets map[string]bool, dstActual string, performed bool, moved *provider.RemoteEntry) error {
 	// Never commit temporary swap legs to tree_baseline.
 	if a.IsTempMove {
 		if entry, ok := s.lookupRemoteSnap(a.TargetPath); ok {
@@ -1654,7 +1699,13 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 
 	// Stat remote destination to capture updated ETag / ModTime / RemoteID.
 	var remEntry provider.RemoteEntry
-	remStat, statErr := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), dstActual)
+	var remStat provider.RemoteEntry
+	var statErr error
+	if moved != nil {
+		remStat = *moved
+	} else {
+		remStat, statErr = s.backend.Stat(provider.WithFreshMetadata(s.execCtx), dstActual)
+	}
 	if statErr != nil {
 		if s.handleAuthError(statErr) {
 			return statErr
@@ -2356,6 +2407,12 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	if deleteErr != nil && !errors.Is(deleteErr, provider.ErrNotFound) {
 		return fmt.Errorf("delete remote %q: %w", a.RelPath, deleteErr)
 	}
+	return s.commitRemoteDelete(a, started)
+}
+
+// commitRemoteDelete records a confirmed remote deletion in the snapshot,
+// baseline, transfer log and run counters.
+func (s *execState) commitRemoteDelete(a Action, started time.Time) error {
 	s.deleteRemoteSnapEntry(a.RelPath)
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{

@@ -89,6 +89,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   version_max_per_path: 15,
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
+  remote_batch_size: 100,
   audit_interval_days: 0,
   strict_hash_verification: false,
   enable_beta_bidi_sync: true,
@@ -134,6 +135,10 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
         ? raw.full_rescan_interval_days
         : 3,
     sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
+    remote_batch_size:
+      raw.remote_batch_size === undefined
+        ? 100
+        : Math.max(1, Math.min(1000, raw.remote_batch_size)),
     audit_interval_days:
       raw.audit_interval_days === undefined
         ? 0
@@ -806,6 +811,26 @@ export default function GlobalSettingsModal({
                       />
                       <Text size="small" type="tertiary">
                         每个存储连接单独计算，达到上限的任务会排队等待。
+                      </Text>
+                    </div>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <div className="cs-field">
+                      <label className="cs-field-label">云端批量操作数量</label>
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={1000}
+                        value={form.remote_batch_size}
+                        onChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            remote_batch_size: Math.max(1, Math.min(1000, Number(val) || 100)),
+                          }))
+                        }
+                      />
+                      <Text size="small" type="tertiary">
+                        支持批量接口的云盘（如 115、123、夸克、阿里云盘）会把删除和移动按该数量合并提交，减少请求数；1 表示逐个提交。
                       </Text>
                     </div>
                   </Col>

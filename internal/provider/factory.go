@@ -2064,6 +2064,8 @@ type rootScopedBackend struct {
 var (
 	_ Backend       = (*rootScopedBackend)(nil)
 	_ PacerProvider = (*rootScopedBackend)(nil)
+	_ BatchDeleter  = (*rootScopedBackend)(nil)
+	_ BatchMover    = (*rootScopedBackend)(nil)
 )
 
 func (b *rootScopedBackend) Pacer() *AdaptivePacer {
@@ -2150,6 +2152,48 @@ func (b *rootScopedBackend) DeleteIfUnchanged(ctx context.Context, remotePath st
 
 func (b *rootScopedBackend) Move(ctx context.Context, srcPath, dstPath string) error {
 	return b.inner.Move(ctx, b.prefix(srcPath), b.prefix(dstPath))
+}
+
+func (b *rootScopedBackend) BatchDeleteLimit() int { return BatchDeleteLimit(b.inner) }
+
+func (b *rootScopedBackend) BatchDeleteIfUnchanged(ctx context.Context, reqs []BatchDeleteRequest) []error {
+	inner, ok := b.inner.(BatchDeleter)
+	if !ok {
+		errs := make([]error, len(reqs))
+		for i := range errs {
+			errs[i] = ErrUnsupported
+		}
+		return errs
+	}
+	scoped := make([]BatchDeleteRequest, len(reqs))
+	for i, r := range reqs {
+		scoped[i] = BatchDeleteRequest{Path: b.prefix(r.Path), Expected: r.Expected}
+	}
+	return inner.BatchDeleteIfUnchanged(ctx, scoped)
+}
+
+func (b *rootScopedBackend) BatchMoveLimit() int { return BatchMoveLimit(b.inner) }
+
+func (b *rootScopedBackend) BatchMoveIfUnchanged(ctx context.Context, reqs []BatchMoveRequest) []BatchMoveResult {
+	inner, ok := b.inner.(BatchMover)
+	if !ok {
+		out := make([]BatchMoveResult, len(reqs))
+		for i := range out {
+			out[i].Err = ErrUnsupported
+		}
+		return out
+	}
+	scoped := make([]BatchMoveRequest, len(reqs))
+	for i, r := range reqs {
+		scoped[i] = BatchMoveRequest{Src: b.prefix(r.Src), Dst: b.prefix(r.Dst), Expected: r.Expected}
+	}
+	out := inner.BatchMoveIfUnchanged(ctx, scoped)
+	for i := range out {
+		if out[i].Err == nil {
+			out[i].Entry.RelPath = b.strip(out[i].Entry.RelPath)
+		}
+	}
+	return out
 }
 
 func (b *rootScopedBackend) Copy(ctx context.Context, srcPath, dstDir string) error {

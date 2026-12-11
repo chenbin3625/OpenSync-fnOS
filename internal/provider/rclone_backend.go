@@ -53,6 +53,8 @@ type RcloneBackend struct {
 var (
 	_ Backend       = (*RcloneBackend)(nil)
 	_ PacerProvider = (*RcloneBackend)(nil)
+	_ BatchDeleter  = (*RcloneBackend)(nil)
+	_ BatchMover    = (*RcloneBackend)(nil)
 )
 
 // NewRcloneBackend wraps an instantiated rclone fs.Fs into a provider.Backend.
@@ -186,6 +188,68 @@ func (b *RcloneBackend) FS() fs.Fs {
 // Capabilities returns the resolved capabilities for this backend.
 func (b *RcloneBackend) Capabilities() Capabilities {
 	return b.caps
+}
+
+// BatchDeleteLimit reports the underlying fs's native multi-item deletion
+// capability. rclone fs wrappers use a plain fs.Fs, so only the clean-room
+// quark/pan123 wrappers implement BatchDeleter; crypt/compress layers never do.
+func (b *RcloneBackend) BatchDeleteLimit() int {
+	if b.cryptEnabled || b.compressionEnabled {
+		return 0
+	}
+	if bd, ok := b.rfs.(BatchDeleter); ok {
+		return bd.BatchDeleteLimit()
+	}
+	return 0
+}
+
+// BatchDeleteIfUnchanged delegates to the underlying fs's batch capability.
+func (b *RcloneBackend) BatchDeleteIfUnchanged(ctx context.Context, reqs []BatchDeleteRequest) []error {
+	if b.cryptEnabled || b.compressionEnabled {
+		return unsupportedBatchDeleteErrors(len(reqs))
+	}
+	if bd, ok := b.rfs.(BatchDeleter); ok {
+		return bd.BatchDeleteIfUnchanged(ctx, reqs)
+	}
+	return unsupportedBatchDeleteErrors(len(reqs))
+}
+
+// BatchMoveLimit reports the underlying fs's native multi-item move capability.
+func (b *RcloneBackend) BatchMoveLimit() int {
+	if b.cryptEnabled || b.compressionEnabled {
+		return 0
+	}
+	if bm, ok := b.rfs.(BatchMover); ok {
+		return bm.BatchMoveLimit()
+	}
+	return 0
+}
+
+// BatchMoveIfUnchanged delegates to the underlying fs's batch capability.
+func (b *RcloneBackend) BatchMoveIfUnchanged(ctx context.Context, reqs []BatchMoveRequest) []BatchMoveResult {
+	if b.cryptEnabled || b.compressionEnabled {
+		return unsupportedBatchMoveResults(len(reqs))
+	}
+	if bm, ok := b.rfs.(BatchMover); ok {
+		return bm.BatchMoveIfUnchanged(ctx, reqs)
+	}
+	return unsupportedBatchMoveResults(len(reqs))
+}
+
+func unsupportedBatchDeleteErrors(n int) []error {
+	errs := make([]error, n)
+	for i := range errs {
+		errs[i] = ErrUnsupported
+	}
+	return errs
+}
+
+func unsupportedBatchMoveResults(n int) []BatchMoveResult {
+	out := make([]BatchMoveResult, n)
+	for i := range out {
+		out[i].Err = ErrUnsupported
+	}
+	return out
 }
 
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {

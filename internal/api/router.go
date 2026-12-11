@@ -354,6 +354,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_SYNC_FOLDERS_PER_REMOTE", "同一存储的并行同步文件夹数必须为 1 到 3")
 		return
 	}
+	if settings.RemoteBatchSize < 1 || settings.RemoteBatchSize > config.MaxRemoteBatchSize {
+		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_BATCH_SIZE",
+			fmt.Sprintf("云端批量操作数量必须为 1 到 %d（1 表示逐个提交）", config.MaxRemoteBatchSize))
+		return
+	}
 	if settings.AuditIntervalDays < 0 {
 		settings.AuditIntervalDays = 0
 	} else if settings.AuditIntervalDays > 365 {

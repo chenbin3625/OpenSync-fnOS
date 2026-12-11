@@ -688,6 +688,15 @@ func (a *StoreEngineAdapter) GlobalBandwidthLimits(ctx context.Context) (int, in
 	return settings.EffectiveBandwidthLimits(time.Now())
 }
 
+// RemoteBatchSize implements engine.RemoteBatchSizeProvider.
+func (a *StoreEngineAdapter) RemoteBatchSize(ctx context.Context) int {
+	settings, err := a.store.GetSettings(ctx)
+	if err != nil {
+		return config.DefaultRemoteBatchSize
+	}
+	return settings.EffectiveRemoteBatchSize()
+}
+
 func (a *StoreEngineAdapter) InsertSyncActions(ctx context.Context, runID, taskID string, actions []engine.ActionRecord) ([]int64, error) {
 	rows := make([]store.SyncActionRow, 0, len(actions))
 	for _, act := range actions {

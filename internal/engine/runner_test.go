@@ -60,21 +60,22 @@ func (m *mockEventSink) countType(eventType string) int {
 }
 
 type mockStateStore struct {
-	mu            sync.Mutex
-	tasks         map[string]TaskSpec
-	taskStatus    map[string]string
-	taskLastError map[string]string
-	taskLastSync  map[string]int64
-	taskNextSync  map[string]int64
-	remoteAuthErr map[string]string
-	baselines     map[string]map[string]BaselineEntry
-	localTrees    map[string]map[string]LocalEntry
-	remoteTrees   map[string]map[string]RemoteEntry
-	runs          []RunRecord
-	conflicts     []Conflict
-	logs          []TransferLogEntry
-	globalUpKBps  int
-	globalDnKBps  int
+	mu              sync.Mutex
+	tasks           map[string]TaskSpec
+	taskStatus      map[string]string
+	taskLastError   map[string]string
+	taskLastSync    map[string]int64
+	taskNextSync    map[string]int64
+	remoteAuthErr   map[string]string
+	baselines       map[string]map[string]BaselineEntry
+	localTrees      map[string]map[string]LocalEntry
+	remoteTrees     map[string]map[string]RemoteEntry
+	runs            []RunRecord
+	conflicts       []Conflict
+	logs            []TransferLogEntry
+	globalUpKBps    int
+	globalDnKBps    int
+	remoteBatchSize int
 }
 
 func newMockStateStore() *mockStateStore {
@@ -306,6 +307,17 @@ func (s *mockStateStore) GlobalBandwidthLimits(_ context.Context) (int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.globalUpKBps, s.globalDnKBps
+}
+
+// RemoteBatchSize implements RemoteBatchSizeProvider so tests can exercise
+// both the batched and per-item remote mutation paths.
+func (s *mockStateStore) RemoteBatchSize(_ context.Context) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.remoteBatchSize > 0 {
+		return s.remoteBatchSize
+	}
+	return 100
 }
 
 func (s *mockStateStore) getRuns() []RunRecord {
