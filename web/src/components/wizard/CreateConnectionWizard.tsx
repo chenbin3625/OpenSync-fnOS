@@ -96,6 +96,7 @@ import {
 import { notify } from '../../lib/notify';
 import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
+import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import FolderPickerModal from '../FolderPickerModal';
 import ProviderIcon from '../ProviderIcon';
 import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
@@ -5012,6 +5013,7 @@ export default function CreateConnectionWizard({
   const [advOpen, setAdvOpen] = useState(false);
   const [maxFileSizeMB, setMaxFileSizeMB] = useState(0);
   const [excludedTypes, setExcludedTypes] = useState<string[]>(['temp', 'code']);
+  const [excludedCategories, setExcludedCategories] = useState<string[]>([]);
   const [customExtensions, setCustomExtensions] = useState<string[]>([]);
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
@@ -5121,6 +5123,7 @@ export default function CreateConnectionWizard({
     setAdvOpen(false);
     setMaxFileSizeMB(0);
     setExcludedTypes(['temp', 'code']);
+    setExcludedCategories([]);
     setCustomExtensions([]);
     setRawIgnoreText('');
     setExcludePersonalVault(true);
@@ -5373,6 +5376,7 @@ export default function CreateConnectionWizard({
         conflict_policy: conflictPolicy,
         delete_policy: deletePolicy,
         ignore_rules: composedIgnoreRules,
+        excluded_categories: excludedCategories,
         watch_enabled: true,
         concurrency: 0,
         scan_interval_sec: 0,
@@ -5417,7 +5421,7 @@ export default function CreateConnectionWizard({
   const advancedCustomizedCount = useMemo(() => {
     let n = 0;
     if (maxFileSizeMB > 0) n += 1;
-    if (excludedTypes.length > 0) n += 1;
+    if (excludedTypes.length > 0 || excludedCategories.length > 0) n += 1;
     if (customExtensions.length > 0 || rawIgnoreText.trim()) n += 1;
     if (massDeleteThresholdPct !== 50) n += 1;
     if (pollingIntervalSec !== defaultPollingIntervalSec) n += 1;
@@ -5426,6 +5430,7 @@ export default function CreateConnectionWizard({
   }, [
     maxFileSizeMB,
     excludedTypes,
+    excludedCategories,
     customExtensions,
     rawIgnoreText,
     massDeleteThresholdPct,
@@ -6043,7 +6048,7 @@ export default function CreateConnectionWizard({
                     },
                     {
                       key: '文件过滤',
-                      value: `排除 ${excludedTypes.length} 类文件 · 共 ${composedIgnoreRules.length} 条忽略规则 · 最大文件 ${maxFileSizeMB > 0 ? `${maxFileSizeMB} MB` : '无限制'}`,
+                      value: `排除 ${excludedTypes.length + excludedCategories.length} 类文件 · 共 ${composedIgnoreRules.length} 条忽略规则 · 最大文件 ${maxFileSizeMB > 0 ? `${maxFileSizeMB} MB` : '无限制'}`,
                     },
                     {
                       key: '保护与限速',
@@ -6113,9 +6118,19 @@ export default function CreateConnectionWizard({
             </Text>
           </div>
 
+          {/* File Category Filters */}
+          <div style={FIELD_STYLE}>
+            <label style={LABEL_STYLE}>按文件类别排除</label>
+            <FileCategoryCheckboxes
+              value={excludedCategories}
+              onChange={setExcludedCategories}
+              enabled={visible}
+            />
+          </div>
+
           {/* File Type Filter Groups */}
           <div style={FIELD_STYLE}>
-            <label style={LABEL_STYLE}>按文件类型排除</label>
+            <label style={LABEL_STYLE}>排除系统与缓存文件</label>
             <CheckboxGroup
               value={excludedTypes}
               onChange={(vals) => setExcludedTypes(vals as string[])}

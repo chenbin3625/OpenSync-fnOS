@@ -19,6 +19,7 @@ import {
   Tabs,
   Table,
   Tag,
+  TagInput,
   Tooltip,
   Typography,
 } from '@douyinfe/semi-ui';
@@ -41,7 +42,8 @@ import {
   type CleanupResult,
   type ProxyTargetResult,
 } from '../../lib/api';
-import { formatSpeedLimitHint } from '../../lib/cloudsync';
+import { FILE_CATEGORY_IDS, formatSpeedLimitHint, normalizeCategoryExtension } from '../../lib/cloudsync';
+import { useFileCategories } from '../FileCategoryCheckboxes';
 import { DRIVER_META, formatBytes, formatDuration, type DriverKey } from '../../lib/format';
 import {
   hasPickSharedFileSupport,
@@ -100,7 +102,18 @@ const DEFAULT_SETTINGS: AppSettings = {
   watch_dirty_path_limit: 0,
   watch_dirty_dir_limit: 0,
   watch_quota_percent: 0,
+  category_extensions: {},
 };
+
+function normalizeCategoryExtensions(raw?: Record<string, string[]>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const id of FILE_CATEGORY_IDS) {
+    const exts = Array.from(new Set((raw?.[id] ?? []).map(normalizeCategoryExtension).filter(Boolean))).sort();
+    if (exts.length > 0) out[id] = exts;
+  }
+  return out;
+}
+
 
 /** 0 表示自动；其他值限制在 [lo, hi] 之间，与后端 ClampWatchThreshold 一致 */
 function clampWatchThreshold(val: unknown, lo: number, hi: number): number {
@@ -119,6 +132,7 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     return {
       ...DEFAULT_SETTINGS,
       bandwidth_schedule: { ...DEFAULT_SCHEDULE },
+      category_extensions: {},
     };
   }
   return {
@@ -172,6 +186,7 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     watch_dirty_path_limit: clampWatchThreshold(raw.watch_dirty_path_limit, 16, 100000),
     watch_dirty_dir_limit: clampWatchThreshold(raw.watch_dirty_dir_limit, 1, 10000),
     watch_quota_percent: clampWatchThreshold(raw.watch_quota_percent, 10, 100),
+    category_extensions: normalizeCategoryExtensions(raw.category_extensions),
   };
 }
 
@@ -238,6 +253,24 @@ export default function GlobalSettingsModal({
     : false;
 
   const schedule = form.bandwidth_schedule ?? DEFAULT_SCHEDULE;
+  const { categories: fileCategories } = useFileCategories(visible);
+
+  const updateCategoryExtensions = (id: string, values: string[]) => {
+    const defaults = fileCategories.find((c) => c.id === id)?.default_extensions ?? [];
+    const invalid = values.filter((v) => !normalizeCategoryExtension(v));
+    if (invalid.length > 0) {
+      notify.warning(`已忽略无效扩展名：${invalid.join('、')}（不能包含空格、/、*、? 等字符）`);
+    }
+    const exts = Array.from(new Set(values.map(normalizeCategoryExtension).filter(Boolean)))
+      .filter((e) => !defaults.includes(e))
+      .sort();
+    setForm((prev) => {
+      const next = { ...(prev.category_extensions ?? {}) };
+      if (exts.length > 0) next[id] = exts;
+      else delete next[id];
+      return { ...prev, category_extensions: next };
+    });
+  };
 
   const updateSchedule = (patch: Partial<BandwidthSchedule>) => {
     setForm((prev) => ({
@@ -255,6 +288,7 @@ export default function GlobalSettingsModal({
       const next = normalizeSettings(updated);
       setForm(next);
       queryClient.setQueryData(['settings'], updated);
+      queryClient.invalidateQueries({ queryKey: ['tasks'] });
       notify.success('全局设置已保存');
       onSaved();
     },
@@ -954,6 +988,42 @@ export default function GlobalSettingsModal({
                       保存后立即生效，无需重启服务。
                     </Text>
                   </Col>
+                </Row>
+              </Card>
+
+              <Card
+                title="文件类别扩展名"
+                headerStyle={cardHeaderStyle}
+                bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
+              >
+                <Text size="small" type="tertiary">
+                  任务按类别排除文件时使用的扩展名，不区分大小写。可为每个类别追加扩展名（如视频追加 ts），修改后排除了该类别的任务会在下次同步时重新扫描。
+                </Text>
+                <Row gutter={[16, 16]}>
+                  {FILE_CATEGORY_IDS.map((id) => {
+                    const cat = fileCategories.find((c) => c.id === id);
+                    const defaults = cat?.default_extensions ?? [];
+                    return (
+                      <Col xs={24} sm={12} key={id}>
+                        <div className="cs-field">
+                          <label className="cs-field-label">{cat?.label ?? id}</label>
+                          <TagInput
+                            aria-label={`${cat?.label ?? id}追加扩展名`}
+                            value={form.category_extensions?.[id] ?? []}
+                            onChange={(vals) => updateCategoryExtensions(id, vals)}
+                            placeholder="追加扩展名，回车添加，如 ts"
+                            addOnBlur
+                            showClear
+                          />
+                          <Tooltip content={defaults.map((e) => `.${e}`).join(', ')}>
+                            <Text size="small" type="tertiary" ellipsis style={{ maxWidth: '100%' }}>
+                              内置：{defaults.map((e) => `.${e}`).join(', ')}
+                            </Text>
+                          </Tooltip>
+                        </div>
+                      </Col>
+                    );
+                  })}
                 </Row>
               </Card>
 

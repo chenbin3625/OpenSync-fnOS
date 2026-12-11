@@ -615,10 +615,28 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 
 // UpdateSyncFolderLimit saves the setting and applies it to queued runs while holding s.mu.
 func (s *Scheduler) UpdateSyncFolderLimit(limit int, save func() error) error {
+	return s.UpdateGlobalSettings(limit, nil, save)
+}
+
+// UpdateGlobalSettings saves global settings while holding s.mu. When the save
+// also rewrites the scan state of taskIDs (their effective ignore rules
+// changed), it refuses while any of them is busy so a run cannot persist trees
+// built with the old rules after the reset.
+func (s *Scheduler) UpdateGlobalSettings(limit int, taskIDs []string, save func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, id := range taskIDs {
+		if tr := s.tasks[id]; tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning) {
+			return ErrTaskAlreadyRunning
+		}
+	}
 	if err := save(); err != nil {
 		return err
+	}
+	for _, id := range taskIDs {
+		if tr := s.tasks[id]; tr != nil {
+			tr.localWatchSynced = false
+		}
 	}
 	s.syncFoldersPerRemote = min(max(1, limit), config.MaxSyncFoldersPerRemote)
 	for _, queue := range s.remoteRuns {

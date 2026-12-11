@@ -11,6 +11,7 @@ import (
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/filecategory"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
@@ -246,8 +247,19 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 	supportsDelta := !t.CompressionEnabled && remoteDeltaCapability(rem)
 	scanInterval, deltaInterval := effectiveTaskIntervals(t.ScanIntervalSec, t.DeltaIntervalSec, rem.PollingIntervalSec)
 	strictHashVerification := false
-	if settings, serr := a.store.GetSettings(ctx); serr == nil {
+	ignoreRules := t.IgnoreRules
+	settings, serr := a.store.GetSettings(ctx)
+	if serr == nil {
 		strictHashVerification = settings.StrictHashVerification
+	}
+	if len(t.ExcludedCategories) > 0 {
+		// Compiling without the custom extensions would silently re-include files
+		// the cached trees never recorded, so fail the spec instead.
+		if serr != nil {
+			return engine.TaskSpec{}, fmt.Errorf("load settings for task %s categories: %w", taskID, serr)
+		}
+		ignoreRules = filecategory.MergeIgnoreRules(
+			filecategory.IgnoreRules(t.ExcludedCategories, settings.CategoryExtensions), t.IgnoreRules)
 	}
 	return engine.TaskSpec{
 		ID:                     t.ID,
@@ -262,7 +274,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		Priority:               t.Priority,
 		ConflictPolicy:         engine.ConflictPolicy(t.ConflictPolicy),
 		DeletePolicy:           engine.DeletePolicy(t.DeletePolicy),
-		IgnoreRules:            t.IgnoreRules,
+		IgnoreRules:            ignoreRules,
 		WatchEnabled:           t.WatchEnabled,
 		ScanIntervalSec:        scanInterval,
 		DeltaIntervalSec:       deltaInterval,

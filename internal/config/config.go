@@ -106,6 +106,9 @@ type AppSettings struct {
 	WatchDirtyDirLimit  int `json:"watch_dirty_dir_limit"`
 	WatchQuotaPercent   int `json:"watch_quota_percent"`
 	RemoteBatchSize     int `json:"remote_batch_size"`
+	// CategoryExtensions adds extensions to built-in file categories, keyed by
+	// category ID ("video" -> ["ts"]). Values are lowercase without the dot.
+	CategoryExtensions map[string][]string `json:"category_extensions"`
 }
 
 // EffectiveRemoteBatchSize returns the configured remote delete/move batch
@@ -216,5 +219,6 @@ func DefaultAppSettings() AppSettings {
 		EnableBetaBidiSync:         true,
 		AutoCheckUpdates:           true,
 		RemoteBatchSize:            DefaultRemoteBatchSize,
+		CategoryExtensions:         map[string][]string{},
 	}
 }

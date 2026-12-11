@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -115,20 +116,26 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if err != nil {
 		return fmt.Errorf("marshal ignore rules: %w", err)
 	}
+	categoriesJSON, err := encodeExcludedCategories(&t)
+	if err != nil {
+		return err
+	}
 
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules, oldCompressionMode string
+	var remoteID, oldLocalPath, oldRemotePath, oldIgnoreRules, oldCategories, oldCompressionMode string
 	var oldMinFileSizeBytes, oldMaxFileSizeBytes, lastSyncAt int64
 	var oldCompressionEnabled, oldCompressionLevel, oldNormalizeNFC int
 	err = tx.QueryRowContext(ctx, `
-		SELECT remote_id, local_path, remote_path, ignore_rules_json, min_file_size_bytes, max_file_size_bytes,
+		SELECT remote_id, local_path, remote_path, ignore_rules_json, excluded_categories_json,
+		       min_file_size_bytes, max_file_size_bytes,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc, last_sync_at
 		FROM sync_tasks WHERE id = ?`, t.ID).
-		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldMinFileSizeBytes, &oldMaxFileSizeBytes,
+		Scan(&remoteID, &oldLocalPath, &oldRemotePath, &oldIgnoreRules, &oldCategories,
+			&oldMinFileSizeBytes, &oldMaxFileSizeBytes,
 			&oldCompressionEnabled, &oldCompressionMode, &oldCompressionLevel, &oldNormalizeNFC, &lastSyncAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -166,6 +173,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    conflict_policy = ?,
 		    delete_policy = ?,
 		    ignore_rules_json = ?,
+		    excluded_categories_json = ?,
 		    watch_enabled = ?,
 		    scan_interval_sec = ?,
 		    delta_interval_sec = ?,
@@ -193,6 +201,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.ConflictPolicy,
 		t.DeletePolicy,
 		string(rulesJSON),
+		categoriesJSON,
 		boolToInt(t.WatchEnabled),
 		t.ScanIntervalSec,
 		t.DeltaIntervalSec,
@@ -222,7 +231,10 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 			return fmt.Errorf("clear local root binding for %s: %w", t.ID, err)
 		}
 	}
+	// Narrowing a filter must rediscover files the cached trees and cursor never
+	// recorded, otherwise a baseline entry with no remote/local copy reads as a deletion.
 	if rootChanged || layoutChanged || oldIgnoreRules != string(rulesJSON) ||
+		!slices.Equal(decodeExcludedCategories(oldCategories), t.ExcludedCategories) ||
 		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes ||
 		(oldNormalizeNFC == 1) != t.NormalizeNFC {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {

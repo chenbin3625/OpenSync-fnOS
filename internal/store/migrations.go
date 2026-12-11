@@ -442,6 +442,13 @@ ALTER TABLE sync_runs ADD COLUMN local_scan_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE sync_tasks ADD COLUMN full_scan_interval_sec INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 22,
+		name:    "task_excluded_categories",
+		sql: `
+ALTER TABLE sync_tasks ADD COLUMN excluded_categories_json TEXT NOT NULL DEFAULT '[]';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

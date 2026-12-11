@@ -12,6 +12,7 @@ import (
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/filecategory"
 )
 
 var (
@@ -216,6 +217,7 @@ type SyncTask struct {
 	ConflictPolicy      string   `json:"conflict_policy"`
 	DeletePolicy        string   `json:"delete_policy"`
 	IgnoreRules         []string `json:"ignore_rules"`
+	ExcludedCategories  []string `json:"excluded_categories"`
 	WatchEnabled        bool     `json:"watch_enabled"`
 	ScanIntervalSec     int      `json:"scan_interval_sec"`
 	DeltaIntervalSec    int      `json:"delta_interval_sec"`
@@ -411,11 +413,19 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 	}
 	settings.HashlessAuditSamplePercent = config.NormalizeHashlessAuditSamplePercent(settings.HashlessAuditSamplePercent)
 	settings.NormalizeWatchThresholds()
+	settings.CategoryExtensions = filecategory.SanitizeCustomExtensions(settings.CategoryExtensions)
 	return settings, nil
 }
 
 // SaveSettings persists global settings.
 func (s *Store) SaveSettings(ctx context.Context, settings config.AppSettings) error {
+	return s.SaveSettingsAndResetTasks(ctx, settings, nil)
+}
+
+// SaveSettingsAndResetTasks persists global settings and, in the same
+// transaction, clears the cached scan state of taskIDs whose effective ignore
+// rules changed with them, so the next run rediscovers files from scratch.
+func (s *Store) SaveSettingsAndResetTasks(ctx context.Context, settings config.AppSettings, taskIDs []string) error {
 	settings.AuditIntervalDays = max(0, min(365, settings.AuditIntervalDays))
 	settings.HashlessAuditIntervalDays = max(0, min(365, settings.HashlessAuditIntervalDays))
 	settings.HashlessAuditSamplePercent = config.NormalizeHashlessAuditSamplePercent(settings.HashlessAuditSamplePercent)
@@ -423,11 +433,23 @@ func (s *Store) SaveSettings(ctx context.Context, settings config.AppSettings) e
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
-	_, err = s.writeDB.ExecContext(ctx, `
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;
-	`, appSettingsKey, string(raw), time.Now().Unix())
-	return err
+	`, appSettingsKey, string(raw), time.Now().Unix()); err != nil {
+		return err
+	}
+	for _, id := range taskIDs {
+		if err := resetTaskScanStateTx(ctx, tx, id); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // CreateRemote encrypts sensitive config fields and stores a remote.
@@ -687,6 +709,10 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	if err != nil {
 		return err
 	}
+	categoriesJSON, err := encodeExcludedCategories(&t)
+	if err != nil {
+		return err
+	}
 	watchFlag, enabledFlag := 0, 0
 	if t.WatchEnabled {
 		watchFlag = 1
@@ -708,16 +734,16 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sync_tasks(
 			id, remote_id, local_path, remote_path, mode,
-			priority, conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
+			priority, conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 			mass_delete_min_count, dir_delete_min_count,
 			compression_enabled, compression_mode, compression_level, normalize_nfc,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
-		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
+		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), categoriesJSON, watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.FullScanIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
 		t.MassDeleteMinCount, t.DirDeleteMinCount,
@@ -734,7 +760,7 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 			SELECT id, remote_id, local_path, remote_path, priority, mode,
-		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
+		       conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       mass_delete_min_count, dir_delete_min_count,
@@ -750,11 +776,11 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	res := make([]SyncTask, 0)
 	for rows.Next() {
 		var t SyncTask
-		var rulesRaw string
+		var rulesRaw, categoriesRaw string
 		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag int
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.Mode,
-			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
+			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &categoriesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.FullScanIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
 			&t.MassDeleteMinCount, &t.DirDeleteMinCount,
@@ -773,6 +799,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		if t.IgnoreRules == nil {
 			t.IgnoreRules = []string{}
 		}
+		t.ExcludedCategories = decodeExcludedCategories(categoriesRaw)
 		res = append(res, t)
 	}
 	return res, rows.Err()
