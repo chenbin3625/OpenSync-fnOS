@@ -4,6 +4,27 @@
 
 ---
 
+## [v0.25.1] - 2026-12-11
+
+### 优化与修正
+
+- 修复共享扫描快照缓存替换竞态；权限/不支持路径超过持久化上限时不再复用跨重启快照。
+- 手动同步和恢复同步强制完整本地扫描，不再复用旧快照；完整与增量本地扫描补齐 `snapshot_id` 溯源。
+- 持久化快照加载前先检查 TTL 元数据，保存失败仍执行淘汰；SQLite 快照条目改为批量写入。
+- 本地/远端/baseline 快照在 diff 前统一过滤忽略规则，并复用预过滤 baseline，减少 10 万文件场景的整表复制。
+- 默认忽略规则纳入快照 key；删除计划摘要忽略 `snapshot_id`，避免溯源字段变化误判「删除计划已变化」。
+- 前端把 Provider Picker 拆为独立 chunk，WebP 不再内联主 JS；弹窗懒加载显示加载状态，恢复扫描/比对阶段的活动文案。
+- 云盘能力提示支持鼠标、点击和键盘聚焦；内嵌 WebUI 修正弱 ETag 与非 GET/HEAD 的静态资源语义。
+- Box/Azure 编辑支持清空可选字段；Box `impersonate` 纳入敏感字段掩码并支持显式清除；Azure 身份变更时清理旧 client secret，env 模式清理残留 Entra 凭据。
+- Azure Copy+Delete 在删除失败时返回 recovery required，并禁止移动到自身子目录；S3 `AccessDenied` 按错误码分类，补充 Azure 401/403/404/429/507 映射。
+- 敏感 Box/Azure/Seafile 验证与 Seafile 认证响应统一 `Cache-Control: no-store`。
+
+### 测试
+
+- `go test -race ./internal/...`、前端生产构建与 37 项前端单测通过。
+
+---
+
 ## [v0.25.0] - 2026-12-11
 
 ### 新增
