@@ -4,6 +4,19 @@
 
 ---
 
+## [v0.25.4] - 2026-12-11
+
+### 优化与修正
+
+- 夸克大文件下载改为每段 50 MiB 的有界 Range 顺序读取，规避 CDN 对大响应限速到约 100 KB/s 的问题；分段续传校验 `Content-Range` 起点，并按服务端返回的总大小收尾，连续空段时返回 `io.ErrUnexpectedEOF`。
+- `local_wins` 冲突在写入时直接标记为 `acknowledged` 并记录解决时间，冲突中心不再长期保留已由策略解决的记录；`skipped` 冲突仍保持 `open` 待处理。
+
+### 测试
+
+- `go test ./internal/api ./internal/provider/quark` 通过。
+
+---
+
 ## [v0.25.3] - 2026-12-11
 
 ### 优化与修正
