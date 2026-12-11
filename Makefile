@@ -36,7 +36,7 @@ BIN_DIR      := bin
 DIST_DIR     := dist
 STRESS_SEEDS ?= 10000
 
-.PHONY: help web-install web build dev test stress-10k bench-100k build-linux-amd64 build-linux-arm64 fpk-stage icons clean
+.PHONY: help web-install web build dev test stress-10k bench-100k bench-e2e bench-e2e-smoke bench-e2e-full build-linux-amd64 build-linux-arm64 fpk-stage icons clean
 
 help:
 	@echo "opensync build targets:"
@@ -47,6 +47,9 @@ help:
 	@echo "  make test               Run Go unit tests with race detector"
 	@echo "  make stress-10k         Run 10,000-seed randomized bidirectional sync model stress test"
 	@echo "  make bench-100k         Run 100K-file scale & memory benchmark (store + engine)"
+	@echo "  make bench-e2e          Run end-to-end benchmark at CI scale, 3 runs (stability check)"
+	@echo "  make bench-e2e-smoke    Run end-to-end benchmark at smoke scale (fast sanity run)"
+	@echo "  make bench-e2e-full     Run end-to-end benchmark at full scale (5 GiB / 100 MiB / 10K files)"
 	@echo "  make build-linux-amd64  Cross-compile static linux/amd64 binary"
 	@echo "  make build-linux-arm64  Cross-compile static linux/arm64 binary"
 	@echo "  make fpk-stage          Cross-compile both arches & stage dist/fpk-{x86,arm}"
@@ -74,6 +77,17 @@ stress-10k:
 
 bench-100k:
 	OPENSYNC_PERF_100K=1 $(GO) test -v -timeout=10m -run TestScale100K ./internal/store/... ./internal/engine/...
+
+# End-to-end benchmark: in-process WebDAV server, real SQLite store and sync
+# executor. Excluded from `go test ./...` by the e2e_bench build tag.
+bench-e2e:
+	$(GO) run -tags e2e_bench ./cmd/perfbench --scale=ci --runs=3 --label=$$(git describe --tags --always 2>/dev/null || echo dev) --out=perf-report.json
+
+bench-e2e-smoke:
+	$(GO) run -tags e2e_bench ./cmd/perfbench --scale=smoke --runs=1 --out=perf-report-smoke.json
+
+bench-e2e-full:
+	$(GO) run -tags e2e_bench ./cmd/perfbench --scale=full --runs=1 --label=$$(git describe --tags --always 2>/dev/null || echo dev) --out=perf-report-full.json
 
 build-linux-amd64:
 	@mkdir -p $(DIST_DIR)/bin/linux-amd64

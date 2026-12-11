@@ -10,6 +10,7 @@
 /build/
 *.fpk
 coverage.out
+perf-report*.json
 
 # Local dev runtime state
 /.dev-data/
