@@ -720,6 +720,16 @@ export default function ConnectionHistoryTab({
               副本：{record.conflict_copy_path}
             </Text>
           )}
+          {record.reason && (
+            <Text
+              size="small"
+              type="warning"
+              ellipsis={{ showTooltip: true }}
+              style={{ display: 'block', maxWidth: '100%' }}
+            >
+              {record.reason}
+            </Text>
+          )}
           <Text
             size="small"
             type="tertiary"
@@ -1293,6 +1303,12 @@ export default function ConnectionHistoryTab({
                             {record.conflict_copy_path && (
                               <Text size="small" type="secondary" className="cs-mono" style={{ wordBreak: 'break-all' }}>
                                 副本：{record.conflict_copy_path}
+                              </Text>
+                            )}
+
+                            {record.reason && (
+                              <Text size="small" type="warning" style={{ wordBreak: 'break-all' }}>
+                                {record.reason}
                               </Text>
                             )}
 

@@ -648,6 +648,8 @@ func (a *StoreEngineAdapter) RecordConflict(ctx context.Context, taskID, runID s
 		RemoteMetaJSON:    string(remoteJSON),
 		Status:            "open",
 		CreatedAt:         time.Now().Unix(),
+		Reason:            c.Reason,
+		Suggestion:        c.Suggestion,
 	})
 	return err
 }
@@ -673,6 +675,8 @@ func (a *StoreEngineAdapter) RecordConflicts(ctx context.Context, taskID, runID 
 			RemoteMetaJSON:    string(remoteJSON),
 			Status:            "open",
 			CreatedAt:         now,
+			Reason:            c.Reason,
+			Suggestion:        c.Suggestion,
 		}
 	}
 	return a.store.RecordConflicts(ctx, records)

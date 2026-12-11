@@ -286,6 +286,8 @@ type ConflictRecord struct {
 	Status            string `json:"status"`
 	CreatedAt         int64  `json:"created_at"`
 	ResolvedAt        int64  `json:"resolved_at"`
+	Reason            string `json:"reason,omitempty"`
+	Suggestion        string `json:"suggestion,omitempty"`
 }
 
 // TransferLog records individual file sync actions.
@@ -799,7 +801,8 @@ func (s *Store) SearchConflicts(ctx context.Context, f ConflictFilter) (Conflict
 	}
 	query := `
 		SELECT id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
+		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at,
+		       reason, suggestion
 		FROM conflicts WHERE 1=1
 	`
 	args := make([]any, 0, 8)
@@ -839,6 +842,7 @@ func (s *Store) SearchConflicts(ctx context.Context, f ConflictFilter) (Conflict
 		if err := rows.Scan(
 			&c.ID, &c.TaskID, &c.RunID, &c.RelPath, &c.ConflictType, &c.ResolutionApplied,
 			&c.ConflictCopyPath, &c.LocalMetaJSON, &c.RemoteMetaJSON, &c.Status, &c.CreatedAt, &c.ResolvedAt,
+			&c.Reason, &c.Suggestion,
 		); err != nil {
 			return ConflictPage{}, err
 		}

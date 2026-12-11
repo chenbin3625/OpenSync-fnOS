@@ -411,6 +411,14 @@ ALTER TABLE audit_runs ADD COLUMN candidate_files INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE audit_runs ADD COLUMN conflict_files INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 18,
+		name:    "conflict_path_quarantine_details",
+		sql: `
+ALTER TABLE conflicts ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE conflicts ADD COLUMN suggestion TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

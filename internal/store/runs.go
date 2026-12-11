@@ -543,11 +543,13 @@ func (s *Store) InsertConflict(ctx context.Context, c ConflictRecord) error {
 	_, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO conflicts(
 			id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at,
+			reason, suggestion
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		c.ID, c.TaskID, c.RunID, c.RelPath, c.ConflictType, c.ResolutionApplied,
 		c.ConflictCopyPath, c.LocalMetaJSON, c.RemoteMetaJSON, c.Status, c.CreatedAt, c.ResolvedAt,
+		c.Reason, c.Suggestion,
 	)
 	if err != nil {
 		return fmt.Errorf("insert conflict %s: %w", c.ID, err)
@@ -604,9 +606,10 @@ func recordConflictTx(ctx context.Context, tx *sql.Tx, c ConflictRecord) (insert
 		if len(existingIDs) > 0 {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE conflicts
-				SET run_id = ?, local_meta_json = ?, remote_meta_json = ?, created_at = ?
+				SET run_id = ?, local_meta_json = ?, remote_meta_json = ?, created_at = ?,
+				    reason = ?, suggestion = ?
 				WHERE id = ?;
-			`, c.RunID, c.LocalMetaJSON, c.RemoteMetaJSON, c.CreatedAt, existingIDs[0]); err != nil {
+			`, c.RunID, c.LocalMetaJSON, c.RemoteMetaJSON, c.CreatedAt, c.Reason, c.Suggestion, existingIDs[0]); err != nil {
 				return false, fmt.Errorf("update existing skipped conflict %s: %w", existingIDs[0], err)
 			}
 			for _, dupID := range existingIDs[1:] {
@@ -621,11 +624,13 @@ func recordConflictTx(ctx context.Context, tx *sql.Tx, c ConflictRecord) (insert
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO conflicts(
 			id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at,
+			reason, suggestion
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		c.ID, c.TaskID, c.RunID, c.RelPath, c.ConflictType, c.ResolutionApplied,
 		c.ConflictCopyPath, c.LocalMetaJSON, c.RemoteMetaJSON, c.Status, c.CreatedAt, c.ResolvedAt,
+		c.Reason, c.Suggestion,
 	); err != nil {
 		return false, fmt.Errorf("insert conflict %s: %w", c.ID, err)
 	}
@@ -723,8 +728,9 @@ func (s *Store) RecordConflicts(ctx context.Context, records []ConflictRecord) (
 	insertStmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO conflicts(
 			id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at,
+			reason, suggestion
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`)
 	if err != nil {
 		return 0, -1, fmt.Errorf("prepare conflict insert: %w", err)
@@ -733,7 +739,8 @@ func (s *Store) RecordConflicts(ctx context.Context, records []ConflictRecord) (
 
 	updateStmt, err := tx.PrepareContext(ctx, `
 		UPDATE conflicts
-		SET run_id = ?, local_meta_json = ?, remote_meta_json = ?, created_at = ?
+		SET run_id = ?, local_meta_json = ?, remote_meta_json = ?, created_at = ?,
+		    reason = ?, suggestion = ?
 		WHERE id = ?;
 	`)
 	if err != nil {
@@ -752,7 +759,7 @@ func (s *Store) RecordConflicts(ctx context.Context, records []ConflictRecord) (
 		if c.Status == "open" && c.ResolutionApplied == "skipped" && c.ConflictCopyPath == "" {
 			k := conflictDedupKey{taskID: c.TaskID, relPath: c.RelPath, conflictType: c.ConflictType}
 			if existingIDs := existingByKey[k]; len(existingIDs) > 0 {
-				if _, err := updateStmt.ExecContext(ctx, c.RunID, c.LocalMetaJSON, c.RemoteMetaJSON, c.CreatedAt, existingIDs[0]); err != nil {
+				if _, err := updateStmt.ExecContext(ctx, c.RunID, c.LocalMetaJSON, c.RemoteMetaJSON, c.CreatedAt, c.Reason, c.Suggestion, existingIDs[0]); err != nil {
 					return 0, -1, fmt.Errorf("update existing skipped conflict %s: %w", existingIDs[0], err)
 				}
 				for _, dupID := range existingIDs[1:] {
@@ -766,6 +773,7 @@ func (s *Store) RecordConflicts(ctx context.Context, records []ConflictRecord) (
 			if _, err := insertStmt.ExecContext(ctx,
 				c.ID, c.TaskID, c.RunID, c.RelPath, c.ConflictType, c.ResolutionApplied,
 				c.ConflictCopyPath, c.LocalMetaJSON, c.RemoteMetaJSON, c.Status, c.CreatedAt, c.ResolvedAt,
+				c.Reason, c.Suggestion,
 			); err != nil {
 				return 0, -1, fmt.Errorf("insert conflict %s: %w", c.ID, err)
 			}
@@ -780,6 +788,7 @@ func (s *Store) RecordConflicts(ctx context.Context, records []ConflictRecord) (
 		if _, err := insertStmt.ExecContext(ctx,
 			c.ID, c.TaskID, c.RunID, c.RelPath, c.ConflictType, c.ResolutionApplied,
 			c.ConflictCopyPath, c.LocalMetaJSON, c.RemoteMetaJSON, c.Status, c.CreatedAt, c.ResolvedAt,
+			c.Reason, c.Suggestion,
 		); err != nil {
 			return 0, -1, fmt.Errorf("insert conflict %s: %w", c.ID, err)
 		}
@@ -910,11 +919,13 @@ func (s *Store) GetConflict(ctx context.Context, id string) (ConflictRecord, err
 	var c ConflictRecord
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at, file_versions_json
+		       conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at, file_versions_json,
+		       reason, suggestion
 		FROM conflicts WHERE id = ?;
 	`, id).Scan(
 		&c.ID, &c.TaskID, &c.RunID, &c.RelPath, &c.ConflictType, &c.ResolutionApplied,
 		&c.ConflictCopyPath, &c.LocalMetaJSON, &c.RemoteMetaJSON, &c.Status, &c.CreatedAt, &c.ResolvedAt, &c.FileVersionsJSON,
+		&c.Reason, &c.Suggestion,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ConflictRecord{}, ErrNotFound

@@ -457,6 +457,7 @@ export default function ConflictDiffModal({
 
   const busy = pendingAction !== null;
   const isOpenConflict = conflict?.status === 'open';
+  const isPathQuarantine = conflict?.conflict_type === 'path_quarantine';
   const hasCopy = Boolean(conflict?.conflict_copy_path);
   const statusMeta = conflict ? getStatusTagMeta(conflict.status) : null;
   const recommendedSide = freshness?.side ?? null;
@@ -523,7 +524,7 @@ export default function ConflictDiffModal({
                 </Text>
               ) : (
                 <Text type="tertiary" size="small">
-                  选择处理方式后将更新同步基准树
+                  {isPathQuarantine ? '该路径已隔离本轮同步，请按处理建议操作' : '选择处理方式后将更新同步基准树'}
                 </Text>
               )}
             </div>
@@ -534,9 +535,9 @@ export default function ConflictDiffModal({
               </Button>
               {isOpenConflict && (
                 <>
-                  {orderedKeepSides.map((side) => renderKeepVersionButton(side))}
+                  {!isPathQuarantine && orderedKeepSides.map((side) => renderKeepVersionButton(side))}
 
-                  {hasCopy && (
+                  {!isPathQuarantine && hasCopy && (
                     <Popconfirm
                       position="top"
                       title="确认删除冲突副本？"
@@ -635,6 +636,22 @@ export default function ConflictDiffModal({
                     </Text>
                   ),
                 },
+                ...(conflict.reason
+                  ? [
+                      {
+                        key: '隔离原因',
+                        value: <Text size="small">{conflict.reason}</Text>,
+                      },
+                    ]
+                  : []),
+                ...(conflict.suggestion
+                  ? [
+                      {
+                        key: '处理建议',
+                        value: <Text size="small">{conflict.suggestion}</Text>,
+                      },
+                    ]
+                  : []),
                 ...(conflict.conflict_copy_path
                   ? [
                       {
@@ -664,7 +681,7 @@ export default function ConflictDiffModal({
             />
           </Card>
 
-          {isOpenConflict && recommendedSide && freshness && (
+          {isOpenConflict && !isPathQuarantine && recommendedSide && freshness && (
             <Banner
               fullMode={false}
               type="warning"
