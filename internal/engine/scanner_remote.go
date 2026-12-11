@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
@@ -124,7 +125,7 @@ func scanRemote(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
-	return scanRemoteWithNFC(ctx, backend, ignore, existing, cursor, allowMissingRoot, baseline, sizeFilter, false)
+	return scanRemoteWithNFC(ctx, backend, ignore, existing, cursor, allowMissingRoot, baseline, sizeFilter, false, true)
 }
 
 func scanRemoteWithNFC(
@@ -137,6 +138,7 @@ func scanRemoteWithNFC(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
+	reuseDirCache bool,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", false, err
@@ -194,7 +196,7 @@ func scanRemoteWithNFC(
 		}
 	}
 
-	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC)
+	entries, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC, existing, reuseDirCache)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -695,6 +697,34 @@ type bfsRemoteDir struct {
 	logicalDir string
 }
 
+const (
+	defaultRemoteListConcurrency = 4
+	maxRemoteListConcurrency     = 8
+)
+
+// remoteListConcurrency bounds concurrent List calls during a full BFS. The
+// shared account-level AdaptivePacer still enforces the remote's QPS because
+// every provider List path waits on it; a depleted pacer (429 backoff) shrinks
+// the worker count to one.
+func remoteListConcurrency(backend provider.Backend, caps provider.Capabilities) int {
+	limit := defaultRemoteListConcurrency
+	if caps.DefaultConcurrency > 0 && caps.DefaultConcurrency < limit {
+		limit = caps.DefaultConcurrency
+	}
+	if pp, ok := backend.(provider.PacerProvider); ok {
+		if pacer := pp.Pacer(); pacer != nil {
+			limit = pacer.EffectiveConcurrency(limit)
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > maxRemoteListConcurrency {
+		limit = maxRemoteListConcurrency
+	}
+	return limit
+}
+
 func scanRemoteFullBFS(
 	ctx context.Context,
 	backend provider.Backend,
@@ -704,71 +734,227 @@ func scanRemoteFullBFS(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
+	existing map[string]RemoteEntry,
+	reuseDirCache bool,
 ) (map[string]RemoteEntry, error) {
 	out := make(map[string]RemoteEntry)
-	queue := []bfsRemoteDir{{rawDir: "", logicalDir: ""}}
+	frontier := []bfsRemoteDir{{rawDir: "", logicalDir: ""}}
 	visited := map[string]bool{"": true}
+	workers := remoteListConcurrency(backend, caps)
 
-	for len(queue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		cur := queue[0]
-		queue = queue[1:]
-
-		var rawItems []provider.RemoteEntry
-		err := scanRemoteRetry(ctx, backend, func() error {
-			var lerr error
-			rawItems, lerr = backend.List(ctx, cur.rawDir)
-			return lerr
-		})
-		if err != nil {
-			if cur.rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
-				return out, nil
-			}
-			return nil, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
-		}
-
-		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps)
-		if err != nil {
-			return nil, err
-		}
-		resolved, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
-		if err != nil {
-			return nil, err
-		}
-
-		for _, it := range filtered {
-			rawRel := it.RelPath
-			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
-			if prev, exists := out[rel]; exists {
-				if prev.ActualPath() != rawRel {
-					return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
-				}
-				return nil, fmt.Errorf("duplicate remote path %q", rel)
-			}
-			if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
-				if _, ok := resolved[rawRel]; ok {
-					continue
-				}
-				return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
-			}
-			if isReservedRemotePath(rel) {
-				continue
-			}
-			if ignore != nil && ignore.Match(rel, it.IsDir) {
-				continue
-			}
-			out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
-
-			if it.IsDir && !visited[rel] {
-				visited[rel] = true
-				queue = append(queue, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
-			}
+	// Index the cached tree by parent so an unchanged directory's whole subtree
+	// can be restored in O(size) instead of re-listing it.
+	var cachedChildren map[string][]string
+	if reuseDirCache && caps.DirChangeToken != provider.DirChangeTokenNone && len(existing) > 0 {
+		cachedChildren = make(map[string][]string, len(existing))
+		for p := range existing {
+			parent := ParentPath(p)
+			cachedChildren[parent] = append(cachedChildren[parent], p)
 		}
 	}
 
+	for len(frontier) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		listed, err := listRemoteDirBatch(ctx, backend, frontier, workers)
+		if err != nil {
+			if len(frontier) == 1 && frontier[0].rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
+				return out, nil
+			}
+			return nil, err
+		}
+
+		next := make([]bfsRemoteDir, 0)
+		for i, cur := range frontier {
+			filtered, err := normalizeListedItems(cur.rawDir, listed[i], caps)
+			if err != nil {
+				return nil, err
+			}
+			resolved, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
+			if err != nil {
+				return nil, err
+			}
+
+			for _, it := range filtered {
+				rawRel := it.RelPath
+				rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
+				if prev, exists := out[rel]; exists {
+					if prev.ActualPath() != rawRel {
+						return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
+					}
+					return nil, fmt.Errorf("duplicate remote path %q", rel)
+				}
+				if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
+					if _, ok := resolved[rawRel]; ok {
+						continue
+					}
+					return nil, fmt.Errorf("unresolved remote swap at %q; recover it before syncing", rel)
+				}
+				if isReservedRemotePath(rel) {
+					continue
+				}
+				if ignore != nil && ignore.Match(rel, it.IsDir) {
+					continue
+				}
+				out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
+
+				if !it.IsDir || visited[rel] {
+					continue
+				}
+				// A directory whose cached change token still matches did not
+				// change in any descendant; restore the cached subtree instead of
+				// spending one List per directory below it.
+				if cachedChildren != nil {
+					if prev, ok := existing[rel]; ok && sameDirChangeToken(caps, prev, it) {
+						if err := restoreCachedSubtree(rel, out, existing, cachedChildren, sizeFilter); err != nil {
+							return nil, err
+						}
+						continue
+					}
+				}
+				visited[rel] = true
+				next = append(next, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
+			}
+		}
+		frontier = next
+	}
+
 	return out, nil
+}
+
+// sameDirChangeToken reports whether a listed directory's change token is
+// non-empty and matches the cached entry, so the cached subtree can be reused.
+func sameDirChangeToken(caps provider.Capabilities, prev RemoteEntry, listed provider.RemoteEntry) bool {
+	if prev.EntryType != EntryDir {
+		return false
+	}
+	if prev.RemoteID != "" && listed.RemoteID != "" && prev.RemoteID != listed.RemoteID {
+		return false
+	}
+	switch caps.DirChangeToken {
+	case provider.DirChangeTokenModTime:
+		listedNs := timeToUnixNano(listed.ModTime)
+		return listedNs > 0 && prev.ModTimeNs == listedNs
+	case provider.DirChangeTokenETag:
+		return listed.ETag != "" && prev.ETag == listed.ETag
+	default:
+		return false
+	}
+}
+
+// restoreCachedSubtree copies the cached descendants of root into out. Every
+// descendant was observed under the same unchanged directory token, so its
+// cached metadata is still current until the next full verification scan.
+func restoreCachedSubtree(root string, out map[string]RemoteEntry, existing map[string]RemoteEntry, children map[string][]string, sizeFilter FileSizeFilter) error {
+	stack := []string{root}
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, p := range children[dir] {
+			e, ok := existing[p]
+			if !ok {
+				continue
+			}
+			if _, exists := out[p]; exists {
+				return fmt.Errorf("duplicate remote path %q", p)
+			}
+			if e.EntryType != EntryDir {
+				e.Skipped = sizeFilter.Excludes(e.Size)
+			}
+			out[p] = e
+			if e.EntryType == EntryDir {
+				stack = append(stack, p)
+			}
+		}
+	}
+	return nil
+}
+
+// listRemoteDirBatch lists all directories in dirs with at most workers
+// in-flight List calls. Results are indexed like dirs; the first error cancels
+// the remaining listings.
+func listRemoteDirBatch(ctx context.Context, backend provider.Backend, dirs []bfsRemoteDir, workers int) ([][]provider.RemoteEntry, error) {
+	results := make([][]provider.RemoteEntry, len(dirs))
+	if len(dirs) == 0 {
+		return results, nil
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(dirs) {
+		workers = len(dirs)
+	}
+	if workers == 1 {
+		for i, dir := range dirs {
+			var rawItems []provider.RemoteEntry
+			err := scanRemoteRetry(ctx, backend, func() error {
+				var lerr error
+				rawItems, lerr = backend.List(ctx, dir.rawDir)
+				return lerr
+			})
+			if err != nil {
+				return nil, fmt.Errorf("list remote %q: %w", dir.rawDir, err)
+			}
+			results[i] = rawItems
+		}
+		return results, nil
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	fail := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				dir := dirs[i]
+				var rawItems []provider.RemoteEntry
+				err := scanRemoteRetry(workerCtx, backend, func() error {
+					var lerr error
+					rawItems, lerr = backend.List(workerCtx, dir.rawDir)
+					return lerr
+				})
+				if err != nil {
+					fail(fmt.Errorf("list remote %q: %w", dir.rawDir, err))
+					return
+				}
+				results[i] = rawItems
+			}
+		}()
+	}
+	for i := range dirs {
+		select {
+		case jobs <- i:
+		case <-workerCtx.Done():
+		}
+		if workerCtx.Err() != nil {
+			break
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 // recoverRemoteSwaps resolves leftover overwrite staging files found while listing

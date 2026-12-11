@@ -133,20 +133,21 @@ func TestPhase3UpdateTask(t *testing.T) {
 
 	// 1. Valid full update
 	payload, _ := json.Marshal(map[string]any{
-		"local_path":            subB,
-		"remote_path":           "/updated",
-		"mode":                  "bidirectional",
-		"conflict_policy":       "remote_wins",
-		"delete_policy":         "trash_local",
-		"ignore_rules":          []string{"*.tmp", "node_modules/"},
-		"watch_enabled":         true,
-		"scan_interval_sec":     900,
-		"delta_interval_sec":    60,
-		"concurrency":           5,
-		"bandwidth_up_kbps":     2048,
-		"bandwidth_down_kbps":   4096,
-		"mass_delete_threshold": 0.35,
-		"enabled":               false,
+		"local_path":             subB,
+		"remote_path":            "/updated",
+		"mode":                   "bidirectional",
+		"conflict_policy":        "remote_wins",
+		"delete_policy":          "trash_local",
+		"ignore_rules":           []string{"*.tmp", "node_modules/"},
+		"watch_enabled":          true,
+		"scan_interval_sec":      900,
+		"delta_interval_sec":     60,
+		"full_scan_interval_sec": 7200,
+		"concurrency":            5,
+		"bandwidth_up_kbps":      2048,
+		"bandwidth_down_kbps":    4096,
+		"mass_delete_threshold":  0.35,
+		"enabled":                false,
 	})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/tasks/task-upd", bytes.NewReader(payload)))
@@ -169,6 +170,7 @@ func TestPhase3UpdateTask(t *testing.T) {
 		!resp.Data.WatchEnabled ||
 		resp.Data.ScanIntervalSec != 900 ||
 		resp.Data.DeltaIntervalSec != 60 ||
+		resp.Data.FullScanIntervalSec != 7200 ||
 		resp.Data.Concurrency != 5 ||
 		resp.Data.BandwidthUpKBps != 2048 ||
 		resp.Data.BandwidthDownKBps != 4096 ||

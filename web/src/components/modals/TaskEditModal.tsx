@@ -280,6 +280,7 @@ export default function TaskEditModal({
   const [watchEnabled, setWatchEnabled] = useState<boolean>(true);
   const [scanIntervalSec, setScanIntervalSec] = useState<number>(0);
   const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(0);
+  const [fullScanIntervalSec, setFullScanIntervalSec] = useState<number>(0);
   const [concurrency, setConcurrency] = useState<number>(3);
   const [compressionEnabled, setCompressionEnabled] = useState<boolean>(false);
   const [compressionMode, setCompressionMode] = useState<'gzip' | 'zstd'>('gzip');
@@ -325,6 +326,7 @@ export default function TaskEditModal({
       setWatchEnabled(Boolean(task.watch_enabled));
       setScanIntervalSec(Math.max(0, task.scan_interval_sec ?? 0));
       setDeltaIntervalSec(Math.max(0, task.delta_interval_sec ?? 0));
+      setFullScanIntervalSec(Math.max(0, task.full_scan_interval_sec ?? 0));
       setConcurrency(task.concurrency > 0 ? task.concurrency : 3);
       setCompressionEnabled(Boolean(task.compression_enabled));
       setCompressionMode(task.compression_mode === 'zstd' ? 'zstd' : 'gzip');
@@ -355,6 +357,7 @@ export default function TaskEditModal({
       setWatchEnabled(true);
       setScanIntervalSec(0);
       setDeltaIntervalSec(0);
+      setFullScanIntervalSec(0);
       setConcurrency(3);
       setCompressionEnabled(false);
       setCompressionMode('gzip');
@@ -617,6 +620,7 @@ export default function TaskEditModal({
       watch_enabled: watchEnabled,
       scan_interval_sec: Math.max(0, Math.round(scanIntervalSec)),
       delta_interval_sec: Math.max(0, Math.round(deltaIntervalSec)),
+      full_scan_interval_sec: Math.max(0, Math.round(fullScanIntervalSec)),
       concurrency: Math.max(1, Math.min(16, Math.round(concurrency))),
       compression_enabled: compressionEnabled,
       compression_mode: compressionEnabled ? compressionMode : '',
@@ -1129,7 +1133,7 @@ export default function TaskEditModal({
                   style={{ width: '100%' }}
                 />
                 <Text size="small" type="tertiary">
-                  无增量接口的双向/下载同步或未开启实时监听时生效；全量目录树重扫周期请在「全局设置」中调整。
+                  无增量接口的双向/下载同步或未开启实时监听时生效。
                 </Text>
               </div>
             </Col>
@@ -1149,6 +1153,28 @@ export default function TaskEditModal({
                   }}
                   style={{ width: '100%' }}
                 />
+              </div>
+            </Col>
+
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">全量校验间隔（秒）</label>
+                <InputNumber
+                  min={0}
+                  max={2592000}
+                  step={3600}
+                  value={fullScanIntervalSec}
+                  placeholder="0 = 跟随全局设置"
+                  onChange={(v) => {
+                    const next = Math.max(0, Number(v) || 0);
+                    setFullScanIntervalSec(next > 0 && next < 10 ? 10 : next);
+                  }}
+                  style={{ width: '100%' }}
+                />
+                <Text size="small" type="tertiary">
+                  每隔该周期强制执行一次完整的远端目录树校验（忽略目录缓存）；
+                  0 表示跟随「全局设置」中的全量重扫周期。
+                </Text>
               </div>
             </Col>
           </Row>

@@ -32,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 15 {
-		t.Fatalf("expected schema_version 15, got %d", stats.SchemaVersion)
+	if stats.SchemaVersion != 16 {
+		t.Fatalf("expected schema_version 16, got %d", stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -398,8 +398,8 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 15 {
-		t.Fatalf("expected schema_version 15 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 16 {
+		t.Fatalf("expected schema_version 16 after upgrade, got %+v err=%v", stats, err)
 	}
 	task, err := st.GetTask(ctx, "t1")
 	if err != nil {
@@ -480,8 +480,8 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 15 {
-		t.Fatalf("expected schema_version 15 after upgrade, got %+v err=%v", stats, err)
+	if err != nil || stats.SchemaVersion != 16 {
+		t.Fatalf("expected schema_version 16 after upgrade, got %+v err=%v", stats, err)
 	}
 	upgradedTask, err := st.GetTask(ctx, "t1")
 	if err != nil {
@@ -528,5 +528,73 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	var pathErr *LocalPathConflictError
 	if !errors.Is(err, ErrConflict) || !errors.As(err, &pathErr) || pathErr.Kind != PathConflictDuplicate {
 		t.Fatalf("CreateTask same folder on same remote expected PathConflictDuplicate, got %v", err)
+	}
+}
+
+func TestTaskFullScanIntervalPersistence(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cipher, err := config.LoadOrCreateCipher(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	st, err := Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.CreateRemote(ctx, cipher, Remote{
+		ID: "rem", Name: "WebDAV", Driver: "webdav",
+		Config: map[string]string{"url": "http://127.0.0.1:1"},
+	}); err != nil {
+		t.Fatalf("CreateRemote: %v", err)
+	}
+	task := SyncTask{
+		ID:                  "task",
+		RemoteID:            "rem",
+		LocalPath:           "/vol1/folder",
+		RemotePath:          "/",
+		Mode:                "upload_only",
+		FullScanIntervalSec: 3600,
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	got, err := st.GetTask(ctx, "task")
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.FullScanIntervalSec != 3600 {
+		t.Fatalf("FullScanIntervalSec = %d, want 3600", got.FullScanIntervalSec)
+	}
+	tasks, err := st.ListTasks(ctx)
+	if err != nil || len(tasks) != 1 || tasks[0].FullScanIntervalSec != 3600 {
+		t.Fatalf("ListTasks full scan interval = %+v, err=%v", tasks, err)
+	}
+
+	task.FullScanIntervalSec = 7200
+	if err := st.UpdateTask(ctx, task); err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	got, err = st.GetTask(ctx, "task")
+	if err != nil || got.FullScanIntervalSec != 7200 {
+		t.Fatalf("updated FullScanIntervalSec = %d, err=%v, want 7200", got.FullScanIntervalSec, err)
+	}
+
+	// Values below the lower bound are clamped, negative values inherit globally.
+	task.FullScanIntervalSec = 5
+	if err := st.UpdateTask(ctx, task); err != nil {
+		t.Fatalf("UpdateTask min clamp: %v", err)
+	}
+	if got, _ = st.GetTask(ctx, "task"); got.FullScanIntervalSec != 10 {
+		t.Fatalf("clamped FullScanIntervalSec = %d, want 10", got.FullScanIntervalSec)
+	}
+	task.FullScanIntervalSec = -1
+	if err := st.UpdateTask(ctx, task); err != nil {
+		t.Fatalf("UpdateTask negative: %v", err)
+	}
+	if got, _ = st.GetTask(ctx, "task"); got.FullScanIntervalSec != 0 {
+		t.Fatalf("negative FullScanIntervalSec = %d, want 0", got.FullScanIntervalSec)
 	}
 }

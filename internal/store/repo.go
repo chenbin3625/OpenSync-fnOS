@@ -38,6 +38,18 @@ func NormalizeTaskPriority(priority string) (string, error) {
 	}
 }
 
+// normalizeFullScanIntervalSec clamps a task-level full verification period.
+// Zero means inherit the global full rescan interval.
+func normalizeFullScanIntervalSec(sec int) int {
+	if sec < 0 {
+		return 0
+	}
+	if sec > 0 && sec < 10 {
+		return 10
+	}
+	return sec
+}
+
 // LocalPathConflictKind identifies how a candidate task local_path conflicts with an existing task.
 type LocalPathConflictKind string
 
@@ -189,6 +201,7 @@ type SyncTask struct {
 	WatchEnabled        bool     `json:"watch_enabled"`
 	ScanIntervalSec     int      `json:"scan_interval_sec"`
 	DeltaIntervalSec    int      `json:"delta_interval_sec"`
+	FullScanIntervalSec int      `json:"full_scan_interval_sec"`
 	Concurrency         int      `json:"concurrency"`
 	BandwidthUpKBps     int      `json:"bandwidth_up_kbps"`
 	BandwidthDownKBps   int      `json:"bandwidth_down_kbps"`
@@ -615,6 +628,7 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	} else if t.DeltaIntervalSec > 0 && t.DeltaIntervalSec < 10 {
 		t.DeltaIntervalSec = 10
 	}
+	t.FullScanIntervalSec = normalizeFullScanIntervalSec(t.FullScanIntervalSec)
 	if t.Concurrency <= 0 {
 		t.Concurrency = 3
 	}
@@ -659,15 +673,15 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 		INSERT INTO sync_tasks(
 			id, remote_id, local_path, remote_path, mode,
 			priority, conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
-			scan_interval_sec, delta_interval_sec, concurrency,
+			scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 			compression_enabled, compression_mode, compression_level, normalize_nfc,
 			enabled, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`,
 		t.ID, t.RemoteID, t.LocalPath, t.RemotePath, t.Mode,
 		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), watchFlag,
-		t.ScanIntervalSec, t.DeltaIntervalSec, t.Concurrency,
+		t.ScanIntervalSec, t.DeltaIntervalSec, t.FullScanIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
 		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC),
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt,
@@ -683,7 +697,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 			SELECT id, remote_id, local_path, remote_path, priority, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, watch_enabled,
-		       scan_interval_sec, delta_interval_sec, concurrency,
+		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
@@ -702,7 +716,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &watchFlag,
-			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.Concurrency,
+			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.FullScanIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
 			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,

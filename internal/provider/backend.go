@@ -114,6 +114,21 @@ func (e *RateLimitError) Unwrap() error {
 }
 
 // Capabilities describes behavioral properties of a storage provider.
+// DirChangeTokenKind names a per-directory metadata token that changes whenever
+// the directory's subtree changes. Scanners may reuse a cached subtree when the
+// token of a directory is unchanged instead of re-listing it.
+type DirChangeTokenKind string
+
+const (
+	// DirChangeTokenNone disables cached directory reuse; every directory is
+	// listed on each scan.
+	DirChangeTokenNone DirChangeTokenKind = ""
+	// DirChangeTokenModTime compares the directory's modification timestamp.
+	DirChangeTokenModTime DirChangeTokenKind = "mtime"
+	// DirChangeTokenETag compares the directory's ETag.
+	DirChangeTokenETag DirChangeTokenKind = "etag"
+)
+
 type Capabilities struct {
 	HasFileID           bool     `json:"has_file_id"`
 	SupportsServerMove  bool     `json:"supports_server_move"`
@@ -125,9 +140,20 @@ type Capabilities struct {
 	DefaultConcurrency  int      `json:"default_concurrency"`
 	DefaultQPS          float64  `json:"default_qps"`
 	CompressionEnabled  bool     `json:"compression_enabled"`
+
+	// DirChangeToken declares which directory metadata token is reliable for
+	// change detection. Providers must only set this when the token changes for
+	// any mutation anywhere below the directory; otherwise a cached subtree can
+	// hide remote changes and the provider must keep DirChangeTokenNone.
+	DirChangeToken DirChangeTokenKind `json:"dir_change_token,omitempty"`
 }
 
 // DefaultCapabilities returns the baseline capabilities for a given driver.
+//
+// No built-in driver currently declares DirChangeToken: WebDAV/SFTP/SMB
+// directory mtimes only track direct entry changes, so reusing cached subtrees
+// could hide remote content edits. Providers (or test doubles) that can
+// guarantee a subtree-coherent token opt in explicitly.
 func DefaultCapabilities(driver DriverType) Capabilities {
 	switch driver {
 	case DriverWebDAV:

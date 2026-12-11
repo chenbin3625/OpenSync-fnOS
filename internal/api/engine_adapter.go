@@ -260,6 +260,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		WatchEnabled:           t.WatchEnabled,
 		ScanIntervalSec:        scanInterval,
 		DeltaIntervalSec:       deltaInterval,
+		FullScanIntervalSec:    t.FullScanIntervalSec,
 		Concurrency:            t.Concurrency,
 		BandwidthUpKBps:        bwUp,
 		BandwidthDownKBps:      bwDown,

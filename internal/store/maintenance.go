@@ -85,6 +85,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	} else if t.DeltaIntervalSec > 0 && t.DeltaIntervalSec < 10 {
 		t.DeltaIntervalSec = 10
 	}
+	t.FullScanIntervalSec = normalizeFullScanIntervalSec(t.FullScanIntervalSec)
 	if t.Concurrency <= 0 {
 		t.Concurrency = 3
 	}
@@ -167,6 +168,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    watch_enabled = ?,
 		    scan_interval_sec = ?,
 		    delta_interval_sec = ?,
+		    full_scan_interval_sec = ?,
 		    concurrency = ?,
 		    bandwidth_up_kbps = ?,
 		    bandwidth_down_kbps = ?,
@@ -191,6 +193,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		boolToInt(t.WatchEnabled),
 		t.ScanIntervalSec,
 		t.DeltaIntervalSec,
+		t.FullScanIntervalSec,
 		t.Concurrency,
 		t.BandwidthUpKBps,
 		t.BandwidthDownKBps,
