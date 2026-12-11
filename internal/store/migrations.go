@@ -417,6 +417,14 @@ ALTER TABLE audit_runs ADD COLUMN conflict_files INTEGER NOT NULL DEFAULT 0;
 		sql: `
 ALTER TABLE conflicts ADD COLUMN reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE conflicts ADD COLUMN suggestion TEXT NOT NULL DEFAULT '';
+		`,
+	},
+	{
+		version: 19,
+		name:    "action_step_checkpoints",
+		sql: `
+ALTER TABLE sync_actions ADD COLUMN progress_json TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_actions_task_state ON sync_actions(task_id, state);
 `,
 	},
 }

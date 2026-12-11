@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -32,21 +33,22 @@ type SyncRun struct {
 
 // SyncActionRow maps directly to a row in the sync_actions table.
 type SyncActionRow struct {
-	ID          int64  `json:"id"`
-	RunID       string `json:"run_id"`
-	TaskID      string `json:"task_id"`
-	Phase       int    `json:"phase"`
-	ActionType  string `json:"action_type"`
-	RelPath     string `json:"rel_path"`
-	TargetPath  string `json:"target_path"`
-	EntryType   string `json:"entry_type"`
-	Size        int64  `json:"size"`
-	State       string `json:"state"`
-	RetryCount  int    `json:"retry_count"`
-	NextRetryAt int64  `json:"next_retry_at"`
-	ErrorMsg    string `json:"error_msg"`
-	CreatedAt   int64  `json:"created_at"`
-	UpdatedAt   int64  `json:"updated_at"`
+	ID           int64  `json:"id"`
+	RunID        string `json:"run_id"`
+	TaskID       string `json:"task_id"`
+	Phase        int    `json:"phase"`
+	ActionType   string `json:"action_type"`
+	RelPath      string `json:"rel_path"`
+	TargetPath   string `json:"target_path"`
+	EntryType    string `json:"entry_type"`
+	Size         int64  `json:"size"`
+	State        string `json:"state"`
+	RetryCount   int    `json:"retry_count"`
+	NextRetryAt  int64  `json:"next_retry_at"`
+	ErrorMsg     string `json:"error_msg"`
+	ProgressJSON string `json:"progress_json"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
 }
 
 // CreateSyncRun inserts a new sync run record.
@@ -167,9 +169,17 @@ func (s *Store) FinalizeSyncRun(ctx context.Context, run SyncRun, taskStatus, ta
 }
 
 // RecoverInterruptedRuns must run with exclusive ownership of the data directory
-// before any sync workers start. The next run will scan again using the existing baseline.
+// before any sync workers start.
+//
+// Multi-step actions (conflict keep-both, directory moves) checkpoint their
+// completed steps in sync_actions.progress_json. When such a checkpoint exists,
+// the interrupted batch keeps its remote cursor and the action stays pending so
+// the next run can validate the recorded steps and finish the remaining ones.
+// Everything else falls back to the previous behavior: unfinished actions are
+// skipped and the next run rescans from scratch.
 func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 	const reason = "同步服务退出时批次尚未完成，下一次同步将重新扫描"
+	const resumeReason = "同步服务退出时批次中断，下一次同步将校验断点后继续"
 	now := time.Now().Unix()
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -177,39 +187,88 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE sync_tasks
-		SET status = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN 'error' ELSE status END,
-		    last_error = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN ? ELSE last_error END,
-		    remote_cursor = '', cursor_updated_at = 0, updated_at = ?
-		WHERE status IN ('scanning', 'diffing', 'running') OR id IN (
-			SELECT task_id FROM sync_runs WHERE status = 'running'
-		) OR id IN (
-			SELECT task_id FROM conflicts WHERE status = 'resolving'
-		)`, reason, now); err != nil {
-		return 0, fmt.Errorf("recover interrupted tasks: %w", err)
+	// Identify tasks and runs whose interrupted actions carry step checkpoints.
+	resumableTasks, resumableRuns, err := resumableCheckpointOwners(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+
+	if len(resumableTasks) == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sync_tasks
+			SET status = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN 'error' ELSE status END,
+			    last_error = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN ? ELSE last_error END,
+			    remote_cursor = '', cursor_updated_at = 0, updated_at = ?
+			WHERE status IN ('scanning', 'diffing', 'running') OR id IN (
+				SELECT task_id FROM sync_runs WHERE status = 'running'
+			) OR id IN (
+				SELECT task_id FROM conflicts WHERE status = 'resolving'
+			)`, reason, now); err != nil {
+			return 0, fmt.Errorf("recover interrupted tasks: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sync_tasks
+			SET status = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN 'error' ELSE status END,
+			    last_error = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN ? ELSE last_error END,
+			    remote_cursor = '', cursor_updated_at = 0, updated_at = ?
+			WHERE (status IN ('scanning', 'diffing', 'running') OR id IN (
+				SELECT task_id FROM sync_runs WHERE status = 'running'
+			) OR id IN (
+				SELECT task_id FROM conflicts WHERE status = 'resolving'
+			)) AND id NOT IN (`+placeholders(len(resumableTasks))+`)`,
+			append([]any{reason, now}, sortedKeyArgs(resumableTasks)...)...); err != nil {
+			return 0, fmt.Errorf("recover interrupted tasks: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sync_tasks
+			SET status = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN 'error' ELSE status END,
+			    last_error = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN ? ELSE last_error END,
+			    updated_at = ?
+			WHERE id IN (`+placeholders(len(resumableTasks))+`)`,
+			append([]any{resumeReason, now}, sortedKeyArgs(resumableTasks)...)...); err != nil {
+			return 0, fmt.Errorf("recover resumable tasks: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE conflicts SET status = 'open', resolved_at = 0 WHERE status = 'resolving'"); err != nil {
 		return 0, fmt.Errorf("release interrupted conflicts: %w", err)
 	}
+	// Close leftovers from already-terminal batches, except checkpointed actions
+	// whose run was preserved for action-level recovery.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE sync_actions SET state = 'skipped',
 		    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
 		    next_retry_at = 0, updated_at = ?
 		WHERE state IN ('pending', 'running') AND run_id IN (
 			SELECT id FROM sync_runs WHERE status IN ('cancelled', 'success', 'partial', 'failed')
-		)`, "同步批次已结束，动作未完成或结果未确认", now); err != nil {
+		) AND run_id NOT IN (
+			SELECT id FROM sync_runs WHERE status = 'cancelled' AND error_summary = ?
+		)`, "同步批次已结束，动作未完成或结果未确认", now, resumeReason); err != nil {
 		return 0, fmt.Errorf("close unfinished historical actions: %w", err)
 	}
+	// Unfinished actions without a checkpoint follow the legacy rescan path.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE sync_actions SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
-		WHERE state IN ('pending', 'running') AND run_id IN (SELECT id FROM sync_runs WHERE status = 'running')`,
-		reason, now); err != nil {
+		WHERE state IN ('pending', 'running') AND progress_json = '' AND run_id IN (
+			SELECT id FROM sync_runs WHERE status = 'running'
+		)`, reason, now); err != nil {
 		return 0, fmt.Errorf("mark interrupted actions skipped: %w", err)
 	}
+	// Checkpointed actions stay resumable: normalize an in-flight state back to
+	// pending while keeping the recorded step progress.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sync_actions SET state = 'pending', updated_at = ?
+		WHERE state = 'running' AND progress_json <> '' AND run_id IN (
+			SELECT id FROM sync_runs WHERE status = 'running'
+		)`, now); err != nil {
+		return 0, fmt.Errorf("preserve checkpointed actions: %w", err)
+	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE sync_runs SET status = 'cancelled', error_summary = ?, finished_at = max(started_at, ?)
-		WHERE status = 'running'`, reason, now)
+		UPDATE sync_runs SET status = 'cancelled',
+		    error_summary = CASE WHEN id IN (`+placeholders(len(resumableRuns))+`) THEN ? ELSE ? END,
+		    finished_at = max(started_at, ?)
+		WHERE status = 'running'`,
+		append(sortedKeyArgs(resumableRuns), resumeReason, reason, now)...)
 	if err != nil {
 		return 0, fmt.Errorf("recover interrupted runs: %w", err)
 	}
@@ -221,6 +280,53 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("commit interrupted run recovery: %w", err)
 	}
 	return count, nil
+}
+
+func resumableCheckpointOwners(ctx context.Context, tx *sql.Tx) (map[string]struct{}, map[string]struct{}, error) {
+	tasks := make(map[string]struct{})
+	runs := make(map[string]struct{})
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT a.run_id, a.task_id
+		FROM sync_actions a
+		JOIN sync_runs r ON r.id = a.run_id
+		WHERE r.status = 'running' AND a.state IN ('pending', 'running') AND a.progress_json <> '';`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query resumable actions: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runID, taskID string
+		if err := rows.Scan(&runID, &taskID); err != nil {
+			return nil, nil, fmt.Errorf("scan resumable action owner: %w", err)
+		}
+		runs[runID] = struct{}{}
+		tasks[taskID] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return tasks, runs, nil
+}
+
+// placeholders returns n comma-separated SQL placeholders.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func sortedKeyArgs(set map[string]struct{}) []any {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		args[i] = k
+	}
+	return args
 }
 
 // ListSyncRuns returns recent sync runs optionally filtered by taskID.
@@ -287,8 +393,8 @@ func (s *Store) InsertSyncActions(ctx context.Context, runID, taskID string, act
 		INSERT INTO sync_actions(
 			run_id, task_id, phase, action_type, rel_path, target_path,
 			entry_type, size, state, retry_count, next_retry_at, error_msg,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			progress_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("prepare insert sync action: %w", err)
@@ -316,7 +422,7 @@ func (s *Store) InsertSyncActions(ctx context.Context, runID, taskID string, act
 		res, err := stmt.ExecContext(ctx,
 			runID, taskID, a.Phase, a.ActionType, a.RelPath, a.TargetPath,
 			entryType, a.Size, state, a.RetryCount, a.NextRetryAt, a.ErrorMsg,
-			createdAt, updatedAt,
+			a.ProgressJSON, createdAt, updatedAt,
 		)
 		if err != nil {
 			_ = stmt.Close()
@@ -342,7 +448,8 @@ func (s *Store) InsertSyncActions(ctx context.Context, runID, taskID string, act
 func (s *Store) ListPendingSyncActions(ctx context.Context, runID string) ([]SyncActionRow, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT id, run_id, task_id, phase, action_type, rel_path, target_path,
-		       entry_type, size, state, retry_count, next_retry_at, error_msg, created_at, updated_at
+		       entry_type, size, state, retry_count, next_retry_at, error_msg,
+		       progress_json, created_at, updated_at
 		FROM sync_actions
 		WHERE run_id = ? AND state = 'pending'
 		ORDER BY phase ASC, id ASC;
@@ -357,7 +464,8 @@ func (s *Store) ListPendingSyncActions(ctx context.Context, runID string) ([]Syn
 		var a SyncActionRow
 		if err := rows.Scan(
 			&a.ID, &a.RunID, &a.TaskID, &a.Phase, &a.ActionType, &a.RelPath, &a.TargetPath,
-			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg, &a.CreatedAt, &a.UpdatedAt,
+			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg,
+			&a.ProgressJSON, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan sync action: %w", err)
 		}
@@ -388,6 +496,74 @@ func (s *Store) UpdateSyncActionState(ctx context.Context, actionID int64, state
 		return ErrNotFound
 	}
 	return nil
+}
+
+// CheckpointSyncActionProgress persists step-level progress for a still-unfinished
+// multi-step action so an interrupted process can validate and resume it.
+func (s *Store) CheckpointSyncActionProgress(ctx context.Context, actionID int64, progressJSON string) error {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE sync_actions SET progress_json = ?, updated_at = ?
+		WHERE id = ? AND state IN ('pending', 'running');
+	`, progressJSON, time.Now().Unix(), actionID)
+	if err != nil {
+		return fmt.Errorf("checkpoint sync action %d: %w", actionID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListResumableSyncActions returns unfinished actions of interrupted (cancelled)
+// runs that carry a step checkpoint, ordered by phase and id.
+func (s *Store) ListResumableSyncActions(ctx context.Context, taskID string) ([]SyncActionRow, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, run_id, task_id, phase, action_type, rel_path, target_path,
+		       entry_type, size, state, retry_count, next_retry_at, error_msg,
+		       progress_json, created_at, updated_at
+		FROM sync_actions
+		WHERE task_id = ? AND state IN ('pending', 'running') AND progress_json <> ''
+		  AND run_id IN (SELECT id FROM sync_runs WHERE status = 'cancelled')
+		ORDER BY phase ASC, id ASC;
+	`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("list resumable sync actions for task %s: %w", taskID, err)
+	}
+	defer rows.Close()
+
+	res := make([]SyncActionRow, 0)
+	for rows.Next() {
+		var a SyncActionRow
+		if err := rows.Scan(
+			&a.ID, &a.RunID, &a.TaskID, &a.Phase, &a.ActionType, &a.RelPath, &a.TargetPath,
+			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg,
+			&a.ProgressJSON, &a.CreatedAt, &a.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan resumable sync action: %w", err)
+		}
+		res = append(res, a)
+	}
+	return res, rows.Err()
+}
+
+// HasResumableSyncActions reports whether taskID has checkpointed actions from an
+// interrupted run waiting for recovery.
+func (s *Store) HasResumableSyncActions(ctx context.Context, taskID string) (bool, error) {
+	var exists int
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM sync_actions
+			WHERE task_id = ? AND state IN ('pending', 'running') AND progress_json <> ''
+			  AND run_id IN (SELECT id FROM sync_runs WHERE status = 'cancelled')
+		);`, taskID).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check resumable sync actions for task %s: %w", taskID, err)
+	}
+	return exists != 0, nil
 }
 
 // CommitActionResult atomically marks an action done, updates tree_baseline (delete then optional upsert),

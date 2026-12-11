@@ -39,6 +39,7 @@ type mockActionQueueStore struct {
 }
 
 var _ ActionQueueStore = (*mockActionQueueStore)(nil)
+var _ ActionProgressStore = (*mockActionQueueStore)(nil)
 
 func newMockActionQueueStore() *mockActionQueueStore {
 	return &mockActionQueueStore{
@@ -78,8 +79,52 @@ func (s *mockActionQueueStore) UpdateSyncActionState(_ context.Context, actionID
 	})
 	s.lastState[actionID] = state
 	s.lastErr[actionID] = errMsg
+	for i := range s.inserted {
+		if s.inserted[i].ID == actionID {
+			s.inserted[i].State = state
+			s.inserted[i].ErrorMsg = errMsg
+		}
+	}
 	return nil
 }
+
+func (s *mockActionQueueStore) CheckpointActionProgress(_ context.Context, actionID int64, progressJSON string) error {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	for i := range s.inserted {
+		if s.inserted[i].ID == actionID {
+			s.inserted[i].ProgressJSON = progressJSON
+			return nil
+		}
+	}
+	return ErrTestActionNotFound
+}
+
+func (s *mockActionQueueStore) ListResumableActions(_ context.Context, taskID string) ([]ResumableAction, error) {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	var out []ResumableAction
+	for _, a := range s.inserted {
+		if a.TaskID != taskID || a.ProgressJSON == "" {
+			continue
+		}
+		if a.State != "pending" && a.State != "running" {
+			continue
+		}
+		out = append(out, ResumableAction{
+			ID: a.ID, RunID: a.RunID, Phase: a.Phase, ActionType: a.ActionType,
+			RelPath: a.RelPath, TargetPath: a.TargetPath, ProgressJSON: a.ProgressJSON,
+		})
+	}
+	return out, nil
+}
+
+func (s *mockActionQueueStore) HasResumableActions(ctx context.Context, taskID string) (bool, error) {
+	records, err := s.ListResumableActions(ctx, taskID)
+	return len(records) > 0, err
+}
+
+var ErrTestActionNotFound = errors.New("test action not found")
 
 // --- Custom mock backend wrapper for injecting controlled faults / inspecting calls ---
 

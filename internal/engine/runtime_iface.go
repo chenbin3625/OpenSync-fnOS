@@ -135,18 +135,19 @@ type TransferLogEntry struct {
 
 // ActionRecord represents a persisted planned/executed sync action in sync_actions.
 type ActionRecord struct {
-	ID         int64  `json:"id"`
-	RunID      string `json:"run_id"`
-	TaskID     string `json:"task_id"`
-	Phase      int    `json:"phase"`
-	ActionType string `json:"action_type"`
-	RelPath    string `json:"rel_path"`
-	TargetPath string `json:"target_path"`
-	EntryType  string `json:"entry_type"`
-	Size       int64  `json:"size"`
-	State      string `json:"state"`
-	RetryCount int    `json:"retry_count"`
-	ErrorMsg   string `json:"error_msg"`
+	ID           int64  `json:"id"`
+	RunID        string `json:"run_id"`
+	TaskID       string `json:"task_id"`
+	Phase        int    `json:"phase"`
+	ActionType   string `json:"action_type"`
+	RelPath      string `json:"rel_path"`
+	TargetPath   string `json:"target_path"`
+	EntryType    string `json:"entry_type"`
+	Size         int64  `json:"size"`
+	State        string `json:"state"`
+	RetryCount   int    `json:"retry_count"`
+	ErrorMsg     string `json:"error_msg"`
+	ProgressJSON string `json:"progress_json"`
 }
 
 // ActionQueueStore is an optional extension of StateStore for persisting per-action
@@ -154,6 +155,26 @@ type ActionRecord struct {
 type ActionQueueStore interface {
 	InsertSyncActions(ctx context.Context, runID, taskID string, actions []ActionRecord) ([]int64, error)
 	UpdateSyncActionState(ctx context.Context, actionID int64, state, errMsg string) error
+}
+
+// ResumableAction is the persisted checkpoint of one unfinished multi-step action
+// left behind by an interrupted sync run.
+type ResumableAction struct {
+	ID           int64  `json:"id"`
+	RunID        string `json:"run_id"`
+	Phase        int    `json:"phase"`
+	ActionType   string `json:"action_type"`
+	RelPath      string `json:"rel_path"`
+	TargetPath   string `json:"target_path"`
+	ProgressJSON string `json:"progress_json"`
+}
+
+// ActionProgressStore is an optional extension of StateStore for checkpointing
+// step-level progress of multi-step actions and loading it after a restart.
+type ActionProgressStore interface {
+	CheckpointActionProgress(ctx context.Context, actionID int64, progressJSON string) error
+	ListResumableActions(ctx context.Context, taskID string) ([]ResumableAction, error)
+	HasResumableActions(ctx context.Context, taskID string) (bool, error)
 }
 
 // LocalTreeLoader is an optional extension of StateStore that loads the previously
