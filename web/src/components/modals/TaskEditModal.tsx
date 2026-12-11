@@ -31,7 +31,7 @@ import {
 } from '@douyinfe/semi-ui';
 import type { TreeNodeData, Value as TreeValue } from '@douyinfe/semi-ui/lib/es/tree';
 import { IconLock, IconRefresh } from '@douyinfe/semi-icons';
-import { api, type RemoteItem, type SyncTaskItem } from '../../lib/api';
+import { api, type PathPrecheckReport, type RemoteItem, type SyncTaskItem } from '../../lib/api';
 import {
   FILE_TYPE_GROUPS,
   SYNOLOGY_MODE_LABELS,
@@ -93,6 +93,7 @@ const CREATE_STEPS = [
   { key: 'folder', title: '选择文件夹', hint: '选择本地源目录、远端路径与子目录范围' },
   { key: 'settings', title: '任务设置', hint: '配置同步方向、冲突策略与保护参数' },
   { key: 'filter', title: '文件过滤', hint: '按需配置文件大小范围、类型排除或自定义规则' },
+  { key: 'precheck', title: '路径预检', hint: '检查文件名是否符合当前云盘的命名规则' },
 ] as const;
 
 export interface TaskEditModalProps {
@@ -250,6 +251,10 @@ export default function TaskEditModal({
   const [createStep, setCreateStep] = useState<number>(0);
   const [saving, setSaving] = useState<boolean>(false);
   const [pickerMode, setPickerMode] = useState<'local' | 'remote' | null>(null);
+  const [precheckReport, setPrecheckReport] = useState<PathPrecheckReport | null>(null);
+  const [precheckLoading, setPrecheckLoading] = useState<boolean>(false);
+  const [precheckError, setPrecheckError] = useState<string>('');
+  const precheckSeq = useRef(0);
   const wizardBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Tab 1: Folder & selective sync
@@ -296,6 +301,10 @@ export default function TaskEditModal({
     if (!visible) return;
     setActiveTab('folder');
     setCreateStep(0);
+    setPrecheckReport(null);
+    setPrecheckError('');
+    setPrecheckLoading(false);
+    precheckSeq.current += 1;
     setExcludePersonalVault(true);
     setPickerMode(null);
     setExpandedTreeKeys([]);
@@ -547,6 +556,42 @@ export default function TaskEditModal({
     [localPath, allTasks, targetRemoteId, task?.id],
   );
 
+  const runPrecheck = useCallback(async () => {
+    const remoteId = remote?.id ?? targetRemoteId;
+    if (!remoteId) return;
+    const trimmedRemote = remotePath.trim();
+    const normalizedRemote = trimmedRemote.startsWith('/') ? trimmedRemote : `/${trimmedRemote}`;
+    const seq = ++precheckSeq.current;
+    setPrecheckLoading(true);
+    setPrecheckError('');
+    setPrecheckReport(null);
+    try {
+      const report = await api.precheckTask({
+        remote_id: remoteId,
+        local_path: localPath.trim(),
+        remote_path: normalizedRemote,
+        mode,
+        ignore_rules: compiledIgnoreRules,
+        normalize_nfc: normalizeNFC,
+      });
+      if (seq === precheckSeq.current) setPrecheckReport(report);
+    } catch (err) {
+      if (seq === precheckSeq.current) {
+        setPrecheckError(err instanceof Error ? err.message : '路径预检失败');
+      }
+    } finally {
+      if (seq === precheckSeq.current) setPrecheckLoading(false);
+    }
+  }, [
+    remote?.id,
+    targetRemoteId,
+    remotePath,
+    localPath,
+    mode,
+    compiledIgnoreRules,
+    normalizeNFC,
+  ]);
+
   useEffect(() => {
     if (!visible || isEditing) return;
     if (wizardBodyRef.current) {
@@ -580,6 +625,11 @@ export default function TaskEditModal({
     }
     if (createStep === 1) {
       setCreateStep(2);
+      return;
+    }
+    if (createStep === 2) {
+      setCreateStep(3);
+      void runPrecheck();
     }
   };
 
@@ -1375,6 +1425,121 @@ export default function TaskEditModal({
     </>
   );
 
+  const precheckSection = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div>
+        <Text strong>路径兼容性预检</Text>
+        <div style={{ marginTop: 4 }}>
+          <Text type="tertiary" size="small">
+            根据当前云盘的命名规则检查本地文件名。不兼容的文件将在同步时自动跳过，
+            不影响其他文件，也不会被当作删除传播。
+          </Text>
+        </div>
+      </div>
+      {precheckLoading ? (
+        <div style={{ padding: '24px 0', textAlign: 'center' }}>
+          <Spin size="middle" />
+          <div style={{ marginTop: 8 }}>
+            <Text type="tertiary" size="small">
+              正在扫描本地文件名…
+            </Text>
+          </div>
+        </div>
+      ) : precheckError ? (
+        <Banner
+          fullMode={false}
+          type="danger"
+          bordered
+          closeIcon={null}
+          description={`路径预检失败：${precheckError}`}
+        />
+      ) : precheckReport ? (
+        !precheckReport.applicable ? (
+          <Banner
+            fullMode={false}
+            type="info"
+            bordered
+            closeIcon={null}
+            description="当前为仅下载任务，不会向云盘写入文件，无需执行路径预检。"
+          />
+        ) : precheckReport.incompatible_count === 0 ? (
+          <Banner
+            fullMode={false}
+            type="success"
+            bordered
+            closeIcon={null}
+            description={`已检查 ${precheckReport.checked_paths} 个路径，全部符合 ${precheckReport.driver_name} 命名规则。`}
+          />
+        ) : (
+          <>
+            <Banner
+              fullMode={false}
+              type="warning"
+              bordered
+              closeIcon={null}
+              description={
+                <span>
+                  发现 {precheckReport.incompatible_count} 个与 {precheckReport.driver_name}{' '}
+                  命名规则不兼容的路径，同步时将跳过这些路径。规则来源：
+                  {precheckReport.rules_source}
+                </span>
+              }
+            />
+            <div
+              className="cs-mono"
+              style={{
+                maxHeight: 280,
+                overflowY: 'auto',
+                border: '1px solid var(--semi-color-border)',
+                borderRadius: 6,
+              }}
+            >
+              {precheckReport.items.map((item) => (
+                <div
+                  key={item.rel_path}
+                  style={{
+                    padding: '8px 12px',
+                    borderBottom: '1px solid var(--semi-color-border)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  <Text strong style={{ wordBreak: 'break-all' }}>
+                    {item.rel_path}
+                  </Text>
+                  <Text type="tertiary" size="small" style={{ wordBreak: 'break-all' }}>
+                    {item.reason}
+                  </Text>
+                </div>
+              ))}
+            </div>
+            <div>
+              <Button theme="light" type="tertiary" loading={precheckLoading} onClick={() => void runPrecheck()}>
+                重新预检
+              </Button>
+            </div>
+          </>
+        )
+      ) : (
+        <Banner
+          fullMode={false}
+          type="info"
+          bordered
+          closeIcon={null}
+          description="点击下方「重新预检」开始检查本地路径。"
+        />
+      )}
+      {precheckReport?.applicable && precheckReport.incompatible_count === 0 && (
+        <div>
+          <Button theme="light" type="tertiary" loading={precheckLoading} onClick={() => void runPrecheck()}>
+            重新预检
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+
   const currentStepMeta = CREATE_STEPS[createStep] ?? CREATE_STEPS[0];
 
   const createFooter = (
@@ -1531,6 +1696,7 @@ export default function TaskEditModal({
                 {createStep === 0 && folderSection}
                 {createStep === 1 && settingsSection}
                 {createStep === 2 && filterSection}
+                {createStep === 3 && precheckSection}
               </div>
             </Spin>
           </>

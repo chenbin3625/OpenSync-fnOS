@@ -132,6 +132,7 @@ export const ACTION_TYPE_TEXT: Record<string, string> = {
   mkdir_local: '建本地目录',
   mkdir_remote: '建远端目录',
   conflict_keep_both: '冲突副本',
+  path_precheck: '路径预检',
 };
 
 export const CONFLICT_TYPE_TEXT: Record<string, string> = {
