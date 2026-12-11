@@ -643,6 +643,8 @@ export interface S3VerifyPayload {
   secret_access_key: string;
   session_token?: string;
   force_path_style?: string;
+  list_version?: string;
+  disable_http2?: boolean;
   insecure_skip_verify?: boolean;
   proxy_url?: string;
 }
@@ -652,6 +654,9 @@ export interface S3VerifyResult {
   bucket: string;
   endpoint: string;
   region: string;
+  provider?: string;
+  list_version?: string;
+  disable_http2?: boolean;
 }
 
 export interface WPSVerifyPayload {

@@ -1116,6 +1116,8 @@ func isNonRetryableError(err error) bool {
 		return false
 	}
 	if errors.Is(err, provider.ErrAuthExpired) ||
+		errors.Is(err, provider.ErrPermissionDenied) ||
+		errors.Is(err, provider.ErrQuotaExceeded) ||
 		errors.Is(err, provider.ErrRecoveryRequired) ||
 		errors.Is(err, provider.ErrRemoteChanged) ||
 		errors.Is(err, context.Canceled) ||

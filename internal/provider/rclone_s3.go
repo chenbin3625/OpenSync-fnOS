@@ -41,6 +41,9 @@ type S3Options struct {
 	HTTPClient           *http.Client
 	ProxyURL             string
 	InsecureSkipVerify   bool
+	DisableHTTP2         bool
+	ListVersion          string
+	ETagMD5Mode          string
 	RateLimitQPS         float64
 	Pacer                *AdaptivePacer
 }
@@ -159,6 +162,21 @@ func init() {
 				Help:     "API rate limit in requests per second.",
 				Advanced: true,
 			},
+			{
+				Name:     "disable_http2",
+				Help:     "Disable HTTP/2 and use HTTP/1.1 for S3 requests.",
+				Advanced: true,
+			},
+			{
+				Name:     "list_version",
+				Help:     "S3 list API version: 1, 2, or auto.",
+				Advanced: true,
+			},
+			{
+				Name:     "etag_md5",
+				Help:     "ETag MD5 verification mode: auto, always, or never.",
+				Advanced: true,
+			},
 		},
 	})
 }
@@ -212,6 +230,9 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 	proxyURL, _ := m.Get("proxy_url")
 	insecureStr, _ := m.Get("insecure_skip_verify")
 	qpsStr, _ := m.Get("rate_limit_qps")
+	disableHTTP2Str, _ := m.Get("disable_http2")
+	listVersion, _ := m.Get("list_version")
+	etagMD5Mode, _ := m.Get("etag_md5")
 
 	ci := fs.GetConfig(ctx)
 	if strings.TrimSpace(proxyURL) == "" && ci != nil && ci.HTTPProxy != "" {
@@ -256,7 +277,12 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 		normRoot = rest
 	}
 
-	httpClient, err := NewHTTPClient(proxyURL, insecure, 0)
+	disableHTTP2 := parseBoolFlag(disableHTTP2Str)
+	httpClient, err := NewHTTPClientWithOptions(HTTPClientOptions{
+		ProxyURL:           proxyURL,
+		InsecureSkipVerify: insecure,
+		DisableHTTP2:       disableHTTP2,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("configure s3 http client: %w", err)
 	}
@@ -281,6 +307,9 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 		HTTPClient:           httpClient,
 		ProxyURL:             proxyURL,
 		InsecureSkipVerify:   insecure,
+		DisableHTTP2:         disableHTTP2,
+		ListVersion:          strings.TrimSpace(listVersion),
+		ETagMD5Mode:          canonicalS3ETagMD5Mode(etagMD5Mode),
 		RateLimitQPS:         qps,
 		Pacer:                openers.pacer,
 	}
@@ -397,6 +426,9 @@ func (f *s3Fs) Precision() time.Duration {
 }
 
 func (f *s3Fs) Hashes() hash.Set {
+	if f.backend == nil || !f.backend.Capabilities().HasContentHash() {
+		return hash.NewHashSet()
+	}
 	return hash.NewHashSet(hash.MD5)
 }
 

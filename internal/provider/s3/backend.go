@@ -23,6 +23,12 @@ var _ provider.Backend = (*Client)(nil)
 func (c *Client) Capabilities() provider.Capabilities {
 	caps := provider.DefaultCapabilities(provider.DriverS3)
 	caps.DefaultConcurrency = c.uploadConcurrency
+	if c.etagMD5Mode == etagMD5Never ||
+		(c.etagMD5Mode == etagMD5Auto && isUnstableMD5SSE(c.serverSideEncryption)) {
+		caps.PreferredHash = provider.HashNone
+	} else {
+		caps.PreferredHash = provider.HashMD5
+	}
 	if c.rateLimitQPS > 0 {
 		caps.DefaultQPS = c.rateLimitQPS
 	}
@@ -46,7 +52,7 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 	)
 
 	for {
-		page, err := c.listObjectsV2Page(ctx, prefix, "/", token, defaultListMaxKeys)
+		page, err := c.listPage(ctx, prefix, "/", token, defaultListMaxKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -100,7 +106,11 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 				return nil, fmt.Errorf("s3: invalid object key %q", obj.Key)
 			}
 
-			etag, hashAlgo, hashVal := parseETag(obj.ETag)
+			serverSideEncryption := strings.TrimSpace(obj.ServerSideEncryption)
+			if serverSideEncryption == "" {
+				serverSideEncryption = c.serverSideEncryption
+			}
+			etag, hashAlgo, hashVal := parseETagWithMode(obj.ETag, c.etagMD5Mode, serverSideEncryption)
 			entries = append(entries, provider.RemoteEntry{
 				Name:     path.Base(objKey),
 				RelPath:  objKey,
@@ -116,14 +126,14 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 		if !page.IsTruncated {
 			break
 		}
-		if page.NextContinuationToken == "" {
-			return nil, errors.New("s3: ListObjectsV2 truncated response missing continuation token")
+		if page.NextToken == "" {
+			return nil, errors.New("s3: ListObjects truncated response missing next token")
 		}
-		if _, exists := seenTokens[page.NextContinuationToken]; exists {
-			return nil, errors.New("s3: ListObjectsV2 returned a repeated continuation token")
+		if _, exists := seenTokens[page.NextToken]; exists {
+			return nil, errors.New("s3: ListObjects returned a repeated next token")
 		}
-		seenTokens[page.NextContinuationToken] = struct{}{}
-		token = page.NextContinuationToken
+		seenTokens[page.NextToken] = struct{}{}
+		token = page.NextToken
 	}
 
 	return entries, nil
@@ -152,7 +162,7 @@ func (c *Client) Stat(ctx context.Context, remotePath string) (provider.RemoteEn
 
 	// Probe whether any object exists beneath key+"/" (virtual directory or marker).
 	dirPrefix := clean + "/"
-	page, listErr := c.listObjectsV2Page(ctx, dirPrefix, "", "", 1)
+	page, listErr := c.listPage(ctx, dirPrefix, "", "", 1)
 	if listErr != nil {
 		return provider.RemoteEntry{}, listErr
 	}
@@ -217,7 +227,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, err
 	}
 
-	etag, hashAlgo, hashVal := parseETag(rawETag)
+	etag, hashAlgo, hashVal := parseETagWithMode(rawETag, c.etagMD5Mode, c.serverSideEncryption)
 	return provider.RemoteEntry{
 		Name:     path.Base(clean),
 		RelPath:  clean,
@@ -341,8 +351,8 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	}
 
 	// Single file move fast path.
-	if _, err := c.headObject(ctx, srcClean); err == nil {
-		if copyErr := c.copyObject(ctx, srcClean, dstClean); copyErr != nil {
+	if entry, err := c.headObject(ctx, srcClean); err == nil {
+		if copyErr := c.copyObjectWithSize(ctx, srcClean, dstClean, entry.Size); copyErr != nil {
 			return copyErr
 		}
 		if delErr := c.deleteObject(ctx, srcClean); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
@@ -392,7 +402,7 @@ func (c *Client) TestConnection(ctx context.Context) error {
 		return nil
 	}
 	if status == http.StatusMethodNotAllowed {
-		_, listErr := c.listObjectsV2Page(ctx, "", "/", "", 1)
+		_, listErr := c.listPage(ctx, "", "/", "", 1)
 		return listErr
 	}
 	return err

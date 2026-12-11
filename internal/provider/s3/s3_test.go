@@ -55,6 +55,12 @@ type mockRawResponse struct {
 	headers map[string]string
 }
 
+type mockListEntry struct {
+	isPrefix bool
+	key      string
+	obj      *mockObject
+}
+
 type mockS3Server struct {
 	mu sync.Mutex
 
@@ -70,25 +76,38 @@ type mockS3Server struct {
 	nextUploadN int
 
 	// Observability & fault injection knobs
-	lastAuthHeader       string
-	lastRequestHost      string
-	lastRequestPath      string
-	headBucket405        bool
-	ignoreRangeHeader    bool
-	deleteReturns404     bool
-	listPageSize         int
-	listPartsPageSize    int
-	partUploadCounts     map[int]int
-	abortedUploads       []string
-	failUploadPartHook   func(partNum int, attempt int) (status int, code string, msg string)
-	failUploadRetryAfter string
-	completeResponse     *mockRawResponse
-	forceErrorStatus     int
-	forceErrorCode       string
-	forceErrorMessage    string
-	forceRetryAfter      string
-	verifySigV4Strict    bool
-	recordedWriteHeader  map[string]string
+	lastAuthHeader            string
+	lastRequestHost           string
+	lastRequestPath           string
+	headBucket405             bool
+	ignoreRangeHeader         bool
+	deleteReturns404          bool
+	listPageSize              int
+	listPartsPageSize         int
+	listV1Requests            int
+	listV2Requests            int
+	listV2ErrorStatus         int
+	listV2ErrorCode           string
+	omitV1NextMarker          bool
+	partUploadCounts          map[int]int
+	abortedUploads            []string
+	failUploadPartHook        func(partNum int, attempt int) (status int, code string, msg string)
+	failUploadRetryAfter      string
+	copyObjectCalls           int
+	copyObjectErrorStatus     int
+	copyObjectErrorCode       string
+	uploadPartCopyCalls       int
+	uploadPartCopyUnsupported bool
+	failUploadPartCopyPart    int
+	failUploadPartCopyStatus  int
+	failUploadPartCopyCode    string
+	completeResponse          *mockRawResponse
+	forceErrorStatus          int
+	forceErrorCode            string
+	forceErrorMessage         string
+	forceRetryAfter           string
+	verifySigV4Strict         bool
+	recordedWriteHeader       map[string]string
 
 	srv *httptest.Server
 }
@@ -171,10 +190,16 @@ func (m *mockS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case http.MethodGet:
 			if q.Get("list-type") == "2" {
+				m.listV2Requests++
+				if m.listV2ErrorStatus != 0 {
+					writeS3Error(w, m.listV2ErrorStatus, m.listV2ErrorCode, "injected ListObjectsV2 failure")
+					return
+				}
 				m.handleListObjectsV2(w, q)
 				return
 			}
-			writeS3Error(w, http.StatusBadRequest, "InvalidRequest", "expected list-type=2")
+			m.listV1Requests++
+			m.handleListObjectsV1(w, q)
 			return
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -190,6 +215,10 @@ func (m *mockS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if uploadID := q.Get("uploadId"); uploadID != "" {
 		switch r.Method {
 		case http.MethodPut:
+			if copySrc := r.Header.Get("X-Amz-Copy-Source"); copySrc != "" {
+				m.handleUploadPartCopy(w, r, key, uploadID, q.Get("partNumber"), copySrc)
+				return
+			}
 			m.handleUploadPart(w, r, key, uploadID, q.Get("partNumber"), body)
 			return
 		case http.MethodGet:
@@ -212,6 +241,11 @@ func (m *mockS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleGetObject(w, r, key)
 	case http.MethodPut:
 		if copySrc := r.Header.Get("X-Amz-Copy-Source"); copySrc != "" {
+			m.copyObjectCalls++
+			if m.copyObjectErrorStatus != 0 {
+				writeS3Error(w, m.copyObjectErrorStatus, m.copyObjectErrorCode, "injected CopyObject failure")
+				return
+			}
 			m.handleCopyObject(w, r, copySrc, key)
 			return
 		}
@@ -334,10 +368,40 @@ func (m *mockS3Server) verifySignature(r *http.Request, body []byte) error {
 	return nil
 }
 
-func (m *mockS3Server) handleListObjectsV2(w http.ResponseWriter, q url.Values) {
-	prefix := q.Get("prefix")
-	delimiter := q.Get("delimiter")
-	token := q.Get("continuation-token")
+func (m *mockS3Server) listEntries(prefix, delimiter string) []mockListEntry {
+	allKeys := make([]string, 0, len(m.objects))
+	for k := range m.objects {
+		if strings.HasPrefix(k, prefix) {
+			allKeys = append(allKeys, k)
+		}
+	}
+	sort.Strings(allKeys)
+
+	var items []mockListEntry
+	seenPrefixes := make(map[string]struct{})
+	for _, k := range allKeys {
+		if delimiter != "" {
+			rest := strings.TrimPrefix(k, prefix)
+			if idx := strings.Index(rest, delimiter); idx >= 0 {
+				cp := prefix + rest[:idx+len(delimiter)]
+				// Exact directory marker matching prefix itself stays in Contents.
+				if k == prefix {
+					items = append(items, mockListEntry{key: k, obj: m.objects[k]})
+					continue
+				}
+				if _, seen := seenPrefixes[cp]; !seen {
+					seenPrefixes[cp] = struct{}{}
+					items = append(items, mockListEntry{isPrefix: true, key: cp})
+				}
+				continue
+			}
+		}
+		items = append(items, mockListEntry{key: k, obj: m.objects[k]})
+	}
+	return items
+}
+
+func (m *mockS3Server) listMaxKeys(q url.Values) int {
 	maxKeys := 1000
 	if mk := q.Get("max-keys"); mk != "" {
 		if parsed, err := strconv.Atoi(mk); err == nil && parsed > 0 {
@@ -347,41 +411,15 @@ func (m *mockS3Server) handleListObjectsV2(w http.ResponseWriter, q url.Values) 
 	if m.listPageSize > 0 && m.listPageSize < maxKeys {
 		maxKeys = m.listPageSize
 	}
+	return maxKeys
+}
 
-	allKeys := make([]string, 0, len(m.objects))
-	for k := range m.objects {
-		if strings.HasPrefix(k, prefix) {
-			allKeys = append(allKeys, k)
-		}
-	}
-	sort.Strings(allKeys)
-
-	type listItem struct {
-		isPrefix bool
-		key      string
-		obj      *mockObject
-	}
-	var items []listItem
-	seenPrefixes := make(map[string]struct{})
-	for _, k := range allKeys {
-		if delimiter != "" {
-			rest := strings.TrimPrefix(k, prefix)
-			if idx := strings.Index(rest, delimiter); idx >= 0 {
-				cp := prefix + rest[:idx+len(delimiter)]
-				// Exact directory marker matching prefix itself stays in Contents.
-				if k == prefix {
-					items = append(items, listItem{key: k, obj: m.objects[k]})
-					continue
-				}
-				if _, seen := seenPrefixes[cp]; !seen {
-					seenPrefixes[cp] = struct{}{}
-					items = append(items, listItem{isPrefix: true, key: cp})
-				}
-				continue
-			}
-		}
-		items = append(items, listItem{key: k, obj: m.objects[k]})
-	}
+func (m *mockS3Server) handleListObjectsV2(w http.ResponseWriter, q url.Values) {
+	prefix := q.Get("prefix")
+	delimiter := q.Get("delimiter")
+	token := q.Get("continuation-token")
+	maxKeys := m.listMaxKeys(q)
+	items := m.listEntries(prefix, delimiter)
 
 	start := 0
 	if token != "" {
@@ -410,10 +448,56 @@ func (m *mockS3Server) handleListObjectsV2(w http.ResponseWriter, q url.Values) 
 			res.CommonPrefixes = append(res.CommonPrefixes, s3CommonPrefix{Prefix: item.key})
 		} else {
 			res.Contents = append(res.Contents, s3ObjectEntry{
-				Key:          item.key,
-				LastModified: item.obj.modTime.UTC().Format(time.RFC3339),
-				ETag:         item.obj.etag,
-				Size:         int64(len(item.obj.data)),
+				Key:                  item.key,
+				LastModified:         item.obj.modTime.UTC().Format(time.RFC3339),
+				ETag:                 item.obj.etag,
+				Size:                 int64(len(item.obj.data)),
+				ServerSideEncryption: item.obj.sse,
+			})
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	_ = xml.NewEncoder(w).Encode(res)
+}
+
+func (m *mockS3Server) handleListObjectsV1(w http.ResponseWriter, q url.Values) {
+	prefix := q.Get("prefix")
+	delimiter := q.Get("delimiter")
+	marker := q.Get("marker")
+	maxKeys := m.listMaxKeys(q)
+	items := m.listEntries(prefix, delimiter)
+
+	start := 0
+	if marker != "" {
+		for start < len(items) && items[start].key <= marker {
+			start++
+		}
+	}
+	end := start + maxKeys
+	isTruncated := false
+	if end < len(items) {
+		isTruncated = true
+	} else {
+		end = len(items)
+	}
+
+	var res listBucketResultV1
+	res.IsTruncated = isTruncated
+	if isTruncated && !m.omitV1NextMarker && end > start {
+		res.NextMarker = items[end-1].key
+	}
+	for _, item := range items[start:end] {
+		if item.isPrefix {
+			res.CommonPrefixes = append(res.CommonPrefixes, s3CommonPrefix{Prefix: item.key})
+		} else {
+			res.Contents = append(res.Contents, s3ObjectEntry{
+				Key:                  item.key,
+				LastModified:         item.obj.modTime.UTC().Format(time.RFC3339),
+				ETag:                 item.obj.etag,
+				Size:                 int64(len(item.obj.data)),
+				ServerSideEncryption: item.obj.sse,
 			})
 		}
 	}
@@ -432,6 +516,9 @@ func (m *mockS3Server) handleHeadObject(w http.ResponseWriter, key string) {
 	w.Header().Set("ETag", obj.etag)
 	w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
 	w.Header().Set("Last-Modified", obj.modTime.UTC().Format(http.TimeFormat))
+	if obj.sse != "" {
+		w.Header().Set("X-Amz-Server-Side-Encryption", obj.sse)
+	}
 	if obj.contentType != "" {
 		w.Header().Set("Content-Type", obj.contentType)
 	}
@@ -597,6 +684,89 @@ func (m *mockS3Server) handleUploadPart(w http.ResponseWriter, r *http.Request, 
 	sess.partETags[pn] = etag
 	w.Header().Set("ETag", etag)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (m *mockS3Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Request, key, uploadID, partNumStr, rawCopySource string) {
+	m.uploadPartCopyCalls++
+	if m.uploadPartCopyUnsupported {
+		writeS3Error(w, http.StatusNotImplemented, "NotImplemented", "UploadPartCopy is not supported")
+		return
+	}
+	sess, ok := m.uploads[uploadID]
+	if !ok || sess.key != key {
+		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "upload "+uploadID+" not found")
+		return
+	}
+	pn, err := strconv.Atoi(partNumStr)
+	if err != nil || pn < 1 {
+		writeS3Error(w, http.StatusBadRequest, "InvalidPart", "invalid partNumber")
+		return
+	}
+	if m.failUploadPartCopyPart == pn {
+		status := m.failUploadPartCopyStatus
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		code := m.failUploadPartCopyCode
+		if code == "" {
+			code = "InternalError"
+		}
+		writeS3Error(w, status, code, "injected UploadPartCopy failure")
+		return
+	}
+
+	decoded, err := url.PathUnescape(rawCopySource)
+	if err != nil {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid x-amz-copy-source")
+		return
+	}
+	trimmed := strings.TrimPrefix(decoded, "/")
+	srcBucket, srcKey, ok := strings.Cut(trimmed, "/")
+	if !ok || srcBucket != m.bucket {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "copy source bucket not found")
+		return
+	}
+	srcObj, exists := m.objects[srcKey]
+	if !exists {
+		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "copy source key not found: "+srcKey)
+		return
+	}
+
+	start := int64(0)
+	end := int64(len(srcObj.data)) - 1
+	if rangeHdr := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-Range")); rangeHdr != "" {
+		spec := strings.TrimPrefix(rangeHdr, "bytes=")
+		startStr, endStr, found := strings.Cut(spec, "-")
+		if !found {
+			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid copy source range")
+			return
+		}
+		start, err = strconv.ParseInt(startStr, 10, 64)
+		if err != nil {
+			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid copy source range start")
+			return
+		}
+		end, err = strconv.ParseInt(endStr, 10, 64)
+		if err != nil {
+			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid copy source range end")
+			return
+		}
+	}
+	if start < 0 || end < start || end >= int64(len(srcObj.data)) {
+		writeS3Error(w, http.StatusBadRequest, "InvalidRange", "copy source range is outside the object")
+		return
+	}
+
+	data := append([]byte(nil), srcObj.data[start:end+1]...)
+	sum := md5.Sum(data)
+	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	sess.parts[pn] = data
+	sess.partETags[pn] = etag
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.Header().Set("ETag", etag)
+	w.WriteHeader(http.StatusOK)
+	_ = xml.NewEncoder(w).Encode(copyPartResult{ETag: etag})
 }
 
 func (m *mockS3Server) handleListParts(w http.ResponseWriter, key, uploadID, markerStr string) {
@@ -938,14 +1108,14 @@ func TestListPaginationSubdirsAndMarkers(t *testing.T) {
 
 	// Seed directory marker, nested files, and direct files.
 	files := map[string]string{
-		"photos/":               "",
-		"photos/a.jpg":          "aaa",
-		"photos/b.jpg":          "bbbb",
-		"photos/c.jpg":          "ccccc",
-		"photos/2025/img1.jpg":  "1111",
-		"photos/2026/img2.jpg":  "2222",
-		"other/root.txt":        "root",
-		"top-level-file.txt":    "top",
+		"photos/":              "",
+		"photos/a.jpg":         "aaa",
+		"photos/b.jpg":         "bbbb",
+		"photos/c.jpg":         "ccccc",
+		"photos/2025/img1.jpg": "1111",
+		"photos/2026/img2.jpg": "2222",
+		"other/root.txt":       "root",
+		"top-level-file.txt":   "top",
 	}
 	for k, v := range files {
 		if _, err := c.putObject(ctx, k, []byte(v), ""); err != nil {
@@ -985,6 +1155,214 @@ func TestListPaginationSubdirsAndMarkers(t *testing.T) {
 		if !ok || e.IsDir || e.RelPath != "photos/"+fileName || e.HashAlgo != provider.HashMD5 || len(e.Hash) != 32 || e.ETag == "" {
 			t.Fatalf("expected file %q with MD5 & ETag, got %+v", fileName, e)
 		}
+	}
+}
+
+func TestListVersionPaginationAndAutoFallback(t *testing.T) {
+	ctx := context.Background()
+	seed := func(t *testing.T, m *mockS3Server, c *Client) {
+		t.Helper()
+		for key, data := range map[string]string{
+			"a.txt":       "a",
+			"b.txt":       "b",
+			"dir/c.txt":   "c",
+			"dir/d.txt":   "d",
+			"other/e.txt": "e",
+		} {
+			if _, err := c.putObject(ctx, key, []byte(data), ""); err != nil {
+				t.Fatalf("seed %q: %v", key, err)
+			}
+		}
+	}
+
+	t.Run("v1", func(t *testing.T) {
+		m := newMockS3Server(t, "list-v1")
+		m.listPageSize = 1
+		m.omitV1NextMarker = true
+		c := newTestClient(t, m, func(o *Options) { o.ListVersion = "1" })
+		seed(t, m, c)
+
+		entries, err := c.List(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 4 {
+			t.Fatalf("List V1 entries = %d, want 4: %+v", len(entries), entries)
+		}
+		m.mu.Lock()
+		v1Calls, v2Calls := m.listV1Requests, m.listV2Requests
+		m.mu.Unlock()
+		if v1Calls < 3 || v2Calls != 0 {
+			t.Fatalf("unexpected list calls: v1=%d v2=%d", v1Calls, v2Calls)
+		}
+
+		keys, err := c.listAllKeys(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(keys) != 5 {
+			t.Fatalf("listAllKeys V1 = %v, want 5 keys", keys)
+		}
+	})
+
+	t.Run("v2", func(t *testing.T) {
+		m := newMockS3Server(t, "list-v2")
+		m.listPageSize = 1
+		c := newTestClient(t, m, func(o *Options) { o.ListVersion = "2" })
+		seed(t, m, c)
+
+		if _, err := c.List(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		v1Calls, v2Calls := m.listV1Requests, m.listV2Requests
+		m.mu.Unlock()
+		if v2Calls < 3 || v1Calls != 0 {
+			t.Fatalf("unexpected list calls: v1=%d v2=%d", v1Calls, v2Calls)
+		}
+	})
+
+	t.Run("auto fallback caches v1", func(t *testing.T) {
+		m := newMockS3Server(t, "list-auto")
+		m.listPageSize = 1
+		m.listV2ErrorStatus = http.StatusNotImplemented
+		m.listV2ErrorCode = "NotImplemented"
+		c := newTestClient(t, m, func(o *Options) { o.ListVersion = "auto" })
+		seed(t, m, c)
+
+		if _, err := c.List(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.cachedListVersion(); got != listVersionV1 {
+			t.Fatalf("cached list version = %q, want %q", got, listVersionV1)
+		}
+		if _, err := c.List(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		v1Calls, v2Calls := m.listV1Requests, m.listV2Requests
+		m.mu.Unlock()
+		if v2Calls != 1 {
+			t.Fatalf("auto fallback retried V2: calls=%d", v2Calls)
+		}
+		if v1Calls == 0 {
+			t.Fatal("auto fallback did not use V1")
+		}
+	})
+
+	t.Run("test connection fallback", func(t *testing.T) {
+		m := newMockS3Server(t, "list-conn")
+		m.headBucket405 = true
+		m.listV2ErrorStatus = http.StatusBadRequest
+		m.listV2ErrorCode = "InvalidArgument"
+		c := newTestClient(t, m, nil)
+		if err := c.TestConnection(ctx); err != nil {
+			t.Fatalf("TestConnection fallback failed: %v", err)
+		}
+	})
+}
+
+func TestETagMD5Policies(t *testing.T) {
+	md5ETag := strings.Repeat("A", 32)
+	multipartETag := md5ETag + "-3"
+	cases := []struct {
+		name     string
+		raw      string
+		mode     string
+		sse      string
+		wantAlgo provider.HashAlgo
+		wantHash string
+	}{
+		{name: "auto md5", raw: md5ETag, mode: etagMD5Auto, wantAlgo: provider.HashMD5, wantHash: strings.ToLower(md5ETag)},
+		{name: "auto kms", raw: md5ETag, mode: etagMD5Auto, sse: "aws:kms", wantAlgo: provider.HashNone},
+		{name: "auto sse-c", raw: md5ETag, mode: etagMD5Auto, sse: "SSE-C", wantAlgo: provider.HashNone},
+		{name: "always kms", raw: md5ETag, mode: etagMD5Always, sse: "aws:kms", wantAlgo: provider.HashMD5, wantHash: strings.ToLower(md5ETag)},
+		{name: "never", raw: md5ETag, mode: etagMD5Never, wantAlgo: provider.HashNone},
+		{name: "auto multipart", raw: multipartETag, mode: etagMD5Auto, wantAlgo: provider.HashNone},
+		{name: "always multipart", raw: multipartETag, mode: etagMD5Always, wantAlgo: provider.HashNone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, algo, hash := parseETagWithMode(tc.raw, tc.mode, tc.sse)
+			if algo != tc.wantAlgo || hash != tc.wantHash {
+				t.Fatalf("parseETagWithMode = (%s,%q), want (%s,%q)", algo, hash, tc.wantAlgo, tc.wantHash)
+			}
+		})
+	}
+
+	ctx := context.Background()
+	m := newMockS3Server(t, "etag-bucket")
+	cAuto := newTestClient(t, m, func(o *Options) {
+		o.ServerSideEncryption = "aws:kms"
+		o.ETagMD5Mode = "auto"
+	})
+	entry, err := cAuto.Put(ctx, "kms.bin", strings.NewReader("kms"), 3, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.HashAlgo != provider.HashNone {
+		t.Fatalf("KMS Put hash algo = %s, want none", entry.HashAlgo)
+	}
+	stat, err := cAuto.Stat(ctx, "kms.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.HashAlgo != provider.HashNone {
+		t.Fatalf("KMS Stat hash algo = %s, want none", stat.HashAlgo)
+	}
+	listed, err := cAuto.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].HashAlgo != provider.HashNone {
+		t.Fatalf("KMS List entries = %+v, want hash none", listed)
+	}
+	if cAuto.Capabilities().PreferredHash != provider.HashNone {
+		t.Fatalf("auto KMS capabilities = %+v, want hash none", cAuto.Capabilities())
+	}
+
+	cAlways := newTestClient(t, m, func(o *Options) {
+		o.ServerSideEncryption = "aws:kms"
+		o.ETagMD5Mode = "always"
+	})
+	stat, err = cAlways.Stat(ctx, "kms.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.HashAlgo != provider.HashMD5 {
+		t.Fatalf("always KMS Stat hash algo = %s, want md5", stat.HashAlgo)
+	}
+	if cAlways.Capabilities().PreferredHash != provider.HashMD5 {
+		t.Fatalf("always capabilities = %+v", cAlways.Capabilities())
+	}
+
+	cNever := newTestClient(t, m, func(o *Options) { o.ETagMD5Mode = "never" })
+	if cNever.Capabilities().PreferredHash != provider.HashNone {
+		t.Fatalf("never capabilities = %+v", cNever.Capabilities())
+	}
+}
+
+func TestNewClientValidatesS3CompatibilityOptions(t *testing.T) {
+	base := Options{
+		Endpoint:        "http://127.0.0.1:9000",
+		Bucket:          "bucket",
+		AccessKeyID:     "access",
+		SecretAccessKey: "secret",
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Options)
+	}{
+		{name: "list version", mutate: func(o *Options) { o.ListVersion = "3" }},
+		{name: "etag mode", mutate: func(o *Options) { o.ETagMD5Mode = "sometimes" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := base
+			tc.mutate(&opts)
+			if _, err := NewClient(opts); !errors.Is(err, provider.ErrInvalidS3Config) {
+				t.Fatalf("NewClient error = %v, want ErrInvalidS3Config", err)
+			}
+		})
 	}
 }
 
@@ -1433,14 +1811,45 @@ func TestErrorClassificationAndDeltaUnsupported(t *testing.T) {
 		t.Fatalf("expected ErrUnsupported from DeltaList, got %v", err)
 	}
 
-	// 403 AccessDenied -> ErrAuthExpired
+	// 403 AccessDenied -> ErrPermissionDenied
 	m.mu.Lock()
 	m.forceErrorStatus = http.StatusForbidden
 	m.forceErrorCode = "AccessDenied"
 	m.forceErrorMessage = "access denied"
 	m.mu.Unlock()
+	if _, err := c.List(ctx, ""); !errors.Is(err, provider.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied for 403 AccessDenied, got %v", err)
+	}
+
+	// 403 InvalidAccessKeyId -> ErrAuthExpired
+	m.mu.Lock()
+	m.forceErrorCode = "InvalidAccessKeyId"
+	m.forceErrorMessage = "invalid access key"
+	m.mu.Unlock()
 	if _, err := c.List(ctx, ""); !errors.Is(err, provider.ErrAuthExpired) {
-		t.Fatalf("expected ErrAuthExpired for 403, got %v", err)
+		t.Fatalf("expected ErrAuthExpired for 403 InvalidAccessKeyId, got %v", err)
+	}
+	if err := c.TestConnection(ctx); !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("expected HeadBucket 403 InvalidAccessKeyId to probe list and return ErrAuthExpired, got %v", err)
+	}
+
+	// 403 QuotaExceeded -> ErrQuotaExceeded
+	m.mu.Lock()
+	m.forceErrorCode = "QuotaExceeded"
+	m.forceErrorMessage = "quota exceeded"
+	m.mu.Unlock()
+	if _, err := c.List(ctx, ""); !errors.Is(err, provider.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for 403 QuotaExceeded, got %v", err)
+	}
+
+	// 507 without an XML code -> ErrQuotaExceeded
+	m.mu.Lock()
+	m.forceErrorStatus = http.StatusInsufficientStorage
+	m.forceErrorCode = ""
+	m.forceErrorMessage = "quota exceeded"
+	m.mu.Unlock()
+	if _, err := c.List(ctx, ""); !errors.Is(err, provider.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for 507, got %v", err)
 	}
 
 	// 401 ExpiredToken -> ErrAuthExpired

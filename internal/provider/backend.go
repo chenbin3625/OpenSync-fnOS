@@ -84,10 +84,13 @@ const (
 var (
 	ErrAuthExpired      = errors.New("provider authentication expired or invalid")
 	ErrRateLimited      = errors.New("provider rate limited")
+	ErrQuotaExceeded    = errors.New("provider quota exceeded")
+	ErrPermissionDenied = errors.New("provider permission denied")
 	ErrNotFound         = errors.New("remote entry not found")
 	ErrCursorExpired    = errors.New("delta cursor expired")
 	ErrUnsupported      = errors.New("operation unsupported by provider")
 	ErrRecoveryRequired = errors.New("remote operation requires recovery before retrying")
+	ErrInvalidS3Config  = errors.New("invalid S3 configuration")
 )
 
 // RateLimitError wraps ErrRateLimited with optional Retry-After metadata.
@@ -639,13 +642,21 @@ func parseProxySetting(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// NewHTTPClient creates an isolated *http.Client with optional proxy and TLS settings.
-// proxyURL accepts:
+// HTTPClientOptions configures an isolated provider HTTP client.
+type HTTPClientOptions struct {
+	ProxyURL           string
+	InsecureSkipVerify bool
+	Timeout            time.Duration
+	DisableHTTP2       bool
+}
+
+// NewHTTPClientWithOptions creates an isolated *http.Client with optional proxy,
+// TLS, timeout, and HTTP/2 settings. ProxyURL accepts:
 //   - "" (empty): inherits system environment proxy settings (http.ProxyFromEnvironment)
 //   - "direct": disables all proxies including environment variables
 //   - "http://...", "https://...", "socks5://...", "socks5h://...": routes through the specified proxy
-func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Duration) (*http.Client, error) {
-	raw := strings.TrimSpace(proxyURL)
+func NewHTTPClientWithOptions(opts HTTPClientOptions) (*http.Client, error) {
+	raw := strings.TrimSpace(opts.ProxyURL)
 	proxy, err := parseProxySetting(raw)
 	if err != nil {
 		return nil, err
@@ -672,17 +683,30 @@ func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Durati
 		transport.Proxy = http.ProxyURL(proxy)
 	}
 
-	if insecureSkipVerify {
+	if opts.InsecureSkipVerify {
 		if transport.TLSClientConfig == nil {
 			transport.TLSClientConfig = &tls.Config{}
 		}
 		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
+	if opts.DisableHTTP2 {
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	}
 
 	return &http.Client{
 		Transport: transport,
-		Timeout:   timeout,
+		Timeout:   opts.Timeout,
 	}, nil
+}
+
+// NewHTTPClient creates an isolated *http.Client with optional proxy and TLS settings.
+func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Duration) (*http.Client, error) {
+	return NewHTTPClientWithOptions(HTTPClientOptions{
+		ProxyURL:           proxyURL,
+		InsecureSkipVerify: insecureSkipVerify,
+		Timeout:            timeout,
+	})
 }
 
 // oneDriveForbiddenChars contains characters disallowed in OneDrive/SharePoint file names.

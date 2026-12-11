@@ -983,12 +983,12 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "s3":
-		if strings.TrimSpace(req.Config["bucket"]) == "" ||
-			strings.TrimSpace(req.Config["access_key_id"]) == "" ||
-			req.Config["secret_access_key"] == "" {
-			writeError(w, http.StatusBadRequest, "INVALID_S3_CONFIG", "S3 存储桶名称、Access Key ID 与 Secret Access Key 均为必填项")
+		normalized, err := provider.NormalizeS3Config(req.Config)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_S3_CONFIG", err.Error())
 			return
 		}
+		req.Config = normalized
 	default:
 		writeError(w, http.StatusBadRequest, "UNSUPPORTED_DRIVER", fmt.Sprintf("不支持的网盘驱动: %s", req.Driver))
 		return

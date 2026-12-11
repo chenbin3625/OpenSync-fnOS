@@ -131,53 +131,21 @@ import GuangYaPanAuthFields, {
 import { buildCloud139Config, type Cloud139AuthState } from './cloud139Config';
 import { buildCloud189Config } from './cloud189Config';
 import { buildPan115Config, type Pan115AuthState } from './pan115Config';
+import {
+  S3_PROVIDER_PRESETS,
+  applyS3PresetPatch,
+  buildS3Config,
+  buildS3VerifyPayload,
+  s3PresetFor,
+  type S3EtagMd5Default,
+  type S3ListVersionDefault,
+} from './s3Config';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
 
 const { Text } = Typography;
 
 const GDRIVE_REDIRECT_URI = 'http://127.0.0.1:53682/';
 const ONEDRIVE_REDIRECT_URI = 'http://localhost:53682/';
-
-const S3_PROVIDER_OPTIONS = [
-  { value: 'AWS', label: 'AWS S3' },
-  { value: 'Cloudflare', label: 'Cloudflare R2' },
-  { value: 'Minio', label: 'MinIO / 自建对象存储' },
-  { value: 'Alibaba', label: '阿里云 OSS' },
-  { value: 'TencentCOS', label: '腾讯云 COS' },
-  { value: 'Backblaze', label: 'Backblaze B2' },
-  { value: 'Other', label: '其他 S3 兼容' },
-];
-
-const S3_PROVIDER_HINTS: Record<string, { endpointPlaceholder: string; regionPlaceholder: string }> = {
-  AWS: {
-    endpointPlaceholder: '留空使用标准 AWS 节点（s3.<region>.amazonaws.com）',
-    regionPlaceholder: 'us-east-1',
-  },
-  Cloudflare: {
-    endpointPlaceholder: 'https://<account_id>.r2.cloudflarestorage.com',
-    regionPlaceholder: 'auto',
-  },
-  Minio: {
-    endpointPlaceholder: 'http://192.168.1.100:9000',
-    regionPlaceholder: 'us-east-1',
-  },
-  Alibaba: {
-    endpointPlaceholder: 'https://oss-cn-hangzhou.aliyuncs.com',
-    regionPlaceholder: 'oss-cn-hangzhou',
-  },
-  TencentCOS: {
-    endpointPlaceholder: 'https://cos.ap-shanghai.myqcloud.com',
-    regionPlaceholder: 'ap-shanghai',
-  },
-  Backblaze: {
-    endpointPlaceholder: 'https://s3.us-west-004.backblazeb2.com',
-    regionPlaceholder: 'us-west-004',
-  },
-  Other: {
-    endpointPlaceholder: 'https://s3.example.com',
-    regionPlaceholder: 'us-east-1',
-  },
-};
 
 const WIZARD_STEP_TITLES = ['选择云提供商', '账号认证', '任务设置', '确认摘要'] as const;
 
@@ -655,6 +623,9 @@ export interface DriverAuthState extends Cloud139AuthState, Pan115AuthState {
   s3SessionToken: string;
   s3HasSessionToken: boolean;
   s3ForcePathStyle: string;
+  s3ListVersion: S3ListVersionDefault;
+  s3DisableHttp2: boolean;
+  s3EtagMd5: S3EtagMd5Default;
   s3ChunkSize: string;
   s3StorageClass: string;
   s3Sse: string;
@@ -839,7 +810,10 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     s3HasSecret: false,
     s3SessionToken: '',
     s3HasSessionToken: false,
-    s3ForcePathStyle: '',
+    s3ForcePathStyle: 'false',
+    s3ListVersion: '2',
+    s3DisableHttp2: false,
+    s3EtagMd5: 'auto',
     s3ChunkSize: '8M',
     s3StorageClass: '',
     s3Sse: '',
@@ -1055,6 +1029,14 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     s3HasSessionToken: Boolean(cfg.session_token),
     s3ForcePathStyle:
       cfg.force_path_style === 'true' || cfg.force_path_style === 'false' ? cfg.force_path_style : '',
+    s3ListVersion: cfg.list_version === '1' || cfg.list_version === '2' ? cfg.list_version : 'auto',
+    s3DisableHttp2: cfg.disable_http2 === 'true',
+    s3EtagMd5:
+      cfg.etag_md5 === 'true' || cfg.etag_md5 === 'always' || cfg.etag_md5 === 'trust'
+        ? 'true'
+        : cfg.etag_md5 === 'false' || cfg.etag_md5 === 'never' || cfg.etag_md5 === 'untrust'
+          ? 'false'
+          : 'auto',
     s3ChunkSize: cfg.chunk_size || '8M',
     s3StorageClass: cfg.storage_class || '',
     s3Sse: cfg.server_side_encryption || '',
@@ -1487,30 +1469,7 @@ export function validateAndBuildDriverConfig(params: {
     config.hide_special_share = state.smbHideSpecialShare ? 'true' : 'false';
     config.case_insensitive = state.smbCaseInsensitive ? 'true' : 'false';
   } else if (driver === 's3') {
-    const endpoint = state.s3Endpoint.trim();
-    const region = state.s3Region.trim() || (state.s3Provider === 'Cloudflare' ? 'auto' : 'us-east-1');
-    const bucket = state.s3Bucket.trim();
-    const accessKeyId = state.s3AccessKeyId.trim();
-    if (state.s3Provider !== 'AWS' && !endpoint) {
-      return { error: '非 AWS S3 厂商请填写 Endpoint URL' };
-    }
-    if (!bucket) return { error: '请填写 S3 存储桶名称 (Bucket)' };
-    if (!accessKeyId) return { error: '请填写 Access Key ID' };
-    if (!isEdit && !state.s3SecretAccessKey) {
-      return { error: '请填写 Secret Access Key' };
-    }
-    config.provider = state.s3Provider || 'AWS';
-    if (isEdit || endpoint) config.endpoint = endpoint;
-    config.region = region;
-    config.bucket = bucket;
-    config.access_key_id = accessKeyId;
-    if (state.s3SecretAccessKey) config.secret_access_key = state.s3SecretAccessKey;
-    if (state.s3SessionToken.trim()) config.session_token = state.s3SessionToken.trim();
-    if (isEdit || state.s3ForcePathStyle) config.force_path_style = state.s3ForcePathStyle;
-    config.chunk_size = state.s3ChunkSize.trim() || '8M';
-    if (isEdit || state.s3StorageClass.trim()) config.storage_class = state.s3StorageClass.trim();
-    if (isEdit || state.s3Sse.trim()) config.server_side_encryption = state.s3Sse.trim();
-    config.insecure_skip_verify = state.s3Insecure ? 'true' : 'false';
+    return buildS3Config(state, isEdit);
   }
 
   return { config };
@@ -2250,7 +2209,7 @@ export function DriverAuthPanel({
     const endpoint = state.s3Endpoint.trim();
     const bucket = state.s3Bucket.trim();
     const accessKeyId = state.s3AccessKeyId.trim();
-    if (state.s3Provider !== 'AWS' && !endpoint) {
+    if (s3PresetFor(state.s3Provider).endpointRequired && !endpoint) {
       notify.warning('非 AWS S3 厂商请先填写 Endpoint URL');
       return;
     }
@@ -2271,18 +2230,7 @@ export function DriverAuthPanel({
       return;
     }
 
-    const payload: S3VerifyPayload = {
-      provider: state.s3Provider || undefined,
-      endpoint: endpoint || undefined,
-      region: state.s3Region.trim() || undefined,
-      bucket,
-      access_key_id: accessKeyId,
-      secret_access_key: state.s3SecretAccessKey,
-      session_token: state.s3SessionToken.trim() || undefined,
-      force_path_style: state.s3ForcePathStyle || undefined,
-      insecure_skip_verify: state.s3Insecure,
-      proxy_url: proxyUrl.trim() || undefined,
-    };
+    const payload: S3VerifyPayload = buildS3VerifyPayload(state, proxyUrl);
 
     setS3Verifying(true);
     try {
@@ -4505,8 +4453,12 @@ export function DriverAuthPanel({
   }
 
   // S3 Object Storage
-  const s3Hint = S3_PROVIDER_HINTS[state.s3Provider] ?? S3_PROVIDER_HINTS.Other;
-  const endpointRequired = state.s3Provider !== 'AWS';
+  const s3Preset = s3PresetFor(state.s3Provider);
+  const endpointRequired = s3Preset.endpointRequired;
+  const s3ProviderOptions = S3_PROVIDER_PRESETS.map(({ value, label }) => ({ value, label }));
+  if (!S3_PROVIDER_PRESETS.some((preset) => preset.value === state.s3Provider)) {
+    s3ProviderOptions.push({ value: state.s3Provider, label: `${state.s3Provider}（保留原厂商）` });
+  }
   const clearS3Verify = () => {
     if (s3VerifyResult) setS3VerifyResult(null);
   };
@@ -4532,27 +4484,22 @@ export function DriverAuthPanel({
           value={state.s3Provider}
           onChange={(val) => {
             const nextProvider = String(val ?? 'AWS');
-            const patch: Partial<DriverAuthState> = { s3Provider: nextProvider };
-            if (!isEdit) {
-              if (
-                nextProvider === 'Cloudflare' &&
-                (!state.s3Region.trim() || state.s3Region.trim() === 'us-east-1')
-              ) {
-                patch.s3Region = 'auto';
-              } else if (nextProvider !== 'Cloudflare' && state.s3Region.trim() === 'auto') {
-                patch.s3Region = 'us-east-1';
-              }
-            }
-            onChange(patch);
+            onChange(applyS3PresetPatch(nextProvider));
             clearS3Verify();
           }}
-          optionList={S3_PROVIDER_OPTIONS}
+          optionList={s3ProviderOptions}
         />
+        <Text
+          size="small"
+          type={state.s3Provider === 'TencentCOS' ? 'warning' : 'tertiary'}
+        >
+          {s3Preset.note}
+        </Text>
       </div>
 
       <div className="cs-grid-2">
         <div style={FIELD_STYLE}>
-          <label style={LABEL_STYLE}>Endpoint URL{endpointRequired ? ' *' : '（AWS 可留空）'}</label>
+          <label style={LABEL_STYLE}>Endpoint URL{endpointRequired ? ' *' : '（可留空）'}</label>
           <Input
             className="cs-mono"
             value={state.s3Endpoint}
@@ -4560,7 +4507,7 @@ export function DriverAuthPanel({
               onChange({ s3Endpoint: val });
               clearS3Verify();
             }}
-            placeholder={s3Hint.endpointPlaceholder}
+            placeholder={s3Preset.endpointHint}
           />
         </div>
         <div style={FIELD_STYLE}>
@@ -4572,7 +4519,7 @@ export function DriverAuthPanel({
               onChange({ s3Region: val });
               clearS3Verify();
             }}
-            placeholder={s3Hint.regionPlaceholder}
+            placeholder={s3Preset.regionDefault}
           />
         </div>
       </div>
@@ -4679,7 +4626,7 @@ export function DriverAuthPanel({
       )}
 
       <Collapse>
-        <Collapse.Panel header="S3 高级传输选项（寻址风格 / 分片大小 / 存储类型）" itemKey="s3-adv">
+        <Collapse.Panel header="S3 高级传输选项（寻址 / 列表 / ETag / HTTP/2 / 分片 / 存储）" itemKey="s3-adv">
           <div style={SECTION_STYLE}>
             <div className="cs-grid-2">
               <div style={FIELD_STYLE}>
@@ -4727,6 +4674,51 @@ export function DriverAuthPanel({
                   placeholder="如 AES256 / aws:kms"
                 />
               </div>
+            </div>
+            <div className="cs-grid-2">
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>对象列表版本 (list_version)</label>
+                <Select
+                  style={{ width: '100%' }}
+                  value={state.s3ListVersion}
+                  onChange={(val) => {
+                    onChange({ s3ListVersion: String(val ?? 'auto') as S3ListVersionDefault });
+                    clearS3Verify();
+                  }}
+                  optionList={[
+                    { value: 'auto', label: '自动（按厂商预设）' },
+                    { value: '1', label: 'V1（ListObjects）' },
+                    { value: '2', label: 'V2（ListObjectsV2）' },
+                  ]}
+                />
+              </div>
+              <div style={FIELD_STYLE}>
+                <label style={LABEL_STYLE}>ETag MD5 信任策略 (etag_md5)</label>
+                <Select
+                  style={{ width: '100%' }}
+                  value={state.s3EtagMd5}
+                  onChange={(val) => {
+                    onChange({ s3EtagMd5: String(val ?? 'auto') as S3EtagMd5Default });
+                    clearS3Verify();
+                  }}
+                  optionList={[
+                    { value: 'auto', label: '自动（推荐）' },
+                    { value: 'true', label: '信任（ETag 为 MD5）' },
+                    { value: 'false', label: '不信任（忽略 ETag）' },
+                  ]}
+                />
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Switch
+                checked={state.s3DisableHttp2}
+                onChange={(checked) => {
+                  onChange({ s3DisableHttp2: checked });
+                  clearS3Verify();
+                }}
+                size="small"
+              />
+              <Text size="small">禁用 HTTP/2（火山引擎 TOS 等兼容性要求）</Text>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <Switch

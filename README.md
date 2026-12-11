@@ -164,7 +164,7 @@ OpenSync 只能访问你在 fnOS 中明确授权的共享目录。
 | WebDAV | 账号密码 / Bearer Token / 坚果云应用密码 | 支持 | 支持 | Nextcloud、OwnCloud、OpenList、坚果云分页预设 |
 | SFTP | 密码 / PEM 私钥 | 支持 | 支持 | 首次连接记录主机公钥 |
 | SMB | 账号密码 | 支持 | 支持 | 局域网 NAS / Windows 共享 |
-| S3 | Access Key / Secret Key | 支持 | 支持 | AWS、R2、MinIO、OSS 等 |
+| S3 | Access Key / Secret Key | 支持 | 支持 | AWS、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS、Backblaze B2、Ceph、SeaweedFS、Garage、RustFS、华为云 OBS、火山引擎 TOS 等 |
 
 详细的账号申请与参数填写说明见 [多云盘接入指南](docs/QUARK_AND_ONEDRIVE_GUIDE.md)。
 

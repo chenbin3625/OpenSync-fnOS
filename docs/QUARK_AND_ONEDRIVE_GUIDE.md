@@ -325,23 +325,33 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 
 ### 1. 主流 S3 服务商配置参考
 
-| 服务商 | `Endpoint` 示例 | `Region` 示例 | Path-Style 说明 |
-| --- | --- | --- | --- |
-| **AWS S3** | 留空（自动按 Region 生成 `https://s3.<region>.amazonaws.com`） | `us-east-1` / `ap-northeast-1` | 自动使用 Virtual-Host |
-| **Cloudflare R2** | `https://<account_id>.r2.cloudflarestorage.com` | `auto` | 自动识别兼容（或设为 `true`） |
-| **MinIO（自建）** | `http://<NAS或服务器IP>:9000` | `us-east-1` | 对 IP / `localhost` / MinIO 自动启用 Path-Style；局域网自签名证书可按需开启 `insecure_skip_verify` |
-| **阿里云 OSS** | `https://oss-cn-hangzhou.aliyuncs.com` | `oss-cn-hangzhou` | 建议使用 Virtual-Host（`force_path_style` 留空或 `false`） |
-| **腾讯云 COS** | `https://cos.ap-guangzhou.myqcloud.com` | `ap-guangzhou` | 建议使用 Virtual-Host |
-| **Backblaze B2** | `https://s3.us-west-004.backblazeb2.com` | `us-west-004` | 自动兼容 |
+| 服务商 | `Endpoint` 示例 | `Region` 默认值 | Path-Style | `list_version` | `disable_http2` | `etag_md5` |
+| --- | --- | --- | --- | :---: | :---: | :---: |
+| **AWS S3** | 留空（按 Region 生成 `https://s3.<region>.amazonaws.com`） | `us-east-1` | `false` | `2` | 否 | `auto` |
+| **Cloudflare R2** | `https://<account_id>.r2.cloudflarestorage.com` | `auto` | `true` | `2` | 否 | `auto` |
+| **MinIO（自建）** | `http://<NAS或服务器IP>:9000` | `us-east-1` | `true` | `2` | 否 | `auto` |
+| **阿里云 OSS** | `https://oss-cn-hangzhou.aliyuncs.com` | `oss-cn-hangzhou` | `false` | `2` | 否 | `auto` |
+| **腾讯云 COS** | `https://cos.ap-guangzhou.myqcloud.com` | `ap-guangzhou` | `false` | `1` | 否 | `auto` |
+| **Backblaze B2** | `https://s3.us-west-004.backblazeb2.com` | `us-west-004` | `false` | `2` | 否 | `auto` |
+| **Ceph RGW** | `https://s3.example.com` | `us-east-1` | `true` | `1` | 否 | `auto` |
+| **SeaweedFS** | `http://<NAS或服务器IP>:8333` | `us-east-1` | `true` | `1` | 否 | `auto` |
+| **Garage** | `http://<NAS或服务器IP>:3900` | `garage` | `true` | `2` | 否 | `auto` |
+| **RustFS** | `http://<NAS或服务器IP>:9000` | `us-east-1` | `true` | `2` | 否 | `auto` |
+| **华为云 OBS** | `https://obs.cn-north-4.myhuaweicloud.com` | `cn-north-4` | `false` | `1` | 否 | `auto` |
+| **火山引擎 TOS** | `https://tos-s3-cn-beijing.volces.com` | `cn-beijing` | `false` | `2` | 是 | `auto` |
+| **其他 S3 兼容** | `https://s3.example.com` | `us-east-1` | `true` | `auto` | 否 | `auto` |
 
 ### 2. 必填与高级参数说明
 
 进入 **网盘管理 → 添加网盘 → S3 对象存储**：
 
-- **基础字段**：`bucket`（存储桶名）、`access_key_id`、`secret_access_key`、`endpoint`、`region`（留空默认 `us-east-1`）；支持选填临时凭证 **`session_token`**。
+- **基础字段**：`bucket`（存储桶名）、`access_key_id`、`secret_access_key`、`endpoint`、`region`（留空时使用所选预设的默认值）；除 AWS S3 外，Endpoint 均为必填。支持选填临时凭证 **`session_token`**。
 - **一键校验**：点击 **「测试 / 校验 S3 配置」**（调用 `POST /api/v1/remotes/s3/verify`），校验签名鉴权与存储桶访问权限。
 - **高级选项**：
   - `force_path_style`：留空自动智能识别（对 MinIO、IP 地址、`localhost` 等自动启用 Path-Style，AWS/OSS/COS 默认 Virtual-Host），也可显式设为 `true` 或 `false`；
+  - `list_version`：可选 `auto`、`1`、`2`；Ceph、SeaweedFS、腾讯云 COS 与华为云 OBS 默认使用 V1，其余预设默认 V2 或自动；
+  - `disable_http2`：火山引擎 TOS 默认禁用 HTTP/2，其他预设默认启用；
+  - `etag_md5`：可选自动、信任、不信任；部分网关的分片对象 ETag 不是 MD5，误用会导致校验失败，通常保持自动即可；
   - `chunk_size`：分片上传每片大小，默认 `8 MiB`（符合 S3 规范最低 `5 MiB`）；
   - `upload_concurrency`：单文件并发上传分片数，默认 `3`（上限 `16`）；
   - `acl`、`storage_class`、`server_side_encryption`、`directory_markers`：按云厂商策略按需填写；
@@ -352,6 +362,14 @@ OneDrive 对文件名有严格的保留字符规范，`opensync` 在上传前会
 - **分片上传 + `ListParts` 跨重启断点续传**：超过分片阈值的大文件自动走 S3 Multipart Upload；非加密任务下，执行器在 `<dataDir>/upload_resume/` 保存 `UploadId` 与文件头指纹，中断或重启后驱动调用 S3 `ListParts` 核对云端已落盘分片并直接跳过已传分片续传，大幅节省大文件流量。
 - **服务端移动（`CopyObject + DeleteObject`）**：本地改名或跨目录移动时，S3 驱动直接在云端完成对象复制并清理旧键，零 NAS 上下行流量。
 - **端到端加密**：完整支持 `rclone crypt` 包装；脱离 `opensync` 时可直接使用官方 `rclone` 的 `s3` + `crypt` 后端在线解密恢复（详见 [rclone crypt 独立解密恢复指南](RCLONE_CRYPT_DECRYPT.md)）。
+
+### 4. 兼容性限制
+
+- **大于 5 GiB 的对象移动**：S3 `CopyObject` 单次复制上限为 5 GiB，超过该大小必须使用 `UploadPartCopy` 分段复制；服务端未实现 `UploadPartCopy` 时，移动会明确失败。
+- **华为云 PFS**：并行文件系统请使用 `list_version=1`；华为云 OBS 预设已默认 V1，PFS 场景不要改为 V2。
+- **火山引擎 TOS**：按官方 rclone 指南禁用 HTTP/2（`disable_http2=true`），否则可能出现连接或传输异常。
+- **Garage**：`region` 必须与 Garage 服务端配置中的 `s3_region` 完全一致，预设默认值为 `garage`。
+- **自签名证书**：局域网 MinIO、Ceph 等服务使用自签名 HTTPS 时，可临时开启 `insecure_skip_verify`；生产环境建议改用受信任证书。
 
 ---
 

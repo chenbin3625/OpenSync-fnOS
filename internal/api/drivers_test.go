@@ -28,6 +28,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/pan123"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/quark"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/s3"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
@@ -1351,7 +1352,7 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 		t.Fatalf("unexpected s3 verify response: %+v", vResp.Data)
 	}
 
-	// 2. Auth failure -> 401 S3_AUTH_EXPIRED.
+	// 2. 403 InvalidAccessKeyId -> 401 S3_AUTH_EXPIRED.
 	badAuthBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_BAD","secret_access_key":"SECRET_BAD","proxy_url":"direct"}`, s3Srv.URL)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(badAuthBody)))
@@ -1374,7 +1375,7 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 		t.Fatalf("expected 400 S3_CONFIG_INVALID, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Saved S3 remote test endpoint -> ok:true with bucket & endpoint, and auth_expired mapping on bad key.
+	// 5. Saved S3 remote test endpoint -> ok:true with bucket & endpoint, and error mapping on bad key.
 	goodRem := store.Remote{
 		ID:       "s3-rem-ok",
 		Name:     "S3 Saved OK",
@@ -1784,5 +1785,212 @@ func TestCloud189CreateEditValidationAndRootClear(t *testing.T) {
 	}
 	if stored.Config["root_folder_id"] != "-11" {
 		t.Fatalf("root_folder_id = %q, want cleared default -11", stored.Config["root_folder_id"])
+	}
+}
+
+func TestS3PresetNormalizationOnCreateAndUpdate(t *testing.T) {
+	_, st, cipher, handler := newDriversTestServer(t)
+	ctx := context.Background()
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	createRemote := func(t *testing.T, body string) store.Remote {
+		t.Helper()
+		rec := request(http.MethodPost, "/api/v1/remotes", body)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create remote failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Data store.Remote `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode create response: %v", err)
+		}
+		return resp.Data
+	}
+
+	created := createRemote(t, `{"name":"S3 Normalize","driver":"s3","proxy_url":"direct","config":{"provider":"minio","endpoint":"http://127.0.0.1:9000","bucket":"photos","access_key_id":"AK","secret_access_key":"SK"}}`)
+	stored, err := st.GetRemote(ctx, cipher, created.ID)
+	if err != nil {
+		t.Fatalf("GetRemote: %v", err)
+	}
+	for key, want := range map[string]string{
+		"provider": "Minio", "region": "us-east-1", "force_path_style": "true",
+		"list_version": "2", "disable_http2": "false", "etag_md5": "auto",
+	} {
+		if stored.Config[key] != want {
+			t.Fatalf("created config[%q] = %q, want %q (%+v)", key, stored.Config[key], want, stored.Config)
+		}
+	}
+
+	rec := request(http.MethodPut, "/api/v1/remotes/"+created.ID,
+		`{"config":{"provider":"Cloudflare","endpoint":"https://account.r2.cloudflarestorage.com"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch to Cloudflare failed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(ctx, cipher, created.ID)
+	if err != nil {
+		t.Fatalf("GetRemote after Cloudflare: %v", err)
+	}
+	for key, want := range map[string]string{
+		"provider": "Cloudflare", "endpoint": "https://account.r2.cloudflarestorage.com",
+		"region": "auto", "force_path_style": "true", "list_version": "2",
+		"disable_http2": "false", "etag_md5": "auto",
+	} {
+		if stored.Config[key] != want {
+			t.Fatalf("Cloudflare config[%q] = %q, want %q (%+v)", key, stored.Config[key], want, stored.Config)
+		}
+	}
+
+	rec = request(http.MethodPut, "/api/v1/remotes/"+created.ID, `{"config":{"provider":"AWS"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch to AWS failed: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, err = st.GetRemote(ctx, cipher, created.ID)
+	if err != nil {
+		t.Fatalf("GetRemote after AWS: %v", err)
+	}
+	for key, want := range map[string]string{
+		"provider": "AWS", "endpoint": "", "region": "us-east-1",
+		"force_path_style": "false", "list_version": "2", "disable_http2": "false",
+	} {
+		if stored.Config[key] != want {
+			t.Fatalf("AWS config[%q] = %q, want %q (%+v)", key, stored.Config[key], want, stored.Config)
+		}
+	}
+
+	rec = request(http.MethodPut, "/api/v1/remotes/"+created.ID, `{"config":{"provider":"Cloudflare"}}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_S3_CONFIG") {
+		t.Fatalf("Cloudflare without endpoint: got %d %s, want 400 INVALID_S3_CONFIG", rec.Code, rec.Body.String())
+	}
+
+	explicit := createRemote(t, `{"name":"S3 Explicit","driver":"s3","proxy_url":"direct","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","region":"eu-central-1","force_path_style":"false","list_version":"1","disable_http2":"true","etag_md5":"off","bucket":"photos","access_key_id":"AK","secret_access_key":"SK"}}`)
+	stored, err = st.GetRemote(ctx, cipher, explicit.ID)
+	if err != nil {
+		t.Fatalf("GetRemote explicit: %v", err)
+	}
+	for key, want := range map[string]string{
+		"region": "eu-central-1", "force_path_style": "false", "list_version": "1",
+		"disable_http2": "true", "etag_md5": "never",
+	} {
+		if stored.Config[key] != want {
+			t.Fatalf("explicit config[%q] = %q, want %q", key, stored.Config[key], want)
+		}
+	}
+
+	for name, body := range map[string]string{
+		"bad endpoint":     `{"name":"Bad S3","driver":"s3","config":{"provider":"Minio","endpoint":"ftp://host","bucket":"b","access_key_id":"AK","secret_access_key":"SK"}}`,
+		"missing secret":   `{"name":"Bad S3","driver":"s3","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","bucket":"b","access_key_id":"AK"}}`,
+		"bad list version": `{"name":"Bad S3","driver":"s3","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","list_version":"3","bucket":"b","access_key_id":"AK","secret_access_key":"SK"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := request(http.MethodPost, "/api/v1/remotes", body)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_S3_CONFIG") {
+				t.Fatalf("got %d %s, want 400 INVALID_S3_CONFIG", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestS3VerifyNormalizationAndErrorMapping(t *testing.T) {
+	srv, _, _, handler := newDriversTestServer(t)
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		bucket, _, _ := strings.Cut(trimmed, "/")
+		w.Header().Set("Content-Type", "application/xml")
+		switch bucket {
+		case "denied":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+		case "quota":
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusInsufficientStorage)
+			_, _ = w.Write([]byte(`<Error><Code>QuotaExceeded</Code><Message>quota exceeded</Message></Error>`))
+		case "missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchBucket</Code><Message>missing</Message></Error>`))
+		case "badkey":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Error><Code>InvalidAccessKeyId</Code><Message>bad key</Message></Error>`))
+		case "unauthorized":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<Error><Code>InvalidAccessKeyId</Code><Message>bad key</Message></Error>`))
+		case "boom":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`<Error><Code>InternalError</Code><Message>boom</Message></Error>`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer s3Srv.Close()
+
+	var captured s3.Options
+	srv.s3VerifyOptionsHook = func(opts *s3.Options) {
+		captured = *opts
+	}
+	verify := func(t *testing.T, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(body)))
+		return rec
+	}
+
+	body := fmt.Sprintf(`{"provider":"minio","endpoint":%q,"bucket":"ok","access_key_id":"AK","secret_access_key":"SK","proxy_url":"direct"}`, s3Srv.URL)
+	rec := verify(t, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("s3 verify failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if captured.Provider != "Minio" || captured.Region != "us-east-1" ||
+		captured.ForcePathStyle == nil || !*captured.ForcePathStyle ||
+		captured.ListVersion != "2" || captured.DisableHTTP2 || captured.ETagMD5Mode != "auto" {
+		t.Fatalf("unexpected normalized verify options: %+v", captured)
+	}
+
+	body = fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"bucket":"ok","access_key_id":"AK","secret_access_key":"SK","list_version":"1","disable_http2":true,"proxy_url":"direct"}`, s3Srv.URL)
+	rec = verify(t, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("s3 verify with extended options failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if captured.ListVersion != "1" || !captured.DisableHTTP2 {
+		t.Fatalf("extended verify options = %+v", captured)
+	}
+	if !strings.Contains(rec.Body.String(), `"list_version":"1"`) || !strings.Contains(rec.Body.String(), `"disable_http2":true`) {
+		t.Fatalf("verify response missing effective options: %s", rec.Body.String())
+	}
+
+	errorCases := []struct {
+		bucket string
+		status int
+		code   string
+	}{
+		{bucket: "denied", status: http.StatusForbidden, code: "S3_PERMISSION_DENIED"},
+		{bucket: "quota", status: http.StatusInsufficientStorage, code: "S3_QUOTA_EXCEEDED"},
+		{bucket: "missing", status: http.StatusNotFound, code: "S3_BUCKET_NOT_FOUND"},
+		{bucket: "badkey", status: http.StatusUnauthorized, code: "S3_AUTH_EXPIRED"},
+		{bucket: "unauthorized", status: http.StatusUnauthorized, code: "S3_AUTH_EXPIRED"},
+		{bucket: "boom", status: http.StatusBadGateway, code: "S3_VERIFY_FAILED"},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.bucket, func(t *testing.T) {
+			body := fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"bucket":%q,"access_key_id":"AK","secret_access_key":"SK","proxy_url":"direct"}`, s3Srv.URL, tc.bucket)
+			rec := verify(t, body)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) {
+				t.Fatalf("got %d %s, want %d %s", rec.Code, rec.Body.String(), tc.status, tc.code)
+			}
+		})
+	}
+
+	rec = verify(t, fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"bucket":"ok","access_key_id":"AK","secret_access_key":"SK"}`, "ftp://host"))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "S3_CONFIG_INVALID") {
+		t.Fatalf("bad endpoint: got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = verify(t, fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"access_key_id":"AK","secret_access_key":"SK"}`, s3Srv.URL))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "S3_CONFIG_INVALID") {
+		t.Fatalf("missing bucket: got %d %s", rec.Code, rec.Body.String())
 	}
 }

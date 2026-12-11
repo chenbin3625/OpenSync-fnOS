@@ -51,6 +51,8 @@ func isScanRetryableError(err error) bool {
 		return false
 	}
 	if errors.Is(err, provider.ErrAuthExpired) ||
+		errors.Is(err, provider.ErrPermissionDenied) ||
+		errors.Is(err, provider.ErrQuotaExceeded) ||
 		errors.Is(err, provider.ErrNotFound) ||
 		errors.Is(err, provider.ErrCursorExpired) ||
 		errors.Is(err, provider.ErrUnsupported) ||

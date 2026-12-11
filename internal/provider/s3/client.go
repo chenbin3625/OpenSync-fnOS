@@ -44,6 +44,13 @@ type Client struct {
 	uploadConcurrency    int
 	directoryMarkers     bool
 	rateLimitQPS         float64
+	listVersion          string
+	etagMD5Mode          string
+	disableHTTP2         bool
+	singleCopyLimit      int64
+
+	listVersionMu       sync.Mutex
+	resolvedListVersion string
 
 	httpClient *http.Client
 	limiter    *tokenBucket
@@ -69,6 +76,14 @@ func NewClient(opts Options) (*Client, error) {
 	region := strings.TrimSpace(opts.Region)
 	if region == "" {
 		region = DefaultRegion
+	}
+	listVersion, err := normalizeListVersion(opts.ListVersion)
+	if err != nil {
+		return nil, err
+	}
+	etagMD5Mode, err := normalizeETagMD5Mode(opts.ETagMD5Mode)
+	if err != nil {
+		return nil, err
 	}
 
 	endpoint := strings.TrimSpace(opts.Endpoint)
@@ -122,7 +137,11 @@ func NewClient(opts Options) (*Client, error) {
 
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
+		httpClient, err = provider.NewHTTPClientWithOptions(provider.HTTPClientOptions{
+			ProxyURL:           opts.ProxyURL,
+			InsecureSkipVerify: opts.InsecureSkipVerify,
+			DisableHTTP2:       opts.DisableHTTP2,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("s3: configure http client: %w", err)
 		}
@@ -146,11 +165,41 @@ func NewClient(opts Options) (*Client, error) {
 		uploadConcurrency:    uploadConc,
 		directoryMarkers:     opts.DirectoryMarkers,
 		rateLimitQPS:         opts.RateLimitQPS,
+		listVersion:          listVersion,
+		etagMD5Mode:          etagMD5Mode,
+		disableHTTP2:         opts.DisableHTTP2,
+		singleCopyLimit:      defaultSingleCopyLimit,
 		httpClient:           httpClient,
 		limiter:              newTokenBucket(opts.RateLimitQPS),
 		pacer:                opts.Pacer,
 		now:                  time.Now,
 	}, nil
+}
+
+func normalizeListVersion(raw string) (string, error) {
+	version := strings.ToLower(strings.TrimSpace(raw))
+	if version == "" {
+		version = listVersionAuto
+	}
+	switch version {
+	case listVersionAuto, listVersionV1, listVersionV2:
+		return version, nil
+	default:
+		return "", fmt.Errorf("%w: list_version must be auto, 1, or 2 (got %q)", provider.ErrInvalidS3Config, raw)
+	}
+}
+
+func normalizeETagMD5Mode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		mode = etagMD5Auto
+	}
+	switch mode {
+	case etagMD5Auto, etagMD5Always, etagMD5Never:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("%w: etag_md5_mode must be auto, always, or never (got %q)", provider.ErrInvalidS3Config, raw)
+	}
 }
 
 // Pacer returns the shared account-level AdaptivePacer if configured.
@@ -333,10 +382,22 @@ func (c *Client) parseErrorResponse(op string, resp *http.Response, body []byte)
 		Operation:  op,
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("%w: %w", provider.ErrAuthExpired, apiErr)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return &provider.RateLimitError{
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
+			Message:    apiErr.Error(),
+		}
+	}
+
 	switch apiErr.Code {
-	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken", "AccessDenied",
+	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken",
 		"InvalidToken", "TokenRefreshRequired", "AccountProblem":
 		return fmt.Errorf("%w: %w", provider.ErrAuthExpired, apiErr)
+	case "QuotaExceeded", "BucketQuotaExceeded", "StorageQuotaExceeded", "InsufficientCapacity":
+		return fmt.Errorf("%w: %w", provider.ErrQuotaExceeded, apiErr)
 	case "SlowDown", "RequestLimitExceeded", "Throttling", "ThrottlingException",
 		"TooManyRequests", "ServiceUnavailable":
 		return &provider.RateLimitError{
@@ -348,13 +409,10 @@ func (c *Client) parseErrorResponse(op string, resp *http.Response, body []byte)
 	}
 
 	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("%w: %w", provider.ErrAuthExpired, apiErr)
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		return &provider.RateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
-			Message:    apiErr.Error(),
-		}
+	case http.StatusForbidden:
+		return fmt.Errorf("%w: %w", provider.ErrPermissionDenied, apiErr)
+	case http.StatusInsufficientStorage:
+		return fmt.Errorf("%w: %w", provider.ErrQuotaExceeded, apiErr)
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: %w", provider.ErrNotFound, apiErr)
 	default:
@@ -372,10 +430,155 @@ func (c *Client) headBucket(ctx context.Context) (int, error) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp.StatusCode, nil
 	}
+	if resp.StatusCode == http.StatusForbidden {
+		// S3 HEAD responses do not carry an XML error body. Probe a one-object
+		// list so InvalidAccessKeyId/QuotaExceeded/AccessDenied can be
+		// distinguished instead of treating every 403 as a permission error.
+		_ = resp.Body.Close()
+		if _, listErr := c.listPage(ctx, "", "", "", 1); listErr != nil {
+			return resp.StatusCode, listErr
+		}
+	}
 	return resp.StatusCode, c.parseErrorResponse("HeadBucket", resp, nil)
 }
 
-func (c *Client) listObjectsV2Page(
+func (c *Client) cachedListVersion() string {
+	c.listVersionMu.Lock()
+	defer c.listVersionMu.Unlock()
+	return c.resolvedListVersion
+}
+
+func (c *Client) cacheListVersion(version string) {
+	c.listVersionMu.Lock()
+	c.resolvedListVersion = version
+	c.listVersionMu.Unlock()
+}
+
+func (c *Client) listPage(
+	ctx context.Context,
+	prefix string,
+	delimiter string,
+	token string,
+	maxKeys int,
+) (*listPageResult, error) {
+	version := c.listVersion
+	if version == listVersionAuto {
+		version = c.cachedListVersion()
+		if version == "" {
+			page, err := c.listPageV2(ctx, prefix, delimiter, token, maxKeys)
+			if err == nil {
+				c.cacheListVersion(listVersionV2)
+				return page, nil
+			}
+			if !isListV2CompatibilityError(err) {
+				return nil, err
+			}
+			page, err = c.listPageV1(ctx, prefix, delimiter, token, maxKeys)
+			if err != nil {
+				return nil, err
+			}
+			c.cacheListVersion(listVersionV1)
+			return page, nil
+		}
+	}
+
+	switch version {
+	case listVersionV1:
+		return c.listPageV1(ctx, prefix, delimiter, token, maxKeys)
+	case listVersionV2:
+		return c.listPageV2(ctx, prefix, delimiter, token, maxKeys)
+	default:
+		return nil, fmt.Errorf("s3: invalid list version %q", version)
+	}
+}
+
+func isListV2CompatibilityError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.StatusCode == http.StatusMethodNotAllowed || apiErr.StatusCode == http.StatusNotImplemented {
+		return true
+	}
+	switch apiErr.Code {
+	case "NotImplemented", "NotSupported", "UnsupportedOperation",
+		"InvalidRequest", "MethodNotAllowed", "InvalidArgument":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) listPageV2(
+	ctx context.Context,
+	prefix string,
+	delimiter string,
+	continuationToken string,
+	maxKeys int,
+) (*listPageResult, error) {
+	parsed, err := c.fetchListObjectsV2(ctx, prefix, delimiter, continuationToken, maxKeys)
+	if err != nil {
+		return nil, err
+	}
+	return &listPageResult{
+		Contents:       parsed.Contents,
+		CommonPrefixes: parsed.CommonPrefixes,
+		IsTruncated:    parsed.IsTruncated,
+		NextToken:      parsed.NextContinuationToken,
+	}, nil
+}
+
+func (c *Client) listPageV1(
+	ctx context.Context,
+	prefix string,
+	delimiter string,
+	marker string,
+	maxKeys int,
+) (*listPageResult, error) {
+	q := url.Values{}
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	if delimiter != "" {
+		q.Set("delimiter", delimiter)
+	}
+	if marker != "" {
+		q.Set("marker", marker)
+	}
+	if maxKeys > 0 {
+		q.Set("max-keys", strconv.Itoa(maxKeys))
+	}
+
+	resp, err := c.doRequest(ctx, http.MethodGet, "", q, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if readErr != nil {
+		return nil, fmt.Errorf("s3: read ListObjectsV1 response: %w", readErr)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, c.parseErrorResponse("ListObjectsV1", resp, body)
+	}
+
+	var parsed listBucketResultV1
+	if err := xml.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("s3: decode ListObjectsV1 XML: %w", err)
+	}
+	nextToken := strings.TrimSpace(parsed.NextMarker)
+	if nextToken == "" && parsed.IsTruncated {
+		nextToken = lastListMarker(parsed.Contents, parsed.CommonPrefixes)
+	}
+	return &listPageResult{
+		Contents:       parsed.Contents,
+		CommonPrefixes: parsed.CommonPrefixes,
+		IsTruncated:    parsed.IsTruncated,
+		NextToken:      nextToken,
+	}, nil
+}
+
+func (c *Client) fetchListObjectsV2(
 	ctx context.Context,
 	prefix string,
 	delimiter string,
@@ -418,12 +621,25 @@ func (c *Client) listObjectsV2Page(
 	return &parsed, nil
 }
 
+// listObjectsV2Page is retained for focused V2 callers and tests; provider
+// listing paths go through listPage so auto fallback and pagination semantics
+// stay consistent.
+func (c *Client) listObjectsV2Page(
+	ctx context.Context,
+	prefix string,
+	delimiter string,
+	continuationToken string,
+	maxKeys int,
+) (*listBucketResultV2, error) {
+	return c.fetchListObjectsV2(ctx, prefix, delimiter, continuationToken, maxKeys)
+}
+
 func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
 	token := ""
 	seen := make(map[string]struct{})
 	for {
-		page, err := c.listObjectsV2Page(ctx, prefix, "", token, defaultListMaxKeys)
+		page, err := c.listPage(ctx, prefix, "", token, defaultListMaxKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -435,14 +651,14 @@ func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, erro
 		if !page.IsTruncated {
 			break
 		}
-		if page.NextContinuationToken == "" {
-			return nil, errors.New("s3: ListObjectsV2 truncated response missing continuation token")
+		if page.NextToken == "" {
+			return nil, errors.New("s3: ListObjects truncated response missing next token")
 		}
-		if _, exists := seen[page.NextContinuationToken]; exists {
-			return nil, errors.New("s3: ListObjectsV2 returned a repeated continuation token")
+		if _, exists := seen[page.NextToken]; exists {
+			return nil, errors.New("s3: ListObjects returned a repeated next token")
 		}
-		seen[page.NextContinuationToken] = struct{}{}
-		token = page.NextContinuationToken
+		seen[page.NextToken] = struct{}{}
+		token = page.NextToken
 	}
 	return keys, nil
 }
@@ -470,7 +686,14 @@ func (c *Client) headObject(ctx context.Context, key string) (provider.RemoteEnt
 		}
 	}
 
-	etag, hashAlgo, hashVal := parseETag(resp.Header.Get("ETag"))
+	serverSideEncryption := strings.TrimSpace(resp.Header.Get("X-Amz-Server-Side-Encryption"))
+	if strings.TrimSpace(resp.Header.Get("X-Amz-Server-Side-Encryption-Customer-Algorithm")) != "" {
+		serverSideEncryption += " sse-c"
+	}
+	if serverSideEncryption == "" {
+		serverSideEncryption = c.serverSideEncryption
+	}
+	etag, hashAlgo, hashVal := parseETagWithMode(resp.Header.Get("ETag"), c.etagMD5Mode, serverSideEncryption)
 	modTime := parseS3Time(resp.Header.Get("Last-Modified"))
 
 	return provider.RemoteEntry{
@@ -545,7 +768,7 @@ func (c *Client) deleteObject(ctx context.Context, key string) error {
 	return c.parseErrorResponse("DeleteObject", resp, body)
 }
 
-func (c *Client) copyObject(ctx context.Context, srcKey, dstKey string) error {
+func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey string) error {
 	headers := c.objectWriteHeaders("")
 	headers["X-Amz-Copy-Source"] = encodeCopySource(c.bucket, srcKey)
 
@@ -561,16 +784,16 @@ func (c *Client) copyObject(ctx context.Context, srcKey, dstKey string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return c.parseErrorResponse("CopyObject", resp, body)
 	}
-	// S3 CopyObject can report an embedded <Error> inside an HTTP 200 response.
-	if bytes.Contains(body, []byte("<Error>")) {
-		return c.parseErrorResponse("CopyObject", resp, body)
-	}
 	var result struct {
 		XMLName xml.Name `xml:"CopyObjectResult"`
 		ETag    string   `xml:"ETag"`
 	}
 	if err := xml.Unmarshal(body, &result); err != nil {
 		return fmt.Errorf("s3: decode CopyObject result: %w", err)
+	}
+	// S3 CopyObject can report an embedded <Error> inside an HTTP 200 response.
+	if strings.EqualFold(result.XMLName.Local, "Error") {
+		return c.parseErrorResponse("CopyObject", resp, body)
 	}
 	if strings.TrimSpace(result.ETag) == "" {
 		return errors.New("s3: CopyObject result did not confirm the destination")

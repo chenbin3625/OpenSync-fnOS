@@ -41,9 +41,18 @@ const (
 	// MaxUploadConcurrency bounds concurrent part uploads per file.
 	MaxUploadConcurrency = 16
 
-	headHashBytes      int64 = 64 << 10 // 64 KiB head digest for resume file identity
-	defaultListMaxKeys       = 1000
-	defaultUserAgent         = "opensync-s3/1.0"
+	headHashBytes          int64 = 64 << 10 // 64 KiB head digest for resume file identity
+	defaultListMaxKeys           = 1000
+	defaultUserAgent             = "opensync-s3/1.0"
+	defaultSingleCopyLimit       = 5 << 30
+
+	listVersionAuto = "auto"
+	listVersionV1   = "1"
+	listVersionV2   = "2"
+
+	etagMD5Auto   = "auto"
+	etagMD5Always = "always"
+	etagMD5Never  = "never"
 )
 
 // Options configures an S3-compatible storage Client.
@@ -66,6 +75,9 @@ type Options struct {
 	HTTPClient           *http.Client
 	ProxyURL             string
 	InsecureSkipVerify   bool
+	ListVersion          string // auto, 1, or 2
+	DisableHTTP2         bool
+	ETagMD5Mode          string // auto, always, or never
 	RateLimitQPS         float64
 	Pacer                *provider.AdaptivePacer
 }
@@ -111,11 +123,26 @@ type listBucketResultV2 struct {
 	CommonPrefixes        []s3CommonPrefix `xml:"CommonPrefixes"`
 }
 
+type listBucketResultV1 struct {
+	IsTruncated    bool             `xml:"IsTruncated"`
+	NextMarker     string           `xml:"NextMarker"`
+	Contents       []s3ObjectEntry  `xml:"Contents"`
+	CommonPrefixes []s3CommonPrefix `xml:"CommonPrefixes"`
+}
+
+type listPageResult struct {
+	Contents       []s3ObjectEntry
+	CommonPrefixes []s3CommonPrefix
+	IsTruncated    bool
+	NextToken      string
+}
+
 type s3ObjectEntry struct {
-	Key          string `xml:"Key"`
-	LastModified string `xml:"LastModified"`
-	ETag         string `xml:"ETag"`
-	Size         int64  `xml:"Size"`
+	Key                  string `xml:"Key"`
+	LastModified         string `xml:"LastModified"`
+	ETag                 string `xml:"ETag"`
+	Size                 int64  `xml:"Size"`
+	ServerSideEncryption string `xml:"ServerSideEncryption"`
 }
 
 type s3CommonPrefix struct {
@@ -158,6 +185,11 @@ type completeMultipartUploadResult struct {
 	ETag     string   `xml:"ETag"`
 }
 
+type copyPartResult struct {
+	XMLName xml.Name `xml:"CopyPartResult"`
+	ETag    string   `xml:"ETag"`
+}
+
 type s3ResumeRecord struct {
 	Bucket    string               `json:"bucket"`
 	Key       string               `json:"key"`
@@ -188,6 +220,10 @@ func cleanRemotePath(p string) string {
 }
 
 func parseETag(raw string) (etag string, hashAlgo provider.HashAlgo, hashVal string) {
+	return parseETagWithMode(raw, etagMD5Auto, "")
+}
+
+func parseETagWithMode(raw, mode, serverSideEncryption string) (etag string, hashAlgo provider.HashAlgo, hashVal string) {
 	clean := strings.TrimSpace(raw)
 	clean = strings.TrimPrefix(clean, "W/")
 	clean = strings.Trim(clean, `"`)
@@ -195,10 +231,42 @@ func parseETag(raw string) (etag string, hashAlgo provider.HashAlgo, hashVal str
 		return "", provider.HashNone, ""
 	}
 	if len(clean) == 32 && !strings.ContainsRune(clean, '-') && isHexString(clean) {
-		lower := strings.ToLower(clean)
-		return clean, provider.HashMD5, lower
+		switch strings.ToLower(strings.TrimSpace(mode)) {
+		case etagMD5Never:
+			return clean, provider.HashNone, ""
+		case etagMD5Always:
+			return clean, provider.HashMD5, strings.ToLower(clean)
+		default:
+			if isUnstableMD5SSE(serverSideEncryption) {
+				return clean, provider.HashNone, ""
+			}
+			return clean, provider.HashMD5, strings.ToLower(clean)
+		}
 	}
 	return clean, provider.HashNone, ""
+}
+
+func isUnstableMD5SSE(raw string) bool {
+	sse := strings.ToLower(strings.TrimSpace(raw))
+	if sse == "" {
+		return false
+	}
+	return strings.Contains(sse, "kms") || strings.Contains(sse, "sse-c")
+}
+
+func lastListMarker(contents []s3ObjectEntry, prefixes []s3CommonPrefix) string {
+	marker := ""
+	for _, obj := range contents {
+		if obj.Key > marker {
+			marker = obj.Key
+		}
+	}
+	for _, prefix := range prefixes {
+		if prefix.Prefix > marker {
+			marker = prefix.Prefix
+		}
+	}
+	return marker
 }
 
 func isHexString(s string) bool {

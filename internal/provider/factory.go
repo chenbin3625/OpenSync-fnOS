@@ -1428,7 +1428,12 @@ func (f *Factory) openDirectS3(
 		}
 	}
 
-	httpClient, err := NewHTTPClient(proxyURL, insecureSkipVerify, 0)
+	disableHTTP2 := parseBoolFlag(spec.Config["disable_http2"])
+	httpClient, err := NewHTTPClientWithOptions(HTTPClientOptions{
+		ProxyURL:           proxyURL,
+		InsecureSkipVerify: insecureSkipVerify,
+		DisableHTTP2:       disableHTTP2,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("configure s3 http client: %w", err)
 	}
@@ -1482,6 +1487,9 @@ func (f *Factory) openDirectS3(
 		HTTPClient:           httpClient,
 		ProxyURL:             proxyURL,
 		InsecureSkipVerify:   insecureSkipVerify,
+		DisableHTTP2:         disableHTTP2,
+		ListVersion:          strings.TrimSpace(spec.Config["list_version"]),
+		ETagMD5Mode:          canonicalS3ETagMD5Mode(spec.Config["etag_md5"]),
 		RateLimitQPS:         qps,
 		Pacer:                pacer,
 	})
@@ -2224,6 +2232,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			"session_token", "force_path_style", "acl", "storage_class",
 			"server_side_encryption", "chunk_size", "upload_concurrency",
 			"directory_markers", "proxy_url", "rate_limit_qps",
+			"disable_http2", "list_version", "etag_md5",
 		} {
 			if v := strings.TrimSpace(spec.Config[k]); v != "" {
 				vals[k] = v
@@ -2235,6 +2244,9 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			vals["secret_access_key"] = spec.Config["secret_access_key"]
 		} else {
 			delete(vals, "secret_access_key")
+		}
+		if raw := strings.TrimSpace(spec.Config["etag_md5"]); raw != "" {
+			vals["etag_md5"] = canonicalS3ETagMD5Mode(raw)
 		}
 		if spec.RateLimitQPS > 0 {
 			vals["rate_limit_qps"] = strconv.FormatFloat(spec.RateLimitQPS, 'f', -1, 64)

@@ -419,6 +419,19 @@ func (s *Server) openSMBBrowseBackend(
 	return backend, "", true, err
 }
 
+// effectiveS3Provider resolves the provider that preset defaults should be
+// based on, including the implicit AWS/Other selection for blank providers.
+func effectiveS3Provider(cfg map[string]string) string {
+	normalized := provider.NormalizeS3Provider(cfg["provider"])
+	if normalized != "" {
+		return normalized
+	}
+	if strings.TrimSpace(cfg["endpoint"]) == "" {
+		return "AWS"
+	}
+	return "Other"
+}
+
 func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
@@ -514,6 +527,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		oldPCloudToken, oldPCloudPassword := existing.Config["token"], existing.Config["password"]
 		oldAccessToken, oldRefreshToken := existing.Config["access_token"], existing.Config["refresh_token"]
 		oldPan115Cookie := existing.Config["cookie"]
+		oldS3Provider := ""
+		if existing.Driver == string(provider.DriverS3) {
+			oldS3Provider = effectiveS3Provider(existing.Config)
+		}
 		updateHuaweiConfig := req.Config != nil && existing.Driver == string(provider.DriverHuaweiDrive)
 		var oldHuaweiConfig map[string]string
 		if updateHuaweiConfig {
@@ -902,6 +919,20 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		if existing.Driver == string(provider.DriverS3) {
+			if req.Config != nil && oldS3Provider != effectiveS3Provider(existing.Config) {
+				for _, key := range []string{"endpoint", "region", "force_path_style", "list_version", "disable_http2", "etag_md5"} {
+					if _, explicit := req.Config[key]; !explicit {
+						delete(existing.Config, key)
+					}
+				}
+			}
+			normalized, err := provider.NormalizeS3Config(existing.Config)
+			if err != nil {
+				return err
+			}
+			existing.Config = normalized
+		}
 		if credentialsChanged {
 			existing.Status = "ready"
 			existing.LastError = ""
@@ -931,6 +962,10 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, provider.ErrInvalidWebDAVConfig) {
 		writeError(w, http.StatusBadRequest, "INVALID_WEBDAV_CONFIG", err.Error())
+		return
+	}
+	if errors.Is(err, provider.ErrInvalidS3Config) {
+		writeError(w, http.StatusBadRequest, "INVALID_S3_CONFIG", err.Error())
 		return
 	}
 	if err != nil {
@@ -2546,6 +2581,9 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		SecretAccessKey    string          `json:"secret_access_key"`
 		SessionToken       string          `json:"session_token"`
 		ForcePathStyle     json.RawMessage `json:"force_path_style"`
+		DisableHTTP2       json.RawMessage `json:"disable_http2"`
+		ListVersion        string          `json:"list_version"`
+		ETagMD5            string          `json:"etag_md5"`
 		InsecureSkipVerify json.RawMessage `json:"insecure_skip_verify"`
 		ProxyURL           string          `json:"proxy_url"`
 	}
@@ -2559,29 +2597,75 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", "force_path_style 参数格式不正确")
 		return
 	}
+	disableHTTP2, err := parseOptionalJSONBool(req.DisableHTTP2)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", "disable_http2 参数格式不正确")
+		return
+	}
 	insecurePtr, err := parseOptionalJSONBool(req.InsecureSkipVerify)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", "insecure_skip_verify 参数格式不正确")
 		return
 	}
-	insecure := insecurePtr != nil && *insecurePtr
+
+	cfg := map[string]string{
+		"provider":          req.Provider,
+		"endpoint":          req.Endpoint,
+		"region":            req.Region,
+		"bucket":            req.Bucket,
+		"access_key_id":     req.AccessKeyID,
+		"secret_access_key": req.SecretAccessKey,
+		"session_token":     req.SessionToken,
+		"list_version":      req.ListVersion,
+		"etag_md5":          req.ETagMD5,
+	}
+	if forcePathStyle != nil {
+		cfg["force_path_style"] = strconv.FormatBool(*forcePathStyle)
+	}
+	if disableHTTP2 != nil {
+		cfg["disable_http2"] = strconv.FormatBool(*disableHTTP2)
+	}
+	if insecurePtr != nil {
+		cfg["insecure_skip_verify"] = strconv.FormatBool(*insecurePtr)
+	}
+	normalized, err := provider.NormalizeS3Config(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", err.Error())
+		return
+	}
+
+	insecure := strings.EqualFold(strings.TrimSpace(normalized["insecure_skip_verify"]), "true")
+	http2Disabled := strings.EqualFold(strings.TrimSpace(normalized["disable_http2"]), "true")
+	var normalizedForcePathStyle *bool
+	if rawFPS := strings.TrimSpace(normalized["force_path_style"]); rawFPS != "" {
+		v := strings.EqualFold(rawFPS, "true")
+		normalizedForcePathStyle = &v
+	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
+	httpClient, err := provider.NewHTTPClientWithOptions(provider.HTTPClientOptions{
+		ProxyURL:           proxyURL,
+		InsecureSkipVerify: insecure,
+		Timeout:            20 * time.Second,
+		DisableHTTP2:       http2Disabled,
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", err.Error())
 		return
 	}
 
 	opts := s3.Options{
-		Provider:           strings.TrimSpace(req.Provider),
-		Endpoint:           strings.TrimSpace(req.Endpoint),
-		Region:             strings.TrimSpace(req.Region),
-		Bucket:             strings.TrimSpace(req.Bucket),
-		AccessKeyID:        strings.TrimSpace(req.AccessKeyID),
-		SecretAccessKey:    req.SecretAccessKey,
-		SessionToken:       strings.TrimSpace(req.SessionToken),
-		ForcePathStyle:     forcePathStyle,
+		Provider:           normalized["provider"],
+		Endpoint:           normalized["endpoint"],
+		Region:             normalized["region"],
+		Bucket:             normalized["bucket"],
+		AccessKeyID:        normalized["access_key_id"],
+		SecretAccessKey:    normalized["secret_access_key"],
+		SessionToken:       normalized["session_token"],
+		ForcePathStyle:     normalizedForcePathStyle,
+		DisableHTTP2:       http2Disabled,
+		ListVersion:        normalized["list_version"],
+		ETagMD5Mode:        normalized["etag_md5"],
 		HTTPClient:         httpClient,
 		ProxyURL:           proxyURL,
 		InsecureSkipVerify: insecure,
@@ -2602,8 +2686,14 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 
 	if err := client.TestConnection(ctx); err != nil {
 		switch {
+		case errors.Is(err, provider.ErrInvalidS3Config):
+			writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", err.Error())
 		case errors.Is(err, provider.ErrAuthExpired):
 			writeError(w, http.StatusUnauthorized, "S3_AUTH_EXPIRED", err.Error())
+		case errors.Is(err, provider.ErrPermissionDenied):
+			writeError(w, http.StatusForbidden, "S3_PERMISSION_DENIED", err.Error())
+		case errors.Is(err, provider.ErrQuotaExceeded):
+			writeError(w, http.StatusInsufficientStorage, "S3_QUOTA_EXCEEDED", err.Error())
 		case errors.Is(err, provider.ErrNotFound):
 			writeError(w, http.StatusNotFound, "S3_BUCKET_NOT_FOUND", err.Error())
 		default:
@@ -2618,6 +2708,8 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		"endpoint":         client.Endpoint(),
 		"region":           client.Region(),
 		"force_path_style": client.ForcePathStyle(),
+		"list_version":     normalized["list_version"],
+		"disable_http2":    http2Disabled,
 	})
 }
 

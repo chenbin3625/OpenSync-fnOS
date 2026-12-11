@@ -268,7 +268,8 @@ func cryptExportBaseSection(req CryptExportRequest, mode string) (map[string]str
 		copyKeys("host", "port", "user", "domain")
 		placeholder("pass", "用 rclone obscure 生成的 SMB 密码")
 	case DriverS3:
-		copyKeys("provider", "endpoint", "region", "access_key_id", "force_path_style")
+		vals["provider"] = officialS3ProviderName(cfg["provider"], cfg["endpoint"])
+		copyKeys("endpoint", "region", "access_key_id", "force_path_style", "list_version", "disable_http2")
 		placeholder("secret_access_key", "你的 Secret Access Key")
 	case DriverOneDrive:
 		copyKeys("region", "drive_id", "drive_type")
@@ -290,6 +291,27 @@ func cryptExportBaseSection(req CryptExportRequest, mode string) (map[string]str
 		notes = append(notes, "iCloud 需运行 rclone config reconnect 完成双重认证")
 	}
 	return vals, notes
+}
+
+// officialS3ProviderName maps OpenSync S3 presets to the provider names
+// understood by official rclone. Providers without an official rclone flavor
+// are exported as Other.
+func officialS3ProviderName(rawProvider, rawEndpoint string) string {
+	provider := NormalizeS3Provider(rawProvider)
+	if provider == "" {
+		if strings.TrimSpace(rawEndpoint) == "" {
+			provider = "AWS"
+		} else {
+			provider = "Other"
+		}
+	}
+	switch provider {
+	case "AWS", "Cloudflare", "Minio", "Alibaba", "TencentCOS", "Backblaze",
+		"Ceph", "SeaweedFS", "HuaweiOBS", "Other":
+		return provider
+	default:
+		return "Other"
+	}
 }
 
 func isMaskedValue(v string) bool {

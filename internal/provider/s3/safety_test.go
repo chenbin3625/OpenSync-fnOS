@@ -91,6 +91,165 @@ func TestIncompleteCopyPreservesSource(t *testing.T) {
 	}
 }
 
+func TestMoveUsesMultipartCopyAboveSingleCopyLimit(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "review-bucket")
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	data := []byte("abcdefgh")
+	if _, err := client.putObject(ctx, "large.bin", data, ""); err != nil {
+		t.Fatal(err)
+	}
+	client.singleCopyLimit = 1
+
+	if err := client.Move(ctx, "large.bin", "moved.bin"); err != nil {
+		t.Fatal(err)
+	}
+	assertRemoteContent(t, client, "moved.bin", data)
+	if _, err := client.Stat(ctx, "large.bin"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("source after successful multipart move = %v, want ErrNotFound", err)
+	}
+	mock.mu.Lock()
+	copyCalls, partCopyCalls := mock.copyObjectCalls, mock.uploadPartCopyCalls
+	mock.mu.Unlock()
+	if copyCalls != 0 || partCopyCalls < 2 {
+		t.Fatalf("multipart move calls: CopyObject=%d UploadPartCopy=%d", copyCalls, partCopyCalls)
+	}
+}
+
+func TestCopyObjectTooLargeFallsBackToMultipart(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "review-bucket")
+	mock.copyObjectErrorStatus = http.StatusBadRequest
+	mock.copyObjectErrorCode = "EntityTooLarge"
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	data := []byte("abcdefgh")
+	if _, err := client.putObject(ctx, "large.bin", data, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Move(ctx, "large.bin", "moved.bin"); err != nil {
+		t.Fatal(err)
+	}
+	assertRemoteContent(t, client, "moved.bin", data)
+	mock.mu.Lock()
+	copyCalls, partCopyCalls := mock.copyObjectCalls, mock.uploadPartCopyCalls
+	mock.mu.Unlock()
+	if copyCalls != 1 || partCopyCalls < 2 {
+		t.Fatalf("fallback calls: CopyObject=%d UploadPartCopy=%d", copyCalls, partCopyCalls)
+	}
+}
+
+func TestMultipartCopyFailureAbortsAndPreservesSource(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "review-bucket")
+	mock.failUploadPartCopyPart = 2
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	data := []byte("abcdefgh")
+	if _, err := client.putObject(ctx, "large.bin", data, ""); err != nil {
+		t.Fatal(err)
+	}
+	client.singleCopyLimit = 1
+
+	if err := client.Move(ctx, "large.bin", "moved.bin"); err == nil {
+		t.Fatal("expected multipart copy failure")
+	}
+	assertRemoteContent(t, client, "large.bin", data)
+	if _, err := client.Stat(ctx, "moved.bin"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("destination after failed copy = %v, want ErrNotFound", err)
+	}
+	mock.mu.Lock()
+	aborted := len(mock.abortedUploads)
+	active := len(mock.uploads)
+	mock.mu.Unlock()
+	if aborted != 1 || active != 0 {
+		t.Fatalf("multipart abort state: aborted=%d active=%d", aborted, active)
+	}
+}
+
+func TestMultipartCopyUnsupportedReturnsErrUnsupported(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "review-bucket")
+	mock.uploadPartCopyUnsupported = true
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	data := []byte("abcdefgh")
+	if _, err := client.putObject(ctx, "large.bin", data, ""); err != nil {
+		t.Fatal(err)
+	}
+	client.singleCopyLimit = 1
+
+	err := client.Move(ctx, "large.bin", "moved.bin")
+	if !errors.Is(err, provider.ErrUnsupported) {
+		t.Fatalf("Move error = %v, want ErrUnsupported", err)
+	}
+	assertRemoteContent(t, client, "large.bin", data)
+	if _, statErr := client.Stat(ctx, "moved.bin"); !errors.Is(statErr, provider.ErrNotFound) {
+		t.Fatalf("destination after unsupported copy = %v, want ErrNotFound", statErr)
+	}
+}
+
+func TestDirectoryMoveUsesMultipartCopy(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "review-bucket")
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	for key, data := range map[string][]byte{
+		"source/a.bin":     []byte("abcdefgh"),
+		"source/sub/b.bin": []byte("ijklmnop"),
+	} {
+		if _, err := client.putObject(ctx, key, data, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client.singleCopyLimit = 1
+
+	if err := client.Move(ctx, "source", "dest"); err != nil {
+		t.Fatal(err)
+	}
+	assertRemoteContent(t, client, "dest/a.bin", []byte("abcdefgh"))
+	assertRemoteContent(t, client, "dest/sub/b.bin", []byte("ijklmnop"))
+	mock.mu.Lock()
+	partCopyCalls := mock.uploadPartCopyCalls
+	mock.mu.Unlock()
+	if partCopyCalls < 2 {
+		t.Fatalf("directory move UploadPartCopy calls = %d", partCopyCalls)
+	}
+}
+
+func TestNewHTTPClientWithOptionsDisableHTTP2(t *testing.T) {
+	client, err := provider.NewHTTPClientWithOptions(provider.HTTPClientOptions{
+		ProxyURL:     "direct",
+		Timeout:      time.Second,
+		DisableHTTP2: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("transport = %T, want *http.Transport", client.Transport)
+	}
+	if transport.ForceAttemptHTTP2 {
+		t.Fatal("DisableHTTP2 left ForceAttemptHTTP2 enabled")
+	}
+	if transport.TLSNextProto == nil || len(transport.TLSNextProto) != 0 {
+		t.Fatalf("DisableHTTP2 TLSNextProto = %#v, want empty map", transport.TLSNextProto)
+	}
+}
+
 func TestPutPreservesTrailingSpaceInKey(t *testing.T) {
 	ctx := context.Background()
 	mock := newMockS3Server(t, "review-bucket")
