@@ -2,8 +2,10 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testCheckpointJSON = `{"action":{"phase":30,"type":"conflict_keep_both","rel_path":"docs/report.txt","target_path":"docs/report.conflict.txt"},"steps":{"renamed":true}}`
@@ -147,5 +149,120 @@ func TestCheckpointSyncActionProgress(t *testing.T) {
 	}
 	if err := s.CheckpointSyncActionProgress(ctx, ids[0], testCheckpointJSON); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("checkpoint done action = %v, want ErrNotFound", err)
+	}
+}
+
+func TestClearSyncRunsPreservesResumableCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	s, cipher := openTestStore(t)
+	_, task := seedRemoteAndTask(t, s, cipher, "remote-clear", "task-clear")
+	run := SyncRun{ID: "run-resumable", TaskID: task.ID, Status: "running", StartedAt: 100}
+	if err := s.CreateSyncRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.InsertSyncActions(ctx, run.ID, task.ID, []SyncActionRow{
+		{Phase: 30, ActionType: "conflict_keep_both", RelPath: "docs/report.txt", State: "running", ProgressJSON: testCheckpointJSON},
+		{Phase: 20, ActionType: "upload", RelPath: "plain.txt", State: "pending"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecoverInterruptedRuns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := SyncRun{ID: "run-ordinary", TaskID: task.ID, Status: "success", StartedAt: 101, FinishedAt: 101}
+	if err := s.CreateSyncRun(ctx, ordinary); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := s.ClearSyncRuns(ctx, task.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want only the ordinary run", deleted)
+	}
+	resumable, err := s.ListResumableSyncActions(ctx, task.ID)
+	if err != nil || len(resumable) != 1 || resumable[0].ID != ids[0] {
+		t.Fatalf("resumable actions after clear = %+v, %v", resumable, err)
+	}
+	var actionCount int
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sync_actions WHERE run_id = ?`, run.ID).Scan(&actionCount); err != nil {
+		t.Fatal(err)
+	}
+	if actionCount != 2 {
+		t.Fatalf("preserved run actions = %d, want complete checkpoint set", actionCount)
+	}
+
+	if err := s.UpdateSyncActionState(ctx, ids[0], "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err = s.ClearSyncRuns(ctx, task.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted after checkpoint completion = %d, want 1", deleted)
+	}
+	if ok, err := s.HasResumableSyncActions(ctx, task.ID); err != nil || ok {
+		t.Fatalf("resumable after completed cleanup = %v, %v", ok, err)
+	}
+}
+
+func TestCleanupOldRecordsPreservesResumableCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	s, cipher := openTestStore(t)
+	_, task := seedRemoteAndTask(t, s, cipher, "remote-cleanup", "task-cleanup")
+	old := time.Now().Add(-40 * 24 * time.Hour).Unix()
+	protected := SyncRun{
+		ID: "run-protected", TaskID: task.ID, Status: "cancelled",
+		StartedAt: old - 10, FinishedAt: old,
+	}
+	if err := s.CreateSyncRun(ctx, protected); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InsertSyncActions(ctx, protected.ID, task.ID, []SyncActionRow{{
+		Phase: 30, ActionType: "conflict_keep_both", RelPath: "docs/report.txt",
+		State: "pending", ProgressJSON: testCheckpointJSON,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 7; i++ {
+		id := fmt.Sprintf("run-old-%d", i)
+		if err := s.CreateSyncRun(ctx, SyncRun{
+			ID: id, TaskID: task.ID, Status: "success", StartedAt: old + int64(i), FinishedAt: old + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, _, err := s.CleanupOldRecords(ctx, 30, 100000); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.HasResumableSyncActions(ctx, task.ID); err != nil || !ok {
+		t.Fatalf("resumable after age cleanup = %v, %v", ok, err)
+	}
+
+	for i := 0; i < 7; i++ {
+		id := fmt.Sprintf("run-recent-%d", i)
+		if err := s.CreateSyncRun(ctx, SyncRun{
+			ID: id, TaskID: task.ID, Status: "success", StartedAt: time.Now().Unix() + int64(i),
+			FinishedAt: time.Now().Unix() + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := s.CleanupOldRecords(ctx, 365, 5); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.ListSyncRuns(ctx, task.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 6 {
+		t.Fatalf("runs after cap cleanup = %d, want protected run plus 5 ordinary runs", len(runs))
+	}
+	if ok, err := s.HasResumableSyncActions(ctx, task.ID); err != nil || !ok {
+		t.Fatalf("resumable after cap cleanup = %v, %v", ok, err)
 	}
 }

@@ -83,13 +83,12 @@ export default function ProviderPickerWall({
                 <Card.Meta
                   avatar={<ProviderIcon driver={drv} size="md" framed />}
                   title={
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }}>
                       <Text
                         strong
                         ellipsis={{ showTooltip: true }}
                         style={{
                           display: 'block',
-                          flex: 1,
                           minWidth: 0,
                           color: isSelected ? 'var(--semi-color-primary)' : 'var(--semi-color-text-0)',
                         }}

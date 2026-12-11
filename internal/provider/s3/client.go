@@ -637,7 +637,19 @@ func (c *Client) listObjectsV2Page(
 }
 
 func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, error) {
-	var keys []string
+	objects, err := c.listAllObjects(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(objects))
+	for _, object := range objects {
+		keys = append(keys, object.RelPath)
+	}
+	return keys, nil
+}
+
+func (c *Client) listAllObjects(ctx context.Context, prefix string) ([]provider.RemoteEntry, error) {
+	var objects []provider.RemoteEntry
 	token := ""
 	seen := make(map[string]struct{})
 	for {
@@ -646,9 +658,19 @@ func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, erro
 			return nil, err
 		}
 		for _, obj := range page.Contents {
-			if obj.Key != "" {
-				keys = append(keys, obj.Key)
+			if obj.Key == "" {
+				continue
 			}
+			etag, hashAlgo, hashVal := parseETagWithMode(obj.ETag, c.etagMD5Mode, obj.ServerSideEncryption)
+			objects = append(objects, provider.RemoteEntry{
+				Name:     path.Base(obj.Key),
+				RelPath:  obj.Key,
+				Size:     obj.Size,
+				ModTime:  parseS3Time(obj.LastModified),
+				HashAlgo: hashAlgo,
+				Hash:     hashVal,
+				ETag:     etag,
+			})
 		}
 		if !page.IsTruncated {
 			break
@@ -662,7 +684,7 @@ func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, erro
 		seen[page.NextToken] = struct{}{}
 		token = page.NextToken
 	}
-	return keys, nil
+	return objects, nil
 }
 
 func (c *Client) headObject(ctx context.Context, key string) (provider.RemoteEntry, error) {
@@ -770,9 +792,11 @@ func (c *Client) deleteObject(ctx context.Context, key string) error {
 	return c.parseErrorResponse("DeleteObject", resp, body)
 }
 
-func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey string) error {
+func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey, sourceETag string) error {
 	headers := c.objectWriteHeaders("")
 	headers["X-Amz-Copy-Source"] = encodeCopySource(c.bucket, srcKey)
+	headers["X-Amz-Copy-Source-If-Match"] = conditionalETag(sourceETag)
+	headers["If-None-Match"] = "*"
 
 	resp, err := c.doRequest(ctx, http.MethodPut, dstKey, nil, nil, headers)
 	if err != nil {
@@ -801,6 +825,28 @@ func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey string) er
 		return errors.New("s3: CopyObject result did not confirm the destination")
 	}
 	return nil
+}
+
+func (c *Client) deleteObjectIfMatch(ctx context.Context, key, etag string) error {
+	headers := map[string]string{"If-Match": conditionalETag(etag)}
+	resp, err := c.doRequest(ctx, http.MethodDelete, key, nil, nil, headers)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	return c.parseErrorResponse("DeleteObject", resp, body)
+}
+
+func conditionalETag(etag string) string {
+	etag = strings.TrimSpace(etag)
+	if etag == "" || strings.HasPrefix(etag, `"`) || strings.HasPrefix(etag, "W/") {
+		return etag
+	}
+	return `"` + etag + `"`
 }
 
 // --- Pure-Go token bucket rate limiter ---

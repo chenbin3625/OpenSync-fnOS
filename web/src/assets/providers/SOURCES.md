@@ -36,6 +36,15 @@ App Store 位图仅做等比缩放至 256x256，未改动图形内容；iCloud �
 - S3 `s3.svg`：AWS Architecture Icons 的 Amazon S3 图标（thesvg 镜像）\
   https://raw.githubusercontent.com/glincker/thesvg/main/public/icons/aws-amazon-simple-storage-service/default.svg\
   原始图标集：https://aws.amazon.com/architecture/icons/
+- Box `box.png`：App Store「Box: The power of Content + AI」512px 官方图标\
+  https://apps.apple.com/cn/app/id290853822\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/6f/f0/b7/6ff0b784-49b2-1969-699b-22f9a1c91ad8/AppIconAppStore-0-0-1x_U007emarketing-0-11-0-85-220.png/512x512bb.jpg
+- Azure Blob `azureblob.svg`：Microsoft Azure 官方架构图标「Blob Block」\
+  https://learn.microsoft.com/en-us/azure/architecture/icons/\
+  https://arch-center.azureedge.net/icons/Azure_Public_Service_Icons_V25.zip
+- Seafile `seafile.png`：App Store「Seafile Pro」512px 官方图标\
+  https://apps.apple.com/cn/app/id639202512\
+  https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/02/0a/83/020a8329-8de1-8952-82be-9b7b8316fec1/AppIcon-0-0-1x_U007emarketing-0-11-0-85-220.png/512x512bb.jpg
 - 联通云盘 `wopan.png`：App Store「联通云盘」512px 官方图标\
   https://apps.apple.com/cn/app/id1594994394\
   https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/e2/7e/02/e27e02f4-86a5-241a-4de9-f0f664b0ac0e/AppIcon-0-0-1x_U007epad-0-0-0-1-0-0-85-220.png/512x512bb.jpg
@@ -74,7 +83,7 @@ App Store 位图仅做等比缩放至 256x256，未改动图形内容；iCloud �
   https://www.icloud.com/og_images/icloud.png
 
 > App Store 的 CDN 图片地址可能随应用版本更新而变化，长期以对应的 App Store 页面为准。
-> 素材获取日期：2026-12-10。
+> 素材获取日期：2026-12-10（Box / Azure Blob / Seafile 为 2026-12-11）。
 
 ## 协议图标
 

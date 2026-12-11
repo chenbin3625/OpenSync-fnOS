@@ -76,38 +76,43 @@ type mockS3Server struct {
 	nextUploadN int
 
 	// Observability & fault injection knobs
-	lastAuthHeader            string
-	lastRequestHost           string
-	lastRequestPath           string
-	headBucket405             bool
-	ignoreRangeHeader         bool
-	deleteReturns404          bool
-	listPageSize              int
-	listPartsPageSize         int
-	listV1Requests            int
-	listV2Requests            int
-	listV2ErrorStatus         int
-	listV2ErrorCode           string
-	omitV1NextMarker          bool
-	partUploadCounts          map[int]int
-	abortedUploads            []string
-	failUploadPartHook        func(partNum int, attempt int) (status int, code string, msg string)
-	failUploadRetryAfter      string
-	copyObjectCalls           int
-	copyObjectErrorStatus     int
-	copyObjectErrorCode       string
-	uploadPartCopyCalls       int
-	uploadPartCopyUnsupported bool
-	failUploadPartCopyPart    int
-	failUploadPartCopyStatus  int
-	failUploadPartCopyCode    string
-	completeResponse          *mockRawResponse
-	forceErrorStatus          int
-	forceErrorCode            string
-	forceErrorMessage         string
-	forceRetryAfter           string
-	verifySigV4Strict         bool
-	recordedWriteHeader       map[string]string
+	lastAuthHeader             string
+	lastRequestHost            string
+	lastRequestPath            string
+	headBucket405              bool
+	ignoreRangeHeader          bool
+	deleteReturns404           bool
+	listPageSize               int
+	listPartsPageSize          int
+	listV1Requests             int
+	listV2Requests             int
+	listV2ErrorStatus          int
+	listV2ErrorCode            string
+	omitV1NextMarker           bool
+	partUploadCounts           map[int]int
+	abortedUploads             []string
+	failUploadPartHook         func(partNum int, attempt int) (status int, code string, msg string)
+	failUploadRetryAfter       string
+	copyObjectCalls            int
+	copyObjectErrorStatus      int
+	copyObjectErrorCode        string
+	uploadPartCopyCalls        int
+	uploadPartCopyETags        []string
+	uploadPartCopyUnsupported  bool
+	failUploadPartCopyPart     int
+	failUploadPartCopyStatus   int
+	failUploadPartCopyCode     string
+	afterUploadPartCopyHook    func(part int)
+	beforeDeleteObjectHook     func(key string)
+	beforeCompletePartCopyHook func(key string)
+	deleteObjectETags          []string
+	completeResponse           *mockRawResponse
+	forceErrorStatus           int
+	forceErrorCode             string
+	forceErrorMessage          string
+	forceRetryAfter            string
+	verifySigV4Strict          bool
+	recordedWriteHeader        map[string]string
 
 	srv *httptest.Server
 }
@@ -225,7 +230,7 @@ func (m *mockS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			m.handleListParts(w, key, uploadID, q.Get("part-number-marker"))
 			return
 		case http.MethodPost:
-			m.handleCompleteMultipart(w, key, uploadID, body)
+			m.handleCompleteMultipart(w, r, key, uploadID, body)
 			return
 		case http.MethodDelete:
 			m.handleAbortMultipart(w, uploadID)
@@ -251,7 +256,7 @@ func (m *mockS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		m.handlePutObject(w, r, key, body)
 	case http.MethodDelete:
-		m.handleDeleteObject(w, key)
+		m.handleDeleteObject(w, r, key)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -608,6 +613,14 @@ func (m *mockS3Server) handleCopyObject(w http.ResponseWriter, r *http.Request, 
 		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "copy source key not found: "+srcKey)
 		return
 	}
+	if ifMatch := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Match")); ifMatch != "" && ifMatch != srcObj.etag {
+		writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "copy source changed")
+		return
+	}
+	if _, exists := m.objects[dstKey]; exists && strings.TrimSpace(r.Header.Get("If-None-Match")) == "*" {
+		writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "copy destination already exists")
+		return
+	}
 	cp := *srcObj
 	cp.data = append([]byte(nil), srcObj.data...)
 	cp.modTime = time.Now().UTC().Truncate(time.Second)
@@ -617,7 +630,18 @@ func (m *mockS3Server) handleCopyObject(w http.ResponseWriter, r *http.Request, 
 	_, _ = fmt.Fprintf(w, `<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>`, cp.etag)
 }
 
-func (m *mockS3Server) handleDeleteObject(w http.ResponseWriter, key string) {
+func (m *mockS3Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, key string) {
+	if m.beforeDeleteObjectHook != nil {
+		m.beforeDeleteObjectHook(key)
+	}
+	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" {
+		m.deleteObjectETags = append(m.deleteObjectETags, ifMatch)
+		obj, exists := m.objects[key]
+		if !exists || ifMatch != obj.etag {
+			writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "delete source changed")
+			return
+		}
+	}
 	if _, exists := m.objects[key]; !exists && m.deleteReturns404 {
 		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "key "+key+" not found")
 		return
@@ -731,6 +755,13 @@ func (m *mockS3Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Reque
 		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "copy source key not found: "+srcKey)
 		return
 	}
+	if ifMatch := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source-If-Match")); ifMatch != "" {
+		m.uploadPartCopyETags = append(m.uploadPartCopyETags, ifMatch)
+		if ifMatch != srcObj.etag {
+			writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "copy source changed")
+			return
+		}
+	}
 
 	start := int64(0)
 	end := int64(len(srcObj.data)) - 1
@@ -767,6 +798,9 @@ func (m *mockS3Server) handleUploadPartCopy(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("ETag", etag)
 	w.WriteHeader(http.StatusOK)
 	_ = xml.NewEncoder(w).Encode(copyPartResult{ETag: etag})
+	if m.afterUploadPartCopyHook != nil {
+		m.afterUploadPartCopyHook(pn)
+	}
 }
 
 func (m *mockS3Server) handleListParts(w http.ResponseWriter, key, uploadID, markerStr string) {
@@ -810,7 +844,14 @@ func (m *mockS3Server) handleListParts(w http.ResponseWriter, key, uploadID, mar
 	_ = xml.NewEncoder(w).Encode(res)
 }
 
-func (m *mockS3Server) handleCompleteMultipart(w http.ResponseWriter, key, uploadID string, body []byte) {
+func (m *mockS3Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request, key, uploadID string, body []byte) {
+	if m.beforeCompletePartCopyHook != nil {
+		m.beforeCompletePartCopyHook(key)
+	}
+	if _, exists := m.objects[key]; exists && strings.TrimSpace(r.Header.Get("If-None-Match")) == "*" {
+		writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "copy destination already exists")
+		return
+	}
 	sess, ok := m.uploads[uploadID]
 	if !ok || sess.key != key {
 		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "upload "+uploadID+" not found")

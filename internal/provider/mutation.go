@@ -68,6 +68,29 @@ type versionedDeleter interface {
 	DeleteIfUnchanged(ctx context.Context, rel string, expected RemoteEntry) error
 }
 
+// VersionedMover performs a source-to-destination move while preserving the
+// observed source version and refusing to overwrite a concurrently created target.
+type VersionedMover interface {
+	MoveIfUnchanged(ctx context.Context, src, dst string, expected RemoteEntry) error
+}
+
+// MoveIfUnchanged uses atomic backend preconditions when available and otherwise
+// falls back to fresh checks followed by the existing Move implementation.
+func MoveIfUnchanged(ctx context.Context, backend Backend, src, dst string, expected RemoteEntry) error {
+	if mover, ok := backend.(VersionedMover); ok {
+		return mover.MoveIfUnchanged(ctx, src, dst, expected)
+	}
+	if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || !expected.ModTime.IsZero() {
+		if err := CheckRemoteVersion(ctx, backend, src, &expected); err != nil {
+			return err
+		}
+	}
+	if err := CheckRemoteVersion(ctx, backend, dst, nil); err != nil {
+		return err
+	}
+	return backend.Move(ctx, src, dst)
+}
+
 // DeleteIfUnchanged verifies an observed entry and only removes empty directories.
 func DeleteIfUnchanged(ctx context.Context, backend Backend, rel string, expected RemoteEntry) error {
 	ctx = WithFreshMetadata(ctx)

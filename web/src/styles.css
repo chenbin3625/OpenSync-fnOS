@@ -885,7 +885,6 @@ h4.semi-typography.cs-kpi-value {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  padding: 0;
   color: var(--semi-color-text-2);
   cursor: help;
 }
@@ -925,6 +924,11 @@ h4.semi-typography.cs-kpi-value {
 
 .cs-cap-tooltip-item .semi-typography {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cs-cap-tooltip-item .semi-tag {
+  flex-shrink: 0;
 }
 
 @media (max-width: 767px) {

@@ -1673,7 +1673,13 @@ func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets m
 		if err := s.verifyRemoteVersion(a.TargetPath); err != nil {
 			return err
 		}
-		if err := s.backend.Move(provider.WithFreshMetadata(s.execCtx), srcActual, dstActual); err != nil {
+		var expected provider.RemoteEntry
+		s.remoteSnapMu.RLock()
+		if entry, ok := s.remoteSnap[a.RelPath]; ok {
+			expected = observedRemoteVersion(entry)
+		}
+		s.remoteSnapMu.RUnlock()
+		if err := provider.MoveIfUnchanged(provider.WithFreshMetadata(s.execCtx), s.backend, srcActual, dstActual, expected); err != nil {
 			return fmt.Errorf("move remote %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
 		moved = true

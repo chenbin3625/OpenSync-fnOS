@@ -282,6 +282,21 @@ func (c *localSnapshotCache) usable(snap *localSnapshot, rootSeq uint64, valid f
 	return valid == nil || valid(rootSeq)
 }
 
+func (c *localSnapshotCache) usableForTask(
+	snap *localSnapshot,
+	rootSeq uint64,
+	valid func(uint64) bool,
+	allowUnverified bool,
+	verifyUnverified func(*localSnapshot) bool,
+) bool {
+	if !c.usable(snap, rootSeq, valid, allowUnverified) {
+		return false
+	}
+	return !snap.needsVerification ||
+		verifyUnverified == nil ||
+		verifyUnverified(snap)
+}
+
 func (c *localSnapshotCache) snapshot(key localSnapshotKey) *localSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -506,6 +521,9 @@ func (c *localSnapshotCache) publishableSnapshot(
 	if valid != nil && !valid(rootSeq) {
 		return nil
 	}
+	if report.deniedOverflow || report.unsupportedOverflow {
+		return nil
+	}
 	snap := &localSnapshot{
 		entries:   maps.Clone(entries),
 		report:    report.clone(),
@@ -547,7 +565,7 @@ func (c *localSnapshotCache) acquire(
 	valid func(uint64) bool,
 	scan func() (map[string]LocalEntry, LocalScanReport, error),
 ) (map[string]LocalEntry, LocalScanReport, bool, error) {
-	entries, report, reused, _, err := c.acquireWithPolicy(ctx, key, rootSeq, valid, true, scan)
+	entries, report, reused, _, err := c.acquireWithPolicy(ctx, key, rootSeq, valid, true, nil, scan)
 	return entries, report, reused, err
 }
 
@@ -561,6 +579,7 @@ func (c *localSnapshotCache) acquireWithPolicy(
 	rootSeq uint64,
 	valid func(uint64) bool,
 	allowUnverified bool,
+	verifyUnverified func(*localSnapshot) bool,
 	scan func() (map[string]LocalEntry, LocalScanReport, error),
 ) (map[string]LocalEntry, LocalScanReport, bool, bool, error) {
 	if c == nil {
@@ -572,9 +591,9 @@ func (c *localSnapshotCache) acquireWithPolicy(
 	}
 
 	if snap := c.snapshot(key); snap != nil {
-		if c.usable(snap, rootSeq, valid, allowUnverified) {
+		if c.usableForTask(snap, rootSeq, valid, allowUnverified, verifyUnverified) {
 			entries := maps.Clone(snap.entries)
-			if c.usable(snap, rootSeq, valid, allowUnverified) {
+			if c.usableForTask(snap, rootSeq, valid, allowUnverified, verifyUnverified) {
 				c.touch(key)
 				return entries, snap.report.clone(), true, snap.needsVerification, nil
 			}
@@ -590,9 +609,9 @@ func (c *localSnapshotCache) acquireWithPolicy(
 		c.mu.Lock()
 		if snap := c.snapshots[key]; snap != nil {
 			c.mu.Unlock()
-			if c.usable(snap, rootSeq, valid, allowUnverified) {
+			if c.usableForTask(snap, rootSeq, valid, allowUnverified, verifyUnverified) {
 				entries := maps.Clone(snap.entries)
-				if c.usable(snap, rootSeq, valid, allowUnverified) {
+				if c.usableForTask(snap, rootSeq, valid, allowUnverified, verifyUnverified) {
 					c.touch(key)
 					return entries, snap.report.clone(), true, snap.needsVerification, nil
 				}
@@ -607,9 +626,10 @@ func (c *localSnapshotCache) acquireWithPolicy(
 				return nil, LocalScanReport{}, false, false, ctx.Err()
 			case <-flight.done:
 			}
-			if flight.err == nil && flight.snapshot != nil && c.usable(flight.snapshot, rootSeq, valid, allowUnverified) {
+			if flight.err == nil && flight.snapshot != nil &&
+				c.usableForTask(flight.snapshot, rootSeq, valid, allowUnverified, verifyUnverified) {
 				entries := maps.Clone(flight.snapshot.entries)
-				if c.usable(flight.snapshot, rootSeq, valid, allowUnverified) {
+				if c.usableForTask(flight.snapshot, rootSeq, valid, allowUnverified, verifyUnverified) {
 					c.touch(key)
 					return entries, flight.snapshot.report.clone(), true, flight.snapshot.needsVerification, nil
 				}

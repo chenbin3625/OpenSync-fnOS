@@ -505,6 +505,67 @@ func TestPersistedLocalSnapshotRejectsOverflowReport(t *testing.T) {
 	}
 }
 
+func TestSharedPersistedSnapshotVerifiesEachTask(t *testing.T) {
+	cache := newLocalSnapshotCache()
+	key := localSnapshotKey{scannerVersion: localSnapshotScannerVersion, canonicalRoot: "/shared"}
+	rootSeq := uint64(7)
+	snapshot := &localSnapshot{
+		entries: map[string]LocalEntry{
+			"anchor.txt": {RelPath: "anchor.txt", EntryType: EntryFile},
+		},
+		createdAt:         time.Now(),
+		needsVerification: true,
+	}
+	if !cache.seed(key, snapshot, rootSeq) {
+		t.Fatal("seed persisted snapshot")
+	}
+	valid := func(seq uint64) bool { return seq == rootSeq }
+
+	firstEntries, _, reused, unverified, err := cache.acquireWithPolicy(
+		t.Context(), key, rootSeq, valid, true,
+		func(*localSnapshot) bool { return true },
+		func() (map[string]LocalEntry, LocalScanReport, error) {
+			t.Fatal("first task unexpectedly rescanned")
+			return nil, LocalScanReport{}, nil
+		},
+	)
+	if err != nil || !reused || !unverified || firstEntries["anchor.txt"].RelPath != "anchor.txt" {
+		t.Fatalf("first task acquisition: entries=%v reused=%v unverified=%v err=%v", firstEntries, reused, unverified, err)
+	}
+
+	scans := 0
+	secondEntries, _, reused, unverified, err := cache.acquireWithPolicy(
+		t.Context(), key, rootSeq, valid, true,
+		func(*localSnapshot) bool { return false },
+		func() (map[string]LocalEntry, LocalScanReport, error) {
+			scans++
+			return map[string]LocalEntry{
+				"anchor.txt": {RelPath: "anchor.txt", EntryType: EntryFile},
+				"new.txt":    {RelPath: "new.txt", EntryType: EntryFile},
+			}, LocalScanReport{}, nil
+		},
+	)
+	if err != nil || reused || unverified || scans != 1 {
+		t.Fatalf("second task acquisition: reused=%v unverified=%v scans=%d err=%v", reused, unverified, scans, err)
+	}
+	if _, ok := secondEntries["new.txt"]; !ok {
+		t.Fatalf("second task did not receive a fresh scan: %v", secondEntries)
+	}
+}
+
+func TestOverflowRawScanIsNotPublished(t *testing.T) {
+	cache := newLocalSnapshotCache()
+	snapshot := cache.publishableSnapshot(
+		map[string]LocalEntry{"anchor.txt": {RelPath: "anchor.txt", EntryType: EntryFile}},
+		LocalScanReport{deniedOverflow: true},
+		1,
+		func(seq uint64) bool { return seq == 1 },
+	)
+	if snapshot != nil {
+		t.Fatal("raw scan with overflowing denied paths was published")
+	}
+}
+
 func TestWatcherRootSequenceAdvancesOnEventAndReRegistration(t *testing.T) {
 	root := t.TempDir()
 	w, err := NewLocalWatcher(nil, nil, WatcherConfig{DebounceWindow: time.Hour})
@@ -827,6 +888,132 @@ func TestPersistedSnapshotReuseAcrossSchedulerRestart(t *testing.T) {
 	}
 	if got := store.lastRun().LocalScanReason; got != persistedLocalSnapshotCheckReason {
 		t.Fatalf("verification scan reason = %q, want %q", got, persistedLocalSnapshotCheckReason)
+	}
+}
+
+func TestPersistedSnapshotVerificationIsNotBypassedBySharedTask(t *testing.T) {
+	localRoot := t.TempDir()
+	writeLocalFile(t, localRoot, "anchor.txt", "anchor")
+	writeLocalFile(t, localRoot, "z.txt", "must-stay")
+	store := newPersistentSnapshotStore()
+	cloudA := newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, DefaultConcurrency: 2})
+	cloudB := newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, DefaultConcurrency: 2})
+	cloudA.seedFile("anchor.txt", []byte("anchor"), time.Now())
+	cloudB.seedFile("anchor.txt", []byte("anchor"), time.Now())
+	cloudB.seedFile("z.txt", []byte("must-stay"), time.Now())
+	taskA := snapshotTestTask("task-a", "rem-a", localRoot)
+	taskB := snapshotTestTask("task-b", "rem-b", localRoot)
+	store.addTask(taskA)
+	store.addTask(taskB)
+
+	now := time.Now().Truncate(time.Second)
+	store.taskLastSync[taskA.ID] = now.Add(-20 * time.Minute).Unix()
+	store.taskLastSync[taskB.ID] = now.Add(-time.Minute).Unix()
+	store.baselines[taskA.ID] = map[string]BaselineEntry{
+		"anchor.txt": {
+			RelPath: "anchor.txt", EntryType: EntryFile, Size: int64(len("anchor")),
+			SyncedAt: now.Add(-20 * time.Minute).Unix(),
+		},
+	}
+	store.baselines[taskB.ID] = map[string]BaselineEntry{
+		"anchor.txt": {
+			RelPath: "anchor.txt", EntryType: EntryFile, Size: int64(len("anchor")),
+			SyncedAt: now.Add(-20 * time.Minute).Unix(),
+		},
+		"z.txt": {
+			RelPath: "z.txt", EntryType: EntryFile, Size: int64(len("must-stay")),
+			SyncedAt: now.Add(-time.Minute).Unix(),
+		},
+	}
+
+	info, err := os.Stat(localRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, ino := extractDevIno(info)
+	key := localSnapshotKeyForTask(taskA, localRoot, dev, ino, FileSizeFilter{})
+	if err := store.SaveLocalSnapshot(t.Context(), LocalSnapshotRecord{
+		Key:       key.storeKey(),
+		CreatedAt: now.Add(-5 * time.Minute).Unix(),
+		Entries: []LocalEntry{{
+			RelPath: "anchor.txt", EntryType: EntryFile, Size: int64(len("anchor")),
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := NewScheduler(store, routingOpener{"rem-a": cloudA, "rem-b": cloudB}, nil,
+		WithTickInterval(time.Hour),
+		WithWatcherConfig(WatcherConfig{DebounceWindow: time.Hour}),
+	)
+	if err := sched.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop()
+
+	runScheduledAndWait(t, sched, taskA.ID)
+	if got := store.lastRun().LocalScanReason; got != persistedLocalSnapshotReuseReason {
+		t.Fatalf("first task scan reason = %q, want persisted reuse", got)
+	}
+	runScheduledAndWait(t, sched, taskB.ID)
+	if got := store.lastRun().LocalScanReason; got == persistedLocalSnapshotReuseReason {
+		t.Fatalf("second task bypassed its own persisted snapshot gate: %q", got)
+	}
+	if _, ok := cloudB.readFile("z.txt"); !ok {
+		t.Fatal("second task deleted a remote file synchronized after the shared snapshot")
+	}
+}
+
+func TestSharedScanOverflowFallsBackToBaselineScan(t *testing.T) {
+	localRoot := t.TempDir()
+	writeLocalFile(t, localRoot, "z.txt", "must-stay")
+	store := newMockStateStore()
+	cloud := newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, DefaultConcurrency: 2})
+	cloud.seedFile("z.txt", []byte("must-stay"), time.Now())
+	task := snapshotTestTask("task-overflow", "rem-overflow", localRoot)
+	store.addTask(task)
+	store.baselines[task.ID] = map[string]BaselineEntry{
+		"z.txt": {
+			RelPath: "z.txt", EntryType: EntryFile, Size: int64(len("must-stay")),
+			SyncedAt: time.Now().Unix(),
+		},
+	}
+
+	sched := NewScheduler(store, routingOpener{"rem-overflow": cloud}, nil,
+		WithTickInterval(time.Hour),
+		WithWatcherConfig(WatcherConfig{DebounceWindow: time.Hour}),
+	)
+	if err := sched.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop()
+
+	info, err := os.Stat(localRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, ino := extractDevIno(info)
+	rootSeq, ok := sched.watcher.RootSequence(localRoot)
+	if !ok {
+		t.Fatal("root sequence missing")
+	}
+	key := localSnapshotKeyForTask(task, localRoot, dev, ino, FileSizeFilter{})
+	if !sched.localSnapshots.seed(key, &localSnapshot{
+		entries: map[string]LocalEntry{
+			"anchor.txt": {RelPath: "anchor.txt", EntryType: EntryFile},
+		},
+		report:    LocalScanReport{deniedOverflow: true},
+		createdAt: time.Now(),
+	}, rootSeq) {
+		t.Fatal("seed overflowing shared scan")
+	}
+
+	runScheduledAndWait(t, sched, task.ID)
+	if _, ok := cloud.readFile("z.txt"); !ok {
+		t.Fatal("overflowing shared scan caused the remote file to be deleted")
+	}
+	if got := store.lastRun().LocalScanReason; !strings.Contains(got, "任务级完整扫描") {
+		t.Fatalf("scan reason = %q, want task-level baseline scan", got)
 	}
 }
 

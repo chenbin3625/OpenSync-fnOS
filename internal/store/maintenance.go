@@ -463,9 +463,22 @@ func (s *Store) ClearTransferLogs(ctx context.Context, filter LogFilter) (int64,
 	return res.RowsAffected()
 }
 
+const resumableRunGuardSQL = `NOT (
+	status = 'cancelled'
+	AND EXISTS (
+		SELECT 1
+		FROM sync_actions a
+		WHERE a.run_id = sync_runs.id
+		  AND a.task_id = sync_runs.task_id
+		  AND a.state IN ('pending', 'running')
+		  AND a.progress_json <> ''
+	)
+)`
+
 // ClearSyncRuns deletes historical runs and their associated actions via ON DELETE CASCADE.
+// Cancelled runs with unfinished checkpoints remain until recovery succeeds or fails.
 func (s *Store) ClearSyncRuns(ctx context.Context, taskID, remoteID string) (int64, error) {
-	query := `DELETE FROM sync_runs WHERE status != 'running'`
+	query := `DELETE FROM sync_runs WHERE status != 'running' AND ` + resumableRunGuardSQL
 	args := make([]any, 0, 2)
 	if taskID != "" {
 		query += ` AND task_id = ?`
@@ -525,6 +538,7 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntr
 	runRes, err := tx.ExecContext(ctx, `
 		DELETE FROM sync_runs
 		WHERE status != 'running'
+		  AND `+resumableRunGuardSQL+`
 		  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?));
 	`, cutoff, cutoff)
 	if err != nil {
@@ -534,9 +548,11 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntr
 	trimRuns, err := tx.ExecContext(ctx, `
 		DELETE FROM sync_runs
 		WHERE status != 'running'
+		  AND `+resumableRunGuardSQL+`
 		  AND id IN (
 			SELECT id FROM sync_runs
 			WHERE status != 'running'
+			  AND `+resumableRunGuardSQL+`
 			ORDER BY started_at DESC, id DESC
 			LIMIT -1 OFFSET ?
 		  );

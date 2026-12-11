@@ -499,6 +499,7 @@ type Object struct {
 	meta            map[string]string // blob metadata - take metadataMu when accessing
 	tags            map[string]string // blob tags
 	contentEncoding *string           // Content-Encoding of the object
+	etag            string            // Version identifier used for conditional copy and delete
 }
 
 // ------------------------------------------------------------
@@ -2054,6 +2055,12 @@ func (f *Fs) copyMultipart(ctx context.Context, remote, dstContainer, dstPath st
 				// CPKInfo *blob.CPKInfo
 				// CPKScopeInfo *blob.CPKScopeInfo
 			}
+			if src.etag != "" {
+				etag := azcore.ETag(src.etag)
+				options.SourceModifiedAccessConditions = &blob.SourceModifiedAccessConditions{
+					SourceIfMatch: &etag,
+				}
+			}
 			// Partial last block
 			if remaining := srcSize - options.Range.Offset; remaining < options.Range.Count {
 				options.Range.Count = remaining
@@ -2098,6 +2105,10 @@ func (f *Fs) copyMultipart(ctx context.Context, remote, dstContainer, dstPath st
 		Tier:        parseTier(f.opt.AccessTier),
 		HTTPHeaders: &commitHeaders,
 	}
+	none := azcore.ETagAny
+	options.AccessConditions = &blob.AccessConditions{
+		ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &none},
+	}
 
 	// Finalise the upload session
 	err = f.pacer.Call(func() (bool, error) {
@@ -2130,6 +2141,16 @@ func (f *Fs) copySinglepart(ctx context.Context, remote, dstContainer, dstPath s
 	// Prepare mapped metadata/tags/headers if requested
 	options := blob.StartCopyFromURLOptions{
 		Tier: parseTier(f.opt.AccessTier),
+	}
+	if src.etag != "" {
+		sourceETag := azcore.ETag(src.etag)
+		none := azcore.ETagAny
+		options.SourceModifiedAccessConditions = &blob.SourceModifiedAccessConditions{
+			SourceIfMatch: &sourceETag,
+		}
+		options.AccessConditions = &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &none},
+		}
 	}
 	var postHeaders *blob.HTTPHeaders
 	// Read source properties and assemble params; this also handles the case when mapping is disabled
@@ -2390,6 +2411,9 @@ func (o *Object) decodeMetaDataFromPropertiesResponse(info *blob.GetPropertiesRe
 	} else {
 		o.modTime = *info.LastModified
 	}
+	if info.ETag != nil {
+		o.etag = string(*info.ETag)
+	}
 	if info.AccessTier == nil {
 		o.accessTier = blob.AccessTier("")
 	} else {
@@ -2451,6 +2475,9 @@ func (o *Object) decodeMetaDataFromDownloadResponse(info *blob.DownloadStreamRes
 	} else {
 		o.modTime = *info.LastModified
 	}
+	if info.ETag != nil {
+		o.etag = string(*info.ETag)
+	}
 	// FIXME response doesn't appear to have AccessTier in?
 	// if info.AccessTier == nil {
 	// 	o.accessTier = blob.AccessTier("")
@@ -2496,6 +2523,9 @@ func (o *Object) decodeMetaDataFromBlob(info *container.BlobItem) (err error) {
 		o.modTime = time.Now()
 	} else {
 		o.modTime = *info.Properties.LastModified
+	}
+	if info.Properties.ETag != nil {
+		o.etag = string(*info.Properties.ETag)
 	}
 	if info.Properties.AccessTier == nil {
 		o.accessTier = blob.AccessTier("")
@@ -3342,6 +3372,34 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 func (o *Object) Remove(ctx context.Context) error {
 	blb := o.getBlobSVC()
 	opt := blob.DeleteOptions{}
+	if o.fs.opt.DeleteSnapshots != "" {
+		action := blob.DeleteSnapshotsOptionType(o.fs.opt.DeleteSnapshots)
+		opt.DeleteSnapshots = &action
+	}
+	return o.fs.pacer.Call(func() (bool, error) {
+		_, err := blb.Delete(ctx, &opt)
+		return o.fs.shouldRetry(ctx, err)
+	})
+}
+
+// ETag returns the version captured by the latest metadata read.
+func (o *Object) ETag() string {
+	return o.etag
+}
+
+// RemoveIfETag deletes the object only while it still matches the captured
+// version. Azure returns a precondition failure if another writer replaced it.
+func (o *Object) RemoveIfETag(ctx context.Context, etag string) error {
+	if strings.TrimSpace(etag) == "" {
+		return errors.New("azureblob: conditional delete requires an ETag")
+	}
+	blb := o.getBlobSVC()
+	expected := azcore.ETag(etag)
+	opt := blob.DeleteOptions{
+		AccessConditions: &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: &expected},
+		},
+	}
 	if o.fs.opt.DeleteSnapshots != "" {
 		action := blob.DeleteSnapshotsOptionType(o.fs.opt.DeleteSnapshots)
 		opt.DeleteSnapshots = &action

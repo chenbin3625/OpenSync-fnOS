@@ -2,14 +2,79 @@ package engine
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
+
+type actionDeltaQueueStore struct {
+	*mockActionQueueStore
+	localReplaceCalls  atomic.Int32
+	remoteReplaceCalls atomic.Int32
+}
+
+var _ TreeDeltaStore = (*actionDeltaQueueStore)(nil)
+
+func newActionDeltaQueueStore() *actionDeltaQueueStore {
+	return &actionDeltaQueueStore{mockActionQueueStore: newMockActionQueueStore()}
+}
+
+func (s *actionDeltaQueueStore) ResetTaskSyncState(ctx context.Context, taskID string) error {
+	if err := s.mockStateStore.UpdateTaskCursor(ctx, taskID, ""); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.localTrees, taskID)
+	delete(s.remoteTrees, taskID)
+	return nil
+}
+
+func (s *actionDeltaQueueStore) ReplaceLocalTree(ctx context.Context, taskID string, entries map[string]LocalEntry) error {
+	s.localReplaceCalls.Add(1)
+	return s.mockStateStore.ReplaceLocalTree(ctx, taskID, entries)
+}
+
+func (s *actionDeltaQueueStore) ReplaceRemoteTree(ctx context.Context, taskID string, entries map[string]RemoteEntry) error {
+	s.remoteReplaceCalls.Add(1)
+	return s.mockStateStore.ReplaceRemoteTree(ctx, taskID, entries)
+}
+
+func (s *actionDeltaQueueStore) ApplyLocalTreeDelta(ctx context.Context, taskID string, upserts []LocalEntry, deletes []string) error {
+	s.mu.Lock()
+	if s.localTrees[taskID] == nil {
+		s.localTrees[taskID] = make(map[string]LocalEntry)
+	}
+	for _, rel := range deletes {
+		delete(s.localTrees[taskID], rel)
+	}
+	for _, entry := range upserts {
+		s.localTrees[taskID][entry.RelPath] = entry
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *actionDeltaQueueStore) ApplyRemoteTreeDelta(ctx context.Context, taskID string, upserts []RemoteEntry, deletes []string) error {
+	s.mu.Lock()
+	if s.remoteTrees[taskID] == nil {
+		s.remoteTrees[taskID] = make(map[string]RemoteEntry)
+	}
+	for _, rel := range deletes {
+		delete(s.remoteTrees[taskID], rel)
+	}
+	for _, entry := range upserts {
+		s.remoteTrees[taskID][entry.RelPath] = entry
+	}
+	s.mu.Unlock()
+	return nil
+}
 
 func resumeTestCaps() provider.Capabilities {
 	return provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5}
@@ -631,6 +696,69 @@ func TestSchedulerResumesCheckpointedConflictWithoutClearingCursor(t *testing.T)
 	}
 	if got.RemoteCursor != "delta-2" {
 		t.Fatalf("remote cursor after recovery = %q, want delta-2 (must not be cleared)", got.RemoteCursor)
+	}
+}
+
+func TestSchedulerCheckpointFallbackRebuildsCompleteTrees(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	rel := "docs/report.txt"
+	copyPath := "docs/report (冲突副本).txt"
+	writeLocalFile(t, root, rel, "local-edit")
+	writeLocalFile(t, root, copyPath, "unexpected-copy")
+
+	backend := newCustomTestBackend(resumeTestCaps())
+	backend.caps.SupportsDelta = true
+	backend.seedFile(rel, []byte("remote-edit"), time.Unix(1700000000, 0))
+	backend.deltaFn = func(context.Context, string) ([]provider.DeltaChange, string, bool, error) {
+		return nil, "delta-2", false, nil
+	}
+
+	localBefore := localEntryAt(t, root, rel)
+	remoteBefore := remoteEntryAt(t, backend, rel)
+	store := newActionDeltaQueueStore()
+	task := newResumeTestTask(root)
+	task.SupportsDelta = true
+	task.RemoteCursor = "delta-1"
+	store.addTask(task)
+	store.baselines[task.ID] = map[string]BaselineEntry{
+		rel: baselineFrom(rel, localBefore, remoteBefore),
+	}
+	store.localTrees[task.ID] = map[string]LocalEntry{rel: localBefore}
+	store.remoteTrees[task.ID] = map[string]RemoteEntry{rel: remoteBefore}
+
+	action := conflictResumeAction(rel, copyPath, int64(len("local-edit")), int64(len("remote-edit")))
+	insertResumeAction(t, store.mockActionQueueStore, action, map[string]bool{stepConflictRenamed: true})
+
+	sched := NewScheduler(store, backend, nil, WithTickInterval(time.Hour))
+	if err := sched.Start(ctx); err != nil {
+		t.Fatalf("start scheduler: %v", err)
+	}
+	t.Cleanup(sched.Stop)
+	if err := sched.RunNow(ctx, task.ID, TriggerSchedule); err != nil {
+		t.Fatalf("run fallback: %v", err)
+	}
+	if err := sched.WaitTaskIdle(ctx, task.ID); err != nil {
+		t.Fatalf("wait for fallback run: %v", err)
+	}
+
+	store.mu.Lock()
+	localTree := maps.Clone(store.localTrees[task.ID])
+	remoteTree := maps.Clone(store.remoteTrees[task.ID])
+	taskState := store.tasks[task.ID]
+	store.mu.Unlock()
+	if _, ok := localTree[rel]; !ok {
+		t.Fatalf("local tree was not fully rebuilt after reset: %v", localTree)
+	}
+	if _, ok := remoteTree[rel]; !ok {
+		t.Fatalf("remote tree was not fully rebuilt after reset: %v", remoteTree)
+	}
+	if taskState.RemoteCursor != "delta-2" {
+		t.Fatalf("cursor = %q, want delta-2", taskState.RemoteCursor)
+	}
+	if store.localReplaceCalls.Load() == 0 {
+		t.Fatal("checkpoint fallback did not perform a full local tree replacement")
 	}
 }
 

@@ -2011,8 +2011,12 @@ func (s *Scheduler) executeTaskRun(
 			slog.Warn("action checkpoint recovery failed; falling back to a full rescan",
 				"task_id", spec.ID, "run_id", run.ID, "error", resumeRes.Err)
 			if err := s.store.ResetTaskSyncState(runCtx, spec.ID); err != nil {
-				slog.Warn("could not reset task state after checkpoint fallback", "task_id", spec.ID, "error", err)
+				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("reset task state after checkpoint fallback: %v", err))
+				return
 			}
+			existingLocal = nil
+			hasLocalTreeLoad = false
+			existingRemote = nil
 			s.mu.Lock()
 			tr.spec.RemoteCursor = ""
 			s.mu.Unlock()
@@ -2206,12 +2210,29 @@ func (s *Scheduler) executeTaskRun(
 				var rawSnap map[string]LocalEntry
 				var rawReport LocalScanReport
 				rawSnap, rawReport, reused, unverified, localErr = s.localSnapshots.acquireWithPolicy(
-					scanCtx, key, rootSeq, valid, spec.Mode == ModeUploadOnly, rawScan,
+					scanCtx, key, rootSeq, valid, spec.Mode == ModeUploadOnly,
+					func(snap *localSnapshot) bool {
+						return persistedLocalSnapshotUsable(
+							snap, baseline, ignore, time.Now(), spec.LastSyncAt,
+						)
+					},
+					rawScan,
 				)
 				if localErr == nil {
-					localSnap, localReport, localErr = materializeLocalSnapshot(
-						scanCtx, localRoot, rawSnap, rawReport, baseline, existingLocal, caps.PreferredHash, key.storeKey(),
-					)
+					if rawReport.deniedOverflow || rawReport.unsupportedOverflow {
+						s.localSnapshots.removeKey(key)
+						committedSnapshotValid = nil
+						committedFromPersisted = false
+						reused = false
+						usedPersisted = false
+						unverified = false
+						localSnap, localReport, localErr = scan()
+						run.LocalScanReason = "共享扫描包含过多异常路径，改为执行任务级完整扫描"
+					} else {
+						localSnap, localReport, localErr = materializeLocalSnapshot(
+							scanCtx, localRoot, rawSnap, rawReport, baseline, existingLocal, caps.PreferredHash, key.storeKey(),
+						)
+					}
 				}
 				if reused {
 					reason := localSnapshotReuseReason

@@ -5,7 +5,9 @@ import { IconCloud } from '@douyinfe/semi-icons';
 import { DRIVER_META, type DriverKey } from '../lib/format';
 
 import aliyundriveIcon from '../assets/providers/aliyundrive.webp';
+import azureblobIcon from '../assets/providers/azureblob.svg';
 import baidupanIcon from '../assets/providers/baidupan.webp';
+import boxIcon from '../assets/providers/box.webp';
 import cloud139Icon from '../assets/providers/cloud139.webp';
 import cloud189Icon from '../assets/providers/cloud189.webp';
 import ctfileIcon from '../assets/providers/ctfile.webp';
@@ -23,6 +25,7 @@ import pcloudIcon from '../assets/providers/pcloud.webp';
 import pikpakIcon from '../assets/providers/pikpak.webp';
 import quarkIcon from '../assets/providers/quark.webp';
 import s3Icon from '../assets/providers/s3.svg';
+import seafileIcon from '../assets/providers/seafile.webp';
 import ucIcon from '../assets/providers/uc.webp';
 import wopanIcon from '../assets/providers/wopan.webp';
 import wpsIcon from '../assets/providers/wps.webp';
@@ -55,8 +58,11 @@ const BRAND_ICON_SRC: Partial<Record<DriverKey, string>> = {
   cloud139: cloud139Icon,
   pan115: pan115Icon,
   aliyundrive: aliyundriveIcon,
+  azureblob: azureblobIcon,
   baidupan: baidupanIcon,
+  box: boxIcon,
   s3: s3Icon,
+  seafile: seafileIcon,
   wopan: wopanIcon,
   ctfile: ctfileIcon,
   huaweidrive: huaweidriveIcon,

@@ -6,6 +6,8 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -15,6 +17,15 @@ import (
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
+
+func overwriteMockS3Object(mock *mockS3Server, key string, data []byte) {
+	sum := md5.Sum(data)
+	mock.objects[key] = &mockObject{
+		data:    append([]byte(nil), data...),
+		etag:    `"` + hex.EncodeToString(sum[:]) + `"`,
+		modTime: time.Now().UTC().Truncate(time.Second),
+	}
+}
 
 func TestResumeReuploadsChangedPart(t *testing.T) {
 	mock := newMockS3Server(t, "review-bucket")
@@ -113,9 +124,232 @@ func TestMoveUsesMultipartCopyAboveSingleCopyLimit(t *testing.T) {
 	}
 	mock.mu.Lock()
 	copyCalls, partCopyCalls := mock.copyObjectCalls, mock.uploadPartCopyCalls
+	partETags := append([]string(nil), mock.uploadPartCopyETags...)
+	deleteETags := append([]string(nil), mock.deleteObjectETags...)
 	mock.mu.Unlock()
 	if copyCalls != 0 || partCopyCalls < 2 {
 		t.Fatalf("multipart move calls: CopyObject=%d UploadPartCopy=%d", copyCalls, partCopyCalls)
+	}
+	if len(partETags) < 2 || len(deleteETags) != 1 {
+		t.Fatalf("conditional move headers: part ETags=%v delete ETags=%v", partETags, deleteETags)
+	}
+}
+
+func TestMoveMultipartAbortsWhenSourceChangesBetweenParts(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	data := []byte("abcdefgh")
+	if _, err := client.putObject(ctx, "large.bin", data, ""); err != nil {
+		t.Fatal(err)
+	}
+	client.singleCopyLimit = 1
+	mock.afterUploadPartCopyHook = func(part int) {
+		if part == 1 {
+			overwriteMockS3Object(mock, "large.bin", []byte("ABCDEFGH"))
+		}
+	}
+
+	err := client.Move(ctx, "large.bin", "moved.bin")
+	if !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("Move error = %v, want ErrRemoteChanged", err)
+	}
+	mock.mu.Lock()
+	source := mock.objects["large.bin"]
+	_, destinationExists := mock.objects["moved.bin"]
+	mock.mu.Unlock()
+	if source == nil || string(source.data) != "ABCDEFGH" {
+		t.Fatalf("source after failed multipart copy = %v", source)
+	}
+	if destinationExists {
+		t.Fatal("failed multipart copy committed the destination")
+	}
+}
+
+func TestMoveMultipartRejectsDestinationCreatedBeforeComplete(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, func(options *Options) {
+		options.MinPartSize = 1
+		options.ChunkSize = 2
+	})
+	data := []byte("abcdefgh")
+	if _, err := client.putObject(ctx, "large.bin", data, ""); err != nil {
+		t.Fatal(err)
+	}
+	client.singleCopyLimit = 1
+	mock.beforeCompletePartCopyHook = func(key string) {
+		if key == "moved.bin" {
+			overwriteMockS3Object(mock, key, []byte("existing"))
+		}
+	}
+
+	err := client.Move(ctx, "large.bin", "moved.bin")
+	if !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("Move error = %v, want ErrRemoteChanged", err)
+	}
+	mock.mu.Lock()
+	source := mock.objects["large.bin"]
+	destination := mock.objects["moved.bin"]
+	mock.mu.Unlock()
+	if source == nil || string(source.data) != "abcdefgh" {
+		t.Fatalf("source after target race = %v", source)
+	}
+	if destination == nil || string(destination.data) != "existing" {
+		t.Fatalf("concurrent destination = %v", destination)
+	}
+}
+
+func TestMovePreservesSourceChangedAfterCopy(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, nil)
+	if _, err := client.putObject(ctx, "source.txt", []byte("first"), ""); err != nil {
+		t.Fatal(err)
+	}
+	mock.beforeDeleteObjectHook = func(key string) {
+		if key == "source.txt" {
+			overwriteMockS3Object(mock, key, []byte("other"))
+		}
+	}
+
+	err := client.Move(ctx, "source.txt", "moved.txt")
+	if !errors.Is(err, provider.ErrRecoveryRequired) {
+		t.Fatalf("Move error = %v, want ErrRecoveryRequired", err)
+	}
+	mock.mu.Lock()
+	source := mock.objects["source.txt"]
+	destination := mock.objects["moved.txt"]
+	mock.mu.Unlock()
+	if source == nil || string(source.data) != "other" {
+		t.Fatalf("updated source was removed: %v", source)
+	}
+	if destination == nil || string(destination.data) != "first" {
+		t.Fatalf("destination copy = %v", destination)
+	}
+}
+
+func TestMoveDirectoryPreservesFileChangedAfterCopy(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, nil)
+	if _, err := client.putObject(ctx, "src/a.txt", []byte("first"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.putObject(ctx, "src/b.txt", []byte("stable"), ""); err != nil {
+		t.Fatal(err)
+	}
+	mock.beforeDeleteObjectHook = func(key string) {
+		if key == "src/a.txt" {
+			overwriteMockS3Object(mock, key, []byte("other"))
+		}
+	}
+
+	err := client.Move(ctx, "src", "dst")
+	if !errors.Is(err, provider.ErrRecoveryRequired) {
+		t.Fatalf("Move error = %v, want ErrRecoveryRequired", err)
+	}
+	mock.mu.Lock()
+	source := mock.objects["src/a.txt"]
+	destinationA := mock.objects["dst/a.txt"]
+	destinationB := mock.objects["dst/b.txt"]
+	mock.mu.Unlock()
+	if source == nil || string(source.data) != "other" {
+		t.Fatalf("updated source was removed: %v", source)
+	}
+	if destinationA == nil || string(destinationA.data) != "first" {
+		t.Fatalf("destination a.txt = %v", destinationA)
+	}
+	if destinationB == nil || string(destinationB.data) != "stable" {
+		t.Fatalf("destination b.txt = %v", destinationB)
+	}
+}
+
+func TestMoveDirectoryDetectsFileCreatedDuringDelete(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, nil)
+	if _, err := client.putObject(ctx, "src/a.txt", []byte("first"), ""); err != nil {
+		t.Fatal(err)
+	}
+	mock.beforeDeleteObjectHook = func(key string) {
+		if key == "src/a.txt" {
+			overwriteMockS3Object(mock, "src/new.txt", []byte("new"))
+		}
+	}
+
+	err := client.Move(ctx, "src", "dst")
+	if !errors.Is(err, provider.ErrRecoveryRequired) {
+		t.Fatalf("Move error = %v, want ErrRecoveryRequired", err)
+	}
+	mock.mu.Lock()
+	newSource := mock.objects["src/new.txt"]
+	destination := mock.objects["dst/a.txt"]
+	mock.mu.Unlock()
+	if newSource == nil || string(newSource.data) != "new" {
+		t.Fatalf("new source file was removed: %v", newSource)
+	}
+	if destination == nil || string(destination.data) != "first" {
+		t.Fatalf("destination = %v", destination)
+	}
+}
+
+func TestMoveIfUnchangedRejectsSourceChangedSinceScan(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, nil)
+	if _, err := client.putObject(ctx, "source.txt", []byte("first"), ""); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := client.headObject(ctx, "source.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overwriteMockS3Object(mock, "source.txt", []byte("other"))
+
+	err = client.MoveIfUnchanged(ctx, "source.txt", "moved.txt", observed)
+	if !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("MoveIfUnchanged error = %v, want ErrRemoteChanged", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if _, ok := mock.objects["moved.txt"]; ok {
+		t.Fatal("version mismatch still copied the source")
+	}
+	if got := string(mock.objects["source.txt"].data); got != "other" {
+		t.Fatalf("source content = %q, want other", got)
+	}
+}
+
+func TestMoveIfUnchangedRejectsConcurrentDestination(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3Server(t, "beta")
+	client := newTestClient(t, mock, nil)
+	if _, err := client.putObject(ctx, "source.txt", []byte("source"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.putObject(ctx, "moved.txt", []byte("existing"), ""); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := client.headObject(ctx, "source.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = client.MoveIfUnchanged(ctx, "source.txt", "moved.txt", observed)
+	if !errors.Is(err, provider.ErrRemoteChanged) {
+		t.Fatalf("MoveIfUnchanged error = %v, want ErrRemoteChanged", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if got := string(mock.objects["source.txt"].data); got != "source" {
+		t.Fatalf("source content = %q", got)
+	}
+	if got := string(mock.objects["moved.txt"].data); got != "existing" {
+		t.Fatalf("destination content = %q, want existing", got)
 	}
 }
 

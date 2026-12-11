@@ -2597,6 +2597,10 @@ func (b *rootScopedBackend) Move(ctx context.Context, srcPath, dstPath string) e
 	return b.inner.Move(ctx, b.prefix(srcPath), b.prefix(dstPath))
 }
 
+func (b *rootScopedBackend) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected RemoteEntry) error {
+	return MoveIfUnchanged(ctx, b.inner, b.prefix(srcPath), b.prefix(dstPath), expected)
+}
+
 func (b *rootScopedBackend) BatchDeleteLimit() int { return BatchDeleteLimit(b.inner) }
 
 func (b *rootScopedBackend) BatchDeleteIfUnchanged(ctx context.Context, reqs []BatchDeleteRequest) []error {

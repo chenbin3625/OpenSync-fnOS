@@ -25,27 +25,30 @@ func (c *Client) copyObject(ctx context.Context, srcKey, dstKey string) error {
 	if err != nil {
 		return err
 	}
-	return c.copyObjectWithSize(ctx, srcKey, dstKey, entry.Size)
+	return c.copyObjectWithVersion(ctx, srcKey, dstKey, entry.Size, entry.ETag)
 }
 
-// copyObjectWithSize is the shared copy path when the caller already has an
-// authoritative source size from HeadObject.
-func (c *Client) copyObjectWithSize(ctx context.Context, srcKey, dstKey string, size int64) error {
-	if size > c.singleCopyLimit {
-		return c.copyObjectMultipart(ctx, srcKey, dstKey, size)
+// copyObjectWithVersion keeps every multipart request pinned to the source
+// version observed by the caller.
+func (c *Client) copyObjectWithVersion(ctx context.Context, srcKey, dstKey string, size int64, sourceETag string) error {
+	if strings.TrimSpace(sourceETag) == "" {
+		return fmt.Errorf("%w: S3 source ETag is unavailable for conditional copy", provider.ErrUnsupported)
 	}
-	if err := c.copyObjectSingle(ctx, srcKey, dstKey); err != nil {
+	if size > c.singleCopyLimit {
+		return c.copyObjectMultipart(ctx, srcKey, dstKey, size, sourceETag)
+	}
+	if err := c.copyObjectSingle(ctx, srcKey, dstKey, sourceETag); err != nil {
 		if !isCopyObjectTooLargeError(err) {
 			return err
 		}
-		return c.copyObjectMultipart(ctx, srcKey, dstKey, size)
+		return c.copyObjectMultipart(ctx, srcKey, dstKey, size, sourceETag)
 	}
 	return nil
 }
 
-func (c *Client) copyObjectMultipart(ctx context.Context, srcKey, dstKey string, size int64) error {
+func (c *Client) copyObjectMultipart(ctx context.Context, srcKey, dstKey string, size int64, sourceETag string) error {
 	if size <= 0 {
-		return c.copyObjectSingle(ctx, srcKey, dstKey)
+		return c.copyObjectSingle(ctx, srcKey, dstKey, sourceETag)
 	}
 	partSize := c.choosePartSize(size)
 	numParts := int((size + partSize - 1) / partSize)
@@ -68,14 +71,14 @@ func (c *Client) copyObjectMultipart(ctx context.Context, srcKey, dstKey string,
 	for partNumber := 1; partNumber <= numParts; partNumber++ {
 		offset := int64(partNumber-1) * partSize
 		length := partByteLen(size, partSize, partNumber)
-		etag, copyErr := c.uploadPartCopy(ctx, srcKey, dstKey, uploadID, partNumber, offset, length)
+		etag, copyErr := c.uploadPartCopy(ctx, srcKey, dstKey, uploadID, partNumber, offset, length, sourceETag)
 		if copyErr != nil {
 			return copyErr
 		}
 		parts[partNumber] = etag
 	}
 
-	if _, err := c.completeMultipartUpload(ctx, dstKey, uploadID, parts); err != nil {
+	if _, err := c.completeMultipartUploadIfAbsent(ctx, dstKey, uploadID, parts); err != nil {
 		return err
 	}
 	completed = true
@@ -90,6 +93,7 @@ func (c *Client) uploadPartCopy(
 	partNumber int,
 	offset int64,
 	length int64,
+	sourceETag string,
 ) (string, error) {
 	if length <= 0 {
 		return "", fmt.Errorf("s3: UploadPartCopy part %d has invalid length %d", partNumber, length)
@@ -99,8 +103,9 @@ func (c *Client) uploadPartCopy(
 		"uploadId":   {uploadID},
 	}
 	headers := map[string]string{
-		"X-Amz-Copy-Source":       encodeCopySource(c.bucket, srcKey),
-		"X-Amz-Copy-Source-Range": fmt.Sprintf("bytes=%d-%d", offset, offset+length-1),
+		"X-Amz-Copy-Source":          encodeCopySource(c.bucket, srcKey),
+		"X-Amz-Copy-Source-Range":    fmt.Sprintf("bytes=%d-%d", offset, offset+length-1),
+		"X-Amz-Copy-Source-If-Match": conditionalETag(sourceETag),
 	}
 	resp, err := c.doRequest(ctx, http.MethodPut, dstKey, q, nil, headers)
 	if err != nil {

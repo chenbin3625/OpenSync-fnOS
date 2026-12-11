@@ -4,7 +4,6 @@ import {
   Banner,
   Button,
   Card,
-  Descriptions,
   List,
   Popover,
   Progress,
@@ -41,11 +40,9 @@ import { describeRemoteError } from '../../lib/remoteError';
 import {
   ACTION_TYPE_TEXT,
   SYNOLOGY_MODE_LABELS,
-  formatSpeedLimitHint,
   getSyncDirectionArrow,
 } from '../../lib/cloudsync';
 import {
-  defaultConnectionPollingIntervalSec,
   formatBytes,
   formatDuration,
   formatSpeed,
@@ -64,7 +61,6 @@ import {
   type StatusTone,
 } from '../SemiFeedback';
 import RemoteErrorNotice from '../RemoteErrorNotice';
-import { ProviderCapabilitiesCard } from '../ProviderCapabilities';
 import TrimAclHint from '../TrimAclHint';
 
 const { Text, Title } = Typography;
@@ -793,44 +789,6 @@ export default function OverviewTab({
           </Card>
         </div>
       </div>
-
-      {/* Compact Connection Parameters Strip (Semi Descriptions) */}
-      <Card bodyStyle={{ padding: isMobile ? '10px 12px' : isWide ? '12px 20px' : '10px 16px' }}>
-        <Descriptions
-          className="cs-desc-grid-4"
-          row
-          size="small"
-          data={[
-            {
-              key: '处理周期',
-              value: (
-                <span className="cs-mono">
-                  {remote.polling_interval_sec || defaultConnectionPollingIntervalSec(remote.driver, remote.crypt_enabled)}s
-                </span>
-              ),
-            },
-            {
-              key: '连接限速',
-              value: (
-                <span className="cs-mono">
-                  ↑ {formatSpeedLimitHint(remote.bandwidth_up_kbps || 0)} / ↓{' '}
-                  {formatSpeedLimitHint(remote.bandwidth_down_kbps || 0)}
-                </span>
-              ),
-            },
-            {
-              key: '数据加密',
-              value: remote.crypt_enabled ? 'rclone crypt 端到端加密' : '明文传输',
-            },
-            {
-              key: '计划策略',
-              value: remote.schedule_enabled ? '7×24 计划已启用' : '全天候运行',
-            },
-          ]}
-        />
-      </Card>
-
-      <ProviderCapabilitiesCard remote={remote} tasks={tasks} />
 
       {/* 2-Column Content Grid */}
       <div className="cs-overview-split">

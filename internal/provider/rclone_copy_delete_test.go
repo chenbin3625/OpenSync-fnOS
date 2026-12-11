@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"strings"
@@ -15,9 +16,10 @@ import (
 )
 
 type copyDeleteObject struct {
-	fs     *copyDeleteFs
-	remote string
-	size   int64
+	fs      *copyDeleteFs
+	remote  string
+	size    int64
+	version string
 }
 
 func (o *copyDeleteObject) Fs() fs.Info                                     { return o.fs }
@@ -43,23 +45,39 @@ func (o *copyDeleteObject) Remove(context.Context) error {
 	return nil
 }
 
+func (o *copyDeleteObject) ETag() string {
+	if o.version == "" {
+		return "v1"
+	}
+	return o.version
+}
+
+func (o *copyDeleteObject) RemoveIfETag(ctx context.Context, etag string) error {
+	if o.ETag() != etag {
+		return fmt.Errorf("%w: source changed after copy", ErrRemoteChanged)
+	}
+	return o.Remove(ctx)
+}
+
 type copyDeleteFs struct {
-	files      map[string]*copyDeleteObject
-	dirs       map[string]bool
-	features   *fs.Features
-	copied     []string
-	removed    []string
-	putCalls   int
-	failCopy   map[string]bool
-	failRemove map[string]bool
+	files           map[string]*copyDeleteObject
+	dirs            map[string]bool
+	features        *fs.Features
+	copied          []string
+	removed         []string
+	putCalls        int
+	failCopy        map[string]bool
+	failRemove      map[string]bool
+	mutateAfterCopy map[string]string
 }
 
 func newCopyDeleteFs() *copyDeleteFs {
 	f := &copyDeleteFs{
-		files:      map[string]*copyDeleteObject{},
-		dirs:       map[string]bool{},
-		failCopy:   map[string]bool{},
-		failRemove: map[string]bool{},
+		files:           map[string]*copyDeleteObject{},
+		dirs:            map[string]bool{},
+		failCopy:        map[string]bool{},
+		failRemove:      map[string]bool{},
+		mutateAfterCopy: map[string]string{},
 	}
 	f.features = (&fs.Features{}).Fill(context.Background(), f)
 	return f
@@ -131,9 +149,12 @@ func (f *copyDeleteFs) Copy(_ context.Context, src fs.Object, remote string) (fs
 	if !ok {
 		return nil, fs.ErrorCantCopy
 	}
-	dst := &copyDeleteObject{fs: f, remote: remote, size: srcObj.size}
+	dst := &copyDeleteObject{fs: f, remote: remote, size: srcObj.size, version: srcObj.ETag()}
 	f.files[remote] = dst
 	f.copied = append(f.copied, remote)
+	if nextVersion := f.mutateAfterCopy[srcObj.remote]; nextVersion != "" {
+		srcObj.version = nextVersion
+	}
 	return dst, nil
 }
 
@@ -168,6 +189,55 @@ func TestAzureMoveFileUsesCopyThenDelete(t *testing.T) {
 	}
 }
 
+func TestAzureMoveFilePreservesSourceChangedAfterCopy(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.files["src.txt"] = &copyDeleteObject{fs: f, remote: "src.txt", size: 5}
+	f.mutateAfterCopy["src.txt"] = "v2"
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.Move(context.Background(), "src.txt", "dst.txt")
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("Move error = %v, want ErrRecoveryRequired", err)
+	}
+	source := f.files["src.txt"]
+	if source == nil || source.ETag() != "v2" {
+		t.Fatalf("updated source = %+v, want preserved v2", source)
+	}
+	destination := f.files["dst.txt"]
+	if destination == nil || destination.ETag() != "v1" {
+		t.Fatalf("destination = %+v, want copied v1", destination)
+	}
+}
+
+func TestAzureMoveIfUnchangedRejectsSourceChangedSinceScan(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.files["src.txt"] = &copyDeleteObject{fs: f, remote: "src.txt", size: 5, version: "v2"}
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.MoveIfUnchanged(context.Background(), "src.txt", "dst.txt", RemoteEntry{ETag: "v1", Size: 5})
+	if !errors.Is(err, ErrRemoteChanged) {
+		t.Fatalf("MoveIfUnchanged error = %v, want ErrRemoteChanged", err)
+	}
+	if _, ok := f.files["dst.txt"]; ok {
+		t.Fatal("version mismatch still copied the source")
+	}
+}
+
+func TestAzureMoveIfUnchangedRejectsConcurrentDestination(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.files["src.txt"] = &copyDeleteObject{fs: f, remote: "src.txt", size: 6}
+	f.files["dst.txt"] = &copyDeleteObject{fs: f, remote: "dst.txt", size: 8, version: "existing"}
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.MoveIfUnchanged(context.Background(), "src.txt", "dst.txt", RemoteEntry{ETag: "v1", Size: 6})
+	if !errors.Is(err, ErrRemoteChanged) {
+		t.Fatalf("MoveIfUnchanged error = %v, want ErrRemoteChanged", err)
+	}
+	if destination := f.files["dst.txt"]; destination == nil || destination.ETag() != "existing" {
+		t.Fatalf("concurrent destination was overwritten: %+v", destination)
+	}
+}
+
 func TestAzureMoveDirectoryCopiesBeforeDeleting(t *testing.T) {
 	f := newCopyDeleteFs()
 	f.dirs["src"] = true
@@ -197,6 +267,29 @@ func TestAzureMoveDirectoryCopiesBeforeDeleting(t *testing.T) {
 	}
 	if f.putCalls != 0 {
 		t.Fatalf("Put was called %d times", f.putCalls)
+	}
+}
+
+func TestAzureMoveDirectoryPreservesFileChangedAfterCopy(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.dirs["src"] = true
+	f.files["src/a.txt"] = &copyDeleteObject{fs: f, remote: "src/a.txt", size: 1}
+	f.files["src/b.txt"] = &copyDeleteObject{fs: f, remote: "src/b.txt", size: 1, version: "b-v1"}
+	f.mutateAfterCopy["src/a.txt"] = "a-v2"
+	backend := newCopyDeleteBackend(f)
+
+	err := backend.Move(context.Background(), "src", "dst")
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("Move error = %v, want ErrRecoveryRequired", err)
+	}
+	if source := f.files["src/a.txt"]; source == nil || source.ETag() != "a-v2" {
+		t.Fatalf("updated directory source = %+v, want a-v2", source)
+	}
+	if destination := f.files["dst/a.txt"]; destination == nil || destination.ETag() != "v1" {
+		t.Fatalf("directory destination = %+v, want copied v1", destination)
+	}
+	if destination := f.files["dst/b.txt"]; destination == nil {
+		t.Fatal("stable directory source was not copied before recovery")
 	}
 }
 

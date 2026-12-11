@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Banner, Button, Card, Skeleton, Tag, Tooltip, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Card, Popover, Skeleton, Tag, Tooltip, Typography } from '@douyinfe/semi-ui';
 import { IconInfoCircle, IconRefresh } from '@douyinfe/semi-icons';
 import { useQuery } from '@tanstack/react-query';
 import { api, type CapabilityRecommendation, type RemoteItem, type SyncTaskItem } from '../lib/api';
@@ -112,12 +112,13 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
   });
 
   return (
-    <Tooltip
+    <Popover
       position="right"
-      mouseEnterDelay={0.2}
       trigger="custom"
       visible={visible}
       onVisibleChange={setVisible}
+      showArrow
+      guardFocus={false}
       content={
         <div className="cs-cap-tooltip">
           <div className="cs-cap-tooltip-head">
@@ -139,7 +140,7 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
               <div className="cs-cap-tooltip-grid">
                 {data.items.map((item) => (
                   <div key={item.key} className="cs-cap-tooltip-item" title={item.impact}>
-                    <Text size="small" type="tertiary" ellipsis={{ showTooltip: false }}>
+                    <Text size="small" type="secondary">
                       {item.label}
                     </Text>
                     <Tag size="small" type="light" color={item.supported ? 'green' : 'orange'}>
@@ -158,6 +159,7 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
     >
       <Button
         className="cs-cap-tip-icon"
+        style={{ width: 16, padding: 0 }}
         theme="borderless"
         type="tertiary"
         size="small"
@@ -172,7 +174,7 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
         onFocus={() => setVisible(true)}
         onBlur={() => setVisible(false)}
       />
-    </Tooltip>
+    </Popover>
   );
 }
 

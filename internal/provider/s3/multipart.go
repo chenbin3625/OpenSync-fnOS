@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -123,6 +124,16 @@ func (c *Client) uploadPart(ctx context.Context, key, uploadID string, partNumbe
 }
 
 func (c *Client) completeMultipartUpload(ctx context.Context, key, uploadID string, parts map[int]string) (string, error) {
+	return c.completeMultipartUploadWithHeaders(ctx, key, uploadID, parts, nil)
+}
+
+func (c *Client) completeMultipartUploadIfAbsent(ctx context.Context, key, uploadID string, parts map[int]string) (string, error) {
+	return c.completeMultipartUploadWithHeaders(ctx, key, uploadID, parts, map[string]string{
+		"If-None-Match": "*",
+	})
+}
+
+func (c *Client) completeMultipartUploadWithHeaders(ctx context.Context, key, uploadID string, parts map[int]string, extraHeaders map[string]string) (string, error) {
 	nums := make([]int, 0, len(parts))
 	for n := range parts {
 		nums = append(nums, n)
@@ -144,9 +155,9 @@ func (c *Client) completeMultipartUpload(ctx context.Context, key, uploadID stri
 	}
 
 	q := url.Values{"uploadId": {uploadID}}
-	resp, err := c.doRequest(ctx, http.MethodPost, key, q, payload, map[string]string{
-		"Content-Type": "application/xml",
-	})
+	headers := map[string]string{"Content-Type": "application/xml"}
+	maps.Copy(headers, extraHeaders)
+	resp, err := c.doRequest(ctx, http.MethodPost, key, q, payload, headers)
 	if err != nil {
 		return "", err
 	}

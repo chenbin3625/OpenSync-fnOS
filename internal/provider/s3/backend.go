@@ -16,8 +16,10 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
-// Compile-time check that *Client implements provider.Backend directly.
-var _ provider.Backend = (*Client)(nil)
+var (
+	_ provider.Backend        = (*Client)(nil)
+	_ provider.VersionedMover = (*Client)(nil)
+)
 
 // Capabilities implements provider.Backend.
 func (c *Client) Capabilities() provider.Capabilities {
@@ -338,6 +340,12 @@ func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expec
 // Move implements provider.Backend via CopyObject + DeleteObject for files, or by
 // copying all objects under srcPath+"/" to dstPath+"/" and deleting the originals.
 func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
+	return c.MoveIfUnchanged(ctx, srcPath, dstPath, provider.RemoteEntry{})
+}
+
+// MoveIfUnchanged pins every copy and the final source delete to the observed
+// source version.
+func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected provider.RemoteEntry) error {
 	srcClean := cleanRemotePath(srcPath)
 	dstClean := cleanRemotePath(dstPath)
 	if srcClean == "" || dstClean == "" {
@@ -352,41 +360,106 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 
 	// Single file move fast path.
 	if entry, err := c.headObject(ctx, srcClean); err == nil {
-		if copyErr := c.copyObjectWithSize(ctx, srcClean, dstClean, entry.Size); copyErr != nil {
-			return copyErr
+		if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || expected.ModTime != (time.Time{}) {
+			if !provider.MatchesRemoteVersion(expected, entry) {
+				return fmt.Errorf("%w: %s", provider.ErrRemoteChanged, srcClean)
+			}
 		}
-		if delErr := c.deleteObject(ctx, srcClean); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
-			return delErr
+		if err := c.requireObjectAbsent(ctx, dstClean); err != nil {
+			return err
+		}
+		if copyErr := c.copyObjectWithVersion(ctx, srcClean, dstClean, entry.Size, entry.ETag); copyErr != nil {
+			return classifyS3MoveError(copyErr)
+		}
+		if delErr := c.deleteObjectIfMatch(ctx, srcClean, entry.ETag); delErr != nil {
+			return fmt.Errorf("%w: conditional delete source %s failed after copy: %v",
+				provider.ErrRecoveryRequired, srcClean, classifyS3MoveError(delErr))
 		}
 		return nil
-	} else if !errors.Is(err, provider.ErrNotFound) {
+	} else if !errors.Is(err, provider.ErrNotFound) && !errors.Is(err, provider.ErrUnsupported) {
 		return err
 	}
 
 	// Directory prefix move.
 	srcPrefix := srcClean + "/"
-	keys, err := c.listAllKeys(ctx, srcPrefix)
+	objects, err := c.listAllObjects(ctx, srcPrefix)
 	if err != nil {
 		return err
 	}
-	if len(keys) == 0 {
+	if len(objects) == 0 {
 		return fmt.Errorf("%w: %s", provider.ErrNotFound, srcClean)
+	}
+	for _, object := range objects {
+		if object.ETag == "" {
+			return fmt.Errorf("%w: S3 source ETag is unavailable for %s", provider.ErrUnsupported, object.RelPath)
+		}
+	}
+	destinationPrefix := dstClean + "/"
+	existing, err := c.listAllObjects(ctx, destinationPrefix)
+	if err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return err
+	}
+	if len(existing) != 0 {
+		return fmt.Errorf("%w: destination %s is not empty", provider.ErrRemoteChanged, dstClean)
+	}
+	if err := c.requireObjectAbsent(ctx, dstClean); err != nil {
+		return err
 	}
 
 	// Copy all objects first so partial failure leaves source intact.
-	for _, srcKey := range keys {
+	for _, object := range objects {
+		srcKey := object.RelPath
 		suffix := strings.TrimPrefix(srcKey, srcPrefix)
 		dstKey := dstClean + "/" + suffix
-		if copyErr := c.copyObject(ctx, srcKey, dstKey); copyErr != nil {
-			return copyErr
+		if copyErr := c.copyObjectWithVersion(ctx, srcKey, dstKey, object.Size, object.ETag); copyErr != nil {
+			return classifyS3MoveError(copyErr)
 		}
 	}
-	for _, srcKey := range keys {
-		if delErr := c.deleteObject(ctx, srcKey); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
-			return delErr
+	for _, object := range objects {
+		if delErr := c.deleteObjectIfMatch(ctx, object.RelPath, object.ETag); delErr != nil {
+			return fmt.Errorf("%w: conditional delete source %s failed after copy: %v",
+				provider.ErrRecoveryRequired, object.RelPath, classifyS3MoveError(delErr))
 		}
+	}
+	remaining, err := c.listAllObjects(ctx, srcPrefix)
+	if err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return err
+	}
+	if len(remaining) != 0 {
+		return fmt.Errorf("%w: source directory %s changed while moving", provider.ErrRecoveryRequired, srcClean)
 	}
 	return nil
+}
+
+func (c *Client) requireObjectAbsent(ctx context.Context, key string) error {
+	_, err := c.headObject(ctx, key)
+	if err == nil {
+		return fmt.Errorf("%w: destination %s already exists", provider.ErrRemoteChanged, key)
+	}
+	if errors.Is(err, provider.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func classifyS3MoveError(err error) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	switch apiErr.StatusCode {
+	case http.StatusPreconditionFailed, http.StatusConflict:
+		return fmt.Errorf("%w: %v", provider.ErrRemoteChanged, err)
+	case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return fmt.Errorf("%w: %v", provider.ErrUnsupported, err)
+	}
+	switch apiErr.Code {
+	case "PreconditionFailed", "ConditionalRequestConflict":
+		return fmt.Errorf("%w: %v", provider.ErrRemoteChanged, err)
+	case "NotImplemented", "NotSupported", "UnsupportedOperation", "InvalidArgument":
+		return fmt.Errorf("%w: %v", provider.ErrUnsupported, err)
+	}
+	return err
 }
 
 // DeltaList implements provider.Backend (S3 does not expose a native delta cursor).

@@ -67,10 +67,11 @@ type RcloneBackend struct {
 
 // Compile-time checks that *RcloneBackend implements Backend and PacerProvider.
 var (
-	_ Backend       = (*RcloneBackend)(nil)
-	_ PacerProvider = (*RcloneBackend)(nil)
-	_ BatchDeleter  = (*RcloneBackend)(nil)
-	_ BatchMover    = (*RcloneBackend)(nil)
+	_ Backend        = (*RcloneBackend)(nil)
+	_ PacerProvider  = (*RcloneBackend)(nil)
+	_ BatchDeleter   = (*RcloneBackend)(nil)
+	_ BatchMover     = (*RcloneBackend)(nil)
+	_ VersionedMover = (*RcloneBackend)(nil)
 )
 
 // NewRcloneBackend wraps an instantiated rclone fs.Fs into a provider.Backend.
@@ -724,7 +725,7 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	if err == nil {
 		if feats == nil || feats.Move == nil {
 			if b.copyThenDelete && feats != nil && feats.Copy != nil {
-				return b.moveFileByCopy(ctx, rctx, obj, dstRel)
+				return b.moveFileByCopy(ctx, rctx, obj, dstRel, "")
 			}
 			return ErrUnsupported
 		}
@@ -774,18 +775,84 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 	return nil
 }
 
+// MoveIfUnchanged provides conditional Copy+Delete for Azure Blob. Other
+// rclone-backed providers retain the existing fresh-check then Move behavior.
+func (b *RcloneBackend) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected RemoteEntry) error {
+	if !b.copyThenDelete {
+		if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || !expected.ModTime.IsZero() {
+			if err := CheckRemoteVersion(ctx, b, srcPath, &expected); err != nil {
+				return err
+			}
+		}
+		if err := CheckRemoteVersion(ctx, b, dstPath, nil); err != nil {
+			return err
+		}
+		return b.Move(ctx, srcPath, dstPath)
+	}
+
+	srcRel := normalizeRemotePath(srcPath)
+	dstRel := normalizeRemotePath(dstPath)
+	if srcRel == "" || dstRel == "" {
+		return errors.New("conditional move requires non-empty source and destination paths")
+	}
+	if srcRel == dstRel {
+		return nil
+	}
+	current, err := b.Stat(WithFreshMetadata(ctx), srcRel)
+	if err != nil {
+		return err
+	}
+	if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || !expected.ModTime.IsZero() {
+		if !MatchesRemoteVersion(expected, current) {
+			return fmt.Errorf("%w: %s", ErrRemoteChanged, srcRel)
+		}
+	}
+	if _, err := b.Stat(WithFreshMetadata(ctx), dstRel); err == nil {
+		return fmt.Errorf("%w: destination %s already exists", ErrRemoteChanged, dstRel)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+
+	rctx := b.withConfig(ctx)
+	if current.IsDir {
+		return b.moveDirByCopy(ctx, rctx, srcRel, dstRel)
+	}
+	var obj fs.Object
+	if err := b.retryTransientAuth(ctx, func() error {
+		var objErr error
+		obj, objErr = b.rfs.NewObject(rctx, srcRel)
+		return objErr
+	}); err != nil {
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+	return b.moveFileByCopy(ctx, rctx, obj, dstRel, expected.ETag)
+}
+
+type rcloneETagObject interface {
+	ETag() string
+	RemoveIfETag(ctx context.Context, etag string) error
+}
+
 // moveFileByCopy implements a server-side rename for object stores that expose
 // Copy but not Move (Azure Blob). The source is deleted only after the copy
 // succeeds, so a failed copy never loses data.
-func (b *RcloneBackend) moveFileByCopy(ctx context.Context, rctx context.Context, src fs.Object, dstRel string) error {
+func (b *RcloneBackend) moveFileByCopy(ctx context.Context, rctx context.Context, src fs.Object, dstRel, expectedETag string) error {
 	if src == nil {
 		return fmt.Errorf("%w: source object is missing", ErrNotFound)
 	}
-	if _, err := b.rfs.Features().Copy(rctx, src, dstRel); err != nil {
-		return b.recordPacerOutcome(ClassifyError(err))
+	versioned, ok := src.(rcloneETagObject)
+	if !ok || strings.TrimSpace(versioned.ETag()) == "" {
+		return fmt.Errorf("%w: Azure source ETag is unavailable for conditional move", ErrUnsupported)
 	}
-	if err := src.Remove(rctx); err != nil {
-		return b.recordPacerOutcome(recoveryAfterCopy("delete source file", err))
+	sourceETag := versioned.ETag()
+	if expectedETag != "" && sourceETag != expectedETag {
+		return fmt.Errorf("%w: source changed before copy", ErrRemoteChanged)
+	}
+	if _, err := b.rfs.Features().Copy(rctx, src, dstRel); err != nil {
+		return b.recordPacerOutcome(classifyAzureConditionalError(err))
+	}
+	if err := versioned.RemoveIfETag(rctx, sourceETag); err != nil {
+		return b.recordPacerOutcome(recoveryAfterCopy("delete source file", classifyAzureConditionalError(err)))
 	}
 	b.recordPacerOutcome(nil)
 	return nil
@@ -800,6 +867,10 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 	}
 	var dirs []string
 	var files []string
+	filesByRemote := make(map[string]struct {
+		object     fs.Object
+		sourceETag string
+	})
 	var walk func(string) error
 	walk = func(dir string) error {
 		entries, err := b.rfs.List(rctx, dir)
@@ -843,20 +914,33 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 		if err != nil {
 			return b.recordPacerOutcome(ClassifyError(err))
 		}
+		versioned, ok := obj.(rcloneETagObject)
+		if !ok || strings.TrimSpace(versioned.ETag()) == "" {
+			return fmt.Errorf("%w: Azure source ETag is unavailable for %s", ErrUnsupported, file)
+		}
+		sourceETag := versioned.ETag()
 		target := dstRel + strings.TrimPrefix(file, srcRel)
 		if _, err := b.rfs.Features().Copy(rctx, obj, target); err != nil {
-			return b.recordPacerOutcome(ClassifyError(err))
+			return b.recordPacerOutcome(classifyAzureConditionalError(err))
 		}
+		filesByRemote[file] = struct {
+			object     fs.Object
+			sourceETag string
+		}{object: obj, sourceETag: sourceETag}
 	}
 
 	// Delete source files, then directories bottom-up, then the root.
 	for _, file := range files {
-		obj, err := b.rfs.NewObject(rctx, file)
-		if err != nil {
-			return b.recordPacerOutcome(ClassifyError(err))
+		moveState, ok := filesByRemote[file]
+		if !ok {
+			return b.recordPacerOutcome(fmt.Errorf("%w: missing conditional source state for %s", ErrRecoveryRequired, file))
 		}
-		if err := obj.Remove(rctx); err != nil {
-			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file, err))
+		versioned, ok := moveState.object.(rcloneETagObject)
+		if !ok {
+			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file, ErrUnsupported))
+		}
+		if err := versioned.RemoveIfETag(rctx, moveState.sourceETag); err != nil {
+			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file, classifyAzureConditionalError(err)))
 		}
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
@@ -867,12 +951,27 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 	if err := b.rfs.Rmdir(rctx, srcRel); err != nil {
 		return b.recordPacerOutcome(recoveryAfterCopy("remove source root "+srcRel, err))
 	}
+	remaining, err := b.rfs.List(rctx, srcRel)
+	if err != nil && !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorObjectNotFound) {
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+	if len(remaining) != 0 {
+		return b.recordPacerOutcome(fmt.Errorf("%w: source directory changed while moving", ErrRecoveryRequired))
+	}
 	b.recordPacerOutcome(nil)
 	return nil
 }
 
 func recoveryAfterCopy(stage string, err error) error {
 	return fmt.Errorf("%w: %s failed after a successful copy: %v", ErrRecoveryRequired, stage, ClassifyError(err))
+}
+
+func classifyAzureConditionalError(err error) error {
+	var responseErr *azcore.ResponseError
+	if errors.As(err, &responseErr) && (responseErr.StatusCode == http.StatusPreconditionFailed || responseErr.StatusCode == http.StatusConflict) {
+		return fmt.Errorf("%w: %v", ErrRemoteChanged, err)
+	}
+	return err
 }
 
 // DeltaList delegates to the configured DeltaProvider (OneDrive Graph Delta or Google Drive Changes),
