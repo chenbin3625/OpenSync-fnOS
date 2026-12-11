@@ -5694,6 +5694,9 @@ export default function CreateConnectionWizard({
                       closeIcon={null}
                       description="一旦启用数据加密，此连接创建后将无法停用加密或更改密码，系统亦无法找回明文密码。遗失密码与盐值将导致云端密文永久无法解密，请务必妥善离线备份。"
                     />
+                    <Text size="small" type="tertiary">
+                      加密大文件的中断恢复成本高于明文任务：下载支持从已下载位置 Range 续传；上传仅在底层驱动支持分片续传时可跨重启继续，否则中断后需整文件重传。
+                    </Text>
 
                     <div className="cs-grid-2">
                       <div style={FIELD_STYLE}>
@@ -5780,7 +5783,7 @@ export default function CreateConnectionWizard({
                     <Text strong>客户端压缩（rclone compress）</Text>
                   </Checkbox>
                   <Text size="small" type="tertiary">
-                    云端使用可被上游 rclone 读取的压缩布局；首次同步后不能切换布局。
+                    云端使用可被上游 rclone 读取的压缩布局；首次同步后不能切换布局。压缩上传为流式写入，大文件中断后需整文件重传；下载支持 Range 续传。
                   </Text>
                 </div>
                 {compressionEnabled && (

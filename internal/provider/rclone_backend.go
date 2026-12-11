@@ -23,6 +23,7 @@ import (
 	_ "github.com/rclone/rclone/backend/smb"
 	_ "github.com/rclone/rclone/backend/webdav"
 
+	"github.com/rclone/rclone/backend/crypt"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
@@ -47,6 +48,11 @@ type RcloneBackend struct {
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
+	// cryptCipher and rawFS power cross-restart encrypted upload resume. They
+	// are set only for crypt-wrapped, non-compressed remotes whose driver has a
+	// native multipart uploader with cross-restart state.
+	cryptCipher *crypt.Cipher
+	rawFS       fs.Fs
 }
 
 // Compile-time checks that *RcloneBackend implements Backend and PacerProvider.
