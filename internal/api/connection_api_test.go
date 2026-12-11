@@ -593,6 +593,70 @@ func (o *priorityTestOpener) OpenBackend(ctx context.Context, _ string, remotePa
 	return o.openFn(ctx, remotePath)
 }
 
+func TestResumeAPIsRespectSyncSchedule(t *testing.T) {
+	srv, localRoot := setupTestServer(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{
+		ID: "remote", Name: "Scheduled remote", Driver: "webdav",
+		ScheduleEnabled: true, ScheduleGrid: makeAPIScheduleGrid(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateTask(ctx, store.SyncTask{
+		ID: "task", RemoteID: "remote", LocalPath: localRoot, RemotePath: "/sync",
+		Mode: string(engine.ModeUploadOnly), Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
+	opener := conflictTestOpener(func(context.Context) (provider.Backend, bool, error) {
+		return nil, false, context.Canceled
+	})
+	sched := engine.NewScheduler(adapter, opener, srv.WSHub(), engine.WithTickInterval(time.Hour))
+	defer sched.Stop()
+	if err := sched.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetRuntime(nil, sched)
+	handler := srv.Handler()
+	for _, test := range []struct {
+		name       string
+		path       string
+		resumeCode int
+	}{
+		{"task", "/api/v1/tasks/task", http.StatusAccepted},
+		{"remote", "/api/v1/remotes/remote", http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pause := httptest.NewRecorder()
+			handler.ServeHTTP(pause, httptest.NewRequestWithContext(ctx, http.MethodPost, test.path+"/pause", nil))
+			if pause.Code != http.StatusOK {
+				t.Fatalf("pause: %d %s", pause.Code, pause.Body.String())
+			}
+			resume := httptest.NewRecorder()
+			handler.ServeHTTP(resume, httptest.NewRequestWithContext(ctx, http.MethodPost, test.path+"/resume", nil))
+			if resume.Code != test.resumeCode {
+				t.Fatalf("resume: %d %s", resume.Code, resume.Body.String())
+			}
+			if err := sched.WaitTaskIdle(ctx, "task"); err != nil {
+				t.Fatal(err)
+			}
+			runs, err := srv.store.ListSyncRuns(ctx, "task", 10)
+			if err != nil || len(runs) != 0 {
+				t.Fatalf("expected no sync runs outside the schedule, got %+v, err=%v", runs, err)
+			}
+			task, err := srv.store.GetTask(ctx, "task")
+			if err != nil || task.Status != engine.StatusIdle {
+				t.Fatalf("expected idle task after resume, got %q, err=%v", task.Status, err)
+			}
+			if test.name == "task" && !strings.Contains(resume.Body.String(), `"status":"idle"`) {
+				t.Fatalf("resume response did not report idle: %s", resume.Body.String())
+			}
+		})
+	}
+}
+
 func TestRunAndResumeRemoteHonorTaskPriority(t *testing.T) {
 	srv, localRoot := setupTestServer(t, true)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

@@ -651,7 +651,7 @@ func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.scheduler != nil && len(toRun) > 0 {
-		s.scheduler.RunNowBatch(context.Background(), toRun, engine.TriggerManual)
+		s.scheduler.RunNowBatch(context.Background(), toRun, engine.TriggerResume)
 	}
 
 	writeData(w, http.StatusOK, map[string]any{
@@ -2266,7 +2266,7 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "TASK_RESUME_FAILED", err.Error())
 		return
 	}
-	s.writeTaskRunAccepted(w, id, engine.StatusRunning)
+	writeData(w, http.StatusAccepted, map[string]string{"task_id": id, "status": s.scheduler.TaskRunStatus(id)})
 }
 
 func (s *Server) handleRescanTask(w http.ResponseWriter, r *http.Request) {

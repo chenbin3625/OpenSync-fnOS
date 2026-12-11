@@ -144,6 +144,7 @@ export const CONFLICT_TYPE_TEXT: Record<string, string> = {
 
 export const TRIGGER_TYPE_TEXT: Record<string, string> = {
   manual: '手动触发',
+  resume: '恢复任务',
   schedule: '定时校验',
   watch: '实时监听',
   rescan: '全量重扫',

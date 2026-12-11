@@ -61,6 +61,54 @@ func TestIsScheduleAllowedWeekdaysAndHours(t *testing.T) {
 	}
 }
 
+func TestSchedulerResumesWhenScheduleAllows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	spec := TaskSpec{
+		ID: "scheduled", RemoteID: "remote", LocalPath: t.TempDir(), RemotePath: "/sync",
+		Mode: ModeUploadOnly, Enabled: true, WatchEnabled: true,
+		ScheduleEnabled: true, ScheduleGrid: makeEngineScheduleGrid(false),
+	}
+	st := newMockStateStore()
+	st.addTask(spec)
+	backend := newMockBackend(provider.DefaultCapabilities(provider.DriverWebDAV))
+	sched := NewScheduler(st, backend, nil, WithTickInterval(time.Hour))
+	defer sched.Stop()
+	if err := sched.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.Pause(spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalFile(t, spec.LocalPath, "pending.txt", "content")
+	if err := sched.Resume(ctx, spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	sched.triggerDueTasks(time.Now())
+	if err := sched.WaitTaskIdle(ctx, spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if runs := st.getRuns(); len(runs) != 0 {
+		t.Fatalf("expected no sync runs outside the schedule, got %+v", runs)
+	}
+
+	spec.ScheduleGrid = makeEngineScheduleGrid(true)
+	st.addTask(spec)
+	if err := sched.ReloadTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sched.triggerDueTasks(time.Now())
+	if err := sched.WaitTaskIdle(ctx, spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if run := st.lastRun(); run.TriggerType != TriggerResume || run.Status != RunStatusSuccess {
+		t.Fatalf("expected a successful resume run, got %+v", run)
+	}
+	if _, ok := backend.readFile("pending.txt"); !ok {
+		t.Fatal("file created during pause was not synced")
+	}
+}
+
 func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

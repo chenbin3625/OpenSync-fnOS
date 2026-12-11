@@ -109,6 +109,7 @@ type taskRuntime struct {
 	finalization        *runFinalization
 	triggerType         string
 	paused              bool
+	pendingResume       bool // A resumed sync still needs to start during an allowed hour.
 	circuitOpen         bool
 	deletePlan          *deletePlan
 	authExpired         bool
@@ -603,10 +604,27 @@ func (s *Scheduler) UpdateSyncFolderLimit(limit int, save func() error) error {
 
 // TaskQueued reports whether a task is waiting for its storage connection's next slot.
 func (s *Scheduler) TaskQueued(taskID string) bool {
+	return s.TaskRunStatus(taskID) == StatusQueued
+}
+
+// TaskRunStatus reports the scheduler's current sync execution status for taskID.
+func (s *Scheduler) TaskRunStatus(taskID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tr := s.tasks[taskID]
-	return tr != nil && tr.waitingForSlot != nil && !tr.paused
+	if tr == nil {
+		return StatusIdle
+	}
+	if tr.paused {
+		return StatusPaused
+	}
+	if tr.waitingForSlot != nil {
+		return StatusQueued
+	}
+	if tr.running {
+		return StatusRunning
+	}
+	return StatusIdle
 }
 
 type batchRunRequest struct {
@@ -730,22 +748,34 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		approved = tr.deletePlan
 	}
 	checkingCircuit := tr.circuitOpen
-	if triggerType == TriggerManual {
+	manual := triggerType == TriggerManual
+	resuming := triggerType == TriggerResume
+	if !manual {
+		if tr.paused {
+			return nil, ErrTaskPaused
+		}
+		if !spec.Enabled {
+			return nil, nil
+		}
+	}
+	if manual || resuming {
 		tr.paused = false
 		tr.authExpired = false
 		tr.retryAfter = time.Time{}
 		tr.consecutiveFailures = 0
 		tr.partialRetryPending = false
-	} else if tr.paused {
-		return nil, ErrTaskPaused
-	} else if !spec.Enabled || tr.circuitOpen || tr.authExpired {
+	} else if tr.circuitOpen || tr.authExpired {
 		return nil, nil
 	} else if !tr.retryAfter.IsZero() && time.Now().Before(tr.retryAfter) {
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
 		return nil, nil
-	} else if !IsScheduleAllowed(spec.ScheduleEnabled, spec.ScheduleGrid, time.Now()) {
+	}
+	if resuming {
+		tr.pendingResume = true
+	}
+	if !manual && !IsScheduleAllowed(spec.ScheduleEnabled, spec.ScheduleGrid, time.Now()) {
 		return nil, nil
 	}
 
@@ -785,7 +815,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 
 		s.mu.Lock()
 		now := time.Now()
-		autoBlocked := triggerType != TriggerManual && (!tr.spec.Enabled || tr.circuitOpen || tr.authExpired ||
+		autoBlocked := !manual && (!tr.spec.Enabled || (tr.circuitOpen && !resuming) || tr.authExpired ||
 			!IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now))
 		if runCtx.Err() != nil || tr.paused || tr.resolvingConflict || autoBlocked {
 			s.mu.Unlock()
@@ -795,6 +825,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		if forceFullScan || spec.RemoteCursor == "" {
 			tr.lastFullAttemptAt = now
 		}
+		tr.pendingResume = false
 		tr.pendingWatch = false
 		tr.partialRetryPending = false
 		tr.conflictScanPending = false
@@ -1007,6 +1038,7 @@ func (s *Scheduler) Pause(taskID string) error {
 
 	s.mu.Lock()
 	tr.paused = true
+	tr.pendingResume = false
 	tr.pendingWatch = false
 	cancel := tr.cancel
 	auditCancel := tr.auditCancel
@@ -1042,11 +1074,8 @@ func (s *Scheduler) Pause(taskID string) error {
 	return nil
 }
 
-// Resume unpauses taskID, resets its status to idle, and triggers an immediate sync run.
+// Resume unpauses taskID and schedules a sync within its allowed hours.
 func (s *Scheduler) Resume(ctx context.Context, taskID string) error {
-	if err := s.WaitTaskIdle(ctx, taskID); err != nil {
-		return err
-	}
 	return s.unpause(ctx, taskID, true)
 }
 
@@ -1067,6 +1096,9 @@ func (s *Scheduler) taskForControl(taskID string) *taskRuntime {
 }
 
 func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) error {
+	if err := s.WaitTaskIdle(ctx, taskID); err != nil {
+		return err
+	}
 	tr := s.taskForControl(taskID)
 	tr.statusMu.Lock()
 	defer tr.statusMu.Unlock()
@@ -1091,7 +1123,7 @@ func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) err
 		if fullInterval <= 0 {
 			fullInterval = defaultFullRescanInterval
 		}
-		err = s.runNowLocked(ctx, taskID, TriggerManual, "", false, fullInterval)
+		err = s.runNowLocked(ctx, taskID, TriggerResume, "", false, fullInterval)
 	}
 	s.mu.Unlock()
 	s.broadcastTaskState(taskID, StatusIdle, "", nil)
@@ -1261,6 +1293,9 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	for id, tr := range s.tasks {
 		if tr.running {
 			if tr.triggerType != TriggerManual && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) && tr.cancel != nil {
+				if tr.triggerType == TriggerResume && !tr.paused {
+					tr.pendingResume = true
+				}
 				toCancel = append(toCancel, tr.cancel)
 			}
 			continue
@@ -1269,13 +1304,20 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 			toFinalize = append(toFinalize, tr)
 			continue
 		}
-		if !tr.spec.Enabled || tr.paused || tr.circuitOpen || tr.authExpired || tr.resolvingConflict {
+		if !tr.spec.Enabled || tr.paused || tr.resolvingConflict {
 			continue
 		}
 		if !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) {
 			continue
 		}
 		if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
+			continue
+		}
+		if tr.pendingResume {
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerResume})
+			continue
+		}
+		if tr.circuitOpen || tr.authExpired {
 			continue
 		}
 		if tr.conflictScanPending || tr.fullScanDue(now, fullInterval) {
@@ -1719,7 +1761,7 @@ func (s *Scheduler) executeTaskRun(
 		scanWG      sync.WaitGroup
 	)
 	runLocalScan := func() {
-		if canUseCachedLocal && triggerType != TriggerManual && !dirtyOverflow {
+		if canUseCachedLocal && triggerType != TriggerManual && triggerType != TriggerResume && !dirtyOverflow {
 			if len(dirtyPaths) == 0 {
 				localSnap = applyLocalSizeLimit(existingLocal, sizeFilter)
 				localFull = false

@@ -1008,6 +1008,105 @@ h4.semi-typography.cs-kpi-value {
   background-color: var(--semi-color-bg-1);
 }
 
+.cs-update-drawer .semi-sidesheet-header {
+  border-bottom: 1px solid var(--semi-color-border);
+}
+
+.cs-update-drawer-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cs-update-status {
+  border-radius: var(--fn-radius-md);
+}
+
+.cs-update-summary {
+  background-color: var(--semi-color-fill-0);
+  border-color: var(--semi-color-border);
+}
+
+.cs-update-summary-row,
+.cs-update-download-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cs-update-summary-meta {
+  margin-left: auto;
+}
+
+.cs-update-repository,
+.cs-update-summary-message {
+  margin-top: 10px;
+}
+
+.cs-update-repository {
+  padding-top: 10px;
+  border-top: 1px solid var(--semi-color-border);
+}
+
+.cs-update-repository .semi-typography-link {
+  overflow-wrap: anywhere;
+}
+
+.cs-update-download-card {
+  border-color: var(--semi-color-primary-light-active);
+  background-color: var(--semi-color-primary-light-default);
+}
+
+.cs-update-download-info {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.cs-update-helper {
+  margin-top: 5px;
+  line-height: 1.5;
+}
+
+.cs-update-download-note {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--semi-color-border);
+  line-height: 1.55;
+}
+
+.cs-update-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cs-update-section-title {
+  margin: 0;
+}
+
+.cs-update-release-notes-card {
+  background-color: var(--semi-color-fill-0);
+}
+
+.cs-update-assets-toggle {
+  align-self: flex-start;
+  min-height: 28px;
+}
+
+.cs-update-assets-card {
+  margin-top: 0;
+}
+
+.cs-update-asset-item {
+  padding: 9px 12px;
+}
+
+.cs-update-footer .semi-button {
+  min-height: var(--fn-control-height-md);
+}
+
 .cs-update-release-notes {
   color: var(--semi-color-text-1);
   line-height: 1.6;
@@ -1123,6 +1222,33 @@ h4.semi-typography.cs-kpi-value {
 
   .cs-app-drawer .semi-sidesheet-footer {
     padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cs-update-drawer-content {
+    gap: 10px;
+  }
+
+  .cs-update-summary-row,
+  .cs-update-download-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .cs-update-summary-meta {
+    margin-left: 0;
+  }
+
+  .cs-update-download-info {
+    width: 100%;
+    flex-basis: auto;
+  }
+
+  .cs-update-download-row > .semi-button {
+    width: 100%;
+  }
+
+  .cs-update-footer .semi-space {
+    width: 100%;
   }
 
   .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar,

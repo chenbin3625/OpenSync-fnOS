@@ -37,6 +37,7 @@ const (
 // Trigger type constants aligned with sync_runs.trigger_type.
 const (
 	TriggerManual   = "manual"
+	TriggerResume   = "resume"
 	TriggerSchedule = "schedule"
 	TriggerWatch    = "watch"
 	TriggerDelta    = "delta"

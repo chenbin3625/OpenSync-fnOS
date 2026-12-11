@@ -87,10 +87,10 @@ export default function UpdateModal({
       title={hasUpdate ? `发现新版本 v${latestVersion}` : '版本与更新'}
       placement="right"
       width="min(680px, 100vw)"
-      className="cs-app-drawer"
+      className="cs-app-drawer cs-update-drawer"
       bodyStyle={{ paddingBottom: 12 }}
       footer={
-        <div className="cs-modal-footer">
+        <div className="cs-modal-footer cs-update-footer">
           <Space spacing={8} wrap>
             <Button
               theme="light"
@@ -143,9 +143,10 @@ export default function UpdateModal({
         </div>
       }
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="cs-update-drawer-content">
         {updateInfo?.error && (
           <Banner
+            className="cs-update-status"
             type="warning"
             fullMode={false}
             closeIcon={null}
@@ -155,18 +156,10 @@ export default function UpdateModal({
 
         {/* Version Comparison Header */}
         <Card
-          bodyStyle={{ padding: '12px 14px' }}
-          style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
+          className="cs-update-summary"
+          bodyStyle={{ padding: '14px' }}
         >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 10,
-            }}
-          >
+          <div className="cs-update-summary-row">
             <Space spacing={8} wrap align="center">
               <Text type="secondary" size="small">
                 当前版本
@@ -194,7 +187,7 @@ export default function UpdateModal({
               )}
             </Space>
 
-            <Space spacing={8} wrap>
+            <Space className="cs-update-summary-meta" spacing={8} wrap>
               {updateInfo?.os && updateInfo?.arch && (
                 <Tag size="small" color="grey" type="ghost">
                   <span className="cs-mono">
@@ -211,8 +204,10 @@ export default function UpdateModal({
           </div>
 
           {githubRepo && (
-            <Space spacing={8} wrap align="center" style={{ marginTop: 8 }}>
-              <Text type="secondary" size="small">GitHub 仓库</Text>
+            <Space className="cs-update-repository" spacing={8} wrap align="center">
+              <Text type="secondary" size="small">
+                GitHub 仓库
+              </Text>
               <Text
                 size="small"
                 link={{ href: `https://github.com/${githubRepo}`, target: '_blank', rel: 'noopener noreferrer' }}
@@ -223,14 +218,14 @@ export default function UpdateModal({
           )}
 
           {!hasUpdate && latestVersion && !updateInfo?.error && (
-            <div style={{ marginTop: 8 }}>
+            <div className="cs-update-summary-message">
               <Text size="small" type="success">
                 当前已是最新版本，无需更新。
               </Text>
             </div>
           )}
           {!latestVersion && updateInfo?.checked_at && !updateInfo.error ? (
-            <div style={{ marginTop: 8 }}>
+            <div className="cs-update-summary-message">
               <Text size="small" type="secondary">未找到已发布的正式版本</Text>
             </div>
           ) : null}
@@ -239,19 +234,11 @@ export default function UpdateModal({
         {/* Recommended Download Package */}
         {hasUpdate && recommended && (
           <Card
-            bodyStyle={{ padding: '12px 14px' }}
-            style={{ borderColor: 'var(--semi-color-primary-light-active)' }}
+            className="cs-update-download-card"
+            bodyStyle={{ padding: '14px' }}
           >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ minWidth: 0, flex: '1 1 240px' }}>
+            <div className="cs-update-download-row">
+              <div className="cs-update-download-info">
                 <Space spacing={6} align="center" wrap>
                   <Tag size="small" color="blue" type="light">
                     推荐安装包
@@ -260,7 +247,7 @@ export default function UpdateModal({
                     {recommended.name}
                   </Text>
                 </Space>
-                <div style={{ marginTop: 4 }}>
+                <div className="cs-update-helper">
                   <Text size="small" type="tertiary">
                     文件大小：{formatBytes(recommended.size)} · 通过 NAS 服务端下载（自动复用已配置的全局代理）
                   </Text>
@@ -276,7 +263,7 @@ export default function UpdateModal({
                 立即下载
               </Button>
             </div>
-            <div style={{ marginTop: 10 }}>
+            <div className="cs-update-download-note">
               <Text size="small" type="secondary">
                 升级说明：下载 <span className="cs-mono">.fpk</span> 安装包后，在飞牛 fnOS「应用中心 → 手动安装」中上传覆盖安装即可，原有连接与同步任务数据会自动保留。
               </Text>
@@ -286,17 +273,17 @@ export default function UpdateModal({
 
         {/* Release Notes */}
         {updateInfo?.release_notes && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <Title heading={6} style={{ margin: 0 }}>
+          <div className="cs-update-section">
+            <Title heading={6} className="cs-update-section-title">
               更新日志（{updateInfo.release_name || updateInfo.tag_name}）
             </Title>
             <Card
+              className="cs-update-release-notes-card"
               bodyStyle={{
                 padding: '10px 14px',
                 maxHeight: 220,
                 overflowY: 'auto',
               }}
-              style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
             >
               <div className="cs-update-release-notes">
                 <Markdown
@@ -327,8 +314,9 @@ export default function UpdateModal({
 
         {/* All Release Assets (Collapsible) */}
         {assets.length > 0 && (
-          <div>
+          <div className="cs-update-section cs-update-assets">
             <Button
+              className="cs-update-assets-toggle"
               size="small"
               theme="borderless"
               type="tertiary"
@@ -340,7 +328,7 @@ export default function UpdateModal({
               全部发布文件（{assets.length}）
             </Button>
             <Collapsible isOpen={showAllAssets}>
-              <Card bodyStyle={{ padding: 0 }} style={{ marginTop: 6 }}>
+              <Card className="cs-update-assets-card" bodyStyle={{ padding: 0 }}>
                 <List
                   size="small"
                   split
@@ -348,11 +336,11 @@ export default function UpdateModal({
                   renderItem={(asset) => (
                     <List.Item
                       key={asset.name}
-                      style={{ padding: '8px 12px' }}
+                      className="cs-update-asset-item"
                       main={
                         <div style={{ minWidth: 0 }}>
                           <Space spacing={6} wrap>
-                            <Text size="small" className="cs-mono" style={{ wordBreak: 'break-all' }}>
+                            <Text className="cs-mono" style={{ wordBreak: 'break-all' }}>
                               {asset.name}
                             </Text>
                             {asset.recommended && (
