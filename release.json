@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "repo": "OpenSync-fnOS",
+  "provider": "github",
+  "github_repo": "chenbin3625/OpenSync-fnOS",
+  "branch": "main",
+  "tag_prefix": "v",
+  "latest": true,
+  "tools": ["git", "gh", "go", "npm", "make", "sha256sum"],
+  "version_hook": "scripts/release-version.sh",
+  "prepare_hook": "scripts/release-prepare.sh",
+  "build_hook": "scripts/release-build.sh",
+  "commit_paths": ["VERSION"],
+  "verify": [
+    "bash -n fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/upgrade_callback fpk/cmd/uninstall_init scripts/stage-fpk.sh",
+    "shellcheck fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/upgrade_callback fpk/cmd/uninstall_init scripts/stage-fpk.sh",
+    "python3 -m json.tool fpk/config/privilege > /dev/null",
+    "python3 -m json.tool fpk/config/resource > /dev/null",
+    "python3 -m json.tool fpk/app/ui/config > /dev/null",
+    "go test -race ./..."
+  ]
+}
