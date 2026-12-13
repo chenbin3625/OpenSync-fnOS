@@ -216,7 +216,7 @@ func buildCapabilityReport(rem store.Remote, driver provider.DriverType, caps pr
 			continue
 		}
 		interval := scan
-		if caps.SupportsDelta && !t.CompressionEnabled {
+		if caps.SupportsDelta && !t.CompressionEnabled && !engine.SyncMode(t.Mode).IsMirror() {
 			interval = delta
 		}
 		detectDelay = max(detectDelay, interval)

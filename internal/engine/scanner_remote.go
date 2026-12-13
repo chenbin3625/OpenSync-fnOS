@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -205,7 +206,7 @@ func scanRemoteWithNFCAndIssues(
 		}
 	}
 
-	entries, issues, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC, existing, reuseDirCache)
+	entries, issues, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC, existing, reuseDirCache, false, true)
 	if err != nil {
 		return nil, "", false, issues, err
 	}
@@ -300,7 +301,7 @@ func scanRemotePartialDirsWithIssues(
 			return nil, issues, fmt.Errorf("list remote %q: %w", rawDir, err)
 		}
 
-		filtered, err := normalizeListedItems(rawDir, rawItems, caps)
+		filtered, err := normalizeListedItems(rawDir, rawItems, caps, false)
 		if err != nil {
 			return nil, issues, err
 		}
@@ -379,10 +380,10 @@ func scanRemotePartialDirsWithIssues(
 	return out, issues, nil
 }
 
-func normalizeListedItems(dir string, rawItems []provider.RemoteEntry, caps provider.Capabilities) ([]provider.RemoteEntry, error) {
+func normalizeListedItems(dir string, rawItems []provider.RemoteEntry, caps provider.Capabilities, keepExcluded bool) ([]provider.RemoteEntry, error) {
 	filtered := make([]provider.RemoteEntry, 0, len(rawItems))
 	for _, it := range rawItems {
-		if provider.IsGoogleVirtualDoc(it.MimeType) {
+		if !keepExcluded && provider.IsGoogleVirtualDoc(it.MimeType) {
 			continue
 		}
 		if it.RelPath == "" && it.Name != "" {
@@ -399,7 +400,7 @@ func normalizeListedItems(dir string, rawItems []provider.RemoteEntry, caps prov
 		it.Name = path.Base(it.RelPath)
 		filtered = append(filtered, it)
 	}
-	if caps.AllowsDuplicateName && len(filtered) > 1 {
+	if !keepExcluded && caps.AllowsDuplicateName && len(filtered) > 1 {
 		filtered, _ = provider.DeduplicateGDriveEntries(filtered)
 	}
 	return filtered, nil
@@ -781,7 +782,7 @@ func scanRemoteFullBFS(
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
 	existing map[string]RemoteEntry,
-	reuseDirCache bool,
+	reuseDirCache, keepExcluded, recoverSwaps bool,
 ) (map[string]RemoteEntry, []PathIssue, error) {
 	out := make(map[string]RemoteEntry)
 	var issues []PathIssue
@@ -808,17 +809,31 @@ func scanRemoteFullBFS(
 
 		var next []bfsRemoteDir
 		for i, cur := range frontier {
-			filtered, err := normalizeListedItems(cur.rawDir, listed[i], caps)
+			filtered, err := normalizeListedItems(cur.rawDir, listed[i], caps, keepExcluded)
 			if err != nil {
 				return nil, issues, err
 			}
-			_, swapIssues, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
-			if err != nil {
-				return nil, issues, err
-			}
-			if len(swapIssues) > 0 {
-				issues = append(issues, swapIssues...)
-				continue
+			if !recoverSwaps {
+				for _, item := range filtered {
+					if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
+						return nil, issues, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行镜像同步", item.RelPath)
+					}
+				}
+			} else {
+				resolved, swapIssues, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
+				if err != nil {
+					return nil, issues, err
+				}
+				if len(swapIssues) > 0 {
+					issues = append(issues, swapIssues...)
+					continue
+				}
+				if keepExcluded && len(resolved) > 0 {
+					filtered = slices.DeleteFunc(filtered, func(entry provider.RemoteEntry) bool {
+						_, recovered := resolved[entry.RelPath]
+						return recovered
+					})
+				}
 			}
 
 			conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
@@ -831,10 +846,20 @@ func scanRemoteFullBFS(
 			for _, it := range filtered {
 				rawRel := it.RelPath
 				rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
-				if conflictRels[rel] || isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, it.IsDir)) {
+				if conflictRels[rel] {
 					continue
 				}
-				out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
+				entry := remoteEntryFromListed(rel, rawRel, it, sizeFilter)
+				if isReservedRemotePath(rel) || ignore.Match(rel, it.IsDir) || provider.IsGoogleVirtualDoc(it.MimeType) {
+					if keepExcluded {
+						entry.Skipped = true
+						out[rel] = entry
+					}
+					continue
+				}
+				if !keepExcluded || !out[rel].Skipped {
+					out[rel] = entry
+				}
 				if !it.IsDir || visited[rel] {
 					continue
 				}

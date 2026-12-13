@@ -499,7 +499,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	}()
 	go func() {
 		defer wg.Done()
-		allowMissingRoot := len(baseline) == 0 && spec.Mode != ModeDownloadOnly
+		allowMissingRoot := len(baseline) == 0 && !spec.Mode.IsDownload()
 		remoteSnap, remoteErr = scanRemoteForAudit(scanCtx, backend, caps, ignore, allowMissingRoot, spec.NormalizeNFC)
 		if remoteErr != nil {
 			cancelScan()
@@ -623,7 +623,7 @@ func (s *Scheduler) executeHashlessSampleAudit(
 	}()
 	go func() {
 		defer wg.Done()
-		allowMissingRoot := len(baseline) == 0 && spec.Mode != ModeDownloadOnly
+		allowMissingRoot := len(baseline) == 0 && !spec.Mode.IsDownload()
 		remoteSnap, remoteErr = scanRemoteForAudit(scanCtx, backend, caps, ignore, allowMissingRoot, spec.NormalizeNFC)
 		if remoteErr != nil {
 			cancelScan()
@@ -713,7 +713,7 @@ func (s *Scheduler) executeHashlessSampleAudit(
 		item.LocalHashAlgo = string(algo)
 		item.LocalHash = localSum
 
-		remoteSum, remoteSize, readErr := hashRemoteContent(runCtx, backend, rem.ActualPath(), algo)
+		remoteSum, remoteSize, readErr := hashRemoteContent(runCtx, backend, rem.ActualPath(), algo, nil, nil)
 		if readErr != nil {
 			item.Status = AuditItemError
 			item.Reason = fmt.Sprintf("下载远端文件失败: %v", readErr)
@@ -868,7 +868,7 @@ func sampleAuditPaths(paths []string, percent int, seed string) []string {
 	return out[:count]
 }
 
-func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath string, algo provider.HashAlgo) (string, int64, error) {
+func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath string, algo provider.HashAlgo, taskLimit, globalLimit *BandwidthLimiter) (string, int64, error) {
 	hasher := newContentHasher(algo)
 	if hasher == nil {
 		return "", 0, fmt.Errorf("unsupported hash algorithm %q", algo)
@@ -879,13 +879,17 @@ func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath st
 	}
 	defer rc.Close()
 
+	var reader io.Reader = rc
+	if taskLimit != nil || globalLimit != nil {
+		reader = NewRateLimitedReader(ctx, rc, taskLimit, globalLimit, nil)
+	}
 	buf := make([]byte, 128*1024)
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", total, err
 		}
-		n, readErr := rc.Read(buf)
+		n, readErr := reader.Read(buf)
 		if n > 0 {
 			total += int64(n)
 			_, _ = hasher.Write(buf[:n])
@@ -1113,7 +1117,7 @@ func scanRemoteForAudit(
 			}
 			return nil, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
 		}
-		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps)
+		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps, false)
 		if err != nil {
 			return nil, err
 		}

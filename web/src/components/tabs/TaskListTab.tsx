@@ -67,8 +67,10 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   DRIVER_META,
+  formatBytes,
   formatTimestamp,
   getStatusTagMeta,
+  isMirrorMode,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
@@ -212,6 +214,7 @@ export default function TaskListTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
+  const [mirrorPreviewTaskId, setMirrorPreviewTaskId] = useState<string | null>(null);
   const [auditTask, setAuditTask] = useState<SyncTaskItem | null>(null);
   const [folderTargetsPath, setFolderTargetsPath] = useState<string | null>(null);
 
@@ -265,6 +268,8 @@ export default function TaskListTab({
     () => tasks.filter((t) => t.status === 'circuit_open'),
     [tasks],
   );
+  const mirrorPreviewTask = circuitTasks.find((task) => task.id === mirrorPreviewTaskId && task.mirror_plan && task.delete_plan_id);
+  const mirrorPlan = mirrorPreviewTask?.mirror_plan;
 
   const activeAclErrorTask = useMemo(() => {
     if (selectedTask && isTrimAclPermissionError(selectedTask.last_error)) {
@@ -504,21 +509,22 @@ export default function TaskListTab({
     }
   };
 
-  const handleApproveCircuit = async (task: SyncTaskItem) => {
+  const handleApproveCircuit = async (task: SyncTaskItem, recheck = false) => {
     setBusyKey(`approve:${task.id}`);
     try {
-      if (task.delete_plan_id) {
+      if (task.delete_plan_id && !recheck) {
         const result = await api.approveTaskCircuit(task.id, task.delete_plan_id);
-        notify.success(result.status === 'queued'
-          ? `已批准「${task.local_path}」的本次删除计划，任务已排队`
-          : `已批准「${task.local_path}」的本次删除计划，正在恢复同步`);
+        const planLabel = isMirrorMode(task.mode) ? '镜像计划' : '删除计划';
+        notify.success(result.status === 'queued' ? `已提交${planLabel}，任务已排队` : `已提交${planLabel}，正在重新核对`);
       } else {
         await api.runTask(task.id);
-        notify.info(`已重新检查「${task.local_path}」的删除计划`);
+        notify.info(isMirrorMode(task.mode) ? '正在重新检查镜像计划' : '正在重新检查删除计划');
       }
+      setMirrorPreviewTaskId(null);
       onRefresh();
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '批准删除计划失败');
+      notify.error(err instanceof Error ? err.message : '提交执行计划失败');
+      onRefresh();
     } finally {
       setBusyKey(null);
     }
@@ -598,7 +604,7 @@ export default function TaskListTab({
       width: 104,
       render: (mode: SyncTaskItem['mode']) => (
         <span title={SYNOLOGY_MODE_LABELS[mode]?.short ?? mode} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
-          <Tag size="small" color="grey" type="light" style={{ whiteSpace: 'nowrap' }}>
+          <Tag size="small" color={isMirrorMode(mode) ? 'orange' : 'grey'} type="light" style={{ whiteSpace: 'nowrap' }}>
             {SYNOLOGY_MODE_LABELS[mode]?.short ?? mode}
           </Tag>
         </span>
@@ -1029,10 +1035,21 @@ export default function TaskListTab({
               }}
             >
               <span>
-                <strong>防误删熔断（{ct.local_path}）：</strong>
+                <strong>{isMirrorMode(ct.mode) ? '镜像执行待确认' : '防误删熔断'}（{ct.local_path}）</strong>{' '}
                 {ct.last_error || '本次同步计划删除文件数超过安全阈值，已暂停执行。'}
               </span>
-              {ct.delete_plan_id ? (
+              {ct.mirror_plan && ct.delete_plan_id ? (
+                <Button
+                  size="small"
+                  theme="solid"
+                  type="danger"
+                  icon={<IconAlertTriangle />}
+                  loading={busyKey === `approve:${ct.id}`}
+                  onClick={() => setMirrorPreviewTaskId(ct.id)}
+                >
+                  查看镜像执行计划
+                </Button>
+              ) : ct.delete_plan_id ? (
                 <Popconfirm
                   title={`批准「${ct.local_path}」的本次删除计划？`}
                   content={
@@ -1065,13 +1082,67 @@ export default function TaskListTab({
                   loading={busyKey === `approve:${ct.id}`}
                   onClick={() => void handleApproveCircuit(ct)}
                 >
-                  重新检查删除计划
+                  {isMirrorMode(ct.mode) ? '重新检查镜像计划' : '重新检查删除计划'}
                 </Button>
               )}
             </div>
           }
         />
       ))}
+
+      {mirrorPreviewTask && mirrorPlan && (
+        <Modal
+          visible
+          title="确认镜像同步"
+          width="min(560px, calc(100vw - 32px))"
+          maskClosable={false}
+          onCancel={() => setMirrorPreviewTaskId(null)}
+          footer={
+            <Space wrap>
+              <Button onClick={() => setMirrorPreviewTaskId(null)}>取消</Button>
+              <Button
+                disabled={busyKey === `approve:${mirrorPreviewTask.id}`}
+                onClick={() => void handleApproveCircuit(mirrorPreviewTask, true)}
+              >
+                重新扫描
+              </Button>
+              <Button
+                theme="solid"
+                type="danger"
+                loading={busyKey === `approve:${mirrorPreviewTask.id}`}
+                onClick={() => void handleApproveCircuit(mirrorPreviewTask)}
+              >
+                确认执行镜像同步
+              </Button>
+            </Space>
+          }
+        >
+          <div className="cs-stack">
+            <Text style={{ overflowWrap: 'anywhere' }}>
+              NAS {mirrorPreviewTask.local_path} {getSyncDirectionArrow(mirrorPreviewTask.mode)} 云盘 {mirrorPreviewTask.remote_path}
+            </Text>
+            <Text>{mirrorPreviewTask.last_error}</Text>
+            <div className="cs-grid-2">
+              <Text>新增文件 {mirrorPlan.added_files}</Text>
+              <Text>覆盖文件 {mirrorPlan.overwritten_files}</Text>
+              <Text>清理文件 {mirrorPlan.deleted_files}</Text>
+              <Text>清理目录 {mirrorPlan.deleted_dirs}</Text>
+              <Text>预计清理容量 {formatBytes(mirrorPlan.deleted_bytes)}</Text>
+            </div>
+            {mirrorPlan.deletions.length > 0 && (
+              <div>
+                <Text strong>目标端待清理路径</Text>
+                <ul className="cs-mono" style={{ maxHeight: 220, overflow: 'auto', overflowWrap: 'anywhere' }}>
+                  {mirrorPlan.deletions.map((entry) => <li key={entry.path}>{entry.path}{entry.is_directory ? '/' : ''}</li>)}
+                </ul>
+                {mirrorPlan.deletions.length < mirrorPlan.deleted_files + mirrorPlan.deleted_dirs && (
+                  <Text type="tertiary">显示前 {mirrorPlan.deletions.length} 项</Text>
+                )}
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
 
       {hashlessRemote && (
         <Banner
@@ -1180,7 +1251,7 @@ export default function TaskListTab({
                           </Text>
 
                           <Space spacing={6} wrap>
-                            <Tag size="small" color="grey" type="light">
+                            <Tag size="small" color={isMirrorMode(record.mode) ? 'orange' : 'grey'} type="light">
                               {SYNOLOGY_MODE_LABELS[record.mode]?.short ?? record.mode}
                             </Tag>
                             {renderStatusTag(

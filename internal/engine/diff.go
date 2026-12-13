@@ -60,6 +60,7 @@ func ComputeDiff(
 	opts DiffOptions,
 ) DiffResult {
 	opts = normalizeDiffOptions(opts)
+	mirror := opts.Mode.IsMirror()
 
 	quarantined := func(p string) bool {
 		return isQuarantinedRelPath(p, opts.Quarantine)
@@ -74,7 +75,7 @@ func ComputeDiff(
 			if p == "" {
 				p = NormalizeRelPath(k)
 			}
-			if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+			if p == "" || (!mirror && (quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir))) {
 				continue
 			}
 			e.RelPath = p
@@ -90,7 +91,7 @@ func ComputeDiff(
 			if p == "" {
 				p = NormalizeRelPath(k)
 			}
-			if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+			if p == "" || (!mirror && (quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir))) {
 				continue
 			}
 			e.RelPath = p
@@ -106,12 +107,15 @@ func ComputeDiff(
 			if p == "" {
 				p = NormalizeRelPath(k)
 			}
-			if p == "" || quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir) {
+			if p == "" || (!mirror && (quarantined(p) || opts.Ignore.Match(p, e.EntryType == EntryDir))) {
 				continue
 			}
 			e.RelPath = p
 			remoteMap[p] = e
 		}
+	}
+	if mirror {
+		return computeMirrorDiff(baseMap, localMap, remoteMap, opts)
 	}
 
 	allPaths := make([]string, 0, max(len(baseMap), len(localMap), len(remoteMap)))
@@ -663,7 +667,11 @@ func ComputeDiff(
 		BaselineUpdates: baseUpdateList,
 		BaselineDeletes: baseDeleteList,
 	}
+	checkDeleteGuards(&res, baseMap, delFileActs, opts)
+	return res
+}
 
+func checkDeleteGuards(res *DiffResult, baseMap map[string]BaselineEntry, delFileActs []Action, opts DiffOptions) {
 	for _, e := range baseMap {
 		if e.EntryType == EntryFile {
 			res.BaselineFileCount++
@@ -717,7 +725,6 @@ func ComputeDiff(
 		}
 	}
 
-	return res
 }
 
 // wholeDirDeleteTrip reports the shallowest non-root directory whose baseline

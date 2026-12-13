@@ -91,6 +91,7 @@ type TaskSpec struct {
 	NormalizeNFC        bool           `json:"normalize_nfc"`
 	// RestorePending requires a clean full sync and confirmation of any deletion after import.
 	RestorePending bool `json:"restore_pending"`
+	MirrorPending  bool `json:"-"`
 	SupportsDelta  bool `json:"-"`
 	// RemoteHashAvailable is false when the connection's provider exposes no
 	// per-file content hash, so scheduled sampling audits should protect it.
@@ -249,6 +250,10 @@ type WatchThresholdStore interface {
 // restore_pending flag after its first clean full sync following a config import.
 type RestorePendingStore interface {
 	ClearTaskRestorePending(ctx context.Context, taskID string) error
+}
+
+type MirrorPendingStore interface {
+	ClearTaskMirrorPending(ctx context.Context, taskID string) error
 }
 
 // SyncFolderLimitStore loads the saved per-remote limit when the scheduler is initialized.

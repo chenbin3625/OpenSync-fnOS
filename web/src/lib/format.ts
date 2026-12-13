@@ -29,7 +29,13 @@ export type DriverKey =
   | 'box'
   | 'azureblob'
   | 'seafile';
-export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional';
+export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional' | 'mirror_upload' | 'mirror_download';
+
+export const DEFAULT_NEW_TASK_MODE: SyncModeKey = 'mirror_upload';
+
+export function isMirrorMode(mode: string): mode is 'mirror_upload' | 'mirror_download' {
+  return mode === 'mirror_upload' || mode === 'mirror_download';
+}
 
 export const NUTSTORE_DAV_URL = 'https://dav.jianguoyun.com/dav/';
 
@@ -242,6 +248,16 @@ export const MODE_META: Record<
     color: 'green',
     desc: '本地与云端双向同步，默认保留冲突副本并内置大量删除熔断保护',
   },
+  mirror_upload: {
+    label: '镜像上传',
+    color: 'orange',
+    desc: '以 NAS 为准覆盖云端文件并清理多余项',
+  },
+  mirror_download: {
+    label: '镜像下载',
+    color: 'orange',
+    desc: '以云端为准覆盖 NAS 文件并清理多余项',
+  },
 };
 
 export const CONFLICT_POLICY_LABELS: Record<string, string> = {
@@ -256,6 +272,11 @@ export const DELETE_POLICY_LABELS: Record<string, string> = {
   trash_local: '移入本地回收站',
   ignore_delete: '忽略删除操作',
 };
+
+export const MIRROR_LOCAL_DELETE_OPTIONS = [
+  { value: 'trash_local', label: '移入本地回收站 (.opensync_trash)' },
+  { value: 'propagate', label: '直接删除本地文件' },
+];
 
 export const PRESET_IGNORE_RULES = [
   '.DS_Store',

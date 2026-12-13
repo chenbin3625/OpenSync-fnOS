@@ -115,13 +115,11 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Mode != nil {
 		mode := strings.TrimSpace(*req.Mode)
-		switch mode {
-		case "upload_only", "download_only", "bidirectional":
-			existing.Mode = mode
-		default:
-			writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
+		if !engine.SyncMode(mode).Valid() {
+			writeError(w, http.StatusBadRequest, "INVALID_MODE", "不支持的同步模式")
 			return
 		}
+		existing.Mode = mode
 	}
 	if req.Priority != nil {
 		priority, perr := store.NormalizeTaskPriority(*req.Priority)

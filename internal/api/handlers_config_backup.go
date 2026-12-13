@@ -508,9 +508,7 @@ func validateBackupTask(bt backupTask, rp *configImportRemotePlan) string {
 	if rp == nil {
 		return "关联的网盘连接不在备份中"
 	}
-	switch bt.Mode {
-	case "upload_only", "download_only", "bidirectional":
-	default:
+	if !engine.SyncMode(bt.Mode).Valid() {
 		return "同步模式无效"
 	}
 	if strings.TrimSpace(bt.LocalPath) == "" || bt.RemotePath == "" || !provider.ValidTaskRoot(bt.RemotePath) {

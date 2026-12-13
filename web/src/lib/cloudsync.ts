@@ -144,6 +144,16 @@ export const SYNOLOGY_MODE_LABELS: Record<SyncModeKey, { label: string; short: s
     short: '仅上传',
     desc: '仅将 NAS 本地变更单向推送至云端',
   },
+  mirror_upload: {
+    label: '镜像上传',
+    short: '镜像上传',
+    desc: 'NAS → 云盘，覆盖目标变更并清理多余项',
+  },
+  mirror_download: {
+    label: '镜像下载',
+    short: '镜像下载',
+    desc: '云盘 → NAS，覆盖目标变更并清理多余项',
+  },
 };
 
 export const ACTION_TYPE_TEXT: Record<string, string> = {
@@ -550,7 +560,7 @@ export function formatLocalPathConflictMessage(
 }
 
 export function getSyncDirectionArrow(mode: SyncTaskItem['mode'] | string): string {
-  if (mode === 'upload_only') return '→';
-  if (mode === 'download_only') return '←';
+  if (mode === 'upload_only' || mode === 'mirror_upload') return '→';
+  if (mode === 'download_only' || mode === 'mirror_download') return '←';
   return '↔';
 }

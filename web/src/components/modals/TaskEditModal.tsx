@@ -46,15 +46,19 @@ import {
 } from '../../lib/cloudsync';
 import {
   CONFLICT_POLICY_LABELS,
+  DEFAULT_NEW_TASK_MODE,
   DELETE_POLICY_LABELS,
+  MIRROR_LOCAL_DELETE_OPTIONS,
   type SyncModeKey,
   defaultTaskConcurrency,
+  isMirrorMode,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import FolderPickerModal from '../FolderPickerModal';
+import MirrorModeNotice from '../MirrorModeNotice';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
 import { EmptyState, ListSkeleton } from '../SemiFeedback';
 
@@ -286,7 +290,9 @@ export default function TaskEditModal({
   const [advancedPatternsText, setAdvancedPatternsText] = useState<string>('');
 
   // Tab 3: Task settings
-  const [mode, setMode] = useState<SyncModeKey>('upload_only');
+  const [mode, setMode] = useState<SyncModeKey>(DEFAULT_NEW_TASK_MODE);
+  const [mirrorAck, setMirrorAck] = useState('');
+  const [mirrorDeletePolicy, setMirrorDeletePolicy] = useState('trash_local');
   const [priority, setPriority] = useState<'high' | 'medium' | 'low'>('medium');
   const [deletePolicy, setDeletePolicy] = useState<string>('propagate');
   const [conflictPolicy, setConflictPolicy] = useState<string>('local_wins');
@@ -305,9 +311,16 @@ export default function TaskEditModal({
   const [massDeleteMinCount, setMassDeleteMinCount] = useState<number>(50);
   const [dirDeleteMinCount, setDirDeleteMinCount] = useState<number>(10);
   const [enabled, setEnabled] = useState<boolean>(true);
+  const mirrorMode = isMirrorMode(mode);
+  const mirrorScope = JSON.stringify([mode, localPath.trim(), remotePath.trim()]);
+  const requiresMirrorAck = mirrorMode && (
+    !task || task.mode !== mode || task.local_path !== localPath.trim() || task.remote_path !== remotePath.trim()
+  );
 
   useEffect(() => {
     if (!visible) return;
+    setMirrorAck('');
+    setMirrorDeletePolicy(task?.mode === 'mirror_download' && task.delete_policy === 'propagate' ? 'propagate' : 'trash_local');
     setActiveTab('folder');
     setCreateStep(0);
     setPrecheckReport(null);
@@ -375,7 +388,7 @@ export default function TaskEditModal({
       setMinFileSizeUnit('B');
       setMaxFileSize(0);
       setMaxFileSizeUnit('MB');
-      setMode('upload_only');
+      setMode(DEFAULT_NEW_TASK_MODE);
       setPriority('medium');
       setDeletePolicy('propagate');
       setConflictPolicy('local_wins');
@@ -643,6 +656,10 @@ export default function TaskEditModal({
       return;
     }
     if (createStep === 1) {
+      if (requiresMirrorAck && mirrorAck !== mirrorScope) {
+        notify.warning('请确认已了解目标目录的镜像清理和覆盖规则');
+        return;
+      }
       setCreateStep(2);
       return;
     }
@@ -657,6 +674,12 @@ export default function TaskEditModal({
     if (!validateFolderStep()) {
       if (isEditing) setActiveTab('folder');
       else setCreateStep(0);
+      return;
+    }
+    if (requiresMirrorAck && mirrorAck !== mirrorScope) {
+      notify.warning('请确认已了解目标目录的镜像清理和覆盖规则');
+      if (isEditing) setActiveTab('settings');
+      else setCreateStep(1);
       return;
     }
 
@@ -686,8 +709,8 @@ export default function TaskEditModal({
       remote_path: normalizedRemotePath,
       mode,
       priority,
-      delete_policy: deletePolicy,
-      conflict_policy: conflictPolicy,
+      delete_policy: mode === 'mirror_download' ? mirrorDeletePolicy : mode === 'mirror_upload' ? 'propagate' : deletePolicy,
+      conflict_policy: mode === 'mirror_download' ? 'remote_wins' : mode === 'mirror_upload' ? 'local_wins' : conflictPolicy,
       ignore_rules: compiledIgnoreRules,
       excluded_categories: excludedCategories,
       watch_enabled: watchEnabled,
@@ -739,7 +762,7 @@ export default function TaskEditModal({
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={12}>
           <div className="cs-field">
-            <label className="cs-field-label">源目录（本地 NAS 授权目录）*</label>
+            <label className="cs-field-label">{mode === 'mirror_download' ? '目标目录' : '源目录'}（本地 NAS 授权目录）*</label>
             {isEditing ? (
               <InputGroup style={{ display: 'flex', width: '100%' }}>
                 <Input
@@ -784,7 +807,7 @@ export default function TaskEditModal({
 
         <Col xs={24} sm={12}>
           <div className="cs-field">
-            <label className="cs-field-label">远端路径（{remote?.name ?? '云盘'}）*</label>
+            <label className="cs-field-label">{mode === 'mirror_upload' ? '目标目录' : mode === 'mirror_download' ? '源目录' : '远端路径'}（{remote?.name ?? '云盘'}）*</label>
             {isEditing ? (
               <InputGroup style={{ display: 'flex', width: '100%' }}>
                 <Input
@@ -1108,7 +1131,7 @@ export default function TaskEditModal({
 
   const settingsSection = (
     <>
-      {!isEditing && (
+      {!isEditing && !mirrorMode && (
         <CapabilityRecommendations
           remote={remote}
           current={{ concurrency, conflict_policy: conflictPolicy }}
@@ -1130,7 +1153,7 @@ export default function TaskEditModal({
           onChange={(e) => setMode(e.target.value as SyncModeKey)}
           className="cs-grid-3"
         >
-          {(['download_only', 'upload_only', 'bidirectional'] as SyncModeKey[]).map((key) => (
+          {(['download_only', 'upload_only', 'bidirectional', 'mirror_upload', 'mirror_download'] as const).map((key) => (
             <Radio
               key={key}
               value={key}
@@ -1143,7 +1166,27 @@ export default function TaskEditModal({
         </RadioGroup>
       </div>
 
-      <Row gutter={[12, 12]}>
+      {mirrorMode && (
+        <MirrorModeNotice
+          upload={mode === 'mirror_upload'}
+          localPath={localPath}
+          remotePath={remotePath}
+          checked={mirrorAck === mirrorScope}
+          onChange={requiresMirrorAck ? (checked) => setMirrorAck(checked ? mirrorScope : '') : undefined}
+        />
+      )}
+      {mode === 'mirror_download' && (
+        <div className="cs-field">
+          <label className="cs-field-label">多余文件处理方式</label>
+          <Select
+            value={mirrorDeletePolicy}
+            onChange={(value) => setMirrorDeletePolicy(String(value ?? 'trash_local'))}
+            optionList={MIRROR_LOCAL_DELETE_OPTIONS}
+            style={{ width: '100%' }}
+          />
+        </div>
+      )}
+      {!mirrorMode && <Row gutter={[12, 12]}>
         <Col xs={24} sm={12}>
           <div className="cs-field">
             <label className="cs-field-label">删除策略</label>
@@ -1173,7 +1216,7 @@ export default function TaskEditModal({
             />
           </div>
         </Col>
-      </Row>
+      </Row>}
 
       <Card
         style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
@@ -1231,12 +1274,12 @@ export default function TaskEditModal({
                   style={{ width: '100%' }}
                 />
                 <Text size="small" type="tertiary">
-                  无增量接口的双向/下载同步或未开启实时监听时生效。
+                  {mirrorMode ? '镜像同步按此间隔全量核对两端目录。' : '无增量接口的双向/下载同步或未开启实时监听时生效。'}
                 </Text>
               </div>
             </Col>
 
-            <Col xs={24} sm={12}>
+            {!mirrorMode && <Col xs={24} sm={12}>
               <div className="cs-field">
                 <label className="cs-field-label">增量轮询间隔（秒）</label>
                 <InputNumber
@@ -1252,9 +1295,9 @@ export default function TaskEditModal({
                   style={{ width: '100%' }}
                 />
               </div>
-            </Col>
+            </Col>}
 
-            <Col xs={24} sm={12}>
+            {!mirrorMode && <Col xs={24} sm={12}>
               <div className="cs-field">
                 <label className="cs-field-label">全量校验间隔（秒）</label>
                 <InputNumber
@@ -1274,7 +1317,7 @@ export default function TaskEditModal({
                   0 表示跟随「全局设置」中的全量重扫周期。
                 </Text>
               </div>
-            </Col>
+            </Col>}
           </Row>
         </Collapse.Panel>
       </Collapse>

@@ -495,6 +495,11 @@ ALTER TABLE tree_local ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_local_snapshot ON tree_local(task_id, snapshot_id) WHERE snapshot_id != '';
 `,
 	},
+	{
+		version: 27,
+		name:    "task_mirror_pending",
+		sql:     `ALTER TABLE sync_tasks ADD COLUMN mirror_pending INTEGER NOT NULL DEFAULT 0;`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

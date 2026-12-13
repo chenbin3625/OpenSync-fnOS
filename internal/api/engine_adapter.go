@@ -303,6 +303,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		CompressionLevel:       t.CompressionLevel,
 		NormalizeNFC:           t.NormalizeNFC,
 		RestorePending:         t.RestorePending,
+		MirrorPending:          t.MirrorPending,
 		SupportsDelta:          supportsDelta,
 		RemoteHashAvailable:    remoteHashAvailable(rem),
 		PreferredHash:          preferredHash,
@@ -676,6 +677,10 @@ func WatchThresholdsFromSettings(settings config.AppSettings) engine.WatchThresh
 
 func (a *StoreEngineAdapter) ClearTaskRestorePending(ctx context.Context, taskID string) error {
 	return a.store.ClearTaskRestorePending(ctx, taskID)
+}
+
+func (a *StoreEngineAdapter) ClearTaskMirrorPending(ctx context.Context, taskID string) error {
+	return a.store.ClearTaskMirrorPending(ctx, taskID)
 }
 
 func (a *StoreEngineAdapter) UpdateTaskLastFullScanAt(ctx context.Context, taskID string, ts int64) error {

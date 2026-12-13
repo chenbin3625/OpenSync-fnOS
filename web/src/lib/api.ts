@@ -1,4 +1,4 @@
-import type { DriverKey } from './format';
+import type { DriverKey, SyncModeKey } from './format';
 
 export interface ApiError {
   code: string;
@@ -819,6 +819,15 @@ export interface PikPakVerifyResult {
   token_expires_at?: string;
 }
 
+export interface MirrorPlanPreview {
+  added_files: number;
+  overwritten_files: number;
+  deleted_files: number;
+  deleted_dirs: number;
+  deleted_bytes: number;
+  deletions: { path: string; is_directory: boolean }[];
+}
+
 export interface SyncTaskItem {
   id: string;
   remote_id: string;
@@ -826,7 +835,7 @@ export interface SyncTaskItem {
   remote_path: string;
   priority?: 'high' | 'medium' | 'low';
   sort_order?: number;
-  mode: 'upload_only' | 'download_only' | 'bidirectional';
+  mode: SyncModeKey;
   conflict_policy: string;
   delete_policy: string;
   ignore_rules: string[];
@@ -854,6 +863,7 @@ export interface SyncTaskItem {
   status: string;
   last_error: string;
   delete_plan_id?: string;
+  mirror_plan?: MirrorPlanPreview;
   audit_running?: boolean;
   last_local_scan?: LocalScanInfo;
   last_sync_at: number;

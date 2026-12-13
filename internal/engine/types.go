@@ -36,10 +36,24 @@ func (f FileSizeFilter) Excludes(size int64) bool {
 type SyncMode string
 
 const (
-	ModeUploadOnly    SyncMode = "upload_only"
-	ModeDownloadOnly  SyncMode = "download_only"
-	ModeBidirectional SyncMode = "bidirectional"
+	ModeUploadOnly     SyncMode = "upload_only"
+	ModeDownloadOnly   SyncMode = "download_only"
+	ModeBidirectional  SyncMode = "bidirectional"
+	ModeMirrorUpload   SyncMode = "mirror_upload"
+	ModeMirrorDownload SyncMode = "mirror_download"
 )
+
+func (mode SyncMode) IsMirror() bool {
+	return mode == ModeMirrorUpload || mode == ModeMirrorDownload
+}
+
+func (mode SyncMode) IsDownload() bool {
+	return mode == ModeDownloadOnly || mode == ModeMirrorDownload
+}
+
+func (mode SyncMode) Valid() bool {
+	return mode == ModeUploadOnly || mode.IsDownload() || mode == ModeBidirectional || mode == ModeMirrorUpload
+}
 
 // ConflictPolicy controls how the diff engine resolves conflicts.
 type ConflictPolicy string
@@ -95,15 +109,18 @@ type PathIssue struct {
 	Suggestion    string        `json:"suggestion"`
 }
 
-// ActionPhase enforces the strict 5-phase topological execution order.
+// ActionPhase enforces the topological execution order.
 type ActionPhase int
 
 const (
-	PhaseMkdir      ActionPhase = 10
-	PhaseMove       ActionPhase = 20
-	PhaseTransfer   ActionPhase = 30
-	PhaseDeleteFile ActionPhase = 40
-	PhaseRmdir      ActionPhase = 50
+	PhaseMkdir          ActionPhase = 10
+	PhaseMove           ActionPhase = 20
+	PhaseTransfer       ActionPhase = 30
+	PhaseMirrorRemove   ActionPhase = 35
+	PhaseMirrorMkdir    ActionPhase = 36
+	PhaseMirrorTransfer ActionPhase = 37
+	PhaseDeleteFile     ActionPhase = 40
+	PhaseRmdir          ActionPhase = 50
 )
 
 // ActionType identifies an executable filesystem or remote storage operation.
@@ -150,17 +167,18 @@ type BaselineEntry struct {
 
 // LocalEntry represents the currently scanned state of a local path.
 type LocalEntry struct {
-	RelPath    string    `json:"rel_path"`
-	RawRelPath string    `json:"raw_rel_path,omitempty"`
-	EntryType  EntryType `json:"entry_type"`
-	Size       int64     `json:"size"`
-	ModTimeNs  int64     `json:"mtime_ns"`
-	Dev        uint64    `json:"dev"`
-	Ino        uint64    `json:"ino"`
-	HashAlgo   string    `json:"hash_algo,omitempty"`
-	Hash       string    `json:"hash,omitempty"`
-	SnapshotID string    `json:"snapshot_id,omitempty"`
-	Skipped    bool      `json:"-"`
+	RelPath      string    `json:"rel_path"`
+	RawRelPath   string    `json:"raw_rel_path,omitempty"`
+	EntryType    EntryType `json:"entry_type"`
+	Size         int64     `json:"size"`
+	ModTimeNs    int64     `json:"mtime_ns"`
+	ChangeTimeNs int64     `json:"ctime_ns,omitempty"`
+	Dev          uint64    `json:"dev"`
+	Ino          uint64    `json:"ino"`
+	HashAlgo     string    `json:"hash_algo,omitempty"`
+	Hash         string    `json:"hash,omitempty"`
+	SnapshotID   string    `json:"snapshot_id,omitempty"`
+	Skipped      bool      `json:"-"`
 }
 
 // ActualPath returns the raw filesystem relative path when it differs from the
@@ -185,6 +203,7 @@ type RemoteEntry struct {
 	Hash           string    `json:"hash,omitempty"`
 	ETag           string    `json:"etag,omitempty"`
 	Skipped        bool      `json:"-"`
+	LogicalSHA256  string    `json:"-"`
 }
 
 // ActualPath returns the raw remote relative path when it differs from the
@@ -233,6 +252,8 @@ type DiffOptions struct {
 	// fallback. Files that cannot be content-verified become conflicts for the
 	// configured conflict policy instead of silently converging.
 	StrictHashVerification bool
+	MirrorPending          bool
+	MirrorVerifiedFiles    map[string]bool
 
 	// Quarantine lists logical paths (and implicitly their subtrees) whose
 	// current remote state is ambiguous. Every side's entries under these roots
@@ -258,6 +279,7 @@ type Action struct {
 	TargetPath string      `json:"target_path,omitempty"`
 	EntryType  EntryType   `json:"entry_type"`
 	Size       int64       `json:"size"`
+	Overwrite  bool        `json:"overwrite,omitempty"`
 
 	// IsTempMove is true for the first leg (src -> .opensync.tmp.*) of a
 	// cycle-breaking swap or case-only 2-step rename. Executors should NOT commit

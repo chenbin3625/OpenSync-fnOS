@@ -765,7 +765,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (SyncTask, error) {
 func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState, error) {
 	var rt TaskRuntimeState
 	var rulesRaw, categoriesRaw string
-	var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag int
+	var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, mirrorFlag int
 	var rootDev, rootIno int64
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, priority, sort_order, mode,
@@ -773,7 +773,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       mass_delete_min_count, dir_delete_min_count,
-		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
+		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending, mirror_pending,
 		       enabled, status, last_error,
 		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, last_full_scan_at, local_root_dev, local_root_ino,
 		       last_sync_at, next_sync_at, created_at, updated_at
@@ -784,7 +784,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.FullScanIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MinFileSizeBytes, &rt.Task.MaxFileSizeBytes, &rt.Task.MassDeleteThreshold,
 		&rt.Task.MassDeleteMinCount, &rt.Task.DirDeleteMinCount,
-		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel, &normalizeNFCFlag, &restoreFlag,
+		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel, &normalizeNFCFlag, &restoreFlag, &mirrorFlag,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
 		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rt.LastFullScanAt, &rootDev, &rootIno,
 		&rt.Task.LastSyncAt, &rt.Task.NextSyncAt, &rt.Task.CreatedAt, &rt.Task.UpdatedAt,
@@ -800,6 +800,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	rt.Task.CompressionEnabled = compressionFlag == 1
 	rt.Task.NormalizeNFC = normalizeNFCFlag == 1
 	rt.Task.RestorePending = restoreFlag == 1
+	rt.Task.MirrorPending = mirrorFlag == 1
 	rt.LocalRootDev, rt.LocalRootIno = uint64(rootDev), uint64(rootIno)
 	if err := json.Unmarshal([]byte(rulesRaw), &rt.Task.IgnoreRules); err != nil {
 		return TaskRuntimeState{}, fmt.Errorf("decode task %s ignore rules: %w", id, err)
@@ -877,6 +878,11 @@ func (s *Store) ClearTaskRestorePending(ctx context.Context, id string) error {
 		return fmt.Errorf("clear task %s restore_pending: %w", id, err)
 	}
 	return nil
+}
+
+func (s *Store) ClearTaskMirrorPending(ctx context.Context, id string) error {
+	_, err := s.writeDB.ExecContext(ctx, `UPDATE sync_tasks SET mirror_pending = 0 WHERE id = ?`, id)
+	return err
 }
 
 // UpdateTaskLastFullScanAt persists the timestamp of the task's latest completed full rescan.

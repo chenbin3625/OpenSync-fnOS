@@ -53,6 +53,14 @@ type transferResult struct {
 	applied  bool
 }
 
+type stagedDownload struct {
+	name     string
+	hashAlgo string
+	hash     string
+	remote   RemoteEntry
+	bytes    int64
+}
+
 type trashRetryState struct {
 	moved    bool
 	trashRel string
@@ -134,6 +142,7 @@ type execState struct {
 	baseline map[string]BaselineEntry
 
 	runMu               sync.Mutex
+	preparedDownloads   map[string]stagedDownload
 	failedPaths         map[string]bool
 	failedUpload        bool
 	failedDownload      bool
@@ -164,7 +173,7 @@ type executeOutcome struct {
 	err              error
 }
 
-// Execute runs all baseline convergences, conflict recordings, and 5-phase actions
+// Execute runs all baseline convergences, conflict recordings, and ordered actions
 // from diff. It returns authExpired=true if any backend call returned provider.ErrAuthExpired.
 func (e *Executor) Execute(
 	ctx context.Context,
@@ -373,11 +382,14 @@ func (e *Executor) executeWithOutcome(
 
 	// Step 3: Partition actions strictly into the 5 topological phases.
 	var (
-		mkdirs   []queuedAction
-		moves    []queuedAction
-		xfers    []queuedAction
-		delFiles []queuedAction
-		rmdirs   []queuedAction
+		mkdirs         []queuedAction
+		moves          []queuedAction
+		xfers          []queuedAction
+		delFiles       []queuedAction
+		rmdirs         []queuedAction
+		replaceDeletes []queuedAction
+		replaceMkdirs  []queuedAction
+		replaceXfers   []queuedAction
 	)
 	for i, a := range diff.Actions {
 		qa := queuedAction{action: a}
@@ -391,6 +403,12 @@ func (e *Executor) executeWithOutcome(
 			moves = append(moves, qa)
 		case PhaseTransfer:
 			xfers = append(xfers, qa)
+		case PhaseMirrorRemove:
+			replaceDeletes = append(replaceDeletes, qa)
+		case PhaseMirrorMkdir:
+			replaceMkdirs = append(replaceMkdirs, qa)
+		case PhaseMirrorTransfer:
+			replaceXfers = append(replaceXfers, qa)
 		case PhaseDeleteFile:
 			delFiles = append(delFiles, qa)
 		case PhaseRmdir:
@@ -399,12 +417,15 @@ func (e *Executor) executeWithOutcome(
 	}
 
 	// Phase 10: Mkdir (sequential, shallowest-first).
-	for _, qa := range mkdirs {
-		if st.aborted() {
-			break
+	runMkdirs := func(actions []queuedAction) {
+		for _, qa := range actions {
+			if st.aborted() {
+				break
+			}
+			st.runAction(qa, nil)
 		}
-		st.runAction(qa, nil)
 	}
+	runMkdirs(mkdirs)
 
 	// Phase 20: Move (preserving cycle-breaking / chain order; plain remote
 	// reparents may be batched, and any related action flushes the batch first).
@@ -477,7 +498,10 @@ func (e *Executor) executeWithOutcome(
 	}
 
 	// Phase 30: Transfers & conflict_keep_both (bounded concurrency worker pool).
-	if len(xfers) > 0 && !st.aborted() {
+	runTransfers := func(xfers []queuedAction) {
+		if len(xfers) == 0 || st.aborted() {
+			return
+		}
 		concurrency := task.Concurrency
 		if concurrency <= 0 {
 			concurrency = st.caps.DefaultConcurrency
@@ -494,8 +518,9 @@ func (e *Executor) executeWithOutcome(
 
 		jobs := make(chan queuedAction, len(xfers))
 		for _, qa := range xfers {
-			if blockedByMove(qa.action.RelPath) || blockedByMove(qa.action.TargetPath) {
-				st.setActionState(qa.id, "skipped", "a related move failed")
+			if blockedByMove(qa.action.RelPath) || blockedByMove(qa.action.TargetPath) ||
+				(task.Mode.IsMirror() && st.hasRelatedFailure(qa.action.RelPath)) {
+				st.setActionState(qa.id, "skipped", "a related action failed")
 				continue
 			}
 			jobs <- qa
@@ -520,6 +545,7 @@ func (e *Executor) executeWithOutcome(
 		}
 		wg.Wait()
 	}
+	runTransfers(xfers)
 
 	// Phase 40: File deletions.
 	// Protect decomposed renames (download+delete_local, or upload+delete_remote in
@@ -556,6 +582,38 @@ func (e *Executor) executeWithOutcome(
 			st.deferPending(queue.take())
 		} else {
 			flush()
+		}
+	}
+	if task.Mode.IsMirror() {
+		failedPreparation := ""
+		if task.Mode == ModeMirrorDownload && len(replaceXfers) > 0 && !st.aborted() && !st.hasFailure() {
+			failedPreparation = st.prepareMirrorDownloads(replaceXfers)
+			defer func() {
+				for _, staged := range st.preparedDownloads {
+					_ = st.localRoot.Remove(staged.name)
+				}
+			}()
+		}
+		if len(replaceDeletes) > 0 && !st.aborted() && !st.hasFailure() {
+			if err := st.verifyMirrorReplacementSources(replaceMkdirs, replaceXfers); err != nil && !st.handleAuthError(err) {
+				st.recordFailure("", err)
+			}
+		}
+		runDeletePhase(replaceDeletes)
+		if st.hasFailure() || st.aborted() {
+			for _, qa := range append(replaceMkdirs, replaceXfers...) {
+				if qa.action.RelPath != failedPreparation {
+					st.setActionState(qa.id, "skipped", "an earlier action failed")
+				}
+			}
+		} else {
+			runMkdirs(replaceMkdirs)
+			runTransfers(replaceXfers)
+		}
+		if !st.aborted() && !st.hasFailure() {
+			if err := st.verifyMirrorCleanup(delFiles, rmdirs); err != nil && !st.handleAuthError(err) {
+				st.recordFailure("", err)
+			}
 		}
 	}
 	runDeletePhase(delFiles)
@@ -745,7 +803,16 @@ func (s *execState) recordActionFailure(actionType ActionType, relPath string, e
 	s.recordFailure(relPath, err)
 }
 
+func (s *execState) hasFailure() bool {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.firstErr != nil
+}
+
 func (s *execState) shouldSkipDeletion(a Action) bool {
+	if s.task.Mode.IsMirror() {
+		return s.hasFailure()
+	}
 	if s.hasRelatedFailure(a.RelPath) {
 		return true
 	}
@@ -1272,6 +1339,11 @@ func (s *execState) failAction(qa queuedAction, started time.Time, err error) {
 }
 
 func (s *execState) verifyLocalDeletion(rel string) error {
+	if s.task.Mode.IsMirror() {
+		if err := verifyOpenedLocalRoot(s.localRoot); err != nil {
+			return &nonRetryableError{err: err}
+		}
+	}
 	return s.verifyLocalVersion(rel, true, false)
 }
 
@@ -1303,7 +1375,9 @@ func MatchesLocalVersion(expected LocalEntry, info os.FileInfo) bool {
 		(expected.Ino != 0 && (dev != expected.Dev || ino != expected.Ino)) {
 		return false
 	}
-	return info.IsDir() || (info.Mode().IsRegular() && info.Size() == expected.Size && info.ModTime().UnixNano() == expected.ModTimeNs)
+	return info.IsDir() || (info.Mode().IsRegular() && info.Size() == expected.Size &&
+		info.ModTime().UnixNano() == expected.ModTimeNs &&
+		(expected.ChangeTimeNs == 0 || localChangeTimeNs(info) == expected.ChangeTimeNs))
 }
 
 func observedRemoteVersion(entry RemoteEntry) provider.RemoteEntry {
@@ -1330,6 +1404,16 @@ func (s *execState) verifyRemoteVersion(rel string) error {
 		if entry.Skipped {
 			return fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, rel)
 		}
+		if s.task.Mode == ModeMirrorUpload && entry.LogicalSHA256 != "" {
+			sum, _, err := readMirrorRemoteFingerprint(s.execCtx, s.backend, entry, s.taskDown, s.exec.globalDownLimiter)
+			if err != nil {
+				return err
+			}
+			if sum != entry.LogicalSHA256 {
+				return fmt.Errorf("%w: %q content no longer matches the mirror plan", provider.ErrRemoteChanged, rel)
+			}
+			return nil
+		}
 		version := observedRemoteVersion(entry)
 		return provider.CheckRemoteVersion(s.execCtx, s.backend, actualRel, &version)
 	}
@@ -1337,6 +1421,11 @@ func (s *execState) verifyRemoteVersion(rel string) error {
 }
 
 func (s *execState) execMkdirLocal(a Action, started time.Time) error {
+	if s.task.Mode == ModeMirrorDownload {
+		if err := s.verifyRemoteVersion(a.RelPath); err != nil {
+			return err
+		}
+	}
 	actualRel := s.actualLocalTargetPath(a.RelPath)
 	absPath := localAbsPath(s.task.LocalPath, actualRel)
 	name := filepath.FromSlash(actualRel)
@@ -1395,6 +1484,14 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 	actualRel := s.actualRemoteTargetPath(a.RelPath)
 	var remEntry provider.RemoteEntry
 	if applied == nil || !*applied {
+		if s.task.Mode == ModeMirrorUpload {
+			if err := s.verifyLocalVersion(a.RelPath, false, false); err != nil {
+				return err
+			}
+			if err := s.verifyRemoteVersion(a.RelPath); err != nil {
+				return err
+			}
+		}
 		var err error
 		remEntry, err = s.backend.Mkdir(s.execCtx, actualRel)
 		if err != nil {
@@ -1939,7 +2036,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	if entry, ok := s.lookupRemoteSnap(relPath); ok && entry.Skipped {
 		return BaselineEntry{}, 0, fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, relPath)
 	}
-	if !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
+	if s.task.Mode != ModeMirrorUpload && !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
 			return BaselineEntry{}, 0, err
 		}
@@ -1985,6 +2082,11 @@ func (s *execState) uploadFile(relPath, observedLocalPath string, sourceAction A
 	}
 
 	var remEntry provider.RemoteEntry
+	if s.task.Mode == ModeMirrorUpload {
+		if err := s.verifyRemoteVersion(relPath); err != nil {
+			return BaselineEntry{}, 0, err
+		}
+	}
 	if cryptUploader != nil {
 		remEntry, err = cryptUploader.PutCryptResumable(putCtx, remoteActual, reader, size, modTime, cryptSpoolPath, resumePath)
 	} else {
@@ -2131,18 +2233,30 @@ func downloadStagingVersionKey(rem RemoteEntry) (string, string) {
 }
 
 func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (BaselineEntry, int64, error) {
-	remoteActual := s.actualRemotePath(relPath)
 	localActual := s.actualLocalPath(relPath)
-	absPath := localAbsPath(s.task.LocalPath, localActual)
-	dirPath := filepath.Dir(absPath)
-	name := filepath.FromSlash(localActual)
-	dirName := filepath.Dir(name)
-
-	s.suppress(dirPath)
+	dirName := filepath.Dir(filepath.FromSlash(localActual))
+	s.suppress(localAbsPath(s.task.LocalPath, dirName))
 	if err := mkdirAllInheritOwner(s.localRoot, dirName, 0o755); err != nil {
 		return BaselineEntry{}, 0, wrapPermissionHint("prepare download dir", relPath, err)
 	}
+	staged, prepared := s.preparedDownloads[relPath]
+	if !prepared {
+		var err error
+		staged, err = s.stageDownload(relPath, dirName)
+		if err != nil {
+			return BaselineEntry{}, 0, err
+		}
+	}
+	return s.publishDownload(relPath, expectEmpty, staged, prepared)
+}
 
+func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, error) {
+	if s.task.Mode == ModeMirrorDownload {
+		if err := s.verifyRemoteVersion(relPath); err != nil {
+			return stagedDownload{}, err
+		}
+	}
+	remoteActual := s.actualRemotePath(relPath)
 	remMeta, hasRem := s.lookupRemoteSnap(relPath)
 	if !hasRem {
 		if stEntry, stErr := s.backend.Stat(s.execCtx, remoteActual); stErr == nil {
@@ -2159,7 +2273,7 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 			}
 			hasRem = true
 		} else if errors.Is(stErr, provider.ErrAuthExpired) {
-			return BaselineEntry{}, 0, stErr
+			return stagedDownload{}, stErr
 		}
 	}
 
@@ -2192,11 +2306,15 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 			}
 		}
 	}
+	if remMeta.LogicalSHA256 != "" {
+		remoteHashAlgo = provider.HashSHA256
+		remoteHash = remMeta.LogicalSHA256
+		verifyHash = true
+	}
 	tmpName := downloadTempPath(dirName, s.task.ID, relPath, tmpAlgo, tmpKey)
-	tmpPath := localAbsPath(s.task.LocalPath, tmpName)
-	s.suppress(tmpPath)
-	s.suppress(absPath)
-	s.suppress(dirPath)
+	s.suppress(localAbsPath(s.task.LocalPath, tmpName))
+	s.suppress(localAbsPath(s.task.LocalPath, filepath.FromSlash(s.actualLocalPath(relPath))))
+	s.suppress(localAbsPath(s.task.LocalPath, dirName))
 
 	var offset int64
 	var partialInfo os.FileInfo
@@ -2206,10 +2324,10 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 			partialInfo.Mode().IsRegular() && partialInfo.Size() > 0 && partialInfo.Size() < sizeLimit {
 			offset = partialInfo.Size()
 		} else if err := s.localRoot.Remove(tmpName); err != nil {
-			return BaselineEntry{}, 0, wrapPermissionHint("remove unusable download staging file", relPath, err)
+			return stagedDownload{}, wrapPermissionHint("remove unusable download staging file", relPath, err)
 		}
 	} else if !os.IsNotExist(statErr) {
-		return BaselineEntry{}, 0, wrapPermissionHint("inspect download staging file", relPath, statErr)
+		return stagedDownload{}, wrapPermissionHint("inspect download staging file", relPath, statErr)
 	}
 
 	progressTotal := remMeta.Size
@@ -2231,7 +2349,7 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 			if isNonRetryableError(err) {
 				_ = s.localRoot.Remove(tmpName)
 			}
-			return BaselineEntry{}, 0, fmt.Errorf("open remote %q: %w", relPath, err)
+			return stagedDownload{}, fmt.Errorf("open remote %q: %w", relPath, err)
 		}
 	}
 	defer rc.Close()
@@ -2242,14 +2360,14 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	}
 	tmpFile, err := s.localRoot.OpenFile(tmpName, openFlags, 0o644)
 	if err != nil {
-		return BaselineEntry{}, 0, wrapPermissionHint("create temp file for", relPath, err)
+		return stagedDownload{}, wrapPermissionHint("create temp file for", relPath, err)
 	}
 
 	if offset > 0 {
 		opened, err := tmpFile.Stat()
 		if err != nil || !os.SameFile(partialInfo, opened) || opened.Size() != offset {
 			_ = tmpFile.Close()
-			return BaselineEntry{}, 0, fmt.Errorf("download staging file %q changed before resuming", relPath)
+			return stagedDownload{}, fmt.Errorf("download staging file %q changed before resuming", relPath)
 		}
 		s.exec.progress.AddBytes(txID, offset)
 	}
@@ -2283,18 +2401,18 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		if !canResume || isNonRetryableError(copyErr) || totalWritten == 0 {
 			_ = s.localRoot.Remove(tmpName)
 		}
-		return BaselineEntry{}, 0, fmt.Errorf("download %q: %w", relPath, copyErr)
+		return stagedDownload{}, fmt.Errorf("download %q: %w", relPath, copyErr)
 	}
 	if closeErr != nil {
 		_ = s.localRoot.Remove(tmpName)
-		return BaselineEntry{}, 0, fmt.Errorf("close temp file %q: %w", relPath, closeErr)
+		return stagedDownload{}, fmt.Errorf("close temp file %q: %w", relPath, closeErr)
 	}
 
 	// Verify the plaintext byte length when known. This is the logical size for
 	// crypt/compression and the stored size for plaintext remotes.
 	if sizeKnown && sizeLimit >= 0 && totalWritten != sizeLimit {
 		_ = s.localRoot.Remove(tmpName)
-		return BaselineEntry{}, 0, fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, sizeLimit)
+		return stagedDownload{}, fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, sizeLimit)
 	}
 
 	var localHashAlgo, localHash string
@@ -2305,27 +2423,40 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		} else {
 			sumHex, hashErr := computeFileHash(s.execCtx, s.localRoot, tmpName, hashAlgo)
 			if hashErr != nil {
-				return BaselineEntry{}, 0, fmt.Errorf("hash resumed download %q: %w", relPath, hashErr)
+				return stagedDownload{}, fmt.Errorf("hash resumed download %q: %w", relPath, hashErr)
 			}
 			localHash = sumHex
 		}
 	}
 	if verifyHash && !strings.EqualFold(localHash, remoteHash) {
 		_ = s.localRoot.Remove(tmpName)
-		return BaselineEntry{}, 0, fmt.Errorf("download %q content hash mismatch", relPath)
+		return stagedDownload{}, fmt.Errorf("download %q content hash mismatch", relPath)
 	}
+	if !hasRem {
+		remMeta.Size = totalWritten
+	}
+	return stagedDownload{name: tmpName, hashAlgo: localHashAlgo, hash: localHash, remote: remMeta, bytes: totalWritten}, nil
+}
+
+func (s *execState) publishDownload(relPath string, expectEmpty bool, staged stagedDownload, prepared bool) (BaselineEntry, int64, error) {
+	localActual := s.actualLocalPath(relPath)
+	absPath := localAbsPath(s.task.LocalPath, localActual)
+	dirPath := filepath.Dir(absPath)
+	name := filepath.FromSlash(localActual)
+	tmpName := staged.name
+	remMeta := staged.remote
 
 	// Inherit parent directory UID/GID before atomic rename when running as root.
-	inheritParentOwner(s.localRoot, tmpName)
+	inheritDirectoryOwner(s.localRoot, tmpName, filepath.Dir(name))
 
 	// Preserve remote modification time when available.
-	if hasRem && remMeta.ModTimeNs > 0 {
+	if remMeta.ModTimeNs > 0 {
 		mt := time.Unix(0, remMeta.ModTimeNs)
 		_ = s.localRoot.Chtimes(tmpName, mt, mt)
 	}
 
 	// Refresh echo suppression immediately prior to atomic rename.
-	s.suppress(tmpPath)
+	s.suppress(localAbsPath(s.task.LocalPath, tmpName))
 	s.suppress(absPath)
 	s.suppress(dirPath)
 
@@ -2335,6 +2466,16 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	}
 	if info, statErr := s.localRoot.Lstat(name); statErr == nil && info.Mode().IsRegular() {
 		if err := s.captureLocalVersion(relPath, localActual, ActionDownload); err != nil {
+			_ = s.localRoot.Remove(tmpName)
+			return BaselineEntry{}, 0, err
+		}
+		if err := s.verifyLocalVersion(relPath, false, expectEmpty); err != nil {
+			_ = s.localRoot.Remove(tmpName)
+			return BaselineEntry{}, 0, err
+		}
+	}
+	if s.task.Mode == ModeMirrorDownload && !prepared {
+		if err := s.verifyRemoteVersion(relPath); err != nil {
 			_ = s.localRoot.Remove(tmpName)
 			return BaselineEntry{}, 0, err
 		}
@@ -2354,11 +2495,6 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 	}
 	dev, ino := extractDevIno(fi)
 
-	remSize := remMeta.Size
-	if !hasRem {
-		remSize = totalWritten
-	}
-
 	be := BaselineEntry{
 		RelPath:         relPath,
 		EntryType:       EntryFile,
@@ -2366,10 +2502,10 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		LocalModTimeNs:  fi.ModTime().UnixNano(),
 		LocalDev:        dev,
 		LocalIno:        ino,
-		LocalHashAlgo:   localHashAlgo,
-		LocalHash:       localHash,
+		LocalHashAlgo:   staged.hashAlgo,
+		LocalHash:       staged.hash,
 		RemoteID:        remMeta.RemoteID,
-		RemoteSize:      remSize,
+		RemoteSize:      remMeta.Size,
 		RemoteModTimeNs: remMeta.ModTimeNs,
 		RemoteHashAlgo:  remMeta.HashAlgo,
 		RemoteHash:      remMeta.Hash,
@@ -2385,10 +2521,10 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 		ModTimeNs:  fi.ModTime().UnixNano(),
 		Dev:        dev,
 		Ino:        ino,
-		HashAlgo:   localHashAlgo,
-		Hash:       localHash,
+		HashAlgo:   staged.hashAlgo,
+		Hash:       staged.hash,
 	})
-	return be, totalWritten, nil
+	return be, staged.bytes, nil
 }
 
 func (s *execState) execDeleteLocal(a Action, started time.Time) error {
@@ -2437,6 +2573,9 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 	if trashRel == "" {
 		stamp := time.Now().UTC().Format("20060102-150405")
 		trashRel = path.Join(TrashDir, stamp, a.RelPath)
+		if s.task.Mode == ModeMirrorDownload {
+			trashRel = path.Join(TrashDir, stamp, s.run.ID, a.RelPath)
+		}
 	}
 
 	// Avoid collisions if an identically named file was already trashed within the same second.
@@ -2510,6 +2649,11 @@ func (s *execState) execDeleteRemote(a Action, started time.Time) error {
 	if hasExpected {
 		if expected.Skipped {
 			return fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, a.RelPath)
+		}
+		if s.task.Mode == ModeMirrorUpload && expected.LogicalSHA256 != "" {
+			if err := s.verifyRemoteVersion(a.RelPath); err != nil {
+				return err
+			}
 		}
 		deleteErr = provider.DeleteIfUnchanged(s.execCtx, s.backend, remoteActual, observedRemoteVersion(expected))
 	} else if !hasRemoteSnap {

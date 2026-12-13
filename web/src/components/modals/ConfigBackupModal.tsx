@@ -19,6 +19,7 @@ import {
   type ConfigImportTaskPlan,
 } from '../../lib/api';
 import { notify } from '../../lib/notify';
+import { getSyncDirectionArrow, SYNOLOGY_MODE_LABELS } from '../../lib/cloudsync';
 import { useViewport } from '../../lib/useViewport';
 
 const { Text } = Typography;
@@ -39,12 +40,6 @@ const TASK_STATUS_META: Record<ConfigImportTaskPlan['status'], { label: string; 
   missing_path: { label: '目录不可用', color: 'red' },
   invalid: { label: '无法导入', color: 'red' },
   skipped: { label: '未选择', color: 'grey' },
-};
-
-const MODE_LABEL: Record<ConfigImportTaskPlan['mode'], string> = {
-  upload_only: '仅上传',
-  download_only: '仅下载',
-  bidirectional: '双向同步',
 };
 
 function parseFilename(contentDisposition: string, fallback: string): string {
@@ -390,11 +385,11 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
                           {meta.label}
                         </Tag>
                         <Text size="small" type="tertiary">
-                          {t.remote_name || '未知连接'} · {MODE_LABEL[t.mode] ?? t.mode}
+                          {t.remote_name || '未知连接'} · {SYNOLOGY_MODE_LABELS[t.mode]?.short ?? t.mode}
                         </Text>
                       </Space>
                       <Text size="small" style={{ display: 'block', wordBreak: 'break-all', marginTop: 4 }}>
-                        {t.local_path} ⇄ {t.remote_path}
+                        {t.local_path} {getSyncDirectionArrow(t.mode)} {t.remote_path}
                       </Text>
                       {t.message && t.status !== 'skipped' && (
                         <Text size="small" type={ready ? 'tertiary' : 'danger'} style={{ display: 'block' }}>

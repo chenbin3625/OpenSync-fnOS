@@ -1163,9 +1163,10 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	type taskResponse struct {
 		store.SyncTask
-		DeletePlanID  string               `json:"delete_plan_id,omitempty"`
-		AuditRunning  bool                 `json:"audit_running"`
-		LastLocalScan *store.LocalScanInfo `json:"last_local_scan,omitempty"`
+		DeletePlanID  string                    `json:"delete_plan_id,omitempty"`
+		MirrorPlan    *engine.MirrorPlanPreview `json:"mirror_plan,omitempty"`
+		AuditRunning  bool                      `json:"audit_running"`
+		LastLocalScan *store.LocalScanInfo      `json:"last_local_scan,omitempty"`
 	}
 	response := make([]taskResponse, len(tasks))
 	for i, task := range tasks {
@@ -1179,7 +1180,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		if s.scheduler.TaskQueued(task.ID) {
 			response[i].Status = engine.StatusQueued
 		} else if task.Status == engine.StatusCircuitOpen {
-			response[i].DeletePlanID = s.scheduler.DeletePlanID(task.ID)
+			response[i].DeletePlanID, response[i].MirrorPlan = s.scheduler.DeletePlanPreview(task.ID)
 		}
 		response[i].AuditRunning = s.scheduler.AuditRunning(task.ID)
 	}
@@ -1304,10 +1305,8 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "COMPRESSION_UNSUPPORTED", err.Error())
 		return
 	}
-	switch req.Mode {
-	case "upload_only", "download_only", "bidirectional":
-	default:
-		writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
+	if !engine.SyncMode(req.Mode).Valid() {
+		writeError(w, http.StatusBadRequest, "INVALID_MODE", "不支持的同步模式")
 		return
 	}
 	priority, err := store.NormalizeTaskPriority(req.Priority)
@@ -1404,12 +1403,11 @@ func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的路径分隔符或目录段")
 		return
 	}
-	switch req.Mode {
-	case "upload_only", "download_only", "bidirectional":
-	case "":
-		req.Mode = "upload_only"
-	default:
-		writeError(w, http.StatusBadRequest, "INVALID_MODE", "同步模式仅支持 upload_only / download_only / bidirectional")
+	if req.Mode == "" {
+		req.Mode = string(engine.ModeUploadOnly)
+	}
+	if !engine.SyncMode(req.Mode).Valid() {
+		writeError(w, http.StatusBadRequest, "INVALID_MODE", "不支持的同步模式")
 		return
 	}
 	rem, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID)
@@ -1433,7 +1431,7 @@ func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	report := engine.NewPathPrecheckReport(driver)
-	if req.Mode != "download_only" {
+	if !engine.SyncMode(req.Mode).IsDownload() {
 		report, err = engine.PrecheckLocalDirectory(
 			r.Context(), validLocal, driver, req.RemotePath, req.IgnoreRules, req.NormalizeNFC,
 		)

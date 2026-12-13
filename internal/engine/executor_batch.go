@@ -102,8 +102,8 @@ func (s *execState) batchableRemoteDelete(a Action) bool {
 	if a.Type != ActionDeleteRemote {
 		return false
 	}
-	_, ok := s.observedSnapshotEntry(a.RelPath)
-	return ok
+	entry, ok := s.observedSnapshotEntry(a.RelPath)
+	return ok && entry.LogicalSHA256 == ""
 }
 
 // batchableRemoteMove reports whether a is a plain reparent (same base name,

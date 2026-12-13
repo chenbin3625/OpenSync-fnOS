@@ -79,17 +79,19 @@ const (
 	PathConflictSubdir    LocalPathConflictKind = "subdir_of_synced_parent"
 	PathConflictParent    LocalPathConflictKind = "parent_of_synced_subdir"
 	// PathConflictModeExclusive marks an overlap with a task on another remote where
-	// at least one side is not upload_only. Only upload_only tasks may share a local tree.
+	// at least one task writes locally.
 	PathConflictModeExclusive LocalPathConflictKind = "mode_exclusive"
 )
 
-// TaskModeUploadOnly is the only sync mode allowed to share a local tree with
-// tasks on other remotes (one local folder fanned out to several clouds).
-const TaskModeUploadOnly = "upload_only"
+const (
+	TaskModeUploadOnly     = "upload_only"
+	taskModeMirrorUpload   = "mirror_upload"
+	taskModeMirrorDownload = "mirror_download"
+)
 
 // LocalPathConflictError is returned when a sync task's local_path duplicates or nests
 // with an existing sync task's local_path on the same remote, or overlaps a task on
-// another remote while either side is not upload_only.
+// another remote while either task writes locally.
 type LocalPathConflictError struct {
 	Kind           LocalPathConflictKind
 	RemoteID       string
@@ -111,7 +113,7 @@ func (e *LocalPathConflictError) Error() string {
 		case PathConflictParent:
 			relation = "包含其同步目录"
 		}
-		return fmt.Sprintf("源目录「%s」与其他连接的任务目录「%s」%s；同一本地目录只允许多个「仅上传」任务分别同步到不同云盘，双向和仅下载任务不能与其他任务共用目录", e.CandidatePath, e.ExistingPath, relation)
+		return fmt.Sprintf("源目录「%s」与其他连接的任务目录「%s」%s，本地目录可由不同云盘的「仅上传」或「镜像上传」任务共用", e.CandidatePath, e.ExistingPath, relation)
 	case PathConflictDuplicate:
 		return fmt.Sprintf("当前网盘下源目录「%s」已存在同步任务，不能重复创建", e.ExistingPath)
 	case PathConflictSubdir:
@@ -167,16 +169,16 @@ func CheckLocalPathConflict(candidate, existing string) LocalPathConflictKind {
 }
 
 // LocalPathOverlapAllowed reports whether two tasks on different remotes may have
-// duplicate or nested local paths: only when both are upload_only, because the
-// local tree is then read-only for every task and no task can rewrite files another
-// task is uploading.
+// duplicate or nested local paths when the local tree is read-only for both tasks.
 func LocalPathOverlapAllowed(modeA, modeB string) bool {
-	return strings.TrimSpace(modeA) == TaskModeUploadOnly && strings.TrimSpace(modeB) == TaskModeUploadOnly
+	modeA, modeB = strings.TrimSpace(modeA), strings.TrimSpace(modeB)
+	return (modeA == TaskModeUploadOnly || modeA == taskModeMirrorUpload) &&
+		(modeB == TaskModeUploadOnly || modeB == taskModeMirrorUpload)
 }
 
 // ClassifyTaskPathConflict applies the task overlap rules to a single existing task.
 // Same remote: any duplicate or nesting conflicts. Different remote: overlap conflicts
-// unless both are upload_only; when checkCrossRemote is false the cross-remote rule is
+// unless both are read-only locally; when checkCrossRemote is false the cross-remote rule is
 // skipped so legacy tasks created before the rule can still be edited in place.
 func ClassifyTaskPathConflict(candidatePath, candidateRemoteID, candidateMode, existingPath, existingRemoteID, existingMode string, checkCrossRemote bool) (kind, overlap LocalPathConflictKind) {
 	overlap = CheckLocalPathConflict(candidatePath, existingPath)
@@ -195,7 +197,7 @@ func ClassifyTaskPathConflict(candidatePath, candidateRemoteID, candidateMode, e
 // ValidateTaskLocalPathTx verifies inside tx that candidatePath does not duplicate or nest
 // with any existing sync task on the same remoteID (other than excludeTaskID), and, when
 // checkCrossRemote is set, that it only overlaps tasks on other remotes if both tasks are
-// upload_only.
+// read-only locally.
 func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, remoteID, candidatePath, mode, excludeTaskID string, checkCrossRemote bool) error {
 	rid := strings.TrimSpace(remoteID)
 	if rid == "" {
@@ -257,9 +259,8 @@ type Remote struct {
 }
 
 // SyncTask represents a sync job binding a local NAS path to a remote path.
-// (RemoteID, LocalPath) is unique. Several upload_only tasks on different remotes may
-// share one LocalPath (one local folder backed up to several clouds); bidirectional and
-// download_only tasks never overlap any other task.
+// (RemoteID, LocalPath) is unique. Tasks on different remotes can share a local
+// directory if they only upload from it.
 type SyncTask struct {
 	ID                  string   `json:"id"`
 	RemoteID            string   `json:"remote_id"`
@@ -267,7 +268,7 @@ type SyncTask struct {
 	RemotePath          string   `json:"remote_path"`
 	Priority            string   `json:"priority"`
 	SortOrder           int      `json:"sort_order"` // Zero uses the legacy priority.
-	Mode                string   `json:"mode"`       // upload_only | download_only | bidirectional
+	Mode                string   `json:"mode"`
 	ConflictPolicy      string   `json:"conflict_policy"`
 	DeletePolicy        string   `json:"delete_policy"`
 	IgnoreRules         []string `json:"ignore_rules"`
@@ -291,6 +292,7 @@ type SyncTask struct {
 	// RestorePending marks a task imported from a configuration backup that has not yet
 	// completed its first clean full sync; deletions in that run require confirmation.
 	RestorePending bool   `json:"restore_pending"`
+	MirrorPending  bool   `json:"-"`
 	Enabled        bool   `json:"enabled"`
 	Status         string `json:"status"`
 	LastError      string `json:"last_error"`
@@ -715,8 +717,23 @@ func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
 	return nil
 }
 
-// CreateTask inserts a new sync task after verifying LocalPath uniqueness and no nesting
-// within the same remote, and that overlaps with other remotes are upload_only on both sides.
+func applyMirrorTaskPolicies(t *SyncTask) bool {
+	switch t.Mode {
+	case taskModeMirrorUpload:
+		t.ConflictPolicy = "local_wins"
+		t.DeletePolicy = "propagate"
+	case taskModeMirrorDownload:
+		t.ConflictPolicy = "remote_wins"
+		if t.DeletePolicy != "propagate" {
+			t.DeletePolicy = "trash_local"
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+// CreateTask inserts a new sync task after validating overlapping local paths.
 func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -757,6 +774,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 	if t.Status == "" {
 		t.Status = "idle"
 	}
+	t.MirrorPending = applyMirrorTaskPolicies(&t)
 	if t.ConflictPolicy == "" {
 		switch t.Mode {
 		case "upload_only":
@@ -827,7 +845,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 			scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 			mass_delete_min_count, dir_delete_min_count,
-			compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
+			compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending, mirror_pending,
 			enabled, status, last_error, created_at, updated_at, sort_order
 		) VALUES (
 			?, ?, ?, ?, ?,
@@ -835,7 +853,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 			?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?,
-			?, ?, ?, ?, ?,
+			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			COALESCE(NULLIF(?, 0), (SELECT COALESCE(NULLIF(MAX(sort_order), 0) + 1, 0) FROM sync_tasks WHERE remote_id = ?))
 		);
@@ -845,7 +863,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.FullScanIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
 		t.MassDeleteMinCount, t.DirDeleteMinCount,
-		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC), boolToInt(t.RestorePending),
+		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC), boolToInt(t.RestorePending), boolToInt(t.MirrorPending),
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt, t.SortOrder, t.RemoteID,
 	)
 	return err

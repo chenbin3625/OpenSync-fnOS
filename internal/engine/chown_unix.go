@@ -13,6 +13,10 @@ import (
 // It intentionally uses Lchown only and NEVER calls Chmod, because chmod() on
 // fnOS TrimACL triggers kernel trim_acl_chmod() and severs ACL inheritance.
 func inheritParentOwner(root *os.Root, relPath string) {
+	inheritDirectoryOwner(root, relPath, filepath.Dir(filepath.Clean(relPath)))
+}
+
+func inheritDirectoryOwner(root *os.Root, relPath, parent string) {
 	if root == nil || os.Geteuid() != 0 {
 		return
 	}
@@ -20,7 +24,6 @@ func inheritParentOwner(root *os.Root, relPath string) {
 	if clean == "" || clean == "." {
 		return
 	}
-	parent := filepath.Dir(clean)
 	if parent == "" {
 		parent = "."
 	}

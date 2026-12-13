@@ -260,13 +260,17 @@ func scanLocalRootWithReport(ctx context.Context, root *os.Root, ignore *IgnoreM
 }
 
 func scanLocalRootWithNFC(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, sizeFilter FileSizeFilter, normalizeNFC bool) (map[string]LocalEntry, LocalScanReport, error) {
+	return scanLocalRootWithExclusions(ctx, root, ignore, baseline, preferredHash, sizeFilter, normalizeNFC, false)
+}
+
+func scanLocalRootWithExclusions(ctx context.Context, root *os.Root, ignore *IgnoreMatcher, baseline map[string]BaselineEntry, preferredHash provider.HashAlgo, sizeFilter FileSizeFilter, normalizeNFC, keepExcluded bool) (map[string]LocalEntry, LocalScanReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LocalScanReport{}, err
 	}
 	entries := make(map[string]LocalEntry)
 	var report LocalScanReport
 
-	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, sizeFilter, normalizeNFC); err != nil {
+	if err := walkLocalSubtree(ctx, root, ".", ignore, baseline, nil, entries, &report, preferredHash, sizeFilter, normalizeNFC, keepExcluded); err != nil {
 		return nil, report, err
 	}
 	if err := verifyOpenedLocalRoot(root); err != nil {
@@ -286,7 +290,7 @@ func walkLocalSubtree(
 	report *LocalScanReport,
 	preferredHash provider.HashAlgo,
 	sizeFilter FileSizeFilter,
-	normalizeNFC bool,
+	normalizeNFC, keepExcluded bool,
 ) error {
 	return fs.WalkDir(root.FS(), startRel, func(rawRelPath string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -331,7 +335,17 @@ func walkLocalSubtree(
 		if strings.HasPrefix(base, swapTempPrefix) {
 			return fmt.Errorf("unresolved local swap at %q; recover it before syncing", relPath)
 		}
-
+		if keepExcluded && (isReservedLocalName(base) || ignore.Match(relPath, isDir)) {
+			entryType := EntryFile
+			if isDir {
+				entryType = EntryDir
+			}
+			entries[relPath] = LocalEntry{RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath), EntryType: entryType, Skipped: true}
+			if isDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		// Always skip engine-internal temp files and trash directory.
 		if isReservedLocalName(base) {
 			if isDir {
@@ -352,6 +366,8 @@ func walkLocalSubtree(
 					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
 					Skipped: true,
 				}
+			} else if keepExcluded {
+				entries[relPath] = LocalEntry{RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath), EntryType: EntryFile, Skipped: true}
 			}
 			return nil
 		}
@@ -396,6 +412,9 @@ func walkLocalSubtree(
 			return buildErr
 		}
 		if !skip {
+			if keepExcluded && entry.EntryType == EntryFile {
+				entry.ChangeTimeNs = localChangeTimeNs(info)
+			}
 			entries[relPath] = entry
 		}
 		return nil
@@ -843,7 +862,7 @@ func scanLocalPartialPathsWithNFC(
 		if isDir {
 			walkedDirs[relPath] = true
 			pruneLocalEntrySubtree(out, relPath)
-			if err := walkLocalSubtree(ctx, root, rawRelPath, ignore, baseline, existing, out, &report, preferredHash, sizeFilter, normalizeNFC); err != nil {
+			if err := walkLocalSubtree(ctx, root, rawRelPath, ignore, baseline, existing, out, &report, preferredHash, sizeFilter, normalizeNFC, false); err != nil {
 				return nil, report, false, err
 			}
 			continue

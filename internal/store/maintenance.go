@@ -55,7 +55,7 @@ type RemotesSummary struct {
 // UpdateTask updates editable configuration columns of an existing sync task by ID.
 // Returns ErrNotFound if no task with t.ID exists, or LocalPathConflictError if LocalPath
 // duplicates or nests with another task belonging to the same remote, or (when the folder
-// or mode changes) overlaps a task on another remote while either side is not upload_only.
+// or mode changes) overlaps a task on another remote where either task writes locally.
 func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
 	if t.LocalPath == "" {
@@ -71,6 +71,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return err
 	}
 	t.Priority = priority
+	mirror := applyMirrorTaskPolicies(&t)
 	if t.ConflictPolicy == "" {
 		t.ConflictPolicy = "keep_both_rename_local"
 	}
@@ -167,6 +168,12 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		}
 	}
 
+	rootChanged := oldLocalPath != t.LocalPath || oldRemotePath != t.RemotePath
+	scopeChanged := rootChanged || layoutChanged || oldIgnoreRules != string(rulesJSON) ||
+		!slices.Equal(decodeExcludedCategories(oldCategories), t.ExcludedCategories) ||
+		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes ||
+		(oldNormalizeNFC == 1) != t.NormalizeNFC
+	mirrorModeChanged := oldMode != t.Mode && (mirror || oldMode == taskModeMirrorUpload || oldMode == taskModeMirrorDownload)
 	now := time.Now().Unix()
 	_, err = tx.ExecContext(ctx, `
 		UPDATE sync_tasks
@@ -194,6 +201,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		    compression_mode = ?,
 		    compression_level = ?,
 		    normalize_nfc = ?,
+		    mirror_pending = CASE WHEN ? THEN 1 WHEN ? THEN mirror_pending ELSE 0 END,
 		    enabled = ?,
 		    updated_at = ?
 		WHERE id = ?;
@@ -222,6 +230,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.CompressionMode,
 		t.CompressionLevel,
 		boolToInt(t.NormalizeNFC),
+		mirror && (scopeChanged || mirrorModeChanged),
+		mirror,
 		boolToInt(t.Enabled),
 		now,
 		t.ID,
@@ -229,7 +239,6 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if err != nil {
 		return fmt.Errorf("update task %s: %w", t.ID, err)
 	}
-	rootChanged := oldLocalPath != t.LocalPath || oldRemotePath != t.RemotePath
 	if oldLocalPath != t.LocalPath {
 		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET local_root_dev = 0, local_root_ino = 0 WHERE id = ?`, t.ID); err != nil {
 			return fmt.Errorf("clear local root binding for %s: %w", t.ID, err)
@@ -237,10 +246,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	}
 	// Narrowing a filter must rediscover files the cached trees and cursor never
 	// recorded, otherwise a baseline entry with no remote/local copy reads as a deletion.
-	if rootChanged || layoutChanged || oldIgnoreRules != string(rulesJSON) ||
-		!slices.Equal(decodeExcludedCategories(oldCategories), t.ExcludedCategories) ||
-		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes ||
-		(oldNormalizeNFC == 1) != t.NormalizeNFC {
+	if scopeChanged || mirrorModeChanged {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
 			return err
 		}

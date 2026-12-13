@@ -79,13 +79,16 @@ import {
 import { openExternalUrl } from '../../lib/fnosSdk';
 import {
   CONFLICT_POLICY_LABELS,
+  DEFAULT_NEW_TASK_MODE,
   DELETE_POLICY_LABELS,
   DRIVER_META,
+  MIRROR_LOCAL_DELETE_OPTIONS,
   NUTSTORE_DAV_URL,
   defaultConnectionPollingIntervalSec,
   formatBytes,
   getQpsHintForDriver,
   isNutstoreWebDAV,
+  isMirrorMode,
   MAX_CONNECTION_QPS,
   type DriverKey,
   type SyncModeKey,
@@ -95,6 +98,7 @@ import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import FolderPickerModal from '../FolderPickerModal';
+import MirrorModeNotice from '../MirrorModeNotice';
 import DecryptDocSheet from '../modals/DecryptDocSheet';
 import ProviderIcon from '../ProviderIcon';
 import { EmptyState, ListSkeleton, QrCodeSkeleton } from '../SemiFeedback';
@@ -4850,9 +4854,13 @@ export default function CreateConnectionWizard({
   const localPathEditedRef = useRef(false);
   const [remotePath, setRemotePath] = useState('/');
   const [excludePersonalVault, setExcludePersonalVault] = useState(true);
-  const [syncMode, setSyncMode] = useState<SyncModeKey>('upload_only');
+  const [syncMode, setSyncMode] = useState<SyncModeKey>(DEFAULT_NEW_TASK_MODE);
+  const [mirrorAck, setMirrorAck] = useState('');
+  const [mirrorDeletePolicy, setMirrorDeletePolicy] = useState('trash_local');
   const [deletePolicy, setDeletePolicy] = useState('propagate');
   const [conflictPolicy, setConflictPolicy] = useState('local_wins');
+  const mirrorMode = isMirrorMode(syncMode);
+  const mirrorScope = JSON.stringify([syncMode, localPath.trim(), normalizeRemotePathInput(remotePath)]);
 
   // Step 2 encryption (rclone crypt)
   const [cryptEnabled, setCryptEnabled] = useState(false);
@@ -4967,7 +4975,9 @@ export default function CreateConnectionWizard({
     localPathEditedRef.current = false;
     setLocalPath('');
     setRemotePath('/');
-    setSyncMode('upload_only');
+    setSyncMode(DEFAULT_NEW_TASK_MODE);
+    setMirrorAck('');
+    setMirrorDeletePolicy('trash_local');
     setDeletePolicy('propagate');
     setConflictPolicy('local_wins');
 
@@ -5196,6 +5206,10 @@ export default function CreateConnectionWizard({
         notify.warning('SMB 远端路径必须包含共享名称，例如 /ShareName/Backup');
         return;
       }
+      if (mirrorMode && mirrorAck !== mirrorScope) {
+        notify.warning('请确认已了解目标目录的镜像清理和覆盖规则');
+        return;
+      }
       if (cryptEnabled) {
         if (!cryptPassword) {
           notify.warning('启用数据加密时必须设置加密密码');
@@ -5246,8 +5260,8 @@ export default function CreateConnectionWizard({
         local_path: localPath.trim(),
         remote_path: normalizedRemote,
         mode: syncMode,
-        conflict_policy: conflictPolicy,
-        delete_policy: deletePolicy,
+        conflict_policy: syncMode === 'mirror_download' ? 'remote_wins' : syncMode === 'mirror_upload' ? 'local_wins' : conflictPolicy,
+        delete_policy: syncMode === 'mirror_download' ? mirrorDeletePolicy : syncMode === 'mirror_upload' ? 'propagate' : deletePolicy,
         ignore_rules: composedIgnoreRules,
         excluded_categories: excludedCategories,
         watch_enabled: true,
@@ -5567,7 +5581,7 @@ export default function CreateConnectionWizard({
               <Row gutter={[12, 12]}>
                 <Col xs={24} sm={12}>
                   <div style={FIELD_STYLE}>
-                    <label style={LABEL_STYLE}>源目录（NAS 已授权目录）*</label>
+                    <label style={LABEL_STYLE}>{syncMode === 'mirror_download' ? '目标目录' : '源目录'}（NAS 已授权目录）*</label>
                     <InputGroup style={{ display: 'flex', width: '100%' }}>
                       <Input
                         value={localPath}
@@ -5587,7 +5601,7 @@ export default function CreateConnectionWizard({
                 </Col>
                 <Col xs={24} sm={12}>
                   <div style={FIELD_STYLE}>
-                    <label style={LABEL_STYLE}>远程路径（云端目录）*</label>
+                    <label style={LABEL_STYLE}>{syncMode === 'mirror_upload' ? '目标目录' : syncMode === 'mirror_download' ? '源目录' : '远程路径'}（云端目录）*</label>
                     <InputGroup style={{ display: 'flex', width: '100%' }}>
                       <Input
                         value={remotePath}
@@ -5624,7 +5638,7 @@ export default function CreateConnectionWizard({
                 </Checkbox>
               )}
 
-              <CapabilityRecommendations
+              {!mirrorMode && <CapabilityRecommendations
                 remote={draftRemote}
                 current={{ conflict_policy: conflictPolicy }}
                 onApply={(field, value) => {
@@ -5635,7 +5649,7 @@ export default function CreateConnectionWizard({
                     ? '启用数据加密后，云盘的 Delta 与内容 Hash 将不可用；创建完成后可在连接总览查看加密后的能力。'
                     : undefined
                 }
-              />
+              />}
 
               {/* Sync Direction */}
               <div style={FIELD_STYLE}>
@@ -5649,7 +5663,7 @@ export default function CreateConnectionWizard({
                   }}
                   className="cs-grid-3"
                 >
-                  {(['bidirectional', 'download_only', 'upload_only'] as SyncModeKey[]).map((k) => (
+                  {(['bidirectional', 'download_only', 'upload_only', 'mirror_upload', 'mirror_download'] as const).map((k) => (
                     <Radio
                       key={k}
                       value={k}
@@ -5662,8 +5676,27 @@ export default function CreateConnectionWizard({
                 </RadioGroup>
               </div>
 
-              {/* Delete & Conflict Policies */}
-              <div className="cs-grid-2">
+              {mirrorMode && (
+                <MirrorModeNotice
+                  upload={syncMode === 'mirror_upload'}
+                  localPath={localPath}
+                  remotePath={remotePath}
+                  checked={mirrorAck === mirrorScope}
+                  onChange={(checked) => setMirrorAck(checked ? mirrorScope : '')}
+                />
+              )}
+              {syncMode === 'mirror_download' && (
+                <div style={FIELD_STYLE}>
+                  <label style={LABEL_STYLE}>多余文件处理方式</label>
+                  <Select
+                    value={mirrorDeletePolicy}
+                    onChange={(value) => setMirrorDeletePolicy(String(value ?? 'trash_local'))}
+                    optionList={MIRROR_LOCAL_DELETE_OPTIONS}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+              )}
+              {!mirrorMode && <div className="cs-grid-2">
                 <div style={FIELD_STYLE}>
                   <label style={LABEL_STYLE}>删除策略</label>
                   <Select
@@ -5689,7 +5722,7 @@ export default function CreateConnectionWizard({
                     }))}
                   />
                 </div>
-              </div>
+              </div>}
 
               {/* Client-side Data Encryption (rclone crypt) */}
               <Card
@@ -5916,11 +5949,11 @@ export default function CreateConnectionWizard({
                     },
                     { key: '连接名称', value: connName.trim() || DRIVER_META[driver].label },
                     {
-                      key: '源目录',
+                      key: syncMode === 'mirror_download' ? '目标目录（NAS）' : '源目录',
                       value: <span className="cs-mono">{localPath}</span>,
                     },
                     {
-                      key: '远程路径',
+                      key: syncMode === 'mirror_upload' ? '目标目录（云盘）' : syncMode === 'mirror_download' ? '源目录（云盘）' : '远程路径',
                       value: (
                         <span className="cs-mono">
                           {normalizeRemotePathInput(remotePath)}
@@ -5928,10 +5961,15 @@ export default function CreateConnectionWizard({
                       ),
                     },
                     { key: '同步方向', value: SYNOLOGY_MODE_LABELS[syncMode].label },
-                    { key: '删除策略', value: DELETE_POLICY_LABELS[deletePolicy] || deletePolicy },
+                    {
+                      key: '删除策略',
+                      value: syncMode === 'mirror_upload' ? '清理云端多余项' : syncMode === 'mirror_download'
+                        ? MIRROR_LOCAL_DELETE_OPTIONS.find((option) => option.value === mirrorDeletePolicy)?.label
+                        : DELETE_POLICY_LABELS[deletePolicy] || deletePolicy,
+                    },
                     {
                       key: '冲突处理',
-                      value: CONFLICT_POLICY_LABELS[conflictPolicy] || conflictPolicy,
+                      value: mirrorMode ? '以源目录内容为准' : CONFLICT_POLICY_LABELS[conflictPolicy] || conflictPolicy,
                     },
                     {
                       key: '数据加密',
