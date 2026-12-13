@@ -1111,8 +1111,7 @@ h4.semi-typography.cs-kpi-value {
 }
 
 .cs-global-history-drawer .semi-sidesheet-inner-wrap {
-  width: 100%;
-  max-width: 100%;
+  max-width: 100vw;
 }
 
 .cs-global-history-drawer .semi-sidesheet-body {
@@ -3037,5 +3036,264 @@ h4.semi-typography.cs-kpi-value {
 
   .semi-banner .semi-button {
     min-height: 36px;
+  }
+}
+
+/* =========================================================
+   Sidebar Footer & Overview 4 KPI Metric Cards
+   ========================================================= */
+
+.cs-sidebar-footer.cs-sidebar-footer-v2 {
+  height: auto;
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.cs-sidebar-footer-v2 .cs-sidebar-nav-btn.semi-button {
+  justify-content: flex-start;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-weight: 500;
+  color: var(--semi-color-text-1);
+}
+
+.cs-sidebar-footer-v2 .cs-sidebar-nav-btn .semi-button-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cs-sidebar-nav-btn-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cs-sidebar-footer-util {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 2px;
+}
+
+.cs-metrics-grid .cs-metric-card.semi-card {
+  border-radius: 12px;
+  min-width: 0;
+  height: 100%;
+  background-color: var(--semi-color-bg-0);
+}
+
+.cs-metrics-grid .cs-metric-card > .semi-card-body {
+  height: 100%;
+}
+
+.cs-metric-btn.semi-button,
+.cs-metric-static {
+  width: 100%;
+  height: 100%;
+  padding: 14px 16px;
+  text-align: left;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cs-metric-btn.semi-button .semi-button-content {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cs-metric-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--semi-color-text-1);
+  font-size: 13px;
+  font-weight: 500;
+  min-width: 0;
+}
+
+.cs-tile {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+
+.cs-tile-blue {
+  color: var(--semi-color-primary);
+}
+
+.cs-tile-green {
+  color: var(--semi-color-success);
+}
+
+.cs-tile-purple {
+  color: rgb(var(--semi-purple-5));
+}
+
+.cs-tile-orange {
+  color: var(--semi-color-warning);
+}
+
+.cs-metric-value-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cs-metric-value {
+  color: var(--semi-color-text-0);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cs-metric-value-text {
+  font-size: 20px;
+  letter-spacing: 0;
+}
+
+.cs-metric-unit {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--semi-color-text-2);
+  margin-left: 5px;
+  letter-spacing: 0;
+}
+
+.cs-metric-detail {
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+  font-weight: 400;
+  display: block;
+}
+
+.cs-truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+@media (max-width: 767px) {
+  .cs-metric-btn.semi-button,
+  .cs-metric-static {
+    padding: 10px 12px;
+    gap: 4px;
+  }
+
+  .cs-metric-label {
+    font-size: 12px;
+    gap: 6px;
+  }
+
+  .cs-tile {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+  }
+
+  .cs-metric-value {
+    font-size: 20px;
+  }
+
+  .cs-metric-value-text {
+    font-size: 16px;
+  }
+
+  .cs-metric-unit,
+  .cs-metric-detail {
+    font-size: 11px;
+  }
+}
+
+/* =========================================================
+   Compact History Tabs & Single-Row Filter Bar
+   ========================================================= */
+
+.cs-history-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cs-history-header-actions {
+  flex-shrink: 0;
+}
+
+.cs-history-filter-bar {
+  padding: 8px 14px;
+}
+
+.cs-history-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  width: 100%;
+  min-width: 0;
+}
+
+.cs-filter-select-compact {
+  width: 140px;
+  flex-shrink: 0;
+}
+
+.cs-filter-select-xs {
+  width: 102px;
+  flex-shrink: 0;
+}
+
+.cs-filter-search-flex {
+  flex: 1 1 160px;
+  min-width: 120px;
+}
+
+@media (max-width: 900px) {
+  .cs-history-filter-controls {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 767px) {
+  .cs-history-filter-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .cs-filter-select-compact,
+  .cs-filter-select-xs,
+  .cs-filter-search-flex {
+    width: 100% !important;
+    min-width: 0;
+  }
+
+  .cs-filter-search-flex {
+    grid-column: 1 / -1;
   }
 }

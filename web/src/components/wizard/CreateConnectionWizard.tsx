@@ -5305,7 +5305,7 @@ export default function CreateConnectionWizard({
         placement="right"
         width="min(1000px, 100vw)"
         className="cs-app-drawer"
-        maskClosable={false}
+        maskClosable={!stepSubmitting}
         onCancel={stepSubmitting ? undefined : handleWizardCancel}
         bodyStyle={{ padding: 0 }}
         footer={

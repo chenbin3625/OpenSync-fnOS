@@ -1713,7 +1713,7 @@ export default function TaskEditModal({
         placement="right"
         width="min(900px, 100vw)"
         className="cs-app-drawer"
-        maskClosable={false}
+        maskClosable={!saving}
         onCancel={saving ? undefined : onCancel}
         footer={isEditing ? editFooter : createFooter}
         bodyStyle={isEditing ? { paddingTop: 4 } : { padding: 0 }}

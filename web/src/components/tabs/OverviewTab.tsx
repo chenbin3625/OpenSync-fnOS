@@ -16,14 +16,17 @@ import {
 } from '@douyinfe/semi-ui';
 import type { ColumnProps } from '@douyinfe/semi-ui/lib/es/table';
 import {
+  IconActivity,
   IconArrowDown,
   IconArrowUp,
+  IconCloudStroked,
   IconEdit,
   IconKey,
-  IconLock,
+  IconLayers,
   IconPlus,
   IconRefresh,
   IconSync,
+  IconUpload,
 } from '@douyinfe/semi-icons';
 import {
   api,
@@ -63,7 +66,17 @@ import {
 import RemoteErrorNotice from '../RemoteErrorNotice';
 import TrimAclHint from '../TrimAclHint';
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
+
+function splitSpeedDisplay(bps: number): { value: string; unit: string } {
+  if (!Number.isFinite(bps) || bps <= 0) {
+    return { value: '0', unit: 'B/s' };
+  }
+  const formatted = formatSpeed(bps).trim();
+  const idx = formatted.indexOf(' ');
+  if (idx === -1) return { value: formatted, unit: '' };
+  return { value: formatted.slice(0, idx), unit: formatted.slice(idx + 1) };
+}
 
 function progressPercent(
   filesDone: number,
@@ -177,7 +190,6 @@ export default function OverviewTab({
   );
   const hasOverallProgress = overallProgress.filesTotal > 0 || overallProgress.bytesTotal > 0;
 
-  const enabledTasks = useMemo(() => tasks.filter((t) => t.enabled), [tasks]);
   const runningTasks = useMemo(
     () => tasks.filter((t) => ['running', 'scanning', 'diffing'].includes(t.status)),
     [tasks],
@@ -414,19 +426,8 @@ export default function OverviewTab({
     },
   ], [taskPathMap]);
 
-  const kpiCardStyle = {
-    height: '100%',
-    minWidth: 0,
-    display: 'flex',
-    flexDirection: 'column' as const,
-  };
-  const kpiCardBodyStyle = {
-    padding: isMobile ? '10px 12px' : isWide ? '16px 20px' : '14px 16px',
-    flex: 1,
-    display: 'flex',
-    flexDirection: 'column' as const,
-    justifyContent: 'space-between',
-  };
+  const speedParts = useMemo(() => splitSpeedDisplay(combinedSpeedBps), [combinedSpeedBps]);
+
   const cardHeaderPadding = isMobile ? '10px 12px' : isWide ? '13px 18px' : '11px 16px';
   const cardBodyPadding = isMobile ? '10px 12px' : isWide ? '14px 18px' : '12px 16px';
 
@@ -546,248 +547,164 @@ export default function OverviewTab({
       )}
 
       {/* 4-Column Responsive Equal-Height KPI Grid */}
-      <div className="cs-kpi-grid">
-        <div
-          role="button"
-          tabIndex={0}
-          style={{ cursor: 'pointer', height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
-          onClick={() => onSwitchTab('tasks')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onSwitchTab('tasks');
-            }
-          }}
-        >
-          <Card shadows="hover" style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
-            <Text size="small" type="tertiary" style={{ display: 'block', lineHeight: '20px' }}>
-              同步任务
-            </Text>
+      <div className="cs-kpi-grid cs-metrics-grid">
+        <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
+          <Button
+            theme="borderless"
+            type="tertiary"
+            block
+            className="cs-metric-btn"
+            onClick={() => onSwitchTab('tasks')}
+          >
+            <span className="cs-metric-label">
+              {!isCompact && (
+                <span className="cs-tile cs-tile-blue">
+                  <IconLayers />
+                </span>
+              )}
+              <span>同步任务</span>
+            </span>
             <Skeleton active loading={tasksLoading} placeholder={kpiPlaceholder}>
-              <Title heading={4} className="cs-kpi-value" style={{ margin: '4px 0 2px' }}>
-                {enabledTasks.length}{' '}
-                <Text size="small" type="tertiary">
-                  / {tasks.length} 个启用
-                </Text>
-              </Title>
-              <Text
-                size="small"
-                type="tertiary"
-                ellipsis={{ showTooltip: true }}
-                style={{ display: 'block', maxWidth: '100%' }}
-              >
+              <span className="cs-metric-value-row">
+                <strong className="cs-metric-value">
+                  {tasks.length}
+                  <small className="cs-metric-unit">个</small>
+                </strong>
+              </span>
+              <span className="cs-metric-detail cs-truncate">
                 {circuitTasks.length > 0
                   ? `熔断 ${circuitTasks.length} · 暂停 ${pausedTasks.length}`
-                  : `运行中 ${runningTasks.length} · 暂停 ${pausedTasks.length}`}
-              </Text>
+                  : `${runningTasks.length} 运行 · ${pausedTasks.length} 暂停`}
+              </span>
             </Skeleton>
-          </Card>
-        </div>
-
-        <div
-          role="button"
-          tabIndex={0}
-          style={{ cursor: 'pointer', height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
-          onClick={() => onSwitchTab('history', 'logs')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onSwitchTab('history', 'logs');
-            }
-          }}
-        >
-          <Card shadows="hover" style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
-            <Text size="small" type="tertiary" style={{ display: 'block', lineHeight: '20px' }}>
-              今日同步
-            </Text>
-            <Skeleton active loading={statsLoading && !stats} placeholder={kpiPlaceholder}>
-              <Title heading={4} className="cs-kpi-value" style={{ margin: '4px 0 2px' }}>
-                {todayFiles}{' '}
-                <Text size="small" type="tertiary">
-                  文件
-                </Text>
-              </Title>
-              <Text
-                size="small"
-                type="tertiary"
-                className="cs-mono"
-                ellipsis={{ showTooltip: true }}
-                style={{ display: 'block', maxWidth: '100%' }}
-              >
-                ↑ {formatBytes(todayRemote?.bytes_up ?? 0)} · ↓{' '}
-                {formatBytes(todayRemote?.bytes_down ?? 0)}
-              </Text>
-            </Skeleton>
-          </Card>
-        </div>
-
-        <Card style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
-          <Text size="small" type="tertiary" style={{ display: 'block', lineHeight: '20px' }}>
-            实时传输
-          </Text>
-          <Title heading={4} className="cs-kpi-value" style={{ margin: '4px 0 2px' }}>
-            {remoteTransfers.length}{' '}
-            <Text size="small" type="tertiary">
-              项活跃
-            </Text>
-          </Title>
-          <Text
-            size="small"
-            type="tertiary"
-            className="cs-mono"
-            ellipsis={{ showTooltip: true }}
-            style={{ display: 'block', maxWidth: '100%' }}
-          >
-            {hasOverallProgress
-              ? `${overallPercent}% · ${formatBytes(overallProgress.bytesDone)} / ${formatBytes(overallProgress.bytesTotal)}`
-              : remoteTransfers.length > 0
-                ? formatSpeed(combinedSpeedBps)
-                : '当前无传输队列'}
-          </Text>
-          {hasOverallProgress && (
-            <Progress percent={overallPercent} size="small" style={{ marginTop: 4 }} />
-          )}
+          </Button>
         </Card>
 
-        <div
-          role="button"
-          tabIndex={0}
-          aria-label="测试云端连通性与配额"
-          style={{
-            cursor: 'pointer',
-            height: '100%',
-            minWidth: 0,
-            display: 'flex',
-            flexDirection: 'column',
-          }}
-          onClick={handleTestCard}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              handleTestCard();
-            }
-          }}
-        >
-          <Card shadows="hover" style={kpiCardStyle} bodyStyle={kpiCardBodyStyle}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 4,
-                minHeight: 20,
-                height: 20,
-              }}
-            >
-              <Text size="small" type="tertiary" style={{ lineHeight: '20px' }}>
-                云端状态
-              </Text>
-              <Text size="small" type="primary" style={{ flexShrink: 0 }}>
-                {testing ? '测试中…' : isCompact ? '点击测试' : '点击卡片测试'}
-              </Text>
-            </div>
+        <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
+          <Button
+            theme="borderless"
+            type="tertiary"
+            block
+            className="cs-metric-btn"
+            onClick={() => onSwitchTab('history', 'logs')}
+          >
+            <span className="cs-metric-label">
+              {!isCompact && (
+                <span className="cs-tile cs-tile-green">
+                  <IconUpload />
+                </span>
+              )}
+              <span>今日同步</span>
+            </span>
+            <Skeleton active loading={statsLoading && !stats} placeholder={kpiPlaceholder}>
+              <span className="cs-metric-value-row">
+                <strong className="cs-metric-value">
+                  {todayFiles}
+                  <small className="cs-metric-unit">个文件</small>
+                </strong>
+              </span>
+              <span className="cs-metric-detail cs-mono cs-truncate">
+                ↑ {formatBytes(todayRemote?.bytes_up ?? 0)}&nbsp;&nbsp;↓ {formatBytes(todayRemote?.bytes_down ?? 0)}
+              </span>
+            </Skeleton>
+          </Button>
+        </Card>
 
-          {quotaTotal > 0 ? (
-            <>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'baseline',
-                  gap: 6,
-                  flexWrap: 'nowrap',
-                  minWidth: 0,
-                  minHeight: 25,
-                  margin: '4px 0 2px',
-                }}
-              >
-                <Text
-                  strong
-                  className="cs-mono cs-section-title"
-                  ellipsis={{ showTooltip: true }}
-                  style={{ minWidth: 0 }}
-                >
+        <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
+          <div className="cs-metric-static">
+            <span className="cs-metric-label">
+              {!isCompact && (
+                <span className="cs-tile cs-tile-purple">
+                  <IconActivity />
+                </span>
+              )}
+              <span>实时传输</span>
+            </span>
+            <span className="cs-metric-value-row">
+              <strong className="cs-metric-value">
+                {speedParts.value}
+                {speedParts.unit && <small className="cs-metric-unit">{speedParts.unit}</small>}
+              </strong>
+            </span>
+            <span className="cs-metric-detail cs-truncate">
+              {hasOverallProgress
+                ? `${overallPercent}% · ${formatBytes(overallProgress.bytesDone)} / ${formatBytes(overallProgress.bytesTotal)}`
+                : remoteTransfers.length > 0
+                  ? `${remoteTransfers.length} 个文件传输中`
+                  : '当前无传输'}
+            </span>
+          </div>
+        </Card>
+
+        <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
+          <Button
+            theme="borderless"
+            type="tertiary"
+            block
+            className="cs-metric-btn"
+            aria-label="测试云端连通性与配额"
+            onClick={handleTestCard}
+          >
+            <span className="cs-metric-label">
+              {!isCompact && (
+                <span className="cs-tile cs-tile-orange">
+                  <IconCloudStroked />
+                </span>
+              )}
+              <span>{quotaTotal > 0 ? '云端容量' : '云端状态'}</span>
+            </span>
+            {quotaTotal > 0 ? (
+              <>
+                <span className="cs-metric-value-row">
+                  <strong className="cs-metric-value">{quotaPercent}%</strong>
+                  {!isMobile && (
+                    <Progress
+                      percent={quotaPercent}
+                      stroke="var(--semi-color-success)"
+                      style={{ flex: 1, minWidth: 36 }}
+                    />
+                  )}
+                </span>
+                <span className="cs-metric-detail cs-mono cs-truncate">
                   {formatBytes(quotaUsed)} / {formatBytes(quotaTotal)}
-                </Text>
-                <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                  {quotaPercent}%
-                </Text>
-              </div>
-              <div style={{ minHeight: 17, display: 'flex', alignItems: 'center' }}>
-                <Progress percent={quotaPercent} size="small" style={{ width: '100%' }} />
-              </div>
-            </>
-          ) : (
-            <>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  flexWrap: isCompact ? 'wrap' : 'nowrap',
-                  minWidth: 0,
-                  minHeight: 25,
-                  margin: '4px 0 2px',
-                }}
-              >
-                <Text
-                  strong
-                  className="cs-section-title"
-                  ellipsis={{ showTooltip: true }}
-                  style={{
-                    minWidth: 0,
-                    color: testResult
-                      ? testResult.ok
-                        ? 'var(--semi-color-success)'
-                        : 'var(--semi-color-danger)'
-                      : undefined,
-                  }}
-                >
-                  {testing
-                    ? '检测中'
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="cs-metric-value-row">
+                  <strong
+                    className="cs-metric-value cs-metric-value-text"
+                    style={{
+                      color: testResult
+                        ? testResult.ok
+                          ? 'var(--semi-color-success)'
+                          : 'var(--semi-color-danger)'
+                        : undefined,
+                    }}
+                  >
+                    {testing
+                      ? '检测中'
+                      : testResult
+                        ? testResult.ok
+                          ? '连接正常'
+                          : '连接异常'
+                        : '待检测'}
+                  </strong>
+                </span>
+                <span className="cs-metric-detail cs-truncate">
+                  {testResult?.ok
+                    ? `延迟 ${testResult.latency_ms} ms`
                     : testResult
-                      ? testResult.ok
-                        ? '连接正常'
-                        : '连接异常'
-                      : '待检测'}
-                </Text>
-                <Tag
-                  size="small"
-                  color="grey"
-                  type="light"
-                  style={{ flexShrink: 0 }}
-                  prefixIcon={remote.crypt_enabled ? <IconLock size="small" /> : undefined}
-                >
-                  {remote.crypt_enabled
-                    ? isCompact
-                      ? 'crypt'
-                      : 'rclone crypt'
-                    : isCompact
-                      ? '明文'
-                      : '明文同步'}
-                </Tag>
-              </div>
-              <Text
-                size="small"
-                type="tertiary"
-                ellipsis={{ showTooltip: true }}
-                style={{ display: 'block', maxWidth: '100%' }}
-              >
-                {testResult?.ok
-                  ? `延迟 ${testResult.latency_ms} ms`
-                  : testResult
-                    ? describeRemoteError(
-                        testResult.message || remote.last_error,
-                        remote.status,
-                      ).summary
-                    : isCompact
-                      ? '点击卡片测速与配额'
-                      : '点击卡片测试连通与配额'}
-              </Text>
-            </>
-          )}
-          </Card>
-        </div>
+                      ? describeRemoteError(
+                          testResult.message || remote.last_error,
+                          remote.status,
+                        ).summary
+                      : '点击测试连接与配额'}
+                </span>
+              </>
+            )}
+          </Button>
+        </Card>
       </div>
 
       {/* 2-Column Content Grid */}

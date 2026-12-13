@@ -928,7 +928,8 @@ export default function GlobalHistoryModal({
       visible={visible}
       title="全局历史记录与冲突中心"
       placement="right"
-      width="100%"
+      width={isMobile ? '100%' : 'min(1160px, 92vw)'}
+      maskClosable
       className="cs-global-history-drawer"
       onCancel={onCancel}
       bodyStyle={{ paddingTop: 4 }}
@@ -948,76 +949,9 @@ export default function GlobalHistoryModal({
         activeKey={activeTab}
         onChange={(k) => setActiveTab(k as 'logs' | 'conflicts' | 'runs')}
         tabBarExtraContent={
-          <Button
-            size="small"
-            theme="light"
-            type="tertiary"
-            icon={<IconRefresh />}
-            loading={activeTabFetching}
-            onClick={handleRefreshActiveTab}
-            aria-label="刷新"
-          >
-            {isCompact ? null : '刷新'}
-          </Button>
-        }
-      >
-        <TabPane itemKey="logs" tab={isCompact ? '历史' : '全部历史记录'}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12 }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div className="cs-filter-controls">
-                <Select
-                  size="small"
-                  className="cs-filter-select"
-                  value={logRemoteFilter}
-                  onChange={(v) => setLogRemoteFilter(String(v ?? 'all'))}
-                  optionList={remoteOptions}
-                />
-                <Select
-                  size="small"
-                  className="cs-filter-select"
-                  value={logTaskFilter}
-                  onChange={(v) => setLogTaskFilter(String(v ?? 'all'))}
-                  optionList={taskOptions}
-                />
-                <Select
-                  size="small"
-                  className="cs-filter-select-sm"
-                  value={logActionFilter}
-                  onChange={(v) => setLogActionFilter(String(v ?? 'all'))}
-                  optionList={actionOptions}
-                />
-                <Select
-                  size="small"
-                  className="cs-filter-select-sm"
-                  value={logStatusFilter}
-                  onChange={(v) => setLogStatusFilter(String(v ?? 'all'))}
-                  optionList={[
-                    { value: 'all', label: '全部状态' },
-                    { value: 'ok', label: '成功' },
-                    { value: 'failed', label: '失败' },
-                    { value: 'skipped', label: '已跳过' },
-                  ]}
-                />
-                <Input
-                  size="small"
-                  className="cs-filter-search"
-                  prefix={<IconSearch />}
-                  showClear
-                  value={logKeyword}
-                  onChange={setLogKeyword}
-                  placeholder="搜索路径或错误关键词..."
-                />
-              </div>
-
-              <Space spacing={8} wrap style={isMobile ? { width: '100%', justifyContent: 'flex-end' } : undefined}>
+          <Space spacing={6} align="center">
+            {activeTab === 'logs' && (
+              <>
                 <Button
                   size="small"
                   theme="light"
@@ -1026,7 +960,7 @@ export default function GlobalHistoryModal({
                   disabled={visibleLogs.length === 0}
                   onClick={handleExportCsv}
                 >
-                  导出 CSV
+                  {isCompact ? 'CSV' : '导出 CSV'}
                 </Button>
                 <ClearHistoryButton
                   filters={{ kind: 'logs', ...logFilters }}
@@ -1034,7 +968,97 @@ export default function GlobalHistoryModal({
                   taskPath={logFilters.task_id && (taskMap.get(logFilters.task_id)?.local_path ?? logFilters.task_id)}
                   disabled={totalMatchedLogs === 0 || logKeyword.trim() !== debouncedLogKeyword}
                 />
-              </Space>
+              </>
+            )}
+            {activeTab === 'conflicts' && (conflictCount > 0 || conflicts.some((c) => c.status === 'open')) && (
+              <Popconfirm
+                title={
+                  conflictRemoteFilter !== 'all'
+                    ? '确认该连接下的全部待处理冲突？'
+                    : '确认全部待处理冲突？'
+                }
+                content="仅将待处理冲突记录标记为已确认已知，不会修改或删除任何本地或云端文件。"
+                okText="全部确认已知"
+                cancelText="取消"
+                onConfirm={() => ackAllMutation.mutate()}
+              >
+                <Button
+                  size="small"
+                  theme="light"
+                  type="tertiary"
+                  icon={<IconTick />}
+                  loading={ackAllMutation.isPending}
+                >
+                  {isCompact ? '全部确认' : '全部确认已知'}
+                </Button>
+              </Popconfirm>
+            )}
+            {activeTab === 'runs' && (
+              <ClearHistoryButton
+                filters={{ kind: 'runs', ...runFilters }}
+                remoteName={runFilters.remote_id && (remoteMap.get(runFilters.remote_id)?.name ?? runFilters.remote_id)}
+                disabled={runs.length === 0}
+              />
+            )}
+            <Tooltip content="刷新" position="bottomRight">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={<IconRefresh />}
+                loading={activeTabFetching}
+                onClick={handleRefreshActiveTab}
+                aria-label="刷新"
+              />
+            </Tooltip>
+          </Space>
+        }
+      >
+        <TabPane itemKey="logs" tab={isCompact ? '历史' : '文件历史'}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10 }}>
+            <div className="cs-filter-controls cs-history-filter-controls">
+              <Select
+                size="small"
+                className="cs-filter-select-compact"
+                value={logRemoteFilter}
+                onChange={(v) => setLogRemoteFilter(String(v ?? 'all'))}
+                optionList={remoteOptions}
+              />
+              <Select
+                size="small"
+                className="cs-filter-select-compact"
+                value={logTaskFilter}
+                onChange={(v) => setLogTaskFilter(String(v ?? 'all'))}
+                optionList={taskOptions}
+              />
+              <Select
+                size="small"
+                className="cs-filter-select-xs"
+                value={logActionFilter}
+                onChange={(v) => setLogActionFilter(String(v ?? 'all'))}
+                optionList={actionOptions}
+              />
+              <Select
+                size="small"
+                className="cs-filter-select-xs"
+                value={logStatusFilter}
+                onChange={(v) => setLogStatusFilter(String(v ?? 'all'))}
+                optionList={[
+                  { value: 'all', label: '全部状态' },
+                  { value: 'ok', label: '成功' },
+                  { value: 'failed', label: '失败' },
+                  { value: 'skipped', label: '已跳过' },
+                ]}
+              />
+              <Input
+                size="small"
+                className="cs-filter-search-flex"
+                prefix={<IconSearch />}
+                showClear
+                value={logKeyword}
+                onChange={setLogKeyword}
+                placeholder="搜索路径或错误关键词..."
+              />
             </div>
 
             {logsLoading && visibleLogs.length === 0 ? (
@@ -1178,65 +1202,29 @@ export default function GlobalHistoryModal({
             )
           }
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12 }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div className="cs-filter-controls">
-                <Select
-                  size="small"
-                  className="cs-filter-select cs-filter-span-full"
-                  value={conflictRemoteFilter}
-                  onChange={(v) => setConflictRemoteFilter(String(v ?? 'all'))}
-                  optionList={remoteOptions}
-                />
-                <Input
-                  size="small"
-                  className="cs-filter-search"
-                  prefix={<IconSearch />}
-                  showClear
-                  value={conflictKeyword}
-                  onChange={setConflictKeyword}
-                  placeholder="按文件路径或副本名搜索..."
-                />
-              </div>
-
-              <Space spacing={10} wrap>
-                <Space spacing={6}>
-                  <Switch size="small" checked={unresolvedOnly} onChange={setUnresolvedOnly} />
-                  <Text type="secondary">
-                    仅显示待处理冲突
-                  </Text>
-                </Space>
-                {(conflictCount > 0 || conflicts.some((c) => c.status === 'open')) && (
-                  <Popconfirm
-                    title={
-                      conflictRemoteFilter !== 'all'
-                        ? '确认该连接下的全部待处理冲突？'
-                        : '确认全部待处理冲突？'
-                    }
-                    content="仅将待处理冲突记录标记为已确认已知，不会修改或删除任何本地或云端文件。"
-                    okText="全部确认已知"
-                    cancelText="取消"
-                    onConfirm={() => ackAllMutation.mutate()}
-                  >
-                    <Button
-                      size="small"
-                      theme="light"
-                      type="tertiary"
-                      icon={<IconTick />}
-                      loading={ackAllMutation.isPending}
-                    >
-                      全部确认已知
-                    </Button>
-                  </Popconfirm>
-                )}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10 }}>
+            <div className="cs-filter-controls cs-history-filter-controls">
+              <Select
+                size="small"
+                className="cs-filter-select-compact cs-filter-span-full"
+                value={conflictRemoteFilter}
+                onChange={(v) => setConflictRemoteFilter(String(v ?? 'all'))}
+                optionList={remoteOptions}
+              />
+              <Input
+                size="small"
+                className="cs-filter-search-flex"
+                prefix={<IconSearch />}
+                showClear
+                value={conflictKeyword}
+                onChange={setConflictKeyword}
+                placeholder="按文件路径或副本名搜索..."
+              />
+              <Space spacing={6} style={{ flexShrink: 0 }}>
+                <Switch size="small" checked={unresolvedOnly} onChange={setUnresolvedOnly} />
+                <Text size="small" type="secondary" style={{ whiteSpace: 'nowrap' }}>
+                  仅待处理
+                </Text>
               </Space>
             </div>
 
@@ -1399,25 +1387,18 @@ export default function GlobalHistoryModal({
         </TabPane>
 
         <TabPane itemKey="runs" tab={isCompact ? '批次' : '执行批次'}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10 }}>
+            <div className="cs-filter-controls cs-history-filter-controls" style={{ justifyContent: 'space-between' }}>
               <Select
                 size="small"
-                className="cs-filter-select"
+                className="cs-filter-select-compact"
                 value={runRemoteFilter}
                 onChange={(v) => setRunRemoteFilter(String(v ?? 'all'))}
                 optionList={remoteOptions}
               />
-              <Space spacing={8} wrap>
-                <Text size="small" type="tertiary">
-                  最近 <span className="cs-mono">{runs.length}</span> 次执行批次
-                </Text>
-                <ClearHistoryButton
-                  filters={{ kind: 'runs', ...runFilters }}
-                  remoteName={runFilters.remote_id && (remoteMap.get(runFilters.remote_id)?.name ?? runFilters.remote_id)}
-                  disabled={runs.length === 0}
-                />
-              </Space>
+              <Text size="small" type="tertiary" style={{ whiteSpace: 'nowrap' }}>
+                最近 <span className="cs-mono">{runs.length}</span> 次执行批次
+              </Text>
             </div>
 
             {runsLoading && runs.length === 0 ? (

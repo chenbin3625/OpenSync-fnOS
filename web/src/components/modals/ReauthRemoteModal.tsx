@@ -229,7 +229,7 @@ export default function ReauthRemoteModal({
       placement="right"
       width="min(760px, 100vw)"
       className="cs-app-drawer"
-      maskClosable={false}
+      maskClosable={!saving}
       onCancel={saving ? undefined : onCancel}
       bodyStyle={{ paddingTop: isMobile ? 8 : 10 }}
       footer={

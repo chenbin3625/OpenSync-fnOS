@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  Divider,
   Dropdown,
   Layout,
   List,
@@ -26,13 +27,14 @@ import {
   IconHistory,
   IconLock,
   IconMenu,
-  IconMoon,
+  IconMoonStroked,
+  IconMore,
   IconPause,
   IconPlay,
   IconPlus,
   IconRefresh,
   IconSetting,
-  IconSun,
+  IconSunStroked,
   IconSync,
   IconUnlink,
 } from '@douyinfe/semi-icons';
@@ -971,72 +973,53 @@ export default function App() {
         />
       </div>
 
-      {/* Bottom-Left Compact Connection Utility Footer */}
-      <div className="cs-sidebar-footer">
-        <Space spacing={6} align="center" style={{ minWidth: 0 }}>
-          <Dropdown
-            trigger="click"
-            position="topLeft"
-            render={
-              <Dropdown.Menu>
-                <Dropdown.Item
-                  icon={<IconPause />}
-                  disabled={remotes.length === 0 || bulkActionLoading}
-                  onClick={() => {
-                    if (inDrawer) setMobileDrawerOpen(false);
-                    void handlePauseAllRemotes();
-                  }}
-                >
-                  暂停全部连接
-                </Dropdown.Item>
-                <Dropdown.Item
-                  icon={<IconPlay />}
-                  disabled={remotes.length === 0 || bulkActionLoading}
-                  onClick={() => {
-                    if (inDrawer) setMobileDrawerOpen(false);
-                    void handleResumeAllRemotes();
-                  }}
-                >
-                  恢复全部连接
-                </Dropdown.Item>
-                {selectedRemote?.crypt_enabled && (
-                  <Dropdown.Item
-                    icon={<IconLock />}
-                    onClick={() => {
-                      if (inDrawer) setMobileDrawerOpen(false);
-                      if (selectedRemote) setCryptGuideRemote(selectedRemote);
-                    }}
-                  >
-                    查看 rclone 解密指南
-                  </Dropdown.Item>
-                )}
-              </Dropdown.Menu>
-            }
-          >
-            <span>
-              <Tooltip content="全局操作" position="top">
-                <Button
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<IconChevronDown />}
-                  iconPosition="right"
-                  loading={bulkActionLoading}
-                  aria-label="全局操作"
-                >
-                  全局
-                </Button>
-              </Tooltip>
-            </span>
-          </Dropdown>
+      {/* Bottom-Left Connection Utility Footer */}
+      <div className="cs-sidebar-footer cs-sidebar-footer-v2">
+        <Button
+          block
+          theme="borderless"
+          type="tertiary"
+          className="cs-sidebar-nav-btn"
+          icon={<IconHistory />}
+          onClick={() => {
+            if (inDrawer) setMobileDrawerOpen(false);
+            openGlobalHistory('logs');
+          }}
+        >
+          <span className="cs-sidebar-nav-btn-inner">
+            <span>全局历史</span>
+            {totalOpenConflicts > 0 && (
+              <Tag size="small" color="orange" type="light">
+                {totalOpenConflicts}
+              </Tag>
+            )}
+          </span>
+        </Button>
 
+        <Button
+          block
+          theme="borderless"
+          type="tertiary"
+          className="cs-sidebar-nav-btn"
+          icon={<IconSetting />}
+          onClick={() => {
+            if (inDrawer) setMobileDrawerOpen(false);
+            setGlobalSettingsOpen(true);
+          }}
+        >
+          全局设置
+        </Button>
+
+        <Divider margin="6px" />
+
+        <div className="cs-sidebar-footer-util">
           <Tooltip
             content={
               hasVisibleUpdate && updateInfo?.latest_version
                 ? `发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`
                 : '查看版本与更新'
             }
-            position="top"
+            position="topLeft"
           >
             <Button
               size="small"
@@ -1053,48 +1036,82 @@ export default function App() {
               {hasVisibleUpdate && <Badge dot type="primary" />}
             </Button>
           </Tooltip>
-        </Space>
 
-        <Space spacing={2} style={{ flexShrink: 0 }}>
-          <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="top">
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={darkMode ? <IconSun /> : <IconMoon />}
-              onClick={toggleTheme}
-              aria-label="切换主题"
-            />
-          </Tooltip>
+          <Space spacing={2} style={{ flexShrink: 0 }}>
+            <Dropdown
+              trigger="click"
+              position="topRight"
+              render={
+                <Dropdown.Menu>
+                  <Dropdown.Item
+                    icon={<IconPause />}
+                    disabled={remotes.length === 0 || bulkActionLoading}
+                    onClick={() => {
+                      if (inDrawer) setMobileDrawerOpen(false);
+                      void handlePauseAllRemotes();
+                    }}
+                  >
+                    暂停全部连接
+                  </Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconPlay />}
+                    disabled={remotes.length === 0 || bulkActionLoading}
+                    onClick={() => {
+                      if (inDrawer) setMobileDrawerOpen(false);
+                      void handleResumeAllRemotes();
+                    }}
+                  >
+                    恢复全部连接
+                  </Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconAlertTriangle />}
+                    onClick={() => {
+                      if (inDrawer) setMobileDrawerOpen(false);
+                      openGlobalHistory('conflicts');
+                    }}
+                  >
+                    同步冲突中心
+                  </Dropdown.Item>
+                  {selectedRemote?.crypt_enabled && (
+                    <Dropdown.Item
+                      icon={<IconLock />}
+                      onClick={() => {
+                        if (inDrawer) setMobileDrawerOpen(false);
+                        if (selectedRemote) setCryptGuideRemote(selectedRemote);
+                      }}
+                    >
+                      查看 rclone 解密指南
+                    </Dropdown.Item>
+                  )}
+                </Dropdown.Menu>
+              }
+            >
+              <span>
+                <Tooltip content="全局操作" position="top">
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type="tertiary"
+                    icon={<IconMore />}
+                    loading={bulkActionLoading}
+                    aria-label="全局操作"
+                  />
+                </Tooltip>
+              </span>
+            </Dropdown>
 
-          <Tooltip content="同步冲突中心" position="top">
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={<IconAlertTriangle />}
-              onClick={() => {
-                if (inDrawer) setMobileDrawerOpen(false);
-                openGlobalHistory('conflicts');
-              }}
-              aria-label="同步冲突中心"
-            />
-          </Tooltip>
-
-          <Tooltip content="全局设置" position="topRight">
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={<IconSetting />}
-              onClick={() => {
-                if (inDrawer) setMobileDrawerOpen(false);
-                setGlobalSettingsOpen(true);
-              }}
-              aria-label="全局设置"
-            />
-          </Tooltip>
-        </Space>
+            <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="topRight">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
+                onClick={toggleTheme}
+                aria-label="切换主题"
+              />
+            </Tooltip>
+          </Space>
+        </div>
       </div>
     </>
   );
@@ -1191,7 +1208,7 @@ export default function App() {
                     size="small"
                     theme="borderless"
                     type="tertiary"
-                    icon={darkMode ? <IconSun /> : <IconMoon />}
+                    icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
                     onClick={toggleTheme}
                     aria-label="切换主题"
                   />

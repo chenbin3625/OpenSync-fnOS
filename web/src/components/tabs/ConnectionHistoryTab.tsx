@@ -898,23 +898,153 @@ export default function ConnectionHistoryTab({
     },
   ];
 
+  const headerActions = (
+    <Space spacing={6} align="center" wrap className="cs-history-header-actions">
+      {subView === 'logs' && (
+        <>
+          {!isCompact && (
+            <Text size="small" type="tertiary" className="cs-mono">
+              {logActionFilter === 'all'
+                ? `${logs.length} / ${totalLogs}`
+                : `${visibleLogs.length} / ${logs.length}`}
+            </Text>
+          )}
+          <Button
+            size="small"
+            theme="light"
+            type="tertiary"
+            icon={<IconDownload />}
+            disabled={visibleLogs.length === 0}
+            onClick={handleExportCsv}
+          >
+            {isCompact ? 'CSV' : '导出 CSV'}
+          </Button>
+          <ClearHistoryButton
+            filters={{ kind: 'logs', ...logFilters }}
+            remoteName={remote.name}
+            taskPath={logFilters.task_id && (taskPathMap.get(logFilters.task_id) ?? logFilters.task_id)}
+            disabled={totalLogs === 0 || logQuery.trim() !== debouncedQuery}
+          />
+        </>
+      )}
+
+      {subView === 'conflicts' && (
+        <>
+          <Checkbox
+            checked={onlyOpenConflicts}
+            onChange={(e) => setOnlyOpenConflicts(Boolean(e.target.checked))}
+          >
+            仅待处理
+          </Checkbox>
+          {!isCompact && (
+            <Text size="small" type="tertiary" className="cs-mono">
+              {conflicts.length} 条
+            </Text>
+          )}
+          {openConflictsCount > 0 && (
+            <Dropdown
+              trigger="click"
+              position="bottomRight"
+              render={
+                <Dropdown.Menu>
+                  <Dropdown.Item
+                    icon={<IconTick />}
+                    disabled={ackingAll}
+                    onClick={() => {
+                      Modal.confirm({
+                        title: `确认「${remote.name}」下的全部待处理冲突？`,
+                        content:
+                          '仅将待处理冲突记录标记为已确认已知，不会修改或删除任何本地或云端文件。',
+                        okText: '全部确认已知',
+                        cancelText: '取消',
+                        onOk: () => handleAckAllConflicts(),
+                      });
+                    }}
+                  >
+                    全部确认已知
+                  </Dropdown.Item>
+                </Dropdown.Menu>
+              }
+            >
+              <Button
+                size="small"
+                theme="light"
+                type="tertiary"
+                icon={<IconMore />}
+                loading={ackingAll}
+              >
+                批量
+              </Button>
+            </Dropdown>
+          )}
+        </>
+      )}
+
+      {subView === 'runs' && (
+        <>
+          <Select
+            size="small"
+            className="cs-filter-select-compact"
+            value={runTaskFilter}
+            onChange={(v) => setRunTaskFilter(String(v ?? 'all'))}
+            optionList={taskOptions}
+          />
+          {!isCompact && (
+            <Text size="small" type="tertiary" className="cs-mono">
+              {runs.length} 批次
+            </Text>
+          )}
+          <ClearHistoryButton
+            filters={{ kind: 'runs', ...runFilters }}
+            remoteName={remote.name}
+            taskPath={runFilters.task_id && (taskPathMap.get(runFilters.task_id) ?? runFilters.task_id)}
+            disabled={runs.length === 0}
+          />
+        </>
+      )}
+
+      {subView === 'versions' && !isCompact && (
+        <Text size="small" type="tertiary" className="cs-mono">
+          {versions.length} / {versionTotal}
+        </Text>
+      )}
+
+      <Tooltip content="刷新当前列表" position="topRight">
+        <Button
+          size="small"
+          theme="borderless"
+          type="tertiary"
+          icon={<IconRefresh />}
+          aria-label="刷新"
+          loading={
+            subView === 'logs'
+              ? logsLoading
+              : subView === 'conflicts'
+                ? conflictsLoading
+                : subView === 'runs'
+                  ? runsLoading
+                  : versionsLoading
+          }
+          onClick={() => {
+            if (subView === 'logs') void queryClient.resetQueries({ queryKey: logsQueryKey, exact: true });
+            else if (subView === 'conflicts') void fetchConflicts();
+            else if (subView === 'runs') void fetchRuns();
+            else void fetchVersionsFirstPage();
+          }}
+        />
+      </Tooltip>
+    </Space>
+  );
+
   const cardHeader = (
-    <div
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 10,
-        flexWrap: 'wrap',
-      }}
-    >
+    <div className="cs-history-card-header">
       <RadioGroup
         type="button"
         buttonSize="small"
         value={subView}
         onChange={(e) => setSubView(e.target.value as HistorySubView)}
       >
-        <Radio value="logs">{isCompact ? '操作历史' : '文件操作历史'}</Radio>
+        <Radio value="logs">{isCompact ? '历史' : '文件历史'}</Radio>
         <Radio value="conflicts">
           <Space spacing={5}>
             <span>{isCompact ? '冲突' : '同步冲突'}</span>
@@ -925,30 +1055,7 @@ export default function ConnectionHistoryTab({
         <Radio value="versions">{isCompact ? '版本' : '版本历史'}</Radio>
       </RadioGroup>
 
-      <Button
-        size="small"
-        theme="borderless"
-        type="tertiary"
-        icon={<IconRefresh />}
-        aria-label="刷新"
-        loading={
-          subView === 'logs'
-            ? logsLoading
-            : subView === 'conflicts'
-              ? conflictsLoading
-              : subView === 'runs'
-                ? runsLoading
-                : versionsLoading
-        }
-        onClick={() => {
-          if (subView === 'logs') void queryClient.resetQueries({ queryKey: logsQueryKey, exact: true });
-          else if (subView === 'conflicts') void fetchConflicts();
-          else if (subView === 'runs') void fetchRuns();
-          else void fetchVersionsFirstPage();
-        }}
-      >
-        {isCompact ? null : '刷新'}
-      </Button>
+      {headerActions}
     </div>
   );
 
@@ -963,8 +1070,8 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 1: File Action History */}
         {subView === 'logs' && (
           <>
-            <div className="cs-filter-toolbar">
-              <div className="cs-filter-controls">
+            <div className="cs-filter-toolbar cs-history-filter-bar">
+              <div className="cs-filter-controls cs-history-filter-controls">
                 {isMobile && (
                   <Button
                     size="small"
@@ -980,21 +1087,21 @@ export default function ConnectionHistoryTab({
                   <>
                     <Select
                       size="small"
-                      className="cs-filter-select cs-filter-span-full"
+                      className="cs-filter-select-compact cs-filter-span-full"
                       value={logTaskFilter}
                       onChange={(v) => setLogTaskFilter(String(v ?? 'all'))}
                       optionList={taskOptions}
                     />
                     <Select
                       size="small"
-                      className="cs-filter-select-sm"
+                      className="cs-filter-select-xs"
                       value={logActionFilter}
                       onChange={(v) => setLogActionFilter(String(v ?? 'all'))}
                       optionList={actionOptions}
                     />
                     <Select
                       size="small"
-                      className="cs-filter-select-sm"
+                      className="cs-filter-select-xs"
                       value={logStatusFilter}
                       onChange={(v) => setLogStatusFilter(String(v ?? 'all'))}
                       optionList={[
@@ -1006,7 +1113,7 @@ export default function ConnectionHistoryTab({
                     />
                     <Input
                       size="small"
-                      className="cs-filter-search"
+                      className="cs-filter-search-flex"
                       prefix={<IconSearch />}
                       placeholder="搜索路径或错误信息..."
                       value={logQuery}
@@ -1016,30 +1123,6 @@ export default function ConnectionHistoryTab({
                   </>
                 )}
               </div>
-
-              <Space spacing={8} wrap style={isMobile ? { width: '100%', justifyContent: 'space-between' } : undefined}>
-                <Text size="small" type="tertiary" className="cs-mono">
-                  {logActionFilter === 'all'
-                    ? `已加载 ${logs.length} / ${totalLogs}`
-                    : `匹配 ${visibleLogs.length} / 已加载 ${logs.length}`}
-                </Text>
-                <Button
-                  size="small"
-                  theme="light"
-                  type="tertiary"
-                  icon={<IconDownload />}
-                  disabled={visibleLogs.length === 0}
-                  onClick={handleExportCsv}
-                >
-                  导出 CSV
-                </Button>
-                <ClearHistoryButton
-                  filters={{ kind: 'logs', ...logFilters }}
-                  remoteName={remote.name}
-                  taskPath={logFilters.task_id && (taskPathMap.get(logFilters.task_id) ?? logFilters.task_id)}
-                  disabled={totalLogs === 0 || logQuery.trim() !== debouncedQuery}
-                />
-              </Space>
             </div>
 
             {logsLoading && visibleLogs.length === 0 ? (
@@ -1166,56 +1249,6 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 2: Conflicts */}
         {subView === 'conflicts' && (
           <>
-            <div className="cs-filter-toolbar">
-              <Checkbox
-                checked={onlyOpenConflicts}
-                onChange={(e) => setOnlyOpenConflicts(Boolean(e.target.checked))}
-              >
-                仅显示待处理冲突
-              </Checkbox>
-              <Space spacing={10} wrap>
-                <Text size="small" type="tertiary" className="cs-mono">
-                  共 {conflicts.length} 条记录（待处理 {openConflictsCount} 条）
-                </Text>
-                {openConflictsCount > 0 && (
-                  <Dropdown
-                    trigger="click"
-                    position="bottomRight"
-                    render={
-                      <Dropdown.Menu>
-                        <Dropdown.Item
-                          icon={<IconTick />}
-                          disabled={ackingAll}
-                          onClick={() => {
-                            Modal.confirm({
-                              title: `确认「${remote.name}」下的全部待处理冲突？`,
-                              content:
-                                '仅将待处理冲突记录标记为已确认已知，不会修改或删除任何本地或云端文件。',
-                              okText: '全部确认已知',
-                              cancelText: '取消',
-                              onOk: () => handleAckAllConflicts(),
-                            });
-                          }}
-                        >
-                          全部确认已知
-                        </Dropdown.Item>
-                      </Dropdown.Menu>
-                    }
-                  >
-                    <Button
-                      size="small"
-                      theme="borderless"
-                      type="tertiary"
-                      icon={<IconMore />}
-                      loading={ackingAll}
-                    >
-                      批量
-                    </Button>
-                  </Dropdown>
-                )}
-              </Space>
-            </div>
-
             {conflictsLoading && conflicts.length === 0 ? (
               showCardLayout ? (
                 <ListSkeleton rows={4} />
@@ -1335,27 +1368,6 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 3: Sync Runs */}
         {subView === 'runs' && (
           <>
-            <div className="cs-filter-toolbar">
-              <Select
-                size="small"
-                className="cs-filter-select"
-                value={runTaskFilter}
-                onChange={(v) => setRunTaskFilter(String(v ?? 'all'))}
-                optionList={taskOptions}
-              />
-              <Space spacing={8} wrap>
-                <Text size="small" type="tertiary" className="cs-mono">
-                  最近 {runs.length} 个执行批次
-                </Text>
-                <ClearHistoryButton
-                  filters={{ kind: 'runs', ...runFilters }}
-                  remoteName={remote.name}
-                  taskPath={runFilters.task_id && (taskPathMap.get(runFilters.task_id) ?? runFilters.task_id)}
-                  disabled={runs.length === 0}
-                />
-              </Space>
-            </div>
-
             {runsLoading && runs.length === 0 ? (
               showCardLayout ? (
                 <ListSkeleton rows={4} />
@@ -1476,18 +1488,18 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 4: File versions */}
         {subView === 'versions' && (
           <>
-            <div className="cs-filter-toolbar">
-              <div className="cs-filter-controls">
+            <div className="cs-filter-toolbar cs-history-filter-bar">
+              <div className="cs-filter-controls cs-history-filter-controls">
                 <Select
                   size="small"
-                  className="cs-filter-select"
+                  className="cs-filter-select-compact"
                   value={versionTaskFilter}
                   onChange={(v) => setVersionTaskFilter(String(v ?? 'all'))}
                   optionList={taskOptions}
                 />
                 <Select
                   size="small"
-                  className="cs-filter-select-sm"
+                  className="cs-filter-select-xs"
                   value={versionSideFilter}
                   onChange={(v) => setVersionSideFilter(String(v ?? 'all') as FileVersionSide | 'all')}
                   optionList={[
@@ -1498,7 +1510,7 @@ export default function ConnectionHistoryTab({
                 />
                 <Input
                   size="small"
-                  className="cs-filter-search"
+                  className="cs-filter-search-flex"
                   prefix={<IconSearch />}
                   placeholder="搜索文件路径..."
                   value={versionQuery}
@@ -1506,9 +1518,6 @@ export default function ConnectionHistoryTab({
                   showClear
                 />
               </div>
-              <Text size="small" type="tertiary" className="cs-mono">
-                已加载 {versions.length} / {versionTotal}
-              </Text>
             </div>
 
             {versionsLoading && versions.length === 0 ? (
