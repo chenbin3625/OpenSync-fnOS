@@ -35,6 +35,7 @@ type Client struct {
 	accessKeyID          string
 	secretAccessKey      string
 	sessionToken         string
+	userAgent            string
 	forcePathStyle       bool
 	acl                  string
 	storageClass         string
@@ -70,6 +71,14 @@ func NewClient(opts Options) (*Client, error) {
 	}
 	if opts.SecretAccessKey == "" {
 		return nil, errors.New("s3: secret_access_key must not be empty")
+	}
+	userAgentSuffix, err := provider.NormalizeS3UserAgentSuffix(opts.UserAgentSuffix)
+	if err != nil {
+		return nil, err
+	}
+	userAgent := defaultUserAgent
+	if userAgentSuffix != "" {
+		userAgent += " (" + userAgentSuffix + ")"
 	}
 
 	providerName := strings.TrimSpace(opts.Provider)
@@ -156,6 +165,7 @@ func NewClient(opts Options) (*Client, error) {
 		accessKeyID:          accessKey,
 		secretAccessKey:      opts.SecretAccessKey,
 		sessionToken:         strings.TrimSpace(opts.SessionToken),
+		userAgent:            userAgent,
 		forcePathStyle:       forcePathStyle,
 		acl:                  strings.TrimSpace(opts.ACL),
 		storageClass:         strings.TrimSpace(opts.StorageClass),
@@ -312,13 +322,12 @@ func (c *Client) doRequest(
 			return io.NopCloser(bytes.NewReader(payload)), nil
 		}
 	}
-	req.Header.Set("User-Agent", defaultUserAgent)
-
 	for k, v := range extraHeaders {
 		if v != "" {
 			req.Header.Set(k, v)
 		}
 	}
+	req.Header.Set("User-Agent", c.userAgent)
 
 	payloadHash := emptyPayloadSHA256
 	if len(payload) > 0 {
@@ -383,7 +392,7 @@ func (c *Client) parseErrorResponse(op string, resp *http.Response, body []byte)
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("%w: %w", provider.ErrAuthExpired, apiErr)
+		return fmt.Errorf("%w: %w。请检查 S3 凭据和网关的 User-Agent 白名单", provider.ErrAuthExpired, apiErr)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		return &provider.RateLimitError{

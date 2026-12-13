@@ -103,6 +103,7 @@ func NewS3Opener() provider.S3Opener {
 			AccessKeyID:          opts.AccessKeyID,
 			SecretAccessKey:      opts.SecretAccessKey,
 			SessionToken:         opts.SessionToken,
+			UserAgentSuffix:      opts.UserAgentSuffix,
 			ForcePathStyle:       opts.ForcePathStyle,
 			ACL:                  opts.ACL,
 			StorageClass:         opts.StorageClass,

@@ -575,7 +575,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				// Preserve existing stored secrets if the UI sent a mask placeholder or empty secret.
-				if v == "********" {
+				if v == "********" && (existing.Driver != string(provider.DriverS3) || k != "user_agent_suffix") {
 					continue
 				}
 				if store.IsRemoteSecretKey(k) && strings.TrimSpace(v) == "" {
@@ -2692,6 +2692,7 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		AccessKeyID        string          `json:"access_key_id"`
 		SecretAccessKey    string          `json:"secret_access_key"`
 		SessionToken       string          `json:"session_token"`
+		UserAgentSuffix    string          `json:"user_agent_suffix"`
 		ForcePathStyle     json.RawMessage `json:"force_path_style"`
 		DisableHTTP2       json.RawMessage `json:"disable_http2"`
 		ListVersion        string          `json:"list_version"`
@@ -2728,6 +2729,7 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		"access_key_id":     req.AccessKeyID,
 		"secret_access_key": req.SecretAccessKey,
 		"session_token":     req.SessionToken,
+		"user_agent_suffix": req.UserAgentSuffix,
 		"list_version":      req.ListVersion,
 		"etag_md5":          req.ETagMD5,
 	}
@@ -2774,6 +2776,7 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		AccessKeyID:        normalized["access_key_id"],
 		SecretAccessKey:    normalized["secret_access_key"],
 		SessionToken:       normalized["session_token"],
+		UserAgentSuffix:    normalized["user_agent_suffix"],
 		ForcePathStyle:     normalizedForcePathStyle,
 		DisableHTTP2:       http2Disabled,
 		ListVersion:        normalized["list_version"],

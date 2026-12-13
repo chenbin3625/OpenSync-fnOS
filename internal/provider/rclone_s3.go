@@ -31,6 +31,7 @@ type S3Options struct {
 	AccessKeyID          string
 	SecretAccessKey      string
 	SessionToken         string
+	UserAgentSuffix      string
 	ForcePathStyle       *bool // nil = auto-detect (MinIO / localhost / IP / custom non-AWS default smartly)
 	ACL                  string
 	StorageClass         string
@@ -168,6 +169,11 @@ func init() {
 				Advanced: true,
 			},
 			{
+				Name:     "user_agent_suffix",
+				Help:     "Optional label appended to the OpenSync S3 User-Agent.",
+				Advanced: true,
+			},
+			{
 				Name:     "list_version",
 				Help:     "S3 list API version: 1, 2, or auto.",
 				Advanced: true,
@@ -220,6 +226,7 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 	accessKeyID, _ := m.Get("access_key_id")
 	secretAccessKey, _ := m.Get("secret_access_key")
 	sessionToken, _ := m.Get("session_token")
+	userAgentSuffix, _ := m.Get("user_agent_suffix")
 	forcePathStyleStr, _ := m.Get("force_path_style")
 	acl, _ := m.Get("acl")
 	storageClass, _ := m.Get("storage_class")
@@ -297,6 +304,7 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 		AccessKeyID:          strings.TrimSpace(accessKeyID),
 		SecretAccessKey:      secretAccessKey,
 		SessionToken:         strings.TrimSpace(sessionToken),
+		UserAgentSuffix:      userAgentSuffix,
 		ForcePathStyle:       forcePathStyle,
 		ACL:                  strings.TrimSpace(acl),
 		StorageClass:         strings.TrimSpace(storageClass),

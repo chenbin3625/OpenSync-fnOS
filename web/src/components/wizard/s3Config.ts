@@ -193,6 +193,7 @@ export interface S3ConfigState {
   s3AccessKeyId: string;
   s3SecretAccessKey: string;
   s3SessionToken: string;
+  s3UserAgentSuffix: string;
   s3ForcePathStyle: string;
   s3ListVersion: S3ListVersionDefault;
   s3DisableHttp2: boolean;
@@ -264,6 +265,7 @@ export function buildS3Config(
     region,
     bucket,
     access_key_id: accessKeyId,
+    user_agent_suffix: state.s3UserAgentSuffix.trim(),
     list_version: normalizeListVersion(state.s3ListVersion),
     disable_http2: state.s3DisableHttp2 ? 'true' : 'false',
     etag_md5: normalizeEtagMd5(state.s3EtagMd5),
@@ -290,6 +292,7 @@ export function buildS3VerifyPayload(state: S3ConfigState, proxyUrl = ''): S3Ver
     access_key_id: state.s3AccessKeyId.trim(),
     secret_access_key: state.s3SecretAccessKey,
     session_token: state.s3SessionToken.trim() || undefined,
+    user_agent_suffix: state.s3UserAgentSuffix.trim(),
     force_path_style: state.s3ForcePathStyle || undefined,
     list_version: normalizeListVersion(state.s3ListVersion),
     disable_http2: state.s3DisableHttp2,

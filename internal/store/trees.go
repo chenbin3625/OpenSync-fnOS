@@ -582,6 +582,20 @@ func sameRemoteTargetConfig(driver string, previous, next map[string]string) boo
 			}
 		}
 	}
+	if driver == "s3" {
+		for _, scope := range []map[string]string{oldScope, newScope} {
+			delete(scope, "user_agent_suffix")
+			// The S3 editor submits these defaults for connections that omitted them.
+			for key, defaultValue := range map[string]string{
+				"storage_class": "", "server_side_encryption": "",
+				"chunk_size": "8M", "insecure_skip_verify": "false",
+			} {
+				if value := strings.TrimSpace(scope[key]); value == "" || value == defaultValue {
+					delete(scope, key)
+				}
+			}
+		}
+	}
 	if driver == "cloud139" {
 		if previous["authorization"] != next["authorization"] {
 			oldAuth, oldErr := cloud139.ParseAuthorization(previous["authorization"])

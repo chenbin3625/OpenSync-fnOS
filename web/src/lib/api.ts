@@ -650,6 +650,7 @@ export interface S3VerifyPayload {
   access_key_id: string;
   secret_access_key: string;
   session_token?: string;
+  user_agent_suffix?: string;
   force_path_style?: string;
   list_version?: string;
   disable_http2?: boolean;

@@ -1305,6 +1305,15 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 	_, st, cipher, handler := newDriversTestServer(t)
 
 	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.UserAgent() {
+		case "opensync-s3/1.0 (nas-backup)":
+		case "opensync-s3/1.0":
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		auth := r.Header.Get("Authorization")
 		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") || !strings.Contains(auth, "Credential=AKIA_GOOD/") {
 			w.Header().Set("Content-Type", "application/xml")
@@ -1334,7 +1343,7 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 	defer s3Srv.Close()
 
 	// 1. Valid S3 verify -> 200 OK.
-	validBody := fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_GOOD","secret_access_key":"SECRET_GOOD","force_path_style":true,"proxy_url":"direct"}`, s3Srv.URL)
+	validBody := fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_GOOD","secret_access_key":"SECRET_GOOD","force_path_style":true,"proxy_url":"direct","user_agent_suffix":" nas-backup "}`, s3Srv.URL)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(validBody)))
 	if rec.Code != http.StatusOK {
@@ -1354,15 +1363,15 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 	}
 
 	// 2. 403 InvalidAccessKeyId -> 401 S3_AUTH_EXPIRED.
-	badAuthBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_BAD","secret_access_key":"SECRET_BAD","proxy_url":"direct"}`, s3Srv.URL)
+	badAuthBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"my-bucket","access_key_id":"AKIA_BAD","secret_access_key":"SECRET_BAD","proxy_url":"direct","user_agent_suffix":"nas-backup"}`, s3Srv.URL)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(badAuthBody)))
-	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "S3_AUTH_EXPIRED") {
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "S3_AUTH_EXPIRED") || !strings.Contains(rec.Body.String(), "bad access key") {
 		t.Fatalf("expected 401 S3_AUTH_EXPIRED, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 3. Bucket not found -> 404 S3_BUCKET_NOT_FOUND.
-	badBucketBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"no-such-bucket","access_key_id":"AKIA_GOOD","secret_access_key":"SECRET_GOOD","proxy_url":"direct"}`, s3Srv.URL)
+	badBucketBody := fmt.Sprintf(`{"endpoint":%q,"region":"us-east-1","bucket":"no-such-bucket","access_key_id":"AKIA_GOOD","secret_access_key":"SECRET_GOOD","proxy_url":"direct","user_agent_suffix":"nas-backup"}`, s3Srv.URL)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3/verify", strings.NewReader(badBucketBody)))
 	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "S3_BUCKET_NOT_FOUND") {
@@ -1390,6 +1399,7 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 			"access_key_id":     "AKIA_GOOD",
 			"secret_access_key": "SECRET_GOOD",
 			"force_path_style":  "true",
+			"user_agent_suffix": "nas-backup",
 		},
 	}
 	if err := st.CreateRemote(context.Background(), cipher, goodRem); err != nil {
@@ -1399,6 +1409,17 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3-rem-ok/test", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) || !strings.Contains(rec.Body.String(), `"bucket":"my-bucket"`) {
 		t.Fatalf("test saved s3 remote failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/remotes/s3-rem-ok", strings.NewReader(`{"config":{"user_agent_suffix":""}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear saved S3 suffix: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/remotes/s3-rem-ok/test", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) || !strings.Contains(rec.Body.String(), "User-Agent 白名单") {
+		t.Fatalf("expected gateway 401 hint after clearing the suffix, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	badRem := store.Remote{
@@ -1412,6 +1433,7 @@ func TestS3VerifyTestRemoteAndDiagnosticsRedaction(t *testing.T) {
 			"bucket":            "my-bucket",
 			"access_key_id":     "AKIA_BAD",
 			"secret_access_key": "SECRET_BAD",
+			"user_agent_suffix": "nas-backup",
 		},
 	}
 	if err := st.CreateRemote(context.Background(), cipher, badRem); err != nil {
@@ -1867,24 +1889,46 @@ func TestS3PresetNormalizationOnCreateAndUpdate(t *testing.T) {
 		t.Fatalf("Cloudflare without endpoint: got %d %s, want 400 INVALID_S3_CONFIG", rec.Code, rec.Body.String())
 	}
 
-	explicit := createRemote(t, `{"name":"S3 Explicit","driver":"s3","proxy_url":"direct","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","region":"eu-central-1","force_path_style":"false","list_version":"1","disable_http2":"true","etag_md5":"off","bucket":"photos","access_key_id":"AK","secret_access_key":"SK"}}`)
+	explicit := createRemote(t, `{"name":"S3 Explicit","driver":"s3","proxy_url":"direct","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","region":"eu-central-1","force_path_style":"false","list_version":"1","disable_http2":"true","etag_md5":"off","bucket":"photos","access_key_id":"AK","secret_access_key":"SK","user_agent_suffix":" nas-backup_01.prod "}}`)
+	if got := explicit.Config["user_agent_suffix"]; got != "nas-backup_01.prod" {
+		t.Fatalf("create response suffix = %q, want nas-backup_01.prod", got)
+	}
 	stored, err = st.GetRemote(ctx, cipher, explicit.ID)
 	if err != nil {
 		t.Fatalf("GetRemote explicit: %v", err)
 	}
 	for key, want := range map[string]string{
 		"region": "eu-central-1", "force_path_style": "false", "list_version": "1",
-		"disable_http2": "true", "etag_md5": "never",
+		"disable_http2": "true", "etag_md5": "never", "user_agent_suffix": "nas-backup_01.prod",
 	} {
 		if stored.Config[key] != want {
 			t.Fatalf("explicit config[%q] = %q, want %q", key, stored.Config[key], want)
 		}
 	}
 
+	rec = request(http.MethodPut, "/api/v1/remotes/"+explicit.ID, `{"config":{"user_agent_suffix":"********"}}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "User-Agent 后缀") {
+		t.Fatalf("invalid suffix update: got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = request(http.MethodPut, "/api/v1/remotes/"+explicit.ID,
+		`{"preserve_sync_history":true,"config":{"user_agent_suffix":"nas-renamed","storage_class":"","server_side_encryption":"","chunk_size":"8M","insecure_skip_verify":"false"}}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"user_agent_suffix":"nas-renamed"`) {
+		t.Fatalf("update S3 suffix with history preserved: got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = request(http.MethodPut, "/api/v1/remotes/"+explicit.ID, `{"preserve_sync_history":true,"config":{"user_agent_suffix":""}}`)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"user_agent_suffix"`) {
+		t.Fatalf("clear S3 suffix with history preserved: got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = request(http.MethodPut, "/api/v1/remotes/"+explicit.ID, `{"preserve_sync_history":true,"config":{"bucket":"another-bucket"}}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "保留同步历史时只能更新同一账号的凭据") {
+		t.Fatalf("change S3 bucket with history preserved: got %d %s", rec.Code, rec.Body.String())
+	}
+
 	for name, body := range map[string]string{
 		"bad endpoint":     `{"name":"Bad S3","driver":"s3","config":{"provider":"Minio","endpoint":"ftp://host","bucket":"b","access_key_id":"AK","secret_access_key":"SK"}}`,
 		"missing secret":   `{"name":"Bad S3","driver":"s3","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","bucket":"b","access_key_id":"AK"}}`,
 		"bad list version": `{"name":"Bad S3","driver":"s3","config":{"provider":"Minio","endpoint":"http://127.0.0.1:9000","list_version":"3","bucket":"b","access_key_id":"AK","secret_access_key":"SK"}}`,
+		"bad UA suffix":    `{"name":"Bad S3","driver":"s3","config":{"bucket":"b","access_key_id":"AK","secret_access_key":"SK","user_agent_suffix":"two\r\nlines"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := request(http.MethodPost, "/api/v1/remotes", body)
@@ -1920,7 +1964,6 @@ func TestS3VerifyNormalizationAndErrorMapping(t *testing.T) {
 			_, _ = w.Write([]byte(`<Error><Code>InvalidAccessKeyId</Code><Message>bad key</Message></Error>`))
 		case "unauthorized":
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`<Error><Code>InvalidAccessKeyId</Code><Message>bad key</Message></Error>`))
 		case "boom":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`<Error><Code>InternalError</Code><Message>boom</Message></Error>`))
@@ -1983,6 +2026,9 @@ func TestS3VerifyNormalizationAndErrorMapping(t *testing.T) {
 			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) {
 				t.Fatalf("got %d %s, want %d %s", rec.Code, rec.Body.String(), tc.status, tc.code)
 			}
+			if tc.bucket == "unauthorized" && !strings.Contains(rec.Body.String(), "User-Agent 白名单") {
+				t.Fatalf("401 response missing the whitelist hint: %s", rec.Body.String())
+			}
 		})
 	}
 
@@ -1993,5 +2039,9 @@ func TestS3VerifyNormalizationAndErrorMapping(t *testing.T) {
 	rec = verify(t, fmt.Sprintf(`{"provider":"Minio","endpoint":%q,"access_key_id":"AK","secret_access_key":"SK"}`, s3Srv.URL))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "S3_CONFIG_INVALID") {
 		t.Fatalf("missing bucket: got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = verify(t, `{"bucket":"ok","access_key_id":"AK","secret_access_key":"SK","user_agent_suffix":"two\r\nlines"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "User-Agent 后缀") {
+		t.Fatalf("invalid suffix verification: got %d %s", rec.Code, rec.Body.String())
 	}
 }

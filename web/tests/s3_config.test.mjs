@@ -16,6 +16,7 @@ const baseState = {
   s3AccessKeyId: 'test-access-key',
   s3SecretAccessKey: 'test-secret',
   s3SessionToken: '',
+  s3UserAgentSuffix: '',
   s3ForcePathStyle: 'false',
   s3ListVersion: '2',
   s3DisableHttp2: false,
@@ -146,4 +147,14 @@ test('S3 verify payload carries list and HTTP/2 compatibility options', () => {
   assert.equal(payload.list_version, '2');
   assert.equal(payload.disable_http2, true);
   assert.equal(payload.proxy_url, 'http://127.0.0.1:7890');
+});
+
+test('S3 save and verify use the same suffix and send blank values to clear a draft or saved connection', () => {
+  const state = { ...baseState, s3UserAgentSuffix: ' nas-backup_01.prod ' };
+  assert.equal(buildS3VerifyPayload(state).user_agent_suffix, 'nas-backup_01.prod');
+  for (const isEdit of [false, true]) {
+    assert.equal(buildS3Config(state, isEdit).config.user_agent_suffix, 'nas-backup_01.prod');
+    assert.equal(buildS3Config(baseState, isEdit).config.user_agent_suffix, '');
+  }
+  assert.equal(buildS3VerifyPayload(baseState).user_agent_suffix, '');
 });

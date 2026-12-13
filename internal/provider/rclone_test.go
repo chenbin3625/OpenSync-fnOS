@@ -96,6 +96,7 @@ func newS3Opener() provider.S3Opener {
 			AccessKeyID:          opts.AccessKeyID,
 			SecretAccessKey:      opts.SecretAccessKey,
 			SessionToken:         opts.SessionToken,
+			UserAgentSuffix:      opts.UserAgentSuffix,
 			ForcePathStyle:       opts.ForcePathStyle,
 			ACL:                  opts.ACL,
 			StorageClass:         opts.StorageClass,
@@ -2863,11 +2864,12 @@ type mockS3Obj struct {
 }
 
 type mockRcloneS3Server struct {
-	mu        sync.Mutex
-	bucket    string
-	accessKey string
-	objects   map[string]*mockS3Obj
-	srv       *httptest.Server
+	mu            sync.Mutex
+	bucket        string
+	accessKey     string
+	wantUserAgent string
+	objects       map[string]*mockS3Obj
+	srv           *httptest.Server
 }
 
 func newMockRcloneS3Server(bucket, accessKey string) *mockRcloneS3Server {
@@ -2921,6 +2923,11 @@ func (m *mockRcloneS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if r.UserAgent() != m.wantUserAgent {
+		http.Error(w, fmt.Sprintf("User-Agent = %q, want %q", r.UserAgent(), m.wantUserAgent), http.StatusBadRequest)
+		return
+	}
 
 	if key == "" {
 		switch r.Method {
@@ -3111,6 +3118,9 @@ func TestS3BackendDirectAndRcloneCrypt(t *testing.T) {
 	})
 
 	t.Run("S3WrappedWithRealRcloneCrypt", func(t *testing.T) {
+		mock.mu.Lock()
+		mock.wantUserAgent = "opensync-s3/1.0 (vault)"
+		mock.mu.Unlock()
 		be, err := factory.Open(ctx, provider.RemoteSpec{
 			ID:           "s3-crypt",
 			Driver:       provider.DriverS3,
@@ -3124,6 +3134,7 @@ func TestS3BackendDirectAndRcloneCrypt(t *testing.T) {
 				"bucket":            "test-bucket",
 				"access_key_id":     "AKIA-TEST",
 				"secret_access_key": "SECRET-TEST",
+				"user_agent_suffix": "vault",
 				"force_path_style":  "true",
 				"directory_markers": "true",
 			},
@@ -3235,6 +3246,9 @@ func TestS3BackendDirectAndRcloneCrypt(t *testing.T) {
 	})
 
 	t.Run("S3DirectWithoutCrypt", func(t *testing.T) {
+		mock.mu.Lock()
+		mock.wantUserAgent = "opensync-s3/1.0 (direct)"
+		mock.mu.Unlock()
 		be, err := factory.Open(ctx, provider.RemoteSpec{
 			ID:           "s3-direct",
 			Driver:       provider.DriverS3,
@@ -3248,6 +3262,7 @@ func TestS3BackendDirectAndRcloneCrypt(t *testing.T) {
 				"bucket":             "test-bucket",
 				"access_key_id":      "AKIA-TEST",
 				"secret_access_key":  "SECRET-TEST",
+				"user_agent_suffix":  "direct",
 				"force_path_style":   "true",
 				"chunk_size":         "5MiB",
 				"upload_concurrency": "2",

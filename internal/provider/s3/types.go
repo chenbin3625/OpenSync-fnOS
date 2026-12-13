@@ -64,6 +64,7 @@ type Options struct {
 	AccessKeyID          string
 	SecretAccessKey      string
 	SessionToken         string
+	UserAgentSuffix      string
 	ForcePathStyle       *bool // nil = auto-detect (MinIO / localhost / IP / custom non-AWS default smartly)
 	ACL                  string
 	StorageClass         string

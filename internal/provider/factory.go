@@ -1573,6 +1573,7 @@ func (f *Factory) openDirectS3(
 		AccessKeyID:          strings.TrimSpace(spec.Config["access_key_id"]),
 		SecretAccessKey:      spec.Config["secret_access_key"],
 		SessionToken:         strings.TrimSpace(spec.Config["session_token"]),
+		UserAgentSuffix:      spec.Config["user_agent_suffix"],
 		ForcePathStyle:       forcePathStyle,
 		ACL:                  strings.TrimSpace(spec.Config["acl"]),
 		StorageClass:         strings.TrimSpace(spec.Config["storage_class"]),
@@ -2328,7 +2329,7 @@ func buildRcloneSectionValues(spec RemoteSpec, effectiveProxy string, insecureSk
 			"session_token", "force_path_style", "acl", "storage_class",
 			"server_side_encryption", "chunk_size", "upload_concurrency",
 			"directory_markers", "proxy_url", "rate_limit_qps",
-			"disable_http2", "list_version", "etag_md5",
+			"disable_http2", "list_version", "etag_md5", "user_agent_suffix",
 		} {
 			if v := strings.TrimSpace(spec.Config[k]); v != "" {
 				vals[k] = v

@@ -79,6 +79,7 @@ type mockS3Server struct {
 	lastAuthHeader             string
 	lastRequestHost            string
 	lastRequestPath            string
+	lastUserAgent              string
 	headBucket405              bool
 	ignoreRangeHeader          bool
 	deleteReturns404           bool
@@ -147,6 +148,7 @@ func (m *mockS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	m.lastAuthHeader = r.Header.Get("Authorization")
 	m.lastRequestHost = r.Host
 	m.lastRequestPath = r.URL.Path
+	m.lastUserAgent = r.UserAgent()
 
 	// Check injected global error first (for error classification tests).
 	if m.forceErrorStatus != 0 {
@@ -1137,6 +1139,41 @@ func TestTestConnection(t *testing.T) {
 	m.mu.Unlock()
 	if err := c.TestConnection(ctx); err != nil {
 		t.Fatalf("TestConnection (HeadBucket 405 fallback) failed: %v", err)
+	}
+}
+
+func TestS3UserAgentSuffix(t *testing.T) {
+	ctx := context.Background()
+	m := newMockS3Server(t, "conn-bucket")
+	defaultClient := newTestClient(t, m, nil)
+	labeledClient := newTestClient(t, m, func(opts *Options) {
+		opts.UserAgentSuffix = " nas-backup_01.prod "
+	})
+	badCredentials := newTestClient(t, m, func(opts *Options) {
+		opts.UserAgentSuffix = "nas-backup_01.prod"
+		opts.SecretAccessKey = "wrong-secret"
+	})
+	for _, tc := range []struct {
+		name      string
+		client    *Client
+		userAgent string
+		wantErr   error
+	}{
+		{name: "default", client: defaultClient, userAgent: "opensync-s3/1.0"},
+		{name: "labeled", client: labeledClient, userAgent: "opensync-s3/1.0 (nas-backup_01.prod)"},
+		{name: "wrong secret", client: badCredentials, userAgent: "opensync-s3/1.0 (nas-backup_01.prod)", wantErr: provider.ErrAuthExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.client.TestConnection(ctx); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("TestConnection error = %v, want %v", err, tc.wantErr)
+			}
+			m.mu.Lock()
+			got := m.lastUserAgent
+			m.mu.Unlock()
+			if got != tc.userAgent {
+				t.Errorf("User-Agent = %q, want %q", got, tc.userAgent)
+			}
+		})
 	}
 }
 

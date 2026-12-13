@@ -629,6 +629,7 @@ export interface DriverAuthState extends Cloud139AuthState, Pan115AuthState {
   s3HasSecret: boolean;
   s3SessionToken: string;
   s3HasSessionToken: boolean;
+  s3UserAgentSuffix: string;
   s3ForcePathStyle: string;
   s3ListVersion: S3ListVersionDefault;
   s3DisableHttp2: boolean;
@@ -818,6 +819,7 @@ export function createDefaultDriverAuthState(): DriverAuthState {
     s3HasSecret: false,
     s3SessionToken: '',
     s3HasSessionToken: false,
+    s3UserAgentSuffix: '',
     s3ForcePathStyle: 'false',
     s3ListVersion: '2',
     s3DisableHttp2: false,
@@ -1036,6 +1038,7 @@ export function createDriverAuthStateFromRemote(rm: RemoteItem): DriverAuthState
     s3HasSecret: Boolean(cfg.secret_access_key),
     s3SessionToken: '',
     s3HasSessionToken: Boolean(cfg.session_token),
+    s3UserAgentSuffix: cfg.user_agent_suffix ?? '',
     s3ForcePathStyle:
       cfg.force_path_style === 'true' || cfg.force_path_style === 'false' ? cfg.force_path_style : '',
     s3ListVersion: cfg.list_version === '1' || cfg.list_version === '2' ? cfg.list_version : 'auto',
@@ -2266,6 +2269,7 @@ export function DriverAuthPanel({
         notify.error('S3 存储桶连通性验证失败，请检查 Endpoint、Bucket 与密钥权限');
       }
     } catch (err) {
+      if (requestGeneration !== requestGenerationRef.current) return;
       notify.error(err instanceof Error ? err.message : '验证 S3 存储桶连通性失败');
     } finally {
       if (requestGeneration === requestGenerationRef.current) setS3Verifying(false);
@@ -4491,12 +4495,16 @@ export function DriverAuthPanel({
   // S3 Object Storage
   const s3Preset = s3PresetFor(state.s3Provider);
   const endpointRequired = s3Preset.endpointRequired;
+  const s3UserAgentSuffix = state.s3UserAgentSuffix.trim();
   const s3ProviderOptions = S3_PROVIDER_PRESETS.map(({ value, label }) => ({ value, label }));
   if (!S3_PROVIDER_PRESETS.some((preset) => preset.value === state.s3Provider)) {
     s3ProviderOptions.push({ value: state.s3Provider, label: `${state.s3Provider}（保留原厂商）` });
   }
   const clearS3Verify = () => {
-    if (s3VerifyResult) setS3VerifyResult(null);
+    requestGenerationRef.current += 1;
+    setS3Verifying(false);
+    setS3VerifyResult(null);
+    onVerifiedSummary?.('');
   };
 
   return (
@@ -4744,6 +4752,23 @@ export function DriverAuthPanel({
                   ]}
                 />
               </div>
+            </div>
+            <div style={FIELD_STYLE}>
+              <label htmlFor="s3-user-agent-suffix" style={LABEL_STYLE}>User-Agent 后缀（可选）</label>
+              <Input
+                id="s3-user-agent-suffix"
+                className="cs-mono"
+                value={state.s3UserAgentSuffix}
+                onChange={(value) => {
+                  onChange({ s3UserAgentSuffix: value });
+                  clearS3Verify();
+                }}
+                placeholder="仅限英文字母、数字、点、下划线和连字符"
+              />
+              <span style={HINT_STYLE}>
+                请在网关白名单中登记完整标识{' '}
+                <Text code size="small">opensync-s3/1.0{s3UserAgentSuffix && ` (${s3UserAgentSuffix})`}</Text>。
+              </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <Switch

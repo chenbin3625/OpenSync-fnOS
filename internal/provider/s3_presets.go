@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -23,6 +24,8 @@ type S3Preset struct {
 }
 
 func s3PresetBool(v bool) *bool { return &v }
+
+var s3UserAgentSuffixPattern = regexp.MustCompile(`^[A-Za-z0-9._-]*$`)
 
 var s3Presets = []S3Preset{
 	{
@@ -316,7 +319,25 @@ func validateS3ConfigFields(cfg map[string]string, preset S3Preset) error {
 		}
 		cfg["upload_concurrency"] = strconv.Itoa(value)
 	}
+	userAgentSuffix, err := NormalizeS3UserAgentSuffix(cfg["user_agent_suffix"])
+	if err != nil {
+		return err
+	}
+	if userAgentSuffix == "" {
+		delete(cfg, "user_agent_suffix")
+	} else {
+		cfg["user_agent_suffix"] = userAgentSuffix
+	}
 	return nil
+}
+
+// NormalizeS3UserAgentSuffix validates the optional label appended to the OpenSync User-Agent.
+func NormalizeS3UserAgentSuffix(raw string) (string, error) {
+	suffix := strings.TrimSpace(raw)
+	if !s3UserAgentSuffixPattern.MatchString(suffix) {
+		return "", s3ConfigError("User-Agent 后缀只能包含英文字母、数字、点、下划线和连字符")
+	}
+	return suffix, nil
 }
 
 func validateS3Endpoint(raw string, required bool) error {
