@@ -25,12 +25,12 @@ type TaskHealthMetrics struct {
 func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMetrics, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 		WITH recent AS (
-			SELECT task_id,status,error_summary,finished_at,
+			SELECT task_id,status,error_summary,
 				ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY rowid DESC) AS position
 			FROM sync_runs WHERE trigger_type<>'file_retry' AND status IN ('success','failed','partial','circuit_open') AND finished_at>0
 		), runs AS (
 			SELECT task_id, MIN(CASE WHEN status NOT IN ('failed','partial') THEN position END) AS failure_end,
-				COUNT(*) AS number, MIN(finished_at) AS first_run, MAX(CASE WHEN position=1 THEN status END) AS latest,
+				COUNT(*) AS number, MAX(CASE WHEN position=1 THEN status END) AS latest,
 				MAX(CASE WHEN position=1 THEN error_summary END) AS latest_error
 			FROM recent GROUP BY task_id
 		), conflict_counts AS (
@@ -40,9 +40,10 @@ func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMet
 			WHERE (r.status='running' AND a.state IN ('pending','running'))
 				OR (r.status='cancelled' AND a.state='pending' AND a.progress_json<>'') GROUP BY a.task_id
 		)
-		SELECT t.id, COALESCE(last.finished_at,0), COALESCE(r.first_run,0), COALESCE(r.failure_end-1,r.number,0),
+		SELECT t.id, COALESCE(last.finished_at,0), COALESCE(first_run.finished_at,0), COALESCE(r.failure_end-1,r.number,0),
 			COALESCE(c.number,0), COALESCE(a.number,0), COALESCE(r.latest,''), COALESCE(r.latest_error,'')
 		FROM sync_tasks t LEFT JOIN runs r ON r.task_id=t.id LEFT JOIN task_last_success last ON last.task_id=t.id
+		LEFT JOIN task_first_run first_run ON first_run.task_id=t.id
 		LEFT JOIN conflict_counts c ON c.task_id=t.id LEFT JOIN action_counts a ON a.task_id=t.id`)
 	if err != nil {
 		return nil, err

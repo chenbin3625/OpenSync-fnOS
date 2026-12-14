@@ -37,7 +37,7 @@ func approveMirrorPlan(t *testing.T, scheduler *Scheduler, taskID, planID string
 func TestMirrorUploadConvergesAndRevalidatesApproval(t *testing.T) {
 	localRoot := t.TempDir()
 	store := newMockStateStore()
-	backend := newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, SupportsSetModTime: true})
+	backend := &cCapacityBackend{mockBackend: newMockBackend(provider.Capabilities{HasFileID: true, PreferredHash: provider.HashMD5, SupportsSetModTime: true}), free: 1024}
 	const taskID = "mirror-upload"
 	store.addTask(TaskSpec{
 		ID: taskID, RemoteID: "remote", LocalPath: localRoot, RemotePath: "/copy", Mode: ModeMirrorUpload,

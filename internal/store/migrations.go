@@ -565,6 +565,30 @@ ALTER TABLE audit_runs ADD COLUMN budget_skipped_files INTEGER NOT NULL DEFAULT 
 ALTER TABLE audit_runs ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 31,
+		name:    "retain_first_task_run",
+		sql: `
+CREATE TABLE task_first_run (
+    task_id     TEXT PRIMARY KEY REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    finished_at INTEGER NOT NULL
+);
+INSERT INTO task_first_run(task_id,finished_at)
+SELECT task_id,MIN(finished_at) FROM sync_runs
+WHERE trigger_type<>'file_retry' AND status IN ('success','failed','partial','circuit_open') AND finished_at>0
+GROUP BY task_id;
+CREATE TRIGGER task_first_run_insert AFTER INSERT ON sync_runs
+WHEN NEW.trigger_type<>'file_retry' AND NEW.status IN ('success','failed','partial','circuit_open') AND NEW.finished_at>0 BEGIN
+    INSERT INTO task_first_run(task_id,finished_at) VALUES(NEW.task_id,NEW.finished_at)
+    ON CONFLICT(task_id) DO UPDATE SET finished_at=excluded.finished_at WHERE excluded.finished_at<finished_at;
+END;
+CREATE TRIGGER task_first_run_update AFTER UPDATE OF status,finished_at ON sync_runs
+WHEN NEW.trigger_type<>'file_retry' AND NEW.status IN ('success','failed','partial','circuit_open') AND NEW.finished_at>0 BEGIN
+    INSERT INTO task_first_run(task_id,finished_at) VALUES(NEW.task_id,NEW.finished_at)
+    ON CONFLICT(task_id) DO UPDATE SET finished_at=excluded.finished_at WHERE excluded.finished_at<finished_at;
+END;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

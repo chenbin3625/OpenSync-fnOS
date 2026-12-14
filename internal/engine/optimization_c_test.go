@@ -108,10 +108,64 @@ func TestMirrorReplacementChecksTotalQuotaBeforeDeletion(t *testing.T) {
 	}
 }
 
+type replacementTestBackend struct {
+	*customTestBackend
+	quotaErr error
+	stored   int64
+}
+
+func (b *replacementTestBackend) OpenBackend(context.Context, string, string) (provider.Backend, bool, error) {
+	return b, false, nil
+}
+
+func (b *replacementTestBackend) FreeSpace(context.Context) (int64, error) {
+	return 100, b.quotaErr
+}
+
+func (b *replacementTestBackend) UploadStoredSize(int64) int64 { return b.stored }
+
+func TestMirrorReplacementKeepsOriginalWhenCapacityIsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		stored int64
+	}{
+		{"unsupported", provider.ErrUnsupported, 11},
+		{"query failure", context.DeadlineExceeded, 11},
+		{"compressed size unknown", nil, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeLocalFile(t, root, "docs", "replacement")
+			remote := &replacementTestBackend{customTestBackend: newCustomTestBackend(provider.Capabilities{}), stored: tc.stored}
+			remote.seedFile("docs/old", []byte("only copy"), time.Now())
+			remote.putFn = func(context.Context, string, io.Reader, int64, time.Time) (provider.RemoteEntry, error) {
+				return provider.RemoteEntry{}, provider.ErrQuotaExceeded
+			}
+			store := newMockStateStore()
+			store.addTask(TaskSpec{ID: "replace", Mode: ModeMirrorUpload, LocalPath: root, Enabled: true, MirrorPending: true, CompressionEnabled: tc.stored < 0})
+			s := NewScheduler(store, remote, nil)
+			defer s.Stop()
+			runAndWait(t, s, "replace")
+			// A previous successful quota read must not authorize a later removal.
+			if _, _, err := s.executor.capacity.cloudReading(t.Context(), "", remote, 0, 0, readQuota); err != nil {
+				t.Fatal(err)
+			}
+			remote.quotaErr = tc.err
+			approveMirrorPlan(t, s, "replace", s.DeletePlanID("replace"))
+			run := store.lastRun()
+			data, _ := remote.readFile("docs/old")
+			if string(data) != "only copy" || run.DeletedCnt != 0 || remote.putCalls.Load() != 0 || run.Status != RunStatusFailed || !strings.Contains(run.ErrorSummary, "保留原目标") {
+				t.Fatalf("expected untouched target, got %q, puts=%d, run=%+v", data, remote.putCalls.Load(), run)
+			}
+		})
+	}
+}
+
 func TestMirrorReplacementStreamsWithoutCryptSpool(t *testing.T) {
 	root := t.TempDir()
 	writeLocalFile(t, root, "docs", "replacement")
-	remote := newCustomTestBackend(provider.Capabilities{})
+	remote := &replacementTestBackend{customTestBackend: newCustomTestBackend(provider.Capabilities{}), stored: 60}
 	remote.cryptResumeSupported = true
 	remote.putCryptResumableFn = func(context.Context, string, io.Reader, int64, time.Time, string, string) (provider.RemoteEntry, error) {
 		return provider.RemoteEntry{}, syscall.ENOSPC
@@ -132,20 +186,20 @@ func TestTransferSpaceCloudQuotaUnknownAndRetry(t *testing.T) {
 	ctx := context.Background()
 	guard := newTransferCapacityGuard()
 	backend := &cCapacityBackend{mockBackend: newMockBackend(provider.Capabilities{}), free: 100}
-	_, release, err := guard.cloudReading(ctx, "known", backend, 10, 90, true)
+	_, release, err := guard.cloudReading(ctx, "known", backend, 10, 90, reserveUpload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := guard.cloudReading(ctx, "known", backend, 10, 1, true); !IsInsufficientSpace(err) {
+	if _, _, err := guard.cloudReading(ctx, "known", backend, 10, 1, reserveUpload); !IsInsufficientSpace(err) {
 		t.Fatalf("quota not reserved: %v", err)
 	}
 	release(0)
 	backend.free = 101
-	if _, _, err := guard.cloudReading(ctx, "known", backend, 10, 91, true); err != nil {
+	if _, _, err := guard.cloudReading(ctx, "known", backend, 10, 91, reserveUpload); err != nil {
 		t.Fatalf("could not retry after quota was freed: %v", err)
 	}
 	backend.err = provider.ErrUnsupported
-	report, _, err := guard.cloudReading(ctx, "unknown", backend, 0, 4096, true)
+	report, _, err := guard.cloudReading(ctx, "unknown", backend, 0, 4096, reserveUpload)
 	if err != nil || report.AvailableBytes != nil || report.Reason == "" {
 		t.Fatalf("unsupported quota: %+v %v", report, err)
 	}

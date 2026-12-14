@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -84,6 +85,58 @@ func TestScheduledWatchSeedsExistingFiles(t *testing.T) {
 	waitIdle(t, s, spec.ID)
 	if data, _ := remote.readFile("before.txt"); string(data) != "existing" {
 		t.Fatalf("pre-existing file missed: %+v", store.getRuns())
+	}
+}
+
+func TestScheduledWatchRetriesIncompleteFirstScan(t *testing.T) {
+	for _, reason := range []string{"failed", "cancelled"} {
+		t.Run(reason, func(t *testing.T) {
+			root := t.TempDir()
+			writeLocalFile(t, root, "before.txt", "existing")
+			store := newMockStateStore()
+			spec := TaskSpec{ID: "watch", Mode: ModeUploadOnly, LocalPath: root, Enabled: true, WatchEnabled: true,
+				ScheduleEnabled: true, ScheduleGrid: makeEngineScheduleGrid(true)}
+			store.addTask(spec)
+			remote := &previewTestBackend{mockBackend: newMockBackend(provider.Capabilities{})}
+			s := NewScheduler(store, remote, nil, WithTickInterval(time.Hour))
+			defer s.Stop()
+			if err := s.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			remote.list = func(ctx context.Context) error {
+				if reason == "failed" {
+					return os.ErrPermission
+				}
+				s.mu.Lock()
+				s.tasks[spec.ID].spec.ScheduleGrid = makeEngineScheduleGrid(false)
+				s.mu.Unlock()
+				s.triggerDueTasks(time.Now())
+				return ctx.Err()
+			}
+			s.triggerDueTasks(time.Now())
+			waitIdle(t, s, spec.ID)
+			if runs := store.getRuns(); len(runs) != 1 || runs[0].Status != reason {
+				t.Fatalf("unexpected first attempt: %+v", runs)
+			}
+			remote.list = nil
+			s.triggerDueTasks(time.Now())
+			waitIdle(t, s, spec.ID)
+			if len(store.getRuns()) != 1 {
+				t.Fatal("retried during cooldown or outside schedule")
+			}
+			// Advance the elapsed cooldown without waiting a minute in the test.
+			s.mu.Lock()
+			tr := s.tasks[spec.ID]
+			tr.retryAfter = time.Now().Add(-time.Second)
+			tr.lastFullAttemptAt = time.Now().Add(-2 * defaultFailureBackoffBase)
+			tr.spec.ScheduleGrid = makeEngineScheduleGrid(true)
+			s.mu.Unlock()
+			s.triggerDueTasks(time.Now())
+			waitIdle(t, s, spec.ID)
+			if data, _ := remote.readFile("before.txt"); string(data) != "existing" || len(store.getRuns()) != 2 {
+				t.Fatalf("no successful retry without a new watch event: %+v", store.getRuns())
+			}
+		})
 	}
 }
 

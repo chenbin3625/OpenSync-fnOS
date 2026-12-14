@@ -246,6 +246,20 @@ func TestHealthExcludesFileRetriesAndTracksFailedRuns(t *testing.T) {
 	if err != nil || m[task.ID].Failures != 2 || m[task.ID].LastSuccessAt != 0 || !syncOverdue(task, m[task.ID], now) {
 		t.Fatalf("unexpected task health: %+v, %v", m, err)
 	}
+	if _, _, err := s.store.CleanupOldRecords(ctx, 1, 100); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.store.ReadHealthMetrics(ctx)
+	if err != nil || !syncOverdue(task, m[task.ID], now) {
+		t.Fatalf("retention reset the unsuccessful interval: %+v, %v", m, err)
+	}
+	if _, err := s.store.ClearSyncRuns(ctx, task.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.store.ReadHealthMetrics(ctx)
+	if err != nil || !syncOverdue(task, m[task.ID], now) {
+		t.Fatalf("clearing history reset the unsuccessful interval: %+v, %v", m, err)
+	}
 }
 
 func TestOptimizationDScheduleDoesNotResolveStaleAlert(t *testing.T) {

@@ -2078,7 +2078,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	}
 	var uploadedBytes int64
 	if !s.replacementQuota {
-		_, releaseQuota, err := s.exec.capacity.cloudReading(putCtx, s.task.RemoteID, s.backend, cloudReserve, max(0, storedSize), true)
+		_, releaseQuota, err := s.exec.capacity.cloudReading(putCtx, s.task.RemoteID, s.backend, cloudReserve, max(0, storedSize), reserveUpload)
 		if err != nil {
 			return BaselineEntry{}, 0, err
 		}

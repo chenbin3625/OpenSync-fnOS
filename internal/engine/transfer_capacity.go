@@ -152,17 +152,17 @@ func (s *execState) reserveMirrorUploads(actions []queuedAction) (func(int64), e
 	for _, qa := range actions {
 		size := qa.action.Size
 		if sizing != nil {
-			if stored := sizing.UploadStoredSize(size); stored >= 0 {
-				size = stored
-			}
+			size = sizing.UploadStoredSize(size)
+		} else if s.task.CryptEnabled || s.task.CompressionEnabled {
+			size = -1
 		}
 		if size < 0 || size > math.MaxInt64-total {
-			return nil, fmt.Errorf("%w: 无法确定镜像替换所需空间", ErrInsufficientSpace)
+			return nil, fmt.Errorf("无法确定 %q 上传后的大小，已停止镜像替换并保留原目标，请先备份并移开同名目标", qa.action.RelPath)
 		}
 		total += size
 	}
 	_, reserve := s.exec.spaceReserves(s.execCtx)
-	_, release, err := s.exec.capacity.cloudReading(s.execCtx, s.task.RemoteID, s.backend, reserve, total, true)
+	_, release, err := s.exec.capacity.cloudReading(s.execCtx, s.task.RemoteID, s.backend, reserve, total, reserveReplacement)
 	return release, err
 }
 
@@ -174,12 +174,20 @@ type cloudCapacity struct {
 	reason  string
 }
 
-func (g *transferCapacityGuard) cloudReading(ctx context.Context, remoteID string, backend provider.Backend, reserve, size int64, acquire bool) (CapacityReading, func(int64), error) {
+type quotaOperation int
+
+const (
+	readQuota quotaOperation = iota
+	reserveUpload
+	reserveReplacement
+)
+
+func (g *transferCapacityGuard) cloudReading(ctx context.Context, remoteID string, backend provider.Backend, reserve, size int64, op quotaOperation) (CapacityReading, func(int64), error) {
 	value, _ := g.cloud.LoadOrStore(remoteID, &cloudCapacity{})
 	c := value.(*cloudCapacity)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if time.Since(c.checked) >= 15*time.Second {
+	if op == reserveReplacement || time.Since(c.checked) >= 15*time.Second {
 		c.reason = "存储驱动未提供可用配额"
 		if quota, ok := backend.(provider.FreeSpaceProvider); ok {
 			queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -197,12 +205,18 @@ func (g *transferCapacityGuard) cloudReading(ctx context.Context, remoteID strin
 		}
 	}
 	reading := CapacityReading{ReservedBytes: reserve, Reason: c.reason}
+	if err := ctx.Err(); err != nil {
+		return reading, nil, err
+	}
 	if c.reason != "" {
-		return reading, func(int64) {}, ctx.Err()
+		if op == reserveReplacement {
+			return reading, nil, fmt.Errorf("%s，已停止镜像替换并保留原目标，请稍后重试或先备份并移开同名目标", c.reason)
+		}
+		return reading, func(int64) {}, nil
 	}
 	free := max(0, c.free-c.pending)
 	reading.AvailableBytes = &free
-	if !acquire {
+	if op == readQuota {
 		return reading, nil, nil
 	}
 	available := max(0, free-reserve)
@@ -252,7 +266,7 @@ func (s *Scheduler) TaskTransferCapacity(ctx context.Context, taskID string, loc
 	backend, _, err := s.opener.OpenBackend(ctx, spec.RemoteID, spec.RemotePath)
 	if err == nil {
 		defer backend.Close()
-		result.Cloud, _, _ = e.capacity.cloudReading(ctx, spec.RemoteID, backend, cloudReserve, 0, false)
+		result.Cloud, _, _ = e.capacity.cloudReading(ctx, spec.RemoteID, backend, cloudReserve, 0, readQuota)
 	}
 	return result
 }

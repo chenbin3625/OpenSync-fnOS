@@ -417,6 +417,11 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_tasks(id, name, remote_id, local_path, remote_path, mode, created_at, updated_at) VALUES ('t1', 'Old Name', 'r1', '/vol1/1000/Photos/', '/Photos', 'upload_only', 1, 1);`); err != nil {
 		t.Fatalf("insert legacy task: %v", err)
 	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO sync_runs(id,task_id,trigger_type,status,started_at,finished_at) VALUES
+		('cancelled','t1','manual','cancelled',1,2), ('failed','t1','schedule','failed',3,4),
+		('partial','t1','schedule','partial',5,6)`); err != nil {
+		t.Fatal(err)
+	}
 	if err := rawDB.Close(); err != nil {
 		t.Fatalf("close raw db: %v", err)
 	}
@@ -438,6 +443,12 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	}
 	if task.LocalPath != "/vol1/1000/Photos" {
 		t.Fatalf("expected normalized local_path /vol1/1000/Photos, got %q", task.LocalPath)
+	}
+	if _, err := st.ClearSyncRuns(ctx, "t1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if health, err := st.ReadHealthMetrics(ctx); err != nil || health["t1"].FirstRunAt != 4 {
+		t.Fatalf("first completed batch missing after migration and cleanup: %+v, %v", health, err)
 	}
 	if task.SortOrder != 0 || task.Priority != TaskPriorityMedium {
 		t.Fatalf("expected legacy task order 0 and medium priority, got %d and %q", task.SortOrder, task.Priority)
