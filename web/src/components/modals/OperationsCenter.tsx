@@ -21,14 +21,17 @@ export default function OperationsCenter({ remotes, tasks, onCancel, onOpen }: {
   const [taskId, setTaskId] = useState('');
   const [tab, setTab] = useState('pending');
   const pending = useQuery({ queryKey: ['pending-center'], queryFn: operationsApi.getPendingCenter, refetchInterval: 15000 });
-  const history = useQuery({ queryKey: ['notifications', 'history'], queryFn: () => operationsApi.listNotifications('all'), enabled: tab === 'history', refetchInterval: 15000 });
+  const history = useQuery({ queryKey: ['notifications', 'history'], queryFn: operationsApi.getCenterHistory, enabled: tab === 'history', refetchInterval: 15000 });
   const read = useMutation({
     mutationFn: operationsApi.markNotificationsRead,
-    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['notifications'] }); },
+    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['notifications', 'history'] }); },
     onError: (err) => notify.error(err.message),
   });
   const items = (pending.data?.items ?? []).filter((item) => (!remoteId || item.remote_id === remoteId) && (!taskId || item.task_id === taskId));
-  const unread = (history.data?.items ?? []).filter((item) => !item.read_at);
+  // The two queries can refresh on opposite sides of a recovery.
+  const pendingIds = new Set(pending.data?.items.map((item) => item.id));
+  const recovered = (history.data?.items ?? []).filter((item) => item.status === 'resolved' && !pendingIds.has(item.id));
+  const unread = recovered.filter((item) => !item.read_at);
   return (
     <SideSheet title="待处理中心" visible onCancel={onCancel} width={isMobile ? '100%' : 600}>
       <Tabs activeKey={tab} onChange={setTab}>
@@ -42,7 +45,7 @@ export default function OperationsCenter({ remotes, tasks, onCancel, onOpen }: {
             </Space>
             {pending.isError && <Banner type="danger" description={pending.error.message} />}
             {pending.isPending && <Text type="secondary">正在读取待处理事项…</Text>}
-            {pending.data && !items.length && <Text type="secondary">当前没有符合筛选条件的待处理事项</Text>}
+            {pending.data && !items.length && <Text type="secondary">{remoteId || taskId ? '当前没有符合筛选条件的待处理事项' : '暂无需要处理的重要通知'}</Text>}
             {items.map((item) => (
               <Card key={item.id} style={{ width: '100%' }}>
                 <Space vertical align="start" spacing={6}>
@@ -60,13 +63,13 @@ export default function OperationsCenter({ remotes, tasks, onCancel, onOpen }: {
             {history.isError && <Banner type="danger" description={history.error.message} />}
             {history.isFetching && !history.data && <Text type="secondary">正在读取历史…</Text>}
             {Boolean(unread.length) && <Button size="small" loading={read.isPending} onClick={() => read.mutate(unread.map((item) => item.id))}>标记已读</Button>}
-            {history.data?.items.length === 0 && <Text type="secondary">暂无通知</Text>}
-            {history.data?.items.map((item) => (
+            {history.data && !recovered.length && <Text type="secondary">暂无已恢复的重要通知</Text>}
+            {recovered.map((item) => (
               <Card key={item.id} style={{ width: '100%' }}>
                 <Space vertical align="start" spacing={6}>
-                  <Space wrap><Text strong>{item.title}</Text>{!item.read_at && <Tag size="small" color="blue">未读</Tag>}{item.status === 'resolved' && <Tag size="small" color="green">已恢复</Tag>}</Space>
+                  <Space wrap><Text strong>{item.title}</Text>{!item.read_at && <Tag size="small" color="blue">未读</Tag>}<Tag size="small" color="green">已恢复</Tag></Space>
                   <Text>{item.message}</Text>
-                  <Text type="secondary" size="small">{formatTimestamp(item.status === 'resolved' ? item.updated_at : item.created_at)}</Text>
+                  <Text type="secondary" size="small">{formatTimestamp(item.updated_at)}</Text>
                 </Space>
               </Card>
             ))}

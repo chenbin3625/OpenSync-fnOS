@@ -101,8 +101,13 @@ func (s *Server) RegisterDFeatureRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {
-	openOnly := r.URL.Query().Get("status") != "all"
-	items, err := s.store.ListNotificationEvents(r.Context(), openOnly, 200)
+	var items []store.NotificationEvent
+	var err error
+	if r.URL.Query().Get("view") == "center-history" {
+		items, err = s.store.ListCenterNotifications(r.Context(), true)
+	} else {
+		items, err = s.store.ListNotificationEvents(r.Context(), r.URL.Query().Get("status") != "all", 200)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "NOTIFICATIONS_READ_FAILED", err.Error())
 		return
@@ -321,12 +326,8 @@ func (s *Server) refreshPersistentAlerts(ctx context.Context) error {
 		var alert store.NotificationEvent
 		if remote.Status == "auth_expired" {
 			alert = newAlert("credential_expired", remote.ID, "凭据认证失败", "请检查连接并更新授权")
-		} else if expiry := getCredentialExpiry(remote, now); expiry.Status == "expiring" || expiry.Status == "expired" {
-			message := "请检查凭据有效期并更新授权"
-			if expiry.AutoRefresh {
-				message = "驱动会尝试自动刷新凭据"
-			}
-			alert = newAlert("credential_expiring", remote.ID, "凭据到期提醒", message)
+		} else if expiry := getCredentialExpiry(remote, now); !expiry.AutoRefresh && (expiry.Status == "expiring" || expiry.Status == "expired") {
+			alert = newAlert("credential_expiring", remote.ID, "凭据到期提醒", "请检查凭据有效期并更新授权")
 		} else if remote.Status == "error" {
 			alert = newAlert("remote_error", remote.ID, "连接异常", "请检查连接状态")
 		}
@@ -491,17 +492,14 @@ func (s *Server) handleHealthReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePendingCenter(w http.ResponseWriter, r *http.Request) {
-	events, err := s.store.ListNotificationEvents(r.Context(), true, -1)
+	events, err := s.store.ListCenterNotifications(r.Context(), false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "PENDING_READ_FAILED", err.Error())
 		return
 	}
 	items := make([]pendingItem, 0)
+	q := r.URL.Query()
 	for _, event := range events {
-		if event.EventType == "test" {
-			continue
-		}
-		q := r.URL.Query()
 		if id := q.Get("remote_id"); id != "" && id != event.RemoteID {
 			continue
 		}

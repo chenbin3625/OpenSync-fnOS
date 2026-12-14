@@ -24,7 +24,6 @@ import {
   Dropdown,
   List,
   Modal,
-  Popconfirm,
   Popover,
   Progress,
   SideSheet,
@@ -38,6 +37,8 @@ import {
 import type { ColumnProps } from '@douyinfe/semi-ui/lib/es/table';
 import {
   IconAlertTriangle,
+  IconArchive,
+  IconBeaker,
   IconChevronDown,
   IconDelete,
   IconEdit,
@@ -51,7 +52,10 @@ import {
   IconPlay,
   IconPlus,
   IconRedo,
+  IconSearch,
+  IconServer,
   IconSync,
+  IconVerify,
 } from '@douyinfe/semi-icons';
 import {
   api,
@@ -267,11 +271,7 @@ export default function TaskListTab({
     [tasks, selectedId],
   );
 
-  const circuitTasks = useMemo(
-    () => tasks.filter((t) => t.status === 'circuit_open'),
-    [tasks],
-  );
-  const approvalTask = circuitTasks.find((task) => task.id === approvalTaskId && task.delete_plan_id);
+  const approvalTask = tasks.find((task) => task.id === approvalTaskId && task.status === 'circuit_open' && task.delete_plan_id);
 
   const activeAclErrorTask = useMemo(() => {
     if (selectedTask && isTrimAclPermissionError(selectedTask.last_error)) {
@@ -280,12 +280,6 @@ export default function TaskListTab({
     return tasks.find((t) => isTrimAclPermissionError(t.last_error)) ?? null;
   }, [selectedTask, tasks]);
 
-  const isSelectedPaused = selectedTask
-    ? selectedTask.status === 'paused' || !selectedTask.enabled
-    : false;
-  const isSelectedBusy = selectedTask
-    ? ['queued', 'running', 'scanning', 'diffing'].includes(selectedTask.status)
-    : false;
   // Connections whose driver exposes no content hash cannot rely on
   // size+mtime alone; surface the blind spot on the task page.
   const hashlessRemote = remote.hash_available === false;
@@ -361,6 +355,30 @@ export default function TaskListTab({
 
   const renderStatusTag = (task: SyncTaskItem, label: string, tone: StatusTone) => {
     const tag = <StatusTag label={label} color={STATUS_TONE_TAG_COLOR[tone]} />;
+    if (task.status === 'circuit_open') {
+      const mirror = isMirrorMode(task.mode);
+      return (
+        <Space spacing={5} wrap>
+          {tag}
+          <Button
+            size="small"
+            theme="light"
+            type="warning"
+            icon={task.delete_plan_id ? <IconAlertTriangle /> : <IconSync />}
+            loading={busyKey === `approve:${task.id}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (task.delete_plan_id) setApprovalTaskId(task.id);
+              else void handleApproveCircuit(task);
+            }}
+          >
+            {task.delete_plan_id
+              ? (mirror ? '查看镜像执行计划' : '查看删除计划')
+              : (mirror ? '重新检查镜像计划' : '重新检查删除计划')}
+          </Button>
+        </Space>
+      );
+    }
     if (task.status !== 'paused' || !task.enabled) return tag;
     return (
       <Tooltip
@@ -775,7 +793,12 @@ export default function TaskListTab({
                   >
                     立即同步
                   </Dropdown.Item>
-                  <Dropdown.Item onClick={() => setDryRunTask(record)}>试运行</Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconBeaker />}
+                    onClick={() => setDryRunTask(record)}
+                  >
+                    试运行
+                  </Dropdown.Item>
                   <Dropdown.Item
                     icon={<IconRedo />}
                     disabled={isBusy}
@@ -787,7 +810,7 @@ export default function TaskListTab({
                     全量重扫
                   </Dropdown.Item>
                   <Dropdown.Item
-                    icon={<IconHistory />}
+                    icon={<IconVerify />}
                     disabled={isBusy || Boolean(record.audit_running)}
                     onClick={() => {
                       setSelectedId(record.id);
@@ -798,7 +821,7 @@ export default function TaskListTab({
                   </Dropdown.Item>
                   {hashlessRemote && (
                     <Dropdown.Item
-                      icon={<IconRedo />}
+                      icon={<IconSearch />}
                       disabled={isBusy || Boolean(record.audit_running)}
                       onClick={() => {
                         setSelectedId(record.id);
@@ -817,8 +840,18 @@ export default function TaskListTab({
                   >
                     校验历史
                   </Dropdown.Item>
-                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'trash' })}>本地回收站</Dropdown.Item>
-                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'capacity' })}>传输空间</Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconArchive />}
+                    onClick={() => setTransferSafety({ task: record, view: 'trash' })}
+                  >
+                    本地回收站
+                  </Dropdown.Item>
+                  <Dropdown.Item
+                    icon={<IconServer />}
+                    onClick={() => setTransferSafety({ task: record, view: 'capacity' })}
+                  >
+                    传输空间
+                  </Dropdown.Item>
                   <Dropdown.Item
                     icon={isPaused ? <IconPlay /> : <IconPause />}
                     onClick={() => {
@@ -864,210 +897,8 @@ export default function TaskListTab({
     },
   ];
 
-  const toolbarHeader = isMobile ? (
-    <div
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 8,
-      }}
-    >
-      <Space spacing={6} align="center">
-        <Text strong>同步任务</Text>
-        <Tag size="small" color="grey" type="light">
-          {tasks.length}
-        </Tag>
-      </Space>
-      <Button
-        size="small"
-        theme="solid"
-        type="primary"
-        icon={<IconPlus />}
-        onClick={onCreateTask}
-      >
-        创建任务
-      </Button>
-    </div>
-  ) : (
-    <div
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 8,
-        flexWrap: 'wrap',
-      }}
-    >
-      <Space wrap spacing={8}>
-        <Button
-          size="small"
-          theme="solid"
-          type="primary"
-          icon={<IconPlus />}
-          onClick={onCreateTask}
-        >
-          创建
-        </Button>
-
-        <Button
-          size="small"
-          theme="light"
-          type="tertiary"
-          icon={<IconEdit />}
-          disabled={!selectedTask}
-          onClick={() => selectedTask && onEditTask(selectedTask)}
-        >
-          编辑
-        </Button>
-
-        {selectedTask ? (
-          <Popconfirm
-            title={`确认删除同步任务「${selectedTask.local_path}」？`}
-            content="仅移除任务配置与同步状态记录，不会删除本地 NAS 及云端已有文件。"
-            okType="danger"
-            okText="确认删除"
-            cancelText="取消"
-            onConfirm={async () => {
-              await handleDeleteTask(selectedTask);
-            }}
-          >
-            <Button
-              size="small"
-              theme="light"
-              type="tertiary"
-              icon={<IconDelete />}
-              loading={busyKey === `delete:${selectedTask.id}`}
-            >
-              删除
-            </Button>
-          </Popconfirm>
-        ) : (
-          <Button size="small" theme="light" type="tertiary" icon={<IconDelete />} disabled>
-            删除
-          </Button>
-        )}
-
-        <Button
-          size="small"
-          theme="light"
-          type="tertiary"
-          icon={isSelectedPaused ? <IconPlay /> : <IconPause />}
-          disabled={!selectedTask}
-          loading={
-            Boolean(selectedTask) &&
-            (busyKey === `pause:${selectedTask?.id}` || busyKey === `resume:${selectedTask?.id}`)
-          }
-          onClick={() => selectedTask && void handleTogglePauseTask(selectedTask)}
-        >
-          {isSelectedPaused ? '恢复' : '暂停'}
-        </Button>
-
-        <Dropdown
-          trigger="click"
-          position="bottomLeft"
-          render={
-            <Dropdown.Menu>
-              <Dropdown.Item
-                icon={<IconSync />}
-                disabled={!selectedTask || isSelectedBusy}
-                onClick={() => selectedTask && void handleTriggerSync(selectedTask)}
-              >
-                立即同步此任务
-              </Dropdown.Item>
-              <Dropdown.Item disabled={!selectedTask} onClick={() => setDryRunTask(selectedTask)}>
-                试运行
-              </Dropdown.Item>
-              <Dropdown.Item
-                icon={<IconRedo />}
-                disabled={!selectedTask || isSelectedBusy}
-                onClick={() => selectedTask && handleTriggerRescan(selectedTask)}
-              >
-                全量重扫
-              </Dropdown.Item>
-              <Dropdown.Item
-                icon={<IconHistory />}
-                disabled={!selectedTask || isSelectedBusy || Boolean(selectedTask?.audit_running)}
-                onClick={() => selectedTask && handleTriggerAudit(selectedTask)}
-              >
-                哈希校验
-              </Dropdown.Item>
-              <Dropdown.Item
-                icon={<IconHistory />}
-                disabled={!selectedTask}
-                onClick={() => selectedTask && handleOpenAuditHistory(selectedTask)}
-              >
-                校验历史
-              </Dropdown.Item>
-            </Dropdown.Menu>
-          }
-        >
-          <Button
-            size="small"
-            theme="light"
-            type="tertiary"
-            disabled={!selectedTask}
-            loading={
-              Boolean(selectedTask) &&
-              (busyKey === `run:${selectedTask?.id}` || busyKey === `rescan:${selectedTask?.id}`)
-            }
-            icon={<IconChevronDown />}
-            iconPosition="right"
-          >
-            操作
-          </Button>
-        </Dropdown>
-      </Space>
-
-    </div>
-  );
-
   const content = (
     <div className="cs-stack">
-      {/* Circuit Breaker Alert Banners */}
-      {circuitTasks.map((ct) => (
-        <Banner
-          key={ct.id}
-          fullMode={false}
-          type="warning"
-          bordered
-          closeIcon={null}
-          description={
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <span>
-                <strong>{isMirrorMode(ct.mode) ? '镜像执行待确认' : '防误删熔断'}（{ct.local_path}）</strong>{' '}
-                {ct.last_error || '本次同步计划删除文件数超过安全阈值，已暂停执行。'}
-              </span>
-              {ct.delete_plan_id ? (
-                <Button size="small" theme="solid" type="danger" icon={<IconAlertTriangle />}
-                  loading={busyKey === `approve:${ct.id}`} onClick={() => setApprovalTaskId(ct.id)}>
-                  {isMirrorMode(ct.mode) ? '查看镜像执行计划' : '查看删除计划'}
-                </Button>
-              ) : (
-                <Button
-                  size="small"
-                  theme="light"
-                  type="warning"
-                  icon={<IconSync />}
-                  loading={busyKey === `approve:${ct.id}`}
-                  onClick={() => void handleApproveCircuit(ct)}
-                >
-                  {isMirrorMode(ct.mode) ? '重新检查镜像计划' : '重新检查删除计划'}
-                </Button>
-              )}
-            </div>
-          }
-        />
-      ))}
-
       {approvalTask && (
         <TaskPlanModal key={approvalTask.delete_plan_id} taskId={approvalTask.id} planId={approvalTask.delete_plan_id}
           title={isMirrorMode(approvalTask.mode) ? '确认镜像同步' : '确认同步计划'} reason={approvalTask.last_error}
@@ -1089,7 +920,7 @@ export default function TaskListTab({
           description={
             <span>
               <strong>{driverLabel} 不提供文件内容哈希：</strong>
-              仅靠大小和修改时间判断时，同大小同修改时间的内容替换可能被漏检。可在「全局设置 → 同步与校验」开启无哈希云盘抽样审计，或点击任务的「抽样审计」手动检查；发现不一致会生成冲突记录，不会自动覆盖任何一侧。
+              大小和修改时间均未变化时，可能漏检内容变更。可手动抽样审计，或在「全局设置 → 同步与校验」开启自动审计。差异会记为冲突，不会自动覆盖文件。
             </span>
           }
         />
@@ -1103,16 +934,18 @@ export default function TaskListTab({
       )}
 
       <Card
-        header={toolbarHeader}
+        header={
+          <Space wrap spacing={12}>
+            <Button size="small" theme="solid" type="primary" icon={<IconPlus />} onClick={onCreateTask}>
+              创建任务
+            </Button>
+            {showDragHandles && <Text size="small" type="tertiary">拖动排序，靠前优先同步</Text>}
+          </Space>
+        }
         headerLine
         headerStyle={{ padding: '10px 14px' }}
         bodyStyle={{ padding: 0 }}
       >
-        {showDragHandles && (
-          <Text size="small" type="tertiary" style={{ display: 'block', padding: '8px 14px' }}>
-            拖动把手调整同步顺序，越靠前越优先。
-          </Text>
-        )}
         {loading && tasks.length === 0 ? (
           showCardLayout ? (
             <ListSkeleton rows={4} />
@@ -1124,7 +957,6 @@ export default function TaskListTab({
             <EmptyState
               variant="noContent"
               title="该连接下尚无同步任务"
-              description="点击上方「创建」按钮，绑定本地 NAS 目录与云端路径"
             />
           ) : (
               <List
@@ -1292,7 +1124,12 @@ export default function TaskListTab({
                               position="bottomRight"
                               render={
                                 <Dropdown.Menu>
-                                  <Dropdown.Item onClick={() => setDryRunTask(record)}>试运行</Dropdown.Item>
+                                  <Dropdown.Item
+                                    icon={<IconBeaker />}
+                                    onClick={() => setDryRunTask(record)}
+                                  >
+                                    试运行
+                                  </Dropdown.Item>
                                   <Dropdown.Item
                                     icon={<IconRedo />}
                                     disabled={isBusy}
@@ -1304,7 +1141,7 @@ export default function TaskListTab({
                                     全量重扫
                                   </Dropdown.Item>
                                   <Dropdown.Item
-                                    icon={<IconHistory />}
+                                    icon={<IconVerify />}
                                     disabled={isBusy || Boolean(record.audit_running)}
                                     onClick={() => {
                                       setSelectedId(record.id);
@@ -1315,7 +1152,7 @@ export default function TaskListTab({
                                   </Dropdown.Item>
                                   {hashlessRemote && (
                                     <Dropdown.Item
-                                      icon={<IconRedo />}
+                                      icon={<IconSearch />}
                                       disabled={isBusy || Boolean(record.audit_running)}
                                       onClick={() => {
                                         setSelectedId(record.id);
@@ -1334,8 +1171,18 @@ export default function TaskListTab({
                                   >
                                     校验历史
                                   </Dropdown.Item>
-                                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'trash' })}>本地回收站</Dropdown.Item>
-                                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'capacity' })}>传输空间</Dropdown.Item>
+                                  <Dropdown.Item
+                                    icon={<IconArchive />}
+                                    onClick={() => setTransferSafety({ task: record, view: 'trash' })}
+                                  >
+                                    本地回收站
+                                  </Dropdown.Item>
+                                  <Dropdown.Item
+                                    icon={<IconServer />}
+                                    onClick={() => setTransferSafety({ task: record, view: 'capacity' })}
+                                  >
+                                    传输空间
+                                  </Dropdown.Item>
                                   <Dropdown.Divider />
                                   <Dropdown.Item
                                     type="danger"
@@ -1385,7 +1232,6 @@ export default function TaskListTab({
               <EmptyState
                 variant="noContent"
                 title="该连接下尚无同步任务"
-                description="点击左上角「创建」按钮，绑定本地 NAS 目录与云端路径"
               />
             }
             onRow={(record) => ({
@@ -1412,11 +1258,6 @@ export default function TaskListTab({
         }
         footer={
           <div className="cs-modal-footer">
-            <Text size="small" type="tertiary">
-              {confirmAction?.kind === 'delete'
-                ? '只删除任务配置，不会删除已有文件'
-                : '全量重扫期间任务将暂停增量同步'}
-            </Text>
             <Space spacing={8}>
               <Button theme="borderless" type="tertiary" onClick={() => setConfirmAction(null)}>
                 取消
@@ -1451,7 +1292,7 @@ export default function TaskListTab({
               description={
                 confirmAction.kind === 'delete'
                   ? '仅移除任务配置与同步状态记录，不会删除本地 NAS 及云端已有文件。'
-                  : '将重置该任务的增量游标并全量比对本地与云端目录树，可能耗时较长。'
+                  : '将暂停增量同步、重置增量游标并全量比对本地与云端目录，可能耗时较长。'
               }
             />
           </div>

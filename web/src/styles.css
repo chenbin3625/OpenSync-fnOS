@@ -1343,10 +1343,6 @@ h4.semi-typography.cs-kpi-value {
     padding: 4px 12px 0;
   }
 
-  .cs-global-history-drawer .semi-sidesheet-footer {
-    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
-  }
-
   .cs-app-drawer .semi-sidesheet-header {
     padding: 8px 14px;
   }
@@ -1445,11 +1441,6 @@ h4.semi-typography.cs-kpi-value {
 .cs-mobile-sheet .cs-popover-scroll {
   overflow: visible;
   padding: 10px 14px 12px;
-}
-
-.cs-mobile-sheet .cs-popover-footer {
-  padding: 10px 14px 14px;
-  background-color: transparent;
 }
 
 .cs-mobile-card-item {
@@ -2000,24 +1991,6 @@ h4.semi-typography.cs-kpi-value {
   color: var(--semi-color-success);
 }
 
-.cs-popover-empty-text {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.cs-popover-footer {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 12px;
-  border-top: 1px solid var(--semi-color-border);
-  background-color: var(--semi-color-bg-3);
-}
-
 /* =========================================================
    SpeedChart Styles
    ========================================================= */
@@ -2358,8 +2331,7 @@ h4.semi-typography.cs-kpi-value {
     padding-right: 28px;
   }
 
-  .cs-app-drawer .semi-sidesheet-footer,
-  .cs-global-history-drawer .semi-sidesheet-footer {
+  .cs-app-drawer .semi-sidesheet-footer {
     padding: 16px 28px calc(16px + env(safe-area-inset-bottom, 0px));
   }
 }
@@ -3295,5 +3267,197 @@ h4.semi-typography.cs-kpi-value {
 
   .cs-filter-search-flex {
     grid-column: 1 / -1;
+  }
+}
+
+/* =========================================================
+   Sync Health Card (OverviewTab)
+   ========================================================= */
+
+.cs-health-cred-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--fn-radius-sm);
+  background-color: var(--semi-color-fill-0);
+  border: 1px solid var(--semi-color-border);
+}
+
+.cs-health-cred-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cs-health-cred-icon {
+  color: var(--semi-color-text-2);
+  flex-shrink: 0;
+}
+
+.cs-health-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.cs-health-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cs-health-list.semi-list {
+  border-radius: var(--fn-radius-sm);
+  overflow: hidden;
+}
+
+.cs-health-row.semi-list-item {
+  padding: 10px 12px 10px 14px;
+  transition: background-color 0.14s ease;
+  position: relative;
+}
+
+.cs-health-row.semi-list-item:hover {
+  background-color: var(--semi-color-fill-0);
+}
+
+.cs-health-row > .semi-list-item-body-main {
+  width: 100%;
+  min-width: 0;
+  flex: 1;
+}
+
+.cs-health-row-error.semi-list-item {
+  box-shadow: inset 3px 0 0 var(--semi-color-danger);
+}
+
+.cs-health-row-warn.semi-list-item {
+  box-shadow: inset 3px 0 0 var(--semi-color-warning);
+}
+
+.cs-health-row-syncing.semi-list-item {
+  box-shadow: inset 3px 0 0 var(--semi-color-primary);
+}
+
+.cs-health-row-normal.semi-list-item {
+  box-shadow: inset 3px 0 0 transparent;
+}
+
+.cs-health-row-paused.semi-list-item {
+  box-shadow: inset 3px 0 0 var(--semi-color-text-3);
+}
+
+.cs-health-row-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  width: 100%;
+  min-width: 0;
+}
+
+.cs-health-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.cs-health-metrics {
+  display: grid;
+  grid-template-columns: 210px 84px 100px;
+  gap: 12px;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.cs-health-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.cs-health-metric-fail,
+.cs-health-metric-pending {
+  justify-content: flex-end;
+}
+
+.cs-health-metric-label {
+  font-size: var(--fn-font-xs);
+  color: var(--semi-color-text-2);
+}
+
+.cs-health-metric-value {
+  font-size: var(--fn-font-xs);
+  font-weight: 500;
+  color: var(--semi-color-text-0);
+}
+
+.cs-health-metric-value.is-muted {
+  color: var(--semi-color-text-2);
+  font-weight: 400;
+}
+
+.cs-health-metric-value.is-danger {
+  color: var(--semi-color-danger);
+  font-weight: 600;
+}
+
+.cs-health-metric-value.is-active {
+  color: var(--semi-color-primary);
+  font-weight: 600;
+}
+
+@media (max-width: 1120px) {
+  .cs-health-row-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .cs-health-row-title {
+    flex: initial;
+  }
+
+  .cs-health-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+  }
+
+  .cs-health-metric-fail,
+  .cs-health-metric-pending {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 767px) {
+  .cs-health-cred-bar {
+    padding: 8px 10px;
+  }
+
+  .cs-health-row.semi-list-item {
+    padding: 9px 10px 9px 12px;
+  }
+
+  .cs-health-row-title {
+    flex-wrap: wrap;
+  }
+
+  .cs-health-metrics {
+    gap: 4px 12px;
   }
 }

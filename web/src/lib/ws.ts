@@ -11,6 +11,7 @@ export interface WSAlert {
   id: number;
   key?: string;
   type: string;
+  code?: string;
   message: string;
   timestamp: number;
 }
@@ -240,6 +241,7 @@ export const useWSStore = create<WSState>((set, get) => ({
               id: alertSeq,
               key: buildAlertKey(frame.type, frame.payload),
               type: frame.type,
+              code: typeof frame.payload?.code === 'string' ? frame.payload.code : undefined,
               message: buildAlertMessage(frame.type, frame.payload),
               timestamp: frameTs,
           };

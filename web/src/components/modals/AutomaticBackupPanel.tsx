@@ -59,7 +59,6 @@ export default function AutomaticBackupPanel() {
     <Space vertical align="start" style={{ width: '100%' }}>
       <Banner type="info" description="配置备份包含连接凭据、任务和全局设置。同步文件和基线不在备份范围内。恢复口令由本机主密钥加密保存，请另行保存口令以便换机恢复。" />
       <BackupStatus />
-      {status.last_error && <Banner type="warning" description={status.last_error} />}
       <Space><Switch aria-label="启用自动加密备份" checked={form.enabled} onChange={(enabled) => setDraft({ ...draft, enabled })} />启用自动加密备份</Space>
       <Space wrap>
         <Text>备份目录</Text><Text type="secondary" style={{ overflowWrap: 'anywhere' }}>{form.path || '请选择授权目录'}</Text>

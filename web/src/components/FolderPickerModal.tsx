@@ -640,7 +640,6 @@ export default function FolderPickerModal({
                     variant="noContent"
                     compact
                     title="当前目录下无子文件夹"
-                    description="可以直接点击右上角「选定当前」或确认选择当前路径"
                   />
                 )
               ) : (
@@ -805,7 +804,6 @@ export default function FolderPickerModal({
                 variant="noContent"
                 compact
                 title="当前云端目录为空"
-                description="可以选择当前目录，或在上方手动输入新子目录路径（首次同步时自动创建）"
               />
             ) : (
               <Spin spinning={fetching} size="small">
@@ -921,13 +919,7 @@ export default function FolderPickerModal({
         )}
 
         <Text size="small" type="tertiary">
-          {inline
-            ? mode === 'local'
-              ? '单击选中目录，双击或点击「进入」浏览子目录；选中的目录会同步到上方输入框。'
-              : '单击选中云端目录，双击进入子目录；也可在上方直接输入如 /Backups/NAS，不存在的目录将在首次同步时自动创建。'
-            : mode === 'local'
-              ? '单击选中目录，双击或点击「进入」浏览子目录；如需新增共享根目录，请使用飞牛系统选择器或应用设置授权。'
-              : '单击选中云端目录，双击进入子目录；也可在上方直接输入如 /Backups/NAS，不存在的目录将在首次同步时自动创建。'}
+          单击选中目录，双击进入子目录。
         </Text>
       </div>
   );

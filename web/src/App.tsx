@@ -104,9 +104,7 @@ type GlobalHistoryTabKey = 'logs' | 'conflicts' | 'runs';
 interface RemoteHealthSummary {
   tone: StatusTone;
   label: string;
-  hasActiveRun: boolean;
   allPaused: boolean;
-  hasCircuitOpen: boolean;
 }
 
 function summarizeRemoteHealth(
@@ -114,6 +112,7 @@ function summarizeRemoteHealth(
   remoteTasks: SyncTaskItem[],
   activeTaskIds: Set<string>,
   conflictCount: number,
+  pending: PendingItem[] = [],
 ): RemoteHealthSummary {
   const hasCircuitOpen = remoteTasks.some((t) => t.status === 'circuit_open');
   const hasActiveRun = remoteTasks.some(
@@ -125,38 +124,34 @@ function summarizeRemoteHealth(
     remoteTasks.every((t) => !t.enabled || t.status === 'paused');
 
   if (remote.status === 'auth_expired') {
-    return { tone: 'error', label: '凭据已过期', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'error', label: pending.some((item) => item.kind === 'credential_expired') ? '' : '凭据已过期', allPaused };
   }
   if (remote.status === 'error') {
-    return { tone: 'error', label: '连接异常', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'error', label: pending.some((item) => item.kind === 'remote_error') ? '' : '连接异常', allPaused };
   }
   if (hasCircuitOpen) {
-    return { tone: 'warn', label: '熔断待确认', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'warn', label: pending.some((item) => item.kind === 'circuit_open') ? '' : '熔断待确认', allPaused };
   }
   if (hasActiveRun) {
-    return { tone: 'syncing', label: '正在同步', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'syncing', label: '正在同步', allPaused };
   }
   if (conflictCount > 0) {
     return {
       tone: 'warn',
-      label: `${conflictCount} 项冲突`,
-      hasActiveRun,
+      label: pending.some((item) => item.kind === 'conflicts') ? '' : `${conflictCount} 项冲突`,
       allPaused,
-      hasCircuitOpen,
     };
   }
   if (remoteTasks.length === 0) {
-    return { tone: 'paused', label: '暂无任务', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'paused', label: '暂无任务', allPaused };
   }
   if (allPaused) {
-    return { tone: 'paused', label: '已暂停', hasActiveRun, allPaused, hasCircuitOpen };
+    return { tone: 'paused', label: '已暂停', allPaused };
   }
   return {
     tone: 'normal',
     label: hasSyncedBefore ? '已同步' : '就绪',
-    hasActiveRun,
     allPaused,
-    hasCircuitOpen,
   };
 }
 
@@ -189,7 +184,6 @@ export default function App() {
   const [reauthRemote, setReauthRemote] = useState<RemoteItem | null>(null);
   const [cryptGuideRemote, setCryptGuideRemote] = useState<RemoteItem | null>(null);
   const [globalHistoryOpen, setGlobalHistoryOpen] = useState(false);
-  const [globalHistoryTab, setGlobalHistoryTab] = useState<GlobalHistoryTabKey>('logs');
   const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
   const [operationsOpen, setOperationsOpen] = useState(false);
   const [openMaintenance, setOpenMaintenance] = useState(false);
@@ -233,7 +227,6 @@ export default function App() {
     isError: remotesError,
     error: remotesErrorValue,
     dataUpdatedAt: remotesUpdatedAt,
-    refetch: refetchRemotes,
   } = useQuery({
     queryKey: ['remotes'],
     queryFn: api.listRemotes,
@@ -267,7 +260,7 @@ export default function App() {
     refetchInterval: 30_000,
   });
 
-  const { data: pendingCenter } = useQuery({
+  const { data: pendingCenter, isPending: pendingLoading } = useQuery({
     queryKey: ['pending-center'],
     queryFn: operationsApi.getPendingCenter,
     refetchInterval: 15_000,
@@ -339,7 +332,7 @@ export default function App() {
       content: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <Text size="small" type="secondary">
-            当前版本 v{updateInfo.current_version}，点击下方查看更新日志并下载安装包。
+            当前版本 v{updateInfo.current_version}
           </Text>
           <Space spacing={8}>
             <Button
@@ -379,6 +372,7 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['system-info'] });
     void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
     void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    void queryClient.invalidateQueries({ queryKey: ['transfer-logs', 'overview'] });
     void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
     void queryClient.invalidateQueries({ queryKey: ['health-report'] });
     void queryClient.invalidateQueries({ queryKey: ['credential-expiry'] });
@@ -388,11 +382,6 @@ export default function App() {
   const staleDataError = Boolean(
     remotes.length > 0 && (remotesError || tasksError || statsError),
   );
-
-  const openGlobalHistory = useCallback((tab: GlobalHistoryTabKey = 'logs') => {
-    setGlobalHistoryTab(tab);
-    setGlobalHistoryOpen(true);
-  }, []);
 
   const openWizard = useCallback((initialDriver: DriverKey | null = null) => {
     setWizardDriver(initialDriver);
@@ -468,7 +457,7 @@ export default function App() {
       setSettingsDirty(false);
       setScheduleDirty(false);
       if (item.kind === 'remote_error') setActiveTab('settings');
-      else if (item.kind === 'circuit_open' || item.kind === 'watch_degraded') setActiveTab('tasks');
+      else if (item.kind === 'circuit_open') setActiveTab('tasks');
       else {
         setActiveTab('history');
         setHistorySubView(item.kind === 'conflicts' ? 'conflicts' : 'runs');
@@ -558,7 +547,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [wsStatus]);
 
-  // Silently refresh conflict counters/lists when live conflict events arrive (no foreground toast spam)
+  // Coalesce bursts of live conflicts before refreshing the center and lists.
   useEffect(() => {
     if (conflictRevision === 0) return;
     if (conflictRefreshTimerRef.current !== null) return;
@@ -566,6 +555,7 @@ export default function App() {
       conflictRefreshTimerRef.current = null;
       void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
       void queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
+      void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
       void queryClient.invalidateQueries({ queryKey: ['system-info'] });
       void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
     }, 800);
@@ -580,30 +570,23 @@ export default function App() {
     };
   }, []);
 
-  // Global Toast notifications for live WebSocket critical alerts (auth/circuit errors only)
+  // Persistent alerts have one destination. Keep toasts for transient system events.
   useEffect(() => {
     if (!lastAlert) return;
 
     const alert = lastAlert;
     clearAlert();
 
-    if (alert.type === 'remote.alert') {
+    if (alert.type === 'remote.alert' || alert.code === 'MASS_DELETE_CIRCUIT_OPEN') {
       void queryClient.invalidateQueries({ queryKey: ['remotes'] });
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-      notify.error(
-        <span>
-          {alert.message}{' '}
-          <Text link size="small" onClick={() => handleSwitchTab('settings')}>
-            前往检查
-          </Text>
-        </span>,
-        { id: alert.key, duration: 6 },
-      );
+      void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
       return;
     }
 
     notify.error(alert.message, { id: alert.key, duration: 5 });
-  }, [lastAlert, clearAlert, queryClient, handleSwitchTab]);
+  }, [lastAlert, clearAlert, queryClient]);
 
   // One-time Toast reminder when no shared folders are authorized in fnOS
   useEffect(() => {
@@ -730,6 +713,17 @@ export default function App() {
     ? conflictCountByRemote.get(selectedRemote.id) ?? 0
     : 0;
 
+  const pendingByRemote = useMemo(() => {
+    const grouped = new Map<string, PendingItem[]>();
+    for (const item of pendingCenter?.items ?? []) {
+      if (!item.remote_id) continue;
+      const items = grouped.get(item.remote_id) ?? [];
+      items.push(item);
+      grouped.set(item.remote_id, items);
+    }
+    return grouped;
+  }, [pendingCenter]);
+
   const selectedHealth = useMemo(() => {
     if (!selectedRemote) return null;
     return summarizeRemoteHealth(
@@ -737,18 +731,9 @@ export default function App() {
       selectedTasks,
       activeTaskIds,
       selectedConflictCount,
+      pendingByRemote.get(selectedRemote.id),
     );
-  }, [selectedRemote, selectedTasks, activeTaskIds, selectedConflictCount]);
-
-  const otherRemoteHasAlert = useMemo(() => {
-    return remotes.some((remote) => {
-      if (remote.id === selectedRemote?.id) return false;
-      const rTasks = tasksByRemote.get(remote.id) ?? [];
-      const rConflicts = conflictCountByRemote.get(remote.id) ?? 0;
-      const health = summarizeRemoteHealth(remote, rTasks, activeTaskIds, rConflicts);
-      return health.tone === 'error' || health.tone === 'warn';
-    });
-  }, [remotes, selectedRemote?.id, tasksByRemote, conflictCountByRemote, activeTaskIds]);
+  }, [selectedRemote, selectedTasks, activeTaskIds, selectedConflictCount, pendingByRemote]);
 
   // Connection-level actions
   const handleUnlinkSelected = async () => {
@@ -917,9 +902,8 @@ export default function App() {
           renderItem={(remote) => {
             const rTasks = tasksByRemote.get(remote.id) ?? [];
             const rConflicts = conflictCountByRemote.get(remote.id) ?? 0;
-            const health = summarizeRemoteHealth(remote, rTasks, activeTaskIds, rConflicts);
+            const health = summarizeRemoteHealth(remote, rTasks, activeTaskIds, rConflicts, pendingByRemote.get(remote.id));
             const isActive = selectedRemote?.id === remote.id;
-            const alertCount = rConflicts + (health.hasCircuitOpen ? 1 : 0);
 
             return (
               <List.Item
@@ -969,19 +953,6 @@ export default function App() {
                             />
                           </Tooltip>
                         )}
-                        {alertCount > 0 && (
-                          <Tooltip
-                            content={[
-                              rConflicts > 0 ? `${rConflicts} 条冲突` : '',
-                              health.hasCircuitOpen ? '1 个熔断待确认' : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' · ')}
-                            position="top"
-                          >
-                            <Badge count={alertCount} type="danger" />
-                          </Tooltip>
-                        )}
                       </Space>
                     </div>
 
@@ -995,11 +966,13 @@ export default function App() {
                         color: 'var(--semi-color-text-2)',
                       }}
                     >
-                      <Badge dot type={getBadgeTypeForStatus(health.tone)} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {health.label}
-                      </span>
-                      <span style={{ color: 'var(--semi-color-text-3)' }}>·</span>
+                      {health.label && (
+                        <>
+                          <Badge dot type={getBadgeTypeForStatus(health.tone)} />
+                          <span className="cs-truncate">{health.label}</span>
+                          <span>·</span>
+                        </>
+                      )}
                       <span style={{ color: 'var(--semi-color-text-3)', flexShrink: 0 }}>
                         {rTasks.length} 任务
                       </span>
@@ -1028,17 +1001,10 @@ export default function App() {
           icon={<IconHistory />}
           onClick={() => {
             if (inDrawer) setMobileDrawerOpen(false);
-            openGlobalHistory('logs');
+            setGlobalHistoryOpen(true);
           }}
         >
-          <span className="cs-sidebar-nav-btn-inner">
-            <span>全局历史</span>
-            {totalOpenConflicts > 0 && (
-              <Tag size="small" color="orange" type="light">
-                {totalOpenConflicts}
-              </Tag>
-            )}
-          </span>
+          全局历史
         </Button>
 
         <Button
@@ -1108,15 +1074,6 @@ export default function App() {
                   >
                     恢复全部连接
                   </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={<IconAlertTriangle />}
-                    onClick={() => {
-                      if (inDrawer) setMobileDrawerOpen(false);
-                      openGlobalHistory('conflicts');
-                    }}
-                  >
-                    同步冲突中心
-                  </Dropdown.Item>
                   {selectedRemote?.crypt_enabled && (
                     <Dropdown.Item
                       icon={<IconLock />}
@@ -1175,28 +1132,19 @@ export default function App() {
                 title="无法连接 OpenSync 服务"
                 description="服务可能正在重启，或当前网络无法访问管理接口。已有同步任务不会被删除。"
               >
-                <Space spacing={8} wrap style={{ justifyContent: 'center' }}>
-                  <Button
-                    theme="solid"
-                    type="primary"
-                    icon={<IconRefresh />}
-                    loading={remotesFetching}
-                    onClick={() => void refetchRemotes()}
-                  >
-                    重试
-                  </Button>
-                  <Button theme="light" type="tertiary" onClick={refreshAll}>
-                    刷新全部数据
-                  </Button>
-                </Space>
+                <Button
+                  theme="solid"
+                  type="primary"
+                  icon={<IconRefresh />}
+                  loading={remotesFetching}
+                  onClick={refreshAll}
+                >
+                  重试
+                </Button>
                 <div className="cs-service-error-meta">
-                  {remotesUpdatedAt > 0 ? (
+                  {remotesUpdatedAt > 0 && (
                     <Text size="small" type="tertiary">
                       上次成功读取：{formatTimestamp(remotesUpdatedAt)}
-                    </Text>
-                  ) : (
-                    <Text size="small" type="tertiary">
-                      尚未成功读取到服务数据
                     </Text>
                   )}
                   {remotesErrorValue instanceof Error && (
@@ -1219,8 +1167,7 @@ export default function App() {
             >
               <Suspense fallback={<TabLoading />}>
                 <ProviderPickerWall
-                  title="选择云提供商以创建第一个同步连接"
-                  subtitle="选择提供商后，可在向导中填写账号凭据、选择同步目录和配置加密。"
+                  title="选择云提供商"
                   onSelectDriver={(driver) => openWizard(driver)}
                 />
               </Suspense>
@@ -1258,20 +1205,19 @@ export default function App() {
                     aria-label="切换主题"
                   />
                 </Tooltip>
-                <Text size="small" type="tertiary">
-                  本地 NAS 共享目录与网络代理可在全局设置中预先配置
-                </Text>
               </Space>
               <Space spacing={8} wrap>
-                <Button size="small" theme="light" type="tertiary" icon={<IconAlertTriangle />} onClick={() => setOperationsOpen(true)}>待处理中心</Button>
+                <Button size="small" theme="light" type="tertiary" icon={<IconAlertTriangle />} onClick={() => setOperationsOpen(true)}>
+                  待处理中心{pendingCenter?.count ? ` (${pendingCenter.count})` : ''}
+                </Button>
                 <Button
                   size="small"
                   theme="light"
                   type="tertiary"
                   icon={<IconHistory />}
-                  onClick={() => openGlobalHistory('logs')}
+                  onClick={() => setGlobalHistoryOpen(true)}
                 >
-                  全局历史记录
+                  全局历史
                 </Button>
                 <Button
                   size="small"
@@ -1326,7 +1272,7 @@ export default function App() {
                     >
                       <span className="cs-mobile-menu-trigger">
                         <IconMenu size="small" />
-                        {otherRemoteHasAlert && <span className="cs-mobile-menu-dot" />}
+                        {Boolean(pendingCenter?.count) && !mobileDrawerOpen && !operationsOpen && <span className="cs-mobile-menu-dot" />}
                       </span>
                       <ProviderIcon
                         driver={selectedRemote.driver}
@@ -1337,9 +1283,13 @@ export default function App() {
                       <span className="cs-mobile-conn-meta">
                         <span className="cs-mobile-conn-name">{selectedRemote.name}</span>
                         <span className="cs-mobile-conn-sub">
-                          <Badge dot type={getBadgeTypeForStatus(selectedHealth.tone)} />
-                          <span>{selectedHealth.label}</span>
-                          <span>·</span>
+                          {selectedHealth.label && (
+                            <>
+                              <Badge dot type={getBadgeTypeForStatus(selectedHealth.tone)} />
+                              <span>{selectedHealth.label}</span>
+                              <span>·</span>
+                            </>
+                          )}
                           <span>{selectedTasks.length} 任务</span>
                         </span>
                       </span>
@@ -1356,8 +1306,6 @@ export default function App() {
                         activeTransfers={transferSnapshot.transfers}
                         remotes={remotes}
                         tasks={tasks}
-                        conflictCount={totalOpenConflicts}
-                        onOpenGlobalHistory={openGlobalHistory}
                       />
                       {!isCompact && (
                         <>
@@ -1511,8 +1459,6 @@ export default function App() {
                           activeTransfers={transferSnapshot.transfers}
                           remotes={remotes}
                           tasks={tasks}
-                          conflictCount={totalOpenConflicts}
-                          onOpenGlobalHistory={openGlobalHistory}
                         />
                         <Button
                           size="small"
@@ -1578,6 +1524,8 @@ export default function App() {
                           activeTransfers={transferSnapshot.transfers}
                           taskProgress={transferSnapshot.task_progress ?? []}
                           conflictCount={selectedConflictCount}
+                          pendingItems={pendingByRemote.get(selectedRemote.id)}
+                          pendingLoading={pendingLoading}
                           onRefreshAll={refreshAll}
                           onOpenReauth={(r) => setReauthRemote(r)}
                           onSwitchTab={handleSwitchTab}
@@ -1601,11 +1549,6 @@ export default function App() {
                         <Tag size="small" color="grey" type="light">
                           {selectedTasks.length}
                         </Tag>
-                        {selectedHealth.hasCircuitOpen && (
-                          <Tooltip content="存在待确认熔断任务">
-                            <Badge dot type="warning" />
-                          </Tooltip>
-                        )}
                       </Space>
                     }
                     itemKey="tasks"
@@ -1659,14 +1602,7 @@ export default function App() {
                   </TabPane>
 
                   <TabPane
-                    tab={
-                      <Space spacing={5} align="center">
-                        <span>{isCompact ? '历史' : '历史记录'}</span>
-                        {selectedConflictCount > 0 && (
-                          <Badge count={selectedConflictCount} type="danger" />
-                        )}
-                      </Space>
-                    }
+                    tab={isCompact ? '历史' : '历史记录'}
                     itemKey="history"
                   >
                     <div className="cs-tab-pane">
@@ -1759,7 +1695,6 @@ export default function App() {
         <Suspense fallback={<ModalLoading />}>
           <GlobalHistoryModal
             visible
-            initialTab={globalHistoryTab}
             remotes={remotes}
             tasks={tasks}
             conflictCount={totalOpenConflicts}

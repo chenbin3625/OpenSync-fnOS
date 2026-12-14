@@ -144,7 +144,22 @@ func (s *Store) ListNotificationEvents(ctx context.Context, openOnly bool, limit
 	if openOnly {
 		query += ` WHERE status = 'open'`
 	}
-	query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	return s.listNotificationEvents(ctx, query+` ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+}
+
+// ListCenterNotifications keeps the same set of actionable events in both tabs.
+// Filter before limiting history so routine messages cannot crowd out recoveries.
+func (s *Store) ListCenterNotifications(ctx context.Context, resolved bool) ([]NotificationEvent, error) {
+	const query = `SELECT ` + notificationEventColumns + ` FROM notification_events
+		WHERE event_type IN ('credential_expired','credential_expiring','remote_error','conflicts',
+			'circuit_open','capacity','task_error','backup_failed')`
+	if resolved {
+		return s.listNotificationEvents(ctx, query+` AND status='resolved' ORDER BY updated_at DESC, id DESC LIMIT ?`, 200)
+	}
+	return s.listNotificationEvents(ctx, query+` AND status='open' ORDER BY created_at DESC, id DESC LIMIT ?`, -1)
+}
+
+func (s *Store) listNotificationEvents(ctx context.Context, query string, limit int) ([]NotificationEvent, error) {
 	rows, err := s.readDB.QueryContext(ctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list notification events: %w", err)

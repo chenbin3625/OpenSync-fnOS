@@ -85,8 +85,8 @@ export interface AutomaticBackupInfo {
 }
 
 export const operationsApi = {
-  listNotifications: (status: 'open' | 'all' = 'open') =>
-    request<{ items: NotificationEvent[]; open_count: number }>(`api/v1/notifications?status=${status}`),
+  getCenterHistory: () =>
+    request<{ items: NotificationEvent[]; open_count: number }>('api/v1/notifications?view=center-history'),
   markNotificationsRead: (ids: string[]) =>
     request<{ read: number }>('api/v1/notifications/read', { method: 'POST', body: JSON.stringify({ ids }) }),
   getNotificationSettings: () => request<NotificationSettings>('api/v1/system/notification-settings'),

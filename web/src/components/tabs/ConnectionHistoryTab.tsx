@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Badge,
   Button,
   Card,
   Checkbox,
@@ -907,12 +906,7 @@ export default function ConnectionHistoryTab({
         onChange={(e) => setSubView(e.target.value as HistorySubView)}
       >
         <Radio value="logs">{isCompact ? '历史' : '文件历史'}</Radio>
-        <Radio value="conflicts">
-          <Space spacing={5}>
-            <span>{isCompact ? '冲突' : '同步冲突'}</span>
-            {openConflictsCount > 0 && <Badge count={openConflictsCount} type="danger" />}
-          </Space>
-        </Radio>
+        <Radio value="conflicts">{isCompact ? '冲突' : '同步冲突'}</Radio>
         <Radio value="runs">{isCompact ? '批次' : '执行批次'}</Radio>
       </RadioGroup>
 
@@ -998,11 +992,6 @@ export default function ConnectionHistoryTab({
                 <EmptyState
                   variant={hasLogFilter ? 'noResult' : 'noContent'}
                   title={hasLogFilter ? '无符合条件的文件操作记录' : '暂无文件操作历史'}
-                  description={
-                    hasLogFilter
-                      ? '请尝试调整筛选条件或清空搜索关键词'
-                      : '同步任务执行后，每个文件的上传、下载与变更记录将展示于此'
-                  }
                 />
               ) : (
                 <Spin spinning={logsLoading}>
@@ -1071,11 +1060,6 @@ export default function ConnectionHistoryTab({
                   <EmptyState
                     variant={hasLogFilter ? 'noResult' : 'noContent'}
                     title={hasLogFilter ? '无符合条件的文件操作记录' : '暂无文件操作历史'}
-                    description={
-                      hasLogFilter
-                        ? '请尝试调整筛选条件或清空搜索关键词'
-                        : '同步任务执行后，每个文件的上传、下载与变更记录将展示于此'
-                    }
                   />
                 }
               />
@@ -1122,7 +1106,6 @@ export default function ConnectionHistoryTab({
                 <EmptyState
                   variant="success"
                   title="此连接无同步冲突"
-                  description={`本地目录与「${remote.name}」双端文件保持一致`}
                 />
               ) : (
                 <Spin spinning={conflictsLoading}>
@@ -1219,7 +1202,6 @@ export default function ConnectionHistoryTab({
                   <EmptyState
                     variant="success"
                     title="此连接无同步冲突"
-                    description={`本地目录与「${remote.name}」双端文件保持一致`}
                   />
                 }
               />
@@ -1241,7 +1223,6 @@ export default function ConnectionHistoryTab({
                 <EmptyState
                   variant="noContent"
                   title="暂无执行批次记录"
-                  description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录于此"
                 />
               ) : (
                 <Spin spinning={runsLoading}>
@@ -1339,7 +1320,6 @@ export default function ConnectionHistoryTab({
                   <EmptyState
                     variant="noContent"
                     title="暂无执行批次记录"
-                    description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录于此"
                   />
                 }
               />

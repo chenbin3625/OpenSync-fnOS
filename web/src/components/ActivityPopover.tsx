@@ -43,8 +43,6 @@ export interface ActivityPopoverProps {
   activeTransfers: ActiveTransfer[];
   remotes: RemoteItem[];
   tasks: SyncTaskItem[];
-  conflictCount: number;
-  onOpenGlobalHistory: (initialTab?: 'logs' | 'conflicts' | 'runs') => void;
 }
 
 function formatShortLogTime(ts: number): string {
@@ -59,8 +57,6 @@ export default function ActivityPopover({
   activeTransfers,
   remotes,
   tasks,
-  conflictCount,
-  onOpenGlobalHistory,
 }: ActivityPopoverProps) {
   const { isMobile, isCompact } = useViewport();
   const [open, setOpen] = useState(false);
@@ -124,11 +120,6 @@ export default function ActivityPopover({
 
   const recentLogs = recentLogsPage?.items ?? [];
   const visibleTransfers = activeTransfers.slice(0, 4);
-
-  const handleOpenHistory = (tab: 'logs' | 'conflicts' | 'runs') => {
-    setOpen(false);
-    onOpenGlobalHistory(tab);
-  };
 
   const popoverContent = (
     <div className="cs-popover-body">
@@ -245,10 +236,7 @@ export default function ActivityPopover({
               <span className="cs-popover-empty-icon is-idle" aria-hidden="true">
                 <IconTickCircle size="small" />
               </span>
-              <div className="cs-popover-empty-text">
-                <Text strong size="small">当前无活跃传输</Text>
-                <Text size="small" type="tertiary">文件变更或轮询触发后将在此实时显示进度</Text>
-              </div>
+              <Text strong size="small">当前无活跃传输</Text>
             </div>
           )}
         </div>
@@ -266,10 +254,7 @@ export default function ActivityPopover({
               <span className="cs-popover-empty-icon" aria-hidden="true">
                 <IconHistory size="small" />
               </span>
-              <div className="cs-popover-empty-text">
-                <Text strong size="small">暂无近期同步日志</Text>
-                <Text size="small" type="tertiary">完成同步后的单文件记录将显示于此</Text>
-              </div>
+              <Text strong size="small">暂无近期同步日志</Text>
             </div>
           ) : (
             <Spin spinning={logsFetching} size="small">
@@ -343,26 +328,6 @@ export default function ActivityPopover({
           )}
         </div>
       </div>
-
-      <div className="cs-popover-footer">
-        <Button
-          size="small"
-          theme="borderless"
-          type="primary"
-          icon={<IconHistory />}
-          onClick={() => handleOpenHistory('logs')}
-        >
-          全部历史记录
-        </Button>
-        <Button
-          size="small"
-          theme="borderless"
-          type={conflictCount > 0 ? 'warning' : 'tertiary'}
-          onClick={() => handleOpenHistory('conflicts')}
-        >
-          同步冲突 ({conflictCount})
-        </Button>
-      </div>
     </div>
   );
 
@@ -377,15 +342,7 @@ export default function ActivityPopover({
         isSyncing ? (
           <IconSync size="small" spin style={{ color: 'var(--semi-color-primary)' }} />
         ) : (
-          <IconTickCircle
-            size="small"
-            style={{
-              color:
-                conflictCount > 0
-                  ? 'var(--semi-color-warning)'
-                  : 'var(--semi-color-success)',
-            }}
-          />
+          <IconTickCircle size="small" style={{ color: 'var(--semi-color-success)' }} />
         )
       }
       aria-label="查看实时活动与传输状态"

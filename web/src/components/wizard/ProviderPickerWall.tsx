@@ -13,7 +13,6 @@ export interface ProviderPickerWallProps {
   onSelectDriver: (driver: DriverKey) => void;
   selectedDriver?: DriverKey | null;
   title?: string;
-  subtitle?: string;
   compact?: boolean;
 }
 
@@ -21,7 +20,6 @@ export default function ProviderPickerWall({
   onSelectDriver,
   selectedDriver,
   title,
-  subtitle,
   compact = false,
 }: ProviderPickerWallProps) {
   const [cat, setCat] = useState<'all' | 'cloud' | 'protocol'>('all');
@@ -114,19 +112,10 @@ export default function ProviderPickerWall({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 12 : 16 }}>
-      {(title || subtitle) && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {title && (
-            <Text strong className={compact ? 'cs-section-title' : 'cs-page-title'}>
-              {title}
-            </Text>
-          )}
-          {subtitle && (
-            <Text size="small" type="secondary">
-              {subtitle}
-            </Text>
-          )}
-        </div>
+      {title && (
+        <Text strong className={compact ? 'cs-section-title' : 'cs-page-title'}>
+          {title}
+        </Text>
       )}
 
       <div
@@ -164,7 +153,6 @@ export default function ProviderPickerWall({
           variant="noResult"
           compact
           title="未找到匹配的云提供商"
-          description="请尝试其他关键词或切换全部分类"
         />
       ) : cat === 'all' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 12 : 16 }}>

@@ -47,6 +47,62 @@ func TestNotificationSMTPPasswordBoundToAccount(t *testing.T) {
 	save(channel, http.StatusOK)
 }
 
+func TestPendingCenterImportantNotifications(t *testing.T) {
+	instance := newBackupTestInstance(t, t.TempDir())
+	db := instance.srv.store
+	ctx := t.Context()
+	save := func(event store.NotificationEvent) {
+		t.Helper()
+		if err := db.SaveNotificationEvent(ctx, event, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(path string, want int, id string) {
+		t.Helper()
+		rec := instance.do(t, http.MethodGet, "/api/v1/"+path, nil)
+		var response struct {
+			Data struct {
+				Items []pendingItem `json:"items"`
+				Count int           `json:"count"`
+			} `json:"data"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &response) != nil ||
+			len(response.Data.Items) != want || strings.HasPrefix(path, "system/pending") && response.Data.Count != want ||
+			id != "" && response.Data.Items[0].ID != id {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+	}
+	for _, kind := range []string{"stale_sync", "watch_degraded", "test", "daily_summary", "unknown"} {
+		save(newAlert(kind, "other", kind, ""))
+	}
+	for _, kind := range []string{"credential_expired", "credential_expiring", "remote_error", "circuit_open", "capacity", "task_error", "backup_failed"} {
+		save(newAlert(kind, kind, kind, ""))
+	}
+	first := newAlert("conflicts", "task1", "冲突", "")
+	first.RemoteID, first.TaskID = "remote1", "task1"
+	save(first)
+	save(first)
+	second := newAlert("conflicts", "task2", "冲突", "")
+	second.RemoteID, second.TaskID = "remote2", "task2"
+	save(second)
+	if err := db.MarkNotificationEventsRead(ctx, []string{first.ID}); err != nil {
+		t.Fatal(err)
+	}
+	check("system/pending", 9, "")
+	check("system/pending?remote_id=remote1", 1, first.ID)
+	check("system/pending?task_id=task2", 1, second.ID)
+	check("notifications?view=center-history", 0, "")
+	first.Status = "resolved"
+	save(first)
+	routine := newAlert("watch_degraded", "other", "", "")
+	routine.Status = "resolved"
+	save(routine)
+	check("system/pending", 8, "")
+	check("system/pending?remote_id=remote1", 0, "")
+	check("notifications?view=center-history", 1, first.ID)
+	check("notifications?status=all", 14, "")
+}
+
 func TestOptimizationDNotificationRetryRecoveryAndHealth(t *testing.T) {
 	instance := newBackupTestInstance(t, t.TempDir())
 	s := instance.srv
@@ -536,5 +592,81 @@ func TestOptimizationDCredentialExpiryAndSchedule(t *testing.T) {
 	task.Enabled = false
 	if longWithoutSuccess(task, store.Remote{}, store.TaskHealthMetrics{}, now) {
 		t.Fatal("paused task caused false stale alert")
+	}
+}
+
+func TestOptimizationDAutoRefreshSkipsCredentialExpiringAlert(t *testing.T) {
+	instance := newBackupTestInstance(t, t.TempDir())
+	s := instance.srv
+	ctx := t.Context()
+	now := time.Now()
+
+	remotes := []store.Remote{
+		{
+			ID:     "gdrive-auto",
+			Name:   "Google Drive",
+			Driver: "gdrive",
+			Status: "connected",
+			Config: map[string]string{
+				"token": `{"expiry":"` + now.Add(time.Hour).Format(time.RFC3339) + `","refresh_token":"rt"}`,
+			},
+		},
+		{
+			ID:     "gdrive-manual",
+			Name:   "Google Drive Manual",
+			Driver: "gdrive",
+			Status: "connected",
+			Config: map[string]string{
+				"token": `{"expiry":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}`,
+			},
+		},
+		{
+			ID:     "gdrive-auth-expired",
+			Name:   "Google Drive Expired",
+			Driver: "gdrive",
+			Status: "auth_expired",
+			Config: map[string]string{
+				"token": `{"expiry":"` + now.Add(time.Hour).Format(time.RFC3339) + `","refresh_token":"rt"}`,
+			},
+		},
+		{
+			ID:     "gdrive-error",
+			Name:   "Google Drive Error",
+			Driver: "gdrive",
+			Status: "error",
+			Config: map[string]string{
+				"token": `{"expiry":"` + now.Add(time.Hour).Format(time.RFC3339) + `","refresh_token":"rt"}`,
+			},
+		},
+	}
+	for _, remote := range remotes {
+		if err := s.store.CreateRemote(ctx, s.cipher, remote); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.refreshPersistentAlerts(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	events, err := s.store.ListNotificationEvents(ctx, true, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string, len(events))
+	for _, ev := range events {
+		got[ev.RemoteID] = ev.EventType
+	}
+	if evType, exists := got["gdrive-auto"]; exists {
+		t.Fatalf("expected no alert for auto-refresh remote, got %q", evType)
+	}
+	if got["gdrive-manual"] != "credential_expiring" {
+		t.Fatalf("expected credential_expiring for manual remote, got %q", got["gdrive-manual"])
+	}
+	if got["gdrive-auth-expired"] != "credential_expired" {
+		t.Fatalf("expected credential_expired for auth_expired remote, got %q", got["gdrive-auth-expired"])
+	}
+	if got["gdrive-error"] != "remote_error" {
+		t.Fatalf("expected remote_error for error remote with auto-refresh, got %q", got["gdrive-error"])
 	}
 }

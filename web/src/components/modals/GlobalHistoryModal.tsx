@@ -6,7 +6,6 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import {
-  Badge,
   Button,
   Card,
   Input,
@@ -75,7 +74,6 @@ const { Text } = Typography;
 
 export interface GlobalHistoryModalProps {
   visible: boolean;
-  initialTab?: 'logs' | 'conflicts' | 'runs';
   remotes: RemoteItem[];
   tasks: SyncTaskItem[];
   conflictCount: number;
@@ -128,7 +126,6 @@ function getRunStatusMeta(status: string): { tone: StatusTone; label: string; is
 
 export default function GlobalHistoryModal({
   visible,
-  initialTab = 'logs',
   remotes,
   tasks,
   conflictCount,
@@ -138,7 +135,7 @@ export default function GlobalHistoryModal({
 }: GlobalHistoryModalProps) {
   const queryClient = useQueryClient();
   const { isMobile, isCompact, isWide } = useViewport();
-  const [activeTab, setActiveTab] = useState<'logs' | 'conflicts' | 'runs'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'logs' | 'conflicts' | 'runs'>('logs');
 
   // Logs tab filters
   const [logRemoteFilter, setLogRemoteFilter] = useState<string>('all');
@@ -156,12 +153,6 @@ export default function GlobalHistoryModal({
 
   // Runs tab filters
   const [runRemoteFilter, setRunRemoteFilter] = useState<string>('all');
-
-  useEffect(() => {
-    if (visible) {
-      setActiveTab(initialTab);
-    }
-  }, [visible, initialTab]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedLogKeyword(logKeyword.trim()), 280);
@@ -927,23 +918,13 @@ export default function GlobalHistoryModal({
   return (
     <SideSheet
       visible={visible}
-      title="全局历史记录与冲突中心"
+      title="全局历史"
       placement="right"
       width={isMobile ? '100%' : 'min(1160px, 92vw)'}
       maskClosable
       className="cs-global-history-drawer"
       onCancel={onCancel}
       bodyStyle={{ paddingTop: 4 }}
-      footer={
-        <div className="cs-modal-footer">
-          <Text size="small" type="tertiary">
-            跨云端连接统一检索传输日志、文件冲突与执行批次
-          </Text>
-          <Button theme="solid" type="primary" onClick={onCancel}>
-            关闭
-          </Button>
-        </div>
-      }
     >
       <Tabs
         type="line"
@@ -1074,7 +1055,6 @@ export default function GlobalHistoryModal({
                 <EmptyState
                   variant={hasLogFilters ? 'noResult' : 'noContent'}
                   title={hasLogFilters ? '暂无匹配的历史记录' : '暂无历史记录'}
-                  description="调整筛选条件或触发同步任务后，单文件传输明细将显示在此"
                 />
               ) : (
                 <Card bodyStyle={{ padding: 0 }}>
@@ -1149,7 +1129,6 @@ export default function GlobalHistoryModal({
                   <EmptyState
                     variant={hasLogFilters ? 'noResult' : 'noContent'}
                     title={hasLogFilters ? '暂无匹配的历史记录' : '暂无历史记录'}
-                    description="调整筛选条件或触发同步任务后，单文件传输明细将显示在此"
                   />
                 }
               />
@@ -1167,10 +1146,9 @@ export default function GlobalHistoryModal({
               }}
             >
               <Text size="small" type="tertiary">
-                已展示 <span className="cs-mono">{visibleLogs.length}</span> 条（服务端匹配{' '}
-                <span className="cs-mono">{totalMatchedLogs}</span> 条）
+                {logsHasMore ? `已显示 ${visibleLogs.length} / ${totalMatchedLogs} 条` : `共 ${totalMatchedLogs} 条`}
               </Text>
-              {logsHasMore ? (
+              {logsHasMore && (
                 <Button
                   size="small"
                   theme="light"
@@ -1180,10 +1158,6 @@ export default function GlobalHistoryModal({
                 >
                   加载更多
                 </Button>
-              ) : (
-                <Text size="small" type="tertiary">
-                  已加载全部记录
-                </Text>
               )}
             </div>
           </div>
@@ -1191,18 +1165,7 @@ export default function GlobalHistoryModal({
 
         <TabPane
           itemKey="conflicts"
-          tab={
-            conflictCount > 0 ? (
-              <Space spacing={6}>
-                <span>{isCompact ? '冲突' : '同步冲突'}</span>
-                <Badge count={conflictCount} type="danger" />
-              </Space>
-            ) : isCompact ? (
-              '冲突'
-            ) : (
-              '同步冲突'
-            )
-          }
+          tab={isCompact ? '冲突' : '同步冲突'}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10 }}>
             <div className="cs-filter-controls cs-history-filter-controls">
@@ -1247,7 +1210,6 @@ export default function GlobalHistoryModal({
                         ? '无待处理同步冲突'
                         : '暂无同步冲突记录'
                   }
-                  description="当本地与云端同时修改同一文件时，冲突副本与双端快照将汇总于此"
                 />
               ) : (
                 <Card bodyStyle={{ padding: 0 }}>
@@ -1359,7 +1321,6 @@ export default function GlobalHistoryModal({
                           ? '无待处理同步冲突'
                           : '暂无同步冲突记录'
                     }
-                    description="当本地与云端同时修改同一文件时，冲突副本与双端快照将汇总于此"
                   />
                 }
               />
@@ -1414,7 +1375,6 @@ export default function GlobalHistoryModal({
                 <EmptyState
                   variant="noContent"
                   title="暂无执行批次记录"
-                  description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录在此"
                 />
               ) : (
                 <Card bodyStyle={{ padding: 0 }}>
@@ -1501,7 +1461,6 @@ export default function GlobalHistoryModal({
                   <EmptyState
                     variant="noContent"
                     title="暂无执行批次记录"
-                    description="触发手动同步、定时校验或实时监听同步后，每次运行的统计将记录在此"
                   />
                 }
               />
