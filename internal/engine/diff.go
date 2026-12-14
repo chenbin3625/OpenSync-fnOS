@@ -528,7 +528,7 @@ func ComputeDiff(
 
 	// Stage 4: Cross-side case-insensitive collision guard (e.g. local "archive" vs live remote "Archive").
 	if opts.Caps.CaseInsensitive && opts.Mode == ModeBidirectional {
-		resolveCaseCollisions(depthPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, occupied, opts, &moveActions, &xferActions, &delFileActs, &conflicts, baseDeletes, deferredRoots)
+		resolveCaseCollisions(depthPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, occupied, opts, &swapSeq, &moveActions, &xferActions, &delFileActs, &conflicts, baseDeletes, deferredRoots)
 	}
 
 	// Stage 5: Full 3x3 Decision Matrix for all remaining paths.
@@ -668,6 +668,9 @@ func ComputeDiff(
 		BaselineDeletes: baseDeleteList,
 	}
 	checkDeleteGuards(&res, baseMap, delFileActs, opts)
+	if res.BaselineFileCount == 0 && !opts.BypassMassDeleteGuard {
+		checkInitialDeleteGuards(&res, localMap, remoteMap, delFileActs, opts)
+	}
 	return res
 }
 
@@ -725,6 +728,56 @@ func checkDeleteGuards(res *DiffResult, baseMap map[string]BaselineEntry, delFil
 		}
 	}
 
+}
+
+// checkInitialDeleteGuards checks each target against its observed file set
+// until the task has a file baseline. The result retains the actual baseline count.
+func checkInitialDeleteGuards(
+	res *DiffResult,
+	local map[string]LocalEntry,
+	remote map[string]RemoteEntry,
+	deletes []Action,
+	opts DiffOptions,
+) {
+	minDeletes := min(opts.MassDeleteMinCount, opts.DirDeleteMinCount)
+	for _, localSide := range []bool{true, false} {
+		deleteCount := res.RemoteDeleteCount
+		if localSide {
+			deleteCount = res.LocalDeleteCount
+		}
+		if deleteCount < minDeletes {
+			continue
+		}
+
+		files := make(map[string]BaselineEntry)
+		if localSide {
+			for p, entry := range local {
+				if entry.EntryType == EntryFile {
+					files[p] = BaselineEntry{EntryType: EntryFile}
+				}
+			}
+		} else {
+			for p, entry := range remote {
+				if entry.EntryType == EntryFile {
+					files[p] = BaselineEntry{EntryType: EntryFile}
+				}
+			}
+		}
+		targetDeletes := make([]Action, 0, deleteCount)
+		for _, action := range deletes {
+			if (localSide && (action.Type == ActionDeleteLocal || action.Type == ActionTrashLocal)) ||
+				(!localSide && action.Type == ActionDeleteRemote) {
+				targetDeletes = append(targetDeletes, action)
+			}
+		}
+		var targetResult DiffResult
+		checkDeleteGuards(&targetResult, files, targetDeletes, opts)
+		if targetResult.CircuitOpen {
+			res.CircuitOpen = true
+			res.CircuitReason = targetResult.CircuitReason
+			return
+		}
+	}
 }
 
 // wholeDirDeleteTrip reports the shallowest non-root directory whose baseline
@@ -1560,6 +1613,7 @@ func resolveCaseCollisions(
 	isDeferred func(string) bool,
 	occupied map[string]bool,
 	opts DiffOptions,
+	swapSeq *int,
 	moveActions, xferActions, delFileActs *[]Action,
 	conflicts *[]Conflict,
 	baseDeletes map[string]bool,
@@ -1628,6 +1682,7 @@ func resolveCaseCollisions(
 		claimedRemoteFold[fold] = dst
 	}
 
+	var nonEmptyDirs map[string]bool
 	for _, pL := range depthPaths {
 		if handled[pL] || isDeferred(pL) {
 			continue
@@ -1683,7 +1738,57 @@ func resolveCaseCollisions(
 				deferredRoots[pL] = true
 			}
 		case ConflictLocalWins:
-			*conflicts = append(*conflicts, makeConflict(pL, ctype, "local_wins", "", loc, true, rem, hasRem))
+			if hasRem && loc.EntryType == EntryDir && rem.EntryType == EntryDir &&
+				opts.Caps.SupportsServerMove && !handled[pR] && !isDeferred(pR) && movedToRemote[fold] == "" {
+				if nonEmptyDirs == nil {
+					nonEmptyDirs = make(map[string]bool)
+					for p := range localMap {
+						for d := ParentPath(p); d != ""; d = ParentPath(d) {
+							nonEmptyDirs[d] = true
+						}
+					}
+					for p := range remoteMap {
+						for d := ParentPath(p); d != ""; d = ParentPath(d) {
+							nonEmptyDirs[d] = true
+						}
+					}
+				}
+				if !nonEmptyDirs[pL] && !nonEmptyDirs[pR] {
+					*conflicts = append(*conflicts, makeConflict(pL, ctype, "local_wins", "", loc, true, rem, true))
+					tmpPath := allocateTempSwapPath(ParentPath(pR), opts.Now, swapSeq, occupied, true)
+					*moveActions = append(*moveActions,
+						Action{
+							Phase:      PhaseMove,
+							Type:       ActionMoveRemote,
+							RelPath:    pR,
+							TargetPath: tmpPath,
+							EntryType:  EntryDir,
+							IsTempMove: true,
+						},
+						Action{
+							Phase:          PhaseMove,
+							Type:           ActionMoveRemote,
+							RelPath:        tmpPath,
+							TargetPath:     pL,
+							EntryType:      EntryDir,
+							FromTempMove:   true,
+							OriginalSource: pR,
+						},
+					)
+					handled[pL] = true
+					handled[pR] = true
+					continue
+				}
+			}
+			// A non-empty directory or a backend without server-side moves cannot
+			// be resolved safely by the local_wins collision policy in this pass.
+			// Keep directory conflicts explicitly pending instead of claiming they
+			// were applied. Existing remote files can still be deleted safely.
+			resolution := "skipped"
+			if hasRem && rem.EntryType == EntryFile {
+				resolution = "local_wins"
+			}
+			*conflicts = append(*conflicts, makeConflict(pL, ctype, resolution, "", loc, true, rem, hasRem))
 			if hasRem && rem.EntryType == EntryFile {
 				*delFileActs = append(*delFileActs, Action{
 					Phase:     PhaseDeleteFile,
@@ -1698,6 +1803,9 @@ func resolveCaseCollisions(
 			handled[pL] = true
 			if hasRem {
 				handled[pR] = true
+				if rem.EntryType == EntryDir {
+					deferredRoots[pR] = true
+				}
 			}
 		case ConflictRemoteWins:
 			*conflicts = append(*conflicts, makeConflict(pL, ctype, "remote_wins", "", loc, true, rem, hasRem))
@@ -2568,6 +2676,10 @@ func reconcileDirectories(
 		}
 	}
 
+	if len(rmdirActions) == 0 {
+		return mkdirActions, rmdirActions
+	}
+
 	// Filter Phase 50 rmdirs deepest-first: never remove a directory that still
 	// contains any surviving descendant on that side.
 	sort.Slice(rmdirActions, func(i, j int) bool {
@@ -2581,14 +2693,21 @@ func reconcileDirectories(
 		return rmdirActions[i].Type < rmdirActions[j].Type
 	})
 
-	hasSurvivingChild := func(dir string, exists map[string]bool) bool {
-		prefix := dir + "/"
-		for p := range exists {
-			if strings.HasPrefix(p, prefix) {
-				return true
-			}
+	// Count every surviving descendant once. Counting along all ancestor paths
+	// preserves the old prefix check even when a snapshot omits an intermediate
+	// directory entry. Since rmdirActions are processed deepest-first, removing
+	// a directory decrements each ancestor's count in O(depth).
+	childCountLocal := make(map[string]int)
+	childCountRemote := make(map[string]int)
+	for p := range willExistLocal {
+		for ancestor := ParentPath(p); ancestor != ""; ancestor = ParentPath(ancestor) {
+			childCountLocal[ancestor]++
 		}
-		return false
+	}
+	for p := range willExistRemote {
+		for ancestor := ParentPath(p); ancestor != ""; ancestor = ParentPath(ancestor) {
+			childCountRemote[ancestor]++
+		}
 	}
 
 	keptRmdirs := make([]Action, 0, len(rmdirActions))
@@ -2601,16 +2720,26 @@ func reconcileDirectories(
 		seenRmdir[dedupKey] = true
 
 		if a.Type == ActionDeleteLocal {
-			if hasSurvivingChild(a.RelPath, willExistLocal) {
+			if childCountLocal[a.RelPath] > 0 {
 				continue
 			}
-			delete(willExistLocal, a.RelPath)
+			if _, exists := willExistLocal[a.RelPath]; exists {
+				delete(willExistLocal, a.RelPath)
+				for ancestor := ParentPath(a.RelPath); ancestor != ""; ancestor = ParentPath(ancestor) {
+					childCountLocal[ancestor]--
+				}
+			}
 			keptRmdirs = append(keptRmdirs, a)
 		} else if a.Type == ActionDeleteRemote {
-			if hasSurvivingChild(a.RelPath, willExistRemote) {
+			if childCountRemote[a.RelPath] > 0 {
 				continue
 			}
-			delete(willExistRemote, a.RelPath)
+			if _, exists := willExistRemote[a.RelPath]; exists {
+				delete(willExistRemote, a.RelPath)
+				for ancestor := ParentPath(a.RelPath); ancestor != ""; ancestor = ParentPath(ancestor) {
+					childCountRemote[ancestor]--
+				}
+			}
 			keptRmdirs = append(keptRmdirs, a)
 		}
 	}

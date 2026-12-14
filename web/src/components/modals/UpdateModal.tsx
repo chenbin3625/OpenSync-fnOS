@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -20,6 +21,7 @@ import {
   IconRefresh,
   IconTickCircle,
 } from '@douyinfe/semi-icons';
+import changelog from '../../../../CHANGELOG.md?raw';
 import { api, type ReleaseAsset, type UpdateCheckResult } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 
@@ -50,6 +52,14 @@ function formatPublishedAt(iso?: string): string {
   });
 }
 
+function getChangelogNotes(version: string): string | undefined {
+  const section = changelog.split(/^## /m).find((entry) => entry.startsWith(`[v${version}]`));
+  if (!section) return undefined;
+
+  const [, ...lines] = section.split('\n');
+  return lines.join('\n').trim().replace(/(?:^|\n)---$/, '').trimEnd();
+}
+
 function triggerAssetDownload(asset: ReleaseAsset) {
   const url = api.updateAssetDownloadUrl(asset.name);
   const a = document.createElement('a');
@@ -76,6 +86,9 @@ export default function UpdateModal({
 
   const hasUpdate = Boolean(updateInfo?.has_update);
   const latestVersion = updateInfo?.latest_version || '';
+  const notesVersion = latestVersion || currentVersion;
+  const releaseNotes = (notesVersion && getChangelogNotes(notesVersion)) || updateInfo?.release_notes;
+  const releaseTitle = updateInfo?.release_name || updateInfo?.tag_name || (notesVersion && `v${notesVersion}`);
   const recommended = updateInfo?.recommended_asset;
   const assets = updateInfo?.assets ?? [];
   const publishedText = formatPublishedAt(updateInfo?.published_at);
@@ -272,10 +285,10 @@ export default function UpdateModal({
         )}
 
         {/* Release Notes */}
-        {updateInfo?.release_notes && (
+        {releaseNotes && (
           <div className="cs-update-section">
             <Title heading={6} className="cs-update-section-title">
-              更新日志（{updateInfo.release_name || updateInfo.tag_name}）
+              {releaseTitle ? `更新日志（${releaseTitle}）` : '更新日志'}
             </Title>
             <Card
               className="cs-update-release-notes-card"
@@ -305,7 +318,7 @@ export default function UpdateModal({
                     ),
                   }}
                 >
-                  {updateInfo.release_notes}
+                  {releaseNotes}
                 </Markdown>
               </div>
             </Card>

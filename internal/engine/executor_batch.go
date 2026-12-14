@@ -200,17 +200,6 @@ func (s *execState) runRemoteDeleteBatch(batch []queuedAction) []queuedAction {
 			continue
 		}
 		actual := s.actualRemotePath(a.RelPath)
-		if a.EntryType == EntryFile {
-			if err := s.captureRemoteVersion(a.RelPath, actual, ActionDeleteRemote); err != nil {
-				if isNonRetryableError(err) {
-					s.failAction(qa, started, err)
-					failed = append(failed, qa)
-				} else {
-					fallback = append(fallback, qa)
-				}
-				continue
-			}
-		}
 		submit = append(submit, qa)
 		reqs = append(reqs, provider.BatchDeleteRequest{Path: actual, Expected: observedRemoteVersion(expected)})
 	}

@@ -83,7 +83,7 @@ func TestTaskCategoryFilterAPI(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(
-		`{"log_retention_max_entries":100000,"version_retention_days":30,"version_max_per_path":15,"sync_folders_per_remote":1,"category_extensions":{"video":[".TS","mp4"]}}`)))
+		`{"log_retention_max_entries":100000,"sync_folders_per_remote":1,"category_extensions":{"video":[".TS","mp4"]}}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT settings: %d %s", rec.Code, rec.Body.String())
 	}
@@ -105,7 +105,7 @@ func TestTaskCategoryFilterAPI(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(
-		`{"log_retention_max_entries":100000,"version_retention_days":30,"version_max_per_path":15,"sync_folders_per_remote":1,"category_extensions":{"video":["a/b"]}}`)))
+		`{"log_retention_max_entries":100000,"sync_folders_per_remote":1,"category_extensions":{"video":["a/b"]}}`)))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_CATEGORY_EXTENSIONS") {
 		t.Fatalf("invalid extension accepted: %d %s", rec.Code, rec.Body.String())
 	}

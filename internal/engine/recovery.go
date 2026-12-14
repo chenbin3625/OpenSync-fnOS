@@ -133,7 +133,6 @@ func (e *Executor) ResumeInterruptedActions(
 		caps:             backend.Capabilities(),
 		taskUp:           NewBandwidthLimiter(task.BandwidthUpKBps),
 		taskDown:         NewBandwidthLimiter(task.BandwidthDownKBps),
-		versions:         e.versionManager,
 		localSnap:        localSnap,
 		localDirtyPaths:  make(map[string]struct{}),
 		remoteSnap:       remoteSnap,
@@ -641,7 +640,7 @@ func (s *execState) conflictUploadCopyStep(a Action, state *conflictRetryState, 
 	} else if !errors.Is(err, provider.ErrNotFound) {
 		return err
 	}
-	copyBase, size, err := s.uploadFile(a.TargetPath, a.TargetPath, ActionUpload)
+	copyBase, size, err := s.uploadFile(a.TargetPath, a.TargetPath)
 	if err != nil {
 		return err
 	}

@@ -10,6 +10,7 @@
   "version_hook": "scripts/release-version.sh",
   "prepare_hook": "scripts/release-prepare.sh",
   "build_hook": "scripts/release-build.sh",
+  "changelog": "CHANGELOG.md",
   "commit_paths": ["VERSION"],
   "verify": [
     "bash -n fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/upgrade_callback fpk/cmd/uninstall_init scripts/stage-fpk.sh",

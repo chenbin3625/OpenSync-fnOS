@@ -18,14 +18,14 @@ OpenSync-fnOS 的结论以源码行为为准。Cloud Sync 是闭源软件，公�
 | 同步方向 | 上传、下载、双向 | 上传、下载、双向 | 功能重合 |
 | 变更检测 | 本地 fsnotify 增量、远端 Delta、局部目录扫描、周期全量校验 | 本地事件监控，远端按 provider 使用事件或轮询，具体内部实现未公开 | 两者都有事件加轮询思路，OpenSync 的回退条件和缓存路径可从代码确认 |
 | 冲突模型 | baseline、local、remote 三树分类，支持保留双方、指定本地优先、远端优先、跳过 | 默认倾向保留本地修改，远端版本依赖云服务版本控制，非法同名会生成冲突副本 | OpenSync 的冲突类型和动作计划更细，Cloud Sync 的用户体验更偏自动保留副本 |
-| 删除保护 | 删除策略、回收目录、版本捕获、批量删除熔断、根目录 inode 绑定 | 单向归档选项、provider 规则、冲突副本和任务级行为 | OpenSync 对误删有更多本地安全闸门，Cloud Sync 的归档语义更接近增量备份 |
+| 删除保护 | 删除策略、回收目录、批量删除熔断、根目录 inode 绑定 | 单向归档选项、provider 规则、冲突副本和任务级行为 | OpenSync 对误删有更多本地安全闸门，Cloud Sync 的归档语义更接近增量备份 |
 | 传输恢复 | 支持 provider multipart、可选跨重启上传状态、下载 Range 续传和原子替换 | 官方明确文件修改按整文件重新同步，具体中断续传实现未公开 | OpenSync 在中断恢复和部分 provider 的分片上传上更有代码证据，不能据此推导 Cloud Sync 没有任何内部续传 |
 | 局部修改流量 | 未见通用块级 delta。文件发生修改时通常仍上传完整文件，但中断可从分片或 Range 继续 | 官方明确没有增量更新，局部修改也要重新下载和同步整个文件 | 两者都不是通用块级同步，OpenSync 的优势主要是续传和 provider 分片，不是小范围内容补丁 |
 | 一致性 | provider hash、ETag、ID、size、mtime，动作前再次校验版本，可选严格哈希 | 高级一致性检查比较 hash，能力依赖云服务属性 | OpenSync 的动作级前置校验更明确，Cloud Sync 的 hash 能力随 provider 变化 |
 | 任务拓扑 | 当前检查代码未见单任务 one-to-many 抽象 | 白皮书支持一个本地目录同步到多个云目的地，当前规格支持一个连接多任务 | Cloud Sync 在多目的地和路径映射方面更强 |
 | 过滤 | gitignore 风格规则、默认系统目录排除、最小和最大文件大小 | 文件类别、最大大小、文件名、扩展名黑名单和选择性同步 | Cloud Sync 的分类过滤 UI 更完整，OpenSync 的 glob 规则更适合精细路径控制 |
 | 调度和并发 | 任务级并发、同 remote 队列、provider QPS pacer、任务和全局带宽桶 | 计划、轮询周期、连接级流量控制、任务优先级、并发文件数设置 | 两者都有调度和限速，OpenSync 对 429 的自适应行为可从代码核验 |
-| 管理与恢复 | SQLite 持久化三棵树、动作队列、运行记录、冲突和版本历史 | DSM 管理界面、日志、Hyper Backup 备份任务设置 | OpenSync 的状态模型可审计，Cloud Sync 的运维整合更成熟 |
+| 管理与恢复 | SQLite 持久化三棵树、动作队列、运行记录和冲突 | DSM 管理界面、日志、Hyper Backup 备份任务设置 | OpenSync 的状态模型可审计，Cloud Sync 的运维整合更成熟 |
 
 ## 1. 架构与状态模型
 
@@ -119,7 +119,7 @@ Cloud Sync 对 Google Drive 等允许重复名称的云服务会给同名文件�
 
 ### 5.1 OpenSync 的删除保护
 
-OpenSync 提供删除传播、仅放入本地回收目录和忽略删除三种策略，见 [internal/engine/types.go:54](/root/code/OpenSync-fnOS/internal/engine/types.go:54) 至 [internal/engine/types.go:61](/root/code/OpenSync-fnOS/internal/engine/types.go:61)。本地旧版本可由 VersionManager 在覆盖或删除前捕获，`trash_local` 会把文件移动到 `.opensync_trash`，防止同步错误直接丢失最后一个本地副本。
+OpenSync 提供删除传播、仅放入本地回收目录和忽略删除三种策略，见 [internal/engine/types.go:54](/root/code/OpenSync-fnOS/internal/engine/types.go:54) 至 [internal/engine/types.go:61](/root/code/OpenSync-fnOS/internal/engine/types.go:61)。`trash_local` 会把文件移动到 `.opensync_trash`，防止同步错误直接丢失最后一个本地副本。
 
 差异计算有 mass delete circuit breaker。默认至少 50 个文件且删除比例达到 50% 才触发，代码见 [internal/engine/diff.go:601](/root/code/OpenSync-fnOS/internal/engine/diff.go:601) 至 [internal/engine/diff.go:650](/root/code/OpenSync-fnOS/internal/engine/diff.go:650)。如果本地根目录 inode 发生变化，或本地目录为空但远端存在大量待删文件，也会停止执行并要求确认，相关路径见 [internal/engine/scheduler.go:1942](/root/code/OpenSync-fnOS/internal/engine/scheduler.go:1942) 至 [internal/engine/scheduler.go:1944](/root/code/OpenSync-fnOS/internal/engine/scheduler.go:1944)。
 

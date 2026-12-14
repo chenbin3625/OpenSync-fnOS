@@ -15,11 +15,12 @@ import (
 )
 
 type capsOnlyBackend struct {
-	*versionMemoryBackend
+	provider.Backend
 	caps provider.Capabilities
 }
 
 func (b capsOnlyBackend) Capabilities() provider.Capabilities { return b.caps }
+func (b capsOnlyBackend) Close() error                        { return nil }
 
 func decodeCapabilityReport(t *testing.T, rec *httptest.ResponseRecorder) capabilityReport {
 	t.Helper()
@@ -106,7 +107,7 @@ func TestRemoteCapabilitiesReflectOpenedBackend(t *testing.T) {
 	}
 	factory := provider.NewFactory(nil, nil, nil)
 	factory.SetS3Opener(func(context.Context, provider.S3Options) (provider.Backend, error) {
-		return capsOnlyBackend{versionMemoryBackend: newVersionMemoryBackend(), caps: backendCaps}, nil
+		return capsOnlyBackend{caps: backendCaps}, nil
 	})
 	srv.SetRuntime(factory, nil)
 

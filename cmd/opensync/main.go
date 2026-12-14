@@ -105,6 +105,10 @@ func main() {
 			slog.Error("failed to close sqlite store", "err", cerr)
 		}
 	}()
+	// Retry legacy archive cleanup on startup if a previous attempt was incomplete.
+	if err := os.RemoveAll(filepath.Join(st.DataDir(), "versions")); err != nil {
+		slog.Warn("failed to remove legacy file version archives", "err", err)
+	}
 	if stateLock != nil {
 		recovered, err := st.RecoverInterruptedRuns(ctx)
 		if err != nil {
@@ -176,7 +180,6 @@ func main() {
 		apiServer.WSHub(),
 		engine.WithLocalPathValidator(fnosMgr.ValidatePath),
 		engine.WithUploadResumeDir(filepath.Join(dataDir, "upload_resume")),
-		engine.WithVersionManager(apiServer.VersionManager()),
 	)
 	apiServer.SetRuntime(factory, scheduler)
 

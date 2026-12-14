@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"errors"
-	"os"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
@@ -269,21 +268,6 @@ type LocalRootStore interface {
 // conflicts in chunked transactions and reporting how many rows were newly inserted.
 type ConflictBatchStore interface {
 	RecordConflicts(ctx context.Context, taskID, runID string, conflicts []Conflict) (inserted int, firstInserted int, err error)
-}
-
-// VersionManager archives the old bytes of a file immediately before an
-// overwrite or delete. Implementations must fail closed: returning an error
-// aborts the destructive operation.
-type VersionManager interface {
-	CaptureLocal(ctx context.Context, task TaskSpec, root *os.Root, relPath, sourceAction, runID string) error
-	CaptureRemote(ctx context.Context, task TaskSpec, backend provider.Backend, relPath, sourceAction, runID string) error
-}
-
-// ActualPathVersionManager optionally accepts both the logical (NFC) RelPath
-// for indexing and the raw on-disk/remote path for reading bytes.
-type ActualPathVersionManager interface {
-	CaptureLocalPath(ctx context.Context, task TaskSpec, root *os.Root, relPath, actualRelPath, sourceAction, runID string) error
-	CaptureRemotePath(ctx context.Context, task TaskSpec, backend provider.Backend, relPath, actualRelPath, sourceAction, runID string) error
 }
 
 // StateStore abstracts SQLite persistence for the sync engine so internal/engine

@@ -44,7 +44,6 @@ type schedulerOptions struct {
 	fullRescanInterval time.Duration
 	validateLocalPath  func(string) (string, error)
 	uploadResumeDir    string
-	versionManager     VersionManager
 	maxConcurrentRuns  int
 }
 
@@ -94,11 +93,6 @@ func WithUploadResumeDir(dir string) SchedulerOption {
 	return func(o *schedulerOptions) { o.uploadResumeDir = strings.TrimSpace(dir) }
 }
 
-// WithVersionManager wires app-managed file version capture into sync execution.
-func WithVersionManager(manager VersionManager) SchedulerOption {
-	return func(o *schedulerOptions) { o.versionManager = manager }
-}
-
 // WithMaxConcurrentRuns overrides the process-wide limit on simultaneous sync
 // runs. A negative value disables the limit; zero keeps the memory-derived
 // default.
@@ -128,6 +122,8 @@ type taskRuntime struct {
 	hasCompletedFull    bool
 	lastFullAttemptAt   time.Time
 	lastPollAt          time.Time
+	lastPollAttemptAt   time.Time
+	lastLocalPollAt     time.Time // Upload-only polling can refresh just the affected paths.
 	lastDeltaAt         time.Time
 	lastAuditAt         time.Time
 	lastHashlessAuditAt time.Time
@@ -176,6 +172,16 @@ func (tr *taskRuntime) fullScanDue(now time.Time, fullInterval time.Duration) bo
 		now.Sub(tr.lastFullAttemptAt) >= attemptCooldown
 }
 
+func (tr *taskRuntime) lastPollTime() time.Time {
+	if tr.spec.Mode == ModeUploadOnly && tr.lastLocalPollAt.After(tr.lastPollAt) {
+		return tr.lastLocalPollAt
+	}
+	if tr.lastPollAt.IsZero() {
+		return tr.lastFullAt
+	}
+	return tr.lastPollAt
+}
+
 func (tr *taskRuntime) pollDue(now time.Time) bool {
 	if !tr.retryAfter.IsZero() && now.Before(tr.retryAfter) {
 		return false
@@ -185,17 +191,13 @@ func (tr *taskRuntime) pollDue(now time.Time) bool {
 		scanSec = defaultScanIntervalSec
 	}
 	interval := time.Duration(scanSec) * time.Second
-	lastPoll := tr.lastPollAt
-	if lastPoll.IsZero() {
-		lastPoll = tr.lastFullAt
-	}
 	attemptCooldown := min(interval, defaultFailureBackoffBase)
 	if tr.consecutiveFailures > 0 {
 		shift := min(tr.consecutiveFailures-1, 5)
 		attemptCooldown = min(interval, min(defaultFailureBackoffBase<<shift, defaultFailureBackoffMax))
 	}
-	return now.Sub(lastPoll) >= interval &&
-		now.Sub(tr.lastFullAttemptAt) >= attemptCooldown
+	return now.Sub(tr.lastPollTime()) >= interval &&
+		now.Sub(tr.lastPollAttemptAt) >= attemptCooldown
 }
 
 type runFinalization struct {
@@ -309,7 +311,6 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 	}
 	s.executor = NewExecutor(store, events, nil, progress, gUp, gDown, ExecutorConfig{
 		UploadResumeDir: cfg.uploadResumeDir,
-		VersionManager:  cfg.versionManager,
 	})
 	return s
 }
@@ -381,7 +382,6 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.watcher = watcher
 	s.executor = NewExecutor(s.store, s.events, watcher, s.progress, s.globalUpLimiter, s.globalDownLimiter, ExecutorConfig{
 		UploadResumeDir: s.opts.uploadResumeDir,
-		VersionManager:  s.opts.versionManager,
 	})
 	s.mu.Unlock()
 
@@ -946,13 +946,10 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 	}
 	spec := tr.spec
 
-	if tr.running || tr.finalization != nil || tr.resolvingConflict {
+	if tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning {
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
-		return nil, ErrTaskAlreadyRunning
-	}
-	if tr.auditRunning {
 		return nil, ErrTaskAlreadyRunning
 	}
 
@@ -992,6 +989,9 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		tr.pendingResume = true
 	}
 	if !manual && !IsScheduleAllowed(spec.ScheduleEnabled, spec.ScheduleGrid, time.Now()) {
+		if triggerType == TriggerWatch {
+			tr.pendingWatch = true
+		}
 		return nil, nil
 	}
 
@@ -1058,8 +1058,11 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			fullScanReason = "定时全量校验"
 		}
 		forceFullScan := fullScanReason != ""
-		if forceFullScan || spec.RemoteCursor == "" {
+		if forceFullScan {
 			tr.lastFullAttemptAt = now
+		}
+		if forceFullScan || (triggerType != TriggerWatch && spec.RemoteCursor == "") {
+			tr.lastPollAttemptAt = now
 		}
 		tr.pendingResume = false
 		tr.pendingWatch = false
@@ -1484,11 +1487,8 @@ func (s *Scheduler) handleWatchDirty(taskID string) {
 		s.mu.Unlock()
 		return
 	}
-	if ok && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, time.Now()) {
-		s.mu.Unlock()
-		return
-	}
-	if ok && (tr.running || tr.finalization != nil || tr.resolvingConflict) {
+	if ok && (tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning ||
+		!IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, time.Now())) {
 		tr.pendingWatch = true
 		s.mu.Unlock()
 		return
@@ -1572,8 +1572,13 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	for id, tr := range s.tasks {
 		if tr.running {
 			if tr.triggerType != TriggerManual && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) && tr.cancel != nil {
-				if tr.triggerType == TriggerResume && !tr.paused {
-					tr.pendingResume = true
+				if !tr.paused {
+					switch tr.triggerType {
+					case TriggerResume:
+						tr.pendingResume = true
+					case TriggerWatch:
+						tr.pendingWatch = true
+					}
 				}
 				toCancel = append(toCancel, tr.cancel)
 			}
@@ -1779,7 +1784,54 @@ func (s *Scheduler) executeTaskRun(
 		return s.persistActiveStatus(statusCtx, tr, spec.ID, status, "", &run)
 	}
 
+	recordBackoff := func(isPartial, isRateLimited bool, hint time.Duration) int64 {
+		now := time.Now()
+		s.mu.Lock()
+		tr.consecutiveFailures++
+		failures := tr.consecutiveFailures
+		if isPartial {
+			tr.partialRetryPending = true
+		}
+		s.mu.Unlock()
+
+		var delay time.Duration
+		if isPartial {
+			shift := min(failures-1, 5)
+			delay = min(defaultPartialRetryBase<<shift, defaultPartialRetryMax)
+		} else {
+			shift := min(failures-1, 5)
+			delay = min(defaultFailureBackoffBase<<shift, defaultFailureBackoffMax)
+		}
+		if isRateLimited && hint > delay {
+			delay = hint
+		}
+		delay = provider.JitterDuration(delay)
+		nextAt := now.Add(delay)
+		s.mu.Lock()
+		tr.retryAfter = nextAt
+		s.mu.Unlock()
+		return nextAt.Unix()
+	}
+
+	s.mu.Lock()
+	w := s.watcher
+	s.mu.Unlock()
+	var dirty DirtySnapshot
 	finishRunWithNext := func(runStatus, taskStatus, errMsg string, customNextSyncAt int64) {
+		if !dirty.Empty() {
+			w.restoreDirty(spec.ID, dirty)
+		}
+		if taskStatus == StatusError && spec.WatchEnabled && w.HasDirty(spec.ID) {
+			s.mu.Lock()
+			retryWatch := runCtx.Err() == nil && !tr.paused && tr.spec.Enabled && tr.spec.WatchEnabled
+			if retryWatch {
+				tr.pendingWatch = true
+			}
+			s.mu.Unlock()
+			if retryWatch && customNextSyncAt <= 0 {
+				customNextSyncAt = recordBackoff(false, false, 0)
+			}
+		}
 		finished := time.Now()
 		run.Status = runStatus
 		if errMsg != "" && run.ErrorSummary == "" {
@@ -1791,7 +1843,7 @@ func (s *Scheduler) executeTaskRun(
 			s.mu.Lock()
 			supDelta := tr.supportsDelta
 			lastFull := tr.lastFullAt
-			w := s.watcher
+			lastPoll := tr.lastPollTime()
 			s.mu.Unlock()
 
 			fullDueAt := finished.Add(fullInterval)
@@ -1823,7 +1875,10 @@ func (s *Scheduler) executeTaskRun(
 				if scanSec <= 0 {
 					scanSec = defaultScanIntervalSec
 				}
-				nextAt := finished.Add(time.Duration(scanSec) * time.Second)
+				nextAt := lastPoll.Add(time.Duration(scanSec) * time.Second)
+				if nextAt.Before(finished) {
+					nextAt = finished
+				}
 				if fullDueAt.Before(nextAt) {
 					nextAt = fullDueAt
 				}
@@ -1871,34 +1926,6 @@ func (s *Scheduler) executeTaskRun(
 	}
 	finishRun := func(runStatus, taskStatus, errMsg string) {
 		finishRunWithNext(runStatus, taskStatus, errMsg, 0)
-	}
-	recordBackoff := func(isPartial, isRateLimited bool, hint time.Duration) int64 {
-		now := time.Now()
-		s.mu.Lock()
-		tr.consecutiveFailures++
-		failures := tr.consecutiveFailures
-		if isPartial {
-			tr.partialRetryPending = true
-		}
-		s.mu.Unlock()
-
-		var delay time.Duration
-		if isPartial {
-			shift := min(failures-1, 5)
-			delay = min(defaultPartialRetryBase<<shift, defaultPartialRetryMax)
-		} else {
-			shift := min(failures-1, 5)
-			delay = min(defaultFailureBackoffBase<<shift, defaultFailureBackoffMax)
-		}
-		if isRateLimited && hint > delay {
-			delay = hint
-		}
-		delay = provider.JitterDuration(delay)
-		nextAt := now.Add(delay)
-		s.mu.Lock()
-		tr.retryAfter = nextAt
-		s.mu.Unlock()
-		return nextAt.Unix()
 	}
 
 	finishIfCanceled := func() bool {
@@ -1983,6 +2010,9 @@ func (s *Scheduler) executeTaskRun(
 
 	s.mu.Lock()
 	tr.supportsDelta = caps.SupportsDelta && !mirror
+	// Continuous watch runs can occupy every scheduler tick. Let the watch run
+	// cover the whole remote tree when the bidirectional poll is due.
+	pollRemote := triggerType == TriggerWatch && spec.Mode == ModeBidirectional && !tr.supportsDelta && tr.pollDue(time.Now())
 	tr.uploadHashAlgo = caps.PreferredHash
 	siblingAlgos := s.siblingUploadHashAlgosLocked(spec, caps.PreferredHash)
 	s.mu.Unlock()
@@ -2081,7 +2111,6 @@ func (s *Scheduler) executeTaskRun(
 	sizeFilter := FileSizeFilter{MinBytes: spec.MinFileSizeBytes, MaxBytes: spec.MaxFileSizeBytes}
 
 	s.mu.Lock()
-	w := s.watcher
 	hasCompletedFull := tr.hasCompletedFull
 	watchSynced := tr.localWatchSynced
 	watchSyncedEpoch := tr.localWatchEpoch
@@ -2095,7 +2124,6 @@ func (s *Scheduler) executeTaskRun(
 		watchEpoch == watchSyncedEpoch && (hasCompletedFull || len(existingLocal) > 0)
 
 	// Decide how much of the local tree must be re-read and record why.
-	var dirty DirtySnapshot
 	localFullReason := ""
 	if triggerType == TriggerWatch || canUseCachedLocal {
 		if w != nil && (triggerType == TriggerWatch || w.HasDirty(spec.ID)) {
@@ -2344,7 +2372,7 @@ func (s *Scheduler) executeTaskRun(
 			// For watch-triggered upload_only and bidirectional runs on non-delta providers,
 			// avoid a full remote BFS on every local save by refreshing only the touched
 			// parent directories (or reusing the cached remote tree under upload_only+local_wins).
-			if triggerType == TriggerWatch && !forceFullScan && !caps.SupportsDelta &&
+			if triggerType == TriggerWatch && !forceFullScan && !pollRemote && !caps.SupportsDelta &&
 				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
 				dirtyDirs := collectDirtyRemoteDirs(dirty.Dirs, dirtyPaths, spec.NormalizeNFC)
 				if dirtyKnown && len(dirtyDirs) > 0 && len(dirtyDirs) <= max(maxPartialWatchDirs, dirty.DirLimit) {
@@ -2558,6 +2586,8 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("persist remote tree: %v", err))
 		return
 	}
+	// The persisted trees now include the changes from this drain.
+	dirty = DirtySnapshot{}
 	// The previous snapshots are no longer needed once the new trees are
 	// persisted. Release them before the executor starts so their maps can be
 	// collected while transfers run.
@@ -2577,18 +2607,24 @@ func (s *Scheduler) executeTaskRun(
 		}
 		s.mu.Unlock()
 	}
-	if remoteFull {
-		fullNow := time.Now()
+	if remoteFull || deferUploadOnlyRemoteScan {
+		scanFinished := time.Now()
 		s.mu.Lock()
-		tr.hasCompletedFull = true
-		if localFull {
-			tr.lastFullAt = fullNow
+		tr.lastPollAttemptAt = time.Time{}
+		if remoteFull {
+			tr.lastPollAt = scanFinished
+			tr.hasCompletedFull = true
+		} else {
+			tr.lastLocalPollAt = scanFinished
+		}
+		if localFull && remoteFull {
+			tr.lastFullAt = scanFinished
 			tr.lastFullAttemptAt = time.Time{}
 		}
 		s.mu.Unlock()
-		if localFull {
+		if localFull && remoteFull {
 			if fr, ok := s.store.(FullRescanStore); ok {
-				if err := fr.UpdateTaskLastFullScanAt(runCtx, spec.ID, fullNow.Unix()); err != nil {
+				if err := fr.UpdateTaskLastFullScanAt(runCtx, spec.ID, scanFinished.Unix()); err != nil {
 					slog.Warn("could not persist task last_full_scan_at", "task_id", spec.ID, "error", err)
 				}
 			}
@@ -2939,9 +2975,6 @@ func (s *Scheduler) persistRunFinalization(ctx context.Context, tr *taskRuntime)
 	}
 	s.mu.Lock()
 	tr.lastDeltaAt = pending.finishedAt
-	if pending.run.TriggerType == TriggerSchedule || !tr.supportsDelta {
-		tr.lastPollAt = pending.finishedAt
-	}
 	tr.finalization = nil
 	if !tr.running {
 		close(tr.idleCh)

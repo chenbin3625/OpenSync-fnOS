@@ -10,7 +10,7 @@
 1. OpenSync 支持的 25 个驱动里，只有 S3、SFTP、SMB 和少数 WebDAV 服务端在协议层有"只传改动部分"的能力。OneDrive、Google Drive、Dropbox 和全部国内网盘的公开或逆向接口都只能整文件上传。"秒传"按整文件哈希命中，文件改了 1 字节就失效。
 2. 开启 rclone crypt 后，任何后端都做不了块级增量。crypt 每次加密都用新的随机 nonce，整份密文都会变。如果为增量而复用 nonce，会破坏 XSalsa20 的安全性。如果改用私有格式，又违背了"100% 标准 rclone crypt 格式"的承诺。
 3. 下载方向（远端改动拉回本地）在所有云盘上都做不了。原因是云盘不提供分块哈希，不把整个文件读一遍，就无法知道远端改了哪一段。
-4. 剩下唯一安全可行的组合是"S3、不加密、上传方向"。这需要约 10–15 人日，还要先改动默认开启的版本历史抓取逻辑，否则省下的上行流量会被一次 1 GB 的下行抵消（见 §4.1）。
+4. 剩下唯一安全可行的组合是"S3、不加密、上传方向"。这需要约 10–15 人日。历史版本归档功能已移除，当前覆盖上传不会额外下载旧文件。
 5. Cloud Sync 同样没有这个能力，不构成竞品差距。
 
 建议的后续动作（都不属于本需求的开发范围）：
@@ -32,11 +32,9 @@
 
 `BaselineEntry`（[types.go:104-125](../internal/engine/types.go)）每个文件只记录一组整文件元数据：本地明文的大小、mtime、dev/ino、整文件哈希；远端的大小（加密时为密文大小）、mtime、整文件哈希和 ETag。数据库里没有任何分块级信息。
 
-### 2.3 版本历史会额外下载一份远端文件
+### 2.3 历史版本归档已移除
 
-版本历史默认开启（[config.go:125](../internal/config/config.go)）。覆盖上传前，只要远端已有同名文件，执行器就会调用 `captureRemoteVersion`（[executor.go:1844-1849](../internal/engine/executor.go)）。`CaptureRemotePath` 用 `backend.Open(ctx, path, 0)` 把远端旧文件整份下载到本地归档（[version_manager.go:265](../internal/api/version_manager.go)）。
-
-因此在默认配置下，修改一个 1 GB 文件并上传，实际产生约 1 GB 下行和 1 GB 上行。下载方向的版本抓取只是本地磁盘复制，不走网络。
+旧版曾在覆盖上传前下载远端文件并写入本地归档。当前实现不再执行这一步，修改一个 1 GB 文件并上传时不会因为版本归档产生额外下行流量。
 
 ## 3. 各云盘的可行性
 
@@ -158,14 +156,13 @@ fnOS 用户主要使用国内网盘（百度、阿里、115、夸克、123 等�
 
 | 方案 | 适用后端 | 上行 | 下行 | 备注 |
 | --- | --- | --- | --- | --- |
-| 现状：整文件上传（版本历史开启，默认） | 所有远端已有该文件的驱动 | 1024 MiB | 1024 MiB | 下行来自 §2.3 的远端旧版本抓取 |
-| 现状：整文件上传（版本历史关闭） | 所有 | 1024 MiB | 0 | |
+| 现状：整文件上传 | 所有 | 1024 MiB | 0 | 当前不执行历史版本抓取 |
 | 现状：整文件下载 | 所有 | 0 | 1024 MiB | 本地版本抓取只是磁盘复制 |
 | 秒传 | 国内网盘、PikPak 等 | 1024 MiB | 0 | 改动后整文件哈希变化，秒传不命中，等同整文件上传 |
 | crypt 加密，任何方案 | 所有 | ≈1024.25 MiB | 同左（下载时） | 密文多 32 B 文件头和每 64 KiB 一个 16 B 标签；nonce 更换后全部密文都变 |
 | S3 `UploadPartCopy`，8 MiB 分片（现有默认） | S3 / 兼容存储 | 8–16 MiB | 0 | 另有约 126 次服务端复制请求，数据不经客户端；前提是版本历史改为服务端复制或跳过 |
 | S3 `UploadPartCopy`，5 MiB 分片（AWS 最小值） | S3 | 5–10 MiB | 0 | 1 GiB / 5 MiB ≈ 205 片 |
-| 同上，但版本历史仍整份下载 | S3 | 8–16 MiB | 1024 MiB | 说明 §4.1 必须先处理 |
+| 旧版同上且整份下载版本 | S3 | 8–16 MiB | 1024 MiB | 仅用于历史数据对比 |
 | 百度 `block_list` 分片去重（如果服务端支持，待实测） | 百度网盘 | 普通 4–8 / 会员 16–32 / 超级会员 32–64 MiB | 0 | 如果不支持则为 1024 MiB |
 | SFTP、SMB 原地写，Apache WebDAV Partial PUT，SabreDAV PATCH | 少数自建服务 | ≈1 MiB（按 64 KiB 对齐为 1–1.06 MiB） | 0 | 非原子，失败会损坏远端；不推荐 |
 | 下载增量（任何云盘） | 云盘不暴露分块哈希 | 0 | 1024 MiB | 无法定位改动段，只能整份下载 |
@@ -221,7 +218,6 @@ fnOS 用户主要使用国内网盘（百度、阿里、115、夸克、123 等�
 
 - [internal/engine/executor.go](../internal/engine/executor.go)：`uploadFile`（1787）、`downloadFileAtomic`（1989）、版本抓取调用（1844–1849）、续传条件（1857）
 - [internal/provider/backend.go](../internal/provider/backend.go)：`Backend` 接口（497–509）、各驱动 `PreferredHash`（130–420）
-- [internal/api/version_manager.go](../internal/api/version_manager.go)：`CaptureRemotePath` 整份下载远端旧版本（265）
 - [internal/provider/s3/](../internal/provider/s3/)：分片默认 8 MiB、最多 10000 片、multipart ETag 视为 `HashNone`
 - [internal/provider/baidupan/upload.go](../internal/provider/baidupan/upload.go)：`precreate` 的 `block_list` 与 `resolvePendingParts`
 - [third_party/rclone/backend/crypt/cipher.go](../third_party/rclone/backend/crypt/cipher.go)：64 KiB 分块、每次加密随机 nonce

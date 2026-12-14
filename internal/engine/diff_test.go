@@ -1011,6 +1011,79 @@ func TestFivePhaseTopologicalOrderAndDirSafety(t *testing.T) {
 	}
 }
 
+func TestCaseInsensitiveEmptyDirectoryLocalWinsConverges(t *testing.T) {
+	opts := defaultTestOpts()
+	opts.Caps.CaseInsensitive = true
+	opts.ConflictPolicy = ConflictLocalWins
+	local := map[string]LocalEntry{
+		"Docs": {RelPath: "Docs", EntryType: EntryDir, Dev: 1, Ino: 10},
+	}
+	remote := map[string]RemoteEntry{
+		"docs": {RelPath: "docs", EntryType: EntryDir, RemoteID: "docs-id"},
+	}
+
+	first := ComputeDiff(nil, local, remote, opts)
+	if len(first.Conflicts) != 1 || first.Conflicts[0].ResolutionApplied != "local_wins" {
+		t.Fatalf("expected one applied local_wins conflict, got %+v", first.Conflicts)
+	}
+	if len(first.Actions) != 2 || first.Actions[0].Type != ActionMoveRemote || !first.Actions[0].IsTempMove ||
+		first.Actions[1].Type != ActionMoveRemote || !first.Actions[1].FromTempMove || first.Actions[1].TargetPath != "Docs" {
+		t.Fatalf("expected remote docs -> temp -> Docs, got %+v", first.Actions)
+	}
+	if len(first.BaselineUpdates) != 0 || len(first.BaselineDeletes) != 0 {
+		t.Fatalf("move convergence should be committed by the move action, got baseline updates=%+v deletes=%v", first.BaselineUpdates, first.BaselineDeletes)
+	}
+
+	// Model the executor's completed move and baseline commit before the next scan.
+	movedRemote := map[string]RemoteEntry{
+		"Docs": {RelPath: "Docs", EntryType: EntryDir, RemoteID: "docs-id"},
+	}
+	baseline := map[string]BaselineEntry{
+		"Docs": mergeBaseline("Docs", BaselineEntry{}, false, local["Docs"], movedRemote["Docs"], opts.Now),
+	}
+	second := ComputeDiff(baseline, local, movedRemote, opts)
+	if len(second.Actions) != 0 || len(second.Conflicts) != 0 || len(second.BaselineUpdates) != 0 || len(second.BaselineDeletes) != 0 {
+		t.Fatalf("expected second pass to converge after the move, got actions=%+v conflicts=%+v updates=%+v deletes=%v",
+			second.Actions, second.Conflicts, second.BaselineUpdates, second.BaselineDeletes)
+	}
+}
+
+func TestCaseInsensitiveNonEmptyDirectoryLocalWinsRemainsPending(t *testing.T) {
+	opts := defaultTestOpts()
+	opts.Caps.CaseInsensitive = true
+	opts.ConflictPolicy = ConflictLocalWins
+	local := map[string]LocalEntry{
+		"Docs":   {RelPath: "Docs", EntryType: EntryDir, Dev: 1, Ino: 10},
+		"Docs/a": locFile("Docs/a", 1, 100, "ha", 11),
+	}
+	remote := map[string]RemoteEntry{
+		"docs":   {RelPath: "docs", EntryType: EntryDir, RemoteID: "docs-id"},
+		"docs/b": remFile("docs/b", 1, 100, "hb", "b-id"),
+	}
+
+	res := ComputeDiff(nil, local, remote, opts)
+	if len(res.Actions) != 0 {
+		t.Fatalf("non-empty directory collision must remain pending without unsafe actions, got %+v", res.Actions)
+	}
+	if len(res.Conflicts) != 1 || res.Conflicts[0].ResolutionApplied != "skipped" {
+		t.Fatalf("expected one explicit skipped conflict, got %+v", res.Conflicts)
+	}
+}
+
+func TestReconcileDirectoriesPreservesSparseDescendant(t *testing.T) {
+	remote := map[string]RemoteEntry{
+		"a/b/file.txt": remFile("a/b/file.txt", 1, 100, "h", "r"),
+	}
+	rmdirs := []Action{
+		{Phase: PhaseRmdir, Type: ActionDeleteRemote, RelPath: "a", EntryType: EntryDir},
+		{Phase: PhaseRmdir, Type: ActionDeleteRemote, RelPath: "a/b", EntryType: EntryDir},
+	}
+	_, kept := reconcileDirectories(nil, remote, nil, nil, nil, nil, rmdirs, func(string) bool { return false })
+	if len(kept) != 0 {
+		t.Fatalf("sparse surviving descendant must protect both ancestor rmdirs, got %+v", kept)
+	}
+}
+
 func TestConflictCopyPathNaming(t *testing.T) {
 	tests := []struct {
 		rel   string
@@ -1091,6 +1164,79 @@ func TestMassDeleteGuard(t *testing.T) {
 		res := ComputeDiff(base, loc, rem, opts)
 		if res.CircuitOpen {
 			t.Fatalf("expected CircuitOpen=false when BypassMassDeleteGuard=true")
+		}
+	})
+
+	t.Run("empty_baseline_type_replacement_trips_in_each_sync_direction", func(t *testing.T) {
+		buildTypeReplacement := func(localDir bool, fileCount int) (map[string]LocalEntry, map[string]RemoteEntry) {
+			local := make(map[string]LocalEntry, fileCount+1)
+			remote := make(map[string]RemoteEntry, fileCount+1)
+			if localDir {
+				local["item"] = LocalEntry{RelPath: "item", EntryType: EntryDir}
+				remote["item"] = remFile("item", 10, 100, "remote-file", "remote-item")
+				for i := 0; i < fileCount; i++ {
+					p := fmt.Sprintf("item/f%03d.txt", i)
+					local[p] = locFile(p, 10, 100, fmt.Sprintf("local-%03d", i), uint64(i+1))
+				}
+				return local, remote
+			}
+			local["item"] = locFile("item", 10, 100, "local-file", 1)
+			remote["item"] = RemoteEntry{RelPath: "item", EntryType: EntryDir, RemoteID: "remote-item"}
+			for i := 0; i < fileCount; i++ {
+				p := fmt.Sprintf("item/f%03d.txt", i)
+				remote[p] = remFile(p, 10, 100, fmt.Sprintf("remote-%03d", i), fmt.Sprintf("remote-%03d", i))
+			}
+			return local, remote
+		}
+
+		tests := []struct {
+			name      string
+			mode      SyncMode
+			policy    ConflictPolicy
+			localDir  bool
+			wantLocal int
+			wantRem   int
+		}{
+			{name: "bidirectional_local_wins", mode: ModeBidirectional, policy: ConflictLocalWins, wantRem: 50},
+			{name: "upload_only_local_wins", mode: ModeUploadOnly, policy: ConflictLocalWins, wantRem: 50},
+			{name: "download_only_remote_wins", mode: ModeDownloadOnly, policy: ConflictRemoteWins, localDir: true, wantLocal: 50},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				local, remote := buildTypeReplacement(tc.localDir, 50)
+				opts := defaultTestOpts()
+				opts.Mode = tc.mode
+				opts.ConflictPolicy = tc.policy
+				res := ComputeDiff(nil, local, remote, opts)
+				if !res.CircuitOpen {
+					t.Fatalf("expected empty-baseline delete guard to trip, actions=%+v", res.Actions)
+				}
+				if res.BaselineFileCount != 0 || res.LocalDeleteCount != tc.wantLocal || res.RemoteDeleteCount != tc.wantRem {
+					t.Fatalf("unexpected delete metadata: %+v", res)
+				}
+			})
+		}
+	})
+
+	t.Run("empty_baseline_type_replacement_uses_directory_threshold", func(t *testing.T) {
+		local := map[string]LocalEntry{
+			"item": locFile("item", 10, 100, "local-file", 1),
+		}
+		remote := map[string]RemoteEntry{
+			"item": {RelPath: "item", EntryType: EntryDir, RemoteID: "remote-item"},
+		}
+		for i := 0; i < 10; i++ {
+			p := fmt.Sprintf("item/f%03d.txt", i)
+			remote[p] = remFile(p, 10, 100, fmt.Sprintf("remote-%03d", i), fmt.Sprintf("remote-%03d", i))
+		}
+		opts := defaultTestOpts()
+		opts.ConflictPolicy = ConflictLocalWins
+		res := ComputeDiff(nil, local, remote, opts)
+		if !res.CircuitOpen || !strings.Contains(res.CircuitReason, "整目录删除保护") {
+			t.Fatalf("expected empty-baseline whole-directory guard, got open=%v reason=%q", res.CircuitOpen, res.CircuitReason)
+		}
+		if res.RemoteDeleteCount != 10 {
+			t.Fatalf("remote delete count = %d, want 10", res.RemoteDeleteCount)
 		}
 	})
 }

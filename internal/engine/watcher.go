@@ -71,6 +71,10 @@ type DirtySnapshot struct {
 	Reason    string     // why Dirs or Overflow were used
 	PathLimit int
 	DirLimit  int
+
+	registration *watchedTask
+	pathTypes    map[string]bool
+	mergedPaths  int
 }
 
 // Empty reports whether no local change was recorded.
@@ -906,7 +910,7 @@ func (w *LocalWatcher) TakeDirty(taskID string) DirtySnapshot {
 	if !ok {
 		return DirtySnapshot{Overflow: true, Reason: "任务未注册本地实时监听"}
 	}
-	snap := DirtySnapshot{Overflow: wt.dirtyOverflow}
+	snap := DirtySnapshot{Overflow: wt.dirtyOverflow, registration: wt}
 	snap.PathLimit, snap.DirLimit = w.dirtyLimitsLocked(wt)
 	switch {
 	case wt.dirtyOverflow:
@@ -917,6 +921,7 @@ func (w *LocalWatcher) TakeDirty(taskID string) DirtySnapshot {
 			snap.Dirs = append(snap.Dirs, DirtyDir{RelPath: p, Recursive: recursive})
 		}
 		slices.SortFunc(snap.Dirs, func(a, b DirtyDir) int { return strings.Compare(a.RelPath, b.RelPath) })
+		snap.mergedPaths = wt.dirtyMerged
 		snap.Reason = fmt.Sprintf("本地变更 %d 个路径超过逐个跟踪上限 %d，合并为 %d 个目录扫描", wt.dirtyMerged, snap.PathLimit, len(snap.Dirs))
 	case len(wt.dirtyRelPaths) > 0:
 		snap.Paths = make([]string, 0, len(wt.dirtyRelPaths))
@@ -924,9 +929,48 @@ func (w *LocalWatcher) TakeDirty(taskID string) DirtySnapshot {
 			snap.Paths = append(snap.Paths, p)
 		}
 		sort.Strings(snap.Paths)
+		snap.pathTypes = wt.dirtyRelPaths
+		wt.dirtyRelPaths = make(map[string]bool)
 	}
 	wt.resetDirty()
 	return snap
+}
+
+// restoreDirty puts back changes from an unfinished scan and keeps any events
+// recorded since the drain. A replaced watch has its own dirty state.
+func (w *LocalWatcher) restoreDirty(taskID string, snap DirtySnapshot) {
+	if snap.registration == nil || snap.Empty() {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	wt := w.tasks[taskID]
+	if w.closed || wt != snap.registration || wt.dirtyOverflow {
+		return
+	}
+	if snap.Overflow {
+		wt.setDirtyOverflow(snap.Reason)
+		return
+	}
+	pathLimit, dirLimit := w.dirtyLimitsLocked(wt)
+	if len(snap.Dirs) == 0 {
+		for path, isDir := range snap.pathTypes {
+			wt.recordDirtyLocked(path, isDir, pathLimit, dirLimit)
+		}
+		return
+	}
+	for _, dir := range snap.Dirs {
+		if !wt.addDirtyDirLocked(dir.RelPath, dir.Recursive, dirLimit) {
+			return
+		}
+	}
+	wt.dirtyMerged += snap.mergedPaths - len(snap.Dirs)
+	for path, isDir := range wt.dirtyRelPaths {
+		if !wt.mergeDirtyDirLocked(path, isDir, dirLimit) {
+			return
+		}
+	}
+	clear(wt.dirtyRelPaths)
 }
 
 func (wt *watchedTask) resetDirty() {
@@ -977,6 +1021,10 @@ func (wt *watchedTask) mergeDirtyDirLocked(relPath string, isDir bool, dirLimit 
 		}
 		dir, recursive = relPath, true
 	}
+	return wt.addDirtyDirLocked(dir, recursive, dirLimit)
+}
+
+func (wt *watchedTask) addDirtyDirLocked(dir string, recursive bool, dirLimit int) bool {
 	wt.dirtyMerged++
 	if prev, ok := wt.dirtyDirs[dir]; ok {
 		wt.dirtyDirs[dir] = prev || recursive

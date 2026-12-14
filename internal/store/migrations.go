@@ -299,27 +299,8 @@ UPDATE sync_tasks SET delta_interval_sec = 0 WHERE delta_interval_sec = 120;
 	{
 		version: 11,
 		name:    "app_managed_file_version_history",
-		sql: `
-CREATE TABLE IF NOT EXISTS file_versions (
-    id             TEXT PRIMARY KEY,
-    task_id        TEXT NOT NULL REFERENCES sync_tasks(id) ON DELETE CASCADE,
-    rel_path       TEXT NOT NULL,
-    side           TEXT NOT NULL,
-    captured_at    INTEGER NOT NULL,
-    size           INTEGER NOT NULL DEFAULT 0,
-    hash_algo      TEXT NOT NULL DEFAULT 'sha256',
-    hash           TEXT NOT NULL DEFAULT '',
-    storage_key    TEXT NOT NULL,
-    source_action  TEXT NOT NULL DEFAULT '',
-    run_id         TEXT NOT NULL DEFAULT '',
-    content_type   TEXT NOT NULL DEFAULT 'file',
-    status         TEXT NOT NULL DEFAULT 'ready',
-    metadata_json  TEXT NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS idx_file_versions_task_path ON file_versions(task_id, rel_path, side, captured_at DESC);
-CREATE INDEX IF NOT EXISTS idx_file_versions_task_time ON file_versions(task_id, captured_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_file_versions_time ON file_versions(captured_at DESC, id DESC);
-`,
+		// Retained as a migration marker for databases upgraded from releases
+		// that created the file_versions table.
 	},
 	{
 		version: 12,
@@ -499,6 +480,16 @@ CREATE INDEX IF NOT EXISTS idx_local_snapshot ON tree_local(task_id, snapshot_id
 		version: 27,
 		name:    "task_mirror_pending",
 		sql:     `ALTER TABLE sync_tasks ADD COLUMN mirror_pending INTEGER NOT NULL DEFAULT 0;`,
+	},
+	{
+		version: 28,
+		name:    "remove_file_version_history",
+		sql: `
+DROP TABLE IF EXISTS file_versions;
+UPDATE app_settings
+SET value_json = json_remove(value_json, '$.version_history_enabled', '$.version_retention_days', '$.version_max_per_path')
+WHERE key = 'global' AND json_valid(value_json);
+`,
 	},
 }
 

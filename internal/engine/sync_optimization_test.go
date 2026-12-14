@@ -237,6 +237,81 @@ func TestWatchUploadOnlyUsesPartialDirScanNotFullBFS(t *testing.T) {
 	}
 }
 
+func TestWatchRetriesFailedRemoteScanWithoutNewChanges(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	writeLocalFile(t, root, "docs/original.txt", "original")
+	const taskID = "watch-retry"
+	store := newMockStateStore()
+	store.addTask(TaskSpec{
+		ID: taskID, RemoteID: "remote", LocalPath: root, RemotePath: "/backup",
+		Mode: ModeUploadOnly, ConflictPolicy: ConflictLocalWins, DeletePolicy: DeleteIgnore,
+		Enabled: true, WatchEnabled: true,
+	})
+	mock := newMockBackend(provider.Capabilities{PreferredHash: provider.HashMD5})
+	var offline atomic.Bool
+	backend := &spyBackend{
+		mockBackend: mock,
+		listFn: func(ctx context.Context, dir string) ([]provider.RemoteEntry, error) {
+			if offline.Load() {
+				return nil, errors.New("connection reset by peer")
+			}
+			return mock.List(ctx, dir)
+		},
+	}
+	sched := NewScheduler(store, backend, nil, WithTickInterval(time.Hour),
+		WithWatcherConfig(WatcherConfig{DebounceWindow: time.Hour}))
+	defer sched.Stop()
+	if err := sched.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runAndWait(t, sched, taskID)
+
+	// Inject one watch event at the scheduling boundary for deterministic timing.
+	rel := "docs/pending.txt"
+	abs := filepath.Join(root, rel)
+	sched.watcher.Suppress(abs, time.Hour)
+	writeLocalFile(t, root, rel, "pending upload")
+	sched.watcher.markTaskDirty(taskID, abs, rel, false)
+	offline.Store(true)
+	sched.handleWatchDirty(taskID)
+	waitIdle(t, sched, taskID)
+	if run := store.lastRun(); run.TriggerType != TriggerWatch || run.Status != RunStatusFailed {
+		t.Fatalf("watch scan should fail while offline, got %+v", run)
+	}
+	if !sched.watcher.HasDirty(taskID) {
+		t.Fatal("failed scan lost the drained watch changes")
+	}
+	sched.mu.Lock()
+	retryAfter := sched.tasks[taskID].retryAfter
+	sched.mu.Unlock()
+	if !time.Now().Before(retryAfter) {
+		t.Fatalf("failed scan should set a future retry time, got %v", retryAfter)
+	}
+
+	offline.Store(false)
+	sched.triggerDueTasks(time.Now())
+	waitIdle(t, sched, taskID)
+	if runs := store.getRuns(); len(runs) != 2 {
+		t.Fatalf("expected retry to wait for backoff, got %+v", runs)
+	}
+	// Move the existing backoff deadline into the past to exercise the next tick.
+	sched.mu.Lock()
+	sched.tasks[taskID].retryAfter = time.Now().Add(-time.Second)
+	sched.mu.Unlock()
+	sched.triggerDueTasks(time.Now())
+	waitIdle(t, sched, taskID)
+	if run := store.lastRun(); run.TriggerType != TriggerWatch || run.Status != RunStatusSuccess || run.LocalScanType != LocalScanIncremental {
+		t.Fatalf("expected a successful incremental retry, got %+v", run)
+	}
+	if data, ok := mock.readFile(rel); !ok || string(data) != "pending upload" {
+		t.Fatalf("restored watch change was not uploaded, got %q", data)
+	}
+	if sched.watcher.HasDirty(taskID) {
+		t.Fatal("successful retry did not consume the watch changes")
+	}
+}
+
 func TestRateLimitCircuitBreakerStopsHammeringAndSetsBackoff(t *testing.T) {
 	root := t.TempDir()
 	for i := 0; i < 10; i++ {
@@ -533,6 +608,7 @@ func TestWatchBidirectionalUsesPartialDirScanNotFullBFS(t *testing.T) {
 	root := t.TempDir()
 	writeLocalFile(t, root, "photos/2025/a.jpg", "old-photo")
 	writeLocalFile(t, root, "docs/readme.txt", "doc")
+	const scanInterval = 30 * time.Minute
 
 	backend := &spyBackend{
 		mockBackend: newMockBackend(provider.Capabilities{
@@ -554,14 +630,13 @@ func TestWatchBidirectionalUsesPartialDirScanNotFullBFS(t *testing.T) {
 		Mode:            ModeBidirectional,
 		ConflictPolicy:  ConflictKeepBothRenameLocal,
 		DeletePolicy:    DeletePropagate,
-		ScanIntervalSec: 1800,
+		ScanIntervalSec: int(scanInterval / time.Second),
 		WatchEnabled:    true,
 		Enabled:         true,
 	})
 
 	sched := NewScheduler(store, backend, nil, WithTickInterval(time.Hour), WithWatcherConfig(WatcherConfig{
-		DebounceWindow:  40 * time.Millisecond,
-		StabilityWindow: 20 * time.Millisecond,
+		DebounceWindow: time.Hour,
 	}))
 	if err := sched.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -575,6 +650,12 @@ func TestWatchBidirectionalUsesPartialDirScanNotFullBFS(t *testing.T) {
 	}
 	photosBefore := backend.listCount("photos/2025")
 	docsBefore := backend.listCount("docs")
+	backend.mockBackend.seedFile("photos/2025/remote.jpg", []byte("new remote photo"), time.Now())
+	sched.mu.Lock()
+	tr := sched.tasks["bidi-non-delta"]
+	lastPoll := tr.lastPollAt
+	lastFullAttempt := tr.lastFullAttemptAt
+	sched.mu.Unlock()
 
 	// Mark only docs/new.txt dirty via watcher and trigger watch run in bidirectional mode.
 	writeLocalFile(t, root, "docs/new.txt", "fresh-doc")
@@ -603,6 +684,34 @@ func TestWatchBidirectionalUsesPartialDirScanNotFullBFS(t *testing.T) {
 	}
 	if store.deltaLocalCalls.Load() == 0 || store.deltaRemoteCalls.Load() == 0 {
 		t.Fatalf("expected ApplyLocalTreeDelta and ApplyRemoteTreeDelta to be called")
+	}
+	sched.mu.Lock()
+	pollAfterWatch, fullAttemptAfterWatch := tr.lastPollAt, tr.lastFullAttemptAt
+	sched.mu.Unlock()
+	if pollAfterWatch != lastPoll || fullAttemptAfterWatch != lastFullAttempt {
+		t.Fatalf("partial watch advanced scan times: poll %v -> %v, full attempt %v -> %v",
+			lastPoll, pollAfterWatch, lastFullAttempt, fullAttemptAfterWatch)
+	}
+
+	// Another local change arrives before the next tick, with the remote poll now due.
+	sched.mu.Lock()
+	tr.lastPollAt = time.Now().Add(-scanInterval)
+	sched.mu.Unlock()
+	path := writeLocalFile(t, root, "docs/another.txt", "another local change")
+	sched.watcher.markTaskDirty("bidi-non-delta", path, "docs/another.txt", false)
+	sched.handleWatchDirty("bidi-non-delta")
+	waitIdle(t, sched, "bidi-non-delta")
+	if data, err := os.ReadFile(filepath.Join(root, "photos/2025/remote.jpg")); err != nil || string(data) != "new remote photo" {
+		t.Fatalf("due remote poll missed an unrelated directory: data=%q err=%v", data, err)
+	}
+	if run := store.lastRun(); run.TriggerType != TriggerWatch || run.LocalScanType != LocalScanIncremental || run.DownloadedCnt != 1 {
+		t.Fatalf("expected a watch run with local incremental scan and remote download, got %+v", run)
+	}
+	sched.mu.Lock()
+	pollAfterFull := tr.lastPollAt
+	sched.mu.Unlock()
+	if !pollAfterFull.After(lastPoll) {
+		t.Fatalf("complete remote poll did not advance lastPollAt: %v -> %v", lastPoll, pollAfterFull)
 	}
 }
 

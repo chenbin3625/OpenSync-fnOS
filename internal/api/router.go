@@ -50,7 +50,6 @@ type Server struct {
 	wsHub         *WSHub
 	factory       *provider.Factory
 	scheduler     *engine.Scheduler
-	versions      *FileVersionManager
 	oauthSessions *oauthSessionStore
 	updateChecker *UpdateChecker
 	settingsMu    sync.Mutex
@@ -90,7 +89,6 @@ func NewServer(devMode bool, gatewayPrefix string, st *store.Store, cipher *conf
 		cipher:        cipher,
 		fnosMgr:       fnosMgr,
 		wsHub:         NewWSHub(),
-		versions:      NewFileVersionManager(st),
 		oauthSessions: newOAuthSessionStore(),
 		updateChecker: newUpdateChecker(),
 	}
@@ -105,11 +103,6 @@ func (s *Server) WSHub() *WSHub {
 func (s *Server) SetRuntime(factory *provider.Factory, scheduler *engine.Scheduler) {
 	s.factory = factory
 	s.scheduler = scheduler
-}
-
-// VersionManager exposes the app-managed version archive manager to the scheduler.
-func (s *Server) VersionManager() *FileVersionManager {
-	return s.versions
 }
 
 // Close releases background WebSocket and auth session resources.
@@ -232,9 +225,6 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/conflicts/{id}/resolve", s.handleResolveConflict)
 	protected.HandleFunc("GET /api/v1/logs", s.handleListLogs)
 	protected.HandleFunc("GET /api/v1/transfers/active", s.handleActiveTransfers)
-	protected.HandleFunc("GET /api/v1/versions", s.handleListFileVersions)
-	protected.HandleFunc("GET /api/v1/tasks/{id}/versions/target", s.handleVersionTargets)
-	protected.HandleFunc("POST /api/v1/versions/{id}/restore", s.handleRestoreFileVersion)
 
 	// Phase 3 endpoints (task editing, log search, today stats, redacted diagnostics zip, maintenance cleanup)
 	s.RegisterPhase3Routes(protected)
@@ -359,12 +349,6 @@ func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError
 	}
 	if settings.TrashRetentionDays < 1 {
 		settings.TrashRetentionDays = 14
-	}
-	if settings.VersionRetentionDays < 1 || settings.VersionRetentionDays > 3650 {
-		return &settingsValidationError{code: "INVALID_VERSION_RETENTION_DAYS", message: "版本历史保留天数必须在 1 到 3650 天之间"}
-	}
-	if settings.VersionMaxPerPath < 1 || settings.VersionMaxPerPath > 100 {
-		return &settingsValidationError{code: "INVALID_VERSION_MAX_PER_PATH", message: "每个文件保留的版本数必须在 1 到 100 之间"}
 	}
 	if settings.FullRescanIntervalDays < 1 {
 		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays

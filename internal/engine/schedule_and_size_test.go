@@ -109,6 +109,47 @@ func TestSchedulerResumesWhenScheduleAllows(t *testing.T) {
 	}
 }
 
+func TestSchedulerConsumesWatchChangesWhenScheduleAllows(t *testing.T) {
+	ctx := t.Context()
+	spec := TaskSpec{
+		ID: "scheduled-watch", RemoteID: "remote", LocalPath: t.TempDir(), RemotePath: "/sync",
+		Mode: ModeUploadOnly, Enabled: true, WatchEnabled: true,
+		ScheduleEnabled: true, ScheduleGrid: makeEngineScheduleGrid(false),
+	}
+	store := newMockStateStore()
+	store.addTask(spec)
+	backend := newMockBackend(provider.DefaultCapabilities(provider.DriverWebDAV))
+	sched := NewScheduler(store, backend, nil, WithTickInterval(time.Hour),
+		WithWatcherConfig(WatcherConfig{DebounceWindow: time.Hour}))
+	defer sched.Stop()
+	if err := sched.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runAndWait(t, sched, spec.ID)
+	path := writeLocalFile(t, spec.LocalPath, "pending.txt", "content")
+	sched.watcher.markTaskDirty(spec.ID, path, "pending.txt", false)
+	sched.handleWatchDirty(spec.ID)
+	sched.triggerDueTasks(time.Now())
+	waitIdle(t, sched, spec.ID)
+	if runs := store.getRuns(); len(runs) != 1 {
+		t.Fatalf("expected only the initial manual run during the closed window, got %+v", runs)
+	}
+
+	spec.ScheduleGrid = makeEngineScheduleGrid(true)
+	store.addTask(spec)
+	if err := sched.ReloadTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sched.triggerDueTasks(time.Now())
+	waitIdle(t, sched, spec.ID)
+	if run := store.lastRun(); run.TriggerType != TriggerWatch || run.Status != RunStatusSuccess {
+		t.Fatalf("expected a watch run when the window reopened, got %+v", run)
+	}
+	if data, ok := backend.readFile("pending.txt"); !ok || string(data) != "content" {
+		t.Fatalf("file created during the closed window was not uploaded, got %q", data)
+	}
+}
+
 func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

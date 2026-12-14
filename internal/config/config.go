@@ -85,9 +85,6 @@ type AppSettings struct {
 	LogRetentionDays       int                `json:"log_retention_days"`
 	LogRetentionMaxEntries int                `json:"log_retention_max_entries"`
 	TrashRetentionDays     int                `json:"trash_retention_days"`
-	VersionHistoryEnabled  bool               `json:"version_history_enabled"`
-	VersionRetentionDays   int                `json:"version_retention_days"`
-	VersionMaxPerPath      int                `json:"version_max_per_path"`
 	FullRescanIntervalDays int                `json:"full_rescan_interval_days"`
 	SyncFoldersPerRemote   int                `json:"sync_folders_per_remote"`
 	TransferMemoryMB       int                `json:"transfer_memory_mb"`
@@ -206,9 +203,6 @@ func DefaultAppSettings() AppSettings {
 		LogRetentionDays:           30,
 		LogRetentionMaxEntries:     100000,
 		TrashRetentionDays:         14,
-		VersionHistoryEnabled:      true,
-		VersionRetentionDays:       30,
-		VersionMaxPerPath:          15,
 		FullRescanIntervalDays:     DefaultFullRescanIntervalDays,
 		SyncFoldersPerRemote:       DefaultSyncFoldersPerRemote,
 		AuditIntervalDays:          0,

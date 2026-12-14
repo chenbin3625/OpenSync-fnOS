@@ -140,6 +140,60 @@ func TestWholeDirectoryDeleteGuard(t *testing.T) {
 	})
 }
 
+func TestEmptyBaselineTypeReplacementDeleteGuard(t *testing.T) {
+	localRoot := t.TempDir()
+	writeLocalFile(t, localRoot, "item", "local replacement")
+	store := newMockStateStore()
+	backend := newMockBackend(provider.Capabilities{
+		HasFileID:          true,
+		SupportsServerMove: true,
+		SupportsSetModTime: true,
+		PreferredHash:      provider.HashMD5,
+		DefaultConcurrency: 4,
+	})
+	for i := 0; i < 50; i++ {
+		backend.seedFile(fmt.Sprintf("item/f%03d.txt", i), []byte(fmt.Sprintf("remote-%d", i)), time.Now().UTC())
+	}
+	store.addTask(TaskSpec{
+		ID: "task-empty-baseline", RemoteID: "rem-1", LocalPath: localRoot, RemotePath: "/dir",
+		Mode: ModeBidirectional, ConflictPolicy: ConflictLocalWins, DeletePolicy: DeletePropagate,
+		Concurrency: 4, Enabled: true,
+	})
+	sched := NewScheduler(store, backend, &mockEventSink{})
+	defer sched.Stop()
+
+	runAndWait(t, sched, "task-empty-baseline")
+	run := store.lastRun()
+	if run.Status != RunStatusCircuitOpen || store.statusOf("task-empty-baseline") != StatusCircuitOpen {
+		t.Fatalf("run = %+v, task status %q; want circuit_open", run, store.statusOf("task-empty-baseline"))
+	}
+	planID := sched.DeletePlanID("task-empty-baseline")
+	if planID == "" {
+		t.Fatal("expected a deletion plan for the empty-baseline type replacement")
+	}
+	for i := 0; i < 50; i++ {
+		if _, ok := backend.readFile(fmt.Sprintf("item/f%03d.txt", i)); !ok {
+			t.Fatalf("remote file %d was deleted before approval", i)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sched.ApproveCircuit(ctx, "task-empty-baseline", planID); err != nil {
+		t.Fatalf("ApproveCircuit: %v", err)
+	}
+	if err := sched.WaitTaskIdle(ctx, "task-empty-baseline"); err != nil {
+		t.Fatal(err)
+	}
+	if run := store.lastRun(); run.Status != RunStatusSuccess || run.DeletedCnt != 51 {
+		t.Fatalf("approved run = %+v, want the directory and all 50 files deleted", run)
+	}
+	// A type replacement installs the new entry in the round after deletion.
+	runAndWait(t, sched, "task-empty-baseline")
+	if data, ok := backend.readFile("item"); !ok || string(data) != "local replacement" {
+		t.Fatalf("approved replacement = %q, exists=%v", data, ok)
+	}
+}
+
 func TestWholeDirectoryDeleteCircuitAndApprove(t *testing.T) {
 	localRoot := t.TempDir()
 	store := newMockStateStore()

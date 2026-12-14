@@ -333,19 +333,35 @@ def docker_release(cfg: dict, tag: str, version: str, commit: str, date: str, ou
 def write_notes(cfg: dict, tag: str, version: str, outdir: Path, docker_info: dict | None) -> Path:
     proc = run(["git", "describe", "--tags", "--abbrev=0", "HEAD"], capture=True, check=False)
     previous = (proc.stdout or "").strip()
-    lines = [f"## {tag}", ""]
-    if previous and previous != tag:
-        log_args = [f"{previous}..HEAD"]
-        lines.append(f"Changes since {previous}:")
+    notes = ""
+    if changelog := cfg.get("changelog"):
+        path = ROOT / changelog
+        if path.is_file():
+            match = re.search(
+                rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## |\Z)",
+                path.read_text(encoding="utf-8"),
+                re.MULTILINE | re.DOTALL,
+            )
+            if match:
+                notes = re.sub(r"(?:^|\n)---$", "", match[1].strip()).rstrip()
+
+    if notes:
+        lines = [notes]
     else:
-        log_args = ["-n", "20"]
-        lines.append("Recent changes:")
-    lines.append("")
-    commits = run(["git", "log", "--no-merges", "--pretty=format:- %s (%h)", *log_args], capture=True).stdout or ""
-    changes = [line for line in commits.splitlines() if not line.startswith("- chore(release):")]
-    lines.extend(changes or ["- No changes recorded."])
+        lines = [f"## {tag}", ""]
+        if previous and previous != tag:
+            log_args = [f"{previous}..HEAD"]
+            lines.append(f"Changes since {previous}:")
+        else:
+            log_args = ["-n", "20"]
+            lines.append("Recent changes:")
+        lines.append("")
+        commits = run(["git", "log", "--no-merges", "--pretty=format:- %s (%h)", *log_args], capture=True).stdout or ""
+        changes = [line for line in commits.splitlines() if not line.startswith("- chore(release):")]
+        lines.extend(changes or ["- No changes recorded."])
     if cfg.get("provider") == "github" and cfg.get("github_repo") and previous and previous != tag:
-        lines.extend(["", f"Full Changelog: https://github.com/{cfg['github_repo']}/compare/{previous}...{tag}"])
+        label = "完整变更" if notes else "Full Changelog"
+        lines.extend(["", f"[{label}](https://github.com/{cfg['github_repo']}/compare/{previous}...{tag})"])
     if docker_info:
         lines.extend(["", "## Container image", "", f"- `{docker_info['image']}:{tag}@{docker_info['digest']}`"])
     path = outdir / "RELEASE_NOTES.md"

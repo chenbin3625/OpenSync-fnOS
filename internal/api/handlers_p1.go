@@ -496,10 +496,10 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		return false, err
 	}
 
-	relLocalActual, relRemoteActual := s.resolveVersionActualPaths(opCtx, task, relClean)
+	relLocalActual, relRemoteActual := s.resolveTaskActualPaths(opCtx, task, relClean)
 	copyLocalActual, copyRemoteActual := relClean, relClean
 	if copyClean != "" {
-		copyLocalActual, copyRemoteActual = s.resolveVersionActualPaths(opCtx, task, copyClean)
+		copyLocalActual, copyRemoteActual = s.resolveTaskActualPaths(opCtx, task, copyClean)
 	}
 
 	if copyClean == "" {
@@ -635,6 +635,54 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		}
 	}
 	return false, commitBaseline([]store.TreeBaselineRow{*winner}, []string{copyClean})
+}
+
+func (s *Server) openTaskBackend(ctx context.Context, task store.SyncTask) (store.Remote, provider.Backend, error) {
+	rem, err := s.store.GetRemote(ctx, s.cipher, task.RemoteID)
+	if err != nil {
+		return store.Remote{}, nil, fmt.Errorf("load remote: %w", err)
+	}
+	backend, err := s.openRemoteBackend(ctx, rem, task.RemotePath,
+		task.CompressionEnabled, task.CompressionMode, task.CompressionLevel)
+	if err != nil {
+		return store.Remote{}, nil, fmt.Errorf("open remote backend: %w", err)
+	}
+	return rem, backend, nil
+}
+
+func (s *Server) resolveTaskActualPaths(ctx context.Context, task store.SyncTask, logicalRel string) (localActual, remoteActual string) {
+	localActual = logicalRel
+	remoteActual = logicalRel
+	if !task.NormalizeNFC || s == nil || s.store == nil || logicalRel == "" {
+		return localActual, remoteActual
+	}
+	if localTree, err := s.store.LoadLocalTree(ctx, task.ID); err == nil {
+		if row, ok := localTree[logicalRel]; ok && row.RawRelPath != "" {
+			localActual = row.RawRelPath
+		} else {
+			ancs := engine.AncestorDirs(logicalRel)
+			for i := len(ancs) - 1; i >= 0; i-- {
+				if row, ok := localTree[ancs[i]]; ok && row.RawRelPath != "" {
+					localActual = row.RawRelPath + strings.TrimPrefix(logicalRel, ancs[i])
+					break
+				}
+			}
+		}
+	}
+	if remoteTree, err := s.store.LoadRemoteTree(ctx, task.ID); err == nil {
+		if row, ok := remoteTree[logicalRel]; ok && row.RawRelPath != "" {
+			remoteActual = row.RawRelPath
+		} else {
+			ancs := engine.AncestorDirs(logicalRel)
+			for i := len(ancs) - 1; i >= 0; i-- {
+				if row, ok := remoteTree[ancs[i]]; ok && row.RawRelPath != "" {
+					remoteActual = row.RawRelPath + strings.TrimPrefix(logicalRel, ancs[i])
+					break
+				}
+			}
+		}
+	}
+	return localActual, remoteActual
 }
 
 func conflictLocalFile(root *os.Root, rel string, version *store.TreeBaselineRow) (os.FileInfo, error) {

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
@@ -315,9 +316,73 @@ func TestDeleteWithoutBatchCapabilityUnchanged(t *testing.T) {
 	}
 }
 
+func TestSingleRemoteDeleteRetriesBaselineCommit(t *testing.T) {
+	root := t.TempDir()
+	path := writeLocalFile(t, root, "deleted.txt", "remove this file")
+	store := &deleteCommitRetryStore{mockStateStore: newMockStateStore()}
+	backend := newCountingPlainBackend()
+	const taskID = "delete-commit-retry"
+	store.addTask(TaskSpec{
+		ID: taskID, RemoteID: "remote", LocalPath: root, RemotePath: "/backup",
+		Mode: ModeUploadOnly, ConflictPolicy: ConflictKeepBothRenameLocal, DeletePolicy: DeletePropagate,
+		MassDeleteThreshold: 2.0, Enabled: true,
+	})
+	sched := NewScheduler(store, backend, nil)
+	defer sched.Stop()
+	sched.executor.retryBaseBackoff = time.Millisecond
+	runAndWait(t, sched, taskID)
+	if _, ok := backend.readFile("deleted.txt"); !ok {
+		t.Fatal("initial run did not upload the file")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	runAndWait(t, sched, taskID)
+	if run := store.lastRun(); run.Status != RunStatusSuccess || run.DeletedCnt != 1 || run.FailedCnt != 0 {
+		t.Fatalf("expected one successful deletion, got %+v", run)
+	}
+	if calls, commits := backend.deleteCalls.Load(), store.deleteCommits.Load(); calls != 1 || commits != 2 {
+		t.Fatalf("remote delete calls = %d, baseline commit attempts = %d, want 1 and 2", calls, commits)
+	}
+	if _, ok := backend.readFile("deleted.txt"); ok {
+		t.Fatal("remote file still exists")
+	}
+	baseline, err := store.LoadBaseline(t.Context(), taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := baseline["deleted.txt"]; ok {
+		t.Fatal("baseline still contains the deleted file")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var deleteLogs []TransferLogEntry
+	for _, log := range store.logs {
+		if log.ActionType == string(ActionDeleteRemote) {
+			deleteLogs = append(deleteLogs, log)
+		}
+	}
+	if len(deleteLogs) != 1 || deleteLogs[0].Status != "ok" {
+		t.Fatalf("expected one successful delete log, got %+v", deleteLogs)
+	}
+}
+
+type deleteCommitRetryStore struct {
+	*mockStateStore
+	deleteCommits atomic.Int32
+}
+
+func (s *deleteCommitRetryStore) CommitFileBaseline(ctx context.Context, taskID string, upsert *BaselineEntry, deletePath string, log TransferLogEntry) error {
+	if log.ActionType == string(ActionDeleteRemote) && log.Status == "ok" && s.deleteCommits.Add(1) == 1 {
+		return errors.New("temporary baseline commit failure")
+	}
+	return s.mockStateStore.CommitFileBaseline(ctx, taskID, upsert, deletePath, log)
+}
+
 type countingPlainBackend struct {
 	*mockBackend
-	calls atomic.Int64
+	calls       atomic.Int64
+	deleteCalls atomic.Int32
 }
 
 func newCountingPlainBackend() *countingPlainBackend {
@@ -346,6 +411,7 @@ func (b *countingPlainBackend) Stat(ctx context.Context, remotePath string) (pro
 
 func (b *countingPlainBackend) Delete(ctx context.Context, remotePath string) error {
 	b.calls.Add(1)
+	b.deleteCalls.Add(1)
 	return b.mockBackend.Delete(ctx, remotePath)
 }
 

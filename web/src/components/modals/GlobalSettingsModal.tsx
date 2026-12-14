@@ -88,9 +88,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   log_retention_days: 30,
   log_retention_max_entries: 100000,
   trash_retention_days: 14,
-  version_history_enabled: true,
-  version_retention_days: 30,
-  version_max_per_path: 15,
   full_rescan_interval_days: 3,
   sync_folders_per_remote: 1,
   transfer_memory_mb: 0,
@@ -156,9 +153,6 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
         ? 100000
         : Math.max(5, Math.min(100000, raw.log_retention_max_entries)),
     trash_retention_days: raw.trash_retention_days ?? 14,
-    version_history_enabled: raw.version_history_enabled ?? true,
-    version_retention_days: raw.version_retention_days ?? 30,
-    version_max_per_path: raw.version_max_per_path ?? 15,
     full_rescan_interval_days:
       raw.full_rescan_interval_days && raw.full_rescan_interval_days >= 1
         ? raw.full_rescan_interval_days
@@ -1113,78 +1107,6 @@ export default function GlobalSettingsModal({
           {/* Tab 3: History & Retention */}
           <TabPane itemKey="retention" tab="历史与保留">
             <div className="cs-modal-tab-body" style={{ gap: 16 }}>
-              <Card
-                title={
-                  <Space spacing={6}>
-                    <span>文件版本历史</span>
-                    <Tag size="small" color={form.version_history_enabled ? 'blue' : 'grey'} type="light">
-                      {form.version_history_enabled ? '已启用' : '未启用'}
-                    </Tag>
-                  </Space>
-                }
-                headerExtraContent={
-                  <Switch
-                    checked={form.version_history_enabled}
-                    onChange={(checked) =>
-                      setForm((prev) => ({ ...prev, version_history_enabled: checked }))
-                    }
-                    style={{ flexShrink: 0 }}
-                  />
-                }
-                headerStyle={cardHeaderStyle}
-                bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
-              >
-                <Text size="small" type="tertiary">
-                  覆盖、删除或恢复前先归档旧文件到应用数据目录，可随时回滚；默认开启。
-                </Text>
-
-                <Row gutter={[16, 16]}>
-                  <Col xs={24} sm={12}>
-                    <div className="cs-field">
-                      <label className="cs-field-label">版本历史保留天数</label>
-                      <InputNumber
-                        style={{ width: '100%' }}
-                        min={1}
-                        max={3650}
-                        disabled={!form.version_history_enabled}
-                        value={form.version_retention_days}
-                        onChange={(val) =>
-                          setForm((prev) => ({
-                            ...prev,
-                            version_retention_days: Math.max(1, Math.min(3650, Number(val) || 30)),
-                          }))
-                        }
-                      />
-                      <Text size="small" type="tertiary">
-                        超期版本会在维护清理时删除存档文件与数据库记录。
-                      </Text>
-                    </div>
-                  </Col>
-
-                  <Col xs={24} sm={12}>
-                    <div className="cs-field">
-                      <label className="cs-field-label">每个文件最多保留版本数</label>
-                      <InputNumber
-                        style={{ width: '100%' }}
-                        min={1}
-                        max={100}
-                        disabled={!form.version_history_enabled}
-                        value={form.version_max_per_path}
-                        onChange={(val) =>
-                          setForm((prev) => ({
-                            ...prev,
-                            version_max_per_path: Math.max(1, Math.min(100, Number(val) || 15)),
-                          }))
-                        }
-                      />
-                      <Text size="small" type="tertiary">
-                        本地侧与云端侧分别计算，单文件最多 1–100 份。
-                      </Text>
-                    </div>
-                  </Col>
-                </Row>
-              </Card>
-
               <Card
                 title="日志与回收站保留"
                 headerStyle={cardHeaderStyle}

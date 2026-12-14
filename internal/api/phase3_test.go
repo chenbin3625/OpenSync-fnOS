@@ -827,11 +827,6 @@ func TestPhase3ClearHistory(t *testing.T) {
 	if err := st.InsertConflict(ctx, store.ConflictRecord{ID: "conflict", TaskID: "a1", RunID: "done", RelPath: "file.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertFileVersion(ctx, store.FileVersion{
-		ID: "version", TaskID: "a1", RunID: "done", RelPath: "file.txt", Side: "local", StorageKey: "archive-key",
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := st.CreateAuditRun(ctx, store.AuditRun{ID: "audit", TaskID: "a1", Status: "running", StartedAt: now}); err != nil {
 		t.Fatal(err)
 	}
@@ -895,9 +890,6 @@ func TestPhase3ClearHistory(t *testing.T) {
 	}
 	if _, err := st.GetConflict(ctx, "conflict"); err != nil {
 		t.Fatalf("read conflict after clear: %v", err)
-	}
-	if _, err := st.GetFileVersion(ctx, "version"); err != nil {
-		t.Fatalf("read version after clear: %v", err)
 	}
 	if _, err := st.GetAuditRun(ctx, "audit"); err != nil {
 		t.Fatalf("read audit after clear: %v", err)
