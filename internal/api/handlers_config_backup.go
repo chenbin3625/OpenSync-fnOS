@@ -127,7 +127,15 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(sealed)
+	if _, err := w.Write(sealed); err == nil {
+		if fingerprint, err := backupFingerprint(payload); err == nil {
+			if encrypted, err := store.EncryptAutomaticBackupPassphrase(s.cipher, fingerprint); err == nil {
+				_ = s.store.SaveConfigExportStatus(ctx, store.ConfigExportStatus{
+					ExportedAt: payload.ExportedAt, IncludeSettings: payload.Settings != nil, Fingerprint: encrypted,
+				})
+			}
+		}
+	}
 }
 
 func (s *Server) buildConfigBackupPayload(ctx context.Context, includeSettings bool) (configBackupPayload, error) {
@@ -209,9 +217,10 @@ type configImportTaskPlan struct {
 	RemotePath        string `json:"remote_path"`
 	Mode              string `json:"mode"`
 	// Status is ready, conflict, missing_path or invalid in previews; imported or skipped after import.
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
-	ID      string `json:"id,omitempty"`
+	Status           string                          `json:"status"`
+	Message          string                          `json:"message,omitempty"`
+	ID               string                          `json:"id,omitempty"`
+	RemotePathIssues []store.RemotePathConflictError `json:"remote_path_issues,omitempty"`
 }
 
 type configImportPlan struct {
@@ -325,6 +334,9 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		if writeTaskPathConflictError(w, err) {
 			return
 		}
+		if writeTaskRemotePathConflictError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "CONFIG_IMPORT_FAILED", err.Error())
 		return
 	}
@@ -399,6 +411,10 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 	if err != nil {
 		return plan, fmt.Errorf("list tasks: %w", err)
 	}
+	backup, err := s.store.GetAutomaticBackupSettings(ctx)
+	if err != nil {
+		return plan, err
+	}
 	type claimedPath struct {
 		path, canon, owner string
 		remoteID, mode     string
@@ -413,6 +429,7 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 		})
 	}
 	selected := selectionSet(req.TaskIDs)
+	remoteClaims := make(map[string][]store.SyncTask)
 
 	for _, bt := range payload.Tasks {
 		item := configImportTaskPlan{
@@ -457,6 +474,11 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 			continue
 		}
 		item.LocalPath = validLocal
+		if backup.Enabled && store.CheckLocalPathConflict(validLocal, backup.Path) != store.PathConflictNone {
+			item.Status, item.Message = "conflict", store.ErrBackupPathConflict.Error()
+			plan.Tasks = append(plan.Tasks, item)
+			continue
+		}
 		candCanon := resolveCanonicalPathForCompare(validLocal)
 		for _, c := range claimed {
 			kind, overlap := store.ClassifyTaskPathConflict(candCanon, rp.ID, bt.Mode, c.canon, c.remoteID, c.mode, true)
@@ -481,6 +503,23 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 			plan.Tasks = append(plan.Tasks, item)
 			continue
 		}
+		candidate := store.SyncTask{ID: bt.ID, RemoteID: rp.ID, RemotePath: bt.RemotePath, Mode: bt.Mode}
+		for _, other := range remoteClaims[rp.ID] {
+			if issue := store.ClassifyTaskRemotePath(rp.Driver, candidate, other); issue != nil {
+				item.RemotePathIssues = append(item.RemotePathIssues, *issue)
+				if issue.Severity == "blocked" {
+					item.Status = "conflict"
+				}
+				if item.Message == "" || issue.Severity == "blocked" {
+					item.Message = issue.Error()
+				}
+			}
+		}
+		if item.Status != "ready" {
+			plan.Tasks = append(plan.Tasks, item)
+			continue
+		}
+		remoteClaims[rp.ID] = append(remoteClaims[rp.ID], candidate)
 		claimed = append(claimed, claimedPath{
 			path: validLocal, canon: candCanon, owner: "本次导入的其他任务", remoteID: rp.ID, mode: bt.Mode,
 		})

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Button,
   Card,
+  Checkbox,
   Col,
   Descriptions,
   Input,
@@ -43,7 +44,7 @@ import {
   type CleanupResult,
   type ProxyTargetResult,
 } from '../../lib/api';
-import { FILE_CATEGORY_IDS, formatSpeedLimitHint, normalizeCategoryExtension } from '../../lib/cloudsync';
+import { FILE_CATEGORY_IDS, formatSpeedLimitHint, makeScheduleGrid, normalizeCategoryExtension } from '../../lib/cloudsync';
 import { useFileCategories } from '../FileCategoryCheckboxes';
 import { DRIVER_META, formatBytes, formatDuration, type DriverKey } from '../../lib/format';
 import {
@@ -55,7 +56,10 @@ import {
 import { notify } from '../../lib/notify';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import ConfigBackupModal, { type ConfigBackupMode } from './ConfigBackupModal';
+import NotificationSettingsPanel from './NotificationSettingsPanel';
+import { operationsApi } from '../../lib/operationsApi';
 import { useViewport } from '../../lib/useViewport';
+import ScheduleGrid7x24 from '../ScheduleGrid7x24';
 import {
   EmptyState,
   FormSkeleton,
@@ -70,6 +74,7 @@ export interface GlobalSettingsModalProps {
   visible: boolean;
   onCancel: () => void;
   onSaved: () => void;
+  initialTab?: SettingsTabKey;
 }
 
 const DEFAULT_SCHEDULE: BandwidthSchedule = {
@@ -85,6 +90,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   bandwidth_up_kbps: 0,
   bandwidth_down_kbps: 0,
   bandwidth_schedule: DEFAULT_SCHEDULE,
+  local_space_reserve_mib: 0,
+  cloud_space_reserve_mib: 0,
+  audit_read_budget_mib: 1024,
   log_retention_days: 30,
   log_retention_max_entries: 100000,
   trash_retention_days: 14,
@@ -121,11 +129,6 @@ function clampWatchThreshold(val: unknown, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, n));
 }
 
-const HOUR_OPTIONS = Array.from({ length: 24 }, (_, hour) => ({
-  value: hour,
-  label: `${String(hour).padStart(2, '0')}:00`,
-}));
-
 function normalizeSettings(raw?: AppSettings): AppSettings {
   if (!raw) {
     return {
@@ -145,8 +148,13 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
           end_hour: raw.bandwidth_schedule.end_hour ?? 22,
           up_kbps: raw.bandwidth_schedule.up_kbps ?? 0,
           down_kbps: raw.bandwidth_schedule.down_kbps ?? 0,
+          time_zone: raw.bandwidth_schedule.time_zone,
+          grid: raw.bandwidth_schedule.grid,
         }
       : { ...DEFAULT_SCHEDULE },
+    local_space_reserve_mib: raw.local_space_reserve_mib ?? 0,
+    cloud_space_reserve_mib: raw.cloud_space_reserve_mib ?? 0,
+    audit_read_budget_mib: raw.audit_read_budget_mib ?? 1024,
     log_retention_days: raw.log_retention_days ?? 30,
     log_retention_max_entries:
       raw.log_retention_max_entries === undefined
@@ -186,16 +194,17 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
   };
 }
 
-type SettingsTabKey = 'bandwidth' | 'sync' | 'retention' | 'network' | 'system';
+type SettingsTabKey = 'bandwidth' | 'sync' | 'retention' | 'network' | 'system' | 'notifications';
 
 export default function GlobalSettingsModal({
   visible,
   onCancel,
   onSaved,
+  initialTab = 'bandwidth',
 }: GlobalSettingsModalProps) {
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
-  const [activeTab, setActiveTab] = useState<SettingsTabKey>('bandwidth');
+  const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab);
   const [form, setForm] = useState<AppSettings>(() => normalizeSettings());
   const { result: proxyTest, testing: testingProxy, run: runProxyTest } = useConnectivityTest<
     Awaited<ReturnType<typeof api.testProxy>>
@@ -204,6 +213,7 @@ export default function GlobalSettingsModal({
   const testedProxyUrl = proxyTest?.proxy_url ?? '';
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
+  const [includeDiagnosticDetails, setIncludeDiagnosticDetails] = useState(false);
   const [backupMode, setBackupMode] = useState<ConfigBackupMode | null>(null);
   const [authorizingRoot, setAuthorizingRoot] = useState(false);
   const [openingSettings, setOpeningSettings] = useState(false);
@@ -331,7 +341,7 @@ export default function GlobalSettingsModal({
   const handleDownloadDiagnostics = async () => {
     setDownloadingDiag(true);
     try {
-      const resp = await fetch(api.diagnosticsDownloadUrl());
+      const resp = await fetch(operationsApi.diagnosticsUrl(includeDiagnosticDetails));
       if (!resp.ok) {
         let message = `HTTP ${resp.status}`;
         try {
@@ -556,17 +566,11 @@ export default function GlobalSettingsModal({
   const canPickFolder = hasPickSharedFileSupport();
   const inFnOS = isInFnOSIframe();
 
-  const scheduleWindowDesc = useMemo(() => {
-    const startLabel = `${String(schedule.start_hour).padStart(2, '0')}:00`;
-    const endLabel = `${String(schedule.end_hour).padStart(2, '0')}:00`;
-    if (schedule.start_hour === schedule.end_hour) {
-      return `全天生效（${startLabel} — 次日 ${endLabel}）`;
-    }
-    if (schedule.start_hour > schedule.end_hour) {
-      return `跨午夜窗口：当日 ${startLabel} 至次日 ${endLabel}`;
-    }
-    return `每日 ${startLabel} 至 ${endLabel} 生效（覆盖基础全局限速）`;
-  }, [schedule.start_hour, schedule.end_hour]);
+  const bandwidthGrid = useMemo(() => schedule.grid ?? makeScheduleGrid((_, hour) => {
+    if (schedule.start_hour === schedule.end_hour) return true;
+    if (schedule.start_hour < schedule.end_hour) return hour >= schedule.start_hour && hour < schedule.end_hour;
+    return hour >= schedule.start_hour || hour < schedule.end_hour;
+  }), [schedule.grid, schedule.start_hour, schedule.end_hour]);
 
   const cardHeaderStyle = { padding: isMobile ? '10px 12px' : '12px 16px' };
   const cardBodyStyle = { padding: isMobile ? '12px' : '16px' };
@@ -717,34 +721,24 @@ export default function GlobalSettingsModal({
                 bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
               >
                 <Text size="small" type="tertiary">
-                  {schedule.enabled
-                    ? scheduleWindowDesc
-                    : '在指定时段内自动启用独立的上传/下载速率上限（支持跨午夜时段）。'}
+                  选中时段覆盖基础全局速率，切换对运行中的传输及抽样审计生效。任务默认继承连接限速，任务单独配置时优先，并与全局限速同时生效。
                 </Text>
 
                 {schedule.enabled && (
                   <Row gutter={[16, 16]}>
-                    <Col xs={24} sm={12}>
+                    <Col xs={24}>
                       <div className="cs-field">
-                        <label className="cs-field-label">开始时间</label>
-                        <Select
-                          style={{ width: '100%' }}
-                          value={schedule.start_hour}
-                          onChange={(v) => updateSchedule({ start_hour: Number(v) || 0 })}
-                          optionList={HOUR_OPTIONS}
+                        <label className="cs-field-label" htmlFor="bandwidth-time-zone">时区</label>
+                        <Input
+                          id="bandwidth-time-zone"
+                          value={schedule.time_zone ?? ''}
+                          placeholder="NAS 系统时区（例如 Asia/Shanghai）"
+                          onChange={(value) => updateSchedule({ time_zone: value })}
                         />
                       </div>
                     </Col>
-                    <Col xs={24} sm={12}>
-                      <div className="cs-field">
-                        <label className="cs-field-label">结束时间</label>
-                        <Select
-                          style={{ width: '100%' }}
-                          value={schedule.end_hour}
-                          onChange={(v) => updateSchedule({ end_hour: Number(v) || 0 })}
-                          optionList={HOUR_OPTIONS}
-                        />
-                      </div>
+                    <Col xs={24} style={{ minWidth: 0 }}>
+                      <ScheduleGrid7x24 bandwidthGrid={{ grid: bandwidthGrid, onChange: (grid) => updateSchedule({ grid }) }} />
                     </Col>
                     <Col xs={24} sm={12}>
                       <div className="cs-field">
@@ -786,6 +780,26 @@ export default function GlobalSettingsModal({
                     </Col>
                   </Row>
                 )}
+              </Card>
+              <Card title="空间保护与回读预算" headerStyle={cardHeaderStyle} bodyStyle={cardBodyStyle}>
+                <Row gutter={[16, 16]}>
+                  {([
+                    ['local_space_reserve_mib', '每个 NAS 卷的预留空间（MiB）'],
+                    ['cloud_space_reserve_mib', '每个连接的云端预留空间（MiB）'],
+                    ['audit_read_budget_mib', '单次抽样审计的回读预算（MiB）'],
+                  ] as const).map(([key, label]) => (
+                    <Col key={key} xs={24} sm={12}>
+                      <div className="cs-field">
+                        <label className="cs-field-label" htmlFor={key}>{label}</label>
+                        <InputNumber id={key} min={0} max={1073741824} precision={0}
+                          style={{ width: '100%' }} value={form[key] ?? 0}
+                          onChange={(value) => setForm((previous) => ({ ...previous, [key]: Number(value) || 0 }))}
+                        />
+                      </div>
+                    </Col>
+                  ))}
+                </Row>
+                <Text size="small" type="tertiary">NAS 预留同时适用于下载卷和密文暂存卷。回读预算设为 0 时，抽样文件将标记为未检查。</Text>
               </Card>
             </div>
           </TabPane>
@@ -1327,6 +1341,9 @@ export default function GlobalSettingsModal({
           </TabPane>
 
           {/* Tab 5: System & Maintenance */}
+          <TabPane itemKey="notifications" tab="通知">
+            {activeTab === 'notifications' && <div className="cs-modal-tab-body"><NotificationSettingsPanel /></div>}
+          </TabPane>
           <TabPane itemKey="system" tab="系统与维护">
             <div className="cs-modal-tab-body" style={{ gap: 16 }}>
               {(sysInfoLoading || sysStatsLoading) && !sysInfo ? (
@@ -1574,8 +1591,13 @@ export default function GlobalSettingsModal({
                               导出诊断报告（.zip）
                             </Text>
                             <Text size="small" type="tertiary">
-                              导出脱敏诊断包，自动抹除网盘密码、OAuth Token、Cookie 与代理凭据。
+                              包含系统信息、设置、连接和任务摘要、最近批次、冲突与日志。分享模式用代号替换路径，隐藏连接名称、文件名和错误原文。
                             </Text>
+                            <div style={{ marginTop: 6 }}>
+                              <Checkbox checked={includeDiagnosticDetails} onChange={(e) => setIncludeDiagnosticDetails(Boolean(e.target.checked))}>
+                                保留连接名、目录及详细日志，供本机排查
+                              </Checkbox>
+                            </div>
                           </div>
                         }
                         extra={
@@ -1601,12 +1623,15 @@ export default function GlobalSettingsModal({
                               配置备份与恢复
                             </Text>
                             <Text size="small" type="tertiary">
-                              将网盘连接、同步任务和全局设置导出为口令加密的备份文件，重装或换机后导入即可恢复，无需重新授权。
+                              加密保存网盘连接、同步任务和全局设置，支持手动导出、导入预检及定时备份。
                             </Text>
                           </div>
                         }
                         extra={
-                          <Space spacing={8}>
+                          <Space spacing={8} wrap>
+                            <Button size="small" theme="light" type="tertiary" icon={<IconClock />} onClick={() => setBackupMode('automatic')}>
+                              自动备份
+                            </Button>
                             <Button
                               size="small"
                               theme="light"

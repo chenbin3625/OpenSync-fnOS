@@ -152,6 +152,11 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if err := ValidateTaskLocalPathTx(ctx, tx, remoteID, t.LocalPath, t.Mode, t.ID, crossRemote); err != nil {
 		return err
 	}
+	if NormalizeRemotePath(oldRemotePath) != NormalizeRemotePath(t.RemotePath) || oldMode != t.Mode {
+		if err := ValidateTaskRemotePathTx(ctx, tx, remoteID, t.RemotePath, t.Mode, t.ID); err != nil {
+			return err
+		}
+	}
 
 	layoutChanged := (oldCompressionEnabled == 1) != t.CompressionEnabled ||
 		(t.CompressionEnabled && oldCompressionMode != t.CompressionMode)
@@ -360,8 +365,12 @@ func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchP
 // TodayTransferStats aggregates upload, download, failure counts and transfer bytes
 // recorded since local midnight today.
 func (s *Store) TodayTransferStats(ctx context.Context) (DailyStats, error) {
-	now := time.Now()
-	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	return s.TransferStatsForDay(ctx, time.Now())
+}
+
+// TransferStatsForDay reports transfer counts for one local calendar day.
+func (s *Store) TransferStatsForDay(ctx context.Context, day time.Time) (DailyStats, error) {
+	midnight := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, day.Location())
 
 	var stats DailyStats
 	err := s.readDB.QueryRowContext(ctx, `
@@ -372,8 +381,8 @@ func (s *Store) TodayTransferStats(ctx context.Context) (DailyStats, error) {
 			COALESCE(SUM(CASE WHEN action_type = 'upload'   AND status IN ('ok', 'success') THEN bytes ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN action_type = 'download' AND status IN ('ok', 'success') THEN bytes ELSE 0 END), 0)
 		FROM transfer_logs
-		WHERE created_at >= ?;
-	`, midnight).Scan(
+		WHERE created_at >= ? AND created_at < ?;
+	`, midnight.Unix(), midnight.AddDate(0, 0, 1).Unix()).Scan(
 		&stats.UploadedCnt,
 		&stats.DownloadedCnt,
 		&stats.FailedCnt,

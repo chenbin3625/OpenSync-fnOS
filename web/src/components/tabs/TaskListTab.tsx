@@ -67,7 +67,6 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   DRIVER_META,
-  formatBytes,
   formatTimestamp,
   getStatusTagMeta,
   isMirrorMode,
@@ -84,7 +83,9 @@ import {
 } from '../SemiFeedback';
 import TrimAclHint from '../TrimAclHint';
 import LocalScanTag from '../LocalScanTag';
+import TaskPlanModal from '../modals/TaskPlanModal';
 import AuditHistoryModal from '../modals/AuditHistoryModal';
+import TaskTransferSafetyModal from '../modals/TaskTransferSafetyModal';
 import LocalFolderTargetsSheet from '../modals/LocalFolderTargetsSheet';
 
 const { Text } = Typography;
@@ -214,8 +215,10 @@ export default function TaskListTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
-  const [mirrorPreviewTaskId, setMirrorPreviewTaskId] = useState<string | null>(null);
+  const [approvalTaskId, setApprovalTaskId] = useState<string | null>(null);
+  const [dryRunTask, setDryRunTask] = useState<SyncTaskItem | null>(null);
   const [auditTask, setAuditTask] = useState<SyncTaskItem | null>(null);
+  const [transferSafety, setTransferSafety] = useState<{ task: SyncTaskItem; view: 'trash' | 'capacity' } | null>(null);
   const [folderTargetsPath, setFolderTargetsPath] = useState<string | null>(null);
 
   const targetsByLocalPath = useMemo(() => groupTargetsByLocalPath(allTasks), [allTasks]);
@@ -268,8 +271,7 @@ export default function TaskListTab({
     () => tasks.filter((t) => t.status === 'circuit_open'),
     [tasks],
   );
-  const mirrorPreviewTask = circuitTasks.find((task) => task.id === mirrorPreviewTaskId && task.mirror_plan && task.delete_plan_id);
-  const mirrorPlan = mirrorPreviewTask?.mirror_plan;
+  const approvalTask = circuitTasks.find((task) => task.id === approvalTaskId && task.delete_plan_id);
 
   const activeAclErrorTask = useMemo(() => {
     if (selectedTask && isTrimAclPermissionError(selectedTask.last_error)) {
@@ -520,7 +522,7 @@ export default function TaskListTab({
         await api.runTask(task.id);
         notify.info(isMirrorMode(task.mode) ? '正在重新检查镜像计划' : '正在重新检查删除计划');
       }
-      setMirrorPreviewTaskId(null);
+      setApprovalTaskId(null);
       onRefresh();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '提交执行计划失败');
@@ -773,6 +775,7 @@ export default function TaskListTab({
                   >
                     立即同步
                   </Dropdown.Item>
+                  <Dropdown.Item onClick={() => setDryRunTask(record)}>试运行</Dropdown.Item>
                   <Dropdown.Item
                     icon={<IconRedo />}
                     disabled={isBusy}
@@ -814,6 +817,8 @@ export default function TaskListTab({
                   >
                     校验历史
                   </Dropdown.Item>
+                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'trash' })}>本地回收站</Dropdown.Item>
+                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'capacity' })}>传输空间</Dropdown.Item>
                   <Dropdown.Item
                     icon={isPaused ? <IconPlay /> : <IconPause />}
                     onClick={() => {
@@ -970,6 +975,9 @@ export default function TaskListTab({
               >
                 立即同步此任务
               </Dropdown.Item>
+              <Dropdown.Item disabled={!selectedTask} onClick={() => setDryRunTask(selectedTask)}>
+                试运行
+              </Dropdown.Item>
               <Dropdown.Item
                 icon={<IconRedo />}
                 disabled={!selectedTask || isSelectedBusy}
@@ -1038,41 +1046,11 @@ export default function TaskListTab({
                 <strong>{isMirrorMode(ct.mode) ? '镜像执行待确认' : '防误删熔断'}（{ct.local_path}）</strong>{' '}
                 {ct.last_error || '本次同步计划删除文件数超过安全阈值，已暂停执行。'}
               </span>
-              {ct.mirror_plan && ct.delete_plan_id ? (
-                <Button
-                  size="small"
-                  theme="solid"
-                  type="danger"
-                  icon={<IconAlertTriangle />}
-                  loading={busyKey === `approve:${ct.id}`}
-                  onClick={() => setMirrorPreviewTaskId(ct.id)}
-                >
-                  查看镜像执行计划
+              {ct.delete_plan_id ? (
+                <Button size="small" theme="solid" type="danger" icon={<IconAlertTriangle />}
+                  loading={busyKey === `approve:${ct.id}`} onClick={() => setApprovalTaskId(ct.id)}>
+                  {isMirrorMode(ct.mode) ? '查看镜像执行计划' : '查看删除计划'}
                 </Button>
-              ) : ct.delete_plan_id ? (
-                <Popconfirm
-                  title={`批准「${ct.local_path}」的本次删除计划？`}
-                  content={
-                    ct.last_error ||
-                    '请确认这些删除操作符合预期，批准后引擎将重新核对并继续执行。'
-                  }
-                  okType="danger"
-                  okText="批准执行"
-                  cancelText="取消"
-                  onConfirm={async () => {
-                    await handleApproveCircuit(ct);
-                  }}
-                >
-                  <Button
-                    size="small"
-                    theme="solid"
-                    type="danger"
-                    icon={<IconAlertTriangle />}
-                    loading={busyKey === `approve:${ct.id}`}
-                  >
-                    批准本次删除计划
-                  </Button>
-                </Popconfirm>
               ) : (
                 <Button
                   size="small"
@@ -1090,58 +1068,16 @@ export default function TaskListTab({
         />
       ))}
 
-      {mirrorPreviewTask && mirrorPlan && (
-        <Modal
-          visible
-          title="确认镜像同步"
-          width="min(560px, calc(100vw - 32px))"
-          maskClosable={false}
-          onCancel={() => setMirrorPreviewTaskId(null)}
-          footer={
-            <Space wrap>
-              <Button onClick={() => setMirrorPreviewTaskId(null)}>取消</Button>
-              <Button
-                disabled={busyKey === `approve:${mirrorPreviewTask.id}`}
-                onClick={() => void handleApproveCircuit(mirrorPreviewTask, true)}
-              >
-                重新扫描
-              </Button>
-              <Button
-                theme="solid"
-                type="danger"
-                loading={busyKey === `approve:${mirrorPreviewTask.id}`}
-                onClick={() => void handleApproveCircuit(mirrorPreviewTask)}
-              >
-                确认执行镜像同步
-              </Button>
-            </Space>
-          }
-        >
-          <div className="cs-stack">
-            <Text style={{ overflowWrap: 'anywhere' }}>
-              NAS {mirrorPreviewTask.local_path} {getSyncDirectionArrow(mirrorPreviewTask.mode)} 云盘 {mirrorPreviewTask.remote_path}
-            </Text>
-            <Text>{mirrorPreviewTask.last_error}</Text>
-            <div className="cs-grid-2">
-              <Text>新增文件 {mirrorPlan.added_files}</Text>
-              <Text>覆盖文件 {mirrorPlan.overwritten_files}</Text>
-              <Text>清理文件 {mirrorPlan.deleted_files}</Text>
-              <Text>清理目录 {mirrorPlan.deleted_dirs}</Text>
-              <Text>预计清理容量 {formatBytes(mirrorPlan.deleted_bytes)}</Text>
-            </div>
-            {mirrorPlan.deletions.length > 0 && (
-              <div>
-                <Text strong>目标端待清理路径</Text>
-                <ul className="cs-mono" style={{ maxHeight: 220, overflow: 'auto', overflowWrap: 'anywhere' }}>
-                  {mirrorPlan.deletions.map((entry) => <li key={entry.path}>{entry.path}{entry.is_directory ? '/' : ''}</li>)}
-                </ul>
-                {mirrorPlan.deletions.length < mirrorPlan.deleted_files + mirrorPlan.deleted_dirs && (
-                  <Text type="tertiary">显示前 {mirrorPlan.deletions.length} 项</Text>
-                )}
-              </div>
-            )}
-          </div>
-        </Modal>
+      {approvalTask && (
+        <TaskPlanModal key={approvalTask.delete_plan_id} taskId={approvalTask.id} planId={approvalTask.delete_plan_id}
+          title={isMirrorMode(approvalTask.mode) ? '确认镜像同步' : '确认同步计划'} reason={approvalTask.last_error}
+          approving={busyKey === `approve:${approvalTask.id}`}
+          onApprove={() => void handleApproveCircuit(approvalTask)} onRecheck={() => void handleApproveCircuit(approvalTask, true)}
+          onClose={() => setApprovalTaskId(null)} onDiscarded={onRefresh} />
+      )}
+      {dryRunTask && (
+        <TaskPlanModal key={`dry:${dryRunTask.id}`} taskId={dryRunTask.id} title="试运行计划" dryRun
+          onClose={() => setDryRunTask(null)} onDiscarded={onRefresh} />
       )}
 
       {hashlessRemote && (
@@ -1356,6 +1292,7 @@ export default function TaskListTab({
                               position="bottomRight"
                               render={
                                 <Dropdown.Menu>
+                                  <Dropdown.Item onClick={() => setDryRunTask(record)}>试运行</Dropdown.Item>
                                   <Dropdown.Item
                                     icon={<IconRedo />}
                                     disabled={isBusy}
@@ -1397,6 +1334,8 @@ export default function TaskListTab({
                                   >
                                     校验历史
                                   </Dropdown.Item>
+                                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'trash' })}>本地回收站</Dropdown.Item>
+                                  <Dropdown.Item onClick={() => setTransferSafety({ task: record, view: 'capacity' })}>传输空间</Dropdown.Item>
                                   <Dropdown.Divider />
                                   <Dropdown.Item
                                     type="danger"
@@ -1535,6 +1474,9 @@ export default function TaskListTab({
         onClose={() => setAuditTask(null)}
         onChanged={onRefresh}
       />
+      {transferSafety && (
+        <TaskTransferSafetyModal task={transferSafety.task} view={transferSafety.view} onClose={() => setTransferSafety(null)} onChanged={onRefresh} />
+      )}
     </div>
   );
 

@@ -346,7 +346,7 @@ func scanRemotePartialDirsWithIssues(
 			if isReservedRemotePath(rel) {
 				continue
 			}
-			if ignore != nil && ignore.Match(rel, it.IsDir) {
+			if ignore != nil && ignore.skipScan(rel, it.IsDir) {
 				continue
 			}
 			if conflictRels[rel] {
@@ -432,7 +432,7 @@ func applyDeltaChanges(
 		if ParentPath(p) == "" && e.RemoteParentID != "" {
 			rootParentIDs[e.RemoteParentID] = true
 		}
-		if isReservedRemotePath(p) || (ignore != nil && ignore.Match(p, e.EntryType == EntryDir)) {
+		if isReservedRemotePath(p) || (ignore != nil && ignore.skipScan(p, e.EntryType == EntryDir)) {
 			if e.RemoteID != "" {
 				ignoredIDToPath[e.RemoteID] = p
 			}
@@ -640,7 +640,7 @@ func applyDeltaChanges(
 							newChildRaw := rawRel + strings.TrimPrefix(child.ActualPath(), oldRaw)
 							child.RelPath = newChildPath
 							child.RawRelPath = rawPathIfDiff(newChildRaw, newChildPath)
-							if !isReservedRemotePath(newChildPath) && (ignore == nil || !ignore.Match(newChildPath, child.EntryType == EntryDir)) {
+							if !isReservedRemotePath(newChildPath) && (ignore == nil || !ignore.skipScan(newChildPath, child.EntryType == EntryDir)) {
 								out[newChildPath] = child
 								if child.RemoteID != "" {
 									idToPath[child.RemoteID] = newChildPath
@@ -655,7 +655,7 @@ func applyDeltaChanges(
 				}
 			}
 
-			if isReservedRemotePath(rel) || (ignore != nil && ignore.Match(rel, etype == EntryDir)) {
+			if isReservedRemotePath(rel) || (ignore != nil && ignore.skipScan(rel, etype == EntryDir)) {
 				delete(out, rel)
 				if ch.RemoteID != "" {
 					delete(idToPath, ch.RemoteID)
@@ -850,7 +850,7 @@ func scanRemoteFullBFS(
 					continue
 				}
 				entry := remoteEntryFromListed(rel, rawRel, it, sizeFilter)
-				if isReservedRemotePath(rel) || ignore.Match(rel, it.IsDir) || provider.IsGoogleVirtualDoc(it.MimeType) {
+				if isReservedRemotePath(rel) || ignore.skipScan(rel, it.IsDir) || provider.IsGoogleVirtualDoc(it.MimeType) {
 					if keepExcluded {
 						entry.Skipped = true
 						out[rel] = entry
@@ -1030,7 +1030,7 @@ func detectRemoteListingConflicts(items []provider.RemoteEntry, ignore *IgnoreMa
 		if isReservedRemotePath(rel) {
 			continue
 		}
-		if ignore != nil && ignore.Match(rel, it.IsDir) {
+		if ignore != nil && ignore.skipScan(rel, it.IsDir) {
 			continue
 		}
 		prev, exists := seen[rel]

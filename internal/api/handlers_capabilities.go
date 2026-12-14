@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -127,7 +128,7 @@ func (s *Server) handleRemoteCapabilities(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	caps, source, probeErr := s.resolveRemoteCapabilities(r.Context(), rem, driver)
+	caps, source, quota, probeErr := s.resolveRemoteCapabilities(r.Context(), rem, driver, r.URL.Query().Get("quota") == "true")
 	if r.Context().Err() != nil {
 		return
 	}
@@ -151,29 +152,50 @@ func (s *Server) handleRemoteCapabilities(w http.ResponseWriter, r *http.Request
 
 	report := buildCapabilityReport(rem, driver, caps, remoteTasks, fullRescan)
 	report.Source = source
+	if quota != nil {
+		for i := range report.Items {
+			if report.Items[i].Key == quota.Key {
+				report.Items[i] = *quota
+				break
+			}
+		}
+	}
 	if probeErr != nil {
 		report.ProbeError = probeErr.Error()
 	}
 	writeData(w, http.StatusOK, report)
 }
 
-func (s *Server) resolveRemoteCapabilities(ctx context.Context, rem store.Remote, driver provider.DriverType) (provider.Capabilities, string, error) {
+func (s *Server) resolveRemoteCapabilities(ctx context.Context, rem store.Remote, driver provider.DriverType, probeQuota bool) (provider.Capabilities, string, *capabilityItem, error) {
 	static := staticRemoteCapabilities(rem, driver)
 	if s.factory == nil {
-		return static, capabilitySourceStatic, nil
+		return static, capabilitySourceStatic, nil, nil
 	}
 	proxyURL, _, err := s.remoteProxySnapshot(ctx, rem)
 	if err != nil {
-		return static, capabilitySourceStatic, err
+		return static, capabilitySourceStatic, nil, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, capabilityProbeTimeout)
 	defer cancel()
 	backend, err := s.openRemoteBackendWithProxy(probeCtx, rem, "", &proxyURL)
 	if err != nil {
-		return static, capabilitySourceStatic, err
+		return static, capabilitySourceStatic, nil, err
 	}
 	defer backend.Close()
-	return backend.Capabilities(), capabilitySourceBackend, nil
+	var quota *capabilityItem
+	if probeQuota {
+		quota = &capabilityItem{Key: "quota", Label: "空间配额", Value: "未知", Impact: "当前连接未返回可用空间。"}
+		if src, ok := backend.(provider.FreeSpaceProvider); ok {
+			_, err := src.FreeSpace(probeCtx)
+			switch {
+			case err == nil:
+				quota.Value, quota.Impact, quota.Supported = "可查询", "实测可读取可用空间。", true
+			case errors.Is(err, provider.ErrUnsupported):
+				quota.Value, quota.Impact = "未提供", "当前连接未提供可用空间读数。"
+			}
+		}
+	}
+	return backend.Capabilities(), capabilitySourceBackend, quota, nil
 }
 
 // staticRemoteCapabilities mirrors what Factory.Open would resolve without
@@ -335,7 +357,21 @@ func capabilityItems(rem store.Remote, driver provider.DriverType, caps provider
 		rate.Impact = "未设置客户端请求限速，速度取决于带宽和云端自身的限流。"
 	}
 
-	return []capabilityItem{delta, hashItem, move, mtime, multipart, resume, caseItem, rate}
+	rapid := capabilityItem{Key: "rapid_upload", Label: "秒传", Value: "未知", Impact: "按驱动和账号上传协议决定。"}
+	switch driver {
+	case provider.DriverQuark, provider.DriverUC, provider.DriverPan123, provider.DriverCloud189,
+		provider.DriverCloud139, provider.DriverPan115, provider.DriverAliyunDrive, provider.DriverPikPak:
+		rapid.Value, rapid.Impact, rapid.Supported = "驱动支持", "秒传是否命中取决于账号、文件和服务端。", true
+	case provider.DriverWebDAV, provider.DriverS3, provider.DriverSMB, provider.DriverSFTP:
+		rapid.Value, rapid.Impact = "不支持", "OpenSync 通过此协议上传文件内容。"
+	}
+	if rem.CryptEnabled {
+		rapid.Value, rapid.Impact, rapid.Supported = "不适用", "加密后的内容无法使用明文秒传。", false
+	} else if strings.EqualFold(rem.Config["rapid_upload"], "false") {
+		rapid.Value, rapid.Impact, rapid.Supported = "已关闭", "当前连接关闭了秒传。", false
+	}
+	quota := capabilityItem{Key: "quota", Label: "空间配额", Value: "未知", Impact: "对比已保存的连接时读取可用空间。"}
+	return []capabilityItem{delta, hashItem, move, mtime, multipart, resume, caseItem, rate, rapid, quota}
 }
 
 func capabilityRecommendations(caps provider.Capabilities) []capabilityRecommendation {

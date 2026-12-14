@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/compression"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/filecategory"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 var (
@@ -27,6 +29,176 @@ const (
 	TaskPriorityMedium = "medium"
 	TaskPriorityLow    = "low"
 )
+
+// RemotePathConflictKind identifies an overlapping remote root used by tasks
+// on the same connection.
+type RemotePathConflictKind string
+
+const (
+	RemotePathConflictNone      RemotePathConflictKind = ""
+	RemotePathConflictDuplicate RemotePathConflictKind = "duplicate"
+	RemotePathConflictSubdir    RemotePathConflictKind = "subdir_of_synced_parent"
+	RemotePathConflictParent    RemotePathConflictKind = "parent_of_synced_subdir"
+)
+
+// RemotePathConflictError prevents a mirror upload from sharing an equal or
+// nested remote target with another task that also writes to that connection.
+type RemotePathConflictError struct {
+	Kind           RemotePathConflictKind `json:"kind"`
+	RemoteID       string                 `json:"remote_id"`
+	CandidatePath  string                 `json:"candidate_path"`
+	CandidateMode  string                 `json:"candidate_mode"`
+	ExistingTaskID string                 `json:"existing_task_id"`
+	ExistingPath   string                 `json:"existing_path"`
+	ExistingMode   string                 `json:"existing_mode"`
+	Severity       string                 `json:"severity"`
+	Suggestion     string                 `json:"suggestion"`
+}
+
+func (e *RemotePathConflictError) Error() string {
+	return fmt.Sprintf("远端目录「%s」（%s）与同一连接任务「%s」的目录「%s」（%s）重叠。%s",
+		e.CandidatePath, e.CandidateMode, e.ExistingTaskID, e.ExistingPath, e.ExistingMode, e.Suggestion)
+}
+
+func (e *RemotePathConflictError) Unwrap() error { return ErrConflict }
+
+// NormalizeRemotePath canonicalizes a task root while retaining the root as "/".
+func NormalizeRemotePath(p string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if trimmed == "" || trimmed == "." || trimmed == "/" {
+		return "/"
+	}
+	return path.Clean("/" + strings.Trim(trimmed, "/"))
+}
+
+func remotePathOverlap(candidate, existing string, caseInsensitive bool) RemotePathConflictKind {
+	c, e := NormalizeRemotePath(candidate), NormalizeRemotePath(existing)
+	if caseInsensitive {
+		c, e = strings.ToLower(c), strings.ToLower(e)
+	}
+	if c == e {
+		return RemotePathConflictDuplicate
+	}
+	if e == "/" || strings.HasPrefix(c, e+"/") {
+		return RemotePathConflictSubdir
+	}
+	if c == "/" || strings.HasPrefix(e, c+"/") {
+		return RemotePathConflictParent
+	}
+	return RemotePathConflictNone
+}
+
+// ClassifyTaskRemotePath describes overlapping task roots on one connection.
+func ClassifyTaskRemotePath(driver string, candidate, existing SyncTask) *RemotePathConflictError {
+	if candidate.RemoteID != existing.RemoteID || (candidate.ID != "" && candidate.ID == existing.ID) {
+		return nil
+	}
+	readOnly := func(mode string) bool { return mode == "download_only" || mode == taskModeMirrorDownload }
+	readsA, readsB := readOnly(candidate.Mode), readOnly(existing.Mode)
+	mirror := candidate.Mode == taskModeMirrorUpload || existing.Mode == taskModeMirrorUpload
+	if readsA && readsB && !mirror {
+		return nil
+	}
+	d := provider.DriverType(driver)
+	kind := remotePathOverlap(candidate.RemotePath, existing.RemotePath,
+		provider.NamingRulesFor(d).CaseInsensitive || provider.DefaultCapabilities(d).CaseInsensitive)
+	if kind == RemotePathConflictNone {
+		return nil
+	}
+	severity, suggestion := "warning", "两个任务可能分别修改或删除同一文件，建议选择独立目录。"
+	if mirror {
+		if readsA || readsB {
+			suggestion = "镜像上传可能清理下载任务的源文件，建议分开目录。"
+		} else {
+			severity = "blocked"
+			suggestion = "镜像上传可能清理其他任务的文件。请选择独立目录，或将镜像任务改为保留云端副本的仅上传。"
+		}
+	}
+	return &RemotePathConflictError{Kind: kind, RemoteID: candidate.RemoteID, CandidatePath: NormalizeRemotePath(candidate.RemotePath),
+		CandidateMode: candidate.Mode, ExistingTaskID: existing.ID, ExistingPath: NormalizeRemotePath(existing.RemotePath),
+		ExistingMode: existing.Mode, Severity: severity, Suggestion: suggestion}
+}
+
+type taskPathReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func taskRemotePathIssues(ctx context.Context, db taskPathReader, driver string, candidate SyncTask) ([]RemotePathConflictError, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, remote_path, mode FROM sync_tasks WHERE remote_id = ? ORDER BY id`, candidate.RemoteID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	issues := make([]RemotePathConflictError, 0)
+	for rows.Next() {
+		existing := SyncTask{RemoteID: candidate.RemoteID}
+		if err := rows.Scan(&existing.ID, &existing.RemotePath, &existing.Mode); err != nil {
+			return nil, err
+		}
+		if issue := ClassifyTaskRemotePath(driver, candidate, existing); issue != nil {
+			issues = append(issues, *issue)
+		}
+	}
+	return issues, rows.Err()
+}
+
+func (s *Store) TaskRemotePathIssues(ctx context.Context, driver string, candidate SyncTask) ([]RemotePathConflictError, error) {
+	return taskRemotePathIssues(ctx, s.readDB, driver, candidate)
+}
+
+// BlockedMirrorUploads describes legacy conflicts without rewriting task status.
+func (s *Store) BlockedMirrorUploads(ctx context.Context, tasks []SyncTask) (map[string]*RemotePathConflictError, error) {
+	blocked := make(map[string]*RemotePathConflictError)
+	drivers := make(map[string]string)
+	for _, task := range tasks {
+		if task.Mode != taskModeMirrorUpload {
+			continue
+		}
+		driver, ok := drivers[task.RemoteID]
+		if !ok {
+			if err := s.readDB.QueryRowContext(ctx, `SELECT driver FROM remotes WHERE id = ?`, task.RemoteID).Scan(&driver); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue // A connection and its tasks may have just been deleted.
+				}
+				return nil, err
+			}
+			drivers[task.RemoteID] = driver
+		}
+		for _, other := range tasks {
+			if issue := ClassifyTaskRemotePath(driver, task, other); issue != nil && issue.Severity == "blocked" {
+				blocked[task.ID] = issue
+				break
+			}
+		}
+	}
+	return blocked, nil
+}
+
+// ValidateTaskRemotePathTx checks mirror-upload targets against other writing
+// tasks on the same connection. Cross-connection storage identity is unknown.
+func ValidateTaskRemotePathTx(ctx context.Context, tx *sql.Tx, remoteID, candidatePath, mode, excludeTaskID string) error {
+	rid := strings.TrimSpace(remoteID)
+	if rid == "" {
+		return errors.New("关联网盘不能为空")
+	}
+	var driver string
+	if err := tx.QueryRowContext(ctx, `SELECT driver FROM remotes WHERE id = ?`, rid).Scan(&driver); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("query remote driver for path validation: %w", err)
+	}
+	issues, err := taskRemotePathIssues(ctx, tx, driver, SyncTask{ID: excludeTaskID, RemoteID: rid, RemotePath: candidatePath, Mode: mode})
+	if err != nil {
+		return err
+	}
+	for i := range issues {
+		if issues[i].Severity == "blocked" {
+			return &issues[i]
+		}
+	}
+	return nil
+}
 
 // NormalizeTaskPriority validates a task priority and defaults it to medium.
 func NormalizeTaskPriority(priority string) (string, error) {
@@ -206,6 +378,13 @@ func ValidateTaskLocalPathTx(ctx context.Context, tx *sql.Tx, remoteID, candidat
 	clean := NormalizeLocalPath(candidatePath)
 	if clean == "" {
 		return errors.New("源目录不能为空")
+	}
+	backup, err := readAutomaticBackupSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if backup.Enabled && CheckLocalPathConflict(clean, backup.Path) != PathConflictNone {
+		return ErrBackupPathConflict
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, remote_id, local_path, mode FROM sync_tasks;`)
 	if err != nil {
@@ -825,6 +1004,9 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 	}
 
 	if err := ValidateTaskLocalPathTx(ctx, tx, t.RemoteID, t.LocalPath, t.Mode, "", true); err != nil {
+		return err
+	}
+	if err := ValidateTaskRemotePathTx(ctx, tx, t.RemoteID, t.RemotePath, t.Mode, ""); err != nil {
 		return err
 	}
 

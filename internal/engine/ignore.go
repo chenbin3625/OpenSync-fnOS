@@ -20,6 +20,7 @@ func DefaultIgnoreRules() []string {
 
 type ignoreRule struct {
 	raw      string
+	position int
 	pattern  string
 	negated  bool
 	dirOnly  bool
@@ -41,7 +42,7 @@ type IgnoreMatcher struct {
 //   - negated rules prefixed with "!" (e.g. "!important.log")
 func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 	rules := make([]ignoreRule, 0, len(patterns))
-	for _, raw := range patterns {
+	for index, raw := range patterns {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -52,7 +53,7 @@ func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 			continue
 		}
 
-		r := ignoreRule{raw: raw}
+		r := ignoreRule{raw: raw, position: index + 1}
 		if strings.HasPrefix(line, `\#`) || strings.HasPrefix(line, `\!`) {
 			line = line[1:]
 		} else if strings.HasPrefix(line, "!") {
@@ -86,31 +87,78 @@ func (m *IgnoreMatcher) Empty() bool {
 	return m == nil || len(m.rules) == 0
 }
 
-// Match reports whether relPath should be ignored.
-// If any ancestor directory of relPath is ignored, relPath is also ignored.
-func (m *IgnoreMatcher) Match(relPath string, isDir bool) bool {
-	if m.Empty() {
+// skipScan keeps excluded folders traversable when a later rule explicitly
+// includes a descendant. Match still excludes the folder itself.
+func (m *IgnoreMatcher) skipScan(rel string, isDir bool) bool {
+	matched, _ := m.matchRule(rel, isDir)
+	if matched == nil || matched.negated {
 		return false
+	}
+	if !isDir {
+		return true
+	}
+	prefix := NormalizeRelPath(rel) + "/"
+	for _, rule := range m.rules {
+		if !rule.negated || rule.position <= matched.position || !rule.anchored {
+			continue
+		}
+		literal := rule.pattern
+		if i := strings.IndexAny(literal, "*?["); i >= 0 {
+			literal = literal[:i]
+			if strings.HasPrefix(prefix, literal) {
+				return false
+			}
+		}
+		if strings.HasPrefix(literal, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// Match uses the last matching rule across the path and its parent folders.
+func (m *IgnoreMatcher) Match(relPath string, isDir bool) bool {
+	rule, _ := m.matchRule(relPath, isDir)
+	return rule != nil && !rule.negated
+}
+
+func (m *IgnoreMatcher) matchRule(relPath string, isDir bool) (*ignoreRule, string) {
+	if m.Empty() {
+		return nil, ""
 	}
 	p := NormalizeRelPath(relPath)
 	if p == "" {
-		return false
+		return nil, ""
 	}
 
-	// If any ancestor directory is ignored, all descendants are ignored.
+	var matched *ignoreRule
+	matchedPath := p
+	// Apply ancestor rules before the path's own rules. A later negated rule
+	// can therefore re-include a file below an ignored directory.
 	for i := 0; i < len(p); i++ {
-		if p[i] == '/' && m.matchSingle(p[:i], true) {
-			return true
+		if p[i] == '/' {
+			if rule := m.matchSingle(p[:i], true, matched); rule != nil && (matched == nil || rule.position > matched.position) {
+				matched = rule
+				matchedPath = p[:i]
+			}
 		}
 	}
-	return m.matchSingle(p, isDir)
+	if rule := m.matchSingle(p, isDir, matched); rule != nil && (matched == nil || rule.position > matched.position) {
+		matched = rule
+		matchedPath = p
+	}
+	return matched, matchedPath
 }
 
-func (m *IgnoreMatcher) matchSingle(p string, isDir bool) bool {
-	ignored := false
+func (m *IgnoreMatcher) matchSingle(p string, isDir bool, parent *ignoreRule) *ignoreRule {
 	base := path.Base(p)
 
-	for _, r := range m.rules {
+	for i := len(m.rules) - 1; i >= 0; i-- {
+		r := &m.rules[i]
+		// Only explicit paths reopen excluded directories during a scan.
+		if r.negated && !r.anchored && parent != nil && !parent.negated {
+			continue
+		}
 		if r.dirOnly && !isDir {
 			continue
 		}
@@ -127,10 +175,10 @@ func (m *IgnoreMatcher) matchSingle(p string, isDir bool) bool {
 			matched = matchGlobSegment(r.pattern, base)
 		}
 		if matched {
-			ignored = !r.negated
+			return r
 		}
 	}
-	return ignored
+	return nil
 }
 
 // matchGlobSegment matches a single path segment against a glob pattern (*, ?, [...]).

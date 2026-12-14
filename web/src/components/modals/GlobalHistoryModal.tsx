@@ -67,6 +67,7 @@ import {
   TableSkeleton,
   type StatusTone,
 } from '../SemiFeedback';
+import FileHistoryTools from '../FileHistoryTools';
 import ClearHistoryButton from '../ClearHistoryButton';
 import TrimAclHint from '../TrimAclHint';
 
@@ -1015,6 +1016,7 @@ export default function GlobalHistoryModal({
         }
       >
         <TabPane itemKey="logs" tab={isCompact ? '历史' : '文件历史'}>
+            <FileHistoryTools tasks={filteredTasksForLogs} logs={visibleLogs} onRetried={() => void queryClient.invalidateQueries({ queryKey: ['tasks'] })} />
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10 }}>
             <div className="cs-filter-controls cs-history-filter-controls">
               <Select

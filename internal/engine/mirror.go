@@ -23,11 +23,23 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 	paths := make(map[string]mirrorPath, max(len(local), len(remote)))
 	blocked := make(map[string]bool)
 	protectedDirs := make(map[string]bool)
+	traversalDirs := make(map[string]bool)
 	collisions := make(map[string]bool)
-	protect := func(key string) {
-		blocked[key] = true
+	protectAncestors := func(key string) {
 		for parent := ParentPath(key); parent != ""; parent = ParentPath(parent) {
 			protectedDirs[parent] = true
+		}
+	}
+	protect := func(key string) {
+		blocked[key] = true
+		protectAncestors(key)
+	}
+	checkEntry := func(key, rel string, skipped, isDir bool) {
+		if skipped || isReservedRemotePath(rel) || opts.Ignore.skipScan(rel, isDir) {
+			protect(key)
+		} else if isDir && opts.Ignore.Match(rel, true) {
+			traversalDirs[key] = true
+			protectAncestors(key)
 		}
 	}
 	for rel := range opts.Quarantine {
@@ -42,9 +54,7 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		}
 		pair.local = rel
 		paths[key] = pair
-		if entry.Skipped || isReservedRemotePath(rel) || opts.Ignore.Match(rel, entry.EntryType == EntryDir) {
-			protect(key)
-		}
+		checkEntry(key, rel, entry.Skipped, entry.EntryType == EntryDir)
 	}
 	for rel, entry := range remote {
 		key := pathKey(rel, fold)
@@ -55,9 +65,7 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		}
 		pair.remote = rel
 		paths[key] = pair
-		if entry.Skipped || isReservedRemotePath(rel) || opts.Ignore.Match(rel, entry.EntryType == EntryDir) {
-			protect(key)
-		}
+		checkEntry(key, rel, entry.Skipped, entry.EntryType == EntryDir)
 	}
 	keys := make([]string, 0, len(paths))
 	for key := range paths {
@@ -69,6 +77,7 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 	var deletes []Action
 	targetFiles := make(map[string]BaselineEntry)
 	replacements := make(map[string]bool)
+	pendingParents := make(map[string]Action)
 	sourceCount := 0
 	for _, key := range keys {
 		pair := paths[key]
@@ -99,7 +108,17 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 			sourceType, targetType = loc.EntryType, rem.EntryType
 			sourceSize, targetSize = loc.Size, rem.Size
 		}
-		if sourcePath != "" {
+		// A directory traversed only for a negated rule must never be
+		// deleted or replaced just because it is absent on the other side.
+		if traversalDirs[key] {
+			if sourceType == EntryFile || targetType == EntryFile || sourcePath != "" && targetPath != "" && sourcePath != targetPath {
+				blocked[key] = true
+				continue
+			}
+			if sourcePath == "" || targetPath != "" {
+				continue
+			}
+		} else if sourcePath != "" {
 			sourceCount++
 		}
 		if targetType == EntryFile {
@@ -175,6 +194,19 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 				action.Phase = PhaseMirrorTransfer
 			}
 			action.Overwrite = targetPath != "" && !replace
+		}
+		if traversalDirs[key] {
+			pendingParents[sourcePath] = action
+			continue
+		}
+		// Create excluded parents only for an actual included descendant.
+		if len(pendingParents) > 0 {
+			for parent := ParentPath(sourcePath); parent != ""; parent = ParentPath(parent) {
+				if mkdir, ok := pendingParents[parent]; ok {
+					result.Actions = append(result.Actions, mkdir)
+					delete(pendingParents, parent)
+				}
+			}
 		}
 		result.Actions = append(result.Actions, action)
 	}

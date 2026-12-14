@@ -544,7 +544,7 @@ func TestPhase3DiagnosticsExportStrictRedaction(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/diagnostics", nil))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/diagnostics?privacy=local", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("diagnostics export failed: %d %s", rec.Code, rec.Body.String())
 	}

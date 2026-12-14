@@ -63,6 +63,7 @@ import {
   TableSkeleton,
   type StatusTone,
 } from '../SemiFeedback';
+import FileHistoryTools from '../FileHistoryTools';
 import ClearHistoryButton from '../ClearHistoryButton';
 import TrimAclHint from '../TrimAclHint';
 import LocalScanTag from '../LocalScanTag';
@@ -930,6 +931,7 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 1: File Action History */}
         {subView === 'logs' && (
           <>
+            <FileHistoryTools tasks={tasks} logs={visibleLogs} onRetried={() => void queryClient.invalidateQueries({ queryKey: ['tasks'] })} />
             <div className="cs-filter-toolbar cs-history-filter-bar">
               <div className="cs-filter-controls cs-history-filter-controls">
                 {isMobile && (

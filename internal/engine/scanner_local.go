@@ -308,7 +308,7 @@ func walkLocalSubtree(
 			if isPermissionError(err) {
 				isDir := d == nil || d.IsDir()
 				base := path.Base(rawRelPath)
-				if isReservedLocalName(base) || (ignore != nil && ignore.Match(relPath, isDir)) {
+				if isReservedLocalName(base) || (ignore != nil && ignore.skipScan(relPath, isDir)) {
 					if d != nil && d.IsDir() {
 						return filepath.SkipDir
 					}
@@ -335,7 +335,7 @@ func walkLocalSubtree(
 		if strings.HasPrefix(base, swapTempPrefix) {
 			return fmt.Errorf("unresolved local swap at %q; recover it before syncing", relPath)
 		}
-		if keepExcluded && (isReservedLocalName(base) || ignore.Match(relPath, isDir)) {
+		if keepExcluded && (isReservedLocalName(base) || ignore.skipScan(relPath, isDir)) {
 			entryType := EntryFile
 			if isDir {
 				entryType = EntryDir
@@ -372,7 +372,7 @@ func walkLocalSubtree(
 			return nil
 		}
 
-		if ignore != nil && ignore.Match(relPath, isDir) {
+		if ignore != nil && ignore.skipScan(relPath, isDir) {
 			if isDir {
 				return filepath.SkipDir
 			}
@@ -702,7 +702,7 @@ func hasIgnoredAncestor(relPath string, ignore *IgnoreMatcher) bool {
 		return false
 	}
 	for _, anc := range AncestorDirs(relPath) {
-		if ignore.Match(anc, true) {
+		if ignore.skipScan(anc, true) {
 			return true
 		}
 	}
@@ -793,7 +793,7 @@ func scanLocalPartialPathsWithNFC(
 				prev, hasPrev := out[relPath]
 				baseEntry, hasBase := baseline[relPath]
 				isDir := (hasPrev && prev.EntryType == EntryDir) || (hasBase && baseEntry.EntryType == EntryDir)
-				if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.Match(relPath, isDir)) {
+				if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.skipScan(relPath, isDir)) {
 					pruneLocalEntrySubtree(out, relPath)
 					continue
 				}
@@ -812,7 +812,7 @@ func scanLocalPartialPathsWithNFC(
 			return nil, report, false, fmt.Errorf("unresolved local swap at %q; recover it before syncing", relPath)
 		}
 		isDir := info.IsDir()
-		if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.Match(relPath, isDir)) {
+		if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.skipScan(relPath, isDir)) {
 			pruneLocalEntrySubtree(out, relPath)
 			continue
 		}
@@ -954,7 +954,7 @@ func scanLocalDirtyDirsWithNFC(
 		}
 		seenDir[rawDir] = true
 		dir := NormalizeRelPathNFC(rawDir, normalizeNFC)
-		if rawDir != "" && (hasReservedAncestor(rawDir) || hasIgnoredAncestor(dir, ignore) || (ignore != nil && ignore.Match(dir, true))) {
+		if rawDir != "" && (hasReservedAncestor(rawDir) || hasIgnoredAncestor(dir, ignore) || (ignore != nil && ignore.skipScan(dir, true))) {
 			paths = append(paths, rawDir)
 			continue
 		}
@@ -1009,7 +1009,7 @@ func scanLocalDirtyDirsWithNFC(
 		return out, report, needFull, err
 	}
 	for _, d := range refreshDirs {
-		if hasReservedAncestor(d.raw) || hasIgnoredAncestor(d.rel, ignore) || (ignore != nil && ignore.Match(d.rel, true)) {
+		if hasReservedAncestor(d.raw) || hasIgnoredAncestor(d.rel, ignore) || (ignore != nil && ignore.skipScan(d.rel, true)) {
 			continue
 		}
 		info, statErr := root.Lstat(filepath.FromSlash(d.raw))

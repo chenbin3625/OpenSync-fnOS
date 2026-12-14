@@ -491,6 +491,80 @@ SET value_json = json_remove(value_json, '$.version_history_enabled', '$.version
 WHERE key = 'global' AND json_valid(value_json);
 `,
 	},
+	{
+		version: 29,
+		name:    "notifications_and_automatic_backups",
+		sql: `
+CREATE TABLE task_last_success (
+    task_id      TEXT PRIMARY KEY REFERENCES sync_tasks(id) ON DELETE CASCADE,
+    finished_at  INTEGER NOT NULL
+);
+INSERT INTO task_last_success(task_id,finished_at)
+SELECT task_id,MAX(finished_at) FROM sync_runs WHERE trigger_type<>'file_retry' AND status='success' AND finished_at>0 GROUP BY task_id;
+CREATE TRIGGER task_last_success_insert AFTER INSERT ON sync_runs
+WHEN NEW.trigger_type<>'file_retry' AND NEW.status='success' AND NEW.finished_at>0 BEGIN
+    INSERT INTO task_last_success(task_id,finished_at) VALUES(NEW.task_id,NEW.finished_at)
+    ON CONFLICT(task_id) DO UPDATE SET finished_at=MAX(finished_at,excluded.finished_at);
+END;
+CREATE TRIGGER task_last_success_update AFTER UPDATE OF status,finished_at ON sync_runs
+WHEN NEW.trigger_type<>'file_retry' AND NEW.status='success' AND NEW.finished_at>0 BEGIN
+    INSERT INTO task_last_success(task_id,finished_at) VALUES(NEW.task_id,NEW.finished_at)
+    ON CONFLICT(task_id) DO UPDATE SET finished_at=MAX(finished_at,excluded.finished_at);
+END;
+
+CREATE TABLE IF NOT EXISTS notification_events (
+    id          TEXT PRIMARY KEY,
+    event_type  TEXT NOT NULL,
+    event_key   TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open',
+    remote_id   TEXT NOT NULL DEFAULT '',
+    task_id     TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    read_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_notification_events_status_time ON notification_events(status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_events_open ON notification_events(event_type,event_key) WHERE status='open';
+
+CREATE TABLE IF NOT EXISTS notification_settings (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    event_id   TEXT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
+    channel    TEXT NOT NULL,
+    phase      TEXT NOT NULL,
+    due_at     INTEGER NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(event_id, channel, phase)
+);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_due ON notification_deliveries(due_at);
+
+CREATE TABLE IF NOT EXISTS automatic_backups (
+    id          TEXT PRIMARY KEY,
+    path        TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL DEFAULT 0,
+    checksum    TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automatic_backups_created ON automatic_backups(created_at DESC);
+`,
+	},
+	{
+		version: 30,
+		name:    "audit_read_budget_and_integrity",
+		sql: `
+ALTER TABLE audit_runs ADD COLUMN read_budget_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN read_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN budget_skipped_files INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

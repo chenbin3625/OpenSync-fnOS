@@ -23,13 +23,38 @@ type BandwidthLimiter struct {
 	burst   float64
 	tokens  float64
 	last    time.Time
+	changed chan struct{}
 }
 
 // NewBandwidthLimiter creates a limiter capped at kbps KiB/s (<= 0 means unlimited).
 func NewBandwidthLimiter(kbps int) *BandwidthLimiter {
-	l := &BandwidthLimiter{last: time.Now()}
+	l := &BandwidthLimiter{last: time.Now(), changed: make(chan struct{})}
 	l.SetLimitKBps(kbps)
 	return l
+}
+
+func (e *Executor) refreshBandwidth(ctx context.Context) {
+	if e.store == nil || ctx.Err() != nil {
+		return
+	}
+	up, down := e.store.GlobalBandwidthLimits(ctx)
+	if ctx.Err() == nil {
+		e.globalUpLimiter.SetLimitKBps(up)
+		e.globalDownLimiter.SetLimitKBps(down)
+	}
+}
+
+func (e *Executor) followBandwidth(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		e.refreshBandwidth(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // SetLimitKBps dynamically updates the bandwidth cap in KiB/s (<= 0 disables throttling).
@@ -39,13 +64,20 @@ func (l *BandwidthLimiter) SetLimitKBps(kbps int) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if kbps <= 0 {
+	rate := float64(max(0, kbps)) * 1024
+	if l.rateBPS == rate {
+		return
+	}
+	if l.changed != nil {
+		close(l.changed)
+	}
+	l.changed = make(chan struct{})
+	if rate == 0 {
 		l.rateBPS = 0
 		l.burst = 0
 		l.tokens = 0
 		return
 	}
-	rate := float64(kbps) * 1024.0
 	burst := rate / 2.0
 	if burst < 4096 {
 		burst = 4096
@@ -53,12 +85,15 @@ func (l *BandwidthLimiter) SetLimitKBps(kbps int) {
 	if burst > 256*1024 {
 		burst = 256 * 1024
 	}
+	now := time.Now()
+	if l.rateBPS == 0 {
+		l.tokens = burst
+	} else {
+		l.tokens = min(burst, l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rateBPS)
+	}
 	l.rateBPS = rate
 	l.burst = burst
-	if l.tokens > burst || l.tokens == 0 {
-		l.tokens = burst
-	}
-	l.last = time.Now()
+	l.last = now
 }
 
 // LimitBPS returns the current limit in bytes/sec (0 if unlimited).
@@ -95,56 +130,40 @@ func (l *BandwidthLimiter) WaitN(ctx context.Context, n int) error {
 	if l == nil || n <= 0 {
 		return nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-
-	l.mu.Lock()
-	if l.rateBPS <= 0 {
-		l.mu.Unlock()
-		return nil
-	}
-	now := time.Now()
-	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
-		l.tokens += elapsed * l.rateBPS
-		if l.tokens > l.burst {
-			l.tokens = l.burst
-		}
-		l.last = now
-	}
-	l.tokens -= float64(n)
-	var waitDur time.Duration
-	if l.tokens < 0 {
-		waitDur = time.Duration((-l.tokens / l.rateBPS) * float64(time.Second))
-	}
-	l.mu.Unlock()
-
-	if waitDur <= 0 {
-		return nil
-	}
-
-	timer := time.NewTimer(waitDur)
-	defer timer.Stop()
-
 	if ctx == nil {
-		<-timer.C
-		return nil
+		ctx = context.Background()
 	}
-	select {
-	case <-ctx.Done():
-		// Refund unused reservation so other active transfers are not penalized.
-		l.mu.Lock()
-		if l.rateBPS > 0 {
-			l.tokens += float64(n)
-			if l.tokens > l.burst {
-				l.tokens = l.burst
-			}
+	for n > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		l.mu.Lock()
+		if l.rateBPS <= 0 {
+			l.mu.Unlock()
+			return nil
+		}
+		now := time.Now()
+		l.tokens = min(l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rateBPS)
+		l.last = now
+		chunk := min(n, int(l.burst))
+		if l.tokens >= float64(chunk) {
+			l.tokens -= float64(chunk)
+			n -= chunk
+			l.mu.Unlock()
+			continue
+		}
+		wait := time.Duration((float64(chunk) - l.tokens) / l.rateBPS * float64(time.Second))
+		changed := l.changed
 		l.mu.Unlock()
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		case <-changed:
+		}
+		timer.Stop()
 	}
+	return nil
 }
 
 // RateLimitedReader wraps an io.Reader with dual (task + global) token-bucket

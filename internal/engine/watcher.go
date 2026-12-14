@@ -688,7 +688,7 @@ func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
 				return filepath.SkipDir
 			}
 			rel := NormalizeRelPath(filepath.ToSlash(relOS))
-			if rel != "" && ignore != nil && ignore.Match(rel, true) {
+			if rel != "" && ignore != nil && ignore.skipScan(rel, true) {
 				return filepath.SkipDir
 			}
 		}
@@ -876,7 +876,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 			if isReservedRemotePath(m.relPath) {
 				continue
 			}
-			if m.ignore != nil && m.ignore.Match(m.relPath, isDir) {
+			if m.ignore != nil && m.ignore.skipScan(m.relPath, isDir) {
 				continue
 			}
 		}

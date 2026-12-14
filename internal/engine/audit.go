@@ -36,6 +36,7 @@ const (
 var (
 	ErrAuditUnsupported = errors.New("audit store is not supported")
 	ErrAuditNotRunning  = errors.New("hash audit is not running")
+	errAuditReadBudget  = errors.New("抽样回读预算已用尽")
 )
 
 // Audit run modes. A full audit checks every baseline path against metadata
@@ -57,25 +58,29 @@ const (
 
 // AuditRun is the persisted summary of an on-demand full content-hash audit.
 type AuditRun struct {
-	ID                string `json:"id"`
-	TaskID            string `json:"task_id"`
-	TriggerType       string `json:"trigger_type"`
-	Status            string `json:"status"`
-	TotalFiles        int    `json:"total_files"`
-	ProcessedFiles    int    `json:"processed_files"`
-	MatchedFiles      int    `json:"matched_files"`
-	MismatchFiles     int    `json:"mismatch_files"`
-	UnverifiableFiles int    `json:"unverifiable_files"`
-	SkippedFiles      int    `json:"skipped_files"`
-	ErrorFiles        int    `json:"error_files"`
-	LocalHashAlgo     string `json:"local_hash_algo"`
-	AuditMode         string `json:"audit_mode"`
-	SamplePercent     int    `json:"sample_percent"`
-	CandidateFiles    int    `json:"candidate_files"`
-	ConflictFiles     int    `json:"conflict_files"`
-	ErrorSummary      string `json:"error_summary"`
-	StartedAt         int64  `json:"started_at"`
-	FinishedAt        int64  `json:"finished_at"`
+	ID                 string `json:"id"`
+	TaskID             string `json:"task_id"`
+	TriggerType        string `json:"trigger_type"`
+	Status             string `json:"status"`
+	TotalFiles         int    `json:"total_files"`
+	ProcessedFiles     int    `json:"processed_files"`
+	MatchedFiles       int    `json:"matched_files"`
+	MismatchFiles      int    `json:"mismatch_files"`
+	UnverifiableFiles  int    `json:"unverifiable_files"`
+	SkippedFiles       int    `json:"skipped_files"`
+	ErrorFiles         int    `json:"error_files"`
+	LocalHashAlgo      string `json:"local_hash_algo"`
+	AuditMode          string `json:"audit_mode"`
+	SamplePercent      int    `json:"sample_percent"`
+	CandidateFiles     int    `json:"candidate_files"`
+	ConflictFiles      int    `json:"conflict_files"`
+	ReadBudgetBytes    int64  `json:"read_budget_bytes"`
+	ReadBytes          int64  `json:"read_bytes"`
+	BudgetSkippedFiles int    `json:"budget_skipped_files"`
+	Incomplete         bool   `json:"incomplete"`
+	ErrorSummary       string `json:"error_summary"`
+	StartedAt          int64  `json:"started_at"`
+	FinishedAt         int64  `json:"finished_at"`
 }
 
 // AuditItem is one file-level result. Baseline and current evidence are kept on
@@ -180,6 +185,25 @@ func (p *auditProgress) count(status string) {
 	case AuditItemError:
 		p.run.ErrorFiles++
 	}
+}
+
+func (p *auditProgress) appendItems(ctx context.Context, items []AuditItem) {
+	if len(items) == 0 {
+		return
+	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), baselineCommitTimeout)
+	defer cancel()
+	if err := p.store.AppendAuditItems(commitCtx, items); err != nil {
+		p.run.Incomplete = true
+		slog.Warn("could not persist audit items", "audit_id", p.run.ID, "error", err)
+		return
+	}
+	for _, item := range items {
+		p.count(item.Status)
+		if item.Status == AuditItemSkipped && item.Reason == errAuditReadBudget.Error() {
+			p.run.BudgetSkippedFiles++
+		}
+	}
 	p.flush(false)
 }
 
@@ -193,6 +217,13 @@ func (p *auditProgress) flush(force bool) {
 	err := p.store.UpdateAuditRunProgress(ctx, p.run.ID, p.run.TotalFiles,
 		p.run.ProcessedFiles, p.run.MatchedFiles, p.run.MismatchFiles,
 		p.run.UnverifiableFiles, p.run.SkippedFiles, p.run.ErrorFiles)
+	if err == nil {
+		if store, ok := p.store.(interface {
+			UpdateAuditReadProgress(context.Context, AuditRun) error
+		}); ok && p.run.AuditMode == AuditModeHashlessSample {
+			err = store.UpdateAuditReadProgress(ctx, *p.run)
+		}
+	}
 	cancel()
 	if err != nil {
 		slog.Warn("could not persist audit progress", "audit_id", p.run.ID, "error", err)
@@ -205,27 +236,31 @@ func (p *auditProgress) flush(force bool) {
 
 func auditEventPayload(run AuditRun, phase string) map[string]any {
 	return map[string]any{
-		"audit_id":           run.ID,
-		"run_id":             run.ID,
-		"task_id":            run.TaskID,
-		"trigger_type":       run.TriggerType,
-		"status":             run.Status,
-		"phase":              phase,
-		"total_files":        run.TotalFiles,
-		"processed_files":    run.ProcessedFiles,
-		"matched_files":      run.MatchedFiles,
-		"mismatch_files":     run.MismatchFiles,
-		"unverifiable_files": run.UnverifiableFiles,
-		"skipped_files":      run.SkippedFiles,
-		"error_files":        run.ErrorFiles,
-		"local_hash_algo":    run.LocalHashAlgo,
-		"audit_mode":         run.AuditMode,
-		"sample_percent":     run.SamplePercent,
-		"candidate_files":    run.CandidateFiles,
-		"conflict_files":     run.ConflictFiles,
-		"error_summary":      run.ErrorSummary,
-		"started_at":         run.StartedAt,
-		"finished_at":        run.FinishedAt,
+		"audit_id":             run.ID,
+		"run_id":               run.ID,
+		"task_id":              run.TaskID,
+		"trigger_type":         run.TriggerType,
+		"status":               run.Status,
+		"phase":                phase,
+		"total_files":          run.TotalFiles,
+		"processed_files":      run.ProcessedFiles,
+		"matched_files":        run.MatchedFiles,
+		"mismatch_files":       run.MismatchFiles,
+		"unverifiable_files":   run.UnverifiableFiles,
+		"skipped_files":        run.SkippedFiles,
+		"error_files":          run.ErrorFiles,
+		"local_hash_algo":      run.LocalHashAlgo,
+		"audit_mode":           run.AuditMode,
+		"sample_percent":       run.SamplePercent,
+		"candidate_files":      run.CandidateFiles,
+		"conflict_files":       run.ConflictFiles,
+		"read_budget_bytes":    run.ReadBudgetBytes,
+		"read_bytes":           run.ReadBytes,
+		"budget_skipped_files": run.BudgetSkippedFiles,
+		"incomplete":           run.Incomplete,
+		"error_summary":        run.ErrorSummary,
+		"started_at":           run.StartedAt,
+		"finished_at":          run.FinishedAt,
 	}
 }
 
@@ -404,6 +439,15 @@ func (s *Scheduler) effectiveHashlessAudit(ctx context.Context) (time.Duration, 
 func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run AuditRun, auditStore AuditStore) {
 	progress := &auditProgress{store: auditStore, events: s.events, run: &run}
 	finish := func(status, summary string) {
+		if run.Incomplete {
+			if status == RunStatusSuccess {
+				status = RunStatusPartial
+			}
+			if summary != "" {
+				summary += "。"
+			}
+			summary += "审计记录写入失败，结果不完整"
+		}
 		run.Status = status
 		run.ErrorSummary = summary
 		run.FinishedAt = time.Now().Unix()
@@ -534,11 +578,8 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		if !force && len(pending) < auditItemBatchSize {
 			return
 		}
-		items := append([]AuditItem(nil), pending...)
+		progress.appendItems(runCtx, pending)
 		pending = pending[:0]
-		if err := auditStore.AppendAuditItems(context.WithoutCancel(runCtx), items); err != nil {
-			slog.Warn("could not persist audit items", "audit_id", run.ID, "error", err)
-		}
 	}
 
 	for _, relPath := range paths {
@@ -549,7 +590,6 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		}
 		item := buildAuditItem(run.ID, spec.ID, relPath, localSnap[relPath], remoteSnap[relPath], baseline[relPath], hasBaseline(baseline, relPath), crypt, sizeFilter)
 		pending = append(pending, item)
-		progress.count(item.Status)
 		flushItems(false)
 	}
 	flushItems(true)
@@ -595,6 +635,15 @@ func (s *Scheduler) executeHashlessSampleAudit(
 	algo := provider.HashSHA256
 	run.AuditMode = AuditModeHashlessSample
 	run.LocalHashAlgo = string(algo)
+	run.ReadBudgetBytes = int64(config.DefaultAuditReadBudgetMiB) << 20
+	if store, ok := s.store.(interface{ GlobalAuditReadBudget(context.Context) int64 }); ok {
+		run.ReadBudgetBytes = max(0, store.GlobalAuditReadBudget(runCtx))
+	}
+	s.mu.Lock()
+	executor := s.executor
+	s.mu.Unlock()
+	executor.refreshBandwidth(runCtx)
+	taskDown := NewBandwidthLimiter(spec.BandwidthDownKBps)
 	if run.SamplePercent <= 0 {
 		run.SamplePercent = config.DefaultHashlessAuditSamplePercent
 	}
@@ -679,11 +728,8 @@ func (s *Scheduler) executeHashlessSampleAudit(
 		if !force && len(pending) < auditItemBatchSize {
 			return
 		}
-		items := append([]AuditItem(nil), pending...)
+		progress.appendItems(runCtx, pending)
 		pending = pending[:0]
-		if err := progress.store.AppendAuditItems(context.WithoutCancel(runCtx), items); err != nil {
-			slog.Warn("could not persist sampling audit items", "audit_id", run.ID, "error", err)
-		}
 	}
 
 	for _, relPath := range sampled {
@@ -695,6 +741,14 @@ func (s *Scheduler) executeHashlessSampleAudit(
 		loc := localSnap[relPath]
 		rem := remoteSnap[relPath]
 		item := buildSamplingAuditItem(run.ID, spec.ID, relPath, loc, rem, baseline[relPath], algo)
+		remaining := run.ReadBudgetBytes - run.ReadBytes
+		if remaining <= 0 || loc.Size > remaining {
+			item.Status = AuditItemSkipped
+			item.Reason = errAuditReadBudget.Error()
+			pending = append(pending, item)
+			flushItems(false)
+			continue
+		}
 
 		localSum, matches, hashErr := computeVerifiedFileHash(
 			runCtx, localRoot, filepath.FromSlash(loc.localPath()), algo, loc.Size, loc.ModTimeNs,
@@ -706,19 +760,28 @@ func (s *Scheduler) executeHashlessSampleAudit(
 				item.Reason = fmt.Sprintf("读取本地文件失败: %v", hashErr)
 			}
 			pending = append(pending, item)
-			progress.count(item.Status)
 			flushItems(false)
 			continue
 		}
 		item.LocalHashAlgo = string(algo)
 		item.LocalHash = localSum
 
-		remoteSum, remoteSize, readErr := hashRemoteContent(runCtx, backend, rem.ActualPath(), algo, nil, nil)
+		remoteSum, remoteSize, readErr := hashRemoteContent(runCtx, backend, rem.ActualPath(), algo, taskDown, s.globalDownLimiter, remaining)
+		run.ReadBytes += remoteSize
 		if readErr != nil {
 			item.Status = AuditItemError
 			item.Reason = fmt.Sprintf("下载远端文件失败: %v", readErr)
+			if errors.Is(readErr, errAuditReadBudget) {
+				item.Status = AuditItemSkipped
+				item.Reason = errAuditReadBudget.Error()
+			} else if errors.Is(readErr, provider.ErrAuthExpired) {
+				s.markRemoteAuthExpiredForAudit(runCtx, spec, readErr)
+				pending = append(pending, item)
+				flushItems(true)
+				finish(RunStatusFailed, "远端授权已过期，抽样审计未完成")
+				return
+			}
 			pending = append(pending, item)
-			progress.count(item.Status)
 			flushItems(false)
 			continue
 		}
@@ -731,7 +794,6 @@ func (s *Scheduler) executeHashlessSampleAudit(
 			item.Status = AuditItemError
 			item.Reason = "远端文件在校验过程中发生变化"
 			pending = append(pending, item)
-			progress.count(item.Status)
 			flushItems(false)
 			continue
 		}
@@ -741,15 +803,17 @@ func (s *Scheduler) executeHashlessSampleAudit(
 			item.Reason = "抽样内容一致"
 		} else {
 			item.Status = AuditItemMismatch
-			item.Reason = "同大小同修改时间的文件内容不一致，已生成冲突记录（未自动覆盖）"
+			item.Reason = "同大小同修改时间的文件内容不一致"
 			if err := s.recordHashlessAuditConflict(runCtx, spec.ID, run.ID, relPath, loc, rem, localSum); err != nil {
+				run.Incomplete = true
+				item.Reason += "，冲突记录写入失败"
 				slog.Warn("could not record hashless audit conflict", "audit_id", run.ID, "rel_path", relPath, "error", err)
 			} else {
 				run.ConflictFiles++
+				item.Reason += "，已保存或已有冲突记录"
 			}
 		}
 		pending = append(pending, item)
-		progress.count(item.Status)
 		flushItems(false)
 	}
 	flushItems(true)
@@ -759,10 +823,18 @@ func (s *Scheduler) executeHashlessSampleAudit(
 	switch {
 	case run.MismatchFiles > 0:
 		status = RunStatusPartial
-		summary = fmt.Sprintf("抽样审计发现 %d 个文件内容不一致，已生成冲突记录（未自动覆盖）", run.MismatchFiles)
+		summary = fmt.Sprintf("抽样审计发现 %d 个文件内容不一致，%d 个有冲突记录", run.MismatchFiles, run.ConflictFiles)
 	case run.ErrorFiles > 0:
 		status = RunStatusPartial
 		summary = fmt.Sprintf("抽样审计中有 %d 个文件读取失败", run.ErrorFiles)
+	}
+	if run.BudgetSkippedFiles > 0 {
+		status = RunStatusPartial
+		summary += fmt.Sprintf("。%d 个文件因回读预算未检查", run.BudgetSkippedFiles)
+	}
+	if runCtx.Err() != nil {
+		finish(RunStatusCancelled, "抽样审计已取消")
+		return
 	}
 	finish(status, summary)
 }
@@ -868,7 +940,7 @@ func sampleAuditPaths(paths []string, percent int, seed string) []string {
 	return out[:count]
 }
 
-func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath string, algo provider.HashAlgo, taskLimit, globalLimit *BandwidthLimiter) (string, int64, error) {
+func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath string, algo provider.HashAlgo, taskLimit, globalLimit *BandwidthLimiter, budget ...int64) (string, int64, error) {
 	hasher := newContentHasher(algo)
 	if hasher == nil {
 		return "", 0, fmt.Errorf("unsupported hash algorithm %q", algo)
@@ -889,7 +961,15 @@ func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath st
 		if err := ctx.Err(); err != nil {
 			return "", total, err
 		}
-		n, readErr := reader.Read(buf)
+		readBuf := buf
+		if len(budget) > 0 {
+			remaining := budget[0] - total
+			if remaining <= 0 {
+				return "", total, errAuditReadBudget
+			}
+			readBuf = buf[:min(int64(len(buf)), remaining)]
+		}
+		n, readErr := reader.Read(readBuf)
 		if n > 0 {
 			total += int64(n)
 			_, _ = hasher.Write(buf[:n])
@@ -1018,7 +1098,7 @@ func scanLocalForAudit(
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
 			return nil
 		}
-		if ignore != nil && ignore.Match(relPath, isDir) {
+		if ignore != nil && ignore.skipScan(relPath, isDir) {
 			if isDir {
 				return filepath.SkipDir
 			}
@@ -1133,7 +1213,7 @@ func scanRemoteForAudit(
 				}
 				return nil, fmt.Errorf("duplicate remote path %q", rel)
 			}
-			if ignore != nil && ignore.Match(rel, it.IsDir) {
+			if ignore != nil && ignore.skipScan(rel, it.IsDir) {
 				continue
 			}
 			out[rel] = remoteEntryFromListed(rel, rawRel, it, FileSizeFilter{})

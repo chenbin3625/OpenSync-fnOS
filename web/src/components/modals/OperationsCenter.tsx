@@ -1,0 +1,78 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Banner, Button, Card, Select, SideSheet, Space, Tabs, TabPane, Tag, Typography } from '@douyinfe/semi-ui';
+import type { RemoteItem, SyncTaskItem } from '../../lib/api';
+import { operationsApi, type PendingItem } from '../../lib/operationsApi';
+import { formatTimestamp } from '../../lib/format';
+import { notify } from '../../lib/notify';
+import { useViewport } from '../../lib/useViewport';
+
+const { Text } = Typography;
+
+export default function OperationsCenter({ remotes, tasks, onCancel, onOpen }: {
+  remotes: RemoteItem[];
+  tasks: SyncTaskItem[];
+  onCancel: () => void;
+  onOpen: (item: PendingItem) => void;
+}) {
+  const { isMobile } = useViewport();
+  const queryClient = useQueryClient();
+  const [remoteId, setRemoteId] = useState('');
+  const [taskId, setTaskId] = useState('');
+  const [tab, setTab] = useState('pending');
+  const pending = useQuery({ queryKey: ['pending-center'], queryFn: operationsApi.getPendingCenter, refetchInterval: 15000 });
+  const history = useQuery({ queryKey: ['notifications', 'history'], queryFn: () => operationsApi.listNotifications('all'), enabled: tab === 'history', refetchInterval: 15000 });
+  const read = useMutation({
+    mutationFn: operationsApi.markNotificationsRead,
+    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['notifications'] }); },
+    onError: (err) => notify.error(err.message),
+  });
+  const items = (pending.data?.items ?? []).filter((item) => (!remoteId || item.remote_id === remoteId) && (!taskId || item.task_id === taskId));
+  const unread = (history.data?.items ?? []).filter((item) => !item.read_at);
+  return (
+    <SideSheet title="待处理中心" visible onCancel={onCancel} width={isMobile ? '100%' : 600}>
+      <Tabs activeKey={tab} onChange={setTab}>
+        <TabPane itemKey="pending" tab="待处理">
+          <Space vertical align="start" style={{ width: '100%' }}>
+            <Space wrap>
+              <Select aria-label="筛选连接" value={remoteId} onChange={(v) => { setRemoteId(String(v)); setTaskId(''); }}
+                optionList={[{ label: '全部连接', value: '' }, ...remotes.map((r) => ({ label: r.name, value: r.id }))]} />
+              <Select aria-label="筛选任务" value={taskId} onChange={(v) => setTaskId(String(v))}
+                optionList={[{ label: '全部任务', value: '' }, ...tasks.filter((t) => !remoteId || t.remote_id === remoteId).map((t) => ({ label: t.local_path, value: t.id }))]} />
+            </Space>
+            {pending.isError && <Banner type="danger" description={pending.error.message} />}
+            {pending.isPending && <Text type="secondary">正在读取待处理事项…</Text>}
+            {pending.data && !items.length && <Text type="secondary">当前没有符合筛选条件的待处理事项</Text>}
+            {items.map((item) => (
+              <Card key={item.id} style={{ width: '100%' }}>
+                <Space vertical align="start" spacing={6}>
+                  <Text strong>{item.title}</Text>
+                  <Text>{item.message}</Text>
+                  <Text type="secondary" size="small">{[remotes.find((r) => r.id === item.remote_id)?.name, tasks.find((t) => t.id === item.task_id)?.local_path, formatTimestamp(item.created_at)].filter(Boolean).join(' · ')}</Text>
+                  <Button size="small" onClick={() => onOpen(item)}>前往处理</Button>
+                </Space>
+              </Card>
+            ))}
+          </Space>
+        </TabPane>
+        <TabPane itemKey="history" tab="通知历史">
+          <Space vertical align="start" style={{ width: '100%' }}>
+            {history.isError && <Banner type="danger" description={history.error.message} />}
+            {history.isFetching && !history.data && <Text type="secondary">正在读取历史…</Text>}
+            {Boolean(unread.length) && <Button size="small" loading={read.isPending} onClick={() => read.mutate(unread.map((item) => item.id))}>标记已读</Button>}
+            {history.data?.items.length === 0 && <Text type="secondary">暂无通知</Text>}
+            {history.data?.items.map((item) => (
+              <Card key={item.id} style={{ width: '100%' }}>
+                <Space vertical align="start" spacing={6}>
+                  <Space wrap><Text strong>{item.title}</Text>{!item.read_at && <Tag size="small" color="blue">未读</Tag>}{item.status === 'resolved' && <Tag size="small" color="green">已恢复</Tag>}</Space>
+                  <Text>{item.message}</Text>
+                  <Text type="secondary" size="small">{formatTimestamp(item.status === 'resolved' ? item.updated_at : item.created_at)}</Text>
+                </Space>
+              </Card>
+            ))}
+          </Space>
+        </TabPane>
+      </Tabs>
+    </SideSheet>
+  );
+}

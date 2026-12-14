@@ -1200,7 +1200,7 @@ func (s *Server) handleRunRemote(w http.ResponseWriter, r *http.Request) {
 
 	var taskIDs []string
 	for _, t := range tasks {
-		if t.RemoteID != id || !t.Enabled || t.Status == engine.StatusCircuitOpen {
+		if t.RemoteID != id || !t.Enabled || t.Status == engine.StatusCircuitOpen || t.Status == engine.StatusPaused {
 			continue
 		}
 		taskIDs = append(taskIDs, t.ID)
@@ -2903,6 +2903,9 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.scheduler.RunNow(context.Background(), id, engine.TriggerManual)
+	if writeTaskRemotePathConflictError(w, err) {
+		return
+	}
 	if errors.Is(err, engine.ErrTaskAlreadyRunning) {
 		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务已排队、正在同步或处理文件冲突")
 		return
@@ -2940,6 +2943,9 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	resumeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	err := s.scheduler.Resume(resumeCtx, id)
 	cancel()
+	if writeTaskRemotePathConflictError(w, err) {
+		return
+	}
 	if errors.Is(err, engine.ErrTaskResolvingConflict) {
 		writeError(w, http.StatusConflict, "CONFLICT_TASK_BUSY", "该任务正在处理文件冲突，请稍后重试")
 		return
@@ -2959,6 +2965,8 @@ func (s *Server) handleRescanTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.scheduler.Rescan(context.Background(), id); errors.Is(err, engine.ErrTaskAlreadyRunning) {
 		writeError(w, http.StatusConflict, "ALREADY_RUNNING", "该任务已排队、正在同步或处理文件冲突")
+		return
+	} else if writeTaskRemotePathConflictError(w, err) {
 		return
 	} else if err != nil {
 		writeError(w, http.StatusBadRequest, "TASK_RESCAN_FAILED", err.Error())
@@ -2981,6 +2989,9 @@ func (s *Server) handleApproveCircuit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.scheduler.ApproveCircuit(r.Context(), id, req.PlanID); err != nil {
+		if writeTaskRemotePathConflictError(w, err) {
+			return
+		}
 		status := http.StatusBadRequest
 		if errors.Is(err, engine.ErrDeletePlanChanged) || errors.Is(err, engine.ErrTaskAlreadyRunning) {
 			status = http.StatusConflict

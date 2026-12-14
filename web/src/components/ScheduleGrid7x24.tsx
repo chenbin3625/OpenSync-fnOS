@@ -31,11 +31,19 @@ import { useViewport } from '../lib/useViewport';
 
 const { Text } = Typography;
 
-export interface ScheduleGrid7x24Props {
+interface ConnectionScheduleGridProps {
   remote: RemoteItem;
   onSaved: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  bandwidthGrid?: undefined;
 }
+
+type ScheduleGrid7x24Props = ConnectionScheduleGridProps | {
+  remote?: undefined;
+  onSaved?: undefined;
+  onDirtyChange?: undefined;
+  bandwidthGrid: { grid: boolean[][]; onChange: (grid: boolean[][]) => void };
+};
 
 type BrushMode = 'run' | 'pause';
 type SchedulePreset = 'all' | 'night' | 'workday' | 'none';
@@ -44,16 +52,28 @@ export default function ScheduleGrid7x24({
   remote,
   onSaved,
   onDirtyChange,
+  bandwidthGrid,
 }: ScheduleGrid7x24Props) {
   const { isMobile, isWide } = useViewport();
-  const savedEnabled = Boolean(remote.schedule_enabled);
+  const savedEnabled = Boolean(remote?.schedule_enabled);
   const savedGrid = useMemo(
-    () => normalizeScheduleGrid(remote.schedule_grid),
-    [remote.schedule_grid],
+    () => normalizeScheduleGrid(remote?.schedule_grid),
+    [remote?.schedule_grid],
   );
 
-  const [draftEnabled, setDraftEnabled] = useState<boolean>(savedEnabled);
-  const [draftGrid, setDraftGrid] = useState<boolean[][]>(() => savedGrid.map((row) => [...row]));
+  const [connectionEnabled, setDraftEnabled] = useState<boolean>(savedEnabled);
+  const [connectionGrid, setConnectionGrid] = useState<boolean[][]>(() => savedGrid.map((row) => [...row]));
+  const draftEnabled = bandwidthGrid ? true : connectionEnabled;
+  const draftGrid = bandwidthGrid?.grid ?? connectionGrid;
+  const selectedLabel = bandwidthGrid ? '分时限速' : '运行';
+  const unselectedLabel = bandwidthGrid ? '基础限速' : '暂停';
+  const setDraftGrid = (value: boolean[][] | ((previous: boolean[][]) => boolean[][])) => {
+    if (bandwidthGrid) {
+      bandwidthGrid.onChange(typeof value === 'function' ? value(bandwidthGrid.grid) : value);
+    } else {
+      setConnectionGrid(value);
+    }
+  };
   const [brush, setBrush] = useState<BrushMode>('run');
   const [painting, setPainting] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
@@ -64,8 +84,8 @@ export default function ScheduleGrid7x24({
 
   useEffect(() => {
     setDraftEnabled(savedEnabled);
-    setDraftGrid(savedGrid.map((row) => [...row]));
-  }, [remote.id, savedEnabled, savedGrid]);
+    setConnectionGrid(savedGrid.map((row) => [...row]));
+  }, [remote?.id, savedEnabled, savedGrid]);
 
   useEffect(() => {
     const handleMouseUp = () => setPainting(false);
@@ -204,6 +224,7 @@ export default function ScheduleGrid7x24({
   };
 
   const handleSave = async () => {
+    if (!remote) return;
     setSaving(true);
     try {
       await api.updateRemote(remote.id, {
@@ -211,7 +232,7 @@ export default function ScheduleGrid7x24({
         schedule_grid: draftGrid,
       });
       notify.success(`已保存「${remote.name}」的同步计划`);
-      onSaved();
+      onSaved?.();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '保存同步计划失败');
     } finally {
@@ -232,7 +253,7 @@ export default function ScheduleGrid7x24({
           gap: 12,
           flexWrap: 'wrap',
         }}
-        footer={
+        footer={!bandwidthGrid &&
           <>
             <Space spacing={8}>
               {isDirty ? (
@@ -286,7 +307,7 @@ export default function ScheduleGrid7x24({
               gap: 10,
             }}
           >
-            <Space spacing={10} wrap>
+            {!bandwidthGrid && <Space spacing={10} wrap>
               <Switch
                 size="small"
                 checked={draftEnabled}
@@ -296,7 +317,7 @@ export default function ScheduleGrid7x24({
               <Text size="small" type="tertiary">
                 {draftEnabled ? '按下方 7×24 时段自动运行或暂停' : '未启用时全天候运行'}
               </Text>
-            </Space>
+            </Space>}
 
             {isMobile ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
@@ -313,7 +334,7 @@ export default function ScheduleGrid7x24({
                       }}
                     />
                     <Text size="small" type="secondary">
-                      运行
+                      {selectedLabel}
                     </Text>
                   </Space>
                   <Space spacing={6} align="center">
@@ -328,7 +349,7 @@ export default function ScheduleGrid7x24({
                       }}
                     />
                     <Text size="small" type="secondary">
-                      暂停
+                      {unselectedLabel}
                     </Text>
                   </Space>
                 </Space>
@@ -341,7 +362,7 @@ export default function ScheduleGrid7x24({
                     disabled={!draftEnabled}
                     onClick={() => applyPreset('all')}
                   >
-                    全天运行
+                    {bandwidthGrid ? '全周分时限速' : '全天运行'}
                   </Button>
                   <Button
                     size="small"
@@ -368,7 +389,7 @@ export default function ScheduleGrid7x24({
                     disabled={!draftEnabled}
                     onClick={() => applyPreset('none')}
                   >
-                    全部暂停
+                    {bandwidthGrid ? '全周基础限速' : '全部暂停'}
                   </Button>
                 </div>
               </div>
@@ -393,7 +414,7 @@ export default function ScheduleGrid7x24({
                           opacity: 0.82,
                         }}
                       />
-                      <span>运行</span>
+                    <span>{selectedLabel}</span>
                     </Space>
                   </Radio>
                   <Radio value="pause">
@@ -408,16 +429,16 @@ export default function ScheduleGrid7x24({
                           border: '1px solid var(--semi-color-border)',
                         }}
                       />
-                      <span>暂停</span>
+                    <span>{unselectedLabel}</span>
                     </Space>
                   </Radio>
                 </RadioGroup>
 
                 <ButtonGroup size="small" theme="light" type="tertiary" disabled={!draftEnabled}>
-                  <Button onClick={() => applyPreset('all')}>全天运行</Button>
+                  <Button onClick={() => applyPreset('all')}>{bandwidthGrid ? '全周分时限速' : '全天运行'}</Button>
                   <Button onClick={() => applyPreset('night')}>仅夜间 00–07</Button>
                   <Button onClick={() => applyPreset('workday')}>工作时段 09–18</Button>
-                  <Button onClick={() => applyPreset('none')}>全部暂停</Button>
+                  <Button onClick={() => applyPreset('none')}>{bandwidthGrid ? '全周基础限速' : '全部暂停'}</Button>
                 </ButtonGroup>
               </Space>
             )}
@@ -438,7 +459,7 @@ export default function ScheduleGrid7x24({
               className="cs-grid-7x24"
               role="grid"
               aria-label={
-                draftEnabled
+                bandwidthGrid ? '7×24 小时分时限速' : draftEnabled
                   ? '7×24 小时同步计划'
                   : '7×24 小时同步计划，计划未启用，当前全天候运行'
               }
@@ -451,7 +472,7 @@ export default function ScheduleGrid7x24({
                   className="cs-grid-hdr cs-mono"
                   role="columnheader"
                   tabIndex={0}
-                  aria-label={`切换 ${String(hour).padStart(2, '0')}:00 整列运行状态`}
+                  aria-label={`切换 ${String(hour).padStart(2, '0')}:00 整列时段`}
                   aria-disabled={!draftEnabled}
                   title={`点击整列切换 ${String(hour).padStart(2, '0')}:00`}
                   onClick={() => toggleHour(hour)}
@@ -472,7 +493,7 @@ export default function ScheduleGrid7x24({
                     className="cs-grid-day"
                     role="rowheader"
                     tabIndex={0}
-                    aria-label={`切换 ${dayLabel} 整行运行状态`}
+                    aria-label={`切换 ${dayLabel} 整行时段`}
                     aria-disabled={!draftEnabled}
                     title={`点击整行切换 ${dayLabel}`}
                     onClick={() => toggleDay(dayIdx)}
@@ -500,8 +521,8 @@ export default function ScheduleGrid7x24({
                         }
                         aria-selected={isActive}
                         aria-disabled={!draftEnabled}
-                        aria-label={`${dayLabel} ${hourLabel}，${isActive ? '运行' : '暂停'}`}
-                        title={`${dayLabel} ${hourLabel}（${isActive ? '运行' : '暂停'}）`}
+                        aria-label={`${dayLabel} ${hourLabel}，${isActive ? selectedLabel : unselectedLabel}`}
+                        title={`${dayLabel} ${hourLabel}（${isActive ? selectedLabel : unselectedLabel}）`}
                         ref={(el) => {
                           if (el) {
                             cellRefs.current.set(`${dayIdx}-${hour}`, el);
@@ -550,12 +571,12 @@ export default function ScheduleGrid7x24({
             }}
           >
             <Text size="small" type="tertiary">
-              {isMobile
+              {bandwidthGrid ? '选中的时段应用分时速率。可点击星期或小时表头切换整行或整列。' : isMobile
                 ? '点击单元格可切换运行/暂停，点击星期或小时表头可整行/整列切换，左右滑动查看 24 小时。'
                 : '按住左键拖拽涂抹单元格，点击星期或小时表头可整行/整列切换；进入暂停时段后此连接下同步任务将自动暂停。'}
             </Text>
             <Tag size="small" color="grey" type="light">
-              {draftEnabled ? `本周计划运行 ${activeHours} / 168 小时` : '计划未启用'}
+              {draftEnabled ? `本周${selectedLabel} ${activeHours} / 168 小时` : '计划未启用'}
             </Tag>
           </div>
         </div>

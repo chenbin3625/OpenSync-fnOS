@@ -21,12 +21,13 @@ import {
 import { notify } from '../../lib/notify';
 import { getSyncDirectionArrow, SYNOLOGY_MODE_LABELS } from '../../lib/cloudsync';
 import { useViewport } from '../../lib/useViewport';
+import AutomaticBackupPanel, { BackupStatus } from './AutomaticBackupPanel';
 
 const { Text } = Typography;
 
 const MIN_PASSPHRASE_LEN = 8;
 
-export type ConfigBackupMode = 'export' | 'import';
+export type ConfigBackupMode = 'export' | 'import' | 'automatic';
 
 export interface ConfigBackupModalProps {
   visible: boolean;
@@ -53,6 +54,7 @@ function parseFilename(contentDisposition: string, fallback: string): string {
 }
 
 function ExportPanel({ onDone }: { onDone: () => void }) {
+  const queryClient = useQueryClient();
   const [adminPassword, setAdminPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -94,6 +96,7 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
       document.body.removeChild(anchor);
       window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
       notify.success(`配置备份已导出：${filename}`);
+      void queryClient.invalidateQueries({ queryKey: ['automatic-backup'] });
       onDone();
     } catch (err) {
       notify.error(err instanceof Error ? `导出配置备份失败：${err.message}` : '导出配置备份失败');
@@ -107,8 +110,9 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
       <Banner
         type="info"
         fullMode={false}
-        description="备份包含全部网盘连接（含登录凭据与加密密码）、同步任务和可选的全局设置。文件整体使用口令加密（Argon2id + AES-256-GCM），口令不会保存在任何地方，遗失后无法恢复备份。"
+        description="备份包含网盘连接凭据、同步任务和可选的全局设置。同步文件和基线不在备份范围内。文件整体使用 Argon2id 和 AES-256-GCM 加密，手动导出采用本次输入的恢复口令。"
       />
+      <BackupStatus />
       <div style={{ width: '100%' }}>
         <Text strong style={{ display: 'block', marginBottom: 6 }}>fnOS 管理员密码</Text>
         <Input mode="password" value={adminPassword} onChange={setAdminPassword} placeholder="验证管理员身份" />
@@ -448,7 +452,7 @@ export default function ConfigBackupModal({ visible, mode, onCancel }: ConfigBac
   useEffect(() => {
     if (visible) setSession((n) => n + 1);
   }, [visible]);
-  const title = useMemo(() => (mode === 'export' ? '导出配置备份' : '从备份导入配置'), [mode]);
+  const title = useMemo(() => ({ export: '导出配置备份', import: '从备份导入配置', automatic: '自动加密备份' })[mode], [mode]);
 
   return (
     <SideSheet
@@ -461,8 +465,10 @@ export default function ConfigBackupModal({ visible, mode, onCancel }: ConfigBac
       {visible &&
         (mode === 'export' ? (
           <ExportPanel key={session} onDone={onCancel} />
-        ) : (
+        ) : mode === 'import' ? (
           <ImportPanel key={session} onDone={onCancel} />
+        ) : (
+          <AutomaticBackupPanel key={session} />
         ))}
     </SideSheet>
   );

@@ -371,6 +371,11 @@ func ComputeDiff(
 	// Stage 3: Two-phase Move/Rename coalescing (files).
 	candLocalMove := detectLocalFileMoves(allPaths, baseMap, localMap, handled, isDeferred, opts.Caps)
 	candRemoteMove := detectRemoteFileMoves(allPaths, baseMap, remoteMap, handled, isDeferred, opts.Caps)
+	keepUploadPaths := opts.Mode == ModeUploadOnly && opts.DeletePolicy == DeleteIgnore
+	if keepUploadPaths {
+		clear(candLocalMove)
+		clear(candRemoteMove)
+	}
 
 	// 3a: Handle paths moved on BOTH sides simultaneously (R(A->B) vs R(A->C)).
 	bothMovedSrcs := make([]string, 0)
@@ -522,7 +527,7 @@ func ComputeDiff(
 	}
 
 	// 3e: Case-only empty directory rename on CaseInsensitive remote (DirA -> dira).
-	if opts.Caps.CaseInsensitive && opts.Caps.SupportsServerMove && opts.Mode != ModeDownloadOnly {
+	if opts.Caps.CaseInsensitive && opts.Caps.SupportsServerMove && opts.Mode != ModeDownloadOnly && !keepUploadPaths {
 		emitCaseOnlyEmptyDirMoves(allPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, opts.Now, occupied, &swapSeq, &moveActions)
 	}
 

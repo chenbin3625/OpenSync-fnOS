@@ -32,8 +32,8 @@ func TestStoreWALMigrationsAndCRUD(t *testing.T) {
 	if stats.JournalMode != "wal" {
 		t.Fatalf("expected wal journal_mode, got %q", stats.JournalMode)
 	}
-	if stats.SchemaVersion != 28 {
-		t.Fatalf("expected schema_version 28, got %d", stats.SchemaVersion)
+	if latest := migrations[len(migrations)-1].version; stats.SchemaVersion != latest {
+		t.Fatalf("expected schema_version %d, got %d", latest, stats.SchemaVersion)
 	}
 
 	// Settings roundtrip
@@ -429,8 +429,8 @@ func TestMigrationV3ToV4DropsNameAndNormalizesLocalPath(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 28 {
-		t.Fatalf("expected schema_version 28 after upgrade, got %+v err=%v", stats, err)
+	if latest := migrations[len(migrations)-1].version; err != nil || stats.SchemaVersion != latest {
+		t.Fatalf("expected schema_version %d after upgrade, got %+v err=%v", latest, stats, err)
 	}
 	task, err := st.GetTask(ctx, "t1")
 	if err != nil {
@@ -514,8 +514,8 @@ func TestMigrationV4ToV5ScopesLocalPathUniqueByRemote(t *testing.T) {
 	defer st.Close()
 
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 28 {
-		t.Fatalf("expected schema_version 28 after upgrade, got %+v err=%v", stats, err)
+	if latest := migrations[len(migrations)-1].version; err != nil || stats.SchemaVersion != latest {
+		t.Fatalf("expected schema_version %d after upgrade, got %+v err=%v", latest, stats, err)
 	}
 	upgradedTask, err := st.GetTask(ctx, "t1")
 	if err != nil {

@@ -41,7 +41,7 @@ export function wsUrl(path: string): string {
   return `${proto}//${window.location.host}${apiUrl(path)}`;
 }
 
-async function request<T>(path: string, init?: RequestInit, onErrorData?: (data: T) => void): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit, onErrorData?: (data: T) => void): Promise<T> {
   const resp = await fetch(apiUrl(path), {
     ...init,
     headers: {
@@ -131,6 +131,8 @@ export interface BandwidthSchedule {
   end_hour: number;
   up_kbps: number;
   down_kbps: number;
+  time_zone?: string;
+  grid?: boolean[][];
 }
 
 export interface AppSettings {
@@ -138,6 +140,9 @@ export interface AppSettings {
   bandwidth_up_kbps: number;
   bandwidth_down_kbps: number;
   bandwidth_schedule?: BandwidthSchedule;
+  local_space_reserve_mib?: number;
+  cloud_space_reserve_mib?: number;
+  audit_read_budget_mib?: number;
   log_retention_days: number;
   log_retention_max_entries: number;
   trash_retention_days: number;
@@ -857,6 +862,7 @@ export interface SyncTaskItem {
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;
   enabled: boolean;
+  start_warning?: string;
   status: string;
   last_error: string;
   delete_plan_id?: string;
@@ -883,6 +889,23 @@ export interface PathPrecheckReport {
   checked_paths: number;
   incompatible_count: number;
   items: PathPrecheckIssue[];
+  unreadable_count?: number;
+  remote_path_issues?: {
+    candidate_path: string;
+    existing_task_id: string;
+    existing_path: string;
+    existing_mode: SyncModeKey;
+    severity: 'blocked' | 'warning';
+    suggestion: string;
+  }[];
+}
+
+export interface TaskFilterOptions {
+  ignore_rules?: string[];
+  excluded_categories?: string[];
+  min_file_size_bytes?: number;
+  max_file_size_bytes?: number;
+  normalize_nfc?: boolean;
 }
 
 export type LocalScanType = 'incremental' | 'partial' | 'full';
@@ -961,6 +984,10 @@ export interface AuditRunItem {
   sample_percent: number;
   candidate_files: number;
   conflict_files: number;
+  read_budget_bytes?: number;
+  read_bytes?: number;
+  budget_skipped_files?: number;
+  incomplete?: boolean;
   error_summary: string;
   started_at: number;
   finished_at: number;
@@ -1503,24 +1530,24 @@ export const api = {
 
   // Tasks
   listTasks: () => request<SyncTaskItem[]>('api/v1/tasks'),
-  precheckTask: (payload: {
+  precheckTask: (payload: TaskFilterOptions & {
+    task_id?: string;
     remote_id: string;
     local_path: string;
     remote_path: string;
     mode: string;
-    ignore_rules?: string[];
-    normalize_nfc?: boolean;
-  }) =>
+  }, signal?: AbortSignal) =>
     request<PathPrecheckReport>('api/v1/tasks/precheck', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
   reorderTasks: (remoteId: string, taskIds: string[]) =>
     request<{ task_ids: string[] }>(`api/v1/remotes/${encodeURIComponent(remoteId)}/task-order`, {
       method: 'PUT',
       body: JSON.stringify({ task_ids: taskIds }),
     }),
-  createTask: (payload: Partial<SyncTaskItem>) =>
+  createTask: (payload: Partial<SyncTaskItem> & { start_mode?: 'immediate' | 'scheduled' | 'paused' }) =>
     request<SyncTaskItem>('api/v1/tasks', {
       method: 'POST',
       body: JSON.stringify(payload),

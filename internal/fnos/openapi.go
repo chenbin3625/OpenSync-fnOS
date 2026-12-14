@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -360,92 +361,67 @@ func CleanupTrashDirs(taskRoots []string, retentionDays int) (int, error) {
 	var firstErr error
 
 	for _, root := range roots {
-		trashRoot := filepath.Join(root, trashDirName)
-		lstat, err := os.Lstat(trashRoot)
+		local, err := os.OpenRoot(root)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			if firstErr == nil {
-				firstErr = fmt.Errorf("lstat trash dir %s: %w", trashRoot, err)
+			if !os.IsNotExist(err) && firstErr == nil {
+				firstErr = fmt.Errorf("open task root %s: %w", root, err)
 			}
 			continue
 		}
-		// Never follow a symlinked trash root.
-		if lstat.Mode()&os.ModeSymlink != 0 || !lstat.IsDir() {
-			continue
-		}
-
-		resolvedTrashRoot, err := filepath.EvalSymlinks(trashRoot)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("resolve trash dir %s: %w", trashRoot, err)
-			}
-			continue
-		}
-		resolvedTrashRoot = filepath.Clean(resolvedTrashRoot)
-
-		entries, err := os.ReadDir(trashRoot)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("read trash dir %s: %w", trashRoot, err)
-			}
-			continue
-		}
-
-		for _, entry := range entries {
-			// Skip symlinks and non-directories to guarantee containment.
-			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-				continue
-			}
-
-			// Only consider YYYYMMDD-HHMMSS timestamped trash subdirectories.
-			parsedTime, parseErr := time.Parse(trashStampLayout, name)
-			if parseErr != nil {
-				continue
-			}
-
-			info, infoErr := entry.Info()
-			if infoErr != nil {
-				continue
-			}
-
-			expired := parsedTime.Before(cutoff) || info.ModTime().Before(cutoff)
-			if !expired {
-				continue
-			}
-
-			candidate := filepath.Join(trashRoot, name)
-			if filepath.Dir(candidate) != trashRoot {
-				continue
-			}
-			// Re-verify candidate itself is not a symlink and resolves strictly inside resolvedTrashRoot.
-			candLstat, lerr := os.Lstat(candidate)
-			if lerr != nil || candLstat.Mode()&os.ModeSymlink != 0 || !candLstat.IsDir() {
-				continue
-			}
-			resolvedCand, rerr := filepath.EvalSymlinks(candidate)
-			if rerr != nil {
-				continue
-			}
-			resolvedCand = filepath.Clean(resolvedCand)
-			if resolvedCand == resolvedTrashRoot || !isWithin(resolvedCand, resolvedTrashRoot) {
-				continue
-			}
-
-			if rmErr := os.RemoveAll(candidate); rmErr != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("remove expired trash dir %s: %w", candidate, rmErr)
-				}
-				continue
-			}
-			deleted++
+		n, err := cleanupTrashRoot(local, cutoff)
+		_ = local.Close()
+		deleted += n
+		if firstErr == nil && err != nil {
+			firstErr = fmt.Errorf("clean trash in %s: %w", root, err)
 		}
 	}
 
+	return deleted, firstErr
+}
+
+func cleanupTrashRoot(local *os.Root, cutoff time.Time) (int, error) {
+	info, err := local.Lstat(trashDirName)
+	if os.IsNotExist(err) || (err == nil && !info.IsDir()) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	trash, err := local.OpenRoot(trashDirName)
+	if err != nil {
+		return 0, err
+	}
+	defer trash.Close()
+	opened, err := trash.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		return 0, fmt.Errorf("trash directory changed while opening")
+	}
+	entries, err := fs.ReadDir(trash.FS(), ".")
+	if err != nil {
+		return 0, err
+	}
+	var deleted int
+	var firstErr error
+	for _, entry := range entries {
+		stamp, err := time.Parse(trashStampLayout, entry.Name())
+		if err != nil || !entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || (!stamp.Before(cutoff) && !info.ModTime().Before(cutoff)) {
+			continue
+		}
+		current, err := trash.Lstat(entry.Name())
+		if err != nil || !current.IsDir() || !os.SameFile(info, current) {
+			continue
+		}
+		if err := trash.RemoveAll(entry.Name()); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		deleted++
+	}
 	return deleted, firstErr
 }

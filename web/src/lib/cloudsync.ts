@@ -193,6 +193,7 @@ export const TRIGGER_TYPE_TEXT: Record<string, string> = {
   rescan: '全量重扫',
   delta: '增量游标',
   circuit_approve: '熔断放行',
+  file_retry: '文件重试',
 };
 
 export const SCHEDULE_DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];

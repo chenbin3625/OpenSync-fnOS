@@ -23,12 +23,17 @@ type Options struct {
 
 // BandwidthSchedule defines an optional time-of-day bandwidth override window.
 type BandwidthSchedule struct {
-	Enabled   bool `json:"enabled"`
-	StartHour int  `json:"start_hour"` // 0-23 inclusive
-	EndHour   int  `json:"end_hour"`   // 0-23 exclusive (supports cross-midnight, e.g. 22 -> 8)
-	UpKBps    int  `json:"up_kbps"`
-	DownKBps  int  `json:"down_kbps"`
+	Enabled   bool     `json:"enabled"`
+	StartHour int      `json:"start_hour"` // legacy daily window, inclusive
+	EndHour   int      `json:"end_hour"`   // legacy daily window, exclusive
+	UpKBps    int      `json:"up_kbps"`
+	DownKBps  int      `json:"down_kbps"`
+	TimeZone  string   `json:"time_zone,omitempty"`
+	Grid      [][]bool `json:"grid,omitempty"` // Monday first, 24 local hours per day
 }
+
+const DefaultAuditReadBudgetMiB = 1024
+const MaxTransferSpaceMiB = 1 << 30
 
 // DefaultFullRescanIntervalDays is the default number of days between periodic
 // full local+remote directory tree reconciliation rescans.
@@ -82,6 +87,9 @@ type AppSettings struct {
 	BandwidthUpKBps        int                `json:"bandwidth_up_kbps"`
 	BandwidthDownKBps      int                `json:"bandwidth_down_kbps"`
 	BandwidthSchedule      *BandwidthSchedule `json:"bandwidth_schedule,omitempty"`
+	LocalSpaceReserveMiB   int                `json:"local_space_reserve_mib"`
+	CloudSpaceReserveMiB   int                `json:"cloud_space_reserve_mib"`
+	AuditReadBudgetMiB     int                `json:"audit_read_budget_mib"`
 	LogRetentionDays       int                `json:"log_retention_days"`
 	LogRetentionMaxEntries int                `json:"log_retention_max_entries"`
 	TrashRetentionDays     int                `json:"trash_retention_days"`
@@ -172,10 +180,22 @@ func NormalizeHashlessAuditSamplePercent(percent int) int {
 func (s AppSettings) EffectiveBandwidthLimits(now time.Time) (upKBps int, downKBps int) {
 	if s.BandwidthSchedule != nil && s.BandwidthSchedule.Enabled {
 		sched := s.BandwidthSchedule
-		if sched.StartHour >= 0 && sched.StartHour <= 23 && sched.EndHour >= 0 && sched.EndHour <= 23 {
-			if now.IsZero() {
-				now = time.Now()
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if sched.TimeZone != "" {
+			if zone, err := time.LoadLocation(sched.TimeZone); err == nil {
+				now = now.In(zone)
 			}
+		}
+		if len(sched.Grid) == 7 {
+			day := sched.Grid[(int(now.Weekday())+6)%7]
+			if len(day) == 24 && day[now.Hour()] {
+				return sched.UpKBps, sched.DownKBps
+			}
+			return s.BandwidthUpKBps, s.BandwidthDownKBps
+		}
+		if sched.StartHour >= 0 && sched.StartHour <= 23 && sched.EndHour >= 0 && sched.EndHour <= 23 {
 			hour := now.Hour()
 			inWindow := false
 			switch {
@@ -200,6 +220,7 @@ func DefaultAppSettings() AppSettings {
 		ProxyURL:                   "",
 		BandwidthUpKBps:            0,
 		BandwidthDownKBps:          0,
+		AuditReadBudgetMiB:         DefaultAuditReadBudgetMiB,
 		LogRetentionDays:           30,
 		LogRetentionMaxEntries:     100000,
 		TrashRetentionDays:         14,

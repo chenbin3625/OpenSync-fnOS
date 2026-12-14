@@ -31,7 +31,7 @@ import {
 } from '@douyinfe/semi-ui';
 import type { TreeNodeData, Value as TreeValue } from '@douyinfe/semi-ui/lib/es/tree';
 import { IconLock, IconRefresh } from '@douyinfe/semi-icons';
-import { api, type PathPrecheckReport, type RemoteItem, type SyncTaskItem } from '../../lib/api';
+import { api, type RemoteItem, type SyncTaskItem } from '../../lib/api';
 import {
   FILE_TYPE_GROUPS,
   SYNOLOGY_MODE_LABELS,
@@ -54,12 +54,14 @@ import {
   isMirrorMode,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { readTaskTemplates, saveTaskTemplates, type TaskPolicyTemplate } from '../../lib/taskTemplates';
 import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import FolderPickerModal from '../FolderPickerModal';
 import MirrorModeNotice from '../MirrorModeNotice';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
+import { BACKUP_POLICY, TaskFilterTester, TaskPolicyExamples, TaskPrecheckResult, TaskStartOptions, useTaskPrecheck, type TaskStartMode } from '../TaskCreationOptions';
 import { EmptyState, ListSkeleton } from '../SemiFeedback';
 
 const { Text } = Typography;
@@ -253,7 +255,8 @@ export default function TaskEditModal({
   onCancel,
   onSaved,
 }: TaskEditModalProps) {
-  const isEditing = Boolean(task);
+  const [copying, setCopying] = useState(false);
+  const isEditing = Boolean(task) && !copying;
   const targetRemoteId = task?.remote_id ?? remote?.id;
   const driverConcurrency = defaultTaskConcurrency(remote?.driver, remote?.config?.vendor);
   const hasCustomTaskOrder = allTasks.some((item) => item.remote_id === targetRemoteId && item.sort_order);
@@ -262,10 +265,11 @@ export default function TaskEditModal({
   const [createStep, setCreateStep] = useState<number>(0);
   const [saving, setSaving] = useState<boolean>(false);
   const [pickerMode, setPickerMode] = useState<'local' | 'remote' | null>(null);
-  const [precheckReport, setPrecheckReport] = useState<PathPrecheckReport | null>(null);
-  const [precheckLoading, setPrecheckLoading] = useState<boolean>(false);
-  const [precheckError, setPrecheckError] = useState<string>('');
-  const precheckSeq = useRef(0);
+  const [startMode, setStartMode] = useState<TaskStartMode>('scheduled');
+  const [showEditPrecheck, setShowEditPrecheck] = useState(false);
+  const [templates, setTemplates] = useState<TaskPolicyTemplate[]>([]);
+  const [templateName, setTemplateName] = useState('');
+  const [selectedTemplate, setSelectedTemplate] = useState('');
   const wizardBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Tab 1: Folder & selective sync
@@ -294,8 +298,8 @@ export default function TaskEditModal({
   const [mirrorAck, setMirrorAck] = useState('');
   const [mirrorDeletePolicy, setMirrorDeletePolicy] = useState('trash_local');
   const [priority, setPriority] = useState<'high' | 'medium' | 'low'>('medium');
-  const [deletePolicy, setDeletePolicy] = useState<string>('propagate');
-  const [conflictPolicy, setConflictPolicy] = useState<string>('local_wins');
+  const [deletePolicy, setDeletePolicy] = useState<string>(BACKUP_POLICY.delete_policy);
+  const [conflictPolicy, setConflictPolicy] = useState<string>(BACKUP_POLICY.conflict_policy);
   const [watchEnabled, setWatchEnabled] = useState<boolean>(true);
   const [scanIntervalSec, setScanIntervalSec] = useState<number>(0);
   const [deltaIntervalSec, setDeltaIntervalSec] = useState<number>(0);
@@ -314,19 +318,23 @@ export default function TaskEditModal({
   const mirrorMode = isMirrorMode(mode);
   const mirrorScope = JSON.stringify([mode, localPath.trim(), remotePath.trim()]);
   const requiresMirrorAck = mirrorMode && (
-    !task || task.mode !== mode || task.local_path !== localPath.trim() || task.remote_path !== remotePath.trim()
+    !isEditing || task?.mode !== mode || task.local_path !== localPath.trim() || task.remote_path !== remotePath.trim()
   );
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      setCopying(false);
+      return;
+    }
     setMirrorAck('');
     setMirrorDeletePolicy(task?.mode === 'mirror_download' && task.delete_policy === 'propagate' ? 'propagate' : 'trash_local');
     setActiveTab('folder');
     setCreateStep(0);
-    setPrecheckReport(null);
-    setPrecheckError('');
-    setPrecheckLoading(false);
-    precheckSeq.current += 1;
+    setStartMode('scheduled');
+    setShowEditPrecheck(false);
+    setTemplates(readTaskTemplates());
+    setTemplateName('');
+    setSelectedTemplate('');
     setExcludePersonalVault(true);
     setPickerMode(null);
     setExpandedTreeKeys([]);
@@ -390,8 +398,8 @@ export default function TaskEditModal({
       setMaxFileSizeUnit('MB');
       setMode(DEFAULT_NEW_TASK_MODE);
       setPriority('medium');
-      setDeletePolicy('propagate');
-      setConflictPolicy('local_wins');
+      setDeletePolicy(BACKUP_POLICY.delete_policy);
+      setConflictPolicy(BACKUP_POLICY.conflict_policy);
       setWatchEnabled(true);
       setScanIntervalSec(0);
       setDeltaIntervalSec(0);
@@ -580,45 +588,83 @@ export default function TaskEditModal({
   }, [excludedFolders, excludedTypes, customExts, advancedPatternsText, skipVault]);
 
   const localPathConflict = useMemo(
-    () => findLocalPathConflict(localPath, allTasks, targetRemoteId, task?.id),
-    [localPath, allTasks, targetRemoteId, task?.id],
+    () => findLocalPathConflict(localPath, allTasks, targetRemoteId, isEditing ? task?.id : undefined),
+    [localPath, allTasks, targetRemoteId, isEditing, task?.id],
   );
 
-  const runPrecheck = useCallback(async () => {
-    const remoteId = remote?.id ?? targetRemoteId;
-    if (!remoteId) return;
-    const trimmedRemote = remotePath.trim();
-    const normalizedRemote = trimmedRemote.startsWith('/') ? trimmedRemote : `/${trimmedRemote}`;
-    const seq = ++precheckSeq.current;
-    setPrecheckLoading(true);
-    setPrecheckError('');
-    setPrecheckReport(null);
+  const filterOptions = {
+    ignore_rules: compiledIgnoreRules,
+    excluded_categories: excludedCategories,
+    min_file_size_bytes: Math.max(0, Math.round(minFileSize * FILE_SIZE_UNIT_FACTORS[minFileSizeUnit])),
+    max_file_size_bytes: Math.max(0, Math.round(maxFileSize * FILE_SIZE_UNIT_FACTORS[maxFileSizeUnit])),
+    normalize_nfc: normalizeNFC,
+  };
+  const trimmedRemote = remotePath.trim();
+  const normalizedRemotePath = trimmedRemote.startsWith('/') ? trimmedRemote : `/${trimmedRemote}`;
+  const precheck = useTaskPrecheck({
+    ...filterOptions, remote_id: targetRemoteId ?? '', local_path: localPath.trim(),
+    remote_path: normalizedRemotePath, mode, task_id: isEditing ? task?.id : undefined,
+  }, visible && (isEditing ? showEditPrecheck : createStep === 3));
+  const precheckReady = Boolean(precheck.data && !precheck.error && !precheck.isFetching &&
+    !precheck.data.remote_path_issues?.some((issue) => issue.severity === 'blocked'));
+
+  const updateTemplates = (next: TaskPolicyTemplate[]) => {
     try {
-      const report = await api.precheckTask({
-        remote_id: remoteId,
-        local_path: localPath.trim(),
-        remote_path: normalizedRemote,
-        mode,
-        ignore_rules: compiledIgnoreRules,
-        normalize_nfc: normalizeNFC,
-      });
-      if (seq === precheckSeq.current) setPrecheckReport(report);
-    } catch (err) {
-      if (seq === precheckSeq.current) {
-        setPrecheckError(err instanceof Error ? err.message : '路径预检失败');
-      }
-    } finally {
-      if (seq === precheckSeq.current) setPrecheckLoading(false);
+      saveTaskTemplates(next);
+      setTemplates(next);
+    } catch {
+      notify.error('浏览器无法保存任务策略模板');
     }
-  }, [
-    remote?.id,
-    targetRemoteId,
-    remotePath,
-    localPath,
-    mode,
-    compiledIgnoreRules,
-    normalizeNFC,
-  ]);
+  };
+
+  const templateControls = (
+    <div className="cs-field">
+      <Text strong>策略模板</Text>
+      <Space wrap>
+        {!isEditing && <Select placeholder="选择本机模板" value={selectedTemplate || undefined}
+          optionList={templates.map(({ name }) => ({ value: name, label: name }))}
+          onChange={(value) => setSelectedTemplate(String(value ?? ''))} />}
+        {!isEditing && <Button disabled={!selectedTemplate} onClick={() => {
+          const policy = templates.find(({ name }) => name === selectedTemplate)?.policy;
+          if (!policy) return;
+          setMode(policy.mode as SyncModeKey);
+          setDeletePolicy(policy.deletePolicy);
+          setConflictPolicy(policy.conflictPolicy);
+          setMirrorDeletePolicy(policy.mirrorDeletePolicy);
+          setMirrorAck('');
+          setWatchEnabled(policy.watchEnabled);
+          setNormalizeNFC(policy.normalizeNFC);
+          setExcludedTypes(policy.excludedTypes);
+          setExcludedCategories(policy.excludedCategories);
+          setCustomExts(policy.customExts);
+          setAdvancedPatternsText(policy.advancedPatternsText);
+          const min = fileSizeFromBytes(policy.minBytes, 'B');
+          const max = fileSizeFromBytes(policy.maxBytes, 'MB');
+          setMinFileSize(min.value);
+          setMinFileSizeUnit(min.unit);
+          setMaxFileSize(max.value);
+          setMaxFileSizeUnit(max.unit);
+          setStartMode('paused');
+        }}>应用模板</Button>}
+        {!isEditing && <Button disabled={!selectedTemplate} onClick={() => {
+          updateTemplates(templates.filter(({ name }) => name !== selectedTemplate));
+          setSelectedTemplate('');
+        }}>删除模板</Button>}
+      </Space>
+      <Space wrap>
+        <Input value={templateName} maxLength={80} placeholder="模板名称" aria-label="模板名称" onChange={setTemplateName} />
+        <Button disabled={!templateName.trim()} onClick={() => {
+          const name = templateName.trim();
+          updateTemplates([...templates.filter((template) => template.name !== name), { name, policy: {
+            mode, deletePolicy, conflictPolicy, mirrorDeletePolicy, watchEnabled, normalizeNFC,
+            excludedTypes, excludedCategories, customExts, advancedPatternsText,
+            minBytes: filterOptions.min_file_size_bytes, maxBytes: filterOptions.max_file_size_bytes,
+          } }]);
+        }}>{templates.some(({ name }) => name === templateName.trim()) ? '更新同名模板' : '保存为模板'}</Button>
+      </Space>
+      <Text size="small" type="tertiary">模板存于当前浏览器，套用后重新选择任务目录并运行预检。</Text>
+    </div>
+  );
 
   useEffect(() => {
     if (!visible || isEditing) return;
@@ -664,13 +710,17 @@ export default function TaskEditModal({
       return;
     }
     if (createStep === 2) {
+      if (filterOptions.max_file_size_bytes > 0 && filterOptions.min_file_size_bytes > filterOptions.max_file_size_bytes) {
+        notify.error('最小文件大小不能大于最大文件大小');
+        return;
+      }
       setCreateStep(3);
-      void runPrecheck();
     }
   };
 
   const handleSave = async () => {
     if (!remote) return;
+    if (!isEditing && !precheckReady) return;
     if (!validateFolderStep()) {
       if (isEditing) setActiveTab('folder');
       else setCreateStep(0);
@@ -734,11 +784,12 @@ export default function TaskEditModal({
 
     setSaving(true);
     try {
-      const saved = task
+      const saved = task && isEditing
         ? await api.updateTask(task.id, { ...payload, enabled })
-        : await api.createTask({ ...payload, remote_id: remote.id });
+        : await api.createTask({ ...payload, remote_id: remote.id, start_mode: startMode });
+      if (saved.start_warning) notify.warning(saved.start_warning);
       notify.success(
-        task ? `已保存任务「${saved.local_path}」` : `已创建同步任务「${saved.local_path}」`,
+        isEditing ? `已保存任务「${saved.local_path}」` : `已创建同步任务「${saved.local_path}」`,
       );
       onSaved(saved);
     } catch (err) {
@@ -751,7 +802,7 @@ export default function TaskEditModal({
   const hasSelectedLocalPath = Boolean(localPath.trim());
 
   const handleLocalPathChange = (nextPath: string) => {
-    if (!isEditing && nextPath.trim() !== localPath.trim()) {
+    if (!isEditing && !copying && nextPath.trim() !== localPath.trim()) {
       setExcludedFolders([]);
     }
     setLocalPath(nextPath);
@@ -1007,6 +1058,7 @@ export default function TaskEditModal({
 
   const filterSection = (
     <>
+      <TaskFilterTester options={filterOptions} />
       <div className="cs-field">
         <label className="cs-field-label">单文件最小大小</label>
         <Space spacing={10} wrap>
@@ -1131,6 +1183,7 @@ export default function TaskEditModal({
 
   const settingsSection = (
     <>
+      {templateControls}
       {!isEditing && !mirrorMode && (
         <CapabilityRecommendations
           remote={remote}
@@ -1145,12 +1198,22 @@ export default function TaskEditModal({
         />
       )}
 
+      <div><Button size="small" onClick={() => {
+        setMode(BACKUP_POLICY.mode);
+        setDeletePolicy(BACKUP_POLICY.delete_policy);
+        setConflictPolicy(BACKUP_POLICY.conflict_policy);
+      }}>使用安全备份预设</Button></div>
+
       <div className="cs-field">
         <label className="cs-field-label">同步方向</label>
         <RadioGroup
           type="pureCard"
           value={mode}
-          onChange={(e) => setMode(e.target.value as SyncModeKey)}
+          onChange={(e) => {
+            const selected = e.target.value as SyncModeKey;
+            if (selected === 'upload_only' && mode !== selected) setDeletePolicy(BACKUP_POLICY.delete_policy);
+            setMode(selected);
+          }}
           className="cs-grid-3"
         >
           {(['download_only', 'upload_only', 'bidirectional', 'mirror_upload', 'mirror_download'] as const).map((key) => (
@@ -1194,7 +1257,9 @@ export default function TaskEditModal({
               value={deletePolicy}
               onChange={(v) => setDeletePolicy(String(v ?? 'propagate'))}
               style={{ width: '100%' }}
-              optionList={Object.entries(DELETE_POLICY_LABELS).map(([k, label]) => ({
+              optionList={Object.entries(DELETE_POLICY_LABELS).filter(([key]) =>
+                mode !== 'upload_only' || key !== 'trash_local' || deletePolicy === key
+              ).map(([k, label]) => ({
                 value: k,
                 label,
               }))}
@@ -1217,6 +1282,10 @@ export default function TaskEditModal({
           </div>
         </Col>
       </Row>}
+      {mode === 'upload_only' && deletePolicy !== 'ignore_delete' && (
+        <Banner type="warning" fullMode={false} closeIcon={null} description="删除 NAS 文件会同步删除云端副本。" />
+      )}
+      {isEditing && <TaskPolicyExamples mode={mode} deletion={mode === 'mirror_download' ? mirrorDeletePolicy : deletePolicy} conflict={conflictPolicy} />}
 
       <Card
         style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
@@ -1547,121 +1616,6 @@ export default function TaskEditModal({
     </>
   );
 
-  const precheckSection = (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div>
-        <Text strong>路径兼容性预检</Text>
-        <div style={{ marginTop: 4 }}>
-          <Text type="tertiary" size="small">
-            根据当前云盘的命名规则检查本地文件名。不兼容的文件将在同步时自动跳过，
-            不影响其他文件，也不会被当作删除传播。
-          </Text>
-        </div>
-      </div>
-      {precheckLoading ? (
-        <div style={{ padding: '24px 0', textAlign: 'center' }}>
-          <Spin size="middle" />
-          <div style={{ marginTop: 8 }}>
-            <Text type="tertiary" size="small">
-              正在扫描本地文件名…
-            </Text>
-          </div>
-        </div>
-      ) : precheckError ? (
-        <Banner
-          fullMode={false}
-          type="danger"
-          bordered
-          closeIcon={null}
-          description={`路径预检失败：${precheckError}`}
-        />
-      ) : precheckReport ? (
-        !precheckReport.applicable ? (
-          <Banner
-            fullMode={false}
-            type="info"
-            bordered
-            closeIcon={null}
-            description="当前为仅下载任务，不会向云盘写入文件，无需执行路径预检。"
-          />
-        ) : precheckReport.incompatible_count === 0 ? (
-          <Banner
-            fullMode={false}
-            type="success"
-            bordered
-            closeIcon={null}
-            description={`已检查 ${precheckReport.checked_paths} 个路径，全部符合 ${precheckReport.driver_name} 命名规则。`}
-          />
-        ) : (
-          <>
-            <Banner
-              fullMode={false}
-              type="warning"
-              bordered
-              closeIcon={null}
-              description={
-                <span>
-                  发现 {precheckReport.incompatible_count} 个与 {precheckReport.driver_name}{' '}
-                  命名规则不兼容的路径，同步时将跳过这些路径。规则来源：
-                  {precheckReport.rules_source}
-                </span>
-              }
-            />
-            <div
-              className="cs-mono"
-              style={{
-                maxHeight: 280,
-                overflowY: 'auto',
-                border: '1px solid var(--semi-color-border)',
-                borderRadius: 6,
-              }}
-            >
-              {precheckReport.items.map((item) => (
-                <div
-                  key={item.rel_path}
-                  style={{
-                    padding: '8px 12px',
-                    borderBottom: '1px solid var(--semi-color-border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                  }}
-                >
-                  <Text strong style={{ wordBreak: 'break-all' }}>
-                    {item.rel_path}
-                  </Text>
-                  <Text type="tertiary" size="small" style={{ wordBreak: 'break-all' }}>
-                    {item.reason}
-                  </Text>
-                </div>
-              ))}
-            </div>
-            <div>
-              <Button theme="light" type="tertiary" loading={precheckLoading} onClick={() => void runPrecheck()}>
-                重新预检
-              </Button>
-            </div>
-          </>
-        )
-      ) : (
-        <Banner
-          fullMode={false}
-          type="info"
-          bordered
-          closeIcon={null}
-          description="点击下方「重新预检」开始检查本地路径。"
-        />
-      )}
-      {precheckReport?.applicable && precheckReport.incompatible_count === 0 && (
-        <div>
-          <Button theme="light" type="tertiary" loading={precheckLoading} onClick={() => void runPrecheck()}>
-            重新预检
-          </Button>
-        </div>
-      )}
-    </div>
-  );
-
   const currentStepMeta = CREATE_STEPS[createStep] ?? CREATE_STEPS[0];
 
   const createFooter = (
@@ -1705,7 +1659,7 @@ export default function TaskEditModal({
             theme="solid"
             type="primary"
             loading={saving}
-            disabled={Boolean(localPathConflict)}
+            disabled={Boolean(localPathConflict) || !precheckReady}
             onClick={() => void handleSave()}
           >
             创建任务
@@ -1723,6 +1677,14 @@ export default function TaskEditModal({
           : '保存后将立即更新同步任务配置'}
       </Text>
       <Space spacing={8}>
+        <Button disabled={saving} onClick={() => {
+          setCopying(true);
+          setLocalPath('');
+          setRemotePath('/');
+          setMirrorAck('');
+          setStartMode('paused');
+          setCreateStep(0);
+        }}>复制任务</Button>
         <Button
           theme="borderless"
           type="tertiary"
@@ -1765,7 +1727,12 @@ export default function TaskEditModal({
           <Tabs type="line" activeKey={activeTab} onChange={setActiveTab}>
             {/* Tab 1: Folder & Selective Sync */}
             <TabPane tab="文件夹" itemKey="folder">
-              <div className="cs-modal-tab-body">{folderSection}</div>
+              <div className="cs-modal-tab-body">
+                {folderSection}
+                {showEditPrecheck ? <TaskPrecheckResult query={precheck} /> : (
+                  <div><Button onClick={() => setShowEditPrecheck(true)}>路径预检</Button></div>
+                )}
+              </div>
             </TabPane>
 
             {/* Tab 2: File Filter */}
@@ -1818,7 +1785,11 @@ export default function TaskEditModal({
                 {createStep === 0 && folderSection}
                 {createStep === 1 && settingsSection}
                 {createStep === 2 && filterSection}
-                {createStep === 3 && precheckSection}
+                {createStep === 3 && <>
+                  <TaskPolicyExamples mode={mode} deletion={mode === 'mirror_download' ? mirrorDeletePolicy : deletePolicy} conflict={conflictPolicy} />
+                  <TaskPrecheckResult query={precheck} />
+                  <TaskStartOptions value={startMode} onChange={setStartMode} />
+                </>}
               </div>
             </Spin>
           </>
@@ -1833,7 +1804,7 @@ export default function TaskEditModal({
         initialPath={pickerMode === 'remote' ? remotePath : localPath}
         title={pickerMode === 'remote' ? '选择云端远端目录' : '选择本地 NAS 授权目录'}
         existingTasks={allTasks}
-        excludeTaskId={task?.id}
+        excludeTaskId={isEditing ? task?.id : undefined}
         onCancel={() => setPickerMode(null)}
         onSelect={(picked) => {
           if (pickerMode === 'remote') {

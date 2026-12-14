@@ -355,6 +355,12 @@ export default function AuditHistoryModal({
                   <Tag size="small" color="red" type="light">
                     冲突 {summary.conflict_files ?? 0}
                   </Tag>
+                  <Tag size="small" color="blue" type="light">
+                    回读 {formatBytes(summary.read_bytes ?? 0)} / {formatBytes(summary.read_budget_bytes ?? 0)}
+                  </Tag>
+                  {Boolean(summary.budget_skipped_files) && (
+                    <Tag size="small" color="amber" type="light">预算不足 · {summary.budget_skipped_files} 项未检查</Tag>
+                  )}
                 </>
               )}
             </Space>
@@ -365,6 +371,9 @@ export default function AuditHistoryModal({
             )}
             {summary.error_summary && (
               <Banner type={mismatchTone} closeIcon={null} description={summary.error_summary} />
+            )}
+            {summary.incomplete && !summary.error_summary && (
+              <Banner type="warning" closeIcon={null} description="审计记录写入失败，结果不完整" />
             )}
           </div>
         )}

@@ -110,6 +110,7 @@ import InternationalRcloneAuthFields, {
 } from './InternationalRcloneAuthFields';
 import RcloneStorageAuthFields from './RcloneStorageAuthFields';
 import ProviderPickerWall from './ProviderPickerWall';
+import CapabilityComparison from './CapabilityComparison';
 import {
   buildAzureBlobConfig,
   buildBoxConfig,
@@ -152,6 +153,7 @@ import {
   type S3ListVersionDefault,
 } from './s3Config';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
+import { BACKUP_POLICY, TaskFilterTester, TaskPolicyExamples, TaskPrecheckResult, TaskStartOptions, useTaskPrecheck } from '../TaskCreationOptions';
 
 const { Text } = Typography;
 
@@ -4857,8 +4859,8 @@ export default function CreateConnectionWizard({
   const [syncMode, setSyncMode] = useState<SyncModeKey>(DEFAULT_NEW_TASK_MODE);
   const [mirrorAck, setMirrorAck] = useState('');
   const [mirrorDeletePolicy, setMirrorDeletePolicy] = useState('trash_local');
-  const [deletePolicy, setDeletePolicy] = useState('propagate');
-  const [conflictPolicy, setConflictPolicy] = useState('local_wins');
+  const [deletePolicy, setDeletePolicy] = useState<string>(BACKUP_POLICY.delete_policy);
+  const [conflictPolicy, setConflictPolicy] = useState<string>(BACKUP_POLICY.conflict_policy);
   const mirrorMode = isMirrorMode(syncMode);
   const mirrorScope = JSON.stringify([syncMode, localPath.trim(), normalizeRemotePathInput(remotePath)]);
 
@@ -4892,7 +4894,7 @@ export default function CreateConnectionWizard({
   const [bwDownKbps, setBwDownKbps] = useState(0);
 
   // Step 3 option
-  const [startSyncNow, setStartSyncNow] = useState(true);
+  const [startMode, setStartMode] = useState<'immediate' | 'scheduled' | 'paused'>('immediate');
 
   // Folder picker sub-modal
   const [pickerMode, setPickerMode] = useState<'local' | 'remote' | null>(null);
@@ -4978,8 +4980,8 @@ export default function CreateConnectionWizard({
     setSyncMode(DEFAULT_NEW_TASK_MODE);
     setMirrorAck('');
     setMirrorDeletePolicy('trash_local');
-    setDeletePolicy('propagate');
-    setConflictPolicy('local_wins');
+    setDeletePolicy(BACKUP_POLICY.delete_policy);
+    setConflictPolicy(BACKUP_POLICY.conflict_policy);
 
     setCryptEnabled(false);
     setCryptPassword('');
@@ -5000,7 +5002,7 @@ export default function CreateConnectionWizard({
     setBwUpKbps(0);
     setBwDownKbps(0);
 
-    setStartSyncNow(true);
+    setStartMode('immediate');
     setPickerMode(null);
   }, [visible, initialDriver, applyDriverDefaults, cleanupOrphanDraft]);
 
@@ -5038,6 +5040,19 @@ export default function CreateConnectionWizard({
       customIgnores: [...customExtensions, ...rawLines],
     });
   }, [excludedTypes, customExtensions, rawIgnoreText, skipVault]);
+
+  const filterOptions = {
+    ignore_rules: composedIgnoreRules,
+    excluded_categories: excludedCategories,
+    max_file_size_bytes: Math.max(0, Math.round(maxFileSizeMB)) * 1024 * 1024,
+    normalize_nfc: normalizeNFC,
+  };
+  const precheck = useTaskPrecheck({
+    ...filterOptions, remote_id: draftRemote?.id ?? '', local_path: localPath.trim(),
+    remote_path: normalizeRemotePathInput(remotePath), mode: syncMode,
+  }, visible && step === 3 && Boolean(draftRemote));
+  const precheckReady = Boolean(precheck.data && !precheck.error && !precheck.isFetching &&
+    !precheck.data.remote_path_issues?.some((issue) => issue.severity === 'blocked'));
 
   const handleSelectDriver = (nextDrv: DriverKey) => {
     setDriverSelected(true);
@@ -5225,6 +5240,7 @@ export default function CreateConnectionWizard({
   };
 
   const handleFinish = async () => {
+    if (!precheckReady) return;
     const activeDraft = draftRemoteRef.current;
     if (!activeDraft) {
       notify.error('未找到待完成的云端连接，请返回上一步重新认证');
@@ -5276,6 +5292,7 @@ export default function CreateConnectionWizard({
         compression_mode: compressionEnabled ? compressionMode : '',
         compression_level: compressionEnabled ? compressionLevel : 0,
         normalize_nfc: normalizeNFC,
+        start_mode: startMode,
       });
 
       // Mark completed before any further calls so modal close never deletes the remote
@@ -5283,15 +5300,7 @@ export default function CreateConnectionWizard({
       draftRemoteRef.current = null;
       setDraftRemote(null);
 
-      if (startSyncNow) {
-        try {
-          await api.runTask(createdTask.id);
-        } catch (err) {
-          notify.warning(
-            `连接和任务已创建，但立即触发同步未启动：${err instanceof Error ? err.message : '请稍后手动同步'}`,
-          );
-        }
-      }
+      if (createdTask.start_warning) notify.warning(createdTask.start_warning);
 
       queryClient.invalidateQueries({ queryKey: ['remotes'] });
       queryClient.invalidateQueries({ queryKey: ['tasks'] });
@@ -5388,6 +5397,7 @@ export default function CreateConnectionWizard({
                   theme="solid"
                   type="primary"
                   loading={stepSubmitting}
+                  disabled={!precheckReady}
                   onClick={() => void handleFinish()}
                 >
                   完成
@@ -5429,11 +5439,10 @@ export default function CreateConnectionWizard({
           <div className="cs-wizard-body">
           {/* Step 0: Provider Selection */}
           {step === 0 && (
-            <ProviderPickerWall
-              compact
-              selectedDriver={driverSelected ? driver : null}
-              onSelectDriver={handleSelectDriver}
-            />
+            <>
+              <CapabilityComparison driver={driver} />
+              <ProviderPickerWall compact selectedDriver={driverSelected ? driver : null} onSelectDriver={handleSelectDriver} />
+            </>
           )}
 
           {/* Step 1: Account Authentication */}
@@ -5650,6 +5659,7 @@ export default function CreateConnectionWizard({
                     : undefined
                 }
               />}
+              <CapabilityComparison driver={driver} current={draftRemote} crypt={cryptEnabled} compression={compressionEnabled} />
 
               {/* Sync Direction */}
               <div style={FIELD_STYLE}>
@@ -5659,7 +5669,9 @@ export default function CreateConnectionWizard({
                   direction="horizontal"
                   value={syncMode}
                   onChange={(e) => {
-                    setSyncMode(e.target.value as SyncModeKey);
+                    const selected = e.target.value as SyncModeKey;
+                    setSyncMode(selected);
+                    if (selected === 'upload_only') setDeletePolicy(BACKUP_POLICY.delete_policy);
                   }}
                   className="cs-grid-3"
                 >
@@ -5675,6 +5687,12 @@ export default function CreateConnectionWizard({
                   ))}
                 </RadioGroup>
               </div>
+
+              <div><Button size="small" onClick={() => {
+                setSyncMode(BACKUP_POLICY.mode);
+                setDeletePolicy(BACKUP_POLICY.delete_policy);
+                setConflictPolicy(BACKUP_POLICY.conflict_policy);
+              }}>使用安全备份预设</Button></div>
 
               {mirrorMode && (
                 <MirrorModeNotice
@@ -5704,9 +5722,9 @@ export default function CreateConnectionWizard({
                     onChange={(v) => setDeletePolicy(String(v ?? 'propagate'))}
                     style={{ width: '100%' }}
                     optionList={[
-                      { value: 'trash_local', label: '移入本地回收站 (.opensync_trash)（推荐）' },
-                      { value: 'ignore_delete', label: '忽略删除操作（仅保留，不传播删除）' },
-                      { value: 'propagate', label: '同步传播删除（保持两端完全一致）' },
+                      ...(syncMode === 'upload_only' ? [] : [{ value: 'trash_local', label: '移入本地回收站 (.opensync_trash)' }]),
+                      { value: 'ignore_delete', label: '忽略删除操作（保留副本）' },
+                      { value: 'propagate', label: '同步传播删除' },
                     ]}
                   />
                 </div>
@@ -5723,6 +5741,9 @@ export default function CreateConnectionWizard({
                   />
                 </div>
               </div>}
+              {syncMode === 'upload_only' && deletePolicy === 'propagate' && (
+                <Banner type="warning" fullMode={false} closeIcon={null} description="删除 NAS 文件会同步删除云端副本。" />
+              )}
 
               {/* Client-side Data Encryption (rclone crypt) */}
               <Card
@@ -5995,12 +6016,9 @@ export default function CreateConnectionWizard({
                 />
               </Card>
 
-              <Checkbox
-                checked={startSyncNow}
-                onChange={(e) => setStartSyncNow(Boolean(e.target.checked))}
-              >
-                完成后立即开始首次同步
-              </Checkbox>
+              <TaskPolicyExamples mode={syncMode} deletion={syncMode === 'mirror_download' ? mirrorDeletePolicy : deletePolicy} conflict={conflictPolicy} />
+              <TaskPrecheckResult query={precheck} />
+              <TaskStartOptions value={startMode} onChange={setStartMode} />
             </>
           )}
           </div>
@@ -6036,6 +6054,7 @@ export default function CreateConnectionWizard({
         }
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <TaskFilterTester options={filterOptions} />
           {/* Max File Size */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <Checkbox

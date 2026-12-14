@@ -47,6 +47,7 @@ import {
 import { formatTimestamp, type DriverKey } from './lib/format';
 import { isInFnOSIframe, openFnOSAppSettings, warmUpFnOSHostBridge } from './lib/fnosSdk';
 import { notify } from './lib/notify';
+import { operationsApi, type PendingItem } from './lib/operationsApi';
 import { useViewport } from './lib/useViewport';
 import { useWSStore } from './lib/ws';
 import ActivityPopover from './components/ActivityPopover';
@@ -65,6 +66,7 @@ const CryptGuideModal = lazy(() => import('./components/modals/CryptGuideModal')
 const ConflictDiffModal = lazy(() => import('./components/modals/ConflictDiffModal'));
 const GlobalHistoryModal = lazy(() => import('./components/modals/GlobalHistoryModal'));
 const GlobalSettingsModal = lazy(() => import('./components/modals/GlobalSettingsModal'));
+const OperationsCenter = lazy(() => import('./components/modals/OperationsCenter'));
 const ReauthRemoteModal = lazy(() => import('./components/modals/ReauthRemoteModal'));
 const TaskEditModal = lazy(() => import('./components/modals/TaskEditModal'));
 const UpdateModal = lazy(() => import('./components/modals/UpdateModal'));
@@ -189,6 +191,8 @@ export default function App() {
   const [globalHistoryOpen, setGlobalHistoryOpen] = useState(false);
   const [globalHistoryTab, setGlobalHistoryTab] = useState<GlobalHistoryTabKey>('logs');
   const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
+  const [operationsOpen, setOperationsOpen] = useState(false);
+  const [openMaintenance, setOpenMaintenance] = useState(false);
   const [inspectingConflict, setInspectingConflict] = useState<ConflictItem | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -261,6 +265,12 @@ export default function App() {
     queryKey: ['system-info'],
     queryFn: api.getSystemInfo,
     refetchInterval: 30_000,
+  });
+
+  const { data: pendingCenter } = useQuery({
+    queryKey: ['pending-center'],
+    queryFn: operationsApi.getPendingCenter,
+    refetchInterval: 15_000,
   });
 
   const { data: openConflicts = [] } = useQuery({
@@ -369,6 +379,9 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['system-info'] });
     void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
     void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
+    void queryClient.invalidateQueries({ queryKey: ['health-report'] });
+    void queryClient.invalidateQueries({ queryKey: ['credential-expiry'] });
   }, [queryClient]);
 
   const serviceUnavailable = Boolean(remotesError && remotes.length === 0);
@@ -436,6 +449,32 @@ export default function App() {
     },
     [activeTab, confirmDiscard],
   );
+
+  const handlePendingItem = (item: PendingItem) => {
+    confirmDiscard(() => {
+      setOperationsOpen(false);
+      if (item.kind === 'backup_failed') {
+        setOpenMaintenance(true);
+        setGlobalSettingsOpen(true);
+        return;
+      }
+      const remote = remotes.find((entry) => entry.id === item.remote_id);
+      if (!remote) return;
+      if (item.kind === 'credential_expired' || item.kind === 'credential_expiring') {
+        setReauthRemote(remote);
+        return;
+      }
+      setSelectedRemoteId(remote.id);
+      setSettingsDirty(false);
+      setScheduleDirty(false);
+      if (item.kind === 'remote_error') setActiveTab('settings');
+      else if (item.kind === 'circuit_open' || item.kind === 'watch_degraded') setActiveTab('tasks');
+      else {
+        setActiveTab('history');
+        setHistorySubView(item.kind === 'conflicts' ? 'conflicts' : 'runs');
+      }
+    });
+  };
 
   // Connect WebSocket once on mount
   useEffect(() => {
@@ -975,6 +1014,12 @@ export default function App() {
 
       {/* Bottom-Left Connection Utility Footer */}
       <div className="cs-sidebar-footer cs-sidebar-footer-v2">
+        <Button block theme="borderless" type="tertiary" className="cs-sidebar-nav-btn" icon={<IconAlertTriangle />}
+          onClick={() => { if (inDrawer) setMobileDrawerOpen(false); setOperationsOpen(true); }}>
+          <span className="cs-sidebar-nav-btn-inner"><span>待处理中心</span>
+            {Boolean(pendingCenter?.count) && <Tag size="small" color="orange" type="light">{pendingCenter?.count}</Tag>}
+          </span>
+        </Button>
         <Button
           block
           theme="borderless"
@@ -1218,6 +1263,7 @@ export default function App() {
                 </Text>
               </Space>
               <Space spacing={8} wrap>
+                <Button size="small" theme="light" type="tertiary" icon={<IconAlertTriangle />} onClick={() => setOperationsOpen(true)}>待处理中心</Button>
                 <Button
                   size="small"
                   theme="light"
@@ -1728,14 +1774,22 @@ export default function App() {
         <Suspense fallback={<ModalLoading />}>
           <GlobalSettingsModal
             visible
-            onCancel={() => setGlobalSettingsOpen(false)}
+            initialTab={openMaintenance ? 'system' : undefined}
+            onCancel={() => { setGlobalSettingsOpen(false); setOpenMaintenance(false); }}
             onSaved={() => {
               setGlobalSettingsOpen(false);
+              setOpenMaintenance(false);
               void queryClient.invalidateQueries({ queryKey: ['app-settings'] });
               void queryClient.invalidateQueries({ queryKey: ['system-update'] });
               refreshAll();
             }}
           />
+        </Suspense>
+      )}
+
+      {operationsOpen && (
+        <Suspense fallback={<ModalLoading />}>
+          <OperationsCenter remotes={remotes} tasks={tasks} onCancel={() => setOperationsOpen(false)} onOpen={handlePendingItem} />
         </Suspense>
       )}
 

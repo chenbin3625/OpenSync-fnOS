@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -31,6 +30,7 @@ type PathPrecheckReport struct {
 	CheckedPaths          int                 `json:"checked_paths"`
 	IncompatibleCount     int                 `json:"incompatible_count"`
 	Items                 []PathPrecheckIssue `json:"items"`
+	UnreadableCount       int                 `json:"unreadable_count,omitempty"`
 }
 
 // PathPrecheckSource returns the official-reference note for driver.
@@ -221,56 +221,24 @@ func PrecheckLocalDirectory(
 	remoteRoot string,
 	userIgnoreRules []string,
 	normalizeNFC bool,
+	sizeFilters ...FileSizeFilter,
 ) (PathPrecheckReport, error) {
 	root, err := openLocalRoot(localRoot)
 	if err != nil {
 		return PathPrecheckReport{}, err
 	}
 	defer root.Close()
-	ignore := buildTaskIgnoreMatcher(userIgnoreRules)
-
-	paths := make([]string, 0)
-	walkErr := fs.WalkDir(root.FS(), ".", func(rawRelPath string, d fs.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			if rawRelPath == "." {
-				return walkErr
-			}
-			// Unreadable entries are reported by the normal scan; the name
-			// precheck simply cannot see them.
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if rawRelPath == "." {
-			return nil
-		}
-		relPath := NormalizeRelPathNFC(NormalizeRelPath(rawRelPath), normalizeNFC)
-		if relPath == "" {
-			return nil
-		}
-		if isReservedLocalName(filepath.Base(relPath)) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if ignore.Match(relPath, d.IsDir()) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		paths = append(paths, relPath)
-		return nil
-	})
-	if walkErr != nil {
-		return PathPrecheckReport{}, walkErr
+	var sizes FileSizeFilter
+	if len(sizeFilters) > 0 {
+		sizes = sizeFilters[0]
 	}
-	return PrecheckPaths(driver, remoteRoot, paths), nil
+	entries, scan, err := scanLocalRootWithNFC(ctx, root, buildTaskIgnoreMatcher(userIgnoreRules), nil, provider.HashNone, sizes, normalizeNFC)
+	if err != nil {
+		return PathPrecheckReport{}, err
+	}
+	report := applyPathPrecheck(driver, remoteRoot, entries)
+	report.UnreadableCount = scan.PermissionDeniedCount
+	return report, nil
 }
 
 // FormatPathPrecheckSummary renders the run-summary line shown in sync run

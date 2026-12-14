@@ -11,25 +11,29 @@ import (
 
 // AuditRun is the persisted summary of a full content-hash audit.
 type AuditRun struct {
-	ID                string `json:"id"`
-	TaskID            string `json:"task_id"`
-	TriggerType       string `json:"trigger_type"`
-	Status            string `json:"status"`
-	TotalFiles        int    `json:"total_files"`
-	ProcessedFiles    int    `json:"processed_files"`
-	MatchedFiles      int    `json:"matched_files"`
-	MismatchFiles     int    `json:"mismatch_files"`
-	UnverifiableFiles int    `json:"unverifiable_files"`
-	SkippedFiles      int    `json:"skipped_files"`
-	ErrorFiles        int    `json:"error_files"`
-	LocalHashAlgo     string `json:"local_hash_algo"`
-	AuditMode         string `json:"audit_mode"`
-	SamplePercent     int    `json:"sample_percent"`
-	CandidateFiles    int    `json:"candidate_files"`
-	ConflictFiles     int    `json:"conflict_files"`
-	ErrorSummary      string `json:"error_summary"`
-	StartedAt         int64  `json:"started_at"`
-	FinishedAt        int64  `json:"finished_at"`
+	ID                 string `json:"id"`
+	TaskID             string `json:"task_id"`
+	TriggerType        string `json:"trigger_type"`
+	Status             string `json:"status"`
+	TotalFiles         int    `json:"total_files"`
+	ProcessedFiles     int    `json:"processed_files"`
+	MatchedFiles       int    `json:"matched_files"`
+	MismatchFiles      int    `json:"mismatch_files"`
+	UnverifiableFiles  int    `json:"unverifiable_files"`
+	SkippedFiles       int    `json:"skipped_files"`
+	ErrorFiles         int    `json:"error_files"`
+	LocalHashAlgo      string `json:"local_hash_algo"`
+	AuditMode          string `json:"audit_mode"`
+	SamplePercent      int    `json:"sample_percent"`
+	CandidateFiles     int    `json:"candidate_files"`
+	ConflictFiles      int    `json:"conflict_files"`
+	ReadBudgetBytes    int64  `json:"read_budget_bytes"`
+	ReadBytes          int64  `json:"read_bytes"`
+	BudgetSkippedFiles int    `json:"budget_skipped_files"`
+	Incomplete         bool   `json:"incomplete"`
+	ErrorSummary       string `json:"error_summary"`
+	StartedAt          int64  `json:"started_at"`
+	FinishedAt         int64  `json:"finished_at"`
 }
 
 // AuditItem is one file-level audit result. Plaintext and ciphertext hash
@@ -85,12 +89,12 @@ func (s *Store) CreateAuditRun(ctx context.Context, run AuditRun) error {
 			id, task_id, trigger_type, status, total_files, processed_files,
 			matched_files, mismatch_files, unverifiable_files, skipped_files,
 			error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-			error_summary, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+			read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`, run.ID, run.TaskID, run.TriggerType, run.Status, run.TotalFiles, run.ProcessedFiles,
 		run.MatchedFiles, run.MismatchFiles, run.UnverifiableFiles, run.SkippedFiles,
 		run.ErrorFiles, run.LocalHashAlgo, auditRunMode(run.AuditMode), run.SamplePercent, run.CandidateFiles, run.ConflictFiles,
-		run.ErrorSummary, run.StartedAt, run.FinishedAt)
+		run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, run.Incomplete, run.ErrorSummary, run.StartedAt, run.FinishedAt)
 	if err != nil {
 		return fmt.Errorf("create audit run %s: %w", run.ID, err)
 	}
@@ -116,12 +120,13 @@ func (s *Store) FinalizeAuditRun(ctx context.Context, run AuditRun) error {
 		SET status = ?, total_files = ?, processed_files = ?, matched_files = ?,
 		    mismatch_files = ?, unverifiable_files = ?, skipped_files = ?, error_files = ?,
 		    local_hash_algo = ?, audit_mode = ?, sample_percent = ?, candidate_files = ?, conflict_files = ?,
+		    read_budget_bytes = ?, read_bytes = ?, budget_skipped_files = ?, incomplete = ?,
 		    error_summary = ?, finished_at = ?
 		WHERE id = ?;
 	`, run.Status, run.TotalFiles, run.ProcessedFiles, run.MatchedFiles,
 		run.MismatchFiles, run.UnverifiableFiles, run.SkippedFiles, run.ErrorFiles,
 		run.LocalHashAlgo, auditRunMode(run.AuditMode), run.SamplePercent, run.CandidateFiles, run.ConflictFiles,
-		run.ErrorSummary, run.FinishedAt, run.ID)
+		run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, run.Incomplete, run.ErrorSummary, run.FinishedAt, run.ID)
 	if err != nil {
 		return fmt.Errorf("finalize audit run %s: %w", run.ID, err)
 	}
@@ -133,6 +138,13 @@ func (s *Store) FinalizeAuditRun(ctx context.Context, run AuditRun) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) UpdateAuditReadProgress(ctx context.Context, run AuditRun) error {
+	_, err := s.writeDB.ExecContext(ctx, `UPDATE audit_runs
+		SET read_budget_bytes = ?, read_bytes = ?, budget_skipped_files = ?, incomplete = ?, conflict_files = ?, candidate_files = ?
+		WHERE id = ?`, run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, run.Incomplete, run.ConflictFiles, run.CandidateFiles, run.ID)
+	return err
 }
 
 func (s *Store) AppendAuditItems(ctx context.Context, items []AuditItem) error {
@@ -185,7 +197,7 @@ func (s *Store) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]
 		SELECT id, task_id, trigger_type, status, total_files, processed_files,
 		       matched_files, mismatch_files, unverifiable_files, skipped_files,
 		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       error_summary, started_at, finished_at
+		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
 		FROM audit_runs
 		WHERE task_id = ?
 		ORDER BY started_at DESC, id DESC
@@ -202,7 +214,7 @@ func (s *Store) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]
 			&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
 			&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
 			&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-			&run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
+			&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -217,7 +229,7 @@ func (s *Store) LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bo
 		SELECT id, task_id, trigger_type, status, total_files, processed_files,
 		       matched_files, mismatch_files, unverifiable_files, skipped_files,
 		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       error_summary, started_at, finished_at
+		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
 		FROM audit_runs
 		WHERE task_id = ?
 		ORDER BY started_at DESC, id DESC
@@ -226,7 +238,7 @@ func (s *Store) LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bo
 		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
 		&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
 		&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-		&run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
+		&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRun{}, false, nil
@@ -243,7 +255,7 @@ func (s *Store) LatestAuditRunByMode(ctx context.Context, taskID, mode string) (
 		SELECT id, task_id, trigger_type, status, total_files, processed_files,
 		       matched_files, mismatch_files, unverifiable_files, skipped_files,
 		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       error_summary, started_at, finished_at
+		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
 		FROM audit_runs
 		WHERE task_id = ? AND audit_mode = ?
 		ORDER BY started_at DESC, id DESC
@@ -252,7 +264,7 @@ func (s *Store) LatestAuditRunByMode(ctx context.Context, taskID, mode string) (
 		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
 		&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
 		&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-		&run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
+		&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRun{}, false, nil
@@ -269,13 +281,13 @@ func (s *Store) GetAuditRun(ctx context.Context, id string) (AuditRun, error) {
 		SELECT id, task_id, trigger_type, status, total_files, processed_files,
 		       matched_files, mismatch_files, unverifiable_files, skipped_files,
 		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       error_summary, started_at, finished_at
+		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
 		FROM audit_runs WHERE id = ?;
 	`, id).Scan(
 		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
 		&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
 		&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-		&run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
+		&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRun{}, ErrNotFound

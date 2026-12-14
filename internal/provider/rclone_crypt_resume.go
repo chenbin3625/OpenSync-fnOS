@@ -223,12 +223,22 @@ func (b *RcloneBackend) ensureCryptSpool(ctx context.Context, spoolPath string, 
 		cleanup()
 		return fmt.Errorf("encrypt upload spool: %w", err)
 	}
-	written, err := io.Copy(tmp, encrypted)
+	wantCipherSize := b.cryptCipher.EncryptedSize(size)
+	var dst io.Writer = tmp
+	if wrap, ok := ctx.Value(cryptSpoolWriterKey{}).(CryptSpoolWriter); ok {
+		writer, release, err := wrap(dir, tmp, wantCipherSize)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		defer release()
+		dst = writer
+	}
+	written, err := io.Copy(dst, encrypted)
 	if err != nil {
 		cleanup()
 		return fmt.Errorf("write crypt upload spool: %w", err)
 	}
-	wantCipherSize := b.cryptCipher.EncryptedSize(size)
 	if written != wantCipherSize {
 		cleanup()
 		return fmt.Errorf("encrypted %d bytes, expected %d", written, wantCipherSize)

@@ -177,7 +177,7 @@ func main() {
 	scheduler := engine.NewScheduler(
 		adapter,
 		adapter,
-		apiServer.WSHub(),
+		apiServer,
 		engine.WithLocalPathValidator(fnosMgr.ValidatePath),
 		engine.WithUploadResumeDir(filepath.Join(dataDir, "upload_resume")),
 	)
@@ -190,6 +190,8 @@ func main() {
 	defer scheduler.Stop()
 
 	apiServer.StartMaintenanceLoop(ctx)
+	apiServer.StartAutomaticBackupLoop(ctx)
+	apiServer.StartNotificationLoop(ctx)
 	apiServer.StartUpdateCheckLoop(ctx)
 
 	httpServer := &http.Server{

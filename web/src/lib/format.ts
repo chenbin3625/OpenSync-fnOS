@@ -31,7 +31,7 @@ export type DriverKey =
   | 'seafile';
 export type SyncModeKey = 'upload_only' | 'download_only' | 'bidirectional' | 'mirror_upload' | 'mirror_download';
 
-export const DEFAULT_NEW_TASK_MODE: SyncModeKey = 'mirror_upload';
+export const DEFAULT_NEW_TASK_MODE: SyncModeKey = 'upload_only';
 
 export function isMirrorMode(mode: string): mode is 'mirror_upload' | 'mirror_download' {
   return mode === 'mirror_upload' || mode === 'mirror_download';

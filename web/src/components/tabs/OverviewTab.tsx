@@ -53,6 +53,7 @@ import {
   getStatusTagMeta,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { operationsApi } from '../../lib/operationsApi';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import { useViewport } from '../../lib/useViewport';
 import {
@@ -139,6 +140,10 @@ export default function OverviewTab({
     queryFn: ({ signal }) => api.searchLogs({ remote_id: remote.id, limit: 12 }, signal),
   });
   const recentLogs = recentLogsPage?.items ?? [];
+  const health = useQuery({ queryKey: ['health-report'], queryFn: operationsApi.getHealthReport, refetchInterval: 30000 });
+  const credentialExpiry = useQuery({ queryKey: ['credential-expiry'], queryFn: operationsApi.getCredentialExpiry, refetchInterval: 30000 });
+  const expiry = credentialExpiry.data?.find((item) => item.remote_id === remote.id);
+  const healthByTask = new Map(health.data?.tasks.map((task) => [task.task_id, task]));
 
   const taskIdSet = useMemo(() => new Set(tasks.map((t) => t.id)), [tasks]);
   const taskPathMap = useMemo(() => {
@@ -433,6 +438,39 @@ export default function OverviewTab({
 
   return (
     <div className="cs-stack">
+      <Card title="同步健康" headerStyle={{ padding: cardHeaderPadding }} bodyStyle={{ padding: cardBodyPadding }}>
+        <Space vertical align="start" style={{ width: '100%' }}>
+          <Text size="small" type="secondary">
+            凭据有效期 · {credentialExpiry.isError || !expiry?.expires_at ? '未知' : formatTimestamp(expiry.expires_at)}
+            {Boolean(expiry?.expires_at) && (expiry?.auto_refresh ? ' · 驱动支持自动刷新' : ' · 需要手动更新')}
+          </Text>
+          {(expiry?.status === 'expiring' || expiry?.status === 'expired') && remote.status !== 'auth_expired' && (
+            <Banner type="warning" fullMode={false} description={
+              <Space wrap>
+                <Text>{expiry.status === 'expired' ? '访问凭据的有效期已到' : '访问凭据将在七天内到期'}</Text>
+                <Button size="small" onClick={() => onOpenReauth(remote)}>检查授权</Button>
+              </Space>
+            } />
+          )}
+          {health.isError && <Text type="danger">健康报告读取失败：{health.error.message}</Text>}
+          {health.isPending && <Text type="secondary">正在读取健康报告…</Text>}
+          {health.data && tasks.length === 0 && <Text type="secondary">此连接暂无同步任务</Text>}
+          {health.data && tasks.map((task) => {
+            const report = healthByTask.get(task.id);
+            if (!report) return null;
+            const status = !report.enabled || report.status === 'paused' ? '已暂停' : report.status === 'idle' ? '空闲' :
+              report.status === 'partial' ? '部分失败' : getStatusTagMeta(report.status).label;
+            return <div key={task.id} style={{ width: '100%', overflowWrap: 'anywhere' }}>
+              <Space wrap><Text strong>{task.local_path}</Text><Tag size="small">{status}</Tag>
+                {report.long_time_without_sync && <Tag size="small" color="orange">长期未成功</Tag>}
+              </Space>
+              <Text size="small" type="secondary" style={{ display: 'block' }}>
+                上次成功 {report.last_success_known ? formatTimestamp(report.last_success_at) : '未知'} · 连续失败 {report.consecutive_failures} · 待处理 {report.pending_count ?? '未知'}
+              </Text>
+            </div>;
+          })}
+        </Space>
+      </Card>
       {/* Conditional Alert Banners */}
       {(remote.status === 'error' ||
         (Boolean(remote.last_error) && remote.status !== 'auth_expired')) && (

@@ -327,6 +327,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		if writeTaskPathConflictError(w, err) {
 			return
 		}
+		if writeTaskRemotePathConflictError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "TASK_UPDATE_FAILED", err.Error())
 		return
 	}
@@ -457,6 +460,7 @@ func (s *Server) currentWatchStats() (used int, limit int) {
 
 func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	shareMode := r.URL.Query().Get("privacy") != "local"
 
 	dbStats, err := s.store.Stats(ctx)
 	if err != nil {
@@ -515,9 +519,8 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 	for i := range errorPage.Items {
 		errorPage.Items[i].ErrorMsg = redactSecretsText(errorPage.Items[i].ErrorMsg)
 	}
-
 	watchUsed, watchLimit := s.currentWatchStats()
-	var fnosSnap any
+	var fnosSnap fnos.EnvSnapshot
 	if s.fnosMgr != nil {
 		fnosSnap = s.fnosMgr.Snapshot()
 	}
@@ -541,6 +544,9 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 	}
 
 	appLogTail := readAppLogTail(diagnosticsLogTailBytes)
+	if shareMode {
+		appLogTail = shareDiagnostics(systemDoc, fnosSnap, &dbStats, &settings, redactedRemotes, tasks, recentRuns, openConflicts, errorPage.Items, appLogTail)
+	}
 
 	type zipPayload struct {
 		name    string
@@ -640,6 +646,8 @@ func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request
 // RunMaintenanceCleanup executes SQLite log/run retention pruning and local .opensync_trash
 // cleanup across all configured sync task roots.
 func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, runsDeleted int64, trashDeleted int, err error) {
+	s.trashMu.Lock()
+	defer s.trashMu.Unlock()
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("load settings for cleanup: %w", err)
@@ -647,9 +655,7 @@ func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, 
 	if settings.LogRetentionDays < 1 {
 		settings.LogRetentionDays = 30
 	}
-	if settings.TrashRetentionDays < 1 {
-		settings.TrashRetentionDays = 14
-	}
+	settings.TrashRetentionDays = trashRetentionDays(settings.TrashRetentionDays)
 	if settings.LogRetentionMaxEntries < 5 {
 		settings.LogRetentionMaxEntries = 100000
 	} else if settings.LogRetentionMaxEntries > 100000 {

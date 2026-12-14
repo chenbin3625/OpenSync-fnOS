@@ -35,17 +35,19 @@ const (
 
 // Trigger type constants aligned with sync_runs.trigger_type.
 const (
-	TriggerManual   = "manual"
-	TriggerResume   = "resume"
-	TriggerSchedule = "schedule"
-	TriggerWatch    = "watch"
-	TriggerDelta    = "delta"
+	TriggerManual    = "manual"
+	TriggerResume    = "resume"
+	TriggerSchedule  = "schedule"
+	TriggerWatch     = "watch"
+	TriggerDelta     = "delta"
+	TriggerFileRetry = "file_retry"
 )
 
 // Sentinel errors returned by runtime scheduler operations.
 var (
 	ErrTaskAlreadyRunning = errors.New("sync task is already running")
 	ErrTaskPaused         = errors.New("sync task is paused")
+	ErrFileRetryBlocked   = errors.New("file retry is blocked until the task is rechecked")
 )
 
 // TaskSpec carries all configuration fields required by the runtime sync engine

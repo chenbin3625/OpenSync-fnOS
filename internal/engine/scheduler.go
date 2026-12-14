@@ -251,6 +251,8 @@ type Scheduler struct {
 	reloadMu             sync.Mutex
 	mu                   sync.Mutex
 	tasks                map[string]*taskRuntime
+	previewPlans         map[string]*deletePlan
+	previewRunning       map[string]bool
 	remoteRuns           map[string]*remoteRunQueue
 	syncFoldersPerRemote int
 	started              bool
@@ -293,6 +295,8 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 		globalDownLimiter:    gDown,
 		tasks:                make(map[string]*taskRuntime),
 		remoteRuns:           make(map[string]*remoteRunQueue),
+		previewPlans:         make(map[string]*deletePlan),
+		previewRunning:       make(map[string]bool),
 		syncFoldersPerRemote: limit,
 		hashCache:            NewLocalHashCache(0),
 		localSnapshots:       newLocalSnapshotCache(),
@@ -383,6 +387,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.executor = NewExecutor(s.store, s.events, watcher, s.progress, s.globalUpLimiter, s.globalDownLimiter, ExecutorConfig{
 		UploadResumeDir: s.opts.uploadResumeDir,
 	})
+	executor, bandwidthCtx := s.executor, s.ctx
 	s.mu.Unlock()
 
 	if err := s.ReloadTasks(s.ctx); err != nil {
@@ -403,6 +408,11 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 	s.wg.Add(1)
 	go s.tickLoop()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		executor.followBandwidth(bandwidthCtx)
+	}()
 	return nil
 }
 
@@ -475,8 +485,13 @@ func (s *Scheduler) Stop() {
 		return
 	}
 	s.stopped = true
+	for id, plan := range s.previewPlans {
+		plan.close()
+		delete(s.previewPlans, id)
+	}
 	cancel := s.cancel
 	for _, tr := range s.tasks {
+		tr.clearDeletePlan()
 		if tr.cancel != nil {
 			tr.cancel()
 		}
@@ -566,7 +581,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				if spec.Mode != tr.spec.Mode {
 					tr.supportsDelta = spec.SupportsDelta && !spec.Mode.IsMirror()
 					if spec.Mode.IsMirror() || tr.spec.Mode.IsMirror() {
-						tr.deletePlan = nil
+						tr.clearDeletePlan()
 					}
 				}
 			}
@@ -603,6 +618,7 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 				})
 			}
 			if !tr.running && tr.finalization == nil && !tr.resolvingConflict {
+				tr.clearDeletePlan()
 				delete(s.tasks, id)
 			} else {
 				tr.spec.Enabled = false
@@ -694,9 +710,11 @@ func (s *Scheduler) UpdateTaskConfig(taskID string, update func() error) error {
 	if err := update(); err != nil {
 		return err
 	}
-	if tr != nil && tr.spec.Mode.IsMirror() {
-		tr.deletePlan = nil
+	if tr != nil {
+		tr.clearDeletePlan()
 	}
+	s.previewPlans[taskID].close()
+	delete(s.previewPlans, taskID)
 	return nil
 }
 
@@ -743,7 +761,9 @@ func (s *Scheduler) UpdateRemoteSettings(remoteID string, update func() error) e
 			task.spec = spec
 			if revChanged {
 				task.authExpired = spec.Status == StatusAuthExpired
-				task.deletePlan = nil
+				task.clearDeletePlan()
+				s.previewPlans[id].close()
+				delete(s.previewPlans, id)
 				task.hasCompletedFull = spec.LastFullScanAt > 0
 				task.localWatchSynced = false
 			}
@@ -886,7 +906,10 @@ func (s *Scheduler) runBatch(ctx context.Context, reqs []batchRunRequest) int {
 	touched := make([]*remoteRunQueue, 0, len(reqs))
 	seen := make(map[*remoteRunQueue]struct{}, len(reqs))
 	for _, req := range reqs {
-		queue, err := s.enqueueRunLocked(ctx, req.taskID, req.triggerType, "", req.forceFull, fullInterval)
+		if tr := s.tasks[req.taskID]; req.triggerType == TriggerManual && tr != nil && tr.paused {
+			continue
+		}
+		queue, err := s.enqueueRunLocked(ctx, req.taskID, req.triggerType, "", req.forceFull, fullInterval, nil)
 		if err != nil || queue == nil {
 			continue
 		}
@@ -925,7 +948,7 @@ func (s *Scheduler) effectiveFullRescanInterval(ctx context.Context) time.Durati
 }
 
 func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planID string, forceFull bool, fullInterval time.Duration) error {
-	queue, err := s.enqueueRunLocked(ctx, taskID, triggerType, planID, forceFull, fullInterval)
+	queue, err := s.enqueueRunLocked(ctx, taskID, triggerType, planID, forceFull, fullInterval, nil)
 	if err != nil || queue == nil {
 		return err
 	}
@@ -933,7 +956,7 @@ func (s *Scheduler) runNowLocked(ctx context.Context, taskID, triggerType, planI
 	return nil
 }
 
-func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, planID string, forceFull bool, fullInterval time.Duration) (*remoteRunQueue, error) {
+func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, planID string, forceFull bool, fullInterval time.Duration, retry map[string]ActionType) (*remoteRunQueue, error) {
 	if triggerType == "" {
 		triggerType = TriggerManual
 	}
@@ -954,14 +977,17 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 	}
 
 	var approved *deletePlan
+	if retry != nil && (tr.circuitOpen || tr.authExpired || tr.paused || !spec.Enabled || tr.resumePending || tr.conflictScanPending || spec.RestorePending || spec.MirrorPending) {
+		return nil, ErrFileRetryBlocked
+	}
 	if planID != "" {
-		if !tr.circuitOpen || tr.deletePlan == nil || tr.deletePlan.id != planID || tr.paused {
+		if !tr.circuitOpen || !tr.deletePlan.valid() || tr.deletePlan.id != planID || tr.paused {
 			return nil, ErrDeletePlanChanged
 		}
 		approved = tr.deletePlan
 	}
 	checkingCircuit := tr.circuitOpen
-	manual := triggerType == TriggerManual
+	manual := triggerType == TriggerManual || triggerType == TriggerFileRetry
 	resuming := triggerType == TriggerResume
 	if !manual {
 		if tr.paused {
@@ -971,7 +997,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			return nil, nil
 		}
 	}
-	if manual || resuming {
+	if triggerType == TriggerManual || resuming {
 		tr.paused = false
 		tr.authExpired = false
 		tr.retryAfter = time.Time{}
@@ -979,7 +1005,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		tr.partialRetryPending = false
 	} else if tr.circuitOpen || tr.authExpired {
 		return nil, nil
-	} else if !tr.retryAfter.IsZero() && time.Now().Before(tr.retryAfter) {
+	} else if retry == nil && !tr.retryAfter.IsZero() && time.Now().Before(tr.retryAfter) {
 		if triggerType == TriggerWatch {
 			tr.pendingWatch = true
 		}
@@ -1040,6 +1066,8 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 		fullInterval := tr.effectiveFullScanInterval(fullInterval)
 		var fullScanReason string
 		switch {
+		case retry != nil:
+			fullScanReason = "重试选定文件前全量复核"
 		case tr.conflictScanPending:
 			fullScanReason = "冲突处理后需要全量核对"
 		case checkingCircuit:
@@ -1058,21 +1086,23 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			fullScanReason = "定时全量校验"
 		}
 		forceFullScan := fullScanReason != ""
-		if forceFullScan {
-			tr.lastFullAttemptAt = now
+		if retry == nil {
+			if forceFullScan {
+				tr.lastFullAttemptAt = now
+			}
+			if forceFullScan || (triggerType != TriggerWatch && spec.RemoteCursor == "") {
+				tr.lastPollAttemptAt = now
+			}
+			tr.pendingResume = false
+			tr.pendingWatch = false
+			tr.partialRetryPending = false
+			tr.conflictScanPending = false
+			tr.resumePending = false
+			tr.verificationPending = false
 		}
-		if forceFullScan || (triggerType != TriggerWatch && spec.RemoteCursor == "") {
-			tr.lastPollAttemptAt = now
-		}
-		tr.pendingResume = false
-		tr.pendingWatch = false
-		tr.partialRetryPending = false
-		tr.conflictScanPending = false
-		tr.resumePending = false
-		tr.verificationPending = false
 		s.mu.Unlock()
 
-		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, fullScanReason, fullInterval, executor)
+		s.executeTaskRun(runCtx, tr, spec, triggerType, approved, checkingCircuit, fullScanReason, fullInterval, executor, retry)
 	}()
 
 	return queue, nil
@@ -1316,6 +1346,7 @@ func (s *Scheduler) Pause(taskID string) error {
 	tr.paused = true
 	tr.pendingResume = false
 	tr.pendingWatch = false
+	tr.clearDeletePlan()
 	cancel := tr.cancel
 	auditCancel := tr.auditCancel
 	var queuedIdle <-chan struct{}
@@ -1388,6 +1419,10 @@ func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) err
 		s.mu.Unlock()
 		return ErrTaskAlreadyRunning
 	}
+	if _, err := s.store.GetTaskSpec(ctx, taskID); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if err := s.store.UpdateTaskStatus(ctx, taskID, StatusIdle, ""); err != nil {
 		s.mu.Unlock()
 		return err
@@ -1418,6 +1453,9 @@ func (s *Scheduler) Rescan(ctx context.Context, taskID string) error {
 	if tr != nil && (tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning) {
 		return ErrTaskAlreadyRunning
 	}
+	if _, err := s.store.GetTaskSpec(ctx, taskID); err != nil {
+		return err
+	}
 	if err := s.store.ResetTaskSyncState(ctx, taskID); err != nil {
 		return fmt.Errorf("reset task sync state %q: %w", taskID, err)
 	}
@@ -1447,6 +1485,20 @@ func (s *Scheduler) WatchStats() (watched int, limit int) {
 	w := s.watcher
 	s.mu.Unlock()
 	return w.WatchStats()
+}
+
+// TaskWatchCoverage returns the live coverage of tasks configured for watching.
+func (s *Scheduler) TaskWatchCoverage() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	complete := s.watcher.CompleteTasks()
+	coverage := make(map[string]bool, len(complete))
+	for id, task := range s.tasks {
+		if task.spec.WatchEnabled {
+			coverage[id] = complete[id]
+		}
+	}
+	return coverage
 }
 
 // WaitTaskIdle waits for both execution and finalization to complete.
@@ -1571,7 +1623,7 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 	s.mu.Lock()
 	for id, tr := range s.tasks {
 		if tr.running {
-			if tr.triggerType != TriggerManual && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) && tr.cancel != nil {
+			if tr.triggerType != TriggerManual && tr.triggerType != TriggerFileRetry && !IsScheduleAllowed(tr.spec.ScheduleEnabled, tr.spec.ScheduleGrid, now) && tr.cancel != nil {
 				if !tr.paused {
 					switch tr.triggerType {
 					case TriggerResume:
@@ -1639,6 +1691,11 @@ func (s *Scheduler) triggerDueTasks(now time.Time) {
 		// Non-delta providers only need periodic polling when discovering remote changes
 		// (download_only / bidirectional) or when local watch coverage is disabled/incomplete.
 		watchComplete := tr.spec.WatchEnabled && completeWatches[id]
+		// A complete watch sees only changes after registration. Seed existing files once.
+		if tr.spec.Mode == ModeUploadOnly && watchComplete && !tr.hasCompletedFull && now.Sub(tr.lastFullAttemptAt) >= defaultFailureBackoffBase {
+			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: true})
+			continue
+		}
 		if (tr.spec.Mode != ModeUploadOnly || !watchComplete) && tr.pollDue(now) {
 			jobs = append(jobs, dueJob{taskID: id, priority: tr.spec.Priority, trigger: TriggerSchedule, forceFull: false})
 		}
@@ -1746,6 +1803,7 @@ func (s *Scheduler) executeTaskRun(
 	fullScanReason string,
 	fullInterval time.Duration,
 	executor *Executor,
+	retry map[string]ActionType,
 ) {
 	releaseSlot, err := s.acquireGlobalRunSlot(runCtx)
 	if err != nil {
@@ -1774,7 +1832,6 @@ func (s *Scheduler) executeTaskRun(
 		}
 		return
 	}
-
 	setStatus := func(status string) error {
 		if checkingCircuit && (status == StatusScanning || status == StatusDiffing) {
 			return nil
@@ -1886,8 +1943,11 @@ func (s *Scheduler) executeTaskRun(
 			}
 		}
 		s.mu.Lock()
-		if spec.Mode.IsMirror() && tr.circuitOpen && runStatus != RunStatusCircuitOpen {
-			tr.deletePlan = nil
+		if tr.circuitOpen && runStatus != RunStatusCircuitOpen {
+			tr.clearDeletePlan()
+			if checkingCircuit && (taskStatus == StatusIdle || taskStatus == StatusError) {
+				taskStatus = StatusCircuitOpen
+			}
 		}
 		tr.finalization = &runFinalization{
 			run: run, taskStatus: taskStatus, taskError: errMsg,
@@ -2067,7 +2127,7 @@ func (s *Scheduler) executeTaskRun(
 	// falls back to the legacy cursor reset and full rescan.
 	resumeLocalMutated := false
 	var resumeRes ResumeResult
-	if !mirror {
+	if !mirror && retry == nil && !checkingCircuit {
 		resumeRes = executor.ResumeInterruptedActions(runCtx, spec, localRoot, &run, backend, baseline, existingLocal, existingRemote)
 	}
 	if resumeRes.Found > 0 {
@@ -2360,7 +2420,7 @@ func (s *Scheduler) executeTaskRun(
 		go func() {
 			defer scanWG.Done()
 			if mirror {
-				recoverTargetSwaps := spec.Mode == ModeMirrorUpload && !spec.MirrorPending && !spec.RestorePending && !checkingCircuit
+				recoverTargetSwaps := retry == nil && spec.Mode == ModeMirrorUpload && !spec.MirrorPending && !spec.RestorePending && !checkingCircuit
 				remoteSnap, remoteIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(scanCtx), backend, caps, ignore, spec.Mode == ModeMirrorUpload,
 					baseline, sizeFilter, spec.NormalizeNFC, nil, false, true, recoverTargetSwaps)
 				remoteFull = remoteErr == nil
@@ -2393,7 +2453,12 @@ func (s *Scheduler) executeTaskRun(
 			}
 			allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && !spec.Mode.IsDownload()
 			var scanIssues []PathIssue
-			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan)
+			if retry != nil || checkingCircuit {
+				remoteSnap, scanIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(scanCtx), backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, nil, false, false, false)
+				remoteFull = remoteErr == nil
+			} else {
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan)
+			}
 			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
 				cancelScan()
@@ -2483,6 +2548,9 @@ func (s *Scheduler) executeTaskRun(
 		SnapshotsPreFiltered: true,
 		BaselinePreFiltered:  true,
 	}
+	if approved != nil {
+		diffOpts.Now = approved.diffAt
+	}
 	var diffRes DiffResult
 	// Cached remote subtrees and partial scans can reintroduce paths that the
 	// current rules ignore. Filter the final snapshots unconditionally before
@@ -2496,8 +2564,7 @@ func (s *Scheduler) executeTaskRun(
 		}
 		diffOpts.Ignore = ignore
 		diffOpts.MirrorPending = spec.MirrorPending || spec.RestorePending || checkingCircuit
-		_, globalDownload := s.store.GlobalBandwidthLimits(runCtx)
-		executor.globalDownLimiter.SetLimitKBps(globalDownload)
+		executor.refreshBandwidth(runCtx)
 		taskDown := NewBandwidthLimiter(spec.BandwidthDownKBps)
 		diffOpts.MirrorVerifiedFiles, err = verifyMirrorFiles(runCtx, localRoot, backend, localSnap, remoteSnap, diffCaps,
 			taskDown, executor.globalDownLimiter)
@@ -2569,7 +2636,77 @@ func (s *Scheduler) executeTaskRun(
 			diffRes.CircuitReason = fmt.Sprintf("该任务从配置备份导入，首次全量扫描计划删除 %d 个条目，请确认删除计划后再执行", n)
 		}
 	}
+	if checkingCircuit && !diffRes.CircuitOpen && countDeleteActions(diffRes.Actions) > 0 {
+		diffRes.CircuitOpen = true
+		diffRes.CircuitReason = "复核后的计划仍包含删除，请核对并重新批准"
+	}
 	run.FilesScanned = len(localSnap) + len(remoteSnap)
+	if retry != nil {
+		if diffRes.CircuitOpen || len(remoteIssues) > 0 || localReport.PermissionDeniedCount > 0 {
+			finishRun(RunStatusFailed, StatusError, joinSummaryParts("当前扫描有待确认的操作或不完整，请检查后再重试", diffRes.CircuitReason))
+			return
+		}
+		diffRes = selectFileRetries(diffRes, retry, diffCaps.CaseInsensitive)
+		if len(diffRes.Actions) == 0 {
+			finishRun(RunStatusFailed, StatusError, "所选文件已同步、已变化、已排除或涉及冲突，请查询文件状态")
+			return
+		}
+		if err := setStatus(StatusRunning); err != nil {
+			if !finishIfCanceled() {
+				finishRun(RunStatusFailed, StatusError, err.Error())
+			}
+			return
+		}
+		if err := verifyOpenedLocalRoot(localRoot); err != nil {
+			finishRun(RunStatusFailed, StatusError, err.Error())
+			return
+		}
+		// The next scheduled run can refresh local metadata without reusing
+		// watch state from before this targeted transfer.
+		s.mu.Lock()
+		tr.localWatchSynced = false
+		s.mu.Unlock()
+		out := executor.executeWithOutcome(runCtx, spec, localRoot, &run, backend, diffRes, localSnap, remoteSnap, baseline)
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(runCtx), baselineCommitTimeout)
+		if out.localMutated {
+			if err := s.persistLocalTreeDirty(persistCtx, spec.ID, localSnap, out.localDirtyPaths); err != nil {
+				slog.Warn("could not persist retried local paths", "task_id", spec.ID, "error", err)
+			}
+		}
+		if out.remoteMutated {
+			if err := s.persistRemoteTreeDirty(persistCtx, spec.ID, remoteSnap, out.remoteDirtyPaths); err != nil {
+				slog.Warn("could not persist retried remote paths", "task_id", spec.ID, "error", err)
+			}
+		}
+		cancelPersist()
+		if finishIfCanceled() {
+			return
+		}
+		if out.authExpired {
+			if out.err != nil {
+				s.markAuthExpired(runCtx, tr, spec, out.err)
+			}
+			finishRun(RunStatusFailed, StatusAuthExpired, run.ErrorSummary)
+			return
+		}
+		if out.err != nil || run.FailedCnt > 0 {
+			if out.err != nil && run.ErrorSummary == "" {
+				run.ErrorSummary = out.err.Error()
+			}
+			status := RunStatusFailed
+			if run.UploadedCnt+run.DownloadedCnt > 0 {
+				status = RunStatusPartial
+			}
+			finishRun(status, StatusError, run.ErrorSummary)
+			return
+		}
+		if run.UploadedCnt+run.DownloadedCnt < len(retry) {
+			finishRun(RunStatusPartial, StatusIdle, "部分选定文件已同步、已变化、已排除或涉及冲突")
+		} else {
+			finishRun(RunStatusSuccess, StatusIdle, "")
+		}
+		return
+	}
 
 	if err := s.persistLocalTreeDiff(runCtx, spec.ID, existingLocal, localSnap, hasLocalTreeLoad); err != nil {
 		if finishIfCanceled() {
@@ -2633,8 +2770,18 @@ func (s *Scheduler) executeTaskRun(
 	if diffRes.CircuitOpen || approved != nil {
 		digest = deletionPlanDigest(spec, rootDev, rootIno, diffRes.Actions, localSnap, remoteSnap)
 	}
-	if (approved != nil && approved.digest != digest) || (approved == nil && diffRes.CircuitOpen) {
-		plan := &deletePlan{id: ulid.Make().String(), digest: digest}
+	if (approved != nil && (approved.digest != digest || !approved.valid())) || (approved == nil && diffRes.CircuitOpen) {
+		plan, planErr := buildDeletePlan(runCtx, ulid.Make().String(), diffRes.Actions, localSnap, remoteSnap, nil)
+		if planErr != nil {
+			s.mu.Lock()
+			tr.circuitOpen = true
+			tr.clearDeletePlan()
+			s.mu.Unlock()
+			finishRun(RunStatusCircuitOpen, StatusCircuitOpen, fmt.Sprintf("生成审批清单失败，请重新检查：%v", planErr))
+			return
+		}
+		plan.digest = digest
+		plan.diffAt = diffOpts.Now
 		if approved != nil {
 			diffRes.CircuitReason = fmt.Sprintf("删除计划已变化，请重新确认（本地 %d 个文件，远端 %d 个文件）", diffRes.LocalDeleteCount, diffRes.RemoteDeleteCount)
 		}
@@ -2646,7 +2793,13 @@ func (s *Scheduler) executeTaskRun(
 		}
 		s.mu.Lock()
 		tr.circuitOpen = true
-		tr.deletePlan = plan
+		tr.clearDeletePlan()
+		if !s.stopped {
+			tr.deletePlan = plan
+			s.expirePlan(spec.ID, plan, false)
+		} else {
+			plan.close()
+		}
 		s.mu.Unlock()
 		s.recordPathIssueConflicts(runCtx, spec.ID, run.ID, remoteIssues)
 
@@ -2703,7 +2856,7 @@ func (s *Scheduler) executeTaskRun(
 	}
 	s.mu.Lock()
 	tr.circuitOpen = false
-	tr.deletePlan = nil
+	tr.clearDeletePlan()
 	s.mu.Unlock()
 	diffRes.CircuitOpen = false
 
@@ -2735,6 +2888,7 @@ func (s *Scheduler) executeTaskRun(
 	baseline = nil
 	localSnap = nil
 	remoteSnap = nil
+	mirrorConflicts := mirror && len(diffRes.Conflicts) > 0
 	diffRes = DiffResult{}
 	if execRes.authExpired {
 		s.mu.Lock()
@@ -2796,7 +2950,11 @@ func (s *Scheduler) executeTaskRun(
 		succeeded := run.UploadedCnt + run.DownloadedCnt + run.MovedCnt + run.DeletedCnt
 		if succeeded > 0 {
 			nextAt := recordBackoff(true, execRes.rateLimited, execRes.retryAfter)
-			finishRunWithNext(RunStatusPartial, StatusIdle, errSummary, nextAt)
+			taskStatus := StatusIdle
+			if IsInsufficientSpace(execRes.err) {
+				taskStatus = StatusError
+			}
+			finishRunWithNext(RunStatusPartial, taskStatus, errSummary, nextAt)
 		} else {
 			nextAt := recordBackoff(false, execRes.rateLimited, execRes.retryAfter)
 			finishRunWithNext(RunStatusFailed, StatusError, errSummary, nextAt)
@@ -2815,7 +2973,7 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusPartial, StatusIdle, summary)
 		return
 	}
-	if mirror && len(diffRes.Conflicts) > 0 {
+	if mirrorConflicts {
 		finishRun(RunStatusPartial, StatusIdle, "部分镜像路径存在同名冲突，已保留这些路径")
 		return
 	}

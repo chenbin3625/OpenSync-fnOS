@@ -41,18 +41,23 @@ import (
 
 // Server wires HTTP REST endpoints, WebSocket hub, and embedded React/Semi SPA.
 type Server struct {
-	devMode       bool
-	gatewayPrefix string
-	startedAt     time.Time
-	store         *store.Store
-	cipher        *config.Cipher
-	fnosMgr       *fnos.Manager
-	wsHub         *WSHub
-	factory       *provider.Factory
-	scheduler     *engine.Scheduler
-	oauthSessions *oauthSessionStore
-	updateChecker *UpdateChecker
-	settingsMu    sync.Mutex
+	devMode          bool
+	gatewayPrefix    string
+	startedAt        time.Time
+	store            *store.Store
+	cipher           *config.Cipher
+	fnosMgr          *fnos.Manager
+	wsHub            *WSHub
+	factory          *provider.Factory
+	scheduler        *engine.Scheduler
+	oauthSessions    *oauthSessionStore
+	updateChecker    *UpdateChecker
+	settingsMu       sync.Mutex
+	notificationMu   sync.Mutex
+	autoBackupMu     sync.Mutex
+	notificationWake chan struct{}
+	notificationHTTP *http.Client
+	trashMu          sync.RWMutex
 
 	adminPasswordGuard  adminPasswordGuard
 	verifyAdminPassword adminPasswordVerifier
@@ -82,15 +87,16 @@ type Server struct {
 // NewServer constructs an HTTP API server.
 func NewServer(devMode bool, gatewayPrefix string, st *store.Store, cipher *config.Cipher, fnosMgr *fnos.Manager) *Server {
 	return &Server{
-		devMode:       devMode,
-		gatewayPrefix: gatewayPrefix,
-		startedAt:     time.Now(),
-		store:         st,
-		cipher:        cipher,
-		fnosMgr:       fnosMgr,
-		wsHub:         NewWSHub(),
-		oauthSessions: newOAuthSessionStore(),
-		updateChecker: newUpdateChecker(),
+		devMode:          devMode,
+		gatewayPrefix:    gatewayPrefix,
+		startedAt:        time.Now(),
+		store:            st,
+		cipher:           cipher,
+		fnosMgr:          fnosMgr,
+		wsHub:            NewWSHub(),
+		oauthSessions:    newOAuthSessionStore(),
+		updateChecker:    newUpdateChecker(),
+		notificationWake: make(chan struct{}, 1),
 	}
 }
 
@@ -204,6 +210,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
 	protected.HandleFunc("POST /api/v1/tasks", s.handleCreateTask)
 	protected.HandleFunc("POST /api/v1/tasks/precheck", s.handlePrecheckTask)
+	protected.HandleFunc("POST /api/v1/tasks/filter-preview", s.handleTaskFilterPreview)
 	protected.HandleFunc("DELETE /api/v1/tasks/{id}", s.handleDeleteTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/run", s.handleRunTask)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/pause", s.handlePauseTask)
@@ -213,10 +220,14 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/tasks/{id}/audit/cancel", s.handleCancelTaskAudit)
 	protected.HandleFunc("GET /api/v1/tasks/{id}/audits", s.handleListTaskAudits)
 	protected.HandleFunc("POST /api/v1/tasks/{id}/circuit/approve", s.handleApproveCircuit)
+	s.registerOptimizationBRoutes(protected)
 	protected.HandleFunc("GET /api/v1/tasks/{id}/runs", s.handleListTaskRuns)
 	protected.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	protected.HandleFunc("GET /api/v1/audits/{id}", s.handleGetAudit)
 	protected.HandleFunc("GET /api/v1/audits/{id}/items", s.handleListAuditItems)
+	protected.HandleFunc("GET /api/v1/tasks/{id}/trash", s.handleListTaskTrash)
+	protected.HandleFunc("POST /api/v1/tasks/{id}/trash/restore", s.handleRestoreTaskTrash)
+	protected.HandleFunc("GET /api/v1/tasks/{id}/capacity", s.handleTaskTransferCapacity)
 
 	// Conflicts, logs & live transfer snapshots
 	protected.HandleFunc("GET /api/v1/conflicts", s.handleListConflicts)
@@ -234,6 +245,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Encrypted configuration backup export/import (connections, tasks, global settings)
 	s.RegisterConfigBackupRoutes(protected)
+
+	// Durable notifications, health reporting, credential expiry and automatic backups.
+	s.RegisterDFeatureRoutes(protected)
 
 	// Real-time WebSocket stream
 	protected.Handle("GET /api/v1/ws", s.wsHub)
@@ -330,6 +344,22 @@ func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError
 		return &settingsValidationError{code: "INVALID_PROXY_URL", message: "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址，或填写 direct"}
 	}
 	if settings.BandwidthSchedule != nil {
+		schedule := settings.BandwidthSchedule
+		if schedule.TimeZone != "" {
+			if _, err := time.LoadLocation(schedule.TimeZone); err != nil {
+				return &settingsValidationError{code: "INVALID_BANDWIDTH_TIME_ZONE", message: "请输入有效的 IANA 时区，例如 Asia/Shanghai"}
+			}
+		}
+		if len(schedule.Grid) != 0 {
+			if len(schedule.Grid) != 7 {
+				return &settingsValidationError{code: "INVALID_BANDWIDTH_GRID", message: "分时限速须设置 7 天 × 24 小时"}
+			}
+			for _, day := range schedule.Grid {
+				if len(day) != 24 {
+					return &settingsValidationError{code: "INVALID_BANDWIDTH_GRID", message: "分时限速须设置 7 天 × 24 小时"}
+				}
+			}
+		}
 		if settings.BandwidthSchedule.StartHour < 0 || settings.BandwidthSchedule.StartHour > 23 ||
 			settings.BandwidthSchedule.EndHour < 0 || settings.BandwidthSchedule.EndHour > 23 {
 			return &settingsValidationError{code: "INVALID_BANDWIDTH_SCHEDULE", message: "定时限速时间段的小时数必须在 0-23 之间"}
@@ -339,6 +369,11 @@ func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError
 		}
 		if settings.BandwidthSchedule.DownKBps < 0 {
 			settings.BandwidthSchedule.DownKBps = 0
+		}
+	}
+	for _, value := range []int{settings.LocalSpaceReserveMiB, settings.CloudSpaceReserveMiB, settings.AuditReadBudgetMiB} {
+		if value < 0 || value > config.MaxTransferSpaceMiB {
+			return &settingsValidationError{code: "INVALID_TRANSFER_SPACE", message: "预留空间和审计预算须在 0 到 1073741824 MiB 之间"}
 		}
 	}
 	if settings.LogRetentionDays < 1 {
@@ -398,7 +433,16 @@ func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	settings := config.DefaultAppSettings()
+	previous, err := s.store.GetSettings(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "SETTINGS_LOAD_FAILED", err.Error())
+		return
+	}
+	settings.LocalSpaceReserveMiB = previous.LocalSpaceReserveMiB
+	settings.CloudSpaceReserveMiB = previous.CloudSpaceReserveMiB
+	settings.AuditReadBudgetMiB = previous.AuditReadBudgetMiB
 	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
@@ -407,8 +451,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, verr.code, verr.message)
 		return
 	}
-	ctx := r.Context()
-	err := s.applyGlobalSettings(ctx, settings, func(resetTaskIDs []string) error {
+	err = s.applyGlobalSettings(ctx, settings, func(resetTaskIDs []string) error {
 		return s.store.SaveSettingsAndResetTasks(ctx, settings, resetTaskIDs)
 	})
 	if err != nil {
@@ -1149,8 +1192,14 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		store.SyncTask
 		DeletePlanID  string                    `json:"delete_plan_id,omitempty"`
 		MirrorPlan    *engine.MirrorPlanPreview `json:"mirror_plan,omitempty"`
+		PlanSummary   *engine.DeletePlanSummary `json:"plan_summary,omitempty"`
 		AuditRunning  bool                      `json:"audit_running"`
 		LastLocalScan *store.LocalScanInfo      `json:"last_local_scan,omitempty"`
+	}
+	blockedMirrors, err := s.store.BlockedMirrorUploads(r.Context(), tasks)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return
 	}
 	response := make([]taskResponse, len(tasks))
 	for i, task := range tasks {
@@ -1158,13 +1207,18 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		if scan, ok := scans[task.ID]; ok {
 			response[i].LastLocalScan = &scan
 		}
+		if issue := blockedMirrors[task.ID]; issue != nil {
+			response[i].LastError = issue.Error()
+			response[i].Status = engine.StatusError
+			continue
+		}
 		if s.scheduler == nil {
 			continue
 		}
 		if s.scheduler.TaskQueued(task.ID) {
 			response[i].Status = engine.StatusQueued
 		} else if task.Status == engine.StatusCircuitOpen {
-			response[i].DeletePlanID, response[i].MirrorPlan = s.scheduler.DeletePlanPreview(task.ID)
+			response[i].DeletePlanID, response[i].PlanSummary, response[i].MirrorPlan = s.scheduler.DeletePlanSummary(task.ID)
 		}
 		response[i].AuditRunning = s.scheduler.AuditRunning(task.ID)
 	}
@@ -1250,6 +1304,10 @@ func (s *Server) validateTaskLocalPathConflict(ctx context.Context, remoteID, va
 }
 
 func writeTaskPathConflictError(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, store.ErrBackupPathConflict) {
+		writeError(w, http.StatusConflict, "AUTO_BACKUP_PATH_CONFLICT", err.Error())
+		return true
+	}
 	var pathErr *store.LocalPathConflictError
 	if !errors.As(err, &pathErr) {
 		return false
@@ -1265,14 +1323,44 @@ func writeTaskPathConflictError(w http.ResponseWriter, err error) bool {
 	return true
 }
 
+func writeTaskRemotePathConflictError(w http.ResponseWriter, err error) bool {
+	var pathErr *store.RemotePathConflictError
+	if !errors.As(err, &pathErr) {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"code": "REMOTE_PATH_CONFLICT", "message": pathErr.Error(), "details": pathErr},
+	})
+	return true
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
-	var req store.SyncTask
+	var req struct {
+		store.SyncTask
+		StartMode *string `json:"start_mode"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
 	req.RemoteID = strings.TrimSpace(req.RemoteID)
 	req.LocalPath = strings.TrimSpace(req.LocalPath)
+	req.RemotePath = strings.TrimSpace(req.RemotePath)
+	startMode := "scheduled"
+	if req.StartMode != nil {
+		startMode = strings.TrimSpace(*req.StartMode)
+	}
+	switch startMode {
+	case "immediate", "scheduled":
+		req.Status = engine.StatusIdle
+	case "paused":
+		req.Status = engine.StatusPaused
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_START_MODE", "请选择立即启动、按计划运行或保存并暂停")
+		return
+	}
 	if req.RemoteID == "" || req.LocalPath == "" || req.RemotePath == "" {
 		writeError(w, http.StatusBadRequest, "INVALID_TASK", "关联网盘、源目录和远端路径均为必填项")
 		return
@@ -1340,8 +1428,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	req.ID = ulid.Make().String()
 	req.Enabled = true
 	req.SortOrder = 0
-	if err := s.store.CreateTask(r.Context(), req); err != nil {
+	if err := s.store.CreateTask(r.Context(), req.SyncTask); err != nil {
 		if writeTaskPathConflictError(w, err) {
+			return
+		}
+		if writeTaskRemotePathConflictError(w, err) {
 			return
 		}
 		writeError(w, http.StatusBadRequest, "TASK_CREATE_FAILED", err.Error())
@@ -1350,24 +1441,44 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
-	s.wsHub.Broadcast("task.state", map[string]any{"task_id": req.ID, "status": "idle"})
+	s.wsHub.Broadcast("task.state", map[string]any{"task_id": req.ID, "status": req.Status})
 	created, err := s.store.GetTask(r.Context(), req.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusCreated, created)
+	response := struct {
+		store.SyncTask
+		StartWarning string `json:"start_warning,omitempty"`
+	}{SyncTask: created}
+	if startMode == "immediate" {
+		if s.scheduler == nil {
+			response.StartWarning = "任务已保存，同步调度器尚未初始化。"
+		} else if err := s.scheduler.RunNow(context.Background(), req.ID, engine.TriggerManual); err != nil && !errors.Is(err, engine.ErrTaskAlreadyRunning) {
+			response.StartWarning = "任务已保存，首次同步启动失败。" + err.Error()
+		}
+	}
+	if remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID); err == nil {
+		if issues, ierr := s.store.TaskRemotePathIssues(r.Context(), remote.Driver, req.SyncTask); ierr == nil {
+			for _, issue := range issues {
+				if issue.Severity != "blocked" {
+					response.StartWarning = strings.TrimSpace(response.StartWarning + " " + issue.Error())
+				}
+			}
+		}
+	}
+	writeData(w, http.StatusCreated, response)
 }
 
 // taskPrecheckRequest mirrors the subset of task fields needed to validate a
 // local tree against the target remote driver's naming rules.
 type taskPrecheckRequest struct {
-	RemoteID     string   `json:"remote_id"`
-	LocalPath    string   `json:"local_path"`
-	RemotePath   string   `json:"remote_path"`
-	Mode         string   `json:"mode"`
-	IgnoreRules  []string `json:"ignore_rules"`
-	NormalizeNFC bool     `json:"normalize_nfc"`
+	taskFilterOptions
+	TaskID     string `json:"task_id"`
+	RemoteID   string `json:"remote_id"`
+	LocalPath  string `json:"local_path"`
+	RemotePath string `json:"remote_path"`
+	Mode       string `json:"mode"`
 }
 
 func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
@@ -1404,6 +1515,10 @@ func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "UNSUPPORTED_DRIVER", err.Error())
 		return
 	}
+	if driver == provider.DriverSMB && !provider.ValidSMBTaskRoot(req.RemotePath) {
+		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "SMB 远端路径必须包含共享名称")
+		return
+	}
 	validLocal, err := s.fnosMgr.ValidatePath(req.LocalPath)
 	if err != nil {
 		code := http.StatusBadRequest
@@ -1414,17 +1529,41 @@ func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	backup, err := s.store.GetAutomaticBackupSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PRECHECK_FAILED", err.Error())
+		return
+	}
+	if backup.Enabled && store.CheckLocalPathConflict(validLocal, backup.Path) != store.PathConflictNone {
+		writeTaskPathConflictError(w, store.ErrBackupPathConflict)
+		return
+	}
+	sizes, categoryRules, ok := s.resolveTaskFilter(w, r, req.taskFilterOptions)
+	if !ok {
+		return
+	}
+	issues, err := s.store.TaskRemotePathIssues(r.Context(), rem.Driver, store.SyncTask{
+		ID: req.TaskID, RemoteID: req.RemoteID, RemotePath: req.RemotePath, Mode: req.Mode,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PRECHECK_FAILED", err.Error())
+		return
+	}
 	report := engine.NewPathPrecheckReport(driver)
 	if !engine.SyncMode(req.Mode).IsDownload() {
 		report, err = engine.PrecheckLocalDirectory(
-			r.Context(), validLocal, driver, req.RemotePath, req.IgnoreRules, req.NormalizeNFC,
+			r.Context(), validLocal, driver, req.RemotePath,
+			filecategory.MergeIgnoreRules(categoryRules, req.IgnoreRules), req.NormalizeNFC, sizes,
 		)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "PRECHECK_FAILED", fmt.Sprintf("路径预检失败：%v", err))
 			return
 		}
 	}
-	writeData(w, http.StatusOK, report)
+	writeData(w, http.StatusOK, struct {
+		engine.PathPrecheckReport
+		RemotePathIssues []store.RemotePathConflictError `json:"remote_path_issues"`
+	}{report, issues})
 }
 
 func (s *Server) validateTaskCompression(ctx context.Context, remoteID string, enabled bool) error {

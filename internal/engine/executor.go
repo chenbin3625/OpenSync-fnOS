@@ -77,6 +77,7 @@ type Executor struct {
 	globalUpLimiter   *BandwidthLimiter
 	globalDownLimiter *BandwidthLimiter
 	uploadResumeDir   string
+	capacity          *transferCapacityGuard
 	retryBaseBackoff  time.Duration
 }
 
@@ -102,6 +103,7 @@ func NewExecutor(
 		globalUpLimiter:   globalUpLimiter,
 		globalDownLimiter: globalDownLimiter,
 		uploadResumeDir:   uploadResumeDir,
+		capacity:          newTransferCapacityGuard(),
 	}
 }
 
@@ -138,6 +140,7 @@ type execState struct {
 
 	runMu               sync.Mutex
 	preparedDownloads   map[string]stagedDownload
+	replacementQuota    bool
 	failedPaths         map[string]bool
 	failedUpload        bool
 	failedDownload      bool
@@ -219,16 +222,7 @@ func (e *Executor) executeWithOutcome(
 		return executeOutcome{err: err}
 	}
 
-	// Refresh global bandwidth caps from store when available.
-	if e.store != nil {
-		gUp, gDown := e.store.GlobalBandwidthLimits(ctx)
-		if e.globalUpLimiter != nil {
-			e.globalUpLimiter.SetLimitKBps(gUp)
-		}
-		if e.globalDownLimiter != nil {
-			e.globalDownLimiter.SetLimitKBps(gDown)
-		}
-	}
+	e.refreshBandwidth(ctx)
 
 	execCtx, execCancel := context.WithCancel(ctx)
 	defer execCancel()
@@ -588,6 +582,17 @@ func (e *Executor) executeWithOutcome(
 				}
 			}()
 		}
+		if task.Mode == ModeMirrorUpload && len(replaceXfers) > 0 && !st.aborted() && !st.hasFailure() {
+			started := time.Now()
+			release, err := st.reserveMirrorUploads(replaceXfers)
+			if err != nil {
+				st.failAction(replaceXfers[0], started, err)
+				failedPreparation = replaceXfers[0].action.RelPath
+			} else {
+				st.replacementQuota = true
+				defer release(0) // Refresh the quota after the replacement batch.
+			}
+		}
 		if len(replaceDeletes) > 0 && !st.aborted() && !st.hasFailure() {
 			if err := st.verifyMirrorReplacementSources(replaceMkdirs, replaceXfers); err != nil && !st.handleAuthError(err) {
 				st.recordFailure("", err)
@@ -743,7 +748,7 @@ func (s *execState) recordFailure(relPath string, err error) {
 	if relPath != "" {
 		s.failedPaths[relPath] = true
 	}
-	if s.firstErr == nil {
+	if s.firstErr == nil || (IsInsufficientSpace(err) && !IsInsufficientSpace(s.firstErr)) {
 		s.firstErr = err
 		s.run.ErrorSummary = err.Error()
 	}
@@ -1158,7 +1163,7 @@ func isNonRetryableError(err error) bool {
 	}
 	if errors.Is(err, provider.ErrAuthExpired) ||
 		errors.Is(err, provider.ErrPermissionDenied) ||
-		errors.Is(err, provider.ErrQuotaExceeded) ||
+		IsInsufficientSpace(err) ||
 		errors.Is(err, provider.ErrRecoveryRequired) ||
 		errors.Is(err, provider.ErrRemoteChanged) ||
 		errors.Is(err, context.Canceled) ||
@@ -1308,8 +1313,14 @@ func (s *execState) failAction(qa queuedAction, started time.Time, err error) {
 	if errors.Is(err, context.Canceled) && s.execCtx.Err() != nil {
 		return
 	}
+	if IsInsufficientSpace(err) && !errors.Is(err, ErrInsufficientSpace) {
+		err = fmt.Errorf("%w: %w", ErrInsufficientSpace, err)
+	}
 	s.setActionState(qa.id, "failed", err.Error())
 	s.recordActionFailure(a.Type, a.RelPath, err)
+	if IsInsufficientSpace(err) {
+		s.execCancel()
+	}
 	s.logFailure(a, started, err)
 }
 
@@ -2011,7 +2022,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	if entry, ok := s.lookupRemoteSnap(relPath); ok && entry.Skipped {
 		return BaselineEntry{}, 0, fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, relPath)
 	}
-	if s.task.Mode != ModeMirrorUpload && !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
+	if s.run.TriggerType == TriggerFileRetry || s.task.Mode != ModeMirrorUpload && !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
 			return BaselineEntry{}, 0, err
 		}
@@ -2027,7 +2038,9 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 			// ciphertext spool and its native driver resumes multipart parts.
 			// A plaintext hasher cannot be fed from an unthrottled ReaderAt
 			// spool, so keep the streaming path in that case.
-			if cru, ok := s.backend.(provider.CryptResumableUploader); ok && hashPlan.hasher == nil && cru.CryptUploadResumeSupported() {
+			// Stream destructive replacements so a ciphertext spool cannot
+			// exhaust local storage after the previous target was removed.
+			if cru, ok := s.backend.(provider.CryptResumableUploader); ok && !s.replacementQuota && hashPlan.hasher == nil && cru.CryptUploadResumeSupported() {
 				if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
 					sum := sha256.Sum256([]byte(relPath))
 					resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
@@ -2056,14 +2069,44 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 			return BaselineEntry{}, 0, err
 		}
 	}
+	localReserve, cloudReserve := s.exec.spaceReserves(putCtx)
+	storedSize := size
+	if sizing, ok := s.backend.(interface{ UploadStoredSize(int64) int64 }); ok {
+		storedSize = sizing.UploadStoredSize(size)
+	} else if s.task.CryptEnabled || s.task.CompressionEnabled {
+		storedSize = -1
+	}
+	var uploadedBytes int64
+	if !s.replacementQuota {
+		_, releaseQuota, err := s.exec.capacity.cloudReading(putCtx, s.task.RemoteID, s.backend, cloudReserve, max(0, storedSize), true)
+		if err != nil {
+			return BaselineEntry{}, 0, err
+		}
+		defer func() { releaseQuota(uploadedBytes) }()
+	}
 	if cryptUploader != nil {
+		putCtx = provider.WithCryptSpoolWriter(putCtx, func(dir string, dst io.Writer, size int64) (io.Writer, func(), error) {
+			opened, err := os.Open(dir)
+			if err != nil {
+				return nil, nil, err
+			}
+			reservation, err := s.exec.capacity.reserveLocal(opened, "应用数据卷", localReserve, size)
+			if err != nil {
+				_ = opened.Close()
+				return nil, nil, err
+			}
+			return spaceCheckedWriter{reservation: reservation, w: dst}, func() {
+				reservation.consume(reservation.remaining)
+				_ = opened.Close()
+			}, nil
+		})
 		remEntry, err = cryptUploader.PutCryptResumable(putCtx, remoteActual, reader, size, modTime, cryptSpoolPath, resumePath)
 	} else {
 		remEntry, err = s.backend.Put(putCtx, remoteActual, reader, size, modTime)
 	}
 	if err != nil {
 		if resumePath != "" &&
-			isNonRetryableError(err) &&
+			isNonRetryableError(err) && !IsInsufficientSpace(err) &&
 			!errors.Is(err, context.Canceled) &&
 			!errors.Is(err, context.DeadlineExceeded) &&
 			s.execCtx.Err() == nil {
@@ -2071,6 +2114,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		}
 		return BaselineEntry{}, 0, fmt.Errorf("upload %q: %w", relPath, err)
 	}
+	uploadedBytes = max(max(0, storedSize), remEntry.Size)
 	cleanupResume()
 	if later, err := f.Stat(); err != nil || later.Size() != size || !later.ModTime().Equal(modTime) {
 		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q changed during upload", relPath)}
@@ -2220,7 +2264,10 @@ func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (Baseli
 }
 
 func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, error) {
-	if s.task.Mode == ModeMirrorDownload {
+	if dirName == "" {
+		dirName = "."
+	}
+	if s.task.Mode == ModeMirrorDownload || s.run.TriggerType == TriggerFileRetry {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
 			return stagedDownload{}, err
 		}
@@ -2298,6 +2345,21 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	} else if !os.IsNotExist(statErr) {
 		return stagedDownload{}, wrapPermissionHint("inspect download staging file", relPath, statErr)
 	}
+	volumeDir, err := s.localRoot.Open(dirName)
+	if err != nil {
+		return stagedDownload{}, err
+	}
+	defer volumeDir.Close()
+	localReserve, _ := s.exec.spaceReserves(s.execCtx)
+	var remaining int64
+	if sizeKnown {
+		remaining = sizeLimit - offset
+	}
+	reservation, err := s.exec.capacity.reserveLocal(volumeDir, "NAS 下载卷", localReserve, remaining)
+	if err != nil {
+		return stagedDownload{}, err
+	}
+	defer func() { reservation.consume(reservation.remaining) }()
 
 	progressTotal := remMeta.Size
 	if sizeKnown {
@@ -2310,8 +2372,13 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	if err != nil {
 		if offset > 0 && errors.Is(err, provider.ErrUnsupported) {
 			// Fallback cleanly to full re-download from offset 0.
-			_ = s.localRoot.Remove(tmpName)
+			if err := s.localRoot.Remove(tmpName); err != nil {
+				return stagedDownload{}, err
+			}
 			offset = 0
+			if err := reservation.grow(sizeLimit - reservation.remaining); err != nil {
+				return stagedDownload{}, err
+			}
 			rc, err = s.backend.Open(s.execCtx, remoteActual, 0)
 		}
 		if err != nil {
@@ -2356,10 +2423,10 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 		hashAlgo = remoteHashAlgo
 	}
 	contentHasher := newContentHasher(hashAlgo)
-	var dst io.Writer = tmpFile
+	var dst io.Writer = spaceCheckedWriter{reservation: reservation, w: tmpFile}
 	// Only compute hash inline on fresh offset=0 downloads; resumed downloads hash the full file once assembled.
 	if contentHasher != nil && offset == 0 {
-		dst = io.MultiWriter(tmpFile, contentHasher)
+		dst = io.MultiWriter(dst, contentHasher)
 	}
 
 	written, copyErr := io.Copy(dst, limited)
@@ -2367,7 +2434,7 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	totalWritten := offset + written
 
 	if copyErr != nil {
-		if !canResume || isNonRetryableError(copyErr) || totalWritten == 0 {
+		if !canResume || (isNonRetryableError(copyErr) && !IsInsufficientSpace(copyErr)) || totalWritten == 0 {
 			_ = s.localRoot.Remove(tmpName)
 		}
 		return stagedDownload{}, fmt.Errorf("download %q: %w", relPath, copyErr)
@@ -2433,7 +2500,7 @@ func (s *execState) publishDownload(relPath string, expectEmpty bool, staged sta
 		_ = s.localRoot.Remove(tmpName)
 		return BaselineEntry{}, 0, err
 	}
-	if s.task.Mode == ModeMirrorDownload && !prepared {
+	if s.run.TriggerType == TriggerFileRetry || s.task.Mode == ModeMirrorDownload && !prepared {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
 			_ = s.localRoot.Remove(tmpName)
 			return BaselineEntry{}, 0, err
@@ -2529,9 +2596,9 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 	trashRel := state.trashRel
 	if trashRel == "" {
 		stamp := time.Now().UTC().Format("20060102-150405")
-		trashRel = path.Join(TrashDir, stamp, a.RelPath)
+		trashRel = path.Join(TrashDir, stamp, localActual)
 		if s.task.Mode == ModeMirrorDownload {
-			trashRel = path.Join(TrashDir, stamp, s.run.ID, a.RelPath)
+			trashRel = path.Join(TrashDir, stamp, s.run.ID, localActual)
 		}
 	}
 

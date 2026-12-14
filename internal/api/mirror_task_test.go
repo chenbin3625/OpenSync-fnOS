@@ -79,9 +79,10 @@ func TestMirrorTaskAPIAndBackup(t *testing.T) {
 	rec = instance.do(t, http.MethodGet, "/api/v1/tasks", nil)
 	var listed struct {
 		Data []struct {
-			Status string                    `json:"status"`
-			PlanID string                    `json:"delete_plan_id"`
-			Plan   *engine.MirrorPlanPreview `json:"mirror_plan"`
+			Status  string                    `json:"status"`
+			PlanID  string                    `json:"delete_plan_id"`
+			Plan    *engine.MirrorPlanPreview `json:"mirror_plan"`
+			Summary *engine.DeletePlanSummary `json:"plan_summary"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil || rec.Code != http.StatusOK || len(listed.Data) != 1 {
@@ -89,8 +90,15 @@ func TestMirrorTaskAPIAndBackup(t *testing.T) {
 	}
 	task := listed.Data[0]
 	if task.Status != engine.StatusCircuitOpen || task.PlanID == "" || task.Plan == nil ||
-		task.Plan.DeletedFiles != 1 || len(task.Plan.Deletions) != 1 || task.Plan.Deletions[0].Path != "extra.txt" {
+		task.Plan.DeletedFiles != 1 || len(task.Plan.Deletions) != 0 || task.Summary == nil || task.Summary.DeleteFiles != 1 {
 		t.Fatalf("mirror preview = %+v, %#v", task, task.Plan)
+	}
+	rec = instance.do(t, http.MethodGet, endpoint+"/plans/"+task.PlanID+"?operation=delete_remote", nil)
+	var details struct {
+		Data engine.DeletePlanDetails `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &details); err != nil || rec.Code != http.StatusOK || len(details.Data.Items) != 1 || details.Data.Items[0].Path != "extra.txt" {
+		t.Fatalf("mirror plan details: %d %s, %v", rec.Code, rec.Body.String(), err)
 	}
 	rec = instance.do(t, http.MethodPost, endpoint+"/circuit/approve", map[string]string{"plan_id": task.PlanID})
 	if rec.Code != http.StatusAccepted {

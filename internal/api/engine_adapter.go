@@ -164,6 +164,17 @@ func (a *StoreEngineAdapter) OpenTaskBackend(
 	compressionMode string,
 	compressionLevel int,
 ) (provider.Backend, bool, error) {
+	return a.openTaskBackend(ctx, remoteID, remotePath, compressionEnabled, compressionMode, compressionLevel, false)
+}
+
+func (a *StoreEngineAdapter) OpenPreviewBackend(ctx context.Context, spec engine.TaskSpec) (provider.Backend, bool, error) {
+	return a.openTaskBackend(provider.WithoutWopanRefresh(ctx), spec.RemoteID, spec.RemotePath,
+		spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel, true)
+}
+
+func (a *StoreEngineAdapter) openTaskBackend(ctx context.Context, remoteID, remotePath string,
+	compressionEnabled bool, compressionMode string, compressionLevel int, skipCredentialRefresh bool,
+) (provider.Backend, bool, error) {
 	rem, err := a.store.GetRemote(ctx, a.cipher, remoteID)
 	if err != nil {
 		return nil, false, err
@@ -173,18 +184,19 @@ func (a *StoreEngineAdapter) OpenTaskBackend(
 		return nil, false, err
 	}
 	b, err := a.factory.Open(ctx, provider.RemoteSpec{
-		ID:                 rem.ID,
-		Revision:           rem.Revision,
-		Driver:             driver,
-		Config:             rem.Config,
-		ProxyURL:           rem.ProxyURL,
-		CryptEnabled:       rem.CryptEnabled,
-		CryptConfig:        rem.CryptConfig,
-		CompressionEnabled: compressionEnabled,
-		CompressionMode:    compressionMode,
-		CompressionLevel:   compressionLevel,
-		RateLimitQPS:       rem.RateLimitQPS,
-		RemoteRoot:         remotePath,
+		ID:                    rem.ID,
+		Revision:              rem.Revision,
+		Driver:                driver,
+		Config:                rem.Config,
+		ProxyURL:              rem.ProxyURL,
+		CryptEnabled:          rem.CryptEnabled,
+		CryptConfig:           rem.CryptConfig,
+		CompressionEnabled:    compressionEnabled,
+		CompressionMode:       compressionMode,
+		CompressionLevel:      compressionLevel,
+		RateLimitQPS:          rem.RateLimitQPS,
+		RemoteRoot:            remotePath,
+		SkipCredentialRefresh: skipCredentialRefresh,
 	})
 	if err != nil {
 		return nil, rem.CryptEnabled, err
@@ -204,6 +216,10 @@ func (a *StoreEngineAdapter) ListEnabledTasks(ctx context.Context) ([]engine.Tas
 		}
 		spec, err := a.GetTaskSpec(ctx, t.ID)
 		if err != nil {
+			var overlap *store.RemotePathConflictError
+			if errors.As(err, &overlap) {
+				continue
+			}
 			return nil, fmt.Errorf("load enabled task %s: %w", t.ID, err)
 		}
 		out = append(out, spec)
@@ -228,6 +244,17 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 	rem, rerr := a.store.GetRemote(ctx, a.cipher, t.RemoteID)
 	if rerr != nil {
 		return engine.TaskSpec{}, fmt.Errorf("load remote %s for task %s: %w", t.RemoteID, taskID, rerr)
+	}
+	if t.Mode == string(engine.ModeMirrorUpload) {
+		issues, err := a.store.TaskRemotePathIssues(ctx, rem.Driver, t)
+		if err != nil {
+			return engine.TaskSpec{}, err
+		}
+		for i := range issues {
+			if issues[i].Severity == "blocked" {
+				return engine.TaskSpec{}, &issues[i]
+			}
+		}
 	}
 	var remoteDriver string
 	if driver, derr := provider.ParseDriverType(rem.Driver); derr == nil {
@@ -707,6 +734,10 @@ func (a *StoreEngineAdapter) AppendAuditItems(ctx context.Context, items []engin
 	return a.store.AppendAuditItems(ctx, rows)
 }
 
+func (a *StoreEngineAdapter) UpdateAuditReadProgress(ctx context.Context, run engine.AuditRun) error {
+	return a.store.UpdateAuditReadProgress(ctx, store.AuditRun(run))
+}
+
 func (a *StoreEngineAdapter) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]engine.AuditRun, error) {
 	rows, err := a.store.ListAuditRuns(ctx, taskID, limit)
 	if err != nil {
@@ -864,6 +895,16 @@ func (a *StoreEngineAdapter) GlobalBandwidthLimits(ctx context.Context) (int, in
 		return 0, 0
 	}
 	return settings.EffectiveBandwidthLimits(time.Now())
+}
+
+func (a *StoreEngineAdapter) GlobalTransferSpace(ctx context.Context) (int64, int64) {
+	settings, _ := a.store.GetSettings(ctx)
+	return int64(settings.LocalSpaceReserveMiB) << 20, int64(settings.CloudSpaceReserveMiB) << 20
+}
+
+func (a *StoreEngineAdapter) GlobalAuditReadBudget(ctx context.Context) int64 {
+	settings, _ := a.store.GetSettings(ctx)
+	return int64(settings.AuditReadBudgetMiB) << 20
 }
 
 // RemoteBatchSize implements engine.RemoteBatchSizeProvider.
