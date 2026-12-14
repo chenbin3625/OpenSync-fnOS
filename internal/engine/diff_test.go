@@ -1070,17 +1070,34 @@ func TestCaseInsensitiveNonEmptyDirectoryLocalWinsRemainsPending(t *testing.T) {
 	}
 }
 
+func TestCaseInsensitiveLocalWinsDeletesConflictingRemoteFile(t *testing.T) {
+	opts := defaultTestOpts()
+	opts.Caps.CaseInsensitive = true
+	opts.ConflictPolicy = ConflictLocalWins
+	local := map[string]LocalEntry{"Report.txt": locFile("Report.txt", 1, 100, "hl", 1)}
+	remote := map[string]RemoteEntry{"report.txt": remFile("report.txt", 2, 100, "hr", "r")}
+	res := ComputeDiff(nil, local, remote, opts)
+	if len(res.Conflicts) != 1 || res.Conflicts[0].ResolutionApplied != "local_wins" {
+		t.Fatalf("expected one local_wins conflict, got %+v", res.Conflicts)
+	}
+	if len(res.Actions) != 1 || res.Actions[0].Type != ActionDeleteRemote || res.Actions[0].RelPath != "report.txt" {
+		t.Fatalf("expected only the conflicting remote file to be deleted, got %+v", res.Actions)
+	}
+}
+
 func TestReconcileDirectoriesPreservesSparseDescendant(t *testing.T) {
 	remote := map[string]RemoteEntry{
+		"a":            {RelPath: "a", EntryType: EntryDir},
 		"a/b/file.txt": remFile("a/b/file.txt", 1, 100, "h", "r"),
 	}
 	rmdirs := []Action{
 		{Phase: PhaseRmdir, Type: ActionDeleteRemote, RelPath: "a", EntryType: EntryDir},
 		{Phase: PhaseRmdir, Type: ActionDeleteRemote, RelPath: "a/b", EntryType: EntryDir},
+		{Phase: PhaseRmdir, Type: ActionDeleteRemote, RelPath: "a/missing", EntryType: EntryDir},
 	}
 	_, kept := reconcileDirectories(nil, remote, nil, nil, nil, nil, rmdirs, func(string) bool { return false })
-	if len(kept) != 0 {
-		t.Fatalf("sparse surviving descendant must protect both ancestor rmdirs, got %+v", kept)
+	if len(kept) != 1 || kept[0].RelPath != "a/missing" {
+		t.Fatalf("sparse surviving descendant must protect both ancestor rmdirs after planning an absent sibling deletion, got %+v", kept)
 	}
 }
 
@@ -1239,6 +1256,52 @@ func TestMassDeleteGuard(t *testing.T) {
 			t.Fatalf("remote delete count = %d, want 10", res.RemoteDeleteCount)
 		}
 	})
+}
+
+func TestMassDeleteGuardWithoutBaseline(t *testing.T) {
+	const dirFiles = 50
+	for _, tc := range []struct {
+		name       string
+		mode       SyncMode
+		otherFiles int
+		skipExtra  bool
+		wantOpen   bool
+	}{
+		{"bidirectional", ModeBidirectional, 50, false, true},
+		{"upload_only_skips_remote_extra", ModeUploadOnly, 50, true, true},
+		{"download_only_skips_local_extra", ModeDownloadOnly, 50, true, true},
+		{"below_ratio", ModeUploadOnly, 51, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, local, remote := buildDirTrees(dirFiles, tc.otherFiles, 0)
+			opts := defaultTestOpts()
+			opts.Mode = tc.mode
+			opts.DirDeleteMinCount = dirFiles + 1 // Isolate the ratio guard.
+			opts.ConflictPolicy = ConflictLocalWins
+			wantLocal, wantRemote := 0, dirFiles
+			if tc.mode == ModeDownloadOnly {
+				remote = map[string]RemoteEntry{"photos": remFile("photos", 10, 100, "replacement", "replacement")}
+				opts.ConflictPolicy = ConflictRemoteWins
+				wantLocal, wantRemote = dirFiles, 0
+				if tc.skipExtra {
+					local["skipped"] = LocalEntry{RelPath: "skipped", EntryType: EntryFile, Skipped: true}
+				}
+			} else {
+				local = map[string]LocalEntry{"photos": locFile("photos", 10, 100, "replacement", 1)}
+				if tc.skipExtra {
+					remote["skipped"] = RemoteEntry{RelPath: "skipped", EntryType: EntryFile, Skipped: true}
+				}
+			}
+			res := ComputeDiff(nil, local, remote, opts)
+			if res.BaselineFileCount != 0 || res.LocalDeleteCount != wantLocal || res.RemoteDeleteCount != wantRemote {
+				t.Fatalf("baseline=%d local deletes=%d remote deletes=%d, want 0/%d/%d",
+					res.BaselineFileCount, res.LocalDeleteCount, res.RemoteDeleteCount, wantLocal, wantRemote)
+			}
+			if res.CircuitOpen != tc.wantOpen || (tc.wantOpen && !strings.Contains(res.CircuitReason, "50/100")) {
+				t.Fatalf("circuit open=%v reason=%q, want open=%v", res.CircuitOpen, res.CircuitReason, tc.wantOpen)
+			}
+		})
+	}
 }
 
 func TestIdenticalFilesAutoSkip(t *testing.T) {

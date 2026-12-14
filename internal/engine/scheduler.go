@@ -2562,8 +2562,7 @@ func (s *Scheduler) executeTaskRun(
 		diffRes.CircuitReason = "当前本地目录为空，尚未验证它是原同步目录，请确认远端删除计划"
 	}
 	diffRes.Conflicts = append(diffRes.Conflicts, pathIssueConflicts(remoteIssues)...)
-	// Imported tasks start without a baseline, so the ratio-based mass delete guard
-	// cannot fire. Until the first clean full sync, require confirmation for any deletion.
+	// Until the first clean full sync, require confirmation for any deletion on imported tasks.
 	if spec.RestorePending && !diffRes.CircuitOpen {
 		if n := countDeleteActions(diffRes.Actions); n > 0 {
 			diffRes.CircuitOpen = true

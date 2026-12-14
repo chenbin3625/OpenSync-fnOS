@@ -528,7 +528,7 @@ func ComputeDiff(
 
 	// Stage 4: Cross-side case-insensitive collision guard (e.g. local "archive" vs live remote "Archive").
 	if opts.Caps.CaseInsensitive && opts.Mode == ModeBidirectional {
-		resolveCaseCollisions(depthPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, occupied, opts, &swapSeq, &moveActions, &xferActions, &delFileActs, &conflicts, baseDeletes, deferredRoots)
+		resolveCaseCollisions(allPaths, depthPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, occupied, opts, &swapSeq, &moveActions, &xferActions, &delFileActs, &conflicts, baseDeletes, deferredRoots)
 	}
 
 	// Stage 5: Full 3x3 Decision Matrix for all remaining paths.
@@ -752,13 +752,13 @@ func checkInitialDeleteGuards(
 		files := make(map[string]BaselineEntry)
 		if localSide {
 			for p, entry := range local {
-				if entry.EntryType == EntryFile {
+				if entry.EntryType == EntryFile && !entry.Skipped {
 					files[p] = BaselineEntry{EntryType: EntryFile}
 				}
 			}
 		} else {
 			for p, entry := range remote {
-				if entry.EntryType == EntryFile {
+				if entry.EntryType == EntryFile && !entry.Skipped {
 					files[p] = BaselineEntry{EntryType: EntryFile}
 				}
 			}
@@ -1056,13 +1056,11 @@ func hashAlgoCompatible(a, b string) bool {
 
 // --- Stage 2 Helpers: Type Mismatch ---
 
-func hasActiveDescendants(dir string, allPaths []string, stat map[string]sideStatus) bool {
+func hasActiveDescendants(dir string, sortedPaths []string, stat map[string]sideStatus) bool {
 	prefix := dir + "/"
-	for _, p := range allPaths {
-		if !strings.HasPrefix(p, prefix) {
-			continue
-		}
-		if stat[p] == sideCreated || stat[p] == sideModified || stat[p] == sideTypeChanged {
+	for i := sort.SearchStrings(sortedPaths, prefix); i < len(sortedPaths) && strings.HasPrefix(sortedPaths[i], prefix); i++ {
+		switch stat[sortedPaths[i]] {
+		case sideCreated, sideModified, sideTypeChanged:
 			return true
 		}
 	}
@@ -1553,12 +1551,8 @@ func emitCaseOnlyEmptyDirMoves(
 
 	hasChildren := func(dir string) bool {
 		prefix := dir + "/"
-		for _, p := range allPaths {
-			if strings.HasPrefix(p, prefix) {
-				return true
-			}
-		}
-		return false
+		i := sort.SearchStrings(allPaths, prefix)
+		return i < len(allPaths) && strings.HasPrefix(allPaths[i], prefix)
 	}
 
 	for _, p := range allPaths {
@@ -1604,7 +1598,7 @@ func emitCaseOnlyEmptyDirMoves(
 // --- Stage 4 Helpers: Cross-Side Case-Insensitive Create Collisions ---
 
 func resolveCaseCollisions(
-	depthPaths []string,
+	allPaths, depthPaths []string,
 	baseMap map[string]BaselineEntry,
 	localMap map[string]LocalEntry,
 	remoteMap map[string]RemoteEntry,
@@ -1619,33 +1613,28 @@ func resolveCaseCollisions(
 	baseDeletes map[string]bool,
 	deferredRoots map[string]bool,
 ) {
-	// Index remote entries that will still exist on remote (not deleted) by case-folded path.
-	willDeleteRemote := func(p string) bool {
-		if opts.DeletePolicy == DeleteIgnore {
+	var remoteDirsWithSurvivors map[string]bool
+	willDeleteRemote := func(p string, rem RemoteEntry) bool {
+		if opts.DeletePolicy == DeleteIgnore || remoteStat[p] != sideUnchanged || localStat[p] != sideDeleted {
 			return false
 		}
-		if remoteStat[p] != sideUnchanged || localStat[p] != sideDeleted {
-			return false
-		}
-		rem := remoteMap[p]
 		if rem.EntryType == EntryFile {
 			return true
 		}
-		// A remote directory will only be removed in Phase 50 if ALL of its
-		// remote descendants are also being deleted in this pass.
-		prefix := p + "/"
-		for _, q := range depthPaths {
-			if !strings.HasPrefix(q, prefix) {
-				continue
-			}
-			if _, ok := remoteMap[q]; !ok {
-				continue
-			}
-			if remoteStat[q] != sideUnchanged || localStat[q] != sideDeleted {
-				return false
+		// A directory can vacate its slot only when all remote descendants
+		// are eligible for deletion.
+		if remoteDirsWithSurvivors == nil {
+			remoteDirsWithSurvivors = make(map[string]bool)
+			for q := range remoteMap {
+				if remoteStat[q] == sideUnchanged && localStat[q] == sideDeleted {
+					continue
+				}
+				for dir := ParentPath(q); dir != ""; dir = ParentPath(dir) {
+					remoteDirsWithSurvivors[dir] = true
+				}
 			}
 		}
-		return true
+		return !remoteDirsWithSurvivors[p]
 	}
 
 	// Collect remote paths being moved away in Phase 20 (those are vacated, while
@@ -1668,10 +1657,8 @@ func resolveCaseCollisions(
 
 	claimedRemoteFold := make(map[string]string, len(depthPaths))
 	for _, p := range depthPaths {
-		if _, ok := remoteMap[p]; !ok {
-			continue
-		}
-		if remoteStat[p] == sideDeleted || willDeleteRemote(p) || movedAwayRemote[p] {
+		rem, ok := remoteMap[p]
+		if !ok || remoteStat[p] == sideDeleted || movedAwayRemote[p] || willDeleteRemote(p, rem) {
 			continue
 		}
 		// Include even already-handled remote entries (e.g., destinations of MoveLocal)
@@ -1696,7 +1683,7 @@ func resolveCaseCollisions(
 		}
 		ls := localStat[pL]
 		needsRemoteSlot := ls == sideCreated || ls == sideModified || ls == sideTypeChanged ||
-			(loc.EntryType == EntryDir && hasActiveDescendants(pL, depthPaths, localStat))
+			(loc.EntryType == EntryDir && hasActiveDescendants(pL, allPaths, localStat))
 		if !needsRemoteSlot {
 			continue
 		}

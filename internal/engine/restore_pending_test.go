@@ -70,8 +70,7 @@ func TestRestorePendingFirstRunRebuildsBaselineWithoutDeleting(t *testing.T) {
 	}
 }
 
-// Any deletion planned while restore_pending is set must open the circuit breaker even
-// though the empty baseline keeps the ratio-based mass delete guard from firing.
+// Even a single deletion requires confirmation while restore_pending is set.
 func TestRestorePendingRequiresConfirmationForAnyDelete(t *testing.T) {
 	localRoot := t.TempDir()
 	store := newMockStateStore()
