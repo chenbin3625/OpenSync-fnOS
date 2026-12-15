@@ -1398,6 +1398,8 @@ func TestOpenOfficialRedirectRangeAndCrackMode(t *testing.T) {
 				"list": []map[string]any{
 					{
 						"fs_id": 424242,
+						"size":  len(content),
+						"md5":   strings.ToUpper(md5Hex(content)),
 						"dlink": fmt.Sprintf("http://%s/file/dlink?fid=424242", r.Host),
 					},
 				},
@@ -1449,6 +1451,9 @@ func TestOpenOfficialRedirectRangeAndCrackMode(t *testing.T) {
 	}
 	gotAll, _ := io.ReadAll(rc)
 	_ = rc.Close()
+	if dl, ok := rc.(*provider.BaiduPanDownload); !ok || dl.RemoteID != "424242" || dl.MD5 != md5Hex(content) {
+		t.Fatalf("official download metadata = %+v", rc)
+	}
 	if !bytes.Equal(gotAll, content) {
 		t.Fatalf("official full read = %q, want %q", gotAll, content)
 	}

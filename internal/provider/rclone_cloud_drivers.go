@@ -184,6 +184,13 @@ type BaiduPanOptions struct {
 // BaiduPanOpener constructs a Baidu Netdisk Backend from BaiduPanOptions.
 type BaiduPanOpener func(ctx context.Context, opts BaiduPanOptions) (Backend, error)
 
+// BaiduPanDownload carries the filemetas checksum for this specific download link.
+type BaiduPanDownload struct {
+	io.ReadCloser
+	RemoteID string
+	MD5      string
+}
+
 var (
 	cloud189OpenerMu    sync.RWMutex
 	cloud189OpenerFn    Cloud189Opener
