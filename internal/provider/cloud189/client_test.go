@@ -60,6 +60,9 @@ type mockBatchJob struct {
 	Conflict bool
 	Resolved bool
 	Done     bool
+	Failed   bool
+	Target   string
+	Pending  []batchTaskInfo
 }
 
 type mock189Server struct {
@@ -96,6 +99,11 @@ type mock189Server struct {
 	ignoreRangeOnce       bool
 	conflictOnNextMove    bool
 	batchPollsBeforeDone  int
+	// moveOutcomes is consumed once per MOVE task: "applied-failed" applies the
+	// move but reports failedCount=1, "rejected" reports failure without moving.
+	moveOutcomes []string
+	// renameHook runs under mu before a rename; returning true fails it.
+	renameHook func(id, newName string) bool
 
 	// Counters
 	listCalls          atomic.Int32
@@ -715,14 +723,34 @@ func (m *mock189Server) handle(w http.ResponseWriter, r *http.Request) {
 			job.Conflict = true
 		}
 
+		outcome := ""
+		if taskType == "MOVE" && len(m.moveOutcomes) > 0 {
+			outcome = m.moveOutcomes[0]
+			m.moveOutcomes = m.moveOutcomes[1:]
+		}
 		for _, info := range infos {
 			switch taskType {
 			case "DELETE":
 				delete(m.nodes, info.FileID)
 			case "MOVE":
-				if n, ok := m.nodes[info.FileID]; ok {
-					n.ParentID = targetFolderID
+				if outcome != "" {
+					job.Failed = true
 				}
+				if outcome == "rejected" {
+					continue
+				}
+				n, ok := m.nodes[info.FileID]
+				if !ok {
+					continue
+				}
+				if job.Conflict || m.childByNameLocked(targetFolderID, n.Name, n.ID) != nil {
+					// Real 189PC holds name conflicts until manageBatchTask decides.
+					job.Conflict = true
+					job.Target = targetFolderID
+					job.Pending = append(job.Pending, info)
+					continue
+				}
+				n.ParentID = targetFolderID
 			}
 		}
 		m.batchJobs[taskID] = job
@@ -754,12 +782,16 @@ func (m *mock189Server) handle(w http.ResponseWriter, r *http.Request) {
 			status = 4
 			job.Done = true
 		}
+		succeeded, failed := 1, 0
+		if job.Failed {
+			succeeded, failed = 0, 1
+		}
 		m.mu.Unlock()
 		writeJSON(w, map[string]any{
 			"taskId":         taskID,
 			"taskStatus":     status,
-			"successedCount": 1,
-			"failedCount":    0,
+			"successedCount": succeeded,
+			"failedCount":    failed,
 		})
 		return
 
@@ -771,9 +803,23 @@ func (m *mock189Server) handle(w http.ResponseWriter, r *http.Request) {
 		m.batchManageCalls.Add(1)
 		_ = r.ParseForm()
 		taskID := r.FormValue("taskId")
+		var infos []batchTaskInfo
+		_ = json.Unmarshal([]byte(r.FormValue("taskInfos")), &infos)
 		m.mu.Lock()
 		if job, ok := m.batchJobs[taskID]; ok {
 			job.Resolved = true
+			for _, info := range infos {
+				n, ok := m.nodes[info.FileID]
+				if !ok || job.Target == "" {
+					continue
+				}
+				if info.DealWay == 3 { // overwrite: the conflicting target is destroyed
+					if victim := m.childByNameLocked(job.Target, n.Name, n.ID); victim != nil {
+						delete(m.nodes, victim.ID)
+					}
+					n.ParentID = job.Target
+				}
+			}
 		}
 		m.mu.Unlock()
 		writeJSON(w, map[string]any{"res_code": 0})
@@ -994,12 +1040,25 @@ func (m *mock189Server) handle(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
+func (m *mock189Server) childByNameLocked(parentID, name, exceptID string) *mockNode {
+	for id, n := range m.nodes {
+		if id != exceptID && n.ParentID == parentID && n.Name == name {
+			return n
+		}
+	}
+	return nil
+}
+
 func (m *mock189Server) handleRename(w http.ResponseWriter, id, newName string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[id]
 	if !ok {
 		writeJSON(w, map[string]any{"res_code": "FileNotFound", "res_message": "not found"})
+		return
+	}
+	if m.renameHook != nil && m.renameHook(id, newName) {
+		writeJSON(w, map[string]any{"res_code": "InternalError", "res_message": "injected rename failure"})
 		return
 	}
 	for otherID, other := range m.nodes {
@@ -1698,26 +1757,36 @@ func TestMoveRenameCrossDirAndMoveRename(t *testing.T) {
 		t.Fatalf("expected 1 renameFolder call, got %d", m.renameFolderCalls.Load())
 	}
 
-	// 3. Cross-directory move (same name) with conflict resolution (status=2 -> manageBatchTask -> status=4).
+	// 3. Cross-directory move (same name). A batch conflict (status=2) is
+	// reported instead of being resolved by overwriting the target.
 	m.mu.Lock()
 	m.conflictOnNextMove = true
 	m.mu.Unlock()
+	if err := c.Move(context.Background(), "src/b.txt", "dst/b.txt"); !errors.Is(err, ErrBatchConflict) {
+		t.Fatalf("cross-dir move with conflict: got %v, want ErrBatchConflict", err)
+	}
+	if m.batchManageCalls.Load() != 0 {
+		t.Fatalf("conflict must not be resolved by overwrite, got manage=%d", m.batchManageCalls.Load())
+	}
+	if _, err := c.Stat(context.Background(), "src/b.txt"); err != nil {
+		t.Fatalf("source should stay in place after conflict: %v", err)
+	}
 	if err := c.Move(context.Background(), "src/b.txt", "dst/b.txt"); err != nil {
 		t.Fatalf("cross-dir move: %v", err)
 	}
-	if m.batchCreateCalls.Load() != 1 || m.batchManageCalls.Load() != 1 {
-		t.Fatalf("expected batch move + conflict manage, got create=%d manage=%d", m.batchCreateCalls.Load(), m.batchManageCalls.Load())
+	if m.batchCreateCalls.Load() != 2 {
+		t.Fatalf("expected 2 batch move tasks, got create=%d", m.batchCreateCalls.Load())
 	}
 	if _, err := c.Stat(context.Background(), "dst/b.txt"); err != nil {
 		t.Fatalf("Stat moved file: %v", err)
 	}
 
-	// 4. Cross-directory move AND rename.
+	// 4. Cross-directory move AND rename: stage-rename, move, final rename.
 	if err := c.Move(context.Background(), "src/c.txt", "dst/c-final.txt"); err != nil {
 		t.Fatalf("cross-dir move+rename: %v", err)
 	}
-	if m.batchCreateCalls.Load() != 2 || m.renameFileCalls.Load() != 2 {
-		t.Fatalf("expected 2 batch tasks and 2 renameFile calls, got batch=%d rename=%d", m.batchCreateCalls.Load(), m.renameFileCalls.Load())
+	if m.batchCreateCalls.Load() != 3 || m.renameFileCalls.Load() != 3 {
+		t.Fatalf("expected 3 batch tasks and 3 renameFile calls, got batch=%d rename=%d", m.batchCreateCalls.Load(), m.renameFileCalls.Load())
 	}
 	if _, err := c.Stat(context.Background(), "dst/c-final.txt"); err != nil {
 		t.Fatalf("Stat moved+renamed file: %v", err)

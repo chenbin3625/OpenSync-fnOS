@@ -520,6 +520,20 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 	if err != nil {
 		return "", 0, err
 	}
+	// Probe EOF without reserving another part while we hold the first.
+	if !eof1 {
+		var probe [1]byte
+		n, _, err := fillChunk(ctx, r, probe[:])
+		if err != nil {
+			release1()
+			return "", 0, err
+		}
+		if n == 0 {
+			eof1 = true
+		} else {
+			r = io.MultiReader(bytes.NewReader(probe[:]), r)
+		}
+	}
 	if eof1 {
 		actual := int64(len(chunk1))
 		if declaredSize >= 0 && actual != declaredSize {
@@ -531,30 +545,10 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 		return etag, actual, putErr
 	}
 
-	// chunk1 filled partSize exactly; read chunk2 to determine whether EOF immediately follows.
-	chunk2, release2, eof2, err := readChunk(ctx, r, partSize)
-	if err != nil {
-		release1()
-		return "", 0, err
-	}
-	if len(chunk2) == 0 && eof2 {
-		actual := int64(len(chunk1))
-		if declaredSize >= 0 && actual != declaredSize {
-			release1()
-			release2()
-			return "", 0, fmt.Errorf("s3: stream size mismatch: declared %d, read %d", declaredSize, actual)
-		}
-		etag, putErr := c.putObject(ctx, key, chunk1, "")
-		release1()
-		release2()
-		return etag, actual, putErr
-	}
-
 	// Multiple parts: stream directly into multipart upload with bounded in-flight memory.
 	uploadID, err := c.createMultipartUpload(ctx, key)
 	if err != nil {
 		release1()
-		release2()
 		return "", 0, err
 	}
 
@@ -618,23 +612,15 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 		}
 	}
 
-	totalRead := int64(len(chunk1)) + int64(len(chunk2))
-	partNum := 2
+	totalRead := int64(len(chunk1))
+	partNum := 1
 	ok := sendJob(1, chunk1, release1)
 	if !ok {
 		release1()
 	}
-	if ok {
-		ok = sendJob(2, chunk2, release2)
-		if !ok {
-			release2()
-		}
-	} else {
-		release2()
-	}
 
 	var readErr error
-	for ok && !eof2 {
+	for ok {
 		nextChunk, nextRelease, hitEOF, rErr := readChunk(uploadCtx, r, partSize)
 		if rErr != nil {
 			readErr = rErr
@@ -702,33 +688,38 @@ func readChunk(ctx context.Context, r io.Reader, maxLen int64) ([]byte, func(), 
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("s3: reserve streaming part buffer: %w", err)
 	}
-	var total int
-	zeroReads := 0
-	for int64(total) < maxLen {
+	n, eof, err := fillChunk(ctx, r, buf)
+	if err != nil {
+		release()
+		return nil, nil, false, err
+	}
+	return buf[:n], release, eof, nil
+}
+
+func fillChunk(ctx context.Context, r io.Reader, buf []byte) (int, bool, error) {
+	total, zeroReads := 0, 0
+	for total < len(buf) {
 		if err := ctx.Err(); err != nil {
-			release()
-			return nil, nil, false, err
+			return total, false, err
 		}
 		n, err := r.Read(buf[total:])
 		total += n
+		if errors.Is(err, io.EOF) {
+			return total, true, nil
+		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return buf[:total], release, true, nil
-			}
-			release()
-			return nil, nil, false, err
+			return total, false, err
 		}
 		if n == 0 {
 			zeroReads++
 			if zeroReads >= 100 {
-				release()
-				return nil, nil, false, io.ErrNoProgress
+				return total, false, io.ErrNoProgress
 			}
 			continue
 		}
 		zeroReads = 0
 	}
-	return buf[:total], release, false, nil
+	return total, false, nil
 }
 
 // --- Zero-spill seekable source adapters ---

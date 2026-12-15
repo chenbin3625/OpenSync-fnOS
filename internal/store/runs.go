@@ -594,6 +594,39 @@ func (s *Store) ListResumableSyncActions(ctx context.Context, taskID string) ([]
 	return res, rows.Err()
 }
 
+// CompletedMoveTarget identifies a move action that already finished in a run.
+type CompletedMoveTarget struct {
+	ActionType string
+	TargetPath string
+}
+
+// ListCompletedMoveTargets returns the action_type and target_path of all 'done'
+// move actions recorded under runID.
+func (s *Store) ListCompletedMoveTargets(ctx context.Context, runID string) ([]CompletedMoveTarget, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT action_type, target_path
+		FROM sync_actions
+		WHERE run_id = ? AND state = 'done'
+		  AND action_type IN ('move_local', 'move_remote')
+		  AND target_path <> ''
+		ORDER BY id ASC;
+	`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("list completed move targets for run %s: %w", runID, err)
+	}
+	defer rows.Close()
+
+	res := make([]CompletedMoveTarget, 0)
+	for rows.Next() {
+		var item CompletedMoveTarget
+		if err := rows.Scan(&item.ActionType, &item.TargetPath); err != nil {
+			return nil, fmt.Errorf("scan completed move target: %w", err)
+		}
+		res = append(res, item)
+	}
+	return res, rows.Err()
+}
+
 // HasResumableSyncActions reports whether taskID has checkpointed actions from an
 // interrupted run waiting for recovery.
 func (s *Store) HasResumableSyncActions(ctx context.Context, taskID string) (bool, error) {

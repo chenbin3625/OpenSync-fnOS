@@ -110,6 +110,11 @@ func uploadReader(r io.Reader, size int64) (io.Reader, io.ReaderAt, int64, func(
 		cleanup()
 		return nil, nil, 0, nil, fmt.Errorf("迅雷云盘上传数据大小不一致: 实际 %d，期望 %d", n, size)
 	}
+	// The spool is read sequentially as the upload body, so rewind it after buffering.
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, nil, 0, nil, fmt.Errorf("重置迅雷云盘上传临时文件: %w", err)
+	}
 	return tmp, tmp, size, cleanup, nil
 }
 
@@ -150,9 +155,12 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	if !provider.ValidRelativePath(base) {
 		return provider.RemoteEntry{}, fmt.Errorf("无效的迅雷云盘文件名: %q", base)
 	}
-	parent, err := c.resolvePath(ctx, parentPath, provider.FreshMetadataRequired(ctx))
-	if err != nil {
-		return provider.RemoteEntry{}, err
+	parent := c.rootEntry()
+	if parentPath != "" {
+		parent, err = c.Mkdir(ctx, parentPath)
+		if err != nil {
+			return provider.RemoteEntry{}, err
+		}
 	}
 	if !parent.IsDir {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: 上传目标父路径不是目录", provider.ErrNotFound)
@@ -171,6 +179,15 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, err
 	}
 
+	// The create request may already have produced a remote entry, so clear the
+	// parent listing on every exit from here on; success paths re-cache below.
+	invalidated := false
+	defer func() {
+		if !invalidated {
+			c.invalidateCache(parentPath)
+			c.invalidateCache(clean)
+		}
+	}()
 	var response uploadTaskResponse
 	payload := map[string]any{
 		"kind":        kindFile,
@@ -212,6 +229,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 			entry.ModTime = modTime.UTC()
 		}
 		c.invalidateCache(parentPath)
+		invalidated = true
 		if entry.RemoteID != "" {
 			c.cacheEntry(clean, entry)
 		}
@@ -251,11 +269,12 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, mapUploadError(err)
 	}
 
-	c.invalidateCache(parentPath)
 	entry, err := c.confirmUpload(ctx, response.File.ID, parentPath)
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
+	c.invalidateCache(parentPath)
+	invalidated = true
 	entry.RelPath = clean
 	entry.Size = actualSize
 	if entry.ModTime.IsZero() {

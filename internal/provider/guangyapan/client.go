@@ -29,6 +29,7 @@ const (
 	tokenRefreshWindow    = 5 * time.Minute
 	defaultTaskTimeout    = 5 * time.Minute
 	defaultUploadPartSize = int64(1 << 20)
+	defaultCacheTTL       = 30 * time.Second
 )
 
 // Options configures the GuangYaPan client.
@@ -64,6 +65,11 @@ type authState struct {
 	expiresAt    time.Time
 }
 
+type cachedPathEntry struct {
+	entry    provider.RemoteEntry
+	expireAt time.Time
+}
+
 // Client implements provider.Backend for GuangYaPan.
 type Client struct {
 	apiBaseURL     string
@@ -89,7 +95,10 @@ type Client struct {
 	rootMu             sync.Mutex
 
 	cacheMu   sync.Mutex
-	pathCache map[string]provider.RemoteEntry
+	cacheGen  uint64
+	cacheTTL  time.Duration
+	pathCache map[string]cachedPathEntry
+	now       func() time.Time
 
 	uploader ossUploader
 }
@@ -197,7 +206,9 @@ func NewClient(opts Options) (*Client, error) {
 		uploadPartSize:     partSize,
 		onCredentialUpdate: opts.OnCredentialUpdate,
 		skipRefresh:        opts.SkipCredentialRefresh,
-		pathCache:          make(map[string]provider.RemoteEntry),
+		cacheTTL:           defaultCacheTTL,
+		pathCache:          make(map[string]cachedPathEntry),
+		now:                time.Now,
 		auth: authState{
 			accessToken:  accessToken,
 			refreshToken: refreshToken,

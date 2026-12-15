@@ -67,11 +67,12 @@ type RcloneBackend struct {
 
 // Compile-time checks that *RcloneBackend implements Backend and PacerProvider.
 var (
-	_ Backend        = (*RcloneBackend)(nil)
-	_ PacerProvider  = (*RcloneBackend)(nil)
-	_ BatchDeleter   = (*RcloneBackend)(nil)
-	_ BatchMover     = (*RcloneBackend)(nil)
-	_ VersionedMover = (*RcloneBackend)(nil)
+	_ Backend          = (*RcloneBackend)(nil)
+	_ PacerProvider    = (*RcloneBackend)(nil)
+	_ BatchDeleter     = (*RcloneBackend)(nil)
+	_ BatchMover       = (*RcloneBackend)(nil)
+	_ VersionedMover   = (*RcloneBackend)(nil)
+	_ versionedDeleter = (*RcloneBackend)(nil)
 )
 
 // NewRcloneBackend wraps an instantiated rclone fs.Fs into a provider.Backend.
@@ -695,6 +696,116 @@ func (b *RcloneBackend) Delete(ctx context.Context, remotePath string) error {
 	return nil
 }
 
+// DeleteIfUnchanged removes remotePath only if its fresh live metadata still
+// matches expected, using conditional ETag deletion for Azure Blob objects and
+// avoiding redundant NewObject lookups that could mask concurrent overwrites.
+func (b *RcloneBackend) DeleteIfUnchanged(ctx context.Context, remotePath string, expected RemoteEntry) error {
+	rel := normalizeRemotePath(remotePath)
+	if rel == "" {
+		return errors.New("cannot delete remote root directory")
+	}
+	ctx = WithFreshMetadata(ctx)
+
+	if expected.IsDir {
+		current, err := b.Stat(ctx, rel)
+		if err != nil {
+			return err
+		}
+		if !MatchesRemoteVersion(expected, current) {
+			return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+		}
+		children, err := b.List(ctx, rel)
+		if err != nil {
+			return err
+		}
+		if len(children) != 0 {
+			return fmt.Errorf("%w: directory %q is no longer empty", ErrRemoteChanged, rel)
+		}
+		if err := b.waitPacer(ctx); err != nil {
+			return err
+		}
+		rctx := b.withConfig(ctx)
+		rmErr := b.retryTransientAuth(ctx, func() error {
+			return b.rfs.Rmdir(rctx, rel)
+		})
+		if rmErr != nil {
+			if errors.Is(rmErr, fs.ErrorDirNotFound) || errors.Is(rmErr, fs.ErrorObjectNotFound) {
+				b.recordPacerOutcome(nil)
+				return fmt.Errorf("%w: %s", ErrNotFound, rel)
+			}
+			return b.recordPacerOutcome(ClassifyError(rmErr))
+		}
+		b.recordPacerOutcome(nil)
+		return nil
+	}
+
+	if err := b.waitPacer(ctx); err != nil {
+		return err
+	}
+	rctx := b.withConfig(ctx)
+	var obj fs.Object
+	err := b.retryTransientAuth(ctx, func() error {
+		var objErr error
+		obj, objErr = b.rfs.NewObject(rctx, rel)
+		return objErr
+	})
+	if err != nil {
+		if errors.Is(err, fs.ErrorIsDir) {
+			b.recordPacerOutcome(nil)
+			return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+		}
+		if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+			b.recordPacerOutcome(nil)
+			if _, statErr := b.Stat(ctx, rel); statErr == nil {
+				return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+			} else {
+				return statErr
+			}
+		}
+		return b.recordPacerOutcome(ClassifyError(err))
+	}
+
+	current := b.objectToRemoteEntry(rctx, obj)
+	if !MatchesRemoteVersion(expected, current) {
+		b.recordPacerOutcome(nil)
+		return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
+	}
+
+	rawObj := unwrapObject(obj)
+	if versioned, ok := rawObj.(rcloneETagObject); ok {
+		pinETag := expected.ETag
+		if pinETag == "" {
+			pinETag = current.ETag
+		}
+		if pinETag == "" {
+			pinETag = versioned.ETag()
+		}
+		if strings.TrimSpace(pinETag) != "" {
+			rmErr := b.retryTransientAuth(ctx, func() error {
+				return versioned.RemoveIfETag(rctx, pinETag)
+			})
+			if rmErr != nil {
+				return b.recordPacerOutcome(ClassifyError(classifyAzureConditionalError(rmErr)))
+			}
+			if b.compressionEnabled {
+				cleanupErr := b.retryTransientAuth(ctx, func() error {
+					return obj.Remove(rctx)
+				})
+				if cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrorObjectNotFound) {
+					return b.recordPacerOutcome(ClassifyError(cleanupErr))
+				}
+			}
+			b.recordPacerOutcome(nil)
+			return nil
+		}
+	}
+
+	rmErr := b.retryTransientAuth(ctx, func() error {
+		return obj.Remove(rctx)
+	})
+	return b.recordPacerOutcome(ClassifyError(rmErr))
+}
+
 // Move executes a server-side move/rename for either a file (fs.Mover) or directory (fs.DirMover),
 // returning ErrUnsupported when the underlying backend does not support server-side moves.
 func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error {
@@ -778,8 +889,9 @@ func (b *RcloneBackend) Move(ctx context.Context, srcPath, dstPath string) error
 // MoveIfUnchanged provides conditional Copy+Delete for Azure Blob. Other
 // rclone-backed providers retain the existing fresh-check then Move behavior.
 func (b *RcloneBackend) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected RemoteEntry) error {
+	ctx = WithFreshMetadata(ctx)
 	if !b.copyThenDelete {
-		if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || !expected.ModTime.IsZero() {
+		if hasRemoteVersionExpectation(expected) {
 			if err := CheckRemoteVersion(ctx, b, srcPath, &expected); err != nil {
 				return err
 			}
@@ -798,16 +910,16 @@ func (b *RcloneBackend) MoveIfUnchanged(ctx context.Context, srcPath, dstPath st
 	if srcRel == dstRel {
 		return nil
 	}
-	current, err := b.Stat(WithFreshMetadata(ctx), srcRel)
+	current, err := b.Stat(ctx, srcRel)
 	if err != nil {
 		return err
 	}
-	if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || !expected.ModTime.IsZero() {
+	if hasRemoteVersionExpectation(expected) {
 		if !MatchesRemoteVersion(expected, current) {
 			return fmt.Errorf("%w: %s", ErrRemoteChanged, srcRel)
 		}
 	}
-	if _, err := b.Stat(WithFreshMetadata(ctx), dstRel); err == nil {
+	if _, err := b.Stat(ctx, dstRel); err == nil {
 		return fmt.Errorf("%w: destination %s already exists", ErrRemoteChanged, dstRel)
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
@@ -825,7 +937,11 @@ func (b *RcloneBackend) MoveIfUnchanged(ctx context.Context, srcPath, dstPath st
 	}); err != nil {
 		return b.recordPacerOutcome(ClassifyError(err))
 	}
-	return b.moveFileByCopy(ctx, rctx, obj, dstRel, expected.ETag)
+	pinETag := expected.ETag
+	if pinETag == "" {
+		pinETag = current.ETag
+	}
+	return b.moveFileByCopy(ctx, rctx, obj, dstRel, pinETag)
 }
 
 type rcloneETagObject interface {
@@ -1060,7 +1176,8 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 
 	rawObj := unwrapObject(obj)
 
-	size := obj.Size()
+	logicalSize := obj.Size()
+	size := logicalSize
 	if (b.cryptEnabled || b.compressionEnabled) && rawObj != nil {
 		// Record the remote storage size (compressed and/or encrypted) so
 		// tree_baseline keeps it independent from the local plaintext size.
@@ -1092,16 +1209,18 @@ func (b *RcloneBackend) objectToRemoteEntry(ctx context.Context, obj fs.Object) 
 	}
 
 	return RemoteEntry{
-		RemoteID: remoteID,
-		ParentID: parentID,
-		Name:     name,
-		RelPath:  rel,
-		IsDir:    false,
-		Size:     size,
-		ModTime:  obj.ModTime(ctx),
-		HashAlgo: hashAlgo,
-		Hash:     hashVal,
-		ETag:     etag,
+		RemoteID:       remoteID,
+		ParentID:       parentID,
+		Name:           name,
+		RelPath:        rel,
+		IsDir:          false,
+		Size:           size,
+		LogicalSize:    logicalSize,
+		HasLogicalSize: (b.cryptEnabled || b.compressionEnabled) && logicalSize >= 0,
+		ModTime:        obj.ModTime(ctx),
+		HashAlgo:       hashAlgo,
+		Hash:           hashVal,
+		ETag:           etag,
 	}
 }
 
@@ -1150,7 +1269,7 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
 			return algo, h
 		}
-	case DriverGDrive, DriverQuark, DriverUC, DriverPan123, DriverCloud189, DriverBaiduPan, DriverCtFile:
+	case DriverGDrive, DriverQuark, DriverUC, DriverPan123, DriverCloud189, DriverBaiduPan, DriverCtFile, DriverPikPak:
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
 		}
@@ -1183,7 +1302,7 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 		if algo, h, ok := tryHash(hash.MD5, HashMD5); ok {
 			return algo, h
 		}
-	case DriverCloud139:
+	case DriverCloud139, DriverHuaweiDrive:
 		if algo, h, ok := tryHash(hash.SHA256, HashSHA256); ok {
 			return algo, h
 		}

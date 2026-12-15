@@ -587,17 +587,19 @@ type UploadSource interface {
 
 // RemoteEntry represents metadata for a file or directory on a remote provider.
 type RemoteEntry struct {
-	RemoteID string    `json:"remote_id,omitempty"`
-	ParentID string    `json:"parent_id,omitempty"`
-	Name     string    `json:"name"`
-	RelPath  string    `json:"rel_path"`
-	IsDir    bool      `json:"is_dir"`
-	Size     int64     `json:"size"`
-	ModTime  time.Time `json:"mod_time"`
-	HashAlgo HashAlgo  `json:"hash_algo,omitempty"`
-	Hash     string    `json:"hash,omitempty"`
-	ETag     string    `json:"etag,omitempty"`
-	MimeType string    `json:"mime_type,omitempty"`
+	LogicalSize    int64     `json:"-"`
+	HasLogicalSize bool      `json:"-"`
+	RemoteID       string    `json:"remote_id,omitempty"`
+	ParentID       string    `json:"parent_id,omitempty"`
+	Name           string    `json:"name"`
+	RelPath        string    `json:"rel_path"`
+	IsDir          bool      `json:"is_dir"`
+	Size           int64     `json:"size"`
+	ModTime        time.Time `json:"mod_time"`
+	HashAlgo       HashAlgo  `json:"hash_algo,omitempty"`
+	Hash           string    `json:"hash,omitempty"`
+	ETag           string    `json:"etag,omitempty"`
+	MimeType       string    `json:"mime_type,omitempty"`
 }
 
 // ValidRelativePath validates a non-root storage path without changing any name.

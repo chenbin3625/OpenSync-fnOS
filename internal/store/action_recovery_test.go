@@ -266,3 +266,120 @@ func TestCleanupOldRecordsPreservesResumableCheckpoint(t *testing.T) {
 		t.Fatalf("resumable after cap cleanup = %v, %v", ok, err)
 	}
 }
+
+func TestPendingSyncActionsInvalidatedOnTaskRemoteAndResetEdits(t *testing.T) {
+	ctx := t.Context()
+	s, cipher := openTestStore(t)
+
+	seedPending := func(remoteID, taskID, runID string) (Remote, SyncTask, int64) {
+		t.Helper()
+		rem, task := seedRemoteAndTask(t, s, cipher, remoteID, taskID)
+		run := SyncRun{ID: runID, TaskID: task.ID, Status: "cancelled", StartedAt: 100, FinishedAt: 101}
+		if err := s.CreateSyncRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		ids, err := s.InsertSyncActions(ctx, run.ID, task.ID, []SyncActionRow{{
+			Phase: 20, ActionType: "move_remote", RelPath: "a.txt", TargetPath: "b.txt",
+			State: "pending", ProgressJSON: testCheckpointJSON,
+		}})
+		if err != nil || len(ids) != 1 {
+			t.Fatalf("insert pending action: ids=%v err=%v", ids, err)
+		}
+		return rem, task, ids[0]
+	}
+
+	assertSkipped := func(actionID int64, taskID string) {
+		t.Helper()
+		var state, errMsg string
+		if err := s.readDB.QueryRowContext(ctx,
+			`SELECT state, error_msg FROM sync_actions WHERE id = ?`, actionID,
+		).Scan(&state, &errMsg); err != nil {
+			t.Fatal(err)
+		}
+		if state != "skipped" || strings.TrimSpace(errMsg) == "" {
+			t.Fatalf("action %d: state=%q error_msg=%q, want skipped with message", actionID, state, errMsg)
+		}
+		if has, err := s.HasResumableSyncActions(ctx, taskID); err != nil || has {
+			t.Fatalf("HasResumableSyncActions(%s) = %v, %v; want false", taskID, has, err)
+		}
+	}
+
+	// 1. UpdateTask non-mirror mode change (bidirectional -> download_only) invalidates pending actions.
+	_, taskMode, modeActionID := seedPending("rem-mode-inv", "task-mode-inv", "run-mode-inv")
+	_, otherTask, otherActionID := seedPending("rem-other-inv", "task-other-inv", "run-other-inv")
+	taskMode.Mode = "download_only"
+	if err := s.UpdateTask(ctx, taskMode); err != nil {
+		t.Fatalf("UpdateTask mode change: %v", err)
+	}
+	assertSkipped(modeActionID, taskMode.ID)
+	if has, err := s.HasResumableSyncActions(ctx, otherTask.ID); err != nil || !has {
+		t.Fatalf("unrelated task pending action was cleared: has=%v err=%v", has, err)
+	}
+	_ = otherActionID
+
+	// 2. UpdateTask scope change (IgnoreRules) invalidates pending actions.
+	_, taskScope, scopeActionID := seedPending("rem-scope-inv", "task-scope-inv", "run-scope-inv")
+	taskScope.IgnoreRules = []string{"*.tmp"}
+	if err := s.UpdateTask(ctx, taskScope); err != nil {
+		t.Fatalf("UpdateTask scope change: %v", err)
+	}
+	assertSkipped(scopeActionID, taskScope.ID)
+
+	// 3. ResetTaskSyncState (resetTaskScanStateTx) invalidates pending actions.
+	_, taskReset, resetActionID := seedPending("rem-reset-inv", "task-reset-inv", "run-reset-inv")
+	if err := s.ResetTaskSyncState(ctx, taskReset.ID); err != nil {
+		t.Fatalf("ResetTaskSyncState: %v", err)
+	}
+	assertSkipped(resetActionID, taskReset.ID)
+
+	// 4. EditRemote with preserveSyncHistory=true preserves pending actions; changed && !preserveSyncHistory invalidates them.
+	remEdit, taskRemote, remoteActionID := seedPending("rem-edit-inv", "task-edit-inv", "run-edit-inv")
+	if _, err := s.EditRemote(ctx, cipher, remEdit.ID, true, func(r *Remote) error {
+		if r.Config == nil {
+			r.Config = map[string]string{}
+		}
+		r.Config["password"] = "rotated-secret"
+		return nil
+	}); err != nil {
+		t.Fatalf("EditRemote preserveSyncHistory=true: %v", err)
+	}
+	if has, err := s.HasResumableSyncActions(ctx, taskRemote.ID); err != nil || !has {
+		t.Fatalf("preserveSyncHistory=true cleared pending action: has=%v err=%v", has, err)
+	}
+	if _, err := s.EditRemote(ctx, cipher, remEdit.ID, false, func(r *Remote) error {
+		if r.Config == nil {
+			r.Config = map[string]string{}
+		}
+		r.Config["url"] = "https://changed.example.invalid"
+		return nil
+	}); err != nil {
+		t.Fatalf("EditRemote preserveSyncHistory=false: %v", err)
+	}
+	assertSkipped(remoteActionID, taskRemote.ID)
+}
+
+func TestListCompletedMoveTargets(t *testing.T) {
+	ctx := t.Context()
+	s, cipher := openTestStore(t)
+	_, task := seedRemoteAndTask(t, s, cipher, "rem-mv-done", "task-mv-done")
+	run := SyncRun{ID: "run-mv-done", TaskID: task.ID, Status: "cancelled", StartedAt: 100, FinishedAt: 101}
+	if err := s.CreateSyncRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InsertSyncActions(ctx, run.ID, task.ID, []SyncActionRow{
+		{Phase: 20, ActionType: "move_local", RelPath: "b.txt", TargetPath: "a.txt", State: "done"},
+		{Phase: 20, ActionType: "move_remote", RelPath: "d.txt", TargetPath: "c.txt", State: "done"},
+		{Phase: 20, ActionType: "move_local", RelPath: "tmp", TargetPath: "b.txt", State: "pending"},
+		{Phase: 30, ActionType: "upload", RelPath: "u.txt", TargetPath: "u.txt", State: "done"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListCompletedMoveTargets(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("ListCompletedMoveTargets: %v", err)
+	}
+	if len(got) != 2 || got[0] != (CompletedMoveTarget{ActionType: "move_local", TargetPath: "a.txt"}) ||
+		got[1] != (CompletedMoveTarget{ActionType: "move_remote", TargetPath: "c.txt"}) {
+		t.Fatalf("ListCompletedMoveTargets = %+v, want move_local->a.txt and move_remote->c.txt", got)
+	}
+}

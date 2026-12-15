@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { wsUrl, type ActiveTransfer, type TaskTransferProgress, type TransferSnapshot } from './api';
+import { wsUrl, type ActiveTransfer, type TaskTransferProgress, type TransferSnapshot } from './api.ts';
 
 export interface WSEventFrame {
   type: string;
@@ -49,7 +49,7 @@ const MAX_SPEED_SAMPLES = 60;
 const MAX_ALERT_QUEUE = 100;
 const INITIAL_SEED_SAMPLES = 20;
 
-let reconnectTimer: number | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let alertSeq = 0;
 
 function normalizeTimestampMs(raw: number | undefined, fallback: number): number {
@@ -167,20 +167,37 @@ export const useWSStore = create<WSState>((set, get) => ({
   auditRevision: 0,
 
   connect: () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+
     const existing = get().socket;
     if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
       return;
     }
 
     set({ status: 'connecting' });
-    const ws = new WebSocket(wsUrl('api/v1/ws'));
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl('api/v1/ws'));
+    } catch {
+      set({ status: 'disconnected', socket: null });
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        get().connect();
+      }, 3000);
+      return;
+    }
     set({ socket: ws });
 
     ws.onopen = () => {
+      if (get().socket !== ws) return;
       set({ status: 'connected' });
     };
 
     ws.onmessage = (evt) => {
+      if (get().socket !== ws) return;
       try {
         const frame = JSON.parse(evt.data) as WSEventFrame;
         const now = Date.now();
@@ -259,19 +276,22 @@ export const useWSStore = create<WSState>((set, get) => ({
     };
 
     ws.onclose = () => {
+      if (get().socket !== ws) return;
       set({
         status: 'disconnected',
         socket: null,
       });
       if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
+        clearTimeout(reconnectTimer);
       }
-      reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
         get().connect();
       }, 3000);
     };
 
     ws.onerror = () => {
+      if (get().socket !== ws) return;
       ws.close();
     };
   },

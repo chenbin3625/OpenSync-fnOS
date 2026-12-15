@@ -1,10 +1,19 @@
-import { useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Banner, Button, Card, Checkbox, Input, Space, Switch, Typography } from '@douyinfe/semi-ui';
 import { operationsApi, type NotificationChannel, type NotificationSettings } from '../../lib/operationsApi';
 import { notify } from '../../lib/notify';
 
 const { Text } = Typography;
+
+export interface NotificationSettingsState {
+  dirty: boolean;
+  saving: boolean;
+}
+
+export interface NotificationSettingsPanelProps {
+  onStateChange?: (state: NotificationSettingsState) => void;
+}
 
 const eventLabels = {
   credential_expired: '认证失败', credential_expiring: '凭据临近到期', remote_error: '连接异常',
@@ -15,12 +24,56 @@ const eventLabels = {
 
 const channelLabels = { webhook: 'Webhook', wecom: '企业微信机器人', smtp: 'SMTP 邮件' };
 
-function NotificationForm({ settings }: { settings: NotificationSettings }) {
-  const [form, setForm] = useState(settings);
-  const [dirty, setDirty] = useState(false);
+function normalizeNotificationSettings(raw: NotificationSettings): NotificationSettings {
+  const events: Record<string, boolean> = {};
+  const eventKeys = new Set([...Object.keys(eventLabels), ...Object.keys(raw.events ?? {})]);
+  for (const key of [...eventKeys].sort()) {
+    events[key] = Boolean(raw.events?.[key]);
+  }
+  const channels: Record<string, NotificationChannel> = {};
+  const channelKeys = new Set([...Object.keys(channelLabels), ...Object.keys(raw.channels ?? {})]);
+  for (const key of [...channelKeys].sort()) {
+    const channel = raw.channels?.[key];
+    channels[key] = {
+      enabled: Boolean(channel?.enabled),
+      credential: channel?.credential ?? '',
+      configured: Boolean(channel?.configured),
+      sender: channel?.sender ?? '',
+      recipient: channel?.recipient ?? '',
+      address: channel?.address ?? '',
+      username: channel?.username ?? '',
+    };
+  }
+  return {
+    enabled: Boolean(raw.enabled),
+    events,
+    channels,
+  };
+}
+
+function NotificationForm({
+  settings,
+  onStateChange,
+}: {
+  settings: NotificationSettings;
+  onStateChange?: (state: NotificationSettingsState) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [draft, setForm] = useState<NotificationSettings | null>(null);
+  const normalizedSaved = useMemo(() => JSON.stringify(normalizeNotificationSettings(settings)), [settings]);
+  const form = draft ?? settings;
+  const dirty = useMemo(
+    () => draft !== null && JSON.stringify(normalizeNotificationSettings(draft)) !== normalizedSaved,
+    [draft, normalizedSaved],
+  );
   const save = useMutation({
     mutationFn: operationsApi.saveNotificationSettings,
-    onSuccess: (saved) => { setForm(saved); setDirty(false); notify.success('通知设置已保存'); },
+    onSuccess: async (saved, submitted) => {
+      await queryClient.cancelQueries({ queryKey: ['notification-settings'], exact: true });
+      queryClient.setQueryData(['notification-settings'], saved);
+      setForm((current) => (current === submitted ? null : current));
+      notify.success('通知设置已保存');
+    },
     onError: (err) => notify.error(err.message),
   });
   const test = useMutation({
@@ -28,22 +81,68 @@ function NotificationForm({ settings }: { settings: NotificationSettings }) {
     onSuccess: (result) => notify.success(result.message),
     onError: (err) => notify.error(err.message),
   });
-  const updateChannel = (name: string, value: Partial<NotificationChannel>) => {
-    setDirty(true);
-    setForm((previous) => ({ ...previous, channels: { ...previous.channels,
-      [name]: { ...(previous.channels[name] ?? { enabled: false }), ...value },
-    } }));
+
+  useEffect(() => {
+    if (draft !== null && !dirty) {
+      setForm(null);
+    }
+  }, [draft, dirty]);
+
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+
+  useEffect(() => {
+    onStateChangeRef.current?.({ dirty, saving: save.isPending });
+  }, [dirty, save.isPending]);
+
+  useEffect(
+    () => () => {
+      onStateChangeRef.current?.({ dirty: false, saving: false });
+    },
+    [],
+  );
+
+  const updateForm = (updater: (current: NotificationSettings) => NotificationSettings) => {
+    setForm((previous) => {
+      const current = previous ?? settings;
+      const next = updater(current);
+      return JSON.stringify(normalizeNotificationSettings(next)) === normalizedSaved ? null : next;
+    });
   };
+
+  const updateChannel = (name: string, value: Partial<NotificationChannel>) => {
+    updateForm((current) => ({
+      ...current,
+      channels: {
+        ...current.channels,
+        [name]: { ...(current.channels[name] ?? { enabled: false }), ...value },
+      },
+    }));
+  };
+
   return (
     <Space vertical align="start" style={{ width: '100%' }}>
-      <Space wrap><Switch aria-label="启用站外通知" checked={form.enabled} onChange={(enabled) => { setDirty(true); setForm({ ...form, enabled }); }} />启用站外通知</Space>
+      <Space wrap>
+        <Switch
+          aria-label="启用站外通知"
+          checked={form.enabled}
+          onChange={(enabled) => updateForm((current) => ({ ...current, enabled }))}
+        />
+        启用站外通知
+      </Space>
       <Text type="secondary">应用内通知始终可用。站外消息只包含事件类型、数量和处理提示。</Text>
       <Space wrap>
         {Object.entries(eventLabels).map(([kind, label]) => (
-          <Checkbox key={kind} checked={form.events[kind] ?? false} onChange={(event) => {
-            setDirty(true);
-            setForm({ ...form, events: { ...form.events, [kind]: Boolean(event.target.checked) } });
-          }}>{label}</Checkbox>
+          <Checkbox
+            key={kind}
+            checked={form.events[kind] ?? false}
+            onChange={(event) => {
+              const checked = Boolean(event.target.checked);
+              updateForm((current) => ({ ...current, events: { ...current.events, [kind]: checked } }));
+            }}
+          >
+            {label}
+          </Checkbox>
         ))}
       </Space>
       {Object.entries(channelLabels).map(([name, label]) => {
@@ -77,9 +176,9 @@ function NotificationForm({ settings }: { settings: NotificationSettings }) {
   );
 }
 
-export default function NotificationSettingsPanel() {
+export default function NotificationSettingsPanel({ onStateChange }: NotificationSettingsPanelProps) {
   const query = useQuery({ queryKey: ['notification-settings'], queryFn: operationsApi.getNotificationSettings });
   if (query.isPending) return <Text type="secondary">正在读取通知设置…</Text>;
   if (query.isError) return <Banner type="danger" description={query.error.message} />;
-  return <NotificationForm settings={query.data} />;
+  return <NotificationForm settings={query.data} onStateChange={onStateChange} />;
 }

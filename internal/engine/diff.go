@@ -2912,6 +2912,7 @@ func makeConflict(
 	}
 	if hasLoc {
 		c.LocalMeta = EntrySnapshot{
+			Dev: loc.Dev, Ino: loc.Ino, ChangeTimeNs: loc.ChangeTimeNs,
 			Present:   true,
 			EntryType: loc.EntryType,
 			Size:      loc.Size,

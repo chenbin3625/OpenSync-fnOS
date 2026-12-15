@@ -1215,8 +1215,13 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		if s.scheduler == nil {
 			continue
 		}
-		if s.scheduler.TaskQueued(task.ID) {
+		runStatus := s.scheduler.TaskRunStatus(task.ID)
+		if runStatus == engine.StatusQueued {
 			response[i].Status = engine.StatusQueued
+		} else if task.Status == engine.StatusCircuitOpen && runStatus == engine.StatusRunning {
+			// Circuit rechecks keep the persisted block until the scan finishes.
+			response[i].Status = runStatus
+			response[i].LastError = ""
 		} else if task.Status == engine.StatusCircuitOpen {
 			response[i].DeletePlanID, response[i].PlanSummary, response[i].MirrorPlan = s.scheduler.DeletePlanSummary(task.ID)
 		}

@@ -599,7 +599,7 @@ func (f *pan123Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.O
 	}
 	srcFull := srcObj.fs.fullPath(srcObj.remote)
 	dstFull := f.fullPath(dstRel)
-	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
+	if err := MoveIfUnchanged(WithFreshMetadata(ctx), f.backend, srcFull, dstFull, srcObj.entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, fs.ErrorObjectNotFound
 		}
@@ -626,12 +626,22 @@ func (f *pan123Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote 
 		return fs.ErrorCantDirMove
 	}
 	ctx = WithFreshMetadata(ctx)
+	srcEntry, err := f.backend.Stat(ctx, srcFull)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return fs.ErrorDirNotFound
+		}
+		return err
+	}
+	if !srcEntry.IsDir {
+		return fs.ErrorIsFile
+	}
 	if _, err := f.backend.Stat(ctx, dstFull); err == nil {
 		return fs.ErrorDirExists
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
+	if err := MoveIfUnchanged(ctx, f.backend, srcFull, dstFull, srcEntry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
@@ -735,7 +745,7 @@ func (o *pan123Object) Update(ctx context.Context, in io.Reader, src fs.ObjectIn
 }
 
 func (o *pan123Object) Remove(ctx context.Context) error {
-	err := DeleteIfUnchanged(ctx, o.fs.backend, o.fs.fullPath(o.remote), o.entry)
+	err := DeleteIfUnchanged(WithFreshMetadata(ctx), o.fs.backend, o.fs.fullPath(o.remote), o.entry)
 	if errors.Is(err, ErrNotFound) {
 		return fs.ErrorObjectNotFound
 	}

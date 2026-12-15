@@ -3103,6 +3103,9 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, errConflictVersionChanged) || errors.Is(err, provider.ErrRemoteChanged) {
 				code = http.StatusConflict
 				errCode = "CONFLICT_FILES_CHANGED"
+			} else if errors.Is(err, errConflictModeForbidden) {
+				code = http.StatusConflict
+				errCode = "CONFLICT_MODE_FORBIDDEN"
 			} else if errors.Is(err, errInvalidConflictPath) {
 				code = http.StatusBadRequest
 				errCode = "INVALID_CONFLICT_PATH"

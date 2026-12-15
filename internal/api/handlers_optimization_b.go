@@ -245,7 +245,7 @@ func (s *Server) handleFileStatus(w http.ResponseWriter, r *http.Request) {
 	case ignore.Match(rel, entryType == "dir") || local == nil && remote == nil && base == nil && ignore.Match(rel, true):
 		response.FilterReason = "命中当前忽略规则或类别过滤"
 	case local != nil && local.EntryType == "file" && filter.Excludes(local.Size),
-		remote != nil && remote.EntryType == "file" && remote.Size >= 0 && filter.Excludes(remote.Size):
+		!spec.CryptEnabled && !spec.CompressionEnabled && remote != nil && remote.EntryType == "file" && remote.Size >= 0 && filter.Excludes(remote.Size):
 		response.FilterReason = "最近扫描记录的文件大小超出当前过滤范围"
 	default:
 		driver := provider.DriverType(spec.RemoteDriver)

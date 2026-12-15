@@ -325,7 +325,10 @@ func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expec
 		return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, clean)
 	}
 	if !current.IsDir {
-		return c.deleteObject(ctx, clean)
+		if current.ETag == "" {
+			return fmt.Errorf("%w: S3 source ETag is unavailable for %s", provider.ErrUnsupported, clean)
+		}
+		return classifyS3MoveError(c.deleteObjectIfMatch(ctx, clean, current.ETag))
 	}
 	children, err := c.List(ctx, clean)
 	if err != nil {
@@ -340,12 +343,16 @@ func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expec
 // Move implements provider.Backend via CopyObject + DeleteObject for files, or by
 // copying all objects under srcPath+"/" to dstPath+"/" and deleting the originals.
 func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
-	return c.MoveIfUnchanged(ctx, srcPath, dstPath, provider.RemoteEntry{})
+	return c.move(ctx, srcPath, dstPath, nil)
 }
 
 // MoveIfUnchanged pins every copy and the final source delete to the observed
 // source version.
 func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected provider.RemoteEntry) error {
+	return c.move(ctx, srcPath, dstPath, &expected)
+}
+
+func (c *Client) move(ctx context.Context, srcPath, dstPath string, expected *provider.RemoteEntry) error {
 	srcClean := cleanRemotePath(srcPath)
 	dstClean := cleanRemotePath(dstPath)
 	if srcClean == "" || dstClean == "" {
@@ -360,13 +367,18 @@ func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, e
 
 	// Single file move fast path.
 	if entry, err := c.headObject(ctx, srcClean); err == nil {
-		if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || expected.ModTime != (time.Time{}) {
-			if !provider.MatchesRemoteVersion(expected, entry) {
-				return fmt.Errorf("%w: %s", provider.ErrRemoteChanged, srcClean)
-			}
+		if expected != nil && !provider.MatchesRemoteVersion(*expected, entry) {
+			return fmt.Errorf("%w: %s", provider.ErrRemoteChanged, srcClean)
 		}
 		if err := c.requireObjectAbsent(ctx, dstClean); err != nil {
 			return err
+		}
+		page, listErr := c.listPage(ctx, dstClean+"/", "", "", 1)
+		if listErr != nil {
+			return listErr
+		}
+		if len(page.Contents) > 0 || len(page.CommonPrefixes) > 0 {
+			return fmt.Errorf("%w: destination %s is not empty", provider.ErrRemoteChanged, dstClean)
 		}
 		if copyErr := c.copyObjectWithVersion(ctx, srcClean, dstClean, entry.Size, entry.ETag); copyErr != nil {
 			return classifyS3MoveError(copyErr)
@@ -378,6 +390,10 @@ func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, e
 		return nil
 	} else if !errors.Is(err, provider.ErrNotFound) && !errors.Is(err, provider.ErrUnsupported) {
 		return err
+	}
+
+	if expected != nil && !expected.IsDir {
+		return fmt.Errorf("%w: source file %s disappeared", provider.ErrRemoteChanged, srcClean)
 	}
 
 	// Directory prefix move.

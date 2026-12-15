@@ -119,6 +119,24 @@ func (s *mockActionQueueStore) ListResumableActions(_ context.Context, taskID st
 	return out, nil
 }
 
+func (s *mockActionQueueStore) ListCompletedMoveTargets(_ context.Context, runID string) ([]CompletedMoveTarget, error) {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	var out []CompletedMoveTarget
+	for _, a := range s.inserted {
+		if a.RunID != runID || a.State != "done" || a.TargetPath == "" {
+			continue
+		}
+		if a.ActionType == string(ActionMoveLocal) || a.ActionType == string(ActionMoveRemote) {
+			out = append(out, CompletedMoveTarget{
+				ActionType: a.ActionType,
+				TargetPath: a.TargetPath,
+			})
+		}
+	}
+	return out, nil
+}
+
 func (s *mockActionQueueStore) HasResumableActions(ctx context.Context, taskID string) (bool, error) {
 	records, err := s.ListResumableActions(ctx, taskID)
 	return len(records) > 0, err

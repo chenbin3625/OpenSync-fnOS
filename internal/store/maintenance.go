@@ -245,7 +245,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		return fmt.Errorf("update task %s: %w", t.ID, err)
 	}
 	if oldLocalPath != t.LocalPath {
-		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET local_root_dev = 0, local_root_ino = 0 WHERE id = ?`, t.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET local_root_dev = 0, local_root_ino = 0, local_root_fsid = 0 WHERE id = ?`, t.ID); err != nil {
 			return fmt.Errorf("clear local root binding for %s: %w", t.ID, err)
 		}
 	}
@@ -253,6 +253,10 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	// recorded, otherwise a baseline entry with no remote/local copy reads as a deletion.
 	if scopeChanged || mirrorModeChanged {
 		if err := resetTaskScanStateTx(ctx, tx, t.ID); err != nil {
+			return err
+		}
+	} else if oldMode != t.Mode {
+		if err := skipPendingSyncActionsForTaskTx(ctx, tx, t.ID, now, "任务同步模式已变更，中断断点已失效"); err != nil {
 			return err
 		}
 	}

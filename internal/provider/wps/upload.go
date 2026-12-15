@@ -198,10 +198,17 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 			contentType = writer.FormDataContentType()
 		} else {
 			pipeReader, pipeWriter := io.Pipe()
-			defer pipeReader.Close()
+			pipeDone := make(chan struct{})
+			// Put's cleanup closes and removes the spooled body after we return,
+			// so unblock the copy goroutine and wait until it stops reading.
+			defer func() {
+				_ = pipeReader.Close()
+				<-pipeDone
+			}()
 			writer := multipart.NewWriter(pipeWriter)
 			contentType = writer.FormDataContentType()
 			go func() {
+				defer close(pipeDone)
 				for key, value := range ticket.Request.FormData {
 					if err := writer.WriteField(key, value); err != nil {
 						_ = pipeWriter.CloseWithError(err)

@@ -97,6 +97,8 @@ const { Text } = Typography;
 export interface TaskListTabProps {
   remote: RemoteItem;
   tasks: SyncTaskItem[];
+  approvalTask?: SyncTaskItem;
+  setApprovalTaskId: (id: string | null) => void;
   loading?: boolean;
   activeTransfers?: ActiveTransfer[];
   /** Tasks of every connection, used to find other cloud targets of the same local folder. */
@@ -176,6 +178,8 @@ function SortableTaskCard({ taskId, main, ...props }: ComponentProps<typeof List
 export default function TaskListTab({
   remote,
   tasks,
+  approvalTask,
+  setApprovalTaskId,
   loading = false,
   activeTransfers = [],
   allTasks = [],
@@ -219,9 +223,12 @@ export default function TaskListTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
-  const [approvalTaskId, setApprovalTaskId] = useState<string | null>(null);
   const [dryRunTask, setDryRunTask] = useState<SyncTaskItem | null>(null);
-  const [auditTask, setAuditTask] = useState<SyncTaskItem | null>(null);
+  const [auditTaskId, setAuditTaskId] = useState<string | null>(null);
+  const auditTask = useMemo(
+    () => tasks.find((t) => t.id === auditTaskId) ?? null,
+    [tasks, auditTaskId],
+  );
   const [transferSafety, setTransferSafety] = useState<{ task: SyncTaskItem; view: 'trash' | 'capacity' } | null>(null);
   const [folderTargetsPath, setFolderTargetsPath] = useState<string | null>(null);
 
@@ -251,6 +258,10 @@ export default function TaskListTab({
   };
 
   useEffect(() => {
+    setAuditTaskId(null);
+  }, [remote.id]);
+
+  useEffect(() => {
     if (orderedTasks.length === 0) {
       setSelectedId(null);
       return;
@@ -270,8 +281,6 @@ export default function TaskListTab({
     () => tasks.find((t) => t.id === selectedId) ?? null,
     [tasks, selectedId],
   );
-
-  const approvalTask = tasks.find((task) => task.id === approvalTaskId && task.status === 'circuit_open' && task.delete_plan_id);
 
   const activeAclErrorTask = useMemo(() => {
     if (selectedTask && isTrimAclPermissionError(selectedTask.last_error)) {
@@ -362,7 +371,7 @@ export default function TaskListTab({
           {tag}
           <Button
             size="small"
-            theme="light"
+            theme="solid"
             type="warning"
             icon={task.delete_plan_id ? <IconAlertTriangle /> : <IconSync />}
             loading={busyKey === `approve:${task.id}`}
@@ -373,9 +382,10 @@ export default function TaskListTab({
             }}
           >
             {task.delete_plan_id
-              ? (mirror ? '查看镜像执行计划' : '查看删除计划')
+              ? (mirror ? '查看并确认镜像计划' : '查看并确认删除计划')
               : (mirror ? '重新检查镜像计划' : '重新检查删除计划')}
           </Button>
+          {!task.delete_plan_id && <Text size="small" type="secondary">暂无可确认的计划，请先重新检查</Text>}
         </Space>
       );
     }
@@ -463,7 +473,7 @@ export default function TaskListTab({
           await api.startTaskAudit(task.id, { mode: 'sample' });
           notify.success(`已开始「${task.local_path}」的抽样内容审计`);
           setSelectedId(task.id);
-          setAuditTask(task);
+          setAuditTaskId(task.id);
           onRefresh();
         } catch (err) {
           notify.error(err instanceof Error ? err.message : '启动抽样审计失败');
@@ -480,7 +490,7 @@ export default function TaskListTab({
 
   const handleOpenAuditHistory = (task: SyncTaskItem) => {
     setSelectedId(task.id);
-    setAuditTask(task);
+    setAuditTaskId(task.id);
   };
 
   const handleTriggerAudit = (task: SyncTaskItem) => {
@@ -496,7 +506,7 @@ export default function TaskListTab({
           await api.startTaskAudit(task.id);
           notify.success(`已开始「${task.local_path}」的哈希校验`);
           setSelectedId(task.id);
-          setAuditTask(task);
+          setAuditTaskId(task.id);
           onRefresh();
         } catch (err) {
           notify.error(err instanceof Error ? err.message : '启动哈希校验失败');
@@ -537,8 +547,8 @@ export default function TaskListTab({
         const planLabel = isMirrorMode(task.mode) ? '镜像计划' : '删除计划';
         notify.success(result.status === 'queued' ? `已提交${planLabel}，任务已排队` : `已提交${planLabel}，正在重新核对`);
       } else {
-        await api.runTask(task.id);
-        notify.info(isMirrorMode(task.mode) ? '正在重新检查镜像计划' : '正在重新检查删除计划');
+        const result = await api.runTask(task.id);
+        notify.info(result.status === 'queued' ? '任务已排队，等待重新检查' : '正在重新检查，若仍需确认，请在任务列表查看新计划');
       }
       setApprovalTaskId(null);
       onRefresh();
@@ -900,10 +910,12 @@ export default function TaskListTab({
   const content = (
     <div className="cs-stack">
       {approvalTask && (
-        <TaskPlanModal key={approvalTask.delete_plan_id} taskId={approvalTask.id} planId={approvalTask.delete_plan_id}
+        <TaskPlanModal key={approvalTask.delete_plan_id ?? approvalTask.id} taskId={approvalTask.id} planId={approvalTask.delete_plan_id}
           title={isMirrorMode(approvalTask.mode) ? '确认镜像同步' : '确认同步计划'} reason={approvalTask.last_error}
+          paths={`${approvalTask.local_path} ${getSyncDirectionArrow(approvalTask.mode)} ${remote.name} ${approvalTask.remote_path}`}
           approving={busyKey === `approve:${approvalTask.id}`}
-          onApprove={() => void handleApproveCircuit(approvalTask)} onRecheck={() => void handleApproveCircuit(approvalTask, true)}
+          onApprove={approvalTask.delete_plan_id ? () => void handleApproveCircuit(approvalTask) : undefined}
+          onRecheck={() => void handleApproveCircuit(approvalTask, true)}
           onClose={() => setApprovalTaskId(null)} onDiscarded={onRefresh} />
       )}
       {dryRunTask && (
@@ -1312,7 +1324,7 @@ export default function TaskListTab({
       <AuditHistoryModal
         visible={Boolean(auditTask)}
         task={auditTask}
-        onClose={() => setAuditTask(null)}
+        onClose={() => setAuditTaskId(null)}
         onChanged={onRefresh}
       />
       {transferSafety && (

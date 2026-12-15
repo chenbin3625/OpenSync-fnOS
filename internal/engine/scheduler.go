@@ -794,6 +794,9 @@ func (s *Scheduler) UpdateGlobalSettings(limit int, taskIDs []string, save func(
 	}
 	for _, id := range taskIDs {
 		if tr := s.tasks[id]; tr != nil {
+			tr.clearDeletePlan()
+			s.previewPlans[id].close()
+			delete(s.previewPlans, id)
 			tr.localWatchSynced = false
 		}
 	}
@@ -1283,6 +1286,7 @@ func (s *Scheduler) AcquireTaskForConflict(ctx context.Context, taskID string, w
 		cancelOp()
 		s.mu.Lock()
 		tr.resolvingConflict = false
+		tr.localWatchSynced = false
 		if fullScan {
 			tr.conflictScanPending = true
 			fullInterval := s.opts.fullRescanInterval
@@ -2022,16 +2026,17 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("validate local path after open: %v", err))
 		return
 	}
-	rootInfo, err := localRoot.Stat(".")
+	rootID, err := ReconcileLocalRoot(runCtx, s.store, spec.ID, spec.localRootBinding(), localRoot)
 	if err != nil {
-		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("stat local sync root: %v", err))
+		if finishIfCanceled() {
+			return
+		}
+		// Back off so a replaced or unmounted root does not log a failed run every tick.
+		finishRunWithNext(RunStatusFailed, StatusError, err.Error(), recordBackoff(false, false, 0))
 		return
 	}
-	rootDev, rootIno := extractDevIno(rootInfo)
-	if spec.LocalRootIno != 0 && (spec.LocalRootIno != rootIno || spec.LocalRootDev != rootDev) {
-		finishRun(RunStatusFailed, StatusError, "本地同步根目录已更换，请恢复原目录或修改任务的本地目录")
-		return
-	}
+	rootDev, rootIno := rootID.Dev, rootID.Ino
+	spec.LocalRootDev = rootDev
 
 	var (
 		backend      provider.Backend
@@ -2220,7 +2225,13 @@ func (s *Scheduler) executeTaskRun(
 		dirtyPaths = nil
 	}
 
-	hasCachedRemote := len(existingRemote) > 0 || hasCompletedFull
+	// The persisted remote tree only records stored bytes.
+	needsLogicalSizes := (spec.CryptEnabled || compressionEnabled) && (sizeFilter.MinBytes > 0 || sizeFilter.MaxBytes > 0)
+	if needsLogicalSizes {
+		cursor = ""
+	}
+	hasCachedRemote := !needsLogicalSizes && (len(existingRemote) > 0 || hasCompletedFull)
+	recoverSwaps := !spec.Mode.IsDownload() && retry == nil && !checkingCircuit
 	// Periodic non-delta upload_only polls (when local watch is disabled or incomplete)
 	// scan local first and refresh only the locally changed parent directories on remote
 	// instead of performing a full remote BFS on every poll interval.
@@ -2398,7 +2409,7 @@ func (s *Scheduler) executeTaskRun(
 				remoteFull = false
 			case len(changedDirs) <= maxPartialWatchDirs:
 				var partialIssues []PathIssue
-				remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC)
+				remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC, recoverSwaps)
 				remoteIssues = append(remoteIssues, partialIssues...)
 				remoteFull = false
 			case spec.ConflictPolicy == ConflictLocalWins:
@@ -2407,7 +2418,7 @@ func (s *Scheduler) executeTaskRun(
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && !spec.Mode.IsDownload()
 				var scanIssues []PathIssue
-				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan)
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan && !needsLogicalSizes, recoverSwaps)
 				remoteIssues = append(remoteIssues, scanIssues...)
 			}
 		}
@@ -2437,7 +2448,7 @@ func (s *Scheduler) executeTaskRun(
 				dirtyDirs := collectDirtyRemoteDirs(dirty.Dirs, dirtyPaths, spec.NormalizeNFC)
 				if dirtyKnown && len(dirtyDirs) > 0 && len(dirtyDirs) <= max(maxPartialWatchDirs, dirty.DirLimit) {
 					var partialIssues []PathIssue
-					remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC)
+					remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC, recoverSwaps)
 					remoteIssues = append(remoteIssues, partialIssues...)
 					remoteFull = false
 					if remoteErr != nil {
@@ -2457,7 +2468,7 @@ func (s *Scheduler) executeTaskRun(
 				remoteSnap, scanIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(scanCtx), backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, nil, false, false, false)
 				remoteFull = remoteErr == nil
 			} else {
-				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan)
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan && !needsLogicalSizes, recoverSwaps)
 			}
 			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
@@ -2602,17 +2613,33 @@ func (s *Scheduler) executeTaskRun(
 				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify local deletion plan: %v", localErr))
 				return
 			}
+			stampLocalSnapshotIDs(localSnap)
 			localFull = true
 		}
 		if !remoteFull {
 			var scanIssues []PathIssue
-			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(runCtx, backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC, false)
+			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(provider.WithFreshMetadata(runCtx), backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC, false, false)
 			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
 				if finishIfCanceled() {
 					return
 				}
 				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify remote deletion plan: %v", remoteErr))
+				return
+			}
+		}
+		if !mirror && !spec.CryptEnabled && !compressionEnabled {
+			var loadPrevLocal func() map[string]LocalEntry
+			if hasLocalTreeLoad {
+				loadPrevLocal = func() map[string]LocalEntry {
+					return existingLocal
+				}
+			}
+			if hashErr := populateCrossSideLocalHashes(runCtx, localRoot, baseline, loadPrevLocal, localSnap, remoteSnap, diffCaps, &localReport); hashErr != nil {
+				if finishIfCanceled() {
+					return
+				}
+				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("local content hash: %v", hashErr))
 				return
 			}
 		}
@@ -2823,8 +2850,8 @@ func (s *Scheduler) executeTaskRun(
 		finishRun(RunStatusFailed, StatusError, err.Error())
 		return
 	}
-	if roots, ok := s.store.(LocalRootStore); ok && spec.LocalRootIno == 0 && rootIno != 0 {
-		if err := roots.BindTaskLocalRoot(runCtx, spec.ID, rootDev, rootIno); err != nil {
+	if roots, ok := s.store.(LocalRootStore); ok && rootIno != 0 && (spec.LocalRootIno == 0 || (spec.LocalRootFsid == 0 && rootID.Fsid != 0)) {
+		if err := roots.BindTaskLocalRoot(runCtx, spec.ID, rootDev, rootIno, rootID.Fsid); err != nil {
 			if !finishIfCanceled() {
 				finishRun(RunStatusFailed, StatusError, fmt.Sprintf("bind local sync root: %v", err))
 			}

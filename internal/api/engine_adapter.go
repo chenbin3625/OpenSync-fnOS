@@ -140,6 +140,8 @@ var (
 	_ engine.BackendOpener        = (*StoreEngineAdapter)(nil)
 	_ engine.TaskBackendOpener    = (*StoreEngineAdapter)(nil)
 	_ engine.PathPrecheckLogStore = (*StoreEngineAdapter)(nil)
+	_ engine.LocalRootStore       = (*StoreEngineAdapter)(nil)
+	_ engine.LocalRootRebindStore = (*StoreEngineAdapter)(nil)
 )
 
 // NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
@@ -301,6 +303,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		LocalPath:              t.LocalPath,
 		LocalRootDev:           rt.LocalRootDev,
 		LocalRootIno:           rt.LocalRootIno,
+		LocalRootFsid:          rt.LocalRootFsid,
 		RemotePath:             t.RemotePath,
 		Mode:                   engine.SyncMode(t.Mode),
 		Priority:               t.Priority,
@@ -407,8 +410,12 @@ func (a *StoreEngineAdapter) UpdateTaskCursor(ctx context.Context, taskID, curso
 	return a.store.UpdateTaskCursor(ctx, taskID, cursor)
 }
 
-func (a *StoreEngineAdapter) BindTaskLocalRoot(ctx context.Context, taskID string, dev, ino uint64) error {
-	return a.store.BindTaskLocalRoot(ctx, taskID, dev, ino)
+func (a *StoreEngineAdapter) BindTaskLocalRoot(ctx context.Context, taskID string, dev, ino, fsid uint64) error {
+	return a.store.BindTaskLocalRoot(ctx, taskID, dev, ino, fsid)
+}
+
+func (a *StoreEngineAdapter) RebindTaskLocalRoot(ctx context.Context, taskID string, rootIno, oldRootDev, newRootDev, rootFsid uint64, devMap map[uint64]uint64) error {
+	return a.store.RebindTaskLocalRoot(ctx, taskID, rootIno, oldRootDev, newRootDev, rootFsid, devMap)
 }
 
 func (a *StoreEngineAdapter) ResetTaskSyncState(ctx context.Context, taskID string) error {
@@ -960,6 +967,21 @@ func (a *StoreEngineAdapter) ListResumableActions(ctx context.Context, taskID st
 			RelPath:      row.RelPath,
 			TargetPath:   row.TargetPath,
 			ProgressJSON: row.ProgressJSON,
+		})
+	}
+	return out, nil
+}
+
+func (a *StoreEngineAdapter) ListCompletedMoveTargets(ctx context.Context, runID string) ([]engine.CompletedMoveTarget, error) {
+	rows, err := a.store.ListCompletedMoveTargets(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]engine.CompletedMoveTarget, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, engine.CompletedMoveTarget{
+			ActionType: row.ActionType,
+			TargetPath: row.TargetPath,
 		})
 	}
 	return out, nil

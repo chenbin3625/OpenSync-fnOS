@@ -324,7 +324,7 @@ func (c *Client) putFile(
 			}
 		}
 		removeResumeJSON(resumePath)
-		c.cache.invalidateSubtree(absPath)
+		c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
 
 		entry := fileToRemoteEntry(f, relPath)
 		if entry.Name == "" {
@@ -344,6 +344,9 @@ func (c *Client) putFile(
 	var stateMu sync.Mutex
 
 	if !resumed {
+		// Precreate with rtype=3 can commit rapid uploads immediately even if
+		// the response is lost; invalidate target and auto-created ancestors.
+		defer c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
 		preResp, err := runPrecreate(true)
 		if err != nil {
 			return provider.RemoteEntry{}, err
@@ -421,6 +424,7 @@ func (c *Client) putFile(
 	}
 
 	// Stage 3: merge / create final file.
+	defer c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
 	createForm := map[string]string{
 		"path":        absPath,
 		"size":        strconv.FormatInt(actualSize, 10),
@@ -439,7 +443,7 @@ func (c *Client) putFile(
 	}
 
 	removeResumeJSON(resumePath)
-	c.cache.invalidateSubtree(absPath)
+	c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
 
 	remoteID := ""
 	if cResp.FsID > 0 {

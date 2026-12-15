@@ -495,7 +495,6 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 		c.dirCache.upsert(parentFID, FileItem{
 			FID: result.FID, PdirFID: parentFID, FileName: fileName, File: &file,
 			Size: result.Size, MD5: result.MD5, SHA1: result.SHA1,
-			UpdatedAt: modTime.UnixMilli(), LUpdatedAt: modTime.UnixMilli(),
 		})
 	}()
 

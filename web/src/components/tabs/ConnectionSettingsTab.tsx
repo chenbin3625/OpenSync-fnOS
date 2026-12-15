@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Button,
   Card,
@@ -91,15 +92,46 @@ export default function ConnectionSettingsTab({
 }: ConnectionSettingsTabProps) {
   const { isMobile, isWide } = useViewport();
   const initialDraft = useMemo(() => buildDraftFromRemote(remote), [remote]);
-  const [draft, setDraft] = useState<SettingsDraft>(initialDraft);
+  const queryClient = useQueryClient();
+  const [edits, setEdits] = useState<Partial<SettingsDraft>>({});
+  const draft = useMemo(() => ({ ...initialDraft, ...edits }), [initialDraft, edits]);
   const [saving, setSaving] = useState<boolean>(false);
   const { testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
     JSON.stringify([remote.id, remote.proxy_url, draft.proxyMode, draft.proxyUrl]),
   );
 
-  useEffect(() => {
-    setDraft(buildDraftFromRemote(remote));
-  }, [remote]);
+  const updateField = <K extends Exclude<keyof SettingsDraft, 'proxyMode' | 'proxyUrl'>>(
+    key: K,
+    value: SettingsDraft[K],
+  ) => {
+    setEdits((prev) => {
+      if (value === initialDraft[key]) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      return { ...prev, [key]: value };
+    });
+  };
+
+  const updateProxy = (patch: Partial<Pick<SettingsDraft, 'proxyMode' | 'proxyUrl'>>) => {
+    setEdits((prev) => {
+      const nextMode = patch.proxyMode ?? prev.proxyMode ?? initialDraft.proxyMode;
+      const nextUrl = patch.proxyUrl ?? prev.proxyUrl ?? initialDraft.proxyUrl;
+      const sameAsInitial =
+        nextMode === initialDraft.proxyMode &&
+        (nextMode !== 'custom' || nextUrl.trim() === initialDraft.proxyUrl.trim());
+      if (sameAsInitial) {
+        if (!('proxyMode' in prev) && !('proxyUrl' in prev)) return prev;
+        const next = { ...prev };
+        delete next.proxyMode;
+        delete next.proxyUrl;
+        return next;
+      }
+      return { ...prev, proxyMode: nextMode, proxyUrl: nextUrl };
+    });
+  };
 
   const isDirty = useMemo(() => {
     return (
@@ -114,8 +146,9 @@ export default function ConnectionSettingsTab({
   }, [draft, initialDraft]);
 
   useEffect(() => {
+    if (!isDirty && Object.keys(edits).length > 0) setEdits({});
     onDirtyChange?.(isDirty);
-  }, [isDirty, onDirtyChange]);
+  }, [isDirty, edits, onDirtyChange]);
 
   useEffect(() => {
     return () => onDirtyChange?.(false);
@@ -171,15 +204,37 @@ export default function ConnectionSettingsTab({
           ? 'direct'
           : draft.proxyUrl.trim();
 
+    const submittedEdits = edits;
+
     setSaving(true);
     try {
-      await api.updateRemote(remote.id, {
+      const saved = await api.updateRemote(remote.id, {
         name: trimmedName,
         polling_interval_sec: Math.max(10, Math.min(86400, Math.round(draft.pollingIntervalSec))),
         bandwidth_up_kbps: Math.max(0, Math.round(draft.bwUpKbps)),
         bandwidth_down_kbps: Math.max(0, Math.round(draft.bwDownKbps)),
         proxy_url: resolvedProxyUrl,
         rate_limit_qps: Math.max(0, Number(draft.rateLimitQps) || 0),
+      });
+      await queryClient.cancelQueries({ queryKey: ['remotes'], exact: true });
+      queryClient.setQueryData<RemoteItem[]>(['remotes'], (items) =>
+        items?.map((item) => item.id === saved.id ? saved : item),
+      );
+      setEdits((current) => {
+        const next: Partial<SettingsDraft> = {};
+        const keepProxy =
+          current.proxyMode !== submittedEdits.proxyMode ||
+          current.proxyUrl !== submittedEdits.proxyUrl;
+        for (const key of Object.keys(current) as (keyof SettingsDraft)[]) {
+          if (key === 'proxyMode' || key === 'proxyUrl') {
+            if (keepProxy) {
+              (next as Record<string, unknown>)[key] = current[key];
+            }
+          } else if (current[key] !== submittedEdits[key]) {
+            (next as Record<string, unknown>)[key] = current[key];
+          }
+        }
+        return next;
       });
       notify.success(`已保存「${trimmedName}」的连接设置`);
       onSaved();
@@ -234,7 +289,7 @@ export default function ConnectionSettingsTab({
                   theme="light"
                   type="tertiary"
                   disabled={!isDirty || saving}
-                  onClick={() => setDraft(initialDraft)}
+                  onClick={() => setEdits({})}
                 >
                   重置
                 </Button>
@@ -258,7 +313,7 @@ export default function ConnectionSettingsTab({
                 <Input
                   value={draft.name}
                   maxLength={64}
-                  onChange={(val) => setDraft((prev) => ({ ...prev, name: val }))}
+                  onChange={(val) => updateField('name', val)}
                   placeholder="例如：OneDrive 家庭备份"
                 />
               </div>
@@ -278,13 +333,13 @@ export default function ConnectionSettingsTab({
                   step={10}
                   value={draft.pollingIntervalSec}
                   onChange={(val) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      pollingIntervalSec: Math.max(
+                    updateField(
+                      'pollingIntervalSec',
+                      Math.max(
                         10,
                         Math.min(86400, Number(val) || defaultConnectionPollingIntervalSec(remote.driver, remote.crypt_enabled)),
                       ),
-                    }))
+                    )
                   }
                   style={{ width: '100%' }}
                 />
@@ -461,9 +516,7 @@ export default function ConnectionSettingsTab({
                   min={0}
                   step={256}
                   value={draft.bwUpKbps}
-                  onChange={(val) =>
-                    setDraft((prev) => ({ ...prev, bwUpKbps: Math.max(0, Number(val) || 0) }))
-                  }
+                  onChange={(val) => updateField('bwUpKbps', Math.max(0, Number(val) || 0))}
                   style={{ width: '100%' }}
                 />
               </div>
@@ -481,9 +534,7 @@ export default function ConnectionSettingsTab({
                   min={0}
                   step={256}
                   value={draft.bwDownKbps}
-                  onChange={(val) =>
-                    setDraft((prev) => ({ ...prev, bwDownKbps: Math.max(0, Number(val) || 0) }))
-                  }
+                  onChange={(val) => updateField('bwDownKbps', Math.max(0, Number(val) || 0))}
                   style={{ width: '100%' }}
                 />
               </div>
@@ -497,9 +548,7 @@ export default function ConnectionSettingsTab({
                 <RadioGroup
                   className="cs-radio-wrap"
                   value={draft.proxyMode}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, proxyMode: e.target.value as ProxyMode }))
-                  }
+                  onChange={(e) => updateProxy({ proxyMode: e.target.value as ProxyMode })}
                 >
                   <Radio value="global">继承全局代理</Radio>
                   <Radio value="direct">强制直连</Radio>
@@ -510,7 +559,7 @@ export default function ConnectionSettingsTab({
                     className="cs-mono"
                     style={{ marginTop: 2 }}
                     value={draft.proxyUrl}
-                    onChange={(val) => setDraft((prev) => ({ ...prev, proxyUrl: val }))}
+                    onChange={(val) => updateProxy({ proxyUrl: val })}
                     placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
                   />
                 )}
@@ -525,9 +574,7 @@ export default function ConnectionSettingsTab({
                   max={MAX_CONNECTION_QPS}
                   step={nutstore ? 0.1 : 0.5}
                   value={draft.rateLimitQps}
-                  onChange={(val) =>
-                    setDraft((prev) => ({ ...prev, rateLimitQps: Math.max(0, Number(val) || 0) }))
-                  }
+                  onChange={(val) => updateField('rateLimitQps', Math.max(0, Number(val) || 0))}
                   style={{ width: '100%' }}
                 />
                 <Text size="small" type="tertiary">

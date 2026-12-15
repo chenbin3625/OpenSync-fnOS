@@ -820,8 +820,8 @@ func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey, sourceETa
 		return c.parseErrorResponse("CopyObject", resp, body)
 	}
 	var result struct {
-		XMLName xml.Name `xml:"CopyObjectResult"`
-		ETag    string   `xml:"ETag"`
+		XMLName xml.Name
+		ETag    string `xml:"ETag"`
 	}
 	if err := xml.Unmarshal(body, &result); err != nil {
 		return fmt.Errorf("s3: decode CopyObject result: %w", err)
@@ -829,6 +829,9 @@ func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey, sourceETa
 	// S3 CopyObject can report an embedded <Error> inside an HTTP 200 response.
 	if strings.EqualFold(result.XMLName.Local, "Error") {
 		return c.parseErrorResponse("CopyObject", resp, body)
+	}
+	if !strings.EqualFold(result.XMLName.Local, "CopyObjectResult") {
+		return fmt.Errorf("s3: unexpected CopyObject response element %q", result.XMLName.Local)
 	}
 	if strings.TrimSpace(result.ETag) == "" {
 		return errors.New("s3: CopyObject result did not confirm the destination")

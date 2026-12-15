@@ -258,6 +258,10 @@ export interface DecomposedIgnoreRules {
  */
 export function decomposeIgnoreRules(rawRules: string[] | undefined): DecomposedIgnoreRules {
   const rules = Array.isArray(rawRules) ? rawRules.map((r) => r.trim()).filter(Boolean) : [];
+  // Last match wins. Keep an ordered rule list together, including repeats.
+  if (rules.some((rule) => rule.startsWith('!'))) {
+    return { excludedFolders: [], excludedTypes: [], customIgnores: rules };
+  }
   const ruleSet = new Set(rules);
 
   const excludedTypes: string[] = [];
@@ -311,10 +315,24 @@ export function composeIgnoreRules(parts: DecomposedIgnoreRules): string[] {
       group.rules.forEach(add);
     }
   }
+  if (parts.customIgnores.some((rule) => rule.trim().startsWith('!'))) {
+    return out.concat(parts.customIgnores.map((rule) => rule.trim()).filter(Boolean));
+  }
   for (const c of parts.customIgnores) {
     add(c);
   }
   return out;
+}
+
+export function taskRuleFields(rules: string[] | undefined) {
+  const { excludedFolders, excludedTypes, customIgnores } = decomposeIgnoreRules(rules);
+  const ordered = customIgnores.some((rule) => rule.startsWith('!'));
+  const simple = (rule: string) => !ordered && /^\*\.[A-Za-z0-9_+-]+$/.test(rule);
+  return {
+    excludedFolders, excludedTypes,
+    customExts: customIgnores.filter(simple),
+    advancedPatternsText: customIgnores.filter((rule) => !simple(rule)).join('\n'),
+  };
 }
 
 export function getRemoteAccountSummary(rm: RemoteItem): string {

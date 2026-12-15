@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Banner, Button, Input, Modal, Popconfirm, Select, Space, Spin, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Input, Select, SideSheet, Space, Spin, Typography } from '@douyinfe/semi-ui';
 import { taskPlansApi, type DryRunResult } from '../../lib/taskPlansApi';
 import { formatBytes, formatTimestamp } from '../../lib/format';
 import { notify } from '../../lib/notify';
@@ -21,6 +21,7 @@ interface Props {
   taskId: string;
   planId?: string;
   title: string;
+  paths?: string;
   reason?: string;
   dryRun?: boolean;
   approving?: boolean;
@@ -30,7 +31,7 @@ interface Props {
   onDiscarded: () => void;
 }
 
-export default function TaskPlanModal({ taskId, planId, title, reason, dryRun, approving, onApprove, onRecheck, onClose, onDiscarded }: Props) {
+export default function TaskPlanModal({ taskId, planId, title, paths, reason, dryRun, approving, onApprove, onRecheck, onClose, onDiscarded }: Props) {
   const [preview, setPreview] = useState<DryRunResult>();
   const [scanning, setScanning] = useState(Boolean(dryRun));
   const [scanError, setScanError] = useState('');
@@ -40,6 +41,7 @@ export default function TaskPlanModal({ taskId, planId, title, reason, dryRun, a
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
   const [discarding, setDiscarding] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const id = planId ?? preview?.plan_id;
   useEffect(() => {
     if (!dryRun) return;
@@ -78,18 +80,43 @@ export default function TaskPlanModal({ taskId, planId, title, reason, dryRun, a
     }
   };
   return (
-    <Modal visible title={title} width="min(860px, calc(100vw - 24px))" maskClosable={false}
-      onCancel={closePreview} footer={<Space wrap>
-        <Button onClick={closePreview}>{scanning ? '取消扫描' : '关闭'}</Button>
-        {onRecheck && <Button onClick={onRecheck} disabled={approving || discarding}>重新扫描</Button>}
-        {onApprove && <Button theme="borderless" type="warning" onClick={() => void discard()} loading={discarding} disabled={approving}>废弃计划</Button>}
-        {onApprove && <Popconfirm title="批准此计划？" content="执行前会再次核对两端。清单变化时需重新批准。" onConfirm={onApprove}>
-          <Button type="danger" theme="solid" loading={approving} disabled={!plan.data || discarding}>批准执行</Button>
-        </Popconfirm>}
-      </Space>}>
+    <SideSheet
+      visible
+      title={title}
+      placement="right"
+      width="min(760px, 100vw)"
+      className="cs-app-drawer"
+      maskClosable={false}
+      onCancel={closePreview}
+      footer={
+        <div className="cs-modal-footer">
+          {confirming && onApprove ? (
+            <>
+              <Text type="danger">将执行完整计划，包括筛选隐藏的项目。清单变化时需重新批准。</Text>
+              <Space>
+                <Button type="danger" theme="solid" onClick={onApprove} loading={approving} disabled={!plan.data || plan.isError}>确认执行</Button>
+                <Button onClick={() => setConfirming(false)} disabled={approving}>返回核对</Button>
+              </Space>
+            </>
+          ) : (
+            <>
+              {onApprove && <Button theme="borderless" type="warning" onClick={() => void discard()} loading={discarding} disabled={approving}>废弃计划</Button>}
+              <Space wrap>
+                <Button onClick={closePreview}>{scanning ? '取消扫描' : '关闭'}</Button>
+                {onRecheck && <Button theme={planId ? 'light' : 'solid'} onClick={onRecheck} loading={approving} disabled={discarding}>重新检查计划</Button>}
+                {onApprove && <Button type="danger" theme="solid" onClick={() => setConfirming(true)} disabled={!plan.data || plan.isError || discarding || approving}>批准执行</Button>}
+              </Space>
+            </>
+          )}
+        </div>
+      }
+    >
       <div className="cs-stack">
+        {paths && <Text strong style={{ overflowWrap: 'anywhere' }}>{paths}</Text>}
         {dryRun && <Text type="secondary">试运行只读取同步目录，镜像内容核对可能消耗远端流量。</Text>}
         {reason && <Text>{reason}</Text>}
+        {onRecheck && !planId && <Banner type="warning" closeIcon={null}
+          description="暂无可确认的计划。重新检查会再次运行任务，若仍需确认，请在任务列表查看新计划。" />}
         {scanning && <Spin tip="正在扫描两端目录" />}
         {scanError && <Banner type="danger" description={scanError} closeIcon={null} />}
         {preview && <Text>扫描 {preview.files_scanned} 个条目{preview.scan_complete ? '' : ' · 扫描不完整'}</Text>}
@@ -104,7 +131,14 @@ export default function TaskPlanModal({ taskId, planId, title, reason, dryRun, a
             <Input aria-label="搜索路径" placeholder="搜索路径" value={query} onChange={(value) => { setQuery(value); setOffset(0); }} />
             <Select aria-label="操作" value={operation} optionList={options(operations, '全部操作')} onChange={(value) => { setOperation(String(value)); setOffset(0); }} />
             <Select aria-label="方向" value={direction} optionList={options(directions, '全部方向')} onChange={(value) => { setDirection(String(value)); setOffset(0); }} />
-            <Button href={taskPlansApi.csvURL(taskId, id, filters)} download>导出 CSV</Button>
+            <a
+              href={taskPlansApi.csvURL(taskId, id, filters)}
+              download
+              className="semi-button semi-button-primary semi-button-light"
+              style={{ textDecoration: 'none' }}
+            >
+              <span className="semi-button-content">导出 CSV</span>
+            </a>
           </Space>
           {(directory || Boolean(plan.data?.directories?.length)) && <Space wrap>
             <Text>目录汇总</Text>
@@ -115,7 +149,7 @@ export default function TaskPlanModal({ taskId, planId, title, reason, dryRun, a
           {plan.error && <Banner type="warning" description={plan.error.message} closeIcon={null} />}
           {plan.data && <>
             <Text type="secondary">{plan.data.total} 条匹配 · {formatTimestamp(plan.data.created_at)}</Text>
-            <div style={{ maxHeight: 340, overflow: 'auto' }}>
+            <div>
               {plan.data.items.map((item, index) => <div key={`${item.path}:${index}`} style={{ padding: '6px 0', overflowWrap: 'anywhere' }}>
                 <Text>{operations[item.operation] ?? item.operation}{item.overwrite ? '（覆盖）' : ''} · {directions[item.direction] ?? item.direction} · {item.path}{item.entry_type === 'dir' ? '/' : ''}</Text>
                 {item.target_path && <Text> → {item.target_path}</Text>}
@@ -131,6 +165,6 @@ export default function TaskPlanModal({ taskId, planId, title, reason, dryRun, a
           </>}
         </>}
       </div>
-    </Modal>
+    </SideSheet>
   );
 }

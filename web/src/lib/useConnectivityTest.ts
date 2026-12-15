@@ -1,9 +1,17 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 export function useConnectivityTest<T>(scope: string | null) {
   const activeRequest = useRef<AbortController | null>(null);
   const [result, setResult] = useState<T | null>(null);
   const [testing, setTesting] = useState(false);
+
+  const cancel = useCallback(() => {
+    const request = activeRequest.current;
+    activeRequest.current = null;
+    request?.abort();
+    setResult(null);
+    setTesting(false);
+  }, []);
 
   useLayoutEffect(() => {
     setResult(null);
@@ -44,5 +52,5 @@ export function useConnectivityTest<T>(scope: string | null) {
     }
   }
 
-  return { result, testing, run };
+  return { result, testing, run, cancel, reset: cancel };
 }

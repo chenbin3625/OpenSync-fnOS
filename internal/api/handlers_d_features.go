@@ -786,7 +786,7 @@ func (s *Server) runAutomaticBackup(ctx context.Context, scheduled bool) (backup
 	if err != nil {
 		return backup, err
 	}
-	if len(sealed) > maxConfigBackupBytes-(1<<20) {
+	if len(sealed) > maxSealedBackupBytes {
 		return backup, errors.New("配置过大，超出导入大小限制")
 	}
 	id := ulid.Make().String()

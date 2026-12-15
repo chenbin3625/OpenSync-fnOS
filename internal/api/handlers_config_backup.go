@@ -24,6 +24,9 @@ const configBackupSchema = 1
 // maxConfigBackupBytes bounds import request bodies (the envelope is base64 JSON).
 const maxConfigBackupBytes = 16 << 20
 
+// Leave room for JSON escaping, passphrase, task selections and path overrides.
+const maxSealedBackupBytes = maxConfigBackupBytes - (1 << 20)
+
 // configBackupPayload is the plaintext sealed inside the encrypted backup envelope.
 type configBackupPayload struct {
 	Schema     int                 `json:"schema"`
@@ -120,6 +123,10 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 	clear(plain)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", err.Error())
+		return
+	}
+	if len(sealed) > maxSealedBackupBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "CONFIG_BACKUP_TOO_LARGE", "配置过大，超出导入大小限制")
 		return
 	}
 	filename := "opensync-config-" + time.Now().Format("20060102-150405") + ".osbak"

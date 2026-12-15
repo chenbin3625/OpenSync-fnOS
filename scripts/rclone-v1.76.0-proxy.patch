@@ -1482,3 +1482,186 @@ index 3b7ddcc0..e435bece 100644
  	}
  	return o.fs.pacer.Call(func() (bool, error) {
  		_, err := blb.Delete(ctx, &opt)
+--- a/backend/compress/compress.go
++++ b/backend/compress/compress.go
+@@ -588,15 +588,15 @@
+ 
+ 	fs.Debugf(f, "Target remote doesn't support streaming uploads, creating temporary local file")
+ 	tempFile, err := os.CreateTemp("", "rclone-press-")
++	if err != nil {
++		return nil, fmt.Errorf("failed to create temporary local FS to spool file: %w", err)
++	}
+ 	defer func() {
+ 		// these errors should be relatively uncritical and the upload should've succeeded so it's okay-ish
+ 		// to ignore them
+ 		_ = tempFile.Close()
+ 		_ = os.Remove(tempFile.Name())
+ 	}()
+-	if err != nil {
+-		return nil, fmt.Errorf("failed to create temporary local FS to spool file: %w", err)
+-	}
+ 	if _, err = io.Copy(tempFile, in); err != nil {
+ 		return nil, fmt.Errorf("failed to write temporary local file: %w", err)
+ 	}
+@@ -882,6 +882,9 @@
+ 	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
+ 	oResult, err := do(ctx, o.Object, newFilename)
+ 	if err != nil {
++		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
++		defer cancel()
++		_ = moResult.Remove(cleanupCtx)
+ 		return nil, err
+ 	}
+ 	return f.newObject(oResult, moResult, o.meta), nil
+@@ -905,6 +908,16 @@
+ 	if !ok {
+ 		return nil, fs.ErrorCantMove
+ 	}
++	// Load source metadata before touching any existing destination object.
++	err := o.loadMetadataIfNotLoaded(ctx)
++	if err != nil {
++		return nil, err
++	}
++	originalMetadata := o.mo.Remote()
++	newFilename := makeMetadataName(remote)
++	if newFilename == originalMetadata {
++		return o, nil
++	}
+ 	// We might be trying to overwrite a file with a newer version but due to size difference the name
+ 	// is different. Therefore we have to remove the old file first (if it exists).
+ 	dstFile, err := f.NewObject(ctx, remote)
+@@ -919,11 +932,6 @@
+ 	}
+ 
+ 	// Move metadata
+-	err = o.loadMetadataIfNotLoaded(ctx)
+-	if err != nil {
+-		return nil, err
+-	}
+-	newFilename := makeMetadataName(remote)
+ 	moResult, err := do(ctx, o.mo, newFilename)
+ 	if err != nil {
+ 		return nil, err
+@@ -933,6 +941,13 @@
+ 	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
+ 	oResult, err := do(ctx, o.Object, newFilename)
+ 	if err != nil {
++		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
++		defer cancel()
++		restored, rollbackErr := do(rollbackCtx, moResult, originalMetadata)
++		if rollbackErr != nil {
++			return nil, fmt.Errorf("move data: %w; restore metadata %q: %w", err, originalMetadata, rollbackErr)
++		}
++		o.mo = restored
+ 		return nil, err
+ 	}
+ 	return f.newObject(oResult, moResult, o.meta), nil
+--- /dev/null
++++ b/backend/compress/rollback_test.go
+@@ -0,0 +1,106 @@
++package compress
++
++import (
++	"context"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++)
++
++type spoolFs struct{ fs.Fs }
++
++func (f spoolFs) Features() *fs.Features { return &fs.Features{} }
++
++func TestSpoolTempFailure(t *testing.T) {
++	t.Setenv("TMPDIR", t.TempDir()+"/no-such-dir")
++	f := &Fs{Fs: spoolFs{}, opt: Options{RAMCacheLimit: 1}}
++	defer func() {
++		if e := recover(); e != nil {
++			t.Errorf("spooling to unavailable dir panics: %v", e)
++		}
++	}()
++	_, e := f.rcat(context.Background(), "tmp", io.NopCloser(strings.NewReader("file")), time.Now(), nil)
++	if e == nil {
++		t.Fatal("missing error")
++	}
++}
++
++type moveFs struct {
++	fs.Fs
++	entries map[string]bool
++	failKey string
++}
++type moveObject struct {
++	fs.Object
++	fs  *moveFs
++	key string
++}
++
++func (o moveObject) Remote() string { return o.key }
++func (o moveObject) Remove(_ context.Context) error {
++	if o.fs != nil {
++		delete(o.fs.entries, o.key)
++	}
++	return nil
++}
++func (m *moveFs) Features() *fs.Features {
++	return &fs.Features{
++		Move: func(ctx context.Context, o fs.Object, dst string) (fs.Object, error) {
++			if o.Remote() == m.failKey {
++				return nil, io.ErrUnexpectedEOF
++			}
++			delete(m.entries, o.Remote())
++			m.entries[dst] = true
++			return moveObject{fs: m, key: dst}, nil
++		},
++		Copy: func(ctx context.Context, o fs.Object, dst string) (fs.Object, error) {
++			if o.Remote() == m.failKey {
++				return nil, io.ErrUnexpectedEOF
++			}
++			m.entries[dst] = true
++			return moveObject{fs: m, key: dst}, nil
++		},
++	}
++}
++func (m *moveFs) NewObject(_ context.Context, k string) (fs.Object, error) {
++	if m.entries[k] {
++		return moveObject{fs: m, key: k}, nil
++	}
++	return nil, fs.ErrorObjectNotFound
++}
++
++func TestMoveRestoresMetadataOnDataFailure(t *testing.T) {
++	data, md := makeDataName("a", 55, Gzip), makeMetadataName("a")
++	m := &moveFs{entries: map[string]bool{data: true, md: true}, failKey: data}
++	f := &Fs{Fs: m}
++	src := &Object{Object: moveObject{fs: m, key: data}, f: f, mo: moveObject{fs: m, key: md}, meta: &ObjectMetadata{Size: 55, Mode: Gzip}}
++	_, err := f.Move(context.Background(), src, "b")
++	if err != io.ErrUnexpectedEOF || !m.entries[md] || !m.entries[data] || m.entries[makeMetadataName("b")] {
++		t.Errorf("move err=%v, stranded objects=%v", err, m.entries)
++	}
++}
++
++func TestCopyRemovesOrphanedMetadataOnDataFailure(t *testing.T) {
++	data, md := makeDataName("a", 55, Gzip), makeMetadataName("a")
++	m := &moveFs{entries: map[string]bool{data: true, md: true}, failKey: data}
++	f := &Fs{Fs: m}
++	src := &Object{Object: moveObject{fs: m, key: data}, f: f, mo: moveObject{fs: m, key: md}, meta: &ObjectMetadata{Size: 55, Mode: Gzip}}
++	_, err := f.Copy(context.Background(), src, "b")
++	if err != io.ErrUnexpectedEOF || m.entries[makeMetadataName("b")] {
++		t.Errorf("copy err=%v, stranded objects=%v", err, m.entries)
++	}
++}
++
++func TestMoveSelfDoesNotDeleteSource(t *testing.T) {
++	data, md := makeDataName("a", 55, Gzip), makeMetadataName("a")
++	m := &moveFs{entries: map[string]bool{data: true, md: true}}
++	f := &Fs{Fs: m}
++	src := &Object{Object: moveObject{fs: m, key: data}, f: f, mo: moveObject{fs: m, key: md}, meta: &ObjectMetadata{Size: 55, Mode: Gzip}}
++	got, err := f.Move(context.Background(), src, "a")
++	if err != nil || got != src || !m.entries[md] || !m.entries[data] {
++		t.Errorf("self move err=%v, entries=%v", err, m.entries)
++	}
++}

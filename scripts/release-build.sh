@@ -25,7 +25,6 @@ fi
 make build-linux-amd64 build-linux-arm64 \
   VERSION="$version" COMMIT="$COMMIT" BUILD_TIME="$DATE"
 
-export FNPACK_BUILD_FLAGS="--nosign"
 ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/opensync "$version" dist/fpk-x86
 ./scripts/stage-fpk.sh arm dist/bin/linux-arm64/opensync "$version" dist/fpk-arm
 

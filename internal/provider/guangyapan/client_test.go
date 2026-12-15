@@ -233,7 +233,7 @@ func TestStatCacheFreshAndNotFound(t *testing.T) {
 	mu.Lock()
 	rootCalls, docCalls = listCalls["root"], listCalls["d1"]
 	mu.Unlock()
-	if rootCalls != 1 || docCalls != 2 {
+	if rootCalls != 2 || docCalls != 2 {
 		t.Fatalf("fresh Stat list calls root=%d docs=%d", rootCalls, docCalls)
 	}
 

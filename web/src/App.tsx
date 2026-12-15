@@ -186,6 +186,7 @@ export default function App() {
   const [globalHistoryOpen, setGlobalHistoryOpen] = useState(false);
   const [globalSettingsOpen, setGlobalSettingsOpen] = useState(false);
   const [operationsOpen, setOperationsOpen] = useState(false);
+  const [approvalTaskId, setApprovalTaskId] = useState<string | null>(null);
   const [openMaintenance, setOpenMaintenance] = useState(false);
   const [inspectingConflict, setInspectingConflict] = useState<ConflictItem | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -222,6 +223,7 @@ export default function App() {
   // Core queries
   const {
     data: remotes = [],
+    isSuccess: remotesReady,
     isLoading: remotesLoading,
     isFetching: remotesFetching,
     isError: remotesError,
@@ -371,7 +373,7 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
     void queryClient.invalidateQueries({ queryKey: ['system-info'] });
     void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
-    void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    void queryClient.invalidateQueries({ queryKey: ['sync-runs'] });
     void queryClient.invalidateQueries({ queryKey: ['transfer-logs', 'overview'] });
     void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
     void queryClient.invalidateQueries({ queryKey: ['health-report'] });
@@ -457,8 +459,11 @@ export default function App() {
       setSettingsDirty(false);
       setScheduleDirty(false);
       if (item.kind === 'remote_error') setActiveTab('settings');
-      else if (item.kind === 'circuit_open') setActiveTab('tasks');
-      else {
+      else if (item.kind === 'circuit_open') {
+        setActiveTab('tasks');
+        setApprovalTaskId(item.task_id ?? null);
+        void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      } else {
         setActiveTab('history');
         setHistorySubView(item.kind === 'conflicts' ? 'conflicts' : 'runs');
       }
@@ -494,11 +499,13 @@ export default function App() {
   useEffect(() => {
     if (auditRevision === 0) return;
     void queryClient.invalidateQueries({ queryKey: ['audits'] });
+    void queryClient.invalidateQueries({ queryKey: ['audit-items'] });
     void queryClient.invalidateQueries({ queryKey: ['tasks'] });
   }, [auditRevision, queryClient]);
 
   // Keep selectedRemoteId valid and persisted in sessionStorage
   useEffect(() => {
+    if (!remotesReady) return;
     if (remotes.length === 0) {
       if (selectedRemoteId !== null) {
         setSelectedRemoteId(null);
@@ -509,7 +516,7 @@ export default function App() {
     if (!exists) {
       setSelectedRemoteId(remotes[0].id);
     }
-  }, [remotes, selectedRemoteId]);
+  }, [remotesReady, remotes, selectedRemoteId]);
 
   useEffect(() => {
     try {
@@ -709,6 +716,11 @@ export default function App() {
     return tasksByRemote.get(selectedRemote.id) ?? [];
   }, [selectedRemote, tasksByRemote]);
 
+  const approvalTask = selectedTasks.find((task) => task.id === approvalTaskId && task.status === 'circuit_open');
+  useEffect(() => {
+    if (approvalTaskId && !tasksFetching && !approvalTask) setApprovalTaskId(null);
+  }, [approvalTaskId, approvalTask, tasksFetching]);
+
   const selectedConflictCount = selectedRemote
     ? conflictCountByRemote.get(selectedRemote.id) ?? 0
     : 0;
@@ -738,11 +750,40 @@ export default function App() {
   // Connection-level actions
   const handleUnlinkSelected = async () => {
     if (!selectedRemote) return;
+    const deletedId = selectedRemote.id;
+    const deletedName = selectedRemote.name;
     setUnlinking(true);
     try {
-      await api.deleteRemote(selectedRemote.id, true);
-      notify.success(`已移除连接「${selectedRemote.name}」及关联同步任务`);
-      setSelectedRemoteId(null);
+      await api.deleteRemote(deletedId, true);
+      await queryClient.cancelQueries({ queryKey: ['remotes'], exact: true });
+      await queryClient.cancelQueries({ queryKey: ['tasks'], exact: true });
+      let nextRemoteId: string | null = null;
+      queryClient.setQueryData<RemoteItem[]>(['remotes'], (items) => {
+        const list = items ?? remotes;
+        const deletedIndex = list.findIndex((item) => item.id === deletedId);
+        const remaining = list.filter((item) => item.id !== deletedId);
+        nextRemoteId =
+          deletedIndex >= 0
+            ? (remaining[deletedIndex]?.id ?? remaining[deletedIndex - 1]?.id ?? null)
+            : (remaining[0]?.id ?? null);
+        return remaining;
+      });
+      queryClient.setQueryData<SyncTaskItem[]>(['tasks'], (items) =>
+        items ? items.filter((item) => item.remote_id !== deletedId) : items,
+      );
+      setSettingsDirty(false);
+      setScheduleDirty(false);
+      setSelectedRemoteId(nextRemoteId);
+      try {
+        if (nextRemoteId) {
+          window.sessionStorage.setItem(SELECTED_REMOTE_KEY, nextRemoteId);
+        } else {
+          window.sessionStorage.removeItem(SELECTED_REMOTE_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+      notify.success(`已移除连接「${deletedName}」及关联同步任务`);
       refreshAll();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '移除连接失败');
@@ -1558,6 +1599,8 @@ export default function App() {
                         <TaskListTab
                           remote={selectedRemote}
                           tasks={selectedTasks}
+                          approvalTask={approvalTask}
+                          setApprovalTaskId={setApprovalTaskId}
                           loading={tasksLoading}
                           activeTransfers={transferSnapshot.transfers}
                           allTasks={tasks}
@@ -1580,6 +1623,7 @@ export default function App() {
                   <TabPane tab="计划" itemKey="schedule">
                     <div className="cs-tab-pane">
                       <ScheduleGrid7x24
+                        key={selectedRemote.id}
                         remote={selectedRemote}
                         onSaved={refreshAll}
                         onDirtyChange={setScheduleDirty}
@@ -1591,6 +1635,7 @@ export default function App() {
                     <div className="cs-tab-pane">
                       <Suspense fallback={<TabLoading />}>
                         <ConnectionSettingsTab
+                          key={selectedRemote.id}
                           remote={selectedRemote}
                           onSaved={refreshAll}
                           onDirtyChange={setSettingsDirty}
@@ -1608,6 +1653,7 @@ export default function App() {
                     <div className="cs-tab-pane">
                       <Suspense fallback={<TabLoading />}>
                         <ConnectionHistoryTab
+                          key={selectedRemote.id}
                           remote={selectedRemote}
                           tasks={selectedTasks}
                           initialSubView={historySubView}
@@ -1637,6 +1683,10 @@ export default function App() {
               setWizardDriver(null);
             }}
             onCreated={({ remote }) => {
+              void queryClient.cancelQueries({ queryKey: ['remotes'], exact: true });
+              queryClient.setQueryData<RemoteItem[]>(['remotes'], (prev = []) =>
+                [...prev.filter((item) => item.id !== remote.id), remote],
+              );
               setWizardOpen(false);
               setWizardDriver(null);
               setSelectedRemoteId(remote.id);
@@ -1714,7 +1764,7 @@ export default function App() {
             onSaved={() => {
               setGlobalSettingsOpen(false);
               setOpenMaintenance(false);
-              void queryClient.invalidateQueries({ queryKey: ['app-settings'] });
+              void queryClient.invalidateQueries({ queryKey: ['settings'] });
               void queryClient.invalidateQueries({ queryKey: ['system-update'] });
               refreshAll();
             }}

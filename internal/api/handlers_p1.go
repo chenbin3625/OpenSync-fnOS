@@ -27,6 +27,7 @@ import (
 
 var errInvalidConflictPath = errors.New("invalid or unsafe conflict path")
 var errConflictVersionChanged = errors.New("冲突文件版本已变化")
+var errConflictModeForbidden = errors.New("当前同步模式不允许该冲突处理动作")
 
 // RegisterP1Routes wires P1 task action history and OAuth web callback routes onto mux.
 func (s *Server) RegisterP1Routes(mux *http.ServeMux) {
@@ -446,10 +447,18 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		return false, err
 	}
 	currentRootInfo, err := os.Lstat(validRoot)
-	if err != nil || !os.SameFile(rootInfo, currentRootInfo) || !engine.MatchesLocalVersion(engine.LocalEntry{
-		EntryType: engine.EntryDir, Dev: runtime.LocalRootDev, Ino: runtime.LocalRootIno,
-	}, rootInfo) {
+	if err != nil || !os.SameFile(rootInfo, currentRootInfo) {
 		return false, fmt.Errorf("%w: 本地同步根目录已更换", errConflictVersionChanged)
+	}
+	if err := s.reconcileTaskLocalRoot(ctx, runtime, localRoot); err != nil {
+		if errors.Is(err, engine.ErrLocalRootReplaced) {
+			return false, fmt.Errorf("%w: 本地同步根目录已更换", errConflictVersionChanged)
+		}
+		return false, err
+	}
+	// The rebind may have rewritten the stored device numbers of this conflict.
+	if current, err = s.store.GetConflict(ctx, c.ID); err != nil {
+		return false, fmt.Errorf("reload conflict %s: %w", c.ID, err)
 	}
 
 	relClean, _, err := resolveSafePathWithinRoot(validRoot, current.RelPath)
@@ -460,7 +469,16 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 	if err != nil {
 		return false, fmt.Errorf("conflict_copy_path %q: %w", current.ConflictCopyPath, err)
 	}
-	if copyClean == "" && action != "keep_local" {
+	downloadWinner := copyClean == "" && action == "keep_remote" && current.ResolutionApplied == "skipped"
+	mode := engine.SyncMode(task.Mode)
+	isUploadMode := mode == engine.ModeUploadOnly || mode == engine.ModeMirrorUpload
+	if isUploadMode && (action != "keep_local" || copyClean != "") {
+		return false, fmt.Errorf("%w: 上传模式不允许修改或删除本地文件", errConflictModeForbidden)
+	}
+	if mode.IsDownload() && action == "keep_local" {
+		return false, fmt.Errorf("%w: 下载模式不允许修改远端文件", errConflictModeForbidden)
+	}
+	if copyClean == "" && action != "keep_local" && !downloadWinner {
 		return false, nil
 	}
 	if relClean == "" || relClean == copyClean {
@@ -486,14 +504,15 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		return false, fmt.Errorf("open remote backend: %w", err)
 	}
 	defer backend.Close()
+	transformed := rem.CryptEnabled || task.CompressionEnabled
 
 	commitBaseline := func(upserts []store.TreeBaselineRow, deletes []string) error {
 		commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancelCommit()
 		return s.store.BatchUpdateBaseline(commitCtx, task.ID, upserts, deletes)
 	}
-	if err := s.store.UpdateTaskCursor(opCtx, task.ID, ""); err != nil {
-		return false, err
+	clearCursor := func() error {
+		return s.store.UpdateTaskCursor(opCtx, task.ID, "")
 	}
 
 	relLocalActual, relRemoteActual := s.resolveTaskActualPaths(opCtx, task, relClean)
@@ -502,23 +521,71 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		copyLocalActual, copyRemoteActual = s.resolveTaskActualPaths(opCtx, task, copyClean)
 	}
 
+	if downloadWinner {
+		var local, remote engine.EntrySnapshot
+		if json.Unmarshal([]byte(current.LocalMetaJSON), &local) != nil ||
+			json.Unmarshal([]byte(current.RemoteMetaJSON), &remote) != nil ||
+			!remote.Present || remote.EntryType != engine.EntryFile || (local.Present && local.EntryType != engine.EntryFile) {
+			return false, fmt.Errorf("%w: 无法从当前云端文件恢复 %q", errConflictVersionChanged, relClean)
+		}
+		if s.scheduler == nil {
+			return false, errors.New("同步调度器不可用")
+		}
+		if err := clearCursor(); err != nil {
+			return false, err
+		}
+		winner, err := s.scheduler.DownloadConflictWinner(opCtx, task.ID, localRoot, backend, relClean, relLocalActual, relRemoteActual, local, remote)
+		if errors.Is(err, engine.ErrConflictLocalChanged) {
+			return false, fmt.Errorf("%w: %q", errConflictVersionChanged, relClean)
+		}
+		if err != nil {
+			return false, err
+		}
+		return false, commitBaseline([]store.TreeBaselineRow{toStoreBaselineRow(task.ID, winner)}, nil)
+	}
+
 	if copyClean == "" {
 		// A skipped conflict has no generated copy. Read the main path's observed version.
 		fi, err := localRoot.Lstat(filepath.FromSlash(relLocalActual))
 		if err != nil {
 			return false, err
 		}
+		var local, remote engine.EntrySnapshot
+		localValid := json.Unmarshal([]byte(current.LocalMetaJSON), &local) == nil
+		remoteValid := json.Unmarshal([]byte(current.RemoteMetaJSON), &remote) == nil
 		if fi.IsDir() {
+			if !localValid || !remoteValid {
+				return false, fmt.Errorf("%w: %q", errConflictVersionChanged, relClean)
+			}
+			if local.Present {
+				if local.EntryType != engine.EntryDir || !engine.MatchesLocalVersion(engine.LocalEntry{
+					EntryType: local.EntryType, Size: local.Size, ModTimeNs: local.ModTimeNs,
+					Dev: local.Dev, Ino: local.Ino, ChangeTimeNs: local.ChangeTimeNs,
+				}, fi) {
+					return false, fmt.Errorf("%w: %q", errConflictVersionChanged, relClean)
+				}
+			}
+			if remote.Present {
+				observed := conflictRemoteVersion(store.TreeBaselineRow{
+					EntryType: string(remote.EntryType), RemoteID: remote.RemoteID, RemoteSize: remote.Size,
+					RemoteModTimeNs: remote.ModTimeNs, RemoteHashAlgo: remote.HashAlgo, RemoteHash: remote.Hash, RemoteETag: remote.ETag,
+				})
+				if err := provider.CheckRemoteVersion(opCtx, backend, relRemoteActual, &observed); err != nil {
+					return false, err
+				}
+			}
+			if err := clearCursor(); err != nil {
+				return false, err
+			}
 			if _, err := backend.Mkdir(opCtx, relRemoteActual); err != nil {
 				return false, fmt.Errorf("mkdir remote %q: %w", relClean, err)
 			}
 			return true, nil
 		}
-		var local, remote engine.EntrySnapshot
-		if json.Unmarshal([]byte(current.LocalMetaJSON), &local) != nil ||
-			json.Unmarshal([]byte(current.RemoteMetaJSON), &remote) != nil ||
+		if !localValid || !remoteValid ||
 			!local.Present || !engine.MatchesLocalVersion(engine.LocalEntry{
 			EntryType: local.EntryType, Size: local.Size, ModTimeNs: local.ModTimeNs,
+			Dev: local.Dev, Ino: local.Ino, ChangeTimeNs: local.ChangeTimeNs,
 		}, fi) {
 			return false, fmt.Errorf("%w: %q", errConflictVersionChanged, relClean)
 		}
@@ -533,7 +600,10 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		if err := provider.CheckRemoteVersion(opCtx, backend, relRemoteActual, expected); err != nil {
 			return false, err
 		}
-		winner, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, relLocalActual, relRemoteActual, fi)
+		if err := clearCursor(); err != nil {
+			return false, err
+		}
+		winner, err := uploadLocalConflictWinner(opCtx, localRoot, backend, transformed, task.ID, relLocalActual, relRemoteActual, fi)
 		if err != nil {
 			return false, err
 		}
@@ -551,12 +621,18 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		return false, fmt.Errorf("inspect remote conflict copy %q: %w", copyClean, err)
 	}
 	remoteCopyExists := err == nil
+	if mode.IsDownload() && remoteCopyExists {
+		return false, fmt.Errorf("%w: 下载模式不允许删除远端冲突副本 %q", errConflictModeForbidden, copyClean)
+	}
 	if remoteCopyExists && (versions.Copy == nil || remoteCopy.IsDir ||
 		!provider.MatchesRemoteVersion(conflictRemoteVersion(*versions.Copy), remoteCopy)) {
 		return false, fmt.Errorf("%w: 冲突副本已变化或缺少版本记录 %q", errConflictVersionChanged, copyClean)
 	}
 
 	if action == "delete_copy" || action == "keep_remote" {
+		if err := clearCursor(); err != nil {
+			return false, err
+		}
 		if remoteCopyExists {
 			if err := provider.DeleteIfUnchanged(opCtx, backend, copyRemoteActual, conflictRemoteVersion(*versions.Copy)); err != nil && !errors.Is(err, provider.ErrNotFound) {
 				return false, fmt.Errorf("delete remote conflict copy %q: %w", copyClean, err)
@@ -576,6 +652,9 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 	if versions.Copy == nil || versions.Main == nil || versions.Main.EntryType != string(engine.EntryFile) {
 		return false, fmt.Errorf("%w: 缺少可验证的冲突文件版本 %q", errConflictVersionChanged, relClean)
 	}
+	if err := clearCursor(); err != nil {
+		return false, err
+	}
 	winner := versions.Winner
 	if winner == nil {
 		mainInfo, err := conflictLocalFile(localRoot, relLocalActual, versions.Main)
@@ -589,7 +668,7 @@ func (s *Server) resolveConflictFiles(ctx context.Context, c store.ConflictRecor
 		if err := provider.CheckRemoteVersion(opCtx, backend, relRemoteActual, &expectedMain); err != nil {
 			return false, fmt.Errorf("verify remote conflict main file: %w", err)
 		}
-		published, err := uploadLocalConflictWinner(opCtx, localRoot, backend, rem.CryptEnabled, task.ID, copyLocalActual, relRemoteActual, copyInfo)
+		published, err := uploadLocalConflictWinner(opCtx, localRoot, backend, transformed, task.ID, copyLocalActual, relRemoteActual, copyInfo)
 		if err != nil {
 			return false, fmt.Errorf("publish local conflict winner %q: %w", relClean, err)
 		}
@@ -756,7 +835,7 @@ func uploadLocalConflictWinner(
 	ctx context.Context,
 	root *os.Root,
 	backend provider.Backend,
-	cryptEnabled bool,
+	transformed bool,
 	taskID, sourcePath, relPath string,
 	fi os.FileInfo,
 ) (store.TreeBaselineRow, error) {
@@ -804,7 +883,7 @@ func uploadLocalConflictWinner(
 	}
 
 	// Query authoritative remote metadata (real remote mtime, ETag, and ciphertext size for crypt).
-	if stEntry, stErr := backend.Stat(ctx, relPath); stErr == nil {
+	if stEntry, stErr := backend.Stat(provider.WithFreshMetadata(ctx), relPath); stErr == nil {
 		remEntry = stEntry
 	} else if errors.Is(stErr, provider.ErrAuthExpired) {
 		return store.TreeBaselineRow{}, stErr
@@ -815,7 +894,7 @@ func uploadLocalConflictWinner(
 		localHash = hex.EncodeToString(hasher.Sum(nil))
 	}
 	remSize := remEntry.Size
-	if remSize == 0 && !cryptEnabled {
+	if remSize == 0 && !transformed && !caps.CompressionEnabled {
 		remSize = size
 	}
 	var remModNs int64

@@ -69,6 +69,9 @@ type fakePikPak struct {
 	ossLimitParts    map[int]int
 	ossPartAttempts  map[int]int
 	ossSingleAttempt int
+	// hook intercepts a request before normal handling; returning true means
+	// the hook already wrote the response.
+	hook func(w http.ResponseWriter, r *http.Request) bool
 }
 
 func newFakePikPak(t *testing.T) *fakePikPak {
@@ -164,6 +167,12 @@ func (f *fakePikPak) retryAfterHeader() string {
 }
 
 func (f *fakePikPak) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	hook := f.hook
+	f.mu.Unlock()
+	if hook != nil && hook(w, r) {
+		return
+	}
 	switch {
 	case r.URL.Path == "/v1/auth/token":
 		f.handleRefresh(w, r)

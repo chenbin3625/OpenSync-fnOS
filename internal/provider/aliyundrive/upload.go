@@ -34,6 +34,7 @@ type uploadResumeState struct {
 	DriveID      string `json:"drive_id"`
 	ParentFileID string `json:"parent_file_id"`
 	FileName     string `json:"file_name"`
+	OverwriteKey string `json:"overwrite_key,omitempty"`
 	Size         int64  `json:"size"`
 	ModTimeNs    int64  `json:"mod_time_ns"`
 	PreHash      string `json:"pre_hash"`
@@ -43,6 +44,8 @@ type uploadResumeState struct {
 	PartSize     int64  `json:"part_size"`
 	TotalParts   int    `json:"total_parts"`
 	DoneParts    []int  `json:"done_parts"`
+	Completed    bool   `json:"completed,omitempty"`
+	FullSHA1     string `json:"full_sha1,omitempty"`
 }
 
 // Put implements provider.Backend by uploading r to remotePath via AliyunDrive OpenAPI:
@@ -123,17 +126,100 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		parentID = parentEntry.FileID
 	}
 
-	entry, err := c.uploadFile(ctx, driveID, parentID, parentRel, clean, fileName, ra, actualSize, modTime, throttleBytes, reportProg)
+	existing, err := c.statChildFresh(ctx, parentID, fileName)
+	if err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return provider.RemoteEntry{}, mapError(err)
+	}
+	overwrite := err == nil
+	resumePath := provider.UploadResumePathFromContext(ctx)
+	uploadName := fileName
+	overwriteKey := ""
+	defer c.cache.invalidateDir(parentID, parentRel)
+
+	if overwrite {
+		if existing.IsDir || existing.FileID == "" {
+			return provider.RemoteEntry{}, fmt.Errorf("aliyundrive cannot overwrite %q with a file", fileName)
+		}
+		overwriteKey = fmt.Sprintf("%q:%q:%d:%d:%s", clean, existing.FileID, existing.Size, existing.ModTime.UnixNano(), existing.SHA1)
+		uploadName = ".opensync.tmp.upload." + randomHex(16)
+		if resumePath != "" {
+			preHash, tailHash, hashErr := computeResumePreTailHashes(ctx, ra, actualSize, true, true)
+			if hashErr != nil {
+				return provider.RemoteEntry{}, mapError(hashErr)
+			}
+			var saved uploadResumeState
+			if loadResumeJSON(resumePath, &saved) &&
+				saved.DriveID == driveID &&
+				saved.ParentFileID == parentID &&
+				saved.OverwriteKey == overwriteKey &&
+				saved.Size == actualSize &&
+				saved.ModTimeNs == modTime.UnixNano() &&
+				saved.PreHash == preHash &&
+				saved.TailHash == tailHash &&
+				strings.HasPrefix(saved.FileName, ".opensync.tmp.upload.") {
+				if saved.Completed && saved.FileID != "" {
+					staged, stErr := c.statChildFresh(ctx, parentID, saved.FileName)
+					if stErr == nil && !staged.IsDir && staged.FileID == saved.FileID && staged.Size == actualSize {
+						if reportProg != nil && actualSize > 0 {
+							reportProg(actualSize)
+						}
+						stagedEntry := staged.toRemoteEntry(clean)
+						if stagedEntry.Hash == "" && saved.FullSHA1 != "" {
+							stagedEntry.HashAlgo = provider.HashSHA1
+							stagedEntry.Hash = saved.FullSHA1
+						}
+						return c.publishOverwrite(ctx, driveID, parentID, clean, existing, stagedEntry, resumePath)
+					}
+					if stErr != nil && !errors.Is(stErr, provider.ErrNotFound) {
+						return provider.RemoteEntry{}, mapError(stErr)
+					}
+					removeResumeJSON(resumePath)
+				} else if !saved.Completed && saved.FileID != "" && saved.UploadID != "" {
+					uploadName = saved.FileName
+				}
+			}
+		}
+	}
+
+	entry, err := c.uploadFile(ctx, driveID, parentID, clean, uploadName, overwrite, overwriteKey, ra, actualSize, modTime, throttleBytes, reportProg)
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
-	c.cache.invalidateDir(parentID, parentRel)
-	return entry, nil
+	if !overwrite {
+		return entry, nil
+	}
+	if !strings.HasPrefix(entry.Name, ".opensync.tmp.upload.") {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: unexpected upload name %q", provider.ErrRecoveryRequired, entry.Name)
+	}
+	return c.publishOverwrite(ctx, driveID, parentID, clean, existing, entry, resumePath)
+}
+
+func computeResumePreTailHashes(ctx context.Context, ra io.ReaderAt, size int64, needPre, needTail bool) (string, string, error) {
+	var (
+		preHash  string
+		tailHash string
+		err      error
+	)
+	if size > 0 && needPre {
+		preHash, err = hashRangeSHA1(ctx, ra, 0, min(int64(1024), size))
+		if err != nil {
+			return "", "", fmt.Errorf("compute pre_hash: %w", err)
+		}
+		if needTail && size > 1024 {
+			tailHash, err = hashRangeSHA1(ctx, ra, size-1024, 1024)
+			if err != nil {
+				return "", "", fmt.Errorf("compute tail_hash: %w", err)
+			}
+		}
+	}
+	return preHash, tailHash, nil
 }
 
 func (c *Client) uploadFile(
 	ctx context.Context,
-	driveID, parentID, parentRel, cleanRel, fileName string,
+	driveID, parentID, cleanRel, fileName string,
+	overwrite bool,
+	overwriteKey string,
 	ra io.ReaderAt,
 	size int64,
 	modTime time.Time,
@@ -142,22 +228,32 @@ func (c *Client) uploadFile(
 ) (provider.RemoteEntry, error) {
 	resumePath := provider.UploadResumePathFromContext(ctx)
 
-	var (
-		preHash  string
-		tailHash string
-		err      error
-	)
-	if size > 0 && (c.rapidUpload || resumePath != "") {
-		preHash, err = hashRangeSHA1(ctx, ra, 0, min(int64(1024), size))
-		if err != nil {
-			return provider.RemoteEntry{}, fmt.Errorf("compute pre_hash: %w", err)
+	preHash, tailHash, err := computeResumePreTailHashes(ctx, ra, size, c.rapidUpload || resumePath != "", resumePath != "")
+	if err != nil {
+		return provider.RemoteEntry{}, err
+	}
+
+	finishResume := func(completedFileID, completedSHA1 string) {
+		if resumePath == "" {
+			return
 		}
-		if resumePath != "" && size > 1024 {
-			tailHash, err = hashRangeSHA1(ctx, ra, size-1024, 1024)
-			if err != nil {
-				return provider.RemoteEntry{}, fmt.Errorf("compute tail_hash: %w", err)
-			}
+		if overwrite {
+			saveResumeJSON(resumePath, uploadResumeState{
+				DriveID:      driveID,
+				ParentFileID: parentID,
+				FileName:     fileName,
+				OverwriteKey: overwriteKey,
+				Size:         size,
+				ModTimeNs:    modTime.UnixNano(),
+				PreHash:      preHash,
+				TailHash:     tailHash,
+				FileID:       completedFileID,
+				Completed:    true,
+				FullSHA1:     completedSHA1,
+			})
+			return
 		}
+		removeResumeJSON(resumePath)
 	}
 
 	// Attempt to resume a previously persisted multipart upload session.
@@ -175,9 +271,11 @@ func (c *Client) uploadFile(
 	if resumePath != "" && size > 0 {
 		var saved uploadResumeState
 		if loadResumeJSON(resumePath, &saved) &&
+			!saved.Completed &&
 			saved.DriveID == driveID &&
 			saved.ParentFileID == parentID &&
 			saved.FileName == fileName &&
+			saved.OverwriteKey == overwriteKey &&
 			saved.Size == size &&
 			saved.ModTimeNs == modTime.UnixNano() &&
 			saved.PreHash == preHash &&
@@ -215,6 +313,9 @@ func (c *Client) uploadFile(
 					if errors.As(gErr, &apiErr) && apiErr.isExpiredUploadSession() {
 						removeResumeJSON(resumePath)
 						doneSet = make(map[int]bool)
+						if overwrite {
+							fileName = ".opensync.tmp.upload." + randomHex(16)
+						}
 					} else {
 						return provider.RemoteEntry{}, gErr
 					}
@@ -224,11 +325,6 @@ func (c *Client) uploadFile(
 	}
 
 	if !resumed {
-		// Overwrite existing file cleanly when check_name_mode="refuse" is used.
-		if err := c.removeExistingFileForOverwrite(ctx, parentID, fileName); err != nil {
-			return provider.RemoteEntry{}, err
-		}
-
 		partSize = calcPartSize(size, c.uploadPartSize)
 		if size > 0 {
 			totalParts = int((size + partSize - 1) / partSize)
@@ -245,7 +341,7 @@ func (c *Client) uploadFile(
 		uploadID = strings.TrimSpace(createResp.UploadID)
 
 		if createResp.RapidUpload {
-			removeResumeJSON(resumePath)
+			finishResume(fileID, fullSHA1)
 			if reportProg != nil && size > 0 {
 				reportProg(size)
 			}
@@ -268,8 +364,8 @@ func (c *Client) uploadFile(
 
 		// 0-byte file handling.
 		if size == 0 {
-			removeResumeJSON(resumePath)
 			if uploadID == "" {
+				finishResume(fileID, emptyFileSHA1)
 				return provider.RemoteEntry{
 					RemoteID: fileID,
 					ParentID: parentID,
@@ -299,6 +395,7 @@ func (c *Client) uploadFile(
 			if entry.ModTime.IsZero() {
 				entry.ModTime = modTime
 			}
+			finishResume(entry.FileID, entry.SHA1)
 			return entry.toRemoteEntry(cleanRel), nil
 		}
 
@@ -359,6 +456,7 @@ func (c *Client) uploadFile(
 				DriveID:      driveID,
 				ParentFileID: parentID,
 				FileName:     fileName,
+				OverwriteKey: overwriteKey,
 				Size:         size,
 				ModTimeNs:    modTime.UnixNano(),
 				PreHash:      preHash,
@@ -499,7 +597,6 @@ func (c *Client) uploadFile(
 		return provider.RemoteEntry{}, err
 	}
 
-	removeResumeJSON(resumePath)
 	if reportProg != nil {
 		reportProg(size)
 	}
@@ -520,21 +617,108 @@ func (c *Client) uploadFile(
 	if entry.ModTime.IsZero() {
 		entry.ModTime = modTime
 	}
+	finishResume(entry.FileID, entry.SHA1)
 	return entry.toRemoteEntry(cleanRel), nil
 }
 
-func (c *Client) removeExistingFileForOverwrite(ctx context.Context, parentID, fileName string) error {
-	existing, err := c.statChildFresh(ctx, parentID, fileName)
-	if err != nil {
-		if errors.Is(err, provider.ErrNotFound) {
-			return nil
+// publishOverwrite keeps the original reachable until all parts are committed.
+// Only clean up an unpublished upload if its temporary name still maps to our ID.
+func (c *Client) publishOverwrite(ctx context.Context, driveID, parentID, rel string, old fileEntry, staged provider.RemoteEntry, resumePath string) (provider.RemoteEntry, error) {
+	if staged.RemoteID == "" || staged.RemoteID == old.FileID {
+		return provider.RemoteEntry{}, provider.ErrRemoteChanged
+	}
+	published := false
+	defer func() {
+		if !published {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			if tmp, err := c.statChildFresh(cleanup, parentID, staged.Name); err == nil && tmp.FileID == staged.RemoteID {
+				if trashErr := c.trashFileByID(cleanup, staged.RemoteID); trashErr == nil {
+					removeResumeJSON(resumePath)
+				}
+			}
 		}
-		return err
+	}()
+	current, err := c.statChildFresh(ctx, parentID, old.Name)
+	if err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return provider.RemoteEntry{}, mapError(err)
 	}
-	if existing.IsDir {
-		return fmt.Errorf("aliyundrive cannot overwrite directory %q with a file", fileName)
+	if !provider.MatchesRemoteVersion(old.toRemoteEntry(rel), current.toRemoteEntry(rel)) {
+		return provider.RemoteEntry{}, provider.ErrRemoteChanged
 	}
-	return c.trashFileByID(ctx, existing.FileID)
+	backup := ".opensync.tmp.swap.aliyundrive." + randomHex(16)
+	if err := c.renameFileByID(ctx, driveID, old.FileID, backup); err != nil {
+		// A failed response is ambiguous. Restore only if our first rename took effect.
+		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		saved, inspectErr := c.statChildFresh(restore, parentID, backup)
+		if inspectErr == nil && saved.FileID == old.FileID {
+			if rollback := c.renameFileByID(restore, driveID, old.FileID, old.Name); rollback != nil {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: restore %q to %q: %v", provider.ErrRecoveryRequired, backup, rel, rollback)
+			}
+		} else if inspectErr != nil && !errors.Is(inspectErr, provider.ErrNotFound) {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: verify backup %q for %q: %v", provider.ErrRecoveryRequired, backup, rel, inspectErr)
+		}
+		return provider.RemoteEntry{}, mapError(err)
+	}
+	verifyBackupCtx, verifyBackupCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer verifyBackupCancel()
+	savedBackup, verifyErr := c.statChildFresh(verifyBackupCtx, parentID, backup)
+	if verifyErr != nil || savedBackup.FileID != old.FileID {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: verify backup %q for %q failed: %v", provider.ErrRecoveryRequired, backup, rel, verifyErr)
+	}
+
+	err = c.renameFileByID(ctx, driveID, staged.RemoteID, old.Name)
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err != nil {
+		// The server may have committed the rename before the response was lost.
+		dest, checkErr := c.statChildFresh(finish, parentID, old.Name)
+		if checkErr != nil && !errors.Is(checkErr, provider.ErrNotFound) {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: verify publish %q after rename error %v: %v", provider.ErrRecoveryRequired, rel, err, checkErr)
+		}
+		if errors.Is(checkErr, provider.ErrNotFound) || dest.FileID != staged.RemoteID {
+			saved, backupErr := c.statChildFresh(finish, parentID, backup)
+			if backupErr != nil || saved.FileID != old.FileID {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: publish %q failed (%v) and backup %q no longer matches %q: %v",
+					provider.ErrRecoveryRequired, rel, err, backup, old.FileID, backupErr)
+			}
+			if rollback := c.renameFileByID(finish, driveID, old.FileID, old.Name); rollback != nil {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: publish %q: %v, restore %q: %v", provider.ErrRecoveryRequired, rel, err, backup, rollback)
+			}
+			return provider.RemoteEntry{}, mapError(err)
+		}
+	}
+	published = true
+	entries, err := c.listDirByIDRaw(finish, parentID)
+	if err != nil {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: cannot verify %q, original retained as %q: %v", provider.ErrRecoveryRequired, rel, backup, err)
+	}
+	var (
+		dest      fileEntry
+		foundDest bool
+		foundBack bool
+	)
+	for _, e := range entries {
+		if e.Name == old.Name && e.FileID == staged.RemoteID {
+			dest = e
+			foundDest = true
+		}
+		if e.Name == backup && e.FileID == old.FileID {
+			foundBack = true
+		}
+	}
+	if !foundDest {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: cannot verify %q, original retained as %q", provider.ErrRecoveryRequired, rel, backup)
+	}
+	if !foundBack {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: backup %q for %q no longer matches %q", provider.ErrRecoveryRequired, backup, rel, old.FileID)
+	}
+	if err := c.trashFileByID(finish, old.FileID); err != nil {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: remove backup %q: %v", provider.ErrRecoveryRequired, backup, err)
+	}
+	removeResumeJSON(resumePath)
+	return dest.toRemoteEntry(rel), nil
 }
 
 func (c *Client) createFileWithRapid(
@@ -569,7 +753,7 @@ func (c *Client) createFileWithRapid(
 	}
 
 	var resp createFileResp
-	err := c.doCreateWithConflictRetry(ctx, parentID, fileName, body, &resp)
+	err := c.doCreateFile(ctx, body, &resp)
 	if err == nil {
 		return &resp, "", nil
 	}
@@ -602,7 +786,7 @@ func (c *Client) createFileWithRapid(
 		rapidBody["proof_code"] = proofCode
 
 		var rapidResp createFileResp
-		rapidErr := c.doCreateWithConflictRetry(ctx, parentID, fileName, rapidBody, &rapidResp)
+		rapidErr := c.doCreateFile(ctx, rapidBody, &rapidResp)
 		if rapidErr == nil {
 			return &rapidResp, fullSHA1, nil
 		}
@@ -616,29 +800,13 @@ func (c *Client) createFileWithRapid(
 	return nil, "", errors.New("aliyundrive rapid upload proof verification failed")
 }
 
-func (c *Client) doCreateWithConflictRetry(ctx context.Context, parentID, fileName string, body map[string]any, out *createFileResp) error {
-	for attempt := 0; attempt < 2; attempt++ {
-		*out = createFileResp{}
-		err := c.doAPI(ctx, http.MethodPost, "/adrive/v1.0/openFile/create", body, out)
-		if err == nil && !out.Exist {
-			return nil
-		}
-		var apiErr *APIError
-		conflict := (err == nil && out.Exist && !out.RapidUpload) || (errors.As(err, &apiErr) && apiErr.isAlreadyExistsError())
-		if !conflict || attempt > 0 {
-			if err != nil {
-				return err
-			}
-			if out.Exist && !out.RapidUpload {
-				return fmt.Errorf("aliyundrive create %q still reports an existing destination after conflict retry", fileName)
-			}
-			return nil
-		}
-		if delErr := c.removeExistingFileForOverwrite(ctx, parentID, fileName); delErr != nil {
-			return delErr
-		}
+func (c *Client) doCreateFile(ctx context.Context, body map[string]any, out *createFileResp) error {
+	err := c.doAPI(ctx, http.MethodPost, "/adrive/v1.0/openFile/create", body, out)
+	var apiErr *APIError
+	if (err == nil && out.Exist && !out.RapidUpload) || (errors.As(err, &apiErr) && apiErr.isAlreadyExistsError()) {
+		return provider.ErrRemoteChanged
 	}
-	return nil
+	return err
 }
 
 func (c *Client) getUploadURLs(ctx context.Context, driveID, fileID, uploadID string, partNumbers []int) ([]partInfo, error) {

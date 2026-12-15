@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Button,
@@ -119,13 +119,12 @@ export default function ConnectionHistoryTab({
   const [logQuery, setLogQuery] = useState<string>('');
   const [debouncedQuery, setDebouncedQuery] = useState<string>('');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const conflictsRequestSeq = useRef(0);
 
   // Conflicts state
   const [onlyOpenConflicts, setOnlyOpenConflicts] = useState<boolean>(false);
-  const [conflicts, setConflicts] = useState<ConflictItem[]>([]);
-  const [conflictsLoading, setConflictsLoading] = useState<boolean>(true);
-  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
+  const resolvingIdsRef = useRef<Set<string>>(new Set());
+  const ackingAllRef = useRef(false);
 
   // Runs state
   const [runTaskFilter, setRunTaskFilter] = useState<string>('all');
@@ -207,22 +206,15 @@ export default function ConnectionHistoryTab({
     if (logsError) notify.error(logsError.message);
   }, [logsError]);
 
-  // Fetch conflicts
-  const fetchConflicts = useCallback(async () => {
-    const requestSeq = ++conflictsRequestSeq.current;
-    setConflictsLoading(true);
-    try {
-      const items = await api.listConflicts({
-        remote_id: remote.id,
-        status: onlyOpenConflicts ? 'open' : undefined,
-      });
-      if (requestSeq === conflictsRequestSeq.current) setConflicts(Array.isArray(items) ? items : []);
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '加载同步冲突失败');
-    } finally {
-      if (requestSeq === conflictsRequestSeq.current) setConflictsLoading(false);
-    }
-  }, [remote.id, onlyOpenConflicts]);
+  const conflictQuery = useQuery({
+    queryKey: ['conflicts', 'connection', remote.id, onlyOpenConflicts],
+    queryFn: () => api.listConflicts({
+      remote_id: remote.id,
+      status: onlyOpenConflicts ? 'open' : undefined,
+    }),
+  });
+  const conflicts = conflictQuery.isError ? [] : conflictQuery.data ?? [];
+  const conflictsLoading = conflictQuery.isFetching;
 
   const runFilters = { remote_id: remote.id, task_id: runTaskFilter === 'all' ? undefined : runTaskFilter };
   const {
@@ -241,9 +233,6 @@ export default function ConnectionHistoryTab({
     if (runsError) notify.error(runsError.message);
   }, [runsError]);
 
-  useEffect(() => {
-    void fetchConflicts();
-  }, [fetchConflicts]);
 
   const visibleLogs = logs;
 
@@ -300,20 +289,24 @@ export default function ConnectionHistoryTab({
   const [ackingAll, setAckingAll] = useState(false);
 
   const handleQuickAckConflict = async (conflict: ConflictItem) => {
-    setResolvingId(conflict.id);
+    if (ackingAllRef.current || resolvingIdsRef.current.has(conflict.id)) return;
+    resolvingIdsRef.current.add(conflict.id);
+    setResolvingIds(new Set(resolvingIdsRef.current));
     try {
       await api.resolveConflict(conflict.id, 'acknowledge');
       notify.success('已将该冲突标记为确认已知');
-      await fetchConflicts();
       onConflictsChanged();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '操作失败');
     } finally {
-      setResolvingId((prev) => (prev === conflict.id ? null : prev));
+      resolvingIdsRef.current.delete(conflict.id);
+      setResolvingIds(new Set(resolvingIdsRef.current));
     }
   };
 
   const handleAckAllConflicts = async () => {
+    if (ackingAllRef.current || resolvingIdsRef.current.size > 0) return;
+    ackingAllRef.current = true;
     setAckingAll(true);
     try {
       const res = await api.acknowledgeAllConflicts({ remote_id: remote.id });
@@ -322,11 +315,11 @@ export default function ConnectionHistoryTab({
           ? `已批量确认「${remote.name}」的 ${res.acknowledged} 条待处理冲突`
           : '当前无待处理冲突',
       );
-      await fetchConflicts();
       onConflictsChanged();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '批量确认失败');
     } finally {
+      ackingAllRef.current = false;
       setAckingAll(false);
     }
   };
@@ -633,7 +626,8 @@ export default function ConnectionHistoryTab({
                 theme="light"
                 type="primary"
                 icon={<IconTick />}
-                loading={resolvingId === record.id}
+                loading={resolvingIds.has(record.id)}
+                disabled={ackingAll || resolvingIds.has(record.id)}
                 onClick={() => void handleQuickAckConflict(record)}
               >
                 确认
@@ -819,8 +813,9 @@ export default function ConnectionHistoryTab({
                 <Dropdown.Menu>
                   <Dropdown.Item
                     icon={<IconTick />}
-                    disabled={ackingAll}
+                    disabled={ackingAll || resolvingIds.size > 0}
                     onClick={() => {
+                      if (ackingAll || resolvingIds.size > 0) return;
                       Modal.confirm({
                         title: `确认「${remote.name}」下的全部待处理冲突？`,
                         content:
@@ -889,7 +884,7 @@ export default function ConnectionHistoryTab({
           }
           onClick={() => {
             if (subView === 'logs') void queryClient.resetQueries({ queryKey: logsQueryKey, exact: true });
-            else if (subView === 'conflicts') void fetchConflicts();
+            else if (subView === 'conflicts') void conflictQuery.refetch();
             else void fetchRuns();
           }}
         />
@@ -1095,7 +1090,9 @@ export default function ConnectionHistoryTab({
         {/* Sub-view 2: Conflicts */}
         {subView === 'conflicts' && (
           <>
-            {conflictsLoading && conflicts.length === 0 ? (
+            {conflictQuery.isError ? (
+              <Text type="danger">加载同步冲突失败，请刷新重试</Text>
+            ) : conflictsLoading && conflicts.length === 0 ? (
               showCardLayout ? (
                 <ListSkeleton rows={4} />
               ) : (
@@ -1175,7 +1172,8 @@ export default function ConnectionHistoryTab({
                                   theme="light"
                                   type="primary"
                                   icon={<IconTick />}
-                                  loading={resolvingId === record.id}
+                                  loading={resolvingIds.has(record.id)}
+                                  disabled={ackingAll || resolvingIds.has(record.id)}
                                   onClick={() => void handleQuickAckConflict(record)}
                                 >
                                   确认已知

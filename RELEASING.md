@@ -33,7 +33,7 @@ scripts/release 0.26.0 --bump
 7. 生成 `SHA256SUMS`、`release-manifest.json`、`RELEASE_NOTES.md`。
 8. 打 tag、推送、创建 draft release、校验资产后正式发布。
 
-当前沿用 `--nosign` 打包；如需正式签名，在发布机上配置 fnpack 证书后移除 `release-build.sh` 中的 `FNPACK_BUILD_FLAGS`。
+发布前用 `fnpack cert status` 确认证书有效。默认由 `stage-fpk.sh` 检查证书并调用 fnpack 签名，未检测到证书时使用 `--nosign` 打包。设置 `FNPACK_BUILD_FLAGS` 可覆盖默认参数。
 
 ## 产物
 

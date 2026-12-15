@@ -51,6 +51,7 @@ type mockWPS struct {
 	uploadMethod      string
 	formData          map[string]string
 	duplicateMoveOnce bool
+	uploadStatus      int // when non-zero, uploads fail with this status before reading the body
 }
 
 func newMockWPS(t *testing.T) (*mockWPS, *httptest.Server) {
@@ -422,6 +423,11 @@ func (m *mockWPS) serveV3(w http.ResponseWriter, r *http.Request, segments []str
 
 func (m *mockWPS) serveData(w http.ResponseWriter, r *http.Request, path string) {
 	if strings.HasPrefix(path, "/upload/") {
+		if m.uploadStatus != 0 {
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(m.uploadStatus)
+			return
+		}
 		m.uploadCK = r.Header.Get("Cookie")
 		m.uploadUA = r.Header.Get("User-Agent")
 		name, _ := url.PathUnescape(strings.TrimPrefix(path, "/upload/"))

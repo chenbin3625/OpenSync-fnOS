@@ -136,7 +136,7 @@ func TestScanRemoteQuarantinesUnmatchedSwapWithIncompleteBaseline(t *testing.T) 
 			RemoteID:  "missing-fid",
 		},
 	}
-	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{}, false, false)
+	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, baseline, FileSizeFilter{}, false, false, true)
 	if err != nil {
 		t.Fatalf("ambiguous swap must be quarantined, got error: %v", err)
 	}
@@ -185,5 +185,29 @@ func TestScanRemotePartialDirsKeepsRestoredSwapTarget(t *testing.T) {
 	}
 	if _, ok := backend.readFile(swap); ok {
 		t.Fatal("swap file still exists after partial scan restore")
+	}
+}
+
+func TestPartialScanDownloadOnlyNeverRecoversSwaps(t *testing.T) {
+	ctx := context.Background()
+	backend := newMockBackend(provider.Capabilities{})
+	backend.seedFile("dir/IMG_0005.jpg", []byte("original"), time.Now().UTC())
+	oldID := remoteNodeID(t, backend, "dir/IMG_0005.jpg")
+	swap := "dir/" + swapTempPrefix + "quark.partial"
+	backend.seedFile(swap, []byte("other"), time.Now().UTC())
+
+	existing := map[string]RemoteEntry{
+		"dir":              {RelPath: "dir", EntryType: EntryDir},
+		"dir/IMG_0005.jpg": {RelPath: "dir/IMG_0005.jpg", EntryType: EntryFile, RemoteID: oldID, Size: int64(len("original"))},
+	}
+	baseline := map[string]BaselineEntry{
+		"dir/IMG_0005.jpg": {RelPath: "dir/IMG_0005.jpg", EntryType: EntryFile, RemoteID: oldID},
+	}
+	_, _, err := scanRemotePartialDirsWithIssues(ctx, backend, provider.Capabilities{}, nil, existing, []string{"dir"}, baseline, FileSizeFilter{}, false, false)
+	if err == nil {
+		t.Fatal("expected error when recoverSwaps=false encounters remote swap")
+	}
+	if got, ok := backend.readFile(swap); !ok || string(got) != "other" {
+		t.Fatalf("download_only partial scan mutated remote swap: ok=%v got=%q", ok, string(got))
 	}
 }

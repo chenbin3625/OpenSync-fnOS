@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Button,
@@ -9,6 +9,7 @@ import {
   Input,
   InputNumber,
   List,
+  Modal,
   Popconfirm,
   Progress,
   Row,
@@ -56,7 +57,7 @@ import {
 import { notify } from '../../lib/notify';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import ConfigBackupModal, { type ConfigBackupMode } from './ConfigBackupModal';
-import NotificationSettingsPanel from './NotificationSettingsPanel';
+import NotificationSettingsPanel, { type NotificationSettingsState } from './NotificationSettingsPanel';
 import { operationsApi } from '../../lib/operationsApi';
 import { useViewport } from '../../lib/useViewport';
 import ScheduleGrid7x24 from '../ScheduleGrid7x24';
@@ -205,12 +206,14 @@ export default function GlobalSettingsModal({
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab);
-  const [form, setForm] = useState<AppSettings>(() => normalizeSettings());
-  const { result: proxyTest, testing: testingProxy, run: runProxyTest } = useConnectivityTest<
-    Awaited<ReturnType<typeof api.testProxy>>
-  >(visible && activeTab === 'network' ? form.proxy_url.trim() : null);
-  const proxyResults = proxyTest?.results ?? null;
-  const testedProxyUrl = proxyTest?.proxy_url ?? '';
+  const [notificationsVisited, setNotificationsVisited] = useState<boolean>(
+    initialTab === 'notifications',
+  );
+  const [notificationState, setNotificationState] = useState<NotificationSettingsState>({
+    dirty: false,
+    saving: false,
+  });
+  const [draft, setDraft] = useState<AppSettings | null>(null);
   const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
   const [includeDiagnosticDetails, setIncludeDiagnosticDetails] = useState(false);
@@ -223,6 +226,16 @@ export default function GlobalSettingsModal({
     queryFn: api.getSettings,
     enabled: visible,
   });
+
+  const normalizedSaved = useMemo(() => normalizeSettings(savedSettings), [savedSettings]);
+  const normalizedSavedJson = useMemo(() => JSON.stringify(normalizedSaved), [normalizedSaved]);
+  const form = draft ?? normalizedSaved;
+
+  const { result: proxyTest, testing: testingProxy, run: runProxyTest } = useConnectivityTest<
+    Awaited<ReturnType<typeof api.testProxy>>
+  >(visible && activeTab === 'network' ? form.proxy_url.trim() : null);
+  const proxyResults = proxyTest?.results ?? null;
+  const testedProxyUrl = proxyTest?.proxy_url ?? '';
 
   const {
     data: sysInfo,
@@ -249,15 +262,44 @@ export default function GlobalSettingsModal({
   });
 
   useEffect(() => {
-    if (visible && savedSettings) {
-      setForm(normalizeSettings(savedSettings));
+    if (!visible) {
+      setDraft(null);
+      setNotificationsVisited(false);
+      setNotificationState({ dirty: false, saving: false });
+      return;
     }
-  }, [visible, savedSettings]);
+    setActiveTab(initialTab);
+    if (initialTab === 'notifications') {
+      setNotificationsVisited(true);
+    }
+  }, [visible, initialTab]);
 
-  const normalizedSaved = useMemo(() => normalizeSettings(savedSettings), [savedSettings]);
-  const isDirty = savedSettings
-    ? JSON.stringify(form) !== JSON.stringify(normalizedSaved)
-    : false;
+  useEffect(() => {
+    if (visible && activeTab === 'notifications') {
+      setNotificationsVisited(true);
+    }
+  }, [visible, activeTab]);
+
+  const isDirty = useMemo(
+    () => Boolean(savedSettings && draft !== null && JSON.stringify(draft) !== normalizedSavedJson),
+    [savedSettings, draft, normalizedSavedJson],
+  );
+
+  useEffect(() => {
+    if (savedSettings && draft !== null && !isDirty) {
+      setDraft(null);
+    }
+  }, [savedSettings, draft, isDirty]);
+
+  const setForm = useCallback(
+    (updater: (prev: AppSettings) => AppSettings) => {
+      setDraft((prev) => {
+        const next = updater(prev ?? normalizedSaved);
+        return JSON.stringify(next) === normalizedSavedJson ? null : next;
+      });
+    },
+    [normalizedSaved, normalizedSavedJson],
+  );
 
   const schedule = form.bandwidth_schedule ?? DEFAULT_SCHEDULE;
   const { categories: fileCategories } = useFileCategories(visible);
@@ -291,10 +333,10 @@ export default function GlobalSettingsModal({
 
   const saveMutation = useMutation({
     mutationFn: (payload: AppSettings) => api.saveSettings(payload),
-    onSuccess: (updated) => {
-      const next = normalizeSettings(updated);
-      setForm(next);
+    onSuccess: async (updated, submitted) => {
+      await queryClient.cancelQueries({ queryKey: ['settings'], exact: true });
       queryClient.setQueryData(['settings'], updated);
+      setDraft((current) => (current === submitted ? null : current));
       queryClient.invalidateQueries({ queryKey: ['tasks'] });
       notify.success('全局设置已保存');
       onSaved();
@@ -574,6 +616,45 @@ export default function GlobalSettingsModal({
 
   const cardHeaderStyle = { padding: isMobile ? '10px 12px' : '12px 16px' };
   const cardBodyStyle = { padding: isMobile ? '12px' : '16px' };
+  const isNotificationsTab = activeTab === 'notifications';
+  const anySaving = saveMutation.isPending || notificationState.saving;
+  const anyDirty = isDirty || notificationState.dirty;
+
+  const handleRequestClose = () => {
+    if (anySaving) return;
+    if (!anyDirty) {
+      onCancel();
+      return;
+    }
+    Modal.confirm({
+      title: '放弃未保存的更改？',
+      content:
+        notificationState.dirty && isDirty
+          ? '全局设置与通知设置还有未保存的更改。关闭后，这些修改将丢失。'
+          : notificationState.dirty
+            ? '通知设置还有未保存的更改。关闭后，这些修改将丢失。'
+            : '当前设置还有未保存的更改。关闭后，这些修改将丢失。',
+      okText: '放弃更改',
+      okType: 'danger',
+      cancelText: '继续编辑',
+      onOk: () => onCancel(),
+    });
+  };
+
+  const handleSaveGlobalSettings = () => {
+    if (notificationState.dirty) {
+      Modal.confirm({
+        title: '通知设置尚未保存',
+        content: '保存全局设置并关闭抽屉后，通知标签页中未保存的更改将丢失。',
+        okText: '保存全局设置并关闭',
+        okType: 'danger',
+        cancelText: '返回检查',
+        onOk: () => saveMutation.mutate(form),
+      });
+      return;
+    }
+    saveMutation.mutate(form);
+  };
 
   return (
     <SideSheet
@@ -582,26 +663,52 @@ export default function GlobalSettingsModal({
       placement="right"
       width="min(860px, 100vw)"
       className="cs-app-drawer"
-      onCancel={saveMutation.isPending ? undefined : onCancel}
+      closable={!anySaving}
+      maskClosable={!anySaving}
+      closeOnEsc={!anySaving}
+      onCancel={anySaving ? undefined : handleRequestClose}
       bodyStyle={{ paddingTop: 4 }}
       footer={
         <div className="cs-modal-footer">
-          <Space spacing={8}>
-            {isDirty && (
-              <Tag size="small" color="amber" type="light">
-                有未保存的更改
-              </Tag>
+          <Space spacing={8} wrap>
+            {isNotificationsTab ? (
+              <>
+                {notificationState.dirty && (
+                  <Tag size="small" color="amber" type="light">
+                    通知有未保存的更改
+                  </Tag>
+                )}
+                {isDirty && (
+                  <Tag size="small" color="amber" type="light">
+                    其他标签页有未保存的设置
+                  </Tag>
+                )}
+              </>
+            ) : (
+              <>
+                {isDirty && (
+                  <Tag size="small" color="amber" type="light">
+                    有未保存的更改
+                  </Tag>
+                )}
+                {notificationState.dirty && (
+                  <Tag size="small" color="amber" type="light">
+                    通知有未保存的更改
+                  </Tag>
+                )}
+              </>
             )}
           </Space>
 
           <Space spacing={8} wrap>
-            {isDirty && (
+            {!isNotificationsTab && isDirty && (
               <Button
                 theme="borderless"
                 type="tertiary"
                 icon={<IconRefresh />}
+                disabled={saveMutation.isPending}
                 onClick={() => {
-                  setForm(normalizedSaved);
+                  setDraft(null);
                   notify.info('已还原未保存的更改');
                 }}
               >
@@ -611,20 +718,22 @@ export default function GlobalSettingsModal({
             <Button
               theme="borderless"
               type="tertiary"
-              disabled={saveMutation.isPending}
-              onClick={onCancel}
+              disabled={anySaving}
+              onClick={handleRequestClose}
             >
               取消
             </Button>
-            <Button
-              theme="solid"
-              type="primary"
-              loading={saveMutation.isPending}
-              disabled={settingsLoading && !savedSettings}
-              onClick={() => saveMutation.mutate(form)}
-            >
-              保存设置
-            </Button>
+            {!isNotificationsTab && (
+              <Button
+                theme="solid"
+                type="primary"
+                loading={saveMutation.isPending}
+                disabled={(settingsLoading && !savedSettings) || notificationState.saving}
+                onClick={handleSaveGlobalSettings}
+              >
+                保存设置
+              </Button>
+            )}
           </Space>
         </div>
       }
@@ -1340,9 +1449,16 @@ export default function GlobalSettingsModal({
             </div>
           </TabPane>
 
-          {/* Tab 5: System & Maintenance */}
+          {/* Tab 5: Notifications */}
           <TabPane itemKey="notifications" tab="通知">
-            {activeTab === 'notifications' && <div className="cs-modal-tab-body"><NotificationSettingsPanel /></div>}
+            {visible && notificationsVisited && (
+              <div
+                className="cs-modal-tab-body"
+                style={{ display: activeTab === 'notifications' ? undefined : 'none' }}
+              >
+                <NotificationSettingsPanel onStateChange={setNotificationState} />
+              </div>
+            )}
           </TabPane>
           <TabPane itemKey="system" tab="系统与维护">
             <div className="cs-modal-tab-body" style={{ gap: 16 }}>

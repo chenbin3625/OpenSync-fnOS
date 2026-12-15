@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Banner, Button, Checkbox, Input, Pagination, SideSheet, Space, Spin, Typography } from '@douyinfe/semi-ui';
 import { api, type SyncTaskItem } from '../../lib/api';
 import { formatBytes, formatTimestamp } from '../../lib/format';
@@ -19,6 +19,7 @@ interface SafetyModalProps {
 
 export default function TaskTransferSafetyModal({ task, view, onClose, onChanged }: SafetyModalProps) {
   const { isMobile } = useViewport();
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
@@ -38,6 +39,20 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
     enabled: view === 'trash',
     retry: false,
   });
+  useEffect(() => {
+    if (!trash.data || offset <= 0 || trash.data.items.length > 0) return;
+    if (trash.data.total <= 0) {
+      setOffset(0);
+      setSelected([]);
+      return;
+    }
+    const limit = trash.data.limit > 0 ? trash.data.limit : 50;
+    const clamped = Math.floor((trash.data.total - 1) / limit) * limit;
+    if (clamped !== offset) {
+      setOffset(clamped);
+      setSelected([]);
+    }
+  }, [trash.data, offset]);
   const capacity = useQuery({
     queryKey: ['task-capacity', task.id],
     queryFn: ({ signal }) => transferSafetyApi.capacity(task.id, signal),
@@ -67,7 +82,7 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
       restoreRequest.current = null;
       setBusy(false);
       setSelected([]);
-      void trash.refetch();
+      void queryClient.invalidateQueries({ queryKey: ['task-trash', task.id] });
     }
   };
 
@@ -140,9 +155,18 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
                 </div>
               ))}
             </div>
-            {trash.data && trash.data.total > trash.data.limit && (
-              <Pagination total={trash.data.total} pageSize={trash.data.limit} currentPage={Math.floor(offset / trash.data.limit) + 1}
-                onPageChange={(page) => { if (!busy) { setOffset((page - 1) * (trash.data?.limit ?? 50)); setSelected([]); } }} />
+            {trash.data && (trash.data.total > trash.data.limit || offset > 0) && (
+              <Pagination
+                total={trash.data.total}
+                pageSize={trash.data.limit}
+                currentPage={Math.floor(offset / (trash.data.limit || 50)) + 1}
+                onPageChange={(page) => {
+                  if (!busy) {
+                    setOffset((page - 1) * (trash.data?.limit || 50));
+                    setSelected([]);
+                  }
+                }}
+              />
             )}
             {task.mode === 'mirror_download' && (
               <Banner type="warning" fullMode={false} closeIcon={null} description="优先恢复到镜像目录之外。恢复到镜像范围内时，下一次镜像运行可能再次清理这些文件。" />

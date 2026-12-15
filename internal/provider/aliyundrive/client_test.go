@@ -76,6 +76,10 @@ type mockAliyunServer struct {
 	trashCalls         atomic.Int32
 	deleteCalls        atomic.Int32
 	updateCalls        atomic.Int32
+	failUpdateAt       int32
+	loseUpdateAt       int32
+	failTrashAt        int32
+	onUpdateSuccess    func(call int32, fileID, name string)
 	moveCalls          atomic.Int32
 	batchCalls         atomic.Int32
 	getUploadURLCalls  atomic.Int32
@@ -694,7 +698,11 @@ func (m *mockAliyunServer) handleUpdate(w http.ResponseWriter, r *http.Request) 
 	if _, ok := m.checkAuth(w, r); !ok {
 		return
 	}
-	m.updateCalls.Add(1)
+	call := m.updateCalls.Add(1)
+	if call == m.failUpdateAt {
+		m.writeJSON(w, http.StatusBadRequest, apiErrResp{Code: "BadRequest", Message: "rename failed"})
+		return
+	}
 	var body struct {
 		DriveID string `json:"drive_id"`
 		FileID  string `json:"file_id"`
@@ -715,6 +723,13 @@ func (m *mockAliyunServer) handleUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	n.Name = body.Name
 	n.ModTime = time.Now().UTC().Truncate(time.Second)
+	if m.onUpdateSuccess != nil {
+		m.onUpdateSuccess(call, body.FileID, body.Name)
+	}
+	if call == m.loseUpdateAt {
+		m.writeJSON(w, http.StatusBadRequest, apiErrResp{Code: "BadRequest", Message: "lost rename result"})
+		return
+	}
 	typ := "file"
 	if n.IsDir {
 		typ = "folder"
@@ -850,7 +865,11 @@ func (m *mockAliyunServer) handleDelete(w http.ResponseWriter, r *http.Request, 
 	if permanent {
 		m.deleteCalls.Add(1)
 	} else {
-		m.trashCalls.Add(1)
+		call := m.trashCalls.Add(1)
+		if call == m.failTrashAt {
+			m.writeJSON(w, http.StatusInternalServerError, apiErrResp{Code: "InternalError", Message: "trash failed"})
+			return
+		}
 	}
 	var body struct {
 		DriveID string `json:"drive_id"`
@@ -1292,6 +1311,25 @@ func TestPutRapidUploadProofCodeAndUploadSource(t *testing.T) {
 	}
 }
 
+func TestCreateConflictPreservesConcurrentFile(t *testing.T) {
+	mock := newMockAliyunServer(t)
+	original := mock.addFile("root", "target", []byte("concurrent"))
+	client, err := NewClient(provider.AliyunDriveOptions{
+		AccessToken: mock.validAccessToken, DriveID: "drive-resource", APIBaseURL: mock.url(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_, _, err = client.createFileWithRapid(t.Context(), "drive-resource", "root", "target",
+		bytes.NewReader([]byte("new")), 3, time.Now(), 1, "")
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if !errors.Is(err, provider.ErrRemoteChanged) || mock.trashCalls.Load() != 0 || mock.findChildLocked("root", "target") != original {
+		t.Fatalf("create conflict did not protect concurrent file: %v", err)
+	}
+}
+
 func TestPutMultipartUploadURLRenewalResumeZeroByteAndOverwrite(t *testing.T) {
 	t.Run("multipart_and_url_renewal", func(t *testing.T) {
 		mock := newMockAliyunServer(t)
@@ -1346,6 +1384,7 @@ func TestPutMultipartUploadURLRenewalResumeZeroByteAndOverwrite(t *testing.T) {
 
 	t.Run("multipart_resume", func(t *testing.T) {
 		mock := newMockAliyunServer(t)
+		original := mock.addFile("root", "resume.bin", []byte("original"))
 		// Force part 2 to fail permanently on the first attempt so part 1 persists in resume state.
 		mock.failPartAlways[2] = http.StatusBadRequest
 
@@ -1369,6 +1408,13 @@ func TestPutMultipartUploadURLRenewalResumeZeroByteAndOverwrite(t *testing.T) {
 
 		if _, err := client.Put(ctx, "resume.bin", bytes.NewReader(payload), int64(len(payload)), modTime); err == nil {
 			t.Fatal("expected first Put attempt to fail on part 2")
+		}
+
+		mock.mu.Lock()
+		kept := mock.findChildLocked("root", "resume.bin") == original && string(original.Data) == "original"
+		mock.mu.Unlock()
+		if !kept || mock.trashCalls.Load() != 0 {
+			t.Fatal("failed multipart overwrite removed the original")
 		}
 
 		// Verify resume state file was persisted with part 1 recorded as done.
@@ -1405,6 +1451,46 @@ func TestPutMultipartUploadURLRenewalResumeZeroByteAndOverwrite(t *testing.T) {
 		}
 	})
 
+	for _, failure := range []string{"publish_failure", "first_rename_result_lost", "second_rename_result_lost"} {
+		t.Run(failure, func(t *testing.T) {
+			mock := newMockAliyunServer(t)
+			original := mock.addFile("root", "target", []byte("original"))
+			switch failure {
+			case "publish_failure":
+				mock.failUpdateAt = 2
+			case "first_rename_result_lost":
+				mock.loseUpdateAt = 1
+			case "second_rename_result_lost":
+				mock.loseUpdateAt = 2
+			}
+			client, err := NewClient(provider.AliyunDriveOptions{
+				AccessToken: mock.validAccessToken, DriveID: "drive-resource", APIBaseURL: mock.url(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			entry, err := client.Put(context.Background(), "target", bytes.NewReader([]byte("new")), 3, time.Now())
+			if failure == "second_rename_result_lost" {
+				mock.mu.Lock()
+				defer mock.mu.Unlock()
+				dest := mock.findChildLocked("root", "target")
+				if err != nil || dest == nil || dest.FileID != entry.RemoteID || string(dest.Data) != "new" {
+					t.Fatalf("committed rename lost: %+v, %v", entry, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected publish failure")
+			}
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			if mock.findChildLocked("root", "target") != original || string(original.Data) != "original" {
+				t.Fatal("failed publish did not restore the original")
+			}
+		})
+	}
+
 	t.Run("zero_byte_and_overwrite", func(t *testing.T) {
 		mock := newMockAliyunServer(t)
 		mock.addFile("root", "target.txt", []byte("old-content"))
@@ -1435,7 +1521,7 @@ func TestPutMultipartUploadURLRenewalResumeZeroByteAndOverwrite(t *testing.T) {
 			t.Fatalf("Put overwrite failed: %v", err)
 		}
 		if mock.trashCalls.Load() < 1 {
-			t.Fatalf("expected existing file to be trashed before check_name_mode=refuse create")
+			t.Fatalf("expected existing file to be trashed after successful replacement")
 		}
 		if overwritten.Size != int64(len(newContent)) {
 			t.Fatalf("unexpected overwritten size: %d", overwritten.Size)
@@ -2014,5 +2100,86 @@ func TestBatchDeleteAndMoveIfUnchanged(t *testing.T) {
 		if node := mock.nodes[e.RemoteID]; node == nil || node.ParentFileID != dst.FileID {
 			t.Fatalf("file %s not moved to dst", e.RemoteID)
 		}
+	}
+}
+
+func TestPublishOverwriteNeverTrashesMovedOriginal(t *testing.T) {
+	mock := newMockAliyunServer(t)
+	archive := mock.addDir("root", "archive")
+	orig := mock.addFile("root", "report.txt", []byte("original-content"))
+	mock.onUpdateSuccess = func(call int32, fileID, name string) {
+		// Right after publishing staged -> report.txt (2nd rename), another client moves the backup to archive/.
+		if call == 2 {
+			if n, ok := mock.nodes[orig.FileID]; ok {
+				n.ParentFileID = archive.FileID
+				n.Name = "kept.txt"
+			}
+		}
+	}
+
+	client, err := NewClient(provider.AliyunDriveOptions{
+		AccessToken: mock.validAccessToken,
+		DriveID:     "drive-resource",
+		APIBaseURL:  mock.url(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	_, err = client.Put(context.Background(), "report.txt", bytes.NewReader([]byte("replacement")), int64(len("replacement")), time.Now())
+	if !errors.Is(err, provider.ErrRecoveryRequired) {
+		t.Fatalf("Put when original moved out before trash = %v, want ErrRecoveryRequired", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if mock.trashCalls.Load() != 0 {
+		t.Fatalf("expected 0 trash calls for moved original, got %d", mock.trashCalls.Load())
+	}
+	if moved := mock.nodes[orig.FileID]; moved == nil || moved.ParentFileID != archive.FileID || moved.Name != "kept.txt" {
+		t.Fatalf("moved original was corrupted or deleted: %+v", moved)
+	}
+}
+
+func TestResumableOverwriteRetriesAfterPublishAndTrashFailure(t *testing.T) {
+	mock := newMockAliyunServer(t)
+	mock.addFile("root", "doc.bin", []byte("old-version"))
+	// Fail the first publish rename (1st update call) AND fail cleanup trash (1st trash call),
+	// leaving the staged upload file behind on the server.
+	mock.failUpdateAt = 1
+	mock.failTrashAt = 1
+
+	client, err := NewClient(provider.AliyunDriveOptions{
+		AccessToken: mock.validAccessToken,
+		DriveID:     "drive-resource",
+		APIBaseURL:  mock.url(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	resumePath := filepath.Join(t.TempDir(), "resume.json")
+	ctx := provider.WithUploadResumePath(context.Background(), resumePath)
+	payload := []byte("new-version-payload")
+	modTime := time.Now().UTC().Truncate(time.Second)
+
+	if _, err := client.Put(ctx, "doc.bin", bytes.NewReader(payload), int64(len(payload)), modTime); err == nil {
+		t.Fatal("expected first overwrite Put to fail when publish rename fails")
+	}
+
+	// Retry with the exact same resumePath and file: must succeed cleanly instead of deadlocking on AlreadyExist.File.
+	entry, err := client.Put(ctx, "doc.bin", bytes.NewReader(payload), int64(len(payload)), modTime)
+	if err != nil {
+		t.Fatalf("retry resumable overwrite Put failed: %v", err)
+	}
+	if entry.Size != int64(len(payload)) {
+		t.Fatalf("unexpected retry entry: %+v", entry)
+	}
+	mock.mu.Lock()
+	got := mock.findChildLocked("root", "doc.bin")
+	mock.mu.Unlock()
+	if got == nil || string(got.Data) != string(payload) {
+		t.Fatalf("final doc.bin = %+v, want %q", got, string(payload))
 	}
 }

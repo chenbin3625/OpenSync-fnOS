@@ -475,6 +475,12 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		finish(RunStatusFailed, fmt.Sprintf("validate local path after open: %v", err))
 		return
 	}
+	// Reconcile before loading the baseline so a renumbered device does not
+	// show up as every file having been replaced.
+	if _, err := ReconcileLocalRoot(runCtx, s.store, spec.ID, spec.localRootBinding(), localRoot); err != nil {
+		finish(RunStatusFailed, err.Error())
+		return
+	}
 
 	var (
 		backend      provider.Backend
@@ -501,7 +507,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	defer backend.Close()
 
 	caps := backend.Capabilities()
-	crypt := spec.CryptEnabled || cryptEnabled
+	transformed := spec.CryptEnabled || cryptEnabled || spec.CompressionEnabled || caps.CompressionEnabled
 	algo := auditHashAlgo(caps)
 	run.LocalHashAlgo = string(algo)
 	progress.run.LocalHashAlgo = string(algo)
@@ -515,7 +521,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	}
 
 	if run.AuditMode == AuditModeHashlessSample {
-		s.executeHashlessSampleAudit(runCtx, spec, localRoot, backend, caps, crypt, ignore, sizeFilter, baseline, progress, finish)
+		s.executeHashlessSampleAudit(runCtx, spec, localRoot, backend, caps, transformed, ignore, sizeFilter, baseline, progress, finish)
 		return
 	}
 
@@ -588,7 +594,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 			finish(RunStatusCancelled, "校验已取消")
 			return
 		}
-		item := buildAuditItem(run.ID, spec.ID, relPath, localSnap[relPath], remoteSnap[relPath], baseline[relPath], hasBaseline(baseline, relPath), crypt, sizeFilter)
+		item := buildAuditItem(run.ID, spec.ID, relPath, localSnap[relPath], remoteSnap[relPath], baseline[relPath], hasBaseline(baseline, relPath), transformed, sizeFilter)
 		pending = append(pending, item)
 		flushItems(false)
 	}
@@ -1270,7 +1276,7 @@ func buildAuditItem(
 	remote RemoteEntry,
 	base BaselineEntry,
 	hasBase bool,
-	crypt bool,
+	transformed bool,
 	filter FileSizeFilter,
 ) AuditItem {
 	item := AuditItem{RunID: runID, TaskID: taskID, RelPath: relPath, CreatedAt: time.Now().Unix()}
@@ -1302,7 +1308,7 @@ func buildAuditItem(
 		item.Status = AuditItemSkipped
 		item.Reason = local.Reason
 		return item
-	case local == nil && remote.EntryType == EntryFile && filter.Excludes(remote.Size):
+	case local == nil && remote.EntryType == EntryFile && filter.Excludes(remote.filterSize()):
 		item.Status = AuditItemSkipped
 		item.Reason = "文件大小超出任务同步范围"
 		return item
@@ -1328,7 +1334,7 @@ func buildAuditItem(
 	}
 	if !hasBase {
 		item.Status = AuditItemUnverifiable
-		if remote.EntryType == EntryFile && !crypt && local != nil && local.Hash != "" && remote.Hash != "" &&
+		if remote.EntryType == EntryFile && !transformed && local != nil && local.Hash != "" && remote.Hash != "" &&
 			hashAlgoCompatible(string(local.HashAlgo), remote.HashAlgo) && strings.EqualFold(local.Hash, remote.Hash) {
 			item.Reason = "文件尚未纳入同步基准（已确认两端当前哈希一致）"
 		} else {
@@ -1343,7 +1349,7 @@ func buildAuditItem(
 	}
 
 	localVerified, localMismatch, localReason := auditLocalEvidence(local, base)
-	remoteVerified, remoteMismatch, remoteReason := auditRemoteEvidence(remote, base, crypt)
+	remoteVerified, remoteMismatch, remoteReason := auditRemoteEvidence(remote, base, transformed)
 	switch {
 	case localMismatch || remoteMismatch:
 		item.Status = AuditItemMismatch
@@ -1351,7 +1357,7 @@ func buildAuditItem(
 	case localVerified && remoteVerified:
 		item.Status = AuditItemMatch
 		item.Reason = "本地与远端证据均匹配同步基准"
-	case !crypt && remoteVerified && local != nil && local.Hash != "" &&
+	case !transformed && remoteVerified && local != nil && local.Hash != "" &&
 		hashAlgoCompatible(string(local.HashAlgo), remote.HashAlgo) && strings.EqualFold(local.Hash, remote.Hash):
 		item.Status = AuditItemMatch
 		item.Reason = "本地基准缺少哈希；已与远端哈希交叉验证一致"
@@ -1378,11 +1384,12 @@ func auditLocalEvidence(local *auditLocalEntry, base BaselineEntry) (verified, m
 	return true, false, ""
 }
 
-func auditRemoteEvidence(remote RemoteEntry, base BaselineEntry, crypt bool) (verified, mismatch bool, reason string) {
+func auditRemoteEvidence(remote RemoteEntry, base BaselineEntry, transformed bool) (verified, mismatch bool, reason string) {
 	expectedAlgo, expectedHash := base.RemoteHashAlgo, base.RemoteHash
-	if !crypt && expectedHash == "" {
-		// Non-encrypted backends share one plaintext hash namespace, so legacy
-		// baselines may only carry LocalHash. Never do this for crypt remotes.
+	if !transformed && expectedHash == "" {
+		// Non-encrypted, uncompressed backends share one plaintext hash namespace,
+		// so legacy baselines may only carry LocalHash. Never do this for crypt
+		// or compressed remotes.
 		expectedAlgo, expectedHash = base.LocalHashAlgo, base.LocalHash
 	}
 	if remote.Hash != "" && expectedHash != "" {

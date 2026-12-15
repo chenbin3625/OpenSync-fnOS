@@ -588,15 +588,15 @@ func (f *Fs) rcat(ctx context.Context, dstFileName string, in io.ReadCloser, mod
 
 	fs.Debugf(f, "Target remote doesn't support streaming uploads, creating temporary local file")
 	tempFile, err := os.CreateTemp("", "rclone-press-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temporary local FS to spool file: %w", err)
+	}
 	defer func() {
 		// these errors should be relatively uncritical and the upload should've succeeded so it's okay-ish
 		// to ignore them
 		_ = tempFile.Close()
 		_ = os.Remove(tempFile.Name())
 	}()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary local FS to spool file: %w", err)
-	}
 	if _, err = io.Copy(tempFile, in); err != nil {
 		return nil, fmt.Errorf("failed to write temporary local file: %w", err)
 	}
@@ -882,6 +882,9 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
 	oResult, err := do(ctx, o.Object, newFilename)
 	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = moResult.Remove(cleanupCtx)
 		return nil, err
 	}
 	return f.newObject(oResult, moResult, o.meta), nil
@@ -905,6 +908,16 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if !ok {
 		return nil, fs.ErrorCantMove
 	}
+	// Load source metadata before touching any existing destination object.
+	err := o.loadMetadataIfNotLoaded(ctx)
+	if err != nil {
+		return nil, err
+	}
+	originalMetadata := o.mo.Remote()
+	newFilename := makeMetadataName(remote)
+	if newFilename == originalMetadata {
+		return o, nil
+	}
 	// We might be trying to overwrite a file with a newer version but due to size difference the name
 	// is different. Therefore we have to remove the old file first (if it exists).
 	dstFile, err := f.NewObject(ctx, remote)
@@ -919,11 +932,6 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 
 	// Move metadata
-	err = o.loadMetadataIfNotLoaded(ctx)
-	if err != nil {
-		return nil, err
-	}
-	newFilename := makeMetadataName(remote)
 	moResult, err := do(ctx, o.mo, newFilename)
 	if err != nil {
 		return nil, err
@@ -933,6 +941,13 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
 	oResult, err := do(ctx, o.Object, newFilename)
 	if err != nil {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		restored, rollbackErr := do(rollbackCtx, moResult, originalMetadata)
+		if rollbackErr != nil {
+			return nil, fmt.Errorf("move data: %w; restore metadata %q: %w", err, originalMetadata, rollbackErr)
+		}
+		o.mo = restored
 		return nil, err
 	}
 	return f.newObject(oResult, moResult, o.meta), nil

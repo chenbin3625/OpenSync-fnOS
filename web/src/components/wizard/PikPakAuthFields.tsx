@@ -296,7 +296,7 @@ export default function PikPakAuthFields({
       </div>
 
       {onVerify ? (
-        <Button theme="solid" type="primary" loading={verifying} disabled={disabled} onClick={() => void onVerify()}>
+        <Button theme="solid" type="primary" loading={verifying} disabled={disabled || verifying} onClick={() => void onVerify()}>
           测试连接
         </Button>
       ) : null}

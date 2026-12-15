@@ -103,6 +103,8 @@ type Client struct {
 
 	session *provider.WPSSession
 
+	mkdirMu sync.Mutex
+
 	resolveMu sync.Mutex
 	resolved  bool
 	stateMu   sync.RWMutex

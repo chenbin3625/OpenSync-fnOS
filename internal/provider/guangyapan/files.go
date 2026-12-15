@@ -131,11 +131,11 @@ func (c *Client) entryFromItem(parentPath string, item fileItem) (provider.Remot
 }
 
 func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([]provider.RemoteEntry, error) {
-	c.invalidateChildren(parentPath)
+	gen := c.invalidateChildren(parentPath)
 	entries := make([]provider.RemoteEntry, 0, listPageSize)
 	seenIDs := make(map[string]struct{})
 	seenNames := make(map[string]struct{})
-	fetched := 0
+	total := 0
 	for page := 0; page < maxListPages; page++ {
 		env, err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/get_file_list", map[string]any{
 			"parentId": parentID,
@@ -178,22 +178,19 @@ func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([
 				seenIDs[entry.RemoteID] = struct{}{}
 			}
 			seenNames[nameKey] = struct{}{}
-			c.cacheEntry(entry.RelPath, entry)
 			entries = append(entries, entry)
 			added++
 		}
-		fetched += len(data.List)
-		if len(data.List) < listPageSize {
-			break
+		total = max(total, data.Total)
+		if total > 0 && len(entries) >= total || total == 0 && len(data.List) < listPageSize {
+			c.cacheEntriesIfUnchanged(gen, entries)
+			return entries, nil
 		}
-		if data.Total > 0 && fetched >= data.Total {
-			break
-		}
-		if page > 0 && len(data.List) > 0 && added == 0 {
-			break
+		if added == 0 {
+			return nil, fmt.Errorf("光鸭云盘目录 %q 分页无进展，已读取 %d 项，预期 %d 项", parentPath, len(entries), total)
 		}
 	}
-	return entries, nil
+	return nil, fmt.Errorf("光鸭云盘目录 %q 超出分页限制", parentPath)
 }
 
 // verifyFolder checks that parentID is listable without walking the whole tree.
@@ -243,7 +240,7 @@ func (c *Client) resolvePath(ctx context.Context, remotePath string, fresh bool)
 		return entry, nil
 	}
 	parentPath, base := splitParentBase(clean)
-	parent, err := c.resolvePath(ctx, parentPath, false)
+	parent, err := c.resolvePath(ctx, parentPath, fresh)
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
@@ -512,6 +509,11 @@ func (c *Client) deleteObject(ctx context.Context, entry provider.RemoteEntry) e
 	if strings.TrimSpace(entry.RemoteID) == "" {
 		return fmt.Errorf("%w: 光鸭云盘文件 ID 为空", provider.ErrNotFound)
 	}
+	parentPath, _ := splitParentBase(entry.RelPath)
+	defer func() {
+		c.invalidateCache(entry.RelPath)
+		c.invalidateChildren(parentPath)
+	}()
 	env, err := c.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
 		"fileIds": []string{entry.RemoteID},
 	})
@@ -525,9 +527,6 @@ func (c *Client) deleteObject(ctx context.Context, entry provider.RemoteEntry) e
 	if err := c.waitTask(ctx, taskID); err != nil {
 		return err
 	}
-	parentPath, _ := splitParentBase(entry.RelPath)
-	c.invalidateCache(entry.RelPath)
-	c.invalidateChildren(parentPath)
 	return nil
 }
 
@@ -613,6 +612,35 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 	return c.deleteObject(ctx, entry)
 }
 
+// DeleteIfUnchanged verifies the live entry against expected, checks directory
+// emptiness when deleting a directory, and removes the verified object by ID.
+func (c *Client) DeleteIfUnchanged(ctx context.Context, remotePath string, expected provider.RemoteEntry) error {
+	clean, err := cleanPath(remotePath)
+	if err != nil {
+		return err
+	}
+	if clean == "" {
+		return errors.New("光鸭云盘不允许删除根目录")
+	}
+	entry, err := c.resolvePath(ctx, clean, true)
+	if err != nil {
+		return err
+	}
+	if !provider.MatchesRemoteVersion(expected, entry) {
+		return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, clean)
+	}
+	if entry.IsDir {
+		children, err := c.listFolder(ctx, entry.RemoteID, clean)
+		if err != nil {
+			return err
+		}
+		if len(children) != 0 {
+			return fmt.Errorf("%w: directory %q is no longer empty", provider.ErrRemoteChanged, clean)
+		}
+	}
+	return c.deleteObject(ctx, entry)
+}
+
 // Move implements provider.Backend, supporting cross-directory moves and renames.
 func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	src, err := cleanPath(srcPath)
@@ -629,7 +657,10 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if src == dst {
 		return nil
 	}
-	srcEntry, err := c.resolvePath(ctx, src, provider.FreshMetadataRequired(ctx))
+	if strings.HasPrefix(dst, src+"/") {
+		return fmt.Errorf("光鸭云盘不允许将目录 %q 移动到其子路径 %q", src, dst)
+	}
+	srcEntry, err := c.resolvePath(ctx, src, true)
 	if err != nil {
 		return err
 	}
@@ -638,13 +669,20 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if !validObjectName(dstBase) {
 		return fmt.Errorf("无效的光鸭云盘目标名称: %q", dstBase)
 	}
-	dstParentEntry, err := c.resolvePath(ctx, dstParent, provider.FreshMetadataRequired(ctx))
+	dstParentEntry, err := c.resolvePath(ctx, dstParent, true)
 	if err != nil {
 		return err
 	}
 	if !dstParentEntry.IsDir {
 		return fmt.Errorf("%w: 移动目标父路径不是目录", provider.ErrNotFound)
 	}
+
+	defer func() {
+		c.invalidateCache(src)
+		c.invalidateCache(dst)
+		c.invalidateChildren(srcParent)
+		c.invalidateChildren(dstParent)
+	}()
 
 	updated := srcEntry
 	if srcParent != dstParent {
@@ -669,10 +707,6 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 			return err
 		}
 	}
-	c.invalidateCache(src)
-	c.invalidateCache(dst)
-	c.invalidateChildren(srcParent)
-	c.invalidateChildren(dstParent)
 	return nil
 }
 
@@ -722,10 +756,25 @@ func (c *Client) DeltaList(context.Context, string) ([]provider.DeltaChange, str
 	return nil, "", false, provider.ErrUnsupported
 }
 
+func (c *Client) cacheNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) effectiveCacheTTL() time.Duration {
+	if c.cacheTTL > 0 {
+		return c.cacheTTL
+	}
+	return defaultCacheTTL
+}
+
 func (c *Client) invalidateCache(prefix string) {
 	prefix = strings.TrimRight(prefix, "/")
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+	c.cacheGen++
 	if c.pathCache == nil {
 		return
 	}
@@ -740,21 +789,45 @@ func (c *Client) invalidateCache(prefix string) {
 	}
 }
 
-func (c *Client) invalidateChildren(parent string) {
+func (c *Client) invalidateChildren(parent string) uint64 {
 	parent = strings.TrimRight(parent, "/")
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+	c.cacheGen++
+	gen := c.cacheGen
 	if c.pathCache == nil {
-		return
+		return gen
 	}
 	if parent == "" {
 		clear(c.pathCache)
-		return
+		return gen
 	}
 	childPrefix := parent + "/"
 	for key := range c.pathCache {
 		if strings.HasPrefix(key, childPrefix) {
 			delete(c.pathCache, key)
+		}
+	}
+	return gen
+}
+
+func (c *Client) cacheEntriesIfUnchanged(gen uint64, entries []provider.RemoteEntry) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.cacheGen != gen {
+		return
+	}
+	if c.pathCache == nil {
+		c.pathCache = make(map[string]cachedPathEntry)
+	}
+	expireAt := c.cacheNow().Add(c.effectiveCacheTTL())
+	for _, entry := range entries {
+		if entry.RelPath == "" {
+			continue
+		}
+		c.pathCache[entry.RelPath] = cachedPathEntry{
+			entry:    entry,
+			expireAt: expireAt,
 		}
 	}
 }
@@ -766,9 +839,12 @@ func (c *Client) cacheEntry(path string, entry provider.RemoteEntry) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.pathCache == nil {
-		c.pathCache = make(map[string]provider.RemoteEntry)
+		c.pathCache = make(map[string]cachedPathEntry)
 	}
-	c.pathCache[path] = entry
+	c.pathCache[path] = cachedPathEntry{
+		entry:    entry,
+		expireAt: c.cacheNow().Add(c.effectiveCacheTTL()),
+	}
 }
 
 func (c *Client) cachedEntry(path string, fresh bool) (provider.RemoteEntry, bool) {
@@ -777,6 +853,13 @@ func (c *Client) cachedEntry(path string, fresh bool) (provider.RemoteEntry, boo
 	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	entry, ok := c.pathCache[path]
-	return entry, ok
+	cached, ok := c.pathCache[path]
+	if !ok {
+		return provider.RemoteEntry{}, false
+	}
+	if !cached.expireAt.IsZero() && !c.cacheNow().Before(cached.expireAt) {
+		delete(c.pathCache, path)
+		return provider.RemoteEntry{}, false
+	}
+	return cached.entry, true
 }

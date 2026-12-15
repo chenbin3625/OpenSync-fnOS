@@ -21,10 +21,12 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
-// Compile-time checks that *Client implements provider.Backend and provider.PacerProvider.
+// Compile-time checks that *Client implements provider.Backend, provider.PacerProvider,
+// and provider.VersionedMover.
 var (
-	_ provider.Backend       = (*Client)(nil)
-	_ provider.PacerProvider = (*Client)(nil)
+	_ provider.Backend        = (*Client)(nil)
+	_ provider.PacerProvider  = (*Client)(nil)
+	_ provider.VersionedMover = (*Client)(nil)
 )
 
 // Client implements provider.Backend for 115 Open and Cookie connections.
@@ -504,8 +506,33 @@ func (c *Client) deletePath(ctx context.Context, remotePath string, expected *pr
 // Move implements provider.Backend:
 //   - Same-directory rename uses /open/ufile/update
 //   - Cross-directory move (same name) uses /open/ufile/move
-//   - Cross-directory move + rename combines /open/ufile/move and /open/ufile/update
+//   - Cross-directory move + rename stages via a unique temp name before move+rename
+//
+// Overwrites never delete an existing destination before the move/rename
+// succeeds; instead the destination is renamed to a unique backup and rolled
+// back if any subsequent step fails.
 func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
+	return c.movePath(ctx, srcPath, dstPath, true, nil)
+}
+
+// MoveIfUnchanged implements provider.VersionedMover by verifying the source
+// version and destination absence freshly and refusing to overwrite any
+// existing destination.
+func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected provider.RemoteEntry) error {
+	return c.movePath(ctx, srcPath, dstPath, false, &expected)
+}
+
+func hasVersionExpectation(expected provider.RemoteEntry) bool {
+	return expected.IsDir ||
+		expected.ETag != "" ||
+		expected.Size != 0 ||
+		expected.RemoteID != "" ||
+		expected.ParentID != "" ||
+		expected.Hash != "" ||
+		!expected.ModTime.IsZero()
+}
+
+func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrite bool, expected *provider.RemoteEntry) error {
 	srcClean := cleanRelPath(srcPath)
 	dstClean := cleanRelPath(dstPath)
 	if srcClean == "" || dstClean == "" {
@@ -515,12 +542,32 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		return fmt.Errorf("pan115 invalid move %q -> %q: source and destination overlap", srcClean, dstClean)
 	}
 
-	srcEntry, err := c.statEntry(provider.WithFreshMetadata(ctx), srcClean)
+	freshCtx := provider.WithFreshMetadata(ctx)
+	srcEntry, err := c.statEntry(freshCtx, srcClean)
 	if err != nil {
+		if expected != nil && hasVersionExpectation(*expected) && errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, srcClean)
+		}
 		return mapError(err)
+	}
+	if expected != nil && hasVersionExpectation(*expected) {
+		if !provider.MatchesRemoteVersion(*expected, entryToRemoteEntry(srcEntry, srcClean)) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, srcClean)
+		}
 	}
 	if srcClean == dstClean {
 		return nil
+	}
+
+	if !overwrite {
+		if existingDst, statErr := c.statEntry(freshCtx, dstClean); statErr == nil {
+			if existingDst.FID == srcEntry.FID {
+				return nil
+			}
+			return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return mapError(statErr)
+		}
 	}
 
 	srcParentRel := parentRelPath(srcClean)
@@ -532,7 +579,7 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 
 	dstParentFID := srcEntry.ParentFID
 	if dstParentRel != srcParentRel {
-		dstParentFID, err = c.mkdirAll(ctx, dstParentRel)
+		dstParentFID, err = c.mkdirAll(freshCtx, dstParentRel)
 		if err != nil {
 			return mapError(err)
 		}
@@ -545,20 +592,17 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		c.cache.invalidateDir(dstParentFID, dstParentRel)
 	}()
 
-	// Check destination directory for existing entry at dstName (overwrite semantics).
-	dstEntries, err := c.listDirRaw(ctx, dstParentFID)
+	// Check destination directory freshly for existing entry at dstName.
+	dstEntries, err := c.listDirRaw(freshCtx, dstParentFID)
 	if err != nil {
 		return mapError(err)
 	}
 	var dstExisting *Entry
-	var dstHasSrcName bool
 	for i := range dstEntries {
 		if dstEntries[i].Name == dstName {
 			e := dstEntries[i]
 			dstExisting = &e
-		}
-		if dstEntries[i].Name == srcEntry.Name && dstEntries[i].FID != srcEntry.FID {
-			dstHasSrcName = true
+			break
 		}
 	}
 
@@ -566,12 +610,54 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		if dstExisting.FID == srcEntry.FID {
 			return nil
 		}
+		if !overwrite {
+			return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+		}
 		if dstExisting.IsDir {
 			return fmt.Errorf("pan115 cannot overwrite directory %q with %q", dstClean, srcClean)
 		}
-		if err := c.apiDeleteFiles(ctx, dstExisting.FID, dstParentFID); err != nil {
-			return mapError(err)
+	}
+
+	type moveUndo func(context.Context) error
+	var undos []moveUndo
+	rollback := func(cause error) error {
+		if len(undos) == 0 {
+			return cause
 		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		var rbErrs []error
+		for i := len(undos) - 1; i >= 0; i-- {
+			if rbErr := undos[i](rbCtx); rbErr != nil {
+				rbErrs = append(rbErrs, rbErr)
+			}
+		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("%w: pan115 move %q -> %q rollback failed: %w",
+				provider.ErrRecoveryRequired, srcClean, dstClean, errors.Join(append([]error{cause}, rbErrs...)...))
+		}
+		return cause
+	}
+	mapMoveErr := func(err error) error {
+		if !overwrite && isAlreadyExistsError(err) {
+			return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+		}
+		return mapError(err)
+	}
+
+	backupDestination := func() error {
+		if dstExisting == nil {
+			return nil
+		}
+		backupName := pan115SwapBackupPrefix + randomHex(6) + "." + dstName
+		if err := c.apiUpdateFile(ctx, dstExisting.FID, backupName); err != nil {
+			return err
+		}
+		backupFID := dstExisting.FID
+		undos = append(undos, func(rbCtx context.Context) error {
+			return c.apiUpdateFile(rbCtx, backupFID, dstName)
+		})
+		return nil
 	}
 
 	sameParent := srcEntry.ParentFID == dstParentFID
@@ -579,56 +665,60 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 
 	switch {
 	case sameParent && !sameName:
+		if err := backupDestination(); err != nil {
+			return mapError(rollback(err))
+		}
 		if err := c.apiUpdateFile(ctx, srcEntry.FID, dstName); err != nil {
-			return mapError(err)
+			rbErr := rollback(err)
+			if errors.Is(rbErr, provider.ErrRecoveryRequired) {
+				return rbErr
+			}
+			return mapMoveErr(rbErr)
 		}
 	case !sameParent && sameName:
+		if err := backupDestination(); err != nil {
+			return mapError(rollback(err))
+		}
 		if err := c.apiMoveFiles(ctx, srcEntry.FID, dstParentFID); err != nil {
-			return mapError(err)
+			rbErr := rollback(err)
+			if errors.Is(rbErr, provider.ErrRecoveryRequired) {
+				return rbErr
+			}
+			return mapMoveErr(rbErr)
 		}
 	case !sameParent && !sameName:
-		if !dstHasSrcName {
-			// Move to target folder first, then rename.
-			if err := c.apiMoveFiles(ctx, srcEntry.FID, dstParentFID); err != nil {
-				return mapError(err)
-			}
-			if err := c.apiUpdateFile(ctx, srcEntry.FID, dstName); err != nil {
-				return mapError(err)
-			}
-		} else {
-			// Target folder already contains an entry with srcEntry.Name.
-			// Check whether source folder has dstName to avoid collision on pre-rename.
-			srcEntries, err := c.listDirRaw(ctx, srcEntry.ParentFID)
-			if err != nil {
-				return mapError(err)
-			}
-			srcHasDstName := false
-			for _, e := range srcEntries {
-				if e.Name == dstName && e.FID != srcEntry.FID {
-					srcHasDstName = true
-					break
-				}
-			}
-			if !srcHasDstName {
-				if err := c.apiUpdateFile(ctx, srcEntry.FID, dstName); err != nil {
-					return mapError(err)
-				}
-				if err := c.apiMoveFiles(ctx, srcEntry.FID, dstParentFID); err != nil {
-					return mapError(err)
-				}
-			} else {
-				tmpName := ".opensync.tmp." + randomHex(8)
-				if err := c.apiUpdateFile(ctx, srcEntry.FID, tmpName); err != nil {
-					return mapError(err)
-				}
-				if err := c.apiMoveFiles(ctx, srcEntry.FID, dstParentFID); err != nil {
-					return mapError(err)
-				}
-				if err := c.apiUpdateFile(ctx, srcEntry.FID, dstName); err != nil {
-					return mapError(err)
-				}
-			}
+		// Stage with a unique temporary name before moving across directories so
+		// an unrelated dstParent/srcName entry can never be clobbered, and every
+		// intermediate step rolls back cleanly on failure.
+		tmpName := ".opensync.tmp." + randomHex(8)
+		if err := c.apiUpdateFile(ctx, srcEntry.FID, tmpName); err != nil {
+			return mapError(rollback(err))
 		}
+		undos = append(undos, func(rbCtx context.Context) error {
+			return c.apiUpdateFile(rbCtx, srcEntry.FID, srcEntry.Name)
+		})
+		if err := c.apiMoveFiles(ctx, srcEntry.FID, dstParentFID); err != nil {
+			return mapError(rollback(err))
+		}
+		undos = append(undos, func(rbCtx context.Context) error {
+			return c.apiMoveFiles(rbCtx, srcEntry.FID, srcEntry.ParentFID)
+		})
+		if err := backupDestination(); err != nil {
+			return mapError(rollback(err))
+		}
+		if err := c.apiUpdateFile(ctx, srcEntry.FID, dstName); err != nil {
+			rbErr := rollback(err)
+			if errors.Is(rbErr, provider.ErrRecoveryRequired) {
+				return rbErr
+			}
+			return mapMoveErr(rbErr)
+		}
+	}
+
+	if dstExisting != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_ = c.apiDeleteFiles(cleanupCtx, dstExisting.FID, dstParentFID)
+		cancel()
 	}
 
 	return nil
@@ -643,14 +733,9 @@ func (c *Client) DeltaList(ctx context.Context, cursor string) ([]provider.Delta
 
 func (c *Client) listDir(ctx context.Context, parentFID, dirRel string) ([]Entry, error) {
 	if provider.FreshMetadataRequired(ctx) {
-		entries, err := c.listDirRaw(ctx, parentFID)
-		if err != nil {
-			return nil, err
-		}
-		c.cache.mu.Lock()
-		c.cache.setDirLocked(parentFID, dirRel, entries)
-		c.cache.mu.Unlock()
-		return entries, nil
+		// Never write back to cache on fresh reads so an in-flight read cannot
+		// repopulate stale entries after a concurrent mutation invalidates dirCache.
+		return c.listDirRaw(ctx, parentFID)
 	}
 
 	if cached, ok := c.cache.getDir(parentFID); ok {
@@ -703,25 +788,50 @@ func (c *Client) listDir(ctx context.Context, parentFID, dirRel string) ([]Entry
 func (c *Client) listDirRaw(ctx context.Context, parentFID string) ([]Entry, error) {
 	limit := int64(c.pageSize)
 	var (
-		offset int64
-		all    []Entry
+		offset      int64
+		lockedTotal int64 = -1
+		all         []Entry
+		seenIDs     = make(map[string]struct{})
 	)
 	for {
 		page, err := c.apiGetFilesPage(ctx, parentFID, limit, offset)
 		if err != nil {
 			return nil, err
 		}
-		for _, item := range page.Data {
-			all = append(all, fileItemToEntry(item, parentFID))
-		}
 		totalCount := int64(page.Count)
+		if totalCount < 0 {
+			return nil, fmt.Errorf("%w: cid %s negative count %d", ErrInconsistentListing, parentFID, totalCount)
+		}
+		if lockedTotal < 0 {
+			lockedTotal = totalCount
+		} else if totalCount != lockedTotal {
+			return nil, fmt.Errorf("%w: cid %s count changed from %d to %d during pagination", ErrInconsistentListing, parentFID, lockedTotal, totalCount)
+		}
 		if len(page.Data) == 0 {
+			if lockedTotal > 0 && int64(len(seenIDs)) < lockedTotal {
+				return nil, fmt.Errorf("%w: cid %s premature empty page at offset %d (%d/%d entries)", ErrInconsistentListing, parentFID, offset, len(seenIDs), lockedTotal)
+			}
 			break
 		}
-		if totalCount > 0 && int64(len(all)) >= totalCount {
-			break
+		for _, item := range page.Data {
+			entry := fileItemToEntry(item, parentFID)
+			if entry.FID == "" {
+				return nil, fmt.Errorf("%w: cid %s entry %q missing file_id", ErrInconsistentListing, parentFID, entry.Name)
+			}
+			if _, dup := seenIDs[entry.FID]; dup {
+				return nil, fmt.Errorf("%w: cid %s duplicate file_id %s during pagination", ErrInconsistentListing, parentFID, entry.FID)
+			}
+			seenIDs[entry.FID] = struct{}{}
+			all = append(all, entry)
 		}
-		if totalCount <= 0 && int64(len(page.Data)) < limit {
+		if lockedTotal > 0 {
+			if int64(len(seenIDs)) > lockedTotal {
+				return nil, fmt.Errorf("%w: cid %s received %d entries exceeding count %d", ErrInconsistentListing, parentFID, len(seenIDs), lockedTotal)
+			}
+			if int64(len(seenIDs)) == lockedTotal {
+				break
+			}
+		} else if int64(len(page.Data)) < limit {
 			break
 		}
 		offset += int64(len(page.Data))
@@ -774,7 +884,7 @@ func (c *Client) statEntryWithAncestors(ctx context.Context, relPath string, fre
 		curRel := ""
 		for i, seg := range parts {
 			isLeaf := i == len(parts)-1
-			forceFreshStep := freshAll || (fresh && isLeaf)
+			forceFreshStep := freshAll || fresh
 			if !forceFreshStep {
 				if child, found, ok := c.cache.getChild(curFID, seg); ok {
 					if !found {
@@ -803,11 +913,7 @@ func (c *Client) statEntryWithAncestors(ctx context.Context, relPath string, fre
 			if forceFreshStep {
 				entries, err = c.listDirRaw(ctx, curFID)
 			} else {
-				stepCtx := ctx
-				if fresh {
-					stepCtx = provider.WithoutFreshMetadata(ctx)
-				}
-				entries, err = c.listDir(stepCtx, curFID, curRel)
+				entries, err = c.listDir(ctx, curFID, curRel)
 			}
 			if err != nil {
 				return Entry{}, err
@@ -839,11 +945,7 @@ func (c *Client) statEntryWithAncestors(ctx context.Context, relPath string, fre
 		return Entry{}, os.ErrNotExist
 	}
 
-	entry, err := resolve(freshAncestors)
-	if err != nil && !freshAncestors && fresh && len(parts) > 1 && errors.Is(err, os.ErrNotExist) {
-		return resolve(true)
-	}
-	return entry, err
+	return resolve(freshAncestors || fresh)
 }
 
 func (c *Client) mkdirAll(ctx context.Context, relPath string) (string, error) {

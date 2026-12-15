@@ -117,25 +117,29 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	}
 
 	// Check whether an entry with the same name already exists in parentID.
+	// Never delete an existing file before hashing/init/STS/OSS upload completes;
+	// instead upload to a unique staging name and swap atomically after upload.
 	existing, found, err := c.findChildFresh(ctx, parentID, fileName)
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
+	var existingFile *Entry
+	uploadName := fileName
+	if found {
+		if existing.IsDir {
+			return provider.RemoteEntry{}, fmt.Errorf("pan115 put %q: cannot overwrite existing directory", clean)
+		}
+		existingCopy := existing
+		existingFile = &existingCopy
+		uploadName = ".opensync.tmp." + randomHex(6) + "." + fileName
+	}
+
 	var cookieAccount *cookieUploadAccount
 	if c.cookie != "" {
 		cookieAccount, err = c.cookieUploadInfo(ctx, actualSize)
 		if err != nil {
 			return provider.RemoteEntry{}, mapError(err)
 		}
-	}
-	if found {
-		if existing.IsDir {
-			return provider.RemoteEntry{}, fmt.Errorf("pan115 put %q: cannot overwrite existing directory", clean)
-		}
-		if err := c.apiDeleteFiles(ctx, existing.FID, parentID); err != nil {
-			return provider.RemoteEntry{}, mapError(err)
-		}
-		c.cache.invalidateSubtree(parentID, clean)
 	}
 
 	// Compute full SHA1 and pre-128KiB SHA1 directly from the unthrottled ReaderAt.
@@ -147,7 +151,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	preSHA1Upper := strings.ToUpper(preSHA1Lower)
 
 	// Step 1: Initialize the upload using the selected 115 protocol.
-	initResp, err := c.apiUploadInit(ctx, cookieAccount, parentID, fileName, actualSize, fullSHA1Upper, preSHA1Upper, "", "")
+	initResp, err := c.apiUploadInit(ctx, cookieAccount, parentID, uploadName, actualSize, fullSHA1Upper, preSHA1Upper, "", "")
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
@@ -162,7 +166,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		if hashErr != nil {
 			return provider.RemoteEntry{}, mapError(hashErr)
 		}
-		initResp, err = c.apiUploadInit(ctx, cookieAccount, parentID, fileName, actualSize, fullSHA1Upper, preSHA1Upper, initResp.SignKey, strings.ToUpper(signValLower))
+		initResp, err = c.apiUploadInit(ctx, cookieAccount, parentID, uploadName, actualSize, fullSHA1Upper, preSHA1Upper, initResp.SignKey, strings.ToUpper(signValLower))
 		if err != nil {
 			return provider.RemoteEntry{}, mapError(err)
 		}
@@ -170,10 +174,6 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 
 	// Rapid upload succeeded.
 	if initResp.Status == 2 {
-		if reportProgress != nil && actualSize > 0 {
-			reportProgress(actualSize)
-		}
-		c.cache.invalidateDir(parentID, parentRel)
 		fileID := string(initResp.FileID)
 		if cookieAccount != nil && initResp.PickCode != "" {
 			var files []struct {
@@ -184,6 +184,17 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 				fileID = string(files[0].FID)
 			}
 		}
+		if uploadName != fileName {
+			fileID, err = c.finalizeOverwriteSwap(ctx, parentID, fileName, uploadName, fileID, existingFile)
+			if err != nil {
+				c.cache.invalidateDir(parentID, parentRel)
+				return provider.RemoteEntry{}, mapError(err)
+			}
+		}
+		if reportProgress != nil && actualSize > 0 {
+			reportProgress(actualSize)
+		}
+		c.cache.invalidateDir(parentID, parentRel)
 		return provider.RemoteEntry{
 			RemoteID: fileID,
 			ParentID: parentID,
@@ -225,6 +236,14 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, mapError(err)
 	}
 
+	if uploadName != fileName {
+		fileID, err = c.finalizeOverwriteSwap(ctx, parentID, fileName, uploadName, fileID, existingFile)
+		if err != nil {
+			c.cache.invalidateDir(parentID, parentRel)
+			return provider.RemoteEntry{}, mapError(err)
+		}
+	}
+
 	c.cache.invalidateDir(parentID, parentRel)
 	return provider.RemoteEntry{
 		RemoteID: fileID,
@@ -237,6 +256,74 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		HashAlgo: provider.HashSHA1,
 		Hash:     fullSHA1Lower,
 	}, nil
+}
+
+const pan115SwapBackupPrefix = ".opensync.tmp.swap.pan115."
+
+// finalizeOverwriteSwap atomically replaces an existing target file with the
+// newly uploaded staging file: rename existing -> backup, rename staging ->
+// targetName, delete backup. If renaming staging -> targetName fails, roll back
+// backup -> targetName and delete the staging file.
+func (c *Client) finalizeOverwriteSwap(
+	ctx context.Context,
+	parentID, targetName, stagingName, newFileID string,
+	existing *Entry,
+) (string, error) {
+	if newFileID == "" {
+		staged, found, err := c.findChildFresh(ctx, parentID, stagingName)
+		if err != nil {
+			return "", fmt.Errorf("pan115: locate uploaded staging file %q: %w", stagingName, err)
+		}
+		if !found || staged.FID == "" {
+			return "", fmt.Errorf("pan115: uploaded staging file %q not found", stagingName)
+		}
+		newFileID = staged.FID
+	}
+
+	if existing == nil || existing.FID == "" {
+		if foundEntry, found, err := c.findChildFresh(ctx, parentID, targetName); err == nil && found && foundEntry.FID != "" && foundEntry.FID != newFileID {
+			if foundEntry.IsDir {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				_ = c.apiDeleteFiles(cleanupCtx, newFileID, parentID)
+				cancel()
+				return "", fmt.Errorf("pan115: cannot replace directory %q with uploaded file", targetName)
+			}
+			existing = &foundEntry
+		}
+	}
+
+	var backupName string
+	if existing != nil && existing.FID != "" && existing.FID != newFileID {
+		backupName = pan115SwapBackupPrefix + randomHex(6) + "." + targetName
+		if err := c.apiUpdateFile(ctx, existing.FID, backupName); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = c.apiDeleteFiles(cleanupCtx, newFileID, parentID)
+			cancel()
+			return "", err
+		}
+	}
+
+	if err := c.apiUpdateFile(ctx, newFileID, targetName); err != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		var rbErr error
+		if existing != nil && backupName != "" {
+			rbErr = c.apiUpdateFile(rbCtx, existing.FID, targetName)
+		}
+		_ = c.apiDeleteFiles(rbCtx, newFileID, parentID)
+		if rbErr != nil {
+			return "", fmt.Errorf("%w: pan115 overwrite swap failed for %q and rollback of backup %q failed: %w",
+				provider.ErrRecoveryRequired, targetName, backupName, errors.Join(err, rbErr))
+		}
+		return "", err
+	}
+
+	if existing != nil && existing.FID != "" && existing.FID != newFileID {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_ = c.apiDeleteFiles(cleanupCtx, existing.FID, parentID)
+		cancel()
+	}
+	return newFileID, nil
 }
 
 func (c *Client) apiUploadInit(ctx context.Context, account *cookieUploadAccount, parentID, fileName string, fileSize int64, fullSHA1Upper, preSHA1Upper, signKey, signVal string) (*uploadInitData, error) {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
@@ -53,20 +53,43 @@ function parseFilename(contentDisposition: string, fallback: string): string {
   }
 }
 
-function ExportPanel({ onDone }: { onDone: () => void }) {
+function ExportPanel({
+  onDone,
+  onBusyChange,
+}: {
+  onDone: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const queryClient = useQueryClient();
   const [adminPassword, setAdminPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [confirm, setConfirm] = useState('');
   const [includeSettings, setIncludeSettings] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const mountedRef = useRef(true);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onBusyChangeRef.current?.(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    onBusyChangeRef.current?.(exporting);
+  }, [exporting]);
 
   const tooShort = passphrase.length > 0 && [...passphrase].length < MIN_PASSPHRASE_LEN;
   const mismatch = confirm.length > 0 && confirm !== passphrase;
   const canExport = adminPassword !== '' && [...passphrase].length >= MIN_PASSPHRASE_LEN && confirm === passphrase;
 
   const handleExport = async () => {
+    if (exporting) return;
     setExporting(true);
+    onBusyChangeRef.current?.(true);
     try {
       const resp = await fetch(api.configExportUrl(), {
         method: 'POST',
@@ -97,11 +120,11 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
       window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
       notify.success(`配置备份已导出：${filename}`);
       void queryClient.invalidateQueries({ queryKey: ['automatic-backup'] });
-      onDone();
+      if (mountedRef.current) onDone();
     } catch (err) {
       notify.error(err instanceof Error ? `导出配置备份失败：${err.message}` : '导出配置备份失败');
     } finally {
-      setExporting(false);
+      if (mountedRef.current) setExporting(false);
     }
   };
 
@@ -115,7 +138,7 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
       <BackupStatus />
       <div style={{ width: '100%' }}>
         <Text strong style={{ display: 'block', marginBottom: 6 }}>fnOS 管理员密码</Text>
-        <Input mode="password" value={adminPassword} onChange={setAdminPassword} placeholder="验证管理员身份" />
+        <Input mode="password" value={adminPassword} onChange={setAdminPassword} disabled={exporting} placeholder="验证管理员身份" />
       </div>
       <div style={{ width: '100%' }}>
         <Text strong style={{ display: 'block', marginBottom: 6 }}>
@@ -125,6 +148,7 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
           mode="password"
           value={passphrase}
           onChange={setPassphrase}
+          disabled={exporting}
           placeholder={`至少 ${MIN_PASSPHRASE_LEN} 个字符`}
           validateStatus={tooShort ? 'error' : 'default'}
         />
@@ -142,6 +166,7 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
           mode="password"
           value={confirm}
           onChange={setConfirm}
+          disabled={exporting}
           placeholder="再次输入口令"
           validateStatus={mismatch ? 'error' : 'default'}
         />
@@ -151,14 +176,14 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
           </Text>
         )}
       </div>
-      <Checkbox checked={includeSettings} onChange={(e) => setIncludeSettings(Boolean(e.target.checked))}>
+      <Checkbox checked={includeSettings} disabled={exporting} onChange={(e) => setIncludeSettings(Boolean(e.target.checked))}>
         同时导出全局设置（代理、限速、保留策略等）
       </Checkbox>
       <Button
         theme="solid"
         type="primary"
         icon={<IconDownload />}
-        disabled={!canExport}
+        disabled={!canExport || exporting}
         loading={exporting}
         onClick={() => void handleExport()}
       >
@@ -168,7 +193,13 @@ function ExportPanel({ onDone }: { onDone: () => void }) {
   );
 }
 
-function ImportPanel({ onDone }: { onDone: () => void }) {
+function ImportPanel({
+  onDone,
+  onBusyChange,
+}: {
+  onDone: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const queryClient = useQueryClient();
   const [backup, setBackup] = useState('');
   const [fileName, setFileName] = useState('');
@@ -181,7 +212,43 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState('');
 
-  const buildPayload = (taskIds?: string[]): ConfigImportPayload => {
+  const mountedRef = useRef(true);
+  const planRef = useRef<ConfigImportPlan | null>(null);
+  const fileRead = useRef(0);
+  const previewRequest = useRef(0);
+  const [checkedPayload, setCheckedPayload] = useState<ConfigImportPayload | null>(null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      fileRead.current += 1;
+      previewRequest.current += 1;
+      onBusyChangeRef.current?.(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    onBusyChangeRef.current?.(importing);
+  }, [importing]);
+
+  const clearPlan = () => {
+    planRef.current = null;
+    setPlan(null);
+    setSelectedTasks(new Set());
+    setImportSettings(false);
+  };
+
+  const invalidatePreview = () => {
+    previewRequest.current++;
+    setCheckedPayload(null);
+    setChecking(false);
+    setError('');
+  };
+
+  const buildPayload = (): ConfigImportPayload => {
     const localPathOverrides: Record<string, string> = {};
     for (const [id, path] of Object.entries(overrides)) {
       if (path.trim()) localPathOverrides[id] = path.trim();
@@ -190,12 +257,16 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
       backup,
       passphrase,
       local_path_overrides: localPathOverrides,
-      ...(taskIds ? { task_ids: taskIds } : {}),
     };
   };
 
   const applyPlan = (next: ConfigImportPlan, keepSelection: boolean) => {
-    const prevReady = new Set(plan?.tasks.filter((t) => t.status === 'ready').map((t) => t.source_id));
+    const prevReady = new Set(
+      (planRef.current?.tasks ?? [])
+        .filter((t) => t.status === 'ready')
+        .map((t) => t.source_id),
+    );
+    planRef.current = next;
     setPlan(next);
     setSelectedTasks((prev) => {
       const ready = next.tasks.filter((t) => t.status === 'ready').map((t) => t.source_id);
@@ -203,44 +274,69 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
       // Keep the user's choices for tasks that were already importable; select newly fixed ones.
       return new Set(ready.filter((id) => prev.has(id) || !prevReady.has(id)));
     });
+    if (!keepSelection || !next.has_settings) {
+      setImportSettings(false);
+    }
   };
 
   const runPreview = async (keepSelection = false) => {
+    if (!backup || !passphrase || importing) return;
+    const request = ++previewRequest.current;
+    const payload = buildPayload();
+    setCheckedPayload(null);
+    if (!keepSelection) clearPlan();
     setChecking(true);
     setError('');
     try {
-      const next = await api.previewConfigImport(buildPayload());
+      const next = await api.previewConfigImport(payload);
+      if (!mountedRef.current || request !== previewRequest.current) return;
       applyPlan(next, keepSelection);
-      if (!keepSelection) setImportSettings(false);
+      setCheckedPayload(payload);
     } catch (err) {
-      setPlan(null);
+      if (!mountedRef.current || request !== previewRequest.current) return;
+      clearPlan();
       setError(err instanceof Error ? err.message : '解析配置备份失败');
     } finally {
-      setChecking(false);
+      if (mountedRef.current && request === previewRequest.current) setChecking(false);
     }
   };
 
   const handleFile = async (file: File | undefined) => {
-    setPlan(null);
-    setError('');
+    const read = ++fileRead.current;
+    invalidatePreview();
+    clearPlan();
     setOverrides({});
-    if (!file) {
-      setBackup('');
-      setFileName('');
-      return;
+    setBackup('');
+    setFileName(file?.name ?? '');
+    if (!file) return;
+    try {
+      const contents = await file.text();
+      if (mountedRef.current && read === fileRead.current) setBackup(contents);
+    } catch {
+      if (mountedRef.current && read === fileRead.current) setError('读取配置备份失败');
     }
-    setFileName(file.name);
-    setBackup(await file.text());
   };
 
+  const readyTaskIdSet = useMemo(
+    () => new Set((plan?.tasks ?? []).filter((t) => t.status === 'ready').map((t) => t.source_id)),
+    [plan],
+  );
+  const selectedReadyTaskIds = useMemo(
+    () => [...selectedTasks].filter((id) => readyTaskIdSet.has(id)),
+    [selectedTasks, readyTaskIdSet],
+  );
+  const effectiveImportSettings = Boolean(plan?.has_settings && importSettings);
+
   const handleImport = async () => {
-    if (!plan) return;
+    if (!plan || !checkedPayload || checking || importing) return;
     setImporting(true);
+    onBusyChangeRef.current?.(true);
     setError('');
     try {
       const result = await api.importConfig({
-        ...buildPayload([...selectedTasks]),
-        import_settings: importSettings,
+        ...checkedPayload,
+        task_ids: selectedReadyTaskIds,
+        import_settings: effectiveImportSettings,
       });
       const imported = result.tasks.filter((t) => t.status === 'ready').length;
       notify.success(
@@ -250,15 +346,18 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
       void queryClient.invalidateQueries({ queryKey: ['remotes'] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       if (result.settings_imported) void queryClient.invalidateQueries({ queryKey: ['settings'] });
-      onDone();
+      if (mountedRef.current) onDone();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导入配置失败');
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : '导入配置失败');
+      }
     } finally {
-      setImporting(false);
+      if (mountedRef.current) setImporting(false);
     }
   };
 
   const toggleTask = (id: string, checked: boolean) => {
+    if (importing) return;
     setSelectedTasks((prev) => {
       const next = new Set(prev);
       if (checked) next.add(id);
@@ -282,6 +381,7 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
         </Text>
         <input
           type="file"
+          disabled={importing}
           accept=".osbak,application/json"
           onChange={(e) => void handleFile(e.target.files?.[0])}
         />
@@ -299,19 +399,22 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
           mode="password"
           value={passphrase}
           onChange={(v) => {
+            invalidatePreview();
             setPassphrase(v);
-            setPlan(null);
+            clearPlan();
+            setOverrides({});
           }}
+          disabled={importing}
           placeholder="导出备份时设置的口令"
           onEnterPress={() => {
-            if (backup && passphrase) void runPreview();
+            if (backup && passphrase && !checking && !importing) void runPreview();
           }}
         />
       </div>
       {error && <Banner type="danger" fullMode={false} description={error} />}
       <Button
         icon={<IconUpload />}
-        disabled={!backup || !passphrase}
+        disabled={!backup || !passphrase || checking || importing}
         loading={checking && !plan}
         onClick={() => void runPreview()}
       >
@@ -381,8 +484,8 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
                     <div style={{ minWidth: 0, width: '100%' }}>
                       <Space spacing={6} wrap>
                         <Checkbox
-                          checked={selectedTasks.has(t.source_id)}
-                          disabled={!ready}
+                          checked={ready && selectedTasks.has(t.source_id)}
+                          disabled={!ready || importing}
                           onChange={(e) => toggleTask(t.source_id, Boolean(e.target.checked))}
                         />
                         <Tag size="small" color={meta.color}>
@@ -406,7 +509,11 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
                           style={{ marginTop: 6 }}
                           value={overrides[t.source_id] ?? ''}
                           placeholder={`新的本地目录（原为 ${t.original_local_path}）`}
-                          onChange={(v) => setOverrides((prev) => ({ ...prev, [t.source_id]: v }))}
+                          disabled={importing}
+                          onChange={(v) => {
+                            invalidatePreview();
+                            setOverrides((prev) => ({ ...prev, [t.source_id]: v }));
+                          }}
                         />
                       )}
                     </div>
@@ -415,15 +522,25 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
               );
             }}
           />
-          {Object.values(overrides).some((v) => v.trim()) && (
-            <Button size="small" style={{ marginTop: 8 }} loading={checking} onClick={() => void runPreview(true)}>
+          {!checkedPayload && (
+            <Button
+              size="small"
+              style={{ marginTop: 8 }}
+              disabled={checking || importing}
+              loading={checking}
+              onClick={() => void runPreview(true)}
+            >
               重新检查
             </Button>
           )}
 
           {plan.has_settings && (
             <div style={{ marginTop: 16 }}>
-              <Checkbox checked={importSettings} onChange={(e) => setImportSettings(Boolean(e.target.checked))}>
+              <Checkbox
+                checked={effectiveImportSettings}
+                disabled={importing}
+                onChange={(e) => setImportSettings(Boolean(e.target.checked))}
+              >
                 同时导入全局设置（会覆盖当前的代理、限速、保留策略等设置）
               </Checkbox>
             </div>
@@ -433,11 +550,16 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
             theme="solid"
             type="primary"
             style={{ marginTop: 16 }}
-            disabled={plan.remotes.length === 0 && selectedTasks.size === 0 && !importSettings}
+            disabled={
+              !checkedPayload ||
+              checking ||
+              importing ||
+              (plan.remotes.length === 0 && selectedReadyTaskIds.length === 0 && !effectiveImportSettings)
+            }
             loading={importing}
             onClick={() => void handleImport()}
           >
-            导入 {plan.remotes.length} 个连接、{selectedTasks.size} 个任务
+            导入 {plan.remotes.length} 个连接、{selectedReadyTaskIds.length} 个任务
           </Button>
         </div>
       )}
@@ -448,25 +570,73 @@ function ImportPanel({ onDone }: { onDone: () => void }) {
 export default function ConfigBackupModal({ visible, mode, onCancel }: ConfigBackupModalProps) {
   const { isMobile } = useViewport();
   // Remount panels on every open so passphrases and decrypted previews never linger in state.
-  const [session, setSession] = useState(0);
+  const [session, setSession] = useState(() => (visible ? 1 : 0));
+  const [busy, setBusy] = useState(false);
+  const sessionRef = useRef(session);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  const prevVisibleRef = useRef(visible);
+  const prevModeRef = useRef(mode);
+
   useEffect(() => {
-    if (visible) setSession((n) => n + 1);
-  }, [visible]);
+    const opened = visible && !prevVisibleRef.current;
+    const modeChanged = visible && prevModeRef.current !== mode;
+    const closed = !visible && prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    prevModeRef.current = mode;
+
+    if (opened || modeChanged) {
+      const next = sessionRef.current + 1;
+      sessionRef.current = next;
+      setSession(next);
+      setBusy(false);
+    } else if (closed) {
+      sessionRef.current += 1;
+      setBusy(false);
+    }
+  }, [visible, mode]);
+
+  const handleBusyChange = useCallback((panelSession: number, nextBusy: boolean) => {
+    if (visibleRef.current && sessionRef.current === panelSession) {
+      setBusy(nextBusy);
+    }
+  }, []);
+
+  const handleDone = useCallback((panelSession: number) => {
+    if (visibleRef.current && sessionRef.current === panelSession) {
+      setBusy(false);
+      onCancelRef.current();
+    }
+  }, []);
+
   const title = useMemo(() => ({ export: '导出配置备份', import: '从备份导入配置', automatic: '自动加密备份' })[mode], [mode]);
 
   return (
     <SideSheet
       title={title}
       visible={visible}
-      onCancel={onCancel}
+      closable={!busy}
+      maskClosable={!busy}
+      closeOnEsc={!busy}
+      onCancel={busy ? undefined : onCancel}
       width={isMobile ? '100%' : 560}
       bodyStyle={{ padding: 20 }}
     >
       {visible &&
         (mode === 'export' ? (
-          <ExportPanel key={session} onDone={onCancel} />
+          <ExportPanel
+            key={session}
+            onDone={() => handleDone(session)}
+            onBusyChange={(next) => handleBusyChange(session, next)}
+          />
         ) : mode === 'import' ? (
-          <ImportPanel key={session} onDone={onCancel} />
+          <ImportPanel
+            key={session}
+            onDone={() => handleDone(session)}
+            onBusyChange={(next) => handleBusyChange(session, next)}
+          />
         ) : (
           <AutomaticBackupPanel key={session} />
         ))}

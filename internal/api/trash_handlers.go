@@ -71,19 +71,28 @@ func (s *Server) openAuthorizedTrashRoot(name string) (*os.Root, string, error) 
 	return nil, "", fnos.ErrPathNotAuthorized
 }
 
-func (s *Server) openTaskTrashRoot(runtime store.TaskRuntimeState) (*os.Root, string, error) {
+func (s *Server) openTaskTrashRoot(ctx context.Context, runtime store.TaskRuntimeState) (*os.Root, string, error) {
 	root, valid, err := s.openAuthorizedTrashRoot(runtime.Task.LocalPath)
 	if err != nil {
 		return nil, "", err
 	}
-	info, err := root.Stat(".")
-	if err != nil || !engine.MatchesLocalVersion(engine.LocalEntry{
-		EntryType: engine.EntryDir, Dev: runtime.LocalRootDev, Ino: runtime.LocalRootIno,
-	}, info) {
+	if err := s.reconcileTaskLocalRoot(ctx, runtime, root); err != nil {
 		_ = root.Close()
-		return nil, "", errors.New("本地同步根目录已更换，请在任务设置中确认目录授权")
+		if errors.Is(err, engine.ErrLocalRootReplaced) {
+			return nil, "", errors.New("本地同步根目录已更换，请在任务设置中确认目录授权")
+		}
+		return nil, "", err
 	}
 	return root, valid, nil
+}
+
+// reconcileTaskLocalRoot checks that root is the directory bound to the task,
+// migrating stored device numbers when only the kernel's numbering changed.
+func (s *Server) reconcileTaskLocalRoot(ctx context.Context, runtime store.TaskRuntimeState, root *os.Root) error {
+	_, err := engine.ReconcileLocalRoot(ctx, NewStoreEngineAdapter(s.store, s.cipher, s.factory), runtime.Task.ID, engine.LocalRootBinding{
+		Dev: runtime.LocalRootDev, Ino: runtime.LocalRootIno, Fsid: runtime.LocalRootFsid,
+	}, root)
+	return err
 }
 
 func trashPathParts(trashPath string) (time.Time, string, bool) {
@@ -183,7 +192,7 @@ func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trashMu.RLock()
 	defer s.trashMu.RUnlock()
-	root, _, err := s.openTaskTrashRoot(runtime)
+	root, _, err := s.openTaskTrashRoot(ctx, runtime)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "TRASH_PATH_UNAVAILABLE", err.Error())
 		return
@@ -305,7 +314,7 @@ func (s *Server) handleRestoreTaskTrash(w http.ResponseWriter, r *http.Request) 
 	}
 	s.trashMu.Lock()
 	defer s.trashMu.Unlock()
-	root, sourcePath, err := s.openTaskTrashRoot(runtime)
+	root, sourcePath, err := s.openTaskTrashRoot(ctx, runtime)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "TRASH_PATH_UNAVAILABLE", err.Error())
 		return

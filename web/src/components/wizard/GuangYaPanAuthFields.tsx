@@ -167,8 +167,11 @@ export default function GuangYaPanAuthFields({
   const pollInFlightRef = useRef(false);
   const onChangeRef = useRef(onChange);
   const valuesRef = useRef(values);
+  const mountedRef = useRef(true);
+  const activeRef = useRef(active);
   onChangeRef.current = onChange;
   valuesRef.current = values;
+  activeRef.current = active;
 
   const accessToken = usableToken(values.accessToken);
   const refreshToken = usableToken(values.refreshToken);
@@ -195,7 +198,9 @@ export default function GuangYaPanAuthFields({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       requestGenerationRef.current += 1;
       const sessionId = sessionIdRef.current;
       sessionIdRef.current = null;
@@ -350,14 +355,16 @@ export default function GuangYaPanAuthFields({
     setVerifying(true);
     try {
       const result = await onVerify(toGuangYaPanConfigPayload(values));
+      if (!mountedRef.current || !activeRef.current) return;
       if (result && !result.valid) {
         throw new Error('光鸭云盘凭据校验未通过');
       }
       notify.success('光鸭云盘连接验证成功');
     } catch (error) {
+      if (!mountedRef.current || !activeRef.current) return;
       notify.error(error instanceof Error ? error.message : '验证光鸭云盘连接失败');
     } finally {
-      setVerifying(false);
+      if (mountedRef.current) setVerifying(false);
     }
   };
 

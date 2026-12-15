@@ -19,6 +19,14 @@ import (
 var (
 	_ provider.Backend         = (*Client)(nil)
 	_ provider.DirectoryCopier = (*Client)(nil)
+	_ provider.VersionedMover  = (*Client)(nil)
+)
+
+// Reserved names (.opensync.tmp.*) are skipped by the sync scanners, so a
+// leftover backup or staging entry is never mistaken for user data.
+const (
+	swapBackupPrefix  = ".opensync.tmp.swap.pikpak."
+	moveStagingPrefix = ".opensync.tmp.move.pikpak."
 )
 
 func cleanPath(raw string) (string, error) {
@@ -596,8 +604,196 @@ func (c *Client) moveToParent(ctx context.Context, entry provider.RemoteEntry, d
 	return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 移动后未在目标目录找到 %q", provider.ErrRecoveryRequired, entry.Name)
 }
 
-// Move renames or moves an entry within the same PikPak connection.
+// cleanupContext keeps rollback and verification running after the caller's
+// context is cancelled, since a half-finished swap must not be abandoned.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+}
+
+func (c *Client) childByID(ctx context.Context, dir provider.RemoteEntry, id string) (provider.RemoteEntry, bool, error) {
+	children, err := c.listDir(ctx, dir.RemoteID, dir.RelPath, "")
+	if err != nil {
+		return provider.RemoteEntry{}, false, err
+	}
+	for _, child := range children {
+		if child.RemoteID == id {
+			return child, true, nil
+		}
+	}
+	return provider.RemoteEntry{}, false, nil
+}
+
+// renameChecked renames id inside dir. An error response may still have been
+// committed, so a fresh listing decides whether the rename took effect.
+func (c *Client) renameChecked(ctx context.Context, dir provider.RemoteEntry, id, name string) error {
+	err := c.renameFile(ctx, id, name)
+	if err == nil {
+		return nil
+	}
+	verifyCtx, cancel := cleanupContext(ctx)
+	defer cancel()
+	if current, found, inspectErr := c.childByID(verifyCtx, dir, id); inspectErr == nil && found && current.Name == name {
+		return nil
+	}
+	return err
+}
+
+// restoreName makes sure id is named name inside dir again.
+func (c *Client) restoreName(ctx context.Context, dir provider.RemoteEntry, id, name string) error {
+	current, found, err := c.childByID(ctx, dir, id)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: PikPak 目录 %q 中找不到条目 %s", provider.ErrNotFound, dir.RelPath, id)
+	}
+	if current.Name == name {
+		return nil
+	}
+	return c.renameFile(ctx, id, name)
+}
+
+// replaceInDir publishes replacement as name inside dir without losing the
+// conflicting entry: conflict -> backup, replacement -> name, verify, then
+// trash the backup. Any failure before verification restores the backup.
+func (c *Client) replaceInDir(
+	ctx context.Context,
+	dir provider.RemoteEntry,
+	conflict provider.RemoteEntry,
+	replacement provider.RemoteEntry,
+	name string,
+) (provider.RemoteEntry, error) {
+	target := path.Join(dir.RelPath, name)
+	backup := swapBackupPrefix + randomHex(8)
+	if err := c.renameChecked(ctx, dir, conflict.RemoteID, backup); err != nil {
+		rollbackCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if rbErr := c.restoreName(rollbackCtx, dir, conflict.RemoteID, name); rbErr != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 备份 %q 失败 (%v)，且无法确认原条目已恢复: %v",
+				provider.ErrRecoveryRequired, target, err, rbErr)
+		}
+		return provider.RemoteEntry{}, err
+	}
+
+	finishCtx, cancel := cleanupContext(ctx)
+	defer cancel()
+	if err := c.renameChecked(ctx, dir, replacement.RemoteID, name); err != nil {
+		if rbErr := c.restoreName(finishCtx, dir, conflict.RemoteID, name); rbErr != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 发布 %q 失败 (%v)，且无法把备份 %q 恢复: %v",
+				provider.ErrRecoveryRequired, target, err, backup, rbErr)
+		}
+		return provider.RemoteEntry{}, err
+	}
+
+	children, err := c.listDir(finishCtx, dir.RemoteID, dir.RelPath, "")
+	if err != nil {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: 无法确认 PikPak 已发布 %q，原条目保留为 %q: %v",
+			provider.ErrRecoveryRequired, target, backup, err)
+	}
+	var (
+		final       provider.RemoteEntry
+		foundFinal  bool
+		foundBackup bool
+	)
+	for _, child := range children {
+		if child.Name == name && child.RemoteID == replacement.RemoteID {
+			final, foundFinal = child, true
+		}
+		if child.Name == backup && child.RemoteID == conflict.RemoteID {
+			foundBackup = true
+		}
+	}
+	if !foundFinal || final.IsDir != replacement.IsDir || (!final.IsDir && final.Size != replacement.Size) {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 发布 %q 后元数据不一致，原条目保留为 %q",
+			provider.ErrRecoveryRequired, target, backup)
+	}
+	if !foundBackup {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 覆盖 %q 时备份 %q 已变化", provider.ErrRecoveryRequired, target, backup)
+	}
+	if err := c.batchAction(finishCtx, "清理覆盖备份", "batchTrash", []string{conflict.RemoteID}, ""); err != nil {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 已发布 %q 但清理备份 %q 失败: %v",
+			provider.ErrRecoveryRequired, target, backup, err)
+	}
+	return final, nil
+}
+
+// moveIntoDir moves entry from sourceDir into destination. With stage set the
+// entry first takes a unique staging name, so it cannot collide with an
+// unrelated entry that shares its current name in destination. A failed move
+// puts the entry back under its original name in sourceDir.
+func (c *Client) moveIntoDir(
+	ctx context.Context,
+	entry provider.RemoteEntry,
+	sourceDir provider.RemoteEntry,
+	destination provider.RemoteEntry,
+	stage bool,
+) (provider.RemoteEntry, error) {
+	moving := entry
+	if stage {
+		staging := moveStagingPrefix + randomHex(8)
+		if err := c.renameChecked(ctx, sourceDir, entry.RemoteID, staging); err != nil {
+			rollbackCtx, cancel := cleanupContext(ctx)
+			defer cancel()
+			if rbErr := c.restoreName(rollbackCtx, sourceDir, entry.RemoteID, entry.Name); rbErr != nil {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 暂存 %q 失败 (%v)，且无法恢复原名: %v",
+					provider.ErrRecoveryRequired, entry.RelPath, err, rbErr)
+			}
+			return provider.RemoteEntry{}, err
+		}
+		moving.Name = staging
+	}
+	moved, err := c.moveToParent(ctx, moving, destination)
+	if err == nil {
+		return moved, nil
+	}
+	rollbackCtx, cancel := cleanupContext(ctx)
+	defer cancel()
+	// The move response is ambiguous: bring the entry back from wherever it is.
+	if placed, found, inspectErr := c.childByID(rollbackCtx, destination, entry.RemoteID); inspectErr == nil && found {
+		if undoErr := c.undoMove(rollbackCtx, placed, sourceDir, entry.Name); undoErr != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 移动 %q 失败 (%v)，且无法移回原位置: %v",
+				provider.ErrRecoveryRequired, entry.RelPath, err, undoErr)
+		}
+		return provider.RemoteEntry{}, err
+	}
+	if rbErr := c.restoreName(rollbackCtx, sourceDir, entry.RemoteID, entry.Name); rbErr != nil {
+		return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 移动 %q 失败 (%v)，且无法恢复原名: %v",
+			provider.ErrRecoveryRequired, entry.RelPath, err, rbErr)
+	}
+	return provider.RemoteEntry{}, err
+}
+
+// undoMove returns placed to dir under name.
+func (c *Client) undoMove(ctx context.Context, placed provider.RemoteEntry, dir provider.RemoteEntry, name string) error {
+	if _, err := c.moveToParent(ctx, placed, dir); err != nil {
+		return err
+	}
+	return c.restoreName(ctx, dir, placed.RemoteID, name)
+}
+
+// Move renames or moves an entry within the same PikPak connection. An
+// existing destination file is replaced only after the source is in place.
 func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
+	return c.move(ctx, srcPath, dstPath, nil)
+}
+
+// MoveIfUnchanged implements provider.VersionedMover: the source must still
+// match expected and the destination must be absent; nothing is overwritten.
+func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected provider.RemoteEntry) error {
+	return c.move(provider.WithFreshMetadata(ctx), srcPath, dstPath, &expected)
+}
+
+func hasVersionExpectation(expected provider.RemoteEntry) bool {
+	return expected.IsDir ||
+		expected.ETag != "" ||
+		expected.Size != 0 ||
+		expected.RemoteID != "" ||
+		expected.ParentID != "" ||
+		expected.Hash != "" ||
+		!expected.ModTime.IsZero()
+}
+
+func (c *Client) move(ctx context.Context, srcPath, dstPath string, expected *provider.RemoteEntry) error {
 	src, err := cleanPath(srcPath)
 	if err != nil {
 		return err
@@ -606,11 +802,11 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	if src == "" || dst == "" || src == dst {
-		if src == dst && src != "" {
-			return nil
-		}
+	if src == "" || dst == "" {
 		return fmt.Errorf("%w: PikPak 不能移动连接根目录", provider.ErrUnsupported)
+	}
+	if src == dst && expected == nil {
+		return nil
 	}
 	if strings.HasPrefix(dst, src+"/") {
 		return fmt.Errorf("%w: 不能将 PikPak 目录移动到自身子目录", provider.ErrUnsupported)
@@ -618,8 +814,28 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	c.mutationMu.Lock()
 	defer c.mutationMu.Unlock()
 	entry, err := c.resolve(ctx, src)
+	if expected != nil && hasVersionExpectation(*expected) {
+		if errors.Is(err, provider.ErrNotFound) || (err == nil && !provider.MatchesRemoteVersion(*expected, entry)) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, src)
+		}
+	}
 	if err != nil {
 		return err
+	}
+	if src == dst {
+		return nil
+	}
+	if expected != nil {
+		current, statErr := c.resolve(ctx, dst)
+		if statErr == nil {
+			if current.RemoteID == entry.RemoteID {
+				return nil
+			}
+			return fmt.Errorf("%w: PikPak 目标 %q 已存在", provider.ErrRemoteChanged, dst)
+		}
+		if !errors.Is(statErr, provider.ErrNotFound) {
+			return statErr
+		}
 	}
 	destination, err := c.mkdir(ctx, parentPath(dst))
 	if err != nil {
@@ -634,21 +850,41 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		if conflict.RemoteID == entry.RemoteID {
 			return nil
 		}
-		if conflict.IsDir || entry.IsDir {
+		if expected != nil || conflict.IsDir || entry.IsDir {
 			return fmt.Errorf("%w: PikPak 目标 %q 已存在", provider.ErrRemoteChanged, dst)
-		}
-		if err := c.batchAction(ctx, "删除冲突文件", "batchTrash", []string{conflict.RemoteID}, ""); err != nil {
-			return err
 		}
 	}
 
-	moved, err := c.moveToParent(ctx, entry, destination)
-	if err != nil {
-		return err
+	sourceDir := provider.RemoteEntry{RemoteID: entry.ParentID, RelPath: parentPath(src), IsDir: true}
+	sameDir := entry.ParentID == destination.RemoteID
+	placed := entry
+	if !sameDir {
+		stage := entry.Name != targetName || conflict.RemoteID != ""
+		placed, err = c.moveIntoDir(ctx, entry, sourceDir, destination, stage)
+		if err != nil {
+			return err
+		}
 	}
-	if moved.Name != targetName {
-		if err := c.renameFile(ctx, moved.RemoteID, targetName); err != nil {
-			return fmt.Errorf("%w: PikPak 已移动 %q 但重命名失败: %v", provider.ErrRecoveryRequired, src, err)
+	// Once the entry sits in destination, a failed publication sends it back.
+	rollback := func(cause error) error {
+		if sameDir || errors.Is(cause, provider.ErrRecoveryRequired) {
+			return cause
+		}
+		rollbackCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if undoErr := c.undoMove(rollbackCtx, placed, sourceDir, entry.Name); undoErr != nil {
+			return fmt.Errorf("%w: PikPak 移动 %q 到 %q 失败 (%v)，且无法移回原位置: %v",
+				provider.ErrRecoveryRequired, src, dst, cause, undoErr)
+		}
+		return cause
+	}
+	if conflict.RemoteID != "" {
+		if _, err := c.replaceInDir(ctx, destination, conflict, placed, targetName); err != nil {
+			return rollback(err)
+		}
+	} else if placed.Name != targetName {
+		if err := c.renameChecked(ctx, destination, placed.RemoteID, targetName); err != nil {
+			return rollback(err)
 		}
 	}
 	movedFinal, err := c.resolve(ctx, dst)

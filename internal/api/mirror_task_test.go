@@ -100,10 +100,21 @@ func TestMirrorTaskAPIAndBackup(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &details); err != nil || rec.Code != http.StatusOK || len(details.Data.Items) != 1 || details.Data.Items[0].Path != "extra.txt" {
 		t.Fatalf("mirror plan details: %d %s, %v", rec.Code, rec.Body.String(), err)
 	}
-	rec = instance.do(t, http.MethodPost, endpoint+"/circuit/approve", map[string]string{"plan_id": task.PlanID})
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("approve mirror run: %d %s", rec.Code, rec.Body.String())
-	}
+	// Hold the remote scan so the task list is read during the recheck.
+	func() {
+		dav.mu.Lock()
+		defer dav.mu.Unlock()
+		rec = instance.do(t, http.MethodPost, endpoint+"/circuit/approve", map[string]string{"plan_id": task.PlanID})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("approve mirror run: %d %s", rec.Code, rec.Body.String())
+		}
+		listed.Data = nil
+		rec = instance.do(t, http.MethodGet, "/api/v1/tasks", nil)
+		if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil || rec.Code != http.StatusOK || len(listed.Data) != 1 ||
+			listed.Data[0].Status != engine.StatusRunning || listed.Data[0].PlanID != "" {
+			t.Fatalf("rechecking mirror plan: %d %s, %v", rec.Code, rec.Body.String(), err)
+		}
+	}()
 	if err := scheduler.WaitTaskIdle(ctx, taskID); err != nil {
 		t.Fatal(err)
 	}

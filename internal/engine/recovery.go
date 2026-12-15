@@ -149,51 +149,102 @@ func (e *Executor) ResumeInterruptedActions(
 
 	res := ResumeResult{Found: len(records)}
 	completed := make(map[int64]bool, len(records))
+	writtenLocalTargets := make(map[string]bool)
+	writtenRemoteTargets := make(map[string]bool)
+	seededRuns := make(map[string]bool)
 	for _, rec := range records {
-		if err := ctx.Err(); err != nil {
-			res.Fallback = true
-			res.Err = err
-			break
-		}
-		cp, ok := decodeActionCheckpoint(rec.ProgressJSON)
-		if !ok {
-			res.Fallback = true
-			res.Err = fmt.Errorf("sync action %d has an invalid checkpoint", rec.ID)
-			break
-		}
-		a := cp.Action
-		if a.RelPath == "" {
-			a.RelPath = rec.RelPath
-		}
-		if a.TargetPath == "" {
-			a.TargetPath = rec.TargetPath
-		}
-		started := time.Now()
-		var resumeErr error
-		switch a.Type {
-		case ActionConflictKeepBoth:
-			resumeErr = st.resumeConflictKeepBoth(a, cp.Steps, rec.ID, started)
-		case ActionMoveLocal:
-			resumeErr = st.resumeMoveLocal(a, cp.Steps, rec.ID, started)
-		case ActionMoveRemote:
-			resumeErr = st.resumeMoveRemote(a, cp.Steps, rec.ID, started)
-		default:
-			resumeErr = fmt.Errorf("unsupported resumable action type %q", a.Type)
-		}
-		if resumeErr != nil {
-			res.Fallback = true
-			res.Err = resumeErr
-			break
-		}
-		if actionStore != nil {
-			if err := actionStore.UpdateSyncActionState(ctx, rec.ID, "done", ""); err != nil {
+		if cp, ok := decodeActionCheckpoint(rec.ProgressJSON); ok {
+			if err := validateResumableActionForMode(task.Mode, cp.Action.Type); err != nil {
+				res.Fallback = true
+				res.Err = err
+				break
+			}
+		} else if rec.ActionType != "" {
+			if err := validateResumableActionForMode(task.Mode, ActionType(rec.ActionType)); err != nil {
 				res.Fallback = true
 				res.Err = err
 				break
 			}
 		}
-		completed[rec.ID] = true
-		res.Resumed++
+		if rec.RunID == "" || seededRuns[rec.RunID] {
+			continue
+		}
+		seededRuns[rec.RunID] = true
+		doneTargets, err := store.ListCompletedMoveTargets(ctx, rec.RunID)
+		if err != nil {
+			res.Fallback = true
+			res.Err = err
+			break
+		}
+		for _, dt := range doneTargets {
+			switch ActionType(dt.ActionType) {
+			case ActionMoveLocal:
+				writtenLocalTargets[dt.TargetPath] = true
+			case ActionMoveRemote:
+				writtenRemoteTargets[dt.TargetPath] = true
+			}
+		}
+	}
+	if !res.Fallback {
+		for _, rec := range records {
+			if err := ctx.Err(); err != nil {
+				res.Fallback = true
+				res.Err = err
+				break
+			}
+			cp, ok := decodeActionCheckpoint(rec.ProgressJSON)
+			if !ok {
+				res.Fallback = true
+				res.Err = fmt.Errorf("sync action %d has an invalid checkpoint", rec.ID)
+				break
+			}
+			a := cp.Action
+			if a.RelPath == "" {
+				a.RelPath = rec.RelPath
+			}
+			if a.TargetPath == "" {
+				a.TargetPath = rec.TargetPath
+			}
+			if err := validateResumableActionForMode(task.Mode, a.Type); err != nil {
+				res.Fallback = true
+				res.Err = err
+				break
+			}
+			started := time.Now()
+			var resumeErr error
+			switch a.Type {
+			case ActionConflictKeepBoth:
+				resumeErr = st.resumeConflictKeepBoth(a, cp.Steps, rec.ID, started)
+			case ActionMoveLocal:
+				resumeErr = st.resumeMoveLocal(a, cp.Steps, rec.ID, started, writtenLocalTargets)
+			case ActionMoveRemote:
+				resumeErr = st.resumeMoveRemote(a, cp.Steps, rec.ID, started, writtenRemoteTargets)
+			default:
+				resumeErr = fmt.Errorf("unsupported resumable action type %q", a.Type)
+			}
+			if resumeErr != nil {
+				res.Fallback = true
+				res.Err = resumeErr
+				break
+			}
+			if !a.IsTempMove && a.TargetPath != "" {
+				switch a.Type {
+				case ActionMoveLocal:
+					writtenLocalTargets[a.TargetPath] = true
+				case ActionMoveRemote:
+					writtenRemoteTargets[a.TargetPath] = true
+				}
+			}
+			if actionStore != nil {
+				if err := actionStore.UpdateSyncActionState(ctx, rec.ID, "done", ""); err != nil {
+					res.Fallback = true
+					res.Err = err
+					break
+				}
+			}
+			completed[rec.ID] = true
+			res.Resumed++
+		}
 	}
 	if res.Fallback && actionStore != nil {
 		skipCtx := context.WithoutCancel(ctx)
@@ -221,6 +272,22 @@ func (e *Executor) ResumeInterruptedActions(
 	}
 	st.remoteSnapMu.RUnlock()
 	return res
+}
+
+func validateResumableActionForMode(mode SyncMode, actionType ActionType) error {
+	switch mode {
+	case ModeBidirectional:
+		return nil
+	case ModeDownloadOnly:
+		if actionType == ActionMoveLocal {
+			return nil
+		}
+	case ModeUploadOnly:
+		if actionType == ActionMoveRemote {
+			return nil
+		}
+	}
+	return fmt.Errorf("sync mode %q forbids resuming action %q", mode, actionType)
 }
 
 func mapKeys(set map[string]struct{}) []string {
@@ -302,16 +369,6 @@ func (s *execState) resumeConflictKeepBoth(a Action, steps map[string]bool, acti
 		}
 	}
 
-	if renamed {
-		done, err := s.finishConflictMaterializedIfPresent(a, steps, checkpoint)
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
-		}
-	}
-
 	state := &conflictRetryState{renamed: renamed}
 	if a.LocalSideEntryType != EntryDir {
 		uploaded, err := s.conflictCopyUploadedValid(a, steps)
@@ -330,6 +387,16 @@ func (s *execState) resumeConflictKeepBoth(a Action, steps map[string]bool, acti
 			}
 			steps[stepConflictCopyUploaded] = true
 			checkpoint()
+		}
+	}
+
+	if renamed {
+		done, err := s.finishConflictMaterializedIfPresent(a, steps, checkpoint)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
 		}
 	}
 
@@ -542,7 +609,7 @@ func (s *execState) localMatchesRemoteContent(rel, localActual string, info os.F
 	if rem.ModTimeNs != 0 {
 		return info.ModTime().UnixNano() == rem.ModTimeNs, nil
 	}
-	return true, nil
+	return false, nil
 }
 
 func (s *execState) conflictFileBaseline(rel string, info os.FileInfo, rem RemoteEntry) BaselineEntry {
@@ -748,7 +815,7 @@ func (s *execState) conflictMaterializeStep(a Action, state *conflictRetryState,
 
 // resumeMoveLocal validates a local rename that may already have happened and
 // finishes the baseline commit through the regular move path.
-func (s *execState) resumeMoveLocal(a Action, steps map[string]bool, actionID int64, started time.Time) error {
+func (s *execState) resumeMoveLocal(a Action, steps map[string]bool, actionID int64, started time.Time, writtenTargets map[string]bool) error {
 	srcActual := s.actualLocalPath(a.RelPath)
 	dstActual := s.actualLocalTargetPath(a.TargetPath)
 	srcName := filepath.FromSlash(srcActual)
@@ -791,10 +858,10 @@ func (s *execState) resumeMoveLocal(a Action, steps map[string]bool, actionID in
 		steps[stepMoveApplied] = true
 		s.checkpointAction(actionID, a, steps)
 	}
-	if a.IsTempMove {
+	if a.IsTempMove && applied {
 		return nil
 	}
-	return s.execMoveLocal(a, started, nil, &applied, actionID)
+	return s.execMoveLocal(a, started, writtenTargets, &applied, actionID)
 }
 
 func (s *execState) validateMovedLocalTarget(a Action, info os.FileInfo, steps map[string]bool) error {
@@ -820,7 +887,7 @@ func (s *execState) validateMovedLocalTarget(a Action, info os.FileInfo, steps m
 
 // resumeMoveRemote validates a server-side move that may already have happened
 // and finishes the baseline commit through the regular move path.
-func (s *execState) resumeMoveRemote(a Action, steps map[string]bool, actionID int64, started time.Time) error {
+func (s *execState) resumeMoveRemote(a Action, steps map[string]bool, actionID int64, started time.Time, writtenTargets map[string]bool) error {
 	srcActual := s.actualRemotePath(a.RelPath)
 	dstActual := s.actualRemoteTargetPath(a.TargetPath)
 	_, srcErr := s.backend.Stat(provider.WithFreshMetadata(s.execCtx), srcActual)
@@ -859,7 +926,7 @@ func (s *execState) resumeMoveRemote(a Action, steps map[string]bool, actionID i
 		steps[stepMoveApplied] = true
 		s.checkpointAction(actionID, a, steps)
 	}
-	return s.execMoveRemote(a, started, nil, &applied, actionID)
+	return s.execMoveRemote(a, started, writtenTargets, &applied, actionID)
 }
 
 func (s *execState) validateMovedRemoteTarget(a Action, info provider.RemoteEntry, steps map[string]bool) error {

@@ -247,6 +247,28 @@ func TestScanLocalAndScanRemoteMaxFileSizeFilter(t *testing.T) {
 	}
 }
 
+func TestTransformedRemoteSizeLimitsPreserveStorageSize(t *testing.T) {
+	filter := FileSizeFilter{MinBytes: 1, MaxBytes: 1024}
+	for _, tc := range []struct {
+		stored, plain int64
+		skipped       bool
+	}{
+		{32, 0, true}, {1072, 1024, false}, {100, 1025, true},
+	} {
+		listed := provider.RemoteEntry{Size: tc.stored, LogicalSize: tc.plain, HasLogicalSize: true}
+		entry := remoteEntryFromListed("f", "f", listed, filter)
+		if entry.Size != tc.stored || entry.Skipped != tc.skipped {
+			t.Fatalf("stored %d, plaintext %d: %+v", tc.stored, tc.plain, entry)
+		}
+		if tc.skipped {
+			items := previewSkipItems(nil, map[string]RemoteEntry{"f": entry}, NewIgnoreMatcher(nil), filter, LocalScanReport{}, PathPrecheckReport{})
+			if len(items) != 1 || items[0].Reason != "超出任务文件大小范围" {
+				t.Fatalf("missing preview reason: %+v", items)
+			}
+		}
+	}
+}
+
 func TestScanLocalAndScanRemoteMinFileSizeFilter(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

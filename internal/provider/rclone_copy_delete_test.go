@@ -363,3 +363,75 @@ func TestAzureMoveDirectoryDeleteFailureReturnsRecoveryRequired(t *testing.T) {
 		t.Fatal("source file must remain when delete fails")
 	}
 }
+
+func TestRcloneBackendDeleteIfUnchangedUsesAzureRemoveIfETag(t *testing.T) {
+	f := newCopyDeleteFs()
+	f.files["a.txt"] = &copyDeleteObject{fs: f, remote: "a.txt", size: 5, version: "v1"}
+	backend := newCopyDeleteBackend(f)
+
+	// Stale expected ETag must fail before deleting v1.
+	if err := DeleteIfUnchanged(context.Background(), backend, "a.txt", RemoteEntry{Size: 5, ETag: "v0"}); !errors.Is(err, ErrRemoteChanged) {
+		t.Fatalf("stale DeleteIfUnchanged = %v, want ErrRemoteChanged", err)
+	}
+	if _, ok := f.files["a.txt"]; !ok {
+		t.Fatal("file deleted despite stale ETag")
+	}
+
+	// Matching ETag deletes via RemoveIfETag.
+	if err := DeleteIfUnchanged(context.Background(), backend, "a.txt", RemoteEntry{Size: 5, ETag: "v1"}); err != nil {
+		t.Fatalf("matching DeleteIfUnchanged = %v", err)
+	}
+	if _, ok := f.files["a.txt"]; ok {
+		t.Fatal("file still exists after conditional delete")
+	}
+}
+
+type stubVersionBackend struct {
+	Backend
+	statFn func(ctx context.Context, rel string) (RemoteEntry, error)
+	moveFn func(ctx context.Context, src, dst string) error
+}
+
+func (s stubVersionBackend) Stat(ctx context.Context, rel string) (RemoteEntry, error) {
+	return s.statFn(ctx, rel)
+}
+func (s stubVersionBackend) Move(ctx context.Context, src, dst string) error {
+	return s.moveFn(ctx, src, dst)
+}
+
+func TestMoveIfUnchangedChecksDirZeroByteHashAndPropagatesFreshMetadata(t *testing.T) {
+	var moveSawFresh bool
+	var moved bool
+	be := stubVersionBackend{
+		statFn: func(ctx context.Context, rel string) (RemoteEntry, error) {
+			if !FreshMetadataRequired(ctx) {
+				t.Errorf("Stat(%q) missing FreshMetadataRequired", rel)
+			}
+			if rel == "dst" {
+				return RemoteEntry{}, ErrNotFound
+			}
+			if rel == "dir-now-file" {
+				return RemoteEntry{RelPath: rel, IsDir: false, Size: 5}, nil
+			}
+			if rel == "empty-now-nonempty" {
+				return RemoteEntry{RelPath: rel, IsDir: false, Size: 10, HashAlgo: HashMD5, Hash: "aaaa"}, nil
+			}
+			return RemoteEntry{RelPath: rel, IsDir: false, Size: 0, HashAlgo: HashMD5, Hash: "d41d8cd98f00b204e9800998ecf8427e"}, nil
+		},
+		moveFn: func(ctx context.Context, src, dst string) error {
+			moveSawFresh = FreshMetadataRequired(ctx)
+			moved = true
+			return nil
+		},
+	}
+
+	if err := MoveIfUnchanged(context.Background(), be, "dir-now-file", "dst", RemoteEntry{IsDir: true}); !errors.Is(err, ErrRemoteChanged) || moved {
+		t.Fatalf("dir replaced by file: err=%v moved=%v", err, moved)
+	}
+	if err := MoveIfUnchanged(context.Background(), be, "empty-now-nonempty", "dst", RemoteEntry{Size: 0, HashAlgo: HashMD5, Hash: "d41d8cd98f00b204e9800998ecf8427e"}); !errors.Is(err, ErrRemoteChanged) || moved {
+		t.Fatalf("0-byte hashed file overwritten: err=%v moved=%v", err, moved)
+	}
+	if err := MoveIfUnchanged(context.Background(), be, "ok-empty", "dst", RemoteEntry{Size: 0, HashAlgo: HashMD5, Hash: "d41d8cd98f00b204e9800998ecf8427e"}); err != nil || !moved || !moveSawFresh {
+		t.Fatalf("valid 0-byte hashed move: err=%v moved=%v fresh=%v", err, moved, moveSawFresh)
+	}
+}

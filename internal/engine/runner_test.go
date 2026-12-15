@@ -142,11 +142,11 @@ func (s *mockStateStore) UpdateTaskCursor(_ context.Context, taskID, cursor stri
 	return nil
 }
 
-func (s *mockStateStore) BindTaskLocalRoot(_ context.Context, taskID string, dev, ino uint64) error {
+func (s *mockStateStore) BindTaskLocalRoot(_ context.Context, taskID string, dev, ino, fsid uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	task := s.tasks[taskID]
-	task.LocalRootDev, task.LocalRootIno = dev, ino
+	task.LocalRootDev, task.LocalRootIno, task.LocalRootFsid = dev, ino, fsid
 	s.tasks[taskID] = task
 	return nil
 }

@@ -85,7 +85,9 @@ func (c *Client) entryFromItem(parentPath string, item fileItem) (provider.Remot
 }
 
 func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([]provider.RemoteEntry, error) {
-	c.invalidateChildren(parentPath)
+	// Capture the generation before paginating: a concurrent mutation bumps it,
+	// and this listing must then not write back entries it observed earlier.
+	gen := c.invalidateChildren(parentPath)
 	entries := make([]provider.RemoteEntry, 0, 64)
 	seenTokens := make(map[string]struct{})
 	pageToken := ""
@@ -120,7 +122,6 @@ func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([
 			if !ok {
 				continue
 			}
-			c.cacheEntry(entry.RelPath, entry)
 			entries = append(entries, entry)
 		}
 		if page.NextPageToken == "" {
@@ -132,6 +133,7 @@ func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([
 		seenTokens[page.NextPageToken] = struct{}{}
 		pageToken = page.NextPageToken
 	}
+	c.cacheEntriesIfUnchanged(gen, entries)
 	return entries, nil
 }
 
@@ -221,7 +223,8 @@ func (c *Client) getFile(ctx context.Context, id string) (fileItem, error) {
 	return decodeFileBody(raw)
 }
 
-// Mkdir implements provider.Backend.
+// Mkdir implements provider.Backend, creating missing parent directories.
+// Existing directories are reused, so concurrent or repeated calls are idempotent.
 func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
 	clean, err := cleanPath(remotePath)
 	if err != nil {
@@ -230,40 +233,93 @@ func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteE
 	if clean == "" {
 		return c.rootEntry(), nil
 	}
-	parentPath, base := splitParentBase(clean)
-	if !provider.ValidRelativePath(base) {
-		return provider.RemoteEntry{}, fmt.Errorf("无效的迅雷云盘目录名: %q", base)
+	c.mkdirMu.Lock()
+	defer c.mkdirMu.Unlock()
+
+	fresh := provider.FreshMetadataRequired(ctx)
+	parent := c.rootEntry()
+	parentPath := ""
+	for _, name := range strings.Split(clean, "/") {
+		if !provider.ValidRelativePath(name) {
+			return provider.RemoteEntry{}, fmt.Errorf("无效的迅雷云盘目录名: %q", name)
+		}
+		child, ok, err := c.findChild(ctx, parent, parentPath, name, fresh)
+		if err != nil {
+			return provider.RemoteEntry{}, err
+		}
+		if !ok {
+			child, err = c.createFolder(ctx, parent, parentPath, name)
+			if err != nil {
+				return provider.RemoteEntry{}, err
+			}
+		}
+		if !child.IsDir {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘路径 %q 中的 %q 不是目录", provider.ErrNotFound, clean, name)
+		}
+		parent = child
+		parentPath = child.RelPath
 	}
-	parent, err := c.resolvePath(ctx, parentPath, provider.FreshMetadataRequired(ctx))
+	return parent, nil
+}
+
+// findChild looks up name directly under parent, using the path cache unless
+// fresh metadata is required.
+func (c *Client) findChild(ctx context.Context, parent provider.RemoteEntry, parentPath, name string, fresh bool) (provider.RemoteEntry, bool, error) {
+	rel := joinRelPath(parentPath, name)
+	if entry, ok := c.cachedEntry(rel, fresh); ok {
+		return entry, true, nil
+	}
+	entries, err := c.listFolder(ctx, parent.RemoteID, parentPath)
 	if err != nil {
-		return provider.RemoteEntry{}, err
+		return provider.RemoteEntry{}, false, err
 	}
-	if !parent.IsDir {
-		return provider.RemoteEntry{}, fmt.Errorf("%w: 父路径不是目录", provider.ErrNotFound)
+	for _, entry := range entries {
+		if entry.Name == name {
+			return entry, true, nil
+		}
 	}
+	return provider.RemoteEntry{}, false, nil
+}
+
+func (c *Client) createFolder(ctx context.Context, parent provider.RemoteEntry, parentPath, name string) (provider.RemoteEntry, error) {
 	var raw json.RawMessage
 	payload := map[string]any{
 		"kind":      kindFolder,
-		"name":      base,
+		"name":      name,
 		"parent_id": parent.RemoteID,
 		"space":     c.space,
 	}
-	if err := c.do(ctx, http.MethodPost, c.apiBaseURL+"/files", nil, payload, &raw, true); err != nil {
-		return provider.RemoteEntry{}, mapBackendError(err)
+	createErr := c.do(ctx, http.MethodPost, c.apiBaseURL+"/files", nil, payload, &raw, true)
+	c.invalidateChildren(parentPath)
+	rel := joinRelPath(parentPath, name)
+	if createErr != nil {
+		// Another writer may have created the same folder; reuse it if so.
+		existing, ok, err := c.findChild(ctx, parent, parentPath, name, true)
+		if err == nil && ok {
+			return existing, nil
+		}
+		return provider.RemoteEntry{}, mapBackendError(createErr)
 	}
-	c.invalidateCache(parentPath)
 	item, _ := decodeFileBody(raw)
+	if item.ID == "" {
+		existing, ok, err := c.findChild(ctx, parent, parentPath, name, true)
+		if err != nil {
+			return provider.RemoteEntry{}, err
+		}
+		if !ok {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘创建目录 %q 后未找到结果", provider.ErrRecoveryRequired, rel)
+		}
+		return existing, nil
+	}
 	entry := provider.RemoteEntry{
 		RemoteID: item.ID,
 		ParentID: parent.RemoteID,
-		Name:     base,
-		RelPath:  clean,
+		Name:     name,
+		RelPath:  rel,
 		IsDir:    true,
 		ModTime:  time.Now().UTC(),
 	}
-	if entry.RemoteID != "" {
-		c.cacheEntry(clean, entry)
-	}
+	c.cacheEntry(rel, entry)
 	return entry, nil
 }
 
@@ -336,6 +392,14 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if !provider.ValidRelativePath(dstBase) {
 		return fmt.Errorf("无效的迅雷云盘目标名称: %q", dstBase)
 	}
+	// Once a mutation may have been sent, stale paths must be cleared even if a
+	// later step (for example the rename after a cross-directory move) fails.
+	defer func() {
+		c.invalidateCache(srcParent)
+		c.invalidateCache(dstParent)
+		c.invalidateCache(src)
+		c.invalidateCache(dst)
+	}()
 	if srcParent != dstParent {
 		if dstParent == "" {
 			if err := c.batchMove(ctx, srcEntry.RemoteID, c.rootFolderID); err != nil {
@@ -359,10 +423,6 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 			return err
 		}
 	}
-	c.invalidateCache(srcParent)
-	c.invalidateCache(dstParent)
-	c.invalidateCache(src)
-	c.invalidateCache(dst)
 	return nil
 }
 

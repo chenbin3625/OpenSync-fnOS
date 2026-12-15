@@ -3,6 +3,8 @@ package cloud189
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,12 @@ import (
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
+)
+
+const (
+	swapBackupPrefix    = ".opensync.tmp.swap.cloud189."
+	moveStagingPrefix   = ".opensync.tmp."
+	moveRollbackTimeout = 90 * time.Second
 )
 
 // Capabilities implements provider.Backend.
@@ -104,7 +112,7 @@ func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteE
 		}
 		nextRel := joinRelPath(curRel, seg)
 
-		existing, err := c.findChild(ctx, curID, curRel, seg, false)
+		existing, err := c.findChild(ctx, curID, curRel, seg, provider.FreshMetadataRequired(ctx))
 		if err == nil {
 			if !existing.IsDir {
 				return provider.RemoteEntry{}, fmt.Errorf("cloud189: cannot mkdir %q: %q is an existing file", clean, nextRel)
@@ -266,6 +274,278 @@ func (c *Client) deletePath(ctx context.Context, remotePath string, expected *pr
 		}
 	}
 
+	if err := c.deleteEntry(ctx, entry); err != nil {
+		return mapError(err)
+	}
+
+	c.cache.invalidateSubtree(entry.ParentID, clean)
+	return nil
+}
+
+// Move implements provider.Backend by renaming in-place, moving across directories,
+// or moving and renaming when both parent directory and filename change.
+//
+// An existing destination file is never deleted before the replacement is in
+// place: it is renamed to a unique backup, restored if a later step fails, and
+// removed only after the source holds the destination name. Batch MOVE tasks
+// never resolve conflicts by overwriting (DealWay=3), so an unrelated
+// dstParent/srcName entry cannot be destroyed.
+func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
+	return c.movePath(ctx, srcPath, dstPath, true, nil)
+}
+
+// MoveIfUnchanged implements provider.VersionedMover by verifying the source
+// version and destination absence with fresh metadata and refusing to
+// overwrite any existing destination.
+func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected provider.RemoteEntry) error {
+	return c.movePath(ctx, srcPath, dstPath, false, &expected)
+}
+
+func hasVersionExpectation(expected provider.RemoteEntry) bool {
+	return expected.IsDir ||
+		expected.ETag != "" ||
+		expected.Size != 0 ||
+		expected.RemoteID != "" ||
+		expected.ParentID != "" ||
+		expected.Hash != "" ||
+		!expected.ModTime.IsZero()
+}
+
+func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrite bool, expected *provider.RemoteEntry) error {
+	srcClean := cleanRelPath(srcPath)
+	dstClean := cleanRelPath(dstPath)
+	if srcClean == "" || dstClean == "" {
+		return errors.New("cloud189: move requires non-empty source and destination paths")
+	}
+	if srcClean == dstClean && expected == nil {
+		return nil
+	}
+	if strings.HasPrefix(dstClean, srcClean+"/") || strings.HasPrefix(srcClean, dstClean+"/") {
+		return fmt.Errorf("cloud189: invalid move %q -> %q: source and destination overlap", srcClean, dstClean)
+	}
+	if err := c.ensureReady(ctx); err != nil {
+		return mapError(err)
+	}
+
+	checkVersion := expected != nil && hasVersionExpectation(*expected)
+	srcEntry, err := c.statPath(ctx, srcClean, true)
+	if err != nil {
+		err = mapError(err)
+		if checkVersion && errors.Is(err, provider.ErrNotFound) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, srcClean)
+		}
+		return err
+	}
+	if checkVersion && !provider.MatchesRemoteVersion(*expected, srcEntry) {
+		return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, srcClean)
+	}
+	if srcClean == dstClean {
+		return nil
+	}
+
+	srcParentRel, srcName := splitParentBase(srcClean)
+	dstParentRel, dstName := splitParentBase(dstClean)
+
+	var existingDst *provider.RemoteEntry
+	if existing, statErr := c.statPath(ctx, dstClean, true); statErr == nil {
+		if existing.RemoteID == srcEntry.RemoteID {
+			return nil
+		}
+		if !overwrite {
+			return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+		}
+		if existing.IsDir {
+			return fmt.Errorf("cloud189: cannot overwrite directory %q with %q", dstClean, srcClean)
+		}
+		existingDst = &existing
+	} else if statErr = mapError(statErr); !errors.Is(statErr, provider.ErrNotFound) {
+		return statErr
+	}
+
+	srcParentID := srcEntry.ParentID
+	dstParentID := srcParentID
+	dstParentName := ""
+	if srcParentRel != dstParentRel {
+		dstParentID = c.rootFolderID
+		if dstParentRel != "" {
+			dstParentEntry, err := c.Mkdir(provider.WithFreshMetadata(ctx), dstParentRel)
+			if err != nil {
+				return mapError(err)
+			}
+			dstParentID = dstParentEntry.RemoteID
+			dstParentName = dstParentEntry.Name
+		}
+	}
+
+	// Any request from here on may mutate the remote tree. Invalidate even when
+	// a batch task fails, times out or is only partially applied.
+	defer func() {
+		c.cache.invalidateSubtree(srcParentID, srcClean)
+		c.cache.invalidateSubtree(dstParentID, dstClean)
+	}()
+
+	mapMoveErr := func(err error) error {
+		if !overwrite && (isAlreadyExistsError(err) || errors.Is(err, ErrBatchConflict)) {
+			return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+		}
+		return mapError(err)
+	}
+	var undos []func(context.Context) error
+	rollback := func(cause error) error {
+		if len(undos) == 0 {
+			return mapMoveErr(cause)
+		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveRollbackTimeout)
+		defer cancel()
+		var rbErrs []error
+		for i := len(undos) - 1; i >= 0; i-- {
+			if rbErr := undos[i](rbCtx); rbErr != nil {
+				rbErrs = append(rbErrs, rbErr)
+			}
+		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("%w: cloud189 move %q -> %q rollback failed: %w",
+				provider.ErrRecoveryRequired, srcClean, dstClean, errors.Join(append([]error{cause}, rbErrs...)...))
+		}
+		return mapMoveErr(cause)
+	}
+	renameWithUndo := func(entry provider.RemoteEntry, from, to string) error {
+		if err := c.renameEntry(ctx, entry, to); err != nil {
+			return err
+		}
+		undos = append(undos, func(rbCtx context.Context) error {
+			return c.renameEntry(rbCtx, entry, from)
+		})
+		return nil
+	}
+	backupName := ""
+	backupDestination := func() error {
+		if existingDst == nil {
+			return nil
+		}
+		backupName = swapBackupPrefix + randomHex(6) + "." + dstName
+		return renameWithUndo(*existingDst, dstName, backupName)
+	}
+	deleteBackup := func() {
+		if existingDst == nil || backupName == "" {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveRollbackTimeout)
+		defer cancel()
+		backup := *existingDst
+		backup.Name = backupName
+		_ = c.deleteEntry(cleanupCtx, backup)
+	}
+
+	// Same directory: rename in-place.
+	if srcParentRel == dstParentRel {
+		if existingDst == nil {
+			err := c.renameEntry(ctx, srcEntry, dstName)
+			if err == nil {
+				return nil
+			}
+			if !overwrite || !isAlreadyExistsError(err) {
+				return mapMoveErr(err)
+			}
+			// The destination appeared after the fresh check; swap it out safely.
+			existing, statErr := c.statPath(ctx, dstClean, true)
+			if statErr != nil {
+				return mapError(err)
+			}
+			if existing.IsDir {
+				return fmt.Errorf("cloud189: cannot overwrite directory %q with %q", dstClean, srcClean)
+			}
+			existingDst = &existing
+		}
+		if err := backupDestination(); err != nil {
+			return rollback(err)
+		}
+		if err := c.renameEntry(ctx, srcEntry, dstName); err != nil {
+			return rollback(err)
+		}
+		deleteBackup()
+		return nil
+	}
+
+	// Cross directory. When the name also changes, travel under a unique
+	// staging name so the MOVE never collides with dstParent/srcName.
+	moveName := srcName
+	if srcName != dstName {
+		moveName = moveStagingPrefix + randomHex(8)
+		if err := renameWithUndo(srcEntry, srcName, moveName); err != nil {
+			return rollback(err)
+		}
+	} else if err := backupDestination(); err != nil {
+		return rollback(err)
+	}
+
+	_, srcParentName := splitParentBase(srcParentRel)
+	moveBack := func(rbCtx context.Context) error {
+		return c.moveEntry(rbCtx, srcEntry, moveName, srcParentID, srcParentName)
+	}
+	if err := c.moveEntry(ctx, srcEntry, moveName, dstParentID, dstParentName); err != nil {
+		// The task may have been applied despite the error, so find the source
+		// before deciding what to undo.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveRollbackTimeout)
+		where, probeErr := c.locateEntry(probeCtx, srcEntry.RemoteID, srcParentID, dstParentID)
+		cancel()
+		if probeErr != nil {
+			return fmt.Errorf("%w: cloud189 move %q -> %q failed and the source location is unknown: %w",
+				provider.ErrRecoveryRequired, srcClean, dstClean, errors.Join(err, probeErr))
+		}
+		switch where {
+		case dstParentID:
+			undos = append(undos, moveBack)
+		case "":
+			return fmt.Errorf("%w: cloud189 move %q -> %q failed and source %s was not found in either parent: %w",
+				provider.ErrRecoveryRequired, srcClean, dstClean, srcEntry.RemoteID, err)
+		}
+		return rollback(err)
+	}
+	undos = append(undos, moveBack)
+
+	if moveName != dstName {
+		if err := backupDestination(); err != nil {
+			return rollback(err)
+		}
+		movedEntry := srcEntry
+		movedEntry.ParentID = dstParentID
+		if err := c.renameEntry(ctx, movedEntry, dstName); err != nil {
+			return rollback(err)
+		}
+	}
+	deleteBackup()
+	return nil
+}
+
+// moveEntry moves entry into targetID with a batch MOVE task. A naming
+// conflict is reported as ErrBatchConflict and never resolved by overwriting.
+func (c *Client) moveEntry(ctx context.Context, entry provider.RemoteEntry, name, targetID, targetName string) error {
+	task := batchTaskInfo{
+		FileID:   entry.RemoteID,
+		FileName: name,
+		IsFolder: boolToInt(entry.IsDir),
+	}
+	familyID := ""
+	if c.isFamily() {
+		familyID = c.getFamilyIDValue()
+	}
+	other := map[string]string{}
+	if targetName != "" {
+		other["targetFileName"] = targetName
+	}
+	resp, err := c.createBatchTask(ctx, "MOVE", familyID, targetID, other, task)
+	if err != nil {
+		return err
+	}
+	if resp.TaskID != "" {
+		return c.waitBatchTask(ctx, "MOVE", resp.TaskID, targetID, task, false)
+	}
+	return nil
+}
+
+// deleteEntry removes entry by ID with a batch DELETE task.
+func (c *Client) deleteEntry(ctx context.Context, entry provider.RemoteEntry) error {
 	task := batchTaskInfo{
 		FileID:   entry.RemoteID,
 		FileName: entry.Name,
@@ -275,124 +555,37 @@ func (c *Client) deletePath(ctx context.Context, remotePath string, expected *pr
 	if c.isFamily() {
 		familyID = c.getFamilyIDValue()
 	}
-
 	resp, err := c.createBatchTask(ctx, "DELETE", familyID, "", nil, task)
 	if err != nil {
-		return mapError(err)
+		return err
 	}
 	if resp.TaskID != "" {
-		if err := c.waitBatchTask(ctx, "DELETE", resp.TaskID, "", task, false); err != nil {
-			return mapError(err)
-		}
+		return c.waitBatchTask(ctx, "DELETE", resp.TaskID, "", task, false)
 	}
-
-	c.cache.invalidateSubtree(entry.ParentID, clean)
 	return nil
 }
 
-// Move implements provider.Backend by renaming in-place, moving across directories,
-// or moving and renaming when both parent directory and filename change.
-func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
-	srcClean := cleanRelPath(srcPath)
-	dstClean := cleanRelPath(dstPath)
-	if srcClean == "" || dstClean == "" {
-		return errors.New("cloud189: move requires non-empty source and destination paths")
-	}
-	if srcClean == dstClean {
-		return nil
-	}
-	if err := c.ensureReady(ctx); err != nil {
-		return mapError(err)
-	}
-
-	srcEntry, err := c.statPath(ctx, srcClean, true)
-	if err != nil {
-		return mapError(err)
-	}
-
-	srcParentRel, srcName := splitParentBase(srcClean)
-	dstParentRel, dstName := splitParentBase(dstClean)
-	if existing, statErr := c.statPath(ctx, dstClean, true); statErr == nil {
-		if existing.RemoteID == srcEntry.RemoteID {
-			return nil
-		}
-		if existing.IsDir {
-			return fmt.Errorf("cloud189: cannot overwrite directory %q with %q", dstClean, srcClean)
-		}
-	} else if !errors.Is(statErr, provider.ErrNotFound) {
-		return mapError(statErr)
-	}
-
-	// Same directory: rename in-place.
-	if srcParentRel == dstParentRel {
-		if err := c.renameEntry(ctx, srcEntry, dstName); err != nil {
-			if isAlreadyExistsError(err) && !srcEntry.IsDir {
-				if existing, statErr := c.statPath(ctx, dstClean, true); statErr == nil && !existing.IsDir {
-					if delErr := c.Delete(ctx, dstClean); delErr == nil {
-						err = c.renameEntry(ctx, srcEntry, dstName)
-					}
-				}
-			}
-			if err != nil {
-				return mapError(err)
-			}
-		}
-		c.cache.invalidateSubtree(srcEntry.ParentID, srcClean)
-		c.cache.invalidateSubtree(srcEntry.ParentID, dstClean)
-		return nil
-	}
-
-	// Ensure destination parent directory exists.
-	dstParentID := c.rootFolderID
-	dstParentName := ""
-	if dstParentRel != "" {
-		dstParentEntry, err := c.Mkdir(ctx, dstParentRel)
+// locateEntry returns which of parentIDs currently contains remoteID, or ""
+// when none does. Listings come straight from the server and are not cached.
+func (c *Client) locateEntry(ctx context.Context, remoteID string, parentIDs ...string) (string, error) {
+	for _, parentID := range parentIDs {
+		entries, err := c.fetchAllFolderEntries(ctx, parentID, "")
 		if err != nil {
-			return mapError(err)
+			return "", err
 		}
-		dstParentID = dstParentEntry.RemoteID
-		dstParentName = dstParentEntry.Name
-	}
-
-	// Move to destination parent directory via batch MOVE task.
-	task := batchTaskInfo{
-		FileID:   srcEntry.RemoteID,
-		FileName: srcEntry.Name,
-		IsFolder: boolToInt(srcEntry.IsDir),
-	}
-	familyID := ""
-	if c.isFamily() {
-		familyID = c.getFamilyIDValue()
-	}
-	other := map[string]string{}
-	if dstParentName != "" {
-		other["targetFileName"] = dstParentName
-	}
-
-	moveResp, err := c.createBatchTask(ctx, "MOVE", familyID, dstParentID, other, task)
-	if err != nil {
-		return mapError(err)
-	}
-	if moveResp.TaskID != "" {
-		if err := c.waitBatchTask(ctx, "MOVE", moveResp.TaskID, dstParentID, task, true); err != nil {
-			return mapError(err)
+		for _, e := range entries {
+			if e.RemoteID == remoteID {
+				return parentID, nil
+			}
 		}
 	}
+	return "", nil
+}
 
-	// If name also changed, rename after moving to the destination directory.
-	if srcName != dstName {
-		movedEntry := srcEntry
-		movedEntry.ParentID = dstParentID
-		if err := c.renameEntry(ctx, movedEntry, dstName); err != nil {
-			c.cache.invalidateSubtree(srcEntry.ParentID, srcClean)
-			c.cache.invalidateSubtree(dstParentID, dstParentRel)
-			return mapError(err)
-		}
-	}
-
-	c.cache.invalidateSubtree(srcEntry.ParentID, srcClean)
-	c.cache.invalidateSubtree(dstParentID, dstClean)
-	return nil
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // DeltaList implements provider.Backend. 189PC does not support incremental delta cursors.
@@ -520,14 +713,9 @@ func (c *Client) listFolder(ctx context.Context, folderID, dirRel string, fresh 
 		return entries, err
 	}
 
-	entries, err := c.fetchAllFolderEntries(ctx, folderID, dirRel)
-	if err != nil {
-		return nil, err
-	}
-	c.cache.mu.Lock()
-	c.cache.setDirLocked(folderID, dirRel, entries)
-	c.cache.mu.Unlock()
-	return entries, nil
+	// Fresh listings are not written back: one fetched before a concurrent
+	// mutation could otherwise overwrite that mutation's cache invalidation.
+	return c.fetchAllFolderEntries(ctx, folderID, dirRel)
 }
 
 func (c *Client) fetchAllFolderEntries(ctx context.Context, folderID, dirRel string) ([]provider.RemoteEntry, error) {

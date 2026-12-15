@@ -54,7 +54,7 @@ export async function request<T>(path: string, init?: RequestInit, onErrorData?:
   if (!resp.ok || body.error) {
     if (body.data !== undefined) onErrorData?.(body.data);
     const msg = body.error?.message || `HTTP ${resp.status}`;
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { code: body.error?.code });
   }
   return body.data as T;
 }

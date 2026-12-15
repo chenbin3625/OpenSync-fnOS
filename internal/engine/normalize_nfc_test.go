@@ -215,7 +215,7 @@ func TestScanNormalizeNFCRejectsCollision(t *testing.T) {
 	now := time.Now().UTC()
 	backend.seedFile("cafe\u0301.txt", []byte("nfd"), now)
 	backend.seedFile("caf\u00e9.txt", []byte("nfc"), now)
-	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true, true)
+	_, _, _, issues, err := scanRemoteWithNFCAndIssues(ctx, backend, nil, nil, "", false, nil, FileSizeFilter{}, true, true, true)
 	if err != nil {
 		t.Fatalf("remote NFC collision must be quarantined, got error: %v", err)
 	}

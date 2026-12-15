@@ -6,6 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
   Button,
@@ -48,12 +49,22 @@ type ScheduleGrid7x24Props = ConnectionScheduleGridProps | {
 type BrushMode = 'run' | 'pause';
 type SchedulePreset = 'all' | 'night' | 'workday' | 'none';
 
+function gridsEqual(a: boolean[][], b: boolean[][]): boolean {
+  for (let d = 0; d < 7; d += 1) {
+    for (let h = 0; h < 24; h += 1) {
+      if (Boolean(a[d]?.[h]) !== Boolean(b[d]?.[h])) return false;
+    }
+  }
+  return true;
+}
+
 export default function ScheduleGrid7x24({
   remote,
   onSaved,
   onDirtyChange,
   bandwidthGrid,
 }: ScheduleGrid7x24Props) {
+  const queryClient = useQueryClient();
   const { isMobile, isWide } = useViewport();
   const savedEnabled = Boolean(remote?.schedule_enabled);
   const savedGrid = useMemo(
@@ -61,17 +72,24 @@ export default function ScheduleGrid7x24({
     [remote?.schedule_grid],
   );
 
-  const [connectionEnabled, setDraftEnabled] = useState<boolean>(savedEnabled);
-  const [connectionGrid, setConnectionGrid] = useState<boolean[][]>(() => savedGrid.map((row) => [...row]));
-  const draftEnabled = bandwidthGrid ? true : connectionEnabled;
-  const draftGrid = bandwidthGrid?.grid ?? connectionGrid;
+  const [draftEnabledOverride, setDraftEnabledOverride] = useState<boolean | null>(null);
+  const [draftGridOverride, setDraftGridOverride] = useState<boolean[][] | null>(null);
+  const draftEnabled = bandwidthGrid ? true : (draftEnabledOverride ?? savedEnabled);
+  const draftGrid = bandwidthGrid?.grid ?? (draftGridOverride ?? savedGrid);
   const selectedLabel = bandwidthGrid ? '分时限速' : '运行';
   const unselectedLabel = bandwidthGrid ? '基础限速' : '暂停';
+  const setDraftEnabled = (checked: boolean) => {
+    setDraftEnabledOverride(checked === savedEnabled ? null : checked);
+  };
   const setDraftGrid = (value: boolean[][] | ((previous: boolean[][]) => boolean[][])) => {
     if (bandwidthGrid) {
       bandwidthGrid.onChange(typeof value === 'function' ? value(bandwidthGrid.grid) : value);
     } else {
-      setConnectionGrid(value);
+      setDraftGridOverride((prev) => {
+        const base = prev ?? savedGrid;
+        const next = typeof value === 'function' ? value(base) : value;
+        return gridsEqual(next, savedGrid) ? null : next;
+      });
     }
   };
   const [brush, setBrush] = useState<BrushMode>('run');
@@ -83,9 +101,21 @@ export default function ScheduleGrid7x24({
   onDirtyChangeRef.current = onDirtyChange;
 
   useEffect(() => {
-    setDraftEnabled(savedEnabled);
-    setConnectionGrid(savedGrid.map((row) => [...row]));
-  }, [remote?.id, savedEnabled, savedGrid]);
+    setDraftEnabledOverride(null);
+    setDraftGridOverride(null);
+  }, [remote?.id]);
+
+  useEffect(() => {
+    if (draftEnabledOverride !== null && draftEnabledOverride === savedEnabled) {
+      setDraftEnabledOverride(null);
+    }
+  }, [draftEnabledOverride, savedEnabled]);
+
+  useEffect(() => {
+    if (draftGridOverride !== null && gridsEqual(draftGridOverride, savedGrid)) {
+      setDraftGridOverride(null);
+    }
+  }, [draftGridOverride, savedGrid]);
 
   useEffect(() => {
     const handleMouseUp = () => setPainting(false);
@@ -94,14 +124,10 @@ export default function ScheduleGrid7x24({
   }, []);
 
   const isDirty = useMemo(() => {
+    if (bandwidthGrid) return false;
     if (draftEnabled !== savedEnabled) return true;
-    for (let d = 0; d < 7; d += 1) {
-      for (let h = 0; h < 24; h += 1) {
-        if (draftGrid[d]?.[h] !== savedGrid[d]?.[h]) return true;
-      }
-    }
-    return false;
-  }, [draftEnabled, draftGrid, savedEnabled, savedGrid]);
+    return !gridsEqual(draftGrid, savedGrid);
+  }, [bandwidthGrid, draftEnabled, draftGrid, savedEnabled, savedGrid]);
 
   const activeHours = useMemo(() => countScheduledHours(draftGrid), [draftGrid]);
 
@@ -219,18 +245,28 @@ export default function ScheduleGrid7x24({
   };
 
   const handleReset = () => {
-    setDraftEnabled(savedEnabled);
-    setDraftGrid(savedGrid.map((row) => [...row]));
+    setDraftEnabledOverride(null);
+    setDraftGridOverride(null);
   };
 
   const handleSave = async () => {
     if (!remote) return;
+    const submittedEnabled = draftEnabledOverride;
+    const submittedGrid = draftGridOverride;
+    const nextEnabled = draftEnabled;
+    const nextGrid = draftGrid.map((row) => [...row]);
     setSaving(true);
     try {
-      await api.updateRemote(remote.id, {
-        schedule_enabled: draftEnabled,
-        schedule_grid: draftGrid,
+      const saved = await api.updateRemote(remote.id, {
+        schedule_enabled: nextEnabled,
+        schedule_grid: nextGrid,
       });
+      await queryClient.cancelQueries({ queryKey: ['remotes'], exact: true });
+      queryClient.setQueryData<RemoteItem[]>(['remotes'], (items) =>
+        items?.map((item) => (item.id === saved.id ? saved : item)),
+      );
+      setDraftEnabledOverride((current) => (current === submittedEnabled ? null : current));
+      setDraftGridOverride((current) => (current === submittedGrid ? null : current));
       notify.success(`已保存「${remote.name}」的同步计划`);
       onSaved?.();
     } catch (err) {

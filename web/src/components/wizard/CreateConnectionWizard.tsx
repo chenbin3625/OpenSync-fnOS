@@ -1586,6 +1586,7 @@ export function DriverAuthPanel({
   const [odPollIntervalSec, setOdPollIntervalSec] = useState(5);
   const [odRemainingSec, setOdRemainingSec] = useState(0);
   const [odAuthorized, setOdAuthorized] = useState(false);
+  const odRequestGenerationRef = useRef(0);
 
   // GDrive OAuth transient state
   const [gdAuthStarting, setGdAuthStarting] = useState(false);
@@ -1611,12 +1612,17 @@ export function DriverAuthPanel({
   const [s3Verifying, setS3Verifying] = useState(false);
   const [s3VerifyResult, setS3VerifyResult] = useState<S3VerifyResult | null>(null);
 
+  // PikPak verify transient state
+  const [pikpakVerifying, setPikpakVerifying] = useState(false);
+
+  const stateRef = useRef(state);
   const onChangeRef = useRef(onChange);
   const onSuggestedNameRef = useRef(onSuggestedName);
   const onVerifiedSummaryRef = useRef(onVerifiedSummary);
   const oneDriveSelectionRef = useRef({ driveId: state.odDriveId, driveType: state.odDriveType });
   const requestGenerationRef = useRef(0);
   const huaweiRequestGenerationRef = useRef(0);
+  stateRef.current = state;
   onChangeRef.current = onChange;
   onSuggestedNameRef.current = onSuggestedName;
   onVerifiedSummaryRef.current = onVerifiedSummary;
@@ -1644,7 +1650,18 @@ export function DriverAuthPanel({
 
   useEffect(() => {
     requestGenerationRef.current += 1;
+    setQuarkVerifying(false);
     setUcVerifying(false);
+    setP123Verifying(false);
+    setSftpHostKeyLoading(false);
+    setS3Verifying(false);
+    setPikpakVerifying(false);
+    return () => {
+      requestGenerationRef.current += 1;
+      odRequestGenerationRef.current += 1;
+      gdRequestGenerationRef.current += 1;
+      huaweiRequestGenerationRef.current += 1;
+    };
   }, [active, driver]);
 
   useEffect(() => {
@@ -1652,6 +1669,10 @@ export function DriverAuthPanel({
   }, [driver, currentUcVerifyResult]);
 
   const resetOneDriveTransient = useCallback(() => {
+    odRequestGenerationRef.current += 1;
+    setOdStarting(false);
+    setOdAuthStarting(false);
+    setOdExchanging(false);
     setOdAuthSession(null);
     setOdCallbackInput('');
     setOdTokenExpiry('');
@@ -1992,13 +2013,14 @@ export function DriverAuthPanel({
   };
 
   const handleStartOneDriveDevice = async () => {
-    const requestGeneration = requestGenerationRef.current;
     if (!state.odClientId.trim()) {
       notify.warning('请先填写已启用公共客户端流的 Azure Client ID');
       return;
     }
-    setOdStarting(true);
     resetOneDriveTransient();
+    const odGeneration = ++odRequestGenerationRef.current;
+    const requestGeneration = requestGenerationRef.current;
+    setOdStarting(true);
     try {
       const res = await api.startOneDriveDevice({
         region: state.odRegion,
@@ -2007,7 +2029,10 @@ export function DriverAuthPanel({
         drive_id: state.odDriveId.trim() || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (
+        odGeneration !== odRequestGenerationRef.current ||
+        requestGeneration !== requestGenerationRef.current
+      ) return;
       setOdSession(res);
       setOdPollStatus('pending');
       setOdPollIntervalSec(Math.max(2, res.interval || 5));
@@ -2015,19 +2040,31 @@ export function DriverAuthPanel({
       setOdPollMessage(res.message || '等待浏览器中完成登录并输入上方设备码…');
       notify.info('已获取设备码，请在微软登录页输入设备码完成授权');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '获取 OneDrive 设备码失败');
+      if (
+        odGeneration === odRequestGenerationRef.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
+        notify.error(err instanceof Error ? err.message : '获取 OneDrive 设备码失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setOdStarting(false);
+      if (
+        odGeneration === odRequestGenerationRef.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
+        setOdStarting(false);
+      }
     }
   };
 
   const handleStartOneDriveAuth = async () => {
-    const requestGeneration = requestGenerationRef.current;
     if (!state.odClientId.trim()) {
       notify.warning('请先填写 Azure 应用 Client ID');
       return;
     }
+    const odGeneration = ++odRequestGenerationRef.current;
+    const requestGeneration = requestGenerationRef.current;
     setOdAuthStarting(true);
+    setOdExchanging(false);
     setOdAuthorized(false);
     setOdTokenExpiry('');
     setOdDriveMeta(null);
@@ -2041,20 +2078,32 @@ export function DriverAuthPanel({
         redirect_uri: state.odRedirectUri.trim() || ONEDRIVE_REDIRECT_URI,
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (
+        odGeneration !== odRequestGenerationRef.current ||
+        requestGeneration !== requestGenerationRef.current
+      ) return;
       setOdAuthSession(res);
-      onChange({ odRedirectUri: res.redirect_uri });
+      onChangeRef.current({ odRedirectUri: res.redirect_uri });
       notify.success('已生成微软授权链接，正在打开登录页…');
       void openExternalUrl(res.auth_url);
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '生成 OneDrive 授权链接失败');
+      if (
+        odGeneration === odRequestGenerationRef.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
+        notify.error(err instanceof Error ? err.message : '生成 OneDrive 授权链接失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setOdAuthStarting(false);
+      if (
+        odGeneration === odRequestGenerationRef.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
+        setOdAuthStarting(false);
+      }
     }
   };
 
   const handleExchangeOneDriveCode = async () => {
-    const requestGeneration = requestGenerationRef.current;
     if (!odAuthSession?.session_id) {
       notify.warning('请先点击「生成微软授权链接」创建授权会话');
       return;
@@ -2063,6 +2112,8 @@ export function DriverAuthPanel({
       notify.warning('请粘贴浏览器重定向后的回调 URL 或授权码');
       return;
     }
+    const odGeneration = ++odRequestGenerationRef.current;
+    const requestGeneration = requestGenerationRef.current;
     setOdExchanging(true);
     try {
       const res = await api.exchangeOneDriveCode({
@@ -2070,13 +2121,26 @@ export function DriverAuthPanel({
         callback_input: odCallbackInput.trim(),
         proxy_url: proxyUrl.trim() || undefined,
       });
-      if (requestGeneration !== requestGenerationRef.current) return;
+      if (
+        odGeneration !== odRequestGenerationRef.current ||
+        requestGeneration !== requestGenerationRef.current
+      ) return;
       applyOneDriveAuthorization(res);
       notify.success('OneDrive Token 换取成功并已自动填充');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '换取 OneDrive Token 失败');
+      if (
+        odGeneration === odRequestGenerationRef.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
+        notify.error(err instanceof Error ? err.message : '换取 OneDrive Token 失败');
+      }
     } finally {
-      if (requestGeneration === requestGenerationRef.current) setOdExchanging(false);
+      if (
+        odGeneration === odRequestGenerationRef.current &&
+        requestGeneration === requestGenerationRef.current
+      ) {
+        setOdExchanging(false);
+      }
     }
   };
 
@@ -2229,7 +2293,9 @@ export function DriverAuthPanel({
       onVerifiedSummary?.(`${host}:${port}`);
       notify.success(`已捕获主机公钥（${res.key_type} · ${res.fingerprint_sha256}）`);
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '获取 SFTP 主机公钥失败');
+      if (requestGeneration === requestGenerationRef.current) {
+        notify.error(err instanceof Error ? err.message : '获取 SFTP 主机公钥失败');
+      }
     } finally {
       if (requestGeneration === requestGenerationRef.current) setSftpHostKeyLoading(false);
     }
@@ -2368,18 +2434,20 @@ export function DriverAuthPanel({
     return (
       <WPSAuthFields
         state={state.wps}
-        onChange={(patch) => onChange({ wps: { ...state.wps, ...patch } })}
+        onChange={(patch) => onChangeRef.current({ wps: { ...stateRef.current.wps, ...patch } })}
         isEdit={isEdit}
         maskedCookie={isEdit && Boolean(existingConfig?.cookie)}
         disabled={!active}
         onVerify={async (wpsState) => {
+          const requestGeneration = requestGenerationRef.current;
           const result = await api.verifyWPS({
             cookie: wpsState.cookie,
             mode: wpsState.mode,
             user_agent: wpsState.userAgent.trim() || undefined,
             proxy_url: proxyUrl.trim() || undefined,
           });
-          onVerifiedSummary?.(
+          if (requestGeneration !== requestGenerationRef.current) return result;
+          onVerifiedSummaryRef.current?.(
             result.is_company_account || result.mode === 'business'
               ? 'WPS 365 企业云盘验证成功'
               : 'WPS 个人云盘验证成功',
@@ -2394,10 +2462,12 @@ export function DriverAuthPanel({
     return (
       <XunleiAuthFields
         values={state.xunlei}
-        onChange={(patch) => onChange({ xunlei: { ...state.xunlei, ...patch } })}
+        onChange={(patch) => onChangeRef.current({ xunlei: { ...stateRef.current.xunlei, ...patch } })}
         isEdit={isEdit}
         disabled={!active}
         onVerify={async (payload) => {
+          const requestGeneration = requestGenerationRef.current;
+          const submittedDeviceId = stateRef.current.xunlei.deviceId;
           const verifyPayload = { ...payload };
           for (const key of ['access_token', 'refresh_token', 'client_secret', 'captcha_token']) {
             if (verifyPayload[key] && isMaskedPlaceholder(verifyPayload[key])) delete verifyPayload[key];
@@ -2406,19 +2476,24 @@ export function DriverAuthPanel({
             throw new Error('请填写迅雷云盘 Refresh Token 或 Access Token');
           }
           const applyCredentials = (result: XunleiVerifyResult) => {
+            if (requestGeneration !== requestGenerationRef.current) return;
+            const latest = stateRef.current.xunlei;
             const patch: Partial<XunleiAuthValues> = {};
             if (result.access_token) patch.accessToken = result.access_token;
             if (result.refresh_token) patch.refreshToken = result.refresh_token;
             if (result.token_expires_at !== undefined) patch.tokenExpiresAt = result.token_expires_at;
-            if (result.device_id) patch.deviceId = result.device_id;
+            if (result.device_id && latest.deviceId === submittedDeviceId) patch.deviceId = result.device_id;
             if (result.user_id) patch.userId = result.user_id;
             if (result.captcha_token) patch.captchaToken = result.captcha_token;
             if (result.captcha_token_expires_at !== undefined) patch.captchaTokenExpiresAt = result.captcha_token_expires_at;
-            if (Object.keys(patch).length > 0) onChange({ xunlei: { ...state.xunlei, ...patch } });
+            if (Object.keys(patch).length > 0) {
+              onChangeRef.current({ xunlei: { ...latest, ...patch } });
+            }
           };
           const result = await api.verifyXunlei({ ...verifyPayload, proxy_url: proxyUrl.trim() || undefined }, applyCredentials);
+          if (requestGeneration !== requestGenerationRef.current) return;
           applyCredentials(result);
-          onVerifiedSummary?.('迅雷云盘凭据验证成功');
+          onVerifiedSummaryRef.current?.('迅雷云盘凭据验证成功');
         }}
       />
     );
@@ -2428,33 +2503,36 @@ export function DriverAuthPanel({
     return (
       <GuangYaPanAuthFields
         values={state.guangyapan}
-        onChange={(patch) => onChange({ guangyapan: { ...state.guangyapan, ...patch } })}
+        onChange={(patch) => onChangeRef.current({ guangyapan: { ...stateRef.current.guangyapan, ...patch } })}
         isEdit={isEdit}
         existingConfig={existingConfig ?? {}}
         active={active}
         disabled={!active}
         proxyUrl={proxyUrl}
         onVerify={async (payload) => {
+          const requestGeneration = requestGenerationRef.current;
           const result = await api.verifyGuangYaPan({
             ...payload,
             proxy_url: proxyUrl.trim() || undefined,
           });
+          if (requestGeneration !== requestGenerationRef.current) return;
           if (!result.valid) {
             throw new Error('光鸭云盘凭据校验未通过');
           }
+          const latest = stateRef.current.guangyapan;
           const patch: Partial<GuangYaPanAuthValues> = {};
           if (result.access_token?.trim()) patch.accessToken = result.access_token.trim();
           if (result.refresh_token?.trim()) patch.refreshToken = result.refresh_token.trim();
           if (result.token_expires_at?.trim()) patch.tokenExpiresAt = result.token_expires_at.trim();
           if (Object.keys(patch).length > 0) {
-            onChange({
+            onChangeRef.current({
               guangyapan: {
-                ...state.guangyapan,
+                ...latest,
                 ...patch,
               },
             });
           }
-          onVerifiedSummary?.('光鸭云盘连接验证成功');
+          onVerifiedSummaryRef.current?.('光鸭云盘连接验证成功');
           return result;
         }}
       />
@@ -2465,34 +2543,62 @@ export function DriverAuthPanel({
     return (
       <PikPakAuthFields
         value={state.pikpak}
-        onChange={(patch) => onChange({ pikpak: { ...state.pikpak, ...patch } })}
+        onChange={(patch) => onChangeRef.current({ pikpak: { ...stateRef.current.pikpak, ...patch } })}
         mode={isEdit ? 'edit' : 'create'}
         existingConfig={existingConfig ?? {}}
         disabled={!active}
+        verifying={pikpakVerifying}
         onVerify={async () => {
-          const built = buildPikPakConfig(state.pikpak, isEdit ? 'edit' : 'create', existingConfig ?? {});
-          if ('error' in built) throw new Error(built.error);
-          const result = await api.verifyPikPak({
-            ...built.config,
-            proxy_url: proxyUrl.trim() || undefined,
-          });
-          if (result.access_token || result.refresh_token || result.device_id) {
-            onChange({
-              pikpak: {
-                ...state.pikpak,
-                accessToken: result.access_token ?? state.pikpak.accessToken,
-                refreshToken: result.refresh_token ?? state.pikpak.refreshToken,
-                tokenExpiresAt: result.token_expires_at ?? state.pikpak.tokenExpiresAt,
-                deviceId: result.device_id ?? state.pikpak.deviceId,
-                rootFolderId: result.root_folder_id ?? state.pikpak.rootFolderId,
-                platform:
-                  result.platform === 'android' || result.platform === 'pc'
-                    ? result.platform
-                    : state.pikpak.platform,
-              },
-            });
+          const requestGeneration = requestGenerationRef.current;
+          const submitted = stateRef.current.pikpak;
+          const built = buildPikPakConfig(submitted, isEdit ? 'edit' : 'create', existingConfig ?? {});
+          if ('error' in built) {
+            notify.error(built.error);
+            return;
           }
-          onVerifiedSummary?.('PikPak 连接验证成功');
+          setPikpakVerifying(true);
+          try {
+            const result = await api.verifyPikPak({
+              ...built.config,
+              proxy_url: proxyUrl.trim() || undefined,
+            });
+            if (requestGeneration !== requestGenerationRef.current) return;
+            const latest = stateRef.current.pikpak;
+            const patch: Partial<PikPakAuthState> = {};
+            if (result.access_token) patch.accessToken = result.access_token;
+            if (result.refresh_token) patch.refreshToken = result.refresh_token;
+            if (result.token_expires_at !== undefined) patch.tokenExpiresAt = result.token_expires_at;
+            if (result.device_id && latest.deviceId === submitted.deviceId) {
+              patch.deviceId = result.device_id;
+            }
+            if (result.root_folder_id && latest.rootFolderId === submitted.rootFolderId) {
+              patch.rootFolderId = result.root_folder_id;
+            }
+            if (
+              (result.platform === 'android' || result.platform === 'pc') &&
+              latest.platform === submitted.platform
+            ) {
+              patch.platform = result.platform;
+            }
+            if (Object.keys(patch).length > 0) {
+              onChangeRef.current({
+                pikpak: {
+                  ...latest,
+                  ...patch,
+                },
+              });
+            }
+            onVerifiedSummaryRef.current?.('PikPak 连接验证成功');
+            notify.success('PikPak 连接验证成功');
+          } catch (err) {
+            if (requestGeneration === requestGenerationRef.current) {
+              notify.error(err instanceof Error ? err.message : 'PikPak 连接验证失败');
+            }
+          } finally {
+            if (requestGeneration === requestGenerationRef.current) {
+              setPikpakVerifying(false);
+            }
+          }
         }}
       />
     );
@@ -3533,7 +3639,7 @@ export function DriverAuthPanel({
                     value={state.odClientId}
                     onChange={(val) => {
                       onChange({ odClientId: val });
-                      if (odAuthSession) resetOneDriveTransient();
+                      if (odAuthSession || odAuthStarting || odExchanging || odAuthorized) resetOneDriveTransient();
                     }}
                     placeholder="应用程序(客户端) ID，如 xxxxxxxx-xxxx-..."
                   />
@@ -3554,7 +3660,7 @@ export function DriverAuthPanel({
                     value={state.odClientSecret}
                     onChange={(val) => {
                       onChange({ odClientSecret: val });
-                      if (odAuthSession) resetOneDriveTransient();
+                      if (odAuthSession || odAuthStarting || odExchanging || odAuthorized) resetOneDriveTransient();
                     }}
                     placeholder={
                       isEdit
@@ -3575,7 +3681,7 @@ export function DriverAuthPanel({
                     value={state.odTenantId}
                     onChange={(val) => {
                       onChange({ odTenantId: val });
-                      if (odAuthSession) resetOneDriveTransient();
+                      if (odAuthSession || odAuthStarting || odExchanging || odAuthorized) resetOneDriveTransient();
                     }}
                     placeholder="默认 common（单租户商业版填目录租户 ID）"
                   />
@@ -3598,7 +3704,7 @@ export function DriverAuthPanel({
                     value={state.odRedirectUri}
                     onChange={(val) => {
                       onChange({ odRedirectUri: val });
-                      if (odAuthSession) resetOneDriveTransient();
+                      if (odAuthSession || odAuthStarting || odExchanging || odAuthorized) resetOneDriveTransient();
                     }}
                     placeholder={ONEDRIVE_REDIRECT_URI}
                   />
@@ -3612,7 +3718,7 @@ export function DriverAuthPanel({
                   theme={odAuthSession?.auth_url ? 'light' : 'solid'}
                   icon={<IconLink />}
                   loading={odAuthStarting}
-                  disabled={!state.odClientId.trim()}
+                  disabled={odAuthStarting || !state.odClientId.trim()}
                   onClick={() => void handleStartOneDriveAuth()}
                 >
                   {odAuthSession?.auth_url ? '重新生成链接' : '生成微软授权链接'}
@@ -3654,7 +3760,7 @@ export function DriverAuthPanel({
                     type="primary"
                     theme="solid"
                     loading={odExchanging}
-                    disabled={!odAuthSession?.session_id || !odCallbackInput.trim()}
+                    disabled={odExchanging || !odAuthSession?.session_id || !odCallbackInput.trim()}
                     onClick={() => void handleExchangeOneDriveCode()}
                   >
                     换取 Token
@@ -3691,7 +3797,10 @@ export function DriverAuthPanel({
                   <label style={LABEL_STYLE}>Azure Client ID *</label>
                   <Input
                     value={state.odClientId}
-                    onChange={(val) => onChange({ odClientId: val })}
+                    onChange={(val) => {
+                      onChange({ odClientId: val });
+                      if (odSession || odStarting || odAuthorized) resetOneDriveTransient();
+                    }}
                     placeholder="填写已开启公共客户端流的 Azure Client ID"
                   />
                 </div>
@@ -3699,7 +3808,10 @@ export function DriverAuthPanel({
                   <label style={LABEL_STYLE}>Tenant ID（可选）</label>
                   <Input
                     value={state.odTenantId}
-                    onChange={(val) => onChange({ odTenantId: val })}
+                    onChange={(val) => {
+                      onChange({ odTenantId: val });
+                      if (odSession || odStarting || odAuthorized) resetOneDriveTransient();
+                    }}
                     placeholder="默认 common"
                   />
                 </div>
@@ -3726,6 +3838,7 @@ export function DriverAuthPanel({
                       theme="solid"
                       icon={<IconKey />}
                       loading={odStarting}
+                      disabled={odStarting}
                       onClick={() => void handleStartOneDriveDevice()}
                     >
                       {odSession ? '重新获取设备码' : '获取设备码'}
@@ -4849,6 +4962,7 @@ export default function CreateConnectionWizard({
   const existingRemoteCountRef = useRef(existingRemoteCount);
   existingRemoteCountRef.current = existingRemoteCount;
   const completedRef = useRef(false);
+  const submittingRef = useRef(false);
   const [stepSubmitting, setStepSubmitting] = useState(false);
 
   // Step 2 task settings
@@ -4901,12 +5015,23 @@ export default function CreateConnectionWizard({
   const pendingDraftCleanupRef = useRef<RemoteItem | null>(null);
   const cleanupInFlightRef = useRef(false);
 
+  const discardDraft = useCallback(async (id: string) => {
+    try {
+      await api.deleteRemote(id);
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && err.code === 'REMOTE_IN_USE')) throw err;
+      notify.warning('该连接已有关联任务，已保留连接和任务');
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+    }
+    void queryClient.invalidateQueries({ queryKey: ['remotes'] });
+  }, [queryClient]);
+
   const cleanupOrphanDraft = useCallback(() => {
     const orphan = pendingDraftCleanupRef.current ?? draftRemoteRef.current;
     if (!orphan || completedRef.current || cleanupInFlightRef.current) return;
     pendingDraftCleanupRef.current = orphan;
     cleanupInFlightRef.current = true;
-    void api.deleteRemote(orphan.id, true)
+    void discardDraft(orphan.id)
       .then(() => {
         if (pendingDraftCleanupRef.current?.id === orphan.id) {
           pendingDraftCleanupRef.current = null;
@@ -4920,7 +5045,7 @@ export default function CreateConnectionWizard({
       .finally(() => {
         cleanupInFlightRef.current = false;
       });
-  }, []);
+  }, [discardDraft]);
 
   const applyDriverDefaults = useCallback(
     (nextDrv: DriverKey, resetName = true) => {
@@ -4962,6 +5087,7 @@ export default function CreateConnectionWizard({
     }
     if (pendingDraftCleanupRef.current) cleanupOrphanDraft();
     completedRef.current = false;
+    submittingRef.current = false;
     draftRemoteRef.current = null;
     setDraftRemote(null);
     setStepSubmitting(false);
@@ -5063,7 +5189,7 @@ export default function CreateConnectionWizard({
   };
 
   const handleWizardCancel = () => {
-    if (stepSubmitting) return;
+    if (stepSubmitting || submittingRef.current) return;
     if (step === 0) {
       cleanupOrphanDraft();
       onCancel();
@@ -5083,6 +5209,7 @@ export default function CreateConnectionWizard({
   };
 
   const handleNext = async () => {
+    if (submittingRef.current) return;
     if (step === 0) {
       if (!driverSelected) {
         notify.warning('请先选择云提供商或通用协议');
@@ -5113,6 +5240,7 @@ export default function CreateConnectionWizard({
         return;
       }
 
+      submittingRef.current = true;
       setStepSubmitting(true);
       try {
         let savedRemote: RemoteItem;
@@ -5122,7 +5250,7 @@ export default function CreateConnectionWizard({
           draftRemoteRef.current = null;
           setDraftRemote(null);
           try {
-            await api.deleteRemote(oldId, true);
+            await discardDraft(oldId);
           } catch (err) {
             notify.error(err instanceof Error ? err.message : '无法清理旧云端连接，请稍后重试');
             draftRemoteRef.current = activeDraft;
@@ -5194,6 +5322,7 @@ export default function CreateConnectionWizard({
       } catch (err) {
         notify.error(err instanceof Error ? err.message : '保存云端连接凭据失败');
       } finally {
+        submittingRef.current = false;
         setStepSubmitting(false);
       }
       return;
@@ -5240,7 +5369,7 @@ export default function CreateConnectionWizard({
   };
 
   const handleFinish = async () => {
-    if (!precheckReady) return;
+    if (submittingRef.current || !precheckReady) return;
     const activeDraft = draftRemoteRef.current;
     if (!activeDraft) {
       notify.error('未找到待完成的云端连接，请返回上一步重新认证');
@@ -5251,6 +5380,7 @@ export default function CreateConnectionWizard({
     const normalizedRemote = normalizeRemotePathInput(remotePath);
     const effectiveDirEnc = cryptFilenameEnc === 'off' ? 'false' : cryptDirNameEnc ? 'true' : 'false';
 
+    submittingRef.current = true;
     setStepSubmitting(true);
     try {
       const updatedRemote = await api.updateRemote(activeDraft.id, {
@@ -5310,6 +5440,7 @@ export default function CreateConnectionWizard({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '完成创建失败，请检查配置后重试');
     } finally {
+      submittingRef.current = false;
       setStepSubmitting(false);
     }
   };
@@ -5387,7 +5518,7 @@ export default function CreateConnectionWizard({
                   theme="solid"
                   type="primary"
                   loading={stepSubmitting || (step === 2 && vaultFilter.loading)}
-                  disabled={step === 0 && !driverSelected}
+                  disabled={stepSubmitting || (step === 2 && vaultFilter.loading) || (step === 0 && !driverSelected)}
                   onClick={() => void handleNext()}
                 >
                   {step === 1 && connectionOnly ? '保存连接' : '下一步'}
@@ -5397,7 +5528,7 @@ export default function CreateConnectionWizard({
                   theme="solid"
                   type="primary"
                   loading={stepSubmitting}
-                  disabled={!precheckReady}
+                  disabled={stepSubmitting || !precheckReady}
                   onClick={() => void handleFinish()}
                 >
                   完成

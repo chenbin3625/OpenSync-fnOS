@@ -689,6 +689,11 @@ func saveSettingsAndResetTasksTx(ctx context.Context, tx *sql.Tx, settings confi
 		return err
 	}
 	for _, id := range taskIDs {
+		// A changed category can bring previously excluded targets into mirror scope.
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET mirror_pending = 1
+			WHERE id = ? AND mode IN ('mirror_upload','mirror_download')`, id); err != nil {
+			return err
+		}
 		if err := resetTaskScanStateTx(ctx, tx, id); err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}

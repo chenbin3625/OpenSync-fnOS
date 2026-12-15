@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
@@ -87,6 +87,10 @@ export default function AuditHistoryModal({
   const [appliedQuery, setAppliedQuery] = useState('');
   const [offset, setOffset] = useState(0);
 
+  const currentTaskIdRef = useRef<string | null>(visible ? (task?.id ?? null) : null);
+  currentTaskIdRef.current = visible ? (task?.id ?? null) : null;
+  const prevRunSnapshotRef = useRef<{ id?: string; status?: string; processed?: number }>({});
+
   const runsQuery = useQuery({
     queryKey: ['audits', task?.id],
     queryFn: () => api.listTaskAudits(task!.id, 50),
@@ -97,6 +101,7 @@ export default function AuditHistoryModal({
 
   useEffect(() => {
     if (!visible) return;
+    setSelectedRunId('');
     setOffset(0);
     setStatusFilter('all');
     setQueryInput('');
@@ -115,6 +120,9 @@ export default function AuditHistoryModal({
     () => runs.find((run) => run.id === selectedRunId) ?? runs[0] ?? null,
     [runs, selectedRunId],
   );
+  const selectedRunIdValue = selectedRun?.id;
+  const selectedRunStatus = selectedRun?.status;
+  const selectedRunProcessed = selectedRun?.processed_files;
 
   useEffect(() => {
     setOffset(0);
@@ -130,14 +138,33 @@ export default function AuditHistoryModal({
         offset,
       }),
     enabled: visible && Boolean(selectedRun?.id),
+    refetchInterval: visible && selectedRunStatus === 'running' ? 3000 : false,
   });
 
+  useEffect(() => {
+    const prev = prevRunSnapshotRef.current;
+    prevRunSnapshotRef.current = {
+      id: selectedRunIdValue,
+      status: selectedRunStatus,
+      processed: selectedRunProcessed,
+    };
+    if (!visible || !selectedRunIdValue) return;
+    if (
+      prev.id === selectedRunIdValue &&
+      (prev.status !== selectedRunStatus || prev.processed !== selectedRunProcessed)
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ['audit-items', selectedRunIdValue] });
+    }
+  }, [visible, selectedRunIdValue, selectedRunStatus, selectedRunProcessed, queryClient]);
+
   const startMutation = useMutation({
-    mutationFn: () => api.startTaskAudit(task!.id),
-    onSuccess: (run) => {
-      notify.success(`已开始哈希校验：${task?.local_path ?? ''}`);
-      setSelectedRunId(run.id);
-      void queryClient.invalidateQueries({ queryKey: ['audits', task?.id] });
+    mutationFn: ({ taskId }: { taskId: string; localPath: string }) => api.startTaskAudit(taskId),
+    onSuccess: (run, variables) => {
+      notify.success(`已开始哈希校验：${variables.localPath}`);
+      if (currentTaskIdRef.current === variables.taskId) {
+        setSelectedRunId(run.id);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['audits', variables.taskId] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       onChanged?.();
     },
@@ -145,10 +172,10 @@ export default function AuditHistoryModal({
   });
 
   const cancelMutation = useMutation({
-    mutationFn: () => api.cancelTaskAudit(task!.id),
-    onSuccess: () => {
+    mutationFn: ({ taskId }: { taskId: string; localPath: string }) => api.cancelTaskAudit(taskId),
+    onSuccess: (_data, variables) => {
       notify.info('已请求取消哈希校验');
-      void queryClient.invalidateQueries({ queryKey: ['audits', task?.id] });
+      void queryClient.invalidateQueries({ queryKey: ['audits', variables.taskId] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       onChanged?.();
     },
@@ -266,8 +293,11 @@ export default function AuditHistoryModal({
             type="primary"
             icon={<IconPlay />}
             loading={startMutation.isPending}
-            disabled={!task || selectedRun?.status === 'running' || Boolean(task?.audit_running)}
-            onClick={() => startMutation.mutate()}
+            disabled={!task || startMutation.isPending || selectedRun?.status === 'running' || Boolean(task?.audit_running)}
+            onClick={() => {
+              if (!task) return;
+              startMutation.mutate({ taskId: task.id, localPath: task.local_path });
+            }}
           >
             开始哈希校验
           </Button>
@@ -275,15 +305,21 @@ export default function AuditHistoryModal({
             theme="light"
             type="warning"
             loading={cancelMutation.isPending}
-            disabled={!task || selectedRun?.status !== 'running'}
-            onClick={() => cancelMutation.mutate()}
+            disabled={!task || cancelMutation.isPending || selectedRun?.status !== 'running'}
+            onClick={() => {
+              if (!task) return;
+              cancelMutation.mutate({ taskId: task.id, localPath: task.local_path });
+            }}
           >
             取消校验
           </Button>
           <Button
             icon={<IconRefresh />}
-            loading={runsQuery.isFetching}
-            onClick={() => void runsQuery.refetch()}
+            loading={runsQuery.isFetching || itemsQuery.isFetching}
+            onClick={() => {
+              void runsQuery.refetch();
+              if (selectedRun?.id) void itemsQuery.refetch();
+            }}
           >
             刷新
           </Button>

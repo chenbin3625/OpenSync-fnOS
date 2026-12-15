@@ -123,11 +123,13 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		parentID = parentEntry.FileID
 	}
 
+	// uploadFile can mutate the parent (staging file, swap, publish) before it
+	// fails, so invalidate on every exit path.
+	defer c.cache.invalidateDir(parentID, parentRel)
 	entry, err := c.uploadFile(ctx, parentID, parentRel, clean, fileName, ra, actualSize, modTime, throttleBytes, reportProg)
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
-	c.cache.invalidateDir(parentID, parentRel)
 	return entry, nil
 }
 

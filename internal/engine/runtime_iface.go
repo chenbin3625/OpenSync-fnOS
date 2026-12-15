@@ -62,6 +62,7 @@ type TaskSpec struct {
 	LocalPath           string         `json:"local_path"`
 	LocalRootDev        uint64         `json:"-"`
 	LocalRootIno        uint64         `json:"-"`
+	LocalRootFsid       uint64         `json:"-"`
 	RemotePath          string         `json:"remote_path"`
 	Mode                SyncMode       `json:"mode"`
 	Priority            string         `json:"priority"`
@@ -189,11 +190,20 @@ type ResumableAction struct {
 	ProgressJSON string `json:"progress_json"`
 }
 
+// CompletedMoveTarget identifies a move action that already finished in an
+// interrupted run so swap-cycle recovery knows which paths already hold live
+// baseline rows.
+type CompletedMoveTarget struct {
+	ActionType string
+	TargetPath string
+}
+
 // ActionProgressStore is an optional extension of StateStore for checkpointing
 // step-level progress of multi-step actions and loading it after a restart.
 type ActionProgressStore interface {
 	CheckpointActionProgress(ctx context.Context, actionID int64, progressJSON string) error
 	ListResumableActions(ctx context.Context, taskID string) ([]ResumableAction, error)
+	ListCompletedMoveTargets(ctx context.Context, runID string) ([]CompletedMoveTarget, error)
 	HasResumableActions(ctx context.Context, taskID string) (bool, error)
 }
 
@@ -263,7 +273,7 @@ type SyncFolderLimitStore interface {
 }
 
 type LocalRootStore interface {
-	BindTaskLocalRoot(ctx context.Context, taskID string, dev, ino uint64) error
+	BindTaskLocalRoot(ctx context.Context, taskID string, dev, ino, fsid uint64) error
 }
 
 // ConflictBatchStore is an optional extension of StateStore for persisting detected

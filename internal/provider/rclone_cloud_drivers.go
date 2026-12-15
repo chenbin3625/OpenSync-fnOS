@@ -924,6 +924,17 @@ func (f *providerFs) Rmdir(ctx context.Context, dir string) error {
 	if target == "" {
 		return nil
 	}
+	ctx = WithFreshMetadata(ctx)
+	entry, err := f.backend.Stat(ctx, target)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return fs.ErrorDirNotFound
+		}
+		return err
+	}
+	if !entry.IsDir {
+		return fs.ErrorIsFile
+	}
 	entries, err := f.backend.List(ctx, target)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -934,7 +945,7 @@ func (f *providerFs) Rmdir(ctx context.Context, dir string) error {
 	if len(entries) > 0 {
 		return fs.ErrorDirectoryNotEmpty
 	}
-	if err := f.backend.Delete(ctx, target); err != nil {
+	if err := DeleteIfUnchanged(ctx, f.backend, target, entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
@@ -959,7 +970,7 @@ func (f *providerFs) Move(ctx context.Context, src fs.Object, remote string) (fs
 			return nil, err
 		}
 	}
-	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
+	if err := MoveIfUnchanged(WithFreshMetadata(ctx), f.backend, srcFull, dstFull, srcObj.entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, fs.ErrorObjectNotFound
 		}
@@ -981,6 +992,17 @@ func (f *providerFs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemot
 	if srcFull == "" || dstFull == "" {
 		return fs.ErrorCantDirMove
 	}
+	ctx = WithFreshMetadata(ctx)
+	srcEntry, err := f.backend.Stat(ctx, srcFull)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return fs.ErrorDirNotFound
+		}
+		return err
+	}
+	if !srcEntry.IsDir {
+		return fs.ErrorIsFile
+	}
 	if _, err := f.backend.Stat(ctx, dstFull); err == nil {
 		return fs.ErrorDirExists
 	} else if !errors.Is(err, ErrNotFound) {
@@ -991,7 +1013,7 @@ func (f *providerFs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemot
 			return err
 		}
 	}
-	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
+	if err := MoveIfUnchanged(ctx, f.backend, srcFull, dstFull, srcEntry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
@@ -1084,7 +1106,7 @@ func (o *providerObject) Update(ctx context.Context, in io.Reader, src fs.Object
 }
 
 func (o *providerObject) Remove(ctx context.Context) error {
-	err := o.fs.backend.Delete(ctx, o.fs.fullPath(o.remote))
+	err := DeleteIfUnchanged(WithFreshMetadata(ctx), o.fs.backend, o.fs.fullPath(o.remote), o.entry)
 	if errors.Is(err, ErrNotFound) {
 		return fs.ErrorObjectNotFound
 	}

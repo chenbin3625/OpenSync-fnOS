@@ -37,9 +37,7 @@ import {
   SYNOLOGY_MODE_LABELS,
   PERSONAL_VAULT_FOLDERS,
   composeIgnoreRules,
-  decomposeIgnoreRules,
-  extractLegacyCategoryRules,
-  mergeCategoryIds,
+  taskRuleFields,
   findLocalPathConflict,
   formatLocalPathConflictMessage,
   formatSpeedLimitHint,
@@ -124,8 +122,6 @@ interface SubdirNode {
   loaded: boolean;
   children?: SubdirNode[];
 }
-
-const SIMPLE_EXT_PATTERN = /^\*\.[A-Za-z0-9_+-]+$/;
 
 function normalizeExtensionTag(raw: string): string {
   const clean = raw.trim();
@@ -342,20 +338,12 @@ export default function TaskEditModal({
     if (task) {
       setLocalPath(task.local_path);
       setRemotePath(task.remote_path || '/');
-      const parts = decomposeIgnoreRules(task.ignore_rules);
+      const parts = taskRuleFields(task.ignore_rules);
       setExcludedFolders(parts.excludedFolders);
       setExcludedTypes(parts.excludedTypes);
-      // Legacy media groups saved as plain rules are migrated to categories on save.
-      const legacy = extractLegacyCategoryRules(parts.customIgnores);
-      setExcludedCategories(mergeCategoryIds(task.excluded_categories, legacy.categories));
-      const exts: string[] = [];
-      const adv: string[] = [];
-      for (const r of legacy.rest) {
-        if (SIMPLE_EXT_PATTERN.test(r)) exts.push(r);
-        else adv.push(r);
-      }
-      setCustomExts(exts);
-      setAdvancedPatternsText(adv.join('\n'));
+      setExcludedCategories(task.excluded_categories ?? []);
+      setCustomExts(parts.customExts);
+      setAdvancedPatternsText(parts.advancedPatternsText);
       const loadedMinSize = fileSizeFromBytes(task.min_file_size_bytes ?? 0, 'B');
       setMinFileSize(loadedMinSize.value);
       setMinFileSizeUnit(loadedMinSize.unit);
@@ -575,6 +563,14 @@ export default function TaskEditModal({
   const skipVault = vaultFilter.available && excludePersonalVault;
 
   const compiledIgnoreRules = useMemo(() => {
+    if (task?.ignore_rules && !skipVault) {
+      const original = taskRuleFields(task.ignore_rules);
+      if (original.advancedPatternsText === advancedPatternsText &&
+          JSON.stringify([excludedFolders, excludedTypes, customExts]) ===
+          JSON.stringify([original.excludedFolders, original.excludedTypes, original.customExts])) {
+        return task.ignore_rules;
+      }
+    }
     const advLines = advancedPatternsText
       .split('\n')
       .map((line) => line.trim())
@@ -585,7 +581,7 @@ export default function TaskEditModal({
       excludedTypes,
       customIgnores: [...normExts, ...advLines],
     });
-  }, [excludedFolders, excludedTypes, customExts, advancedPatternsText, skipVault]);
+  }, [task?.ignore_rules, excludedFolders, excludedTypes, customExts, advancedPatternsText, skipVault]);
 
   const localPathConflict = useMemo(
     () => findLocalPathConflict(localPath, allTasks, targetRemoteId, isEditing ? task?.id : undefined),
@@ -847,7 +843,7 @@ export default function TaskEditModal({
                   remoteName={remote?.name}
                   initialPath={localPath}
                   existingTasks={allTasks}
-                  excludeTaskId={task?.id}
+                  excludeTaskId={isEditing ? task?.id : undefined}
                   onCancel={() => undefined}
                   onSelect={handleLocalPathChange}
                 />
@@ -893,7 +889,7 @@ export default function TaskEditModal({
                   remoteName={remote?.name}
                   initialPath={remotePath}
                   existingTasks={allTasks}
-                  excludeTaskId={task?.id}
+                  excludeTaskId={isEditing ? task?.id : undefined}
                   onCancel={() => undefined}
                   onSelect={setRemotePath}
                 />
@@ -1465,7 +1461,7 @@ export default function TaskEditModal({
           <Switch
             size="small"
             checked={compressionEnabled}
-            disabled={Boolean(task?.last_sync_at)}
+            disabled={isEditing && Boolean(task?.last_sync_at)}
             onChange={setCompressionEnabled}
           />
         </div>
@@ -1480,7 +1476,7 @@ export default function TaskEditModal({
                 <Select
                   style={{ width: '100%' }}
                   value={compressionMode}
-                  disabled={Boolean(task?.last_sync_at)}
+                  disabled={isEditing && Boolean(task?.last_sync_at)}
                   optionList={[
                     { value: 'gzip', label: 'gzip（兼容性优先）' },
                     { value: 'zstd', label: 'zstd（速度与压缩率更均衡）' },

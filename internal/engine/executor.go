@@ -2245,6 +2245,41 @@ func downloadStagingVersionKey(rem RemoteEntry) (string, string) {
 	return "", ""
 }
 
+// DownloadConflictWinner uses the same staging and version checks as a single-file
+// retry. The caller holds AcquireTaskForConflict through the baseline commit.
+func (s *Scheduler) DownloadConflictWinner(ctx context.Context, taskID string, root *os.Root, backend provider.Backend, rel, localPath, remotePath string, local, remote EntrySnapshot) (BaselineEntry, error) {
+	spec, err := s.store.GetTaskSpec(ctx, taskID)
+	if err != nil {
+		return BaselineEntry{}, err
+	}
+	s.mu.Lock()
+	executor := s.executor
+	s.mu.Unlock()
+	state := execState{
+		exec: executor, execCtx: ctx, task: spec, run: &RunRecord{TriggerType: TriggerFileRetry},
+		localRoot: root, backend: backend, caps: backend.Capabilities(), taskDown: NewBandwidthLimiter(spec.BandwidthDownKBps),
+		localSnap: map[string]LocalEntry{rel: {
+			RelPath: rel, RawRelPath: rawPathIfDiff(localPath, rel), EntryType: local.EntryType,
+			Size: local.Size, ModTimeNs: local.ModTimeNs, Dev: local.Dev, Ino: local.Ino, ChangeTimeNs: local.ChangeTimeNs,
+		}},
+		remoteSnap: map[string]RemoteEntry{rel: {
+			RelPath: rel, RawRelPath: rawPathIfDiff(remotePath, rel), EntryType: remote.EntryType,
+			RemoteID: remote.RemoteID, Size: remote.Size, ModTimeNs: remote.ModTimeNs,
+			HashAlgo: remote.HashAlgo, Hash: remote.Hash, ETag: remote.ETag,
+		}},
+	}
+	if err := state.verifyLocalVersion(rel, false, !local.Present); err != nil {
+		return BaselineEntry{}, fmt.Errorf("%w: %v", ErrConflictLocalChanged, err)
+	}
+	entry, _, err := state.downloadFileAtomic(rel, !local.Present)
+	if err != nil && state.verifyLocalVersion(rel, false, !local.Present) != nil {
+		return BaselineEntry{}, fmt.Errorf("%w: %v", ErrConflictLocalChanged, err)
+	}
+	return entry, err
+}
+
+var ErrConflictLocalChanged = errors.New("local conflict file changed")
+
 func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (BaselineEntry, int64, error) {
 	localActual := s.actualLocalPath(relPath)
 	dirName := filepath.Dir(filepath.FromSlash(localActual))

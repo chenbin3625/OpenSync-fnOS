@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"time"
 
@@ -92,13 +91,8 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 	if err := s.checkLocalPath(spec.LocalPath); err != nil {
 		return fail(err)
 	}
-	info, err := root.Stat(".")
-	if err != nil {
+	if _, err := ReconcileLocalRoot(ctx, s.store, spec.ID, spec.localRootBinding(), root); err != nil {
 		return fail(err)
-	}
-	dev, ino := extractDevIno(info)
-	if spec.LocalRootIno != 0 && (spec.LocalRootIno != ino || spec.LocalRootDev != dev) {
-		return fail(fmt.Errorf("本地同步根目录已更换，请恢复原目录或修改任务的本地目录"))
 	}
 	var backend provider.Backend
 	var crypt bool
@@ -233,7 +227,7 @@ func previewSkipItems(local map[string]LocalEntry, remote map[string]RemoteEntry
 	}
 	for rel, entry := range remote {
 		if entry.Skipped {
-			add("remote", rel, entry.EntryType, entry.Size, "")
+			add("remote", rel, entry.EntryType, entry.filterSize(), "")
 		}
 	}
 	slices.SortFunc(items, func(a, b DeletePlanItem) int {

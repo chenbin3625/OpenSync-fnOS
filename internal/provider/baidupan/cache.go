@@ -62,7 +62,7 @@ func (dc *dirCache) getChild(absDir, name string) (baiduFile, bool, bool) {
 	return f, found, true
 }
 
-func (dc *dirCache) setDir(absDir string, entries []baiduFile) {
+func (dc *dirCache) setDirLocked(absDir string, entries []baiduFile) {
 	copied := make([]baiduFile, len(entries))
 	copy(copied, entries)
 	byName := make(map[string]baiduFile, len(entries))
@@ -77,9 +77,7 @@ func (dc *dirCache) setDir(absDir string, entries []baiduFile) {
 		byName:   byName,
 		expireAt: time.Now().Add(dc.ttl),
 	}
-	dc.mu.Lock()
 	dc.dirs[absDir] = listing
-	dc.mu.Unlock()
 }
 
 func (dc *dirCache) invalidateDir(absDir string) {
@@ -94,7 +92,10 @@ func (dc *dirCache) invalidateDir(absDir string) {
 func (dc *dirCache) invalidateSubtree(absPath string) {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
+	dc.invalidateSubtreeLocked(absPath)
+}
 
+func (dc *dirCache) invalidateSubtreeLocked(absPath string) {
 	if absPath == "" || absPath == "/" {
 		clear(dc.dirs)
 		clear(dc.inFlight)
@@ -117,6 +118,31 @@ func (dc *dirCache) invalidateSubtree(absPath string) {
 		if strings.HasPrefix(k, prefix) {
 			delete(dc.inFlight, k)
 		}
+	}
+}
+
+// invalidatePathWithAncestors invalidates absPath, its subtree, and every ancestor
+// directory up to rootPath so auto-created intermediate folders become visible.
+func (dc *dirCache) invalidatePathWithAncestors(absPath, rootPath string) {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+
+	dc.invalidateSubtreeLocked(absPath)
+	if rootPath == "" {
+		rootPath = "/"
+	}
+	cur, _ := splitAbsParentBase(absPath)
+	for cur != "" {
+		delete(dc.dirs, cur)
+		delete(dc.inFlight, cur)
+		if cur == rootPath || cur == "/" {
+			break
+		}
+		next, _ := splitAbsParentBase(cur)
+		if next == cur {
+			break
+		}
+		cur = next
 	}
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
@@ -61,10 +61,16 @@ export default function ReauthRemoteModal({
   const [rateLimitQps, setRateLimitQps] = useState<number>(0);
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
   const [savingAction, setSavingAction] = useState<'save' | 'save-test' | null>(null);
+  const savingRef = useRef(false);
   const [saveTestResult, setSaveTestResult] = useState<RemoteTestResult | null>(null);
   const [preserveSyncHistory, setPreserveSyncHistory] = useState(true);
   const saving = savingAction !== null;
-  const { result: testResult, testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
+  const {
+    result: testResult,
+    testing,
+    run: runTest,
+    cancel: cancelTest,
+  } = useConnectivityTest<RemoteTestResult>(
     visible && remote ? JSON.stringify([remote.id, remote.proxy_url, proxyMode, customProxyUrl]) : null,
   );
 
@@ -77,6 +83,7 @@ export default function ReauthRemoteModal({
     setRateLimitQps(remote.rate_limit_qps || Number(remote.config?.rate_limit_qps) || 0);
     setAuthState(createDriverAuthStateFromRemote(remote));
     setPreserveSyncHistory(true);
+    savingRef.current = false;
     setSavingAction(null);
     setSaveTestResult(null);
   }, [visible, remote]);
@@ -88,7 +95,7 @@ export default function ReauthRemoteModal({
   }, [proxyMode, customProxyUrl]);
 
   const handleTest = () => {
-    if (!remote) return;
+    if (!remote || savingRef.current) return;
     setSaveTestResult(null);
     return runTest(
       (signal) => api.testRemote(remote.id, signal),
@@ -164,19 +171,24 @@ export default function ReauthRemoteModal({
   };
 
   const handleSave = async () => {
-    if (!remote) return;
+    if (!remote || savingRef.current) return;
+    cancelTest();
+    savingRef.current = true;
     setSavingAction('save');
     try {
       if (!(await persistChanges())) return;
       notify.success('连接与凭据配置已保存');
       onSaved();
     } finally {
+      savingRef.current = false;
       setSavingAction(null);
     }
   };
 
   const handleSaveAndTest = async () => {
-    if (!remote) return;
+    if (!remote || savingRef.current) return;
+    cancelTest();
+    savingRef.current = true;
     setSavingAction('save-test');
     setSaveTestResult(null);
     try {
@@ -199,6 +211,7 @@ export default function ReauthRemoteModal({
         notify.error(`配置已保存，但测试未通过：${message}`);
       }
     } finally {
+      savingRef.current = false;
       setSavingAction(null);
     }
   };
@@ -262,7 +275,7 @@ export default function ReauthRemoteModal({
               type="primary"
               theme="solid"
               loading={savingAction === 'save'}
-              disabled={savingAction === 'save-test'}
+              disabled={saving}
               onClick={() => void handleSave()}
             >
               保存更新
@@ -271,7 +284,7 @@ export default function ReauthRemoteModal({
               type="primary"
               theme="light"
               loading={savingAction === 'save-test'}
-              disabled={savingAction === 'save'}
+              disabled={saving}
               onClick={() => void handleSaveAndTest()}
             >
               保存并测试

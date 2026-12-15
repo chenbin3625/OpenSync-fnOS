@@ -192,6 +192,8 @@ func (e LocalEntry) ActualPath() string {
 
 // RemoteEntry represents the currently scanned state of a remote path.
 type RemoteEntry struct {
+	LogicalSize    int64     `json:"-"`
+	HasLogicalSize bool      `json:"-"`
 	RelPath        string    `json:"rel_path"`
 	RawRelPath     string    `json:"raw_rel_path,omitempty"`
 	EntryType      EntryType `json:"entry_type"`
@@ -204,6 +206,14 @@ type RemoteEntry struct {
 	ETag           string    `json:"etag,omitempty"`
 	Skipped        bool      `json:"-"`
 	LogicalSHA256  string    `json:"-"`
+}
+
+// Size limits apply to the plaintext, while version comparisons use storage bytes.
+func (e RemoteEntry) filterSize() int64 {
+	if e.HasLogicalSize {
+		return e.LogicalSize
+	}
+	return e.Size
 }
 
 // ActualPath returns the raw remote relative path when it differs from the
@@ -301,14 +311,17 @@ type Action struct {
 
 // EntrySnapshot captures metadata at conflict detection time.
 type EntrySnapshot struct {
-	Present   bool      `json:"present"`
-	EntryType EntryType `json:"entry_type,omitempty"`
-	Size      int64     `json:"size,omitempty"`
-	ModTimeNs int64     `json:"mtime_ns,omitempty"`
-	HashAlgo  string    `json:"hash_algo,omitempty"`
-	Hash      string    `json:"hash,omitempty"`
-	RemoteID  string    `json:"remote_id,omitempty"`
-	ETag      string    `json:"etag,omitempty"`
+	Dev          uint64    `json:"dev,omitempty"`
+	Ino          uint64    `json:"ino,omitempty"`
+	ChangeTimeNs int64     `json:"ctime_ns,omitempty"`
+	Present      bool      `json:"present"`
+	EntryType    EntryType `json:"entry_type,omitempty"`
+	Size         int64     `json:"size,omitempty"`
+	ModTimeNs    int64     `json:"mtime_ns,omitempty"`
+	HashAlgo     string    `json:"hash_algo,omitempty"`
+	Hash         string    `json:"hash,omitempty"`
+	RemoteID     string    `json:"remote_id,omitempty"`
+	ETag         string    `json:"etag,omitempty"`
 }
 
 // Conflict records a detected conflict and the policy resolution applied.

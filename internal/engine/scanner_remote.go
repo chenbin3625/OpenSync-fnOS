@@ -131,7 +131,7 @@ func scanRemoteWithNFC(
 	reuseDirCache bool,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, err error) {
 	entries, nextCursor, full, _, err = scanRemoteWithNFCAndIssues(
-		ctx, backend, ignore, existing, cursor, allowMissingRoot, baseline, sizeFilter, normalizeNFC, reuseDirCache,
+		ctx, backend, ignore, existing, cursor, allowMissingRoot, baseline, sizeFilter, normalizeNFC, reuseDirCache, true,
 	)
 	return entries, nextCursor, full, err
 }
@@ -148,7 +148,7 @@ func scanRemoteWithNFCAndIssues(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
-	reuseDirCache bool,
+	reuseDirCache, recoverSwaps bool,
 ) (entries map[string]RemoteEntry, nextCursor string, full bool, issues []PathIssue, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", false, nil, err
@@ -206,7 +206,7 @@ func scanRemoteWithNFCAndIssues(
 		}
 	}
 
-	entries, issues, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC, existing, reuseDirCache, false, true)
+	entries, issues, err = scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, normalizeNFC, existing, reuseDirCache, false, recoverSwaps)
 	if err != nil {
 		return nil, "", false, issues, err
 	}
@@ -242,7 +242,7 @@ func scanRemotePartialDirsWithNFC(
 	normalizeNFC bool,
 ) (map[string]RemoteEntry, error) {
 	out, _, err := scanRemotePartialDirsWithIssues(
-		ctx, backend, caps, ignore, existing, dirtyDirs, baseline, sizeFilter, normalizeNFC,
+		ctx, backend, caps, ignore, existing, dirtyDirs, baseline, sizeFilter, normalizeNFC, true,
 	)
 	return out, err
 }
@@ -260,6 +260,7 @@ func scanRemotePartialDirsWithIssues(
 	baseline map[string]BaselineEntry,
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
+	recoverSwaps bool,
 ) (map[string]RemoteEntry, []PathIssue, error) {
 	out := applyRemoteSizeLimit(existing, sizeFilter)
 	var issues []PathIssue
@@ -305,15 +306,25 @@ func scanRemotePartialDirsWithIssues(
 		if err != nil {
 			return nil, issues, err
 		}
-		resolved, swapIssues, err := recoverRemoteSwaps(ctx, backend, rawDir, dir, filtered, baseline, out, sizeFilter, normalizeNFC)
-		if err != nil {
-			return nil, issues, err
-		}
-		if len(swapIssues) > 0 {
-			// The target of an unresolved swap is unknown, so keep the whole
-			// directory's cached state and let the next pass reconcile it.
-			issues = append(issues, swapIssues...)
-			continue
+		var resolved map[string]string
+		if !recoverSwaps {
+			for _, item := range filtered {
+				if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
+					return nil, issues, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行同步", item.RelPath)
+				}
+			}
+		} else {
+			var swapIssues []PathIssue
+			resolved, swapIssues, err = recoverRemoteSwaps(ctx, backend, rawDir, dir, filtered, baseline, out, sizeFilter, normalizeNFC)
+			if err != nil {
+				return nil, issues, err
+			}
+			if len(swapIssues) > 0 {
+				// The target of an unresolved swap is unknown, so keep the whole
+				// directory's cached state and let the next pass reconcile it.
+				issues = append(issues, swapIssues...)
+				continue
+			}
 		}
 
 		conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
@@ -439,7 +450,7 @@ func applyDeltaChanges(
 			continue
 		}
 		e.RelPath = p
-		if e.EntryType != EntryDir && sizeFilter.Excludes(e.Size) {
+		if e.EntryType != EntryDir && sizeFilter.Excludes(e.filterSize()) {
 			e.Skipped = true
 		}
 		out[p] = e
@@ -816,7 +827,7 @@ func scanRemoteFullBFS(
 			if !recoverSwaps {
 				for _, item := range filtered {
 					if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
-						return nil, issues, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行镜像同步", item.RelPath)
+						return nil, issues, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行同步", item.RelPath)
 					}
 				}
 			} else {
@@ -917,7 +928,7 @@ func restoreCachedSubtree(root string, out map[string]RemoteEntry, existing map[
 				return fmt.Errorf("duplicate remote path %q", p)
 			}
 			if e.EntryType != EntryDir {
-				e.Skipped = sizeFilter.Excludes(e.Size)
+				e.Skipped = sizeFilter.Excludes(e.filterSize())
 			}
 			out[p] = e
 			if e.EntryType == EntryDir {
@@ -1237,7 +1248,9 @@ func remoteEntryFromListed(rel, rawRel string, it provider.RemoteEntry, sizeFilt
 		etype = EntryDir
 		sz = 0
 	}
-	return RemoteEntry{
+	entry := RemoteEntry{
+		LogicalSize:    it.LogicalSize,
+		HasLogicalSize: it.HasLogicalSize,
 		RelPath:        rel,
 		RawRelPath:     rawPathIfDiff(rawRel, rel),
 		EntryType:      etype,
@@ -1248,8 +1261,9 @@ func remoteEntryFromListed(rel, rawRel string, it provider.RemoteEntry, sizeFilt
 		HashAlgo:       normalizeHashAlgo(it.HashAlgo),
 		Hash:           it.Hash,
 		ETag:           it.ETag,
-		Skipped:        !it.IsDir && sizeFilter.Excludes(sz),
 	}
+	entry.Skipped = !it.IsDir && sizeFilter.Excludes(entry.filterSize())
+	return entry
 }
 
 func isReservedRemotePath(relPath string) bool {
@@ -1283,7 +1297,7 @@ func normalizeHashAlgo(algo provider.HashAlgo) string {
 func applyRemoteSizeLimit(entries map[string]RemoteEntry, sizeFilter FileSizeFilter) map[string]RemoteEntry {
 	out := make(map[string]RemoteEntry, len(entries))
 	for k, v := range entries {
-		if v.EntryType != EntryDir && sizeFilter.Excludes(v.Size) {
+		if v.EntryType != EntryDir && sizeFilter.Excludes(v.filterSize()) {
 			v.Skipped = true
 		}
 		out[k] = v

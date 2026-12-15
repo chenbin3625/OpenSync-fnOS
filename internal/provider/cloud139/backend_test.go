@@ -265,3 +265,127 @@ func TestCancelParallelUploadWithAllSlotsBusy(t *testing.T) {
 		}
 	})
 }
+
+// serveVia returns a transport that answers through fs.handle after letting
+// hook observe (and optionally replace) the decoded request body.
+func serveVia(fs *mockCloud139FS, hook func(path string, body []byte) (*http.Response, bool)) roundTripFunc {
+	return func(r *http.Request) (*http.Response, error) {
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(r.Body)
+			r.Body.Close()
+		}
+		if hook != nil {
+			if resp, handled := hook(r.URL.Path, body); handled {
+				return resp, nil
+			}
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		fs.handle(w, r)
+		return w.Result(), nil
+	}
+}
+
+func TestPutFailureAfterRemoteMutationInvalidatesParentCache(t *testing.T) {
+	fs := newMockCloud139FS(t)
+	var client *Client
+	client = fs.newClient(t, serveVia(fs, func(path string, body []byte) (*http.Response, bool) {
+		// The backup rename reaches the server but its response is lost.
+		if path != "/personal/file/update" || !bytes.Contains(body, []byte(swapBackupPrefix)) {
+			return nil, false
+		}
+		req, _ := http.NewRequest(http.MethodPost, fs.server.URL+path, bytes.NewReader(body))
+		fs.handle(httptest.NewRecorder(), req)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"success":false,"code":"5001","message":"injected lost response"}`)),
+		}, true
+	}))
+	fs.mu.Lock()
+	fs.nodes["original"] = &mockNode{id: "original", parentID: "/", name: "doc", data: []byte("old")}
+	fs.mu.Unlock()
+
+	ctx := t.Context()
+	if _, err := client.List(ctx, ""); err != nil { // cache the root listing
+		t.Fatal(err)
+	}
+	body := []byte("replacement")
+	if _, err := client.Put(ctx, "doc", bytes.NewReader(body), int64(len(body)), time.Now()); err == nil {
+		t.Fatal("Put succeeded despite the injected rename failure")
+	}
+	fs.mu.Lock()
+	stillNamed := fs.findChildLocked("/", "doc") != nil
+	fs.mu.Unlock()
+	if stillNamed {
+		t.Fatal("test setup: the original should have been renamed to its backup name")
+	}
+	if st, err := client.Stat(ctx, "doc"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("stale cache after failed Put: Stat = %+v, %v; want ErrNotFound", st, err)
+	}
+}
+
+func TestMoveResolvesDestinationParentFreshly(t *testing.T) {
+	fs := newMockCloud139FS(t)
+	client := fs.newClient(t, nil)
+	fs.mu.Lock()
+	fs.nodes["file-a"] = &mockNode{id: "file-a", parentID: "/", name: "a", data: []byte("a")}
+	fs.nodes["old-dst"] = &mockNode{id: "old-dst", parentID: "/", name: "dst", isDir: true}
+	fs.mu.Unlock()
+
+	ctx := t.Context()
+	if _, err := client.List(ctx, ""); err != nil { // cache root, including dst -> old-dst
+		t.Fatal(err)
+	}
+	fs.mu.Lock()
+	fs.nodes["old-dst"].name = "dst-archive"
+	fs.mu.Unlock()
+
+	if err := client.Move(ctx, "a", "dst/a"); err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	parent := fs.nodes["file-a"].parentID
+	current := fs.findChildLocked("/", "dst")
+	if parent == "old-dst" || current == nil || current.id != parent {
+		t.Fatalf("Move used stale cached destination parent: file parent=%s, current dst=%+v", parent, current)
+	}
+}
+
+func TestMkdirAutoRenameInvalidatesParentListing(t *testing.T) {
+	fs := newMockCloud139FS(t)
+	client := fs.newClient(t, serveVia(fs, func(path string, body []byte) (*http.Response, bool) {
+		// Another client creates "x" between our fresh listing and create call.
+		if path == "/personal/file/create" && bytes.Contains(body, []byte(`"name":"x"`)) {
+			fs.mu.Lock()
+			if fs.findChildLocked("/", "x") == nil {
+				fs.nodes["concurrent-x"] = &mockNode{id: "concurrent-x", parentID: "/", name: "x", isDir: true}
+			}
+			fs.mu.Unlock()
+		}
+		return nil, false
+	}))
+
+	ctx := t.Context()
+	if _, err := client.List(ctx, ""); err != nil { // cache the empty root listing
+		t.Fatal(err)
+	}
+	entry, err := client.Mkdir(ctx, "x")
+	if err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if entry.RemoteID != "concurrent-x" {
+		t.Fatalf("Mkdir returned %q, want the concurrently created folder", entry.RemoteID)
+	}
+	st, err := client.Stat(ctx, "x")
+	if err != nil || st.RemoteID != "concurrent-x" {
+		t.Fatalf("parent listing stayed stale after auto-rename: Stat = %+v, %v", st, err)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if dup := fs.findChildLocked("/", "x (1)"); dup != nil {
+		t.Fatal("auto-renamed duplicate folder was not cleaned up")
+	}
+}

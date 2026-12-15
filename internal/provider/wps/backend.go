@@ -300,6 +300,9 @@ func (c *Client) driveURLPrefix() string {
 	return strings.TrimSuffix(c.driveURL(""), "/")
 }
 
+// Mkdir creates every missing folder along remotePath. The first segment must
+// be an existing account space (group); existing folders are reused, so the
+// call is idempotent, and a file occupying any segment is reported as a conflict.
 func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
 	rel, err := cleanPath(remotePath)
 	if err != nil {
@@ -308,51 +311,71 @@ func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteE
 	if rel == "" {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: 不能创建 WPS 根目录", provider.ErrUnsupported)
 	}
-	if existing, statErr := c.resolve(ctx, rel); statErr == nil {
-		if !existing.IsDir {
-			return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 路径 %q 已存在同名文件", provider.ErrRemoteChanged, rel)
-		}
-		return existing.RemoteEntry, nil
-	} else if !errors.Is(statErr, provider.ErrNotFound) {
-		return provider.RemoteEntry{}, statErr
-	}
-	parentPath := path.Dir(rel)
-	if parentPath == "." {
-		parentPath = ""
-	}
-	parent, err := c.resolve(ctx, parentPath)
+	c.mkdirMu.Lock()
+	defer c.mkdirMu.Unlock()
+
+	parts := strings.Split(rel, "/")
+	current, err := c.resolve(ctx, parts[0])
 	if err != nil {
+		if errors.Is(err, provider.ErrNotFound) {
+			return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 顶层是账号空间，不能自动创建 %q", provider.ErrUnsupported, parts[0])
+		}
 		return provider.RemoteEntry{}, err
 	}
-	if !parent.IsDir || parent.kind == "root" {
-		return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 顶层是账号空间，不能在其上创建目录", provider.ErrUnsupported)
+	for _, segment := range parts[1:] {
+		next, err := c.ensureFolder(ctx, current, segment)
+		if err != nil {
+			return provider.RemoteEntry{}, err
+		}
+		current = next
 	}
+	return current.RemoteEntry, nil
+}
+
+// ensureFolder returns the folder named segment under parent, creating it when missing.
+func (c *Client) ensureFolder(ctx context.Context, parent node, segment string) (node, error) {
 	parentID := parent.fileID
 	if parent.kind == "group" {
 		parentID = 0
 	}
-	name := safeName(path.Base(rel))
+	childPath := path.Join(parent.RelPath, segment)
+	existing, findErr := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, segment)
+	if findErr == nil {
+		if !existing.IsDir {
+			return node{}, fmt.Errorf("%w: WPS 路径 %q 已存在同名文件", provider.ErrRemoteChanged, childPath)
+		}
+		return existing, nil
+	}
+	if !errors.Is(findErr, provider.ErrNotFound) {
+		return node{}, findErr
+	}
+	name := safeName(segment)
 	body := map[string]any{
 		"groupid":  parent.groupID,
 		"name":     name,
 		"parentid": parentID,
 	}
-	if err := c.doJSON(ctx, http.MethodPost, c.driveURL("/api/v5/files/folder"), body, nil); err != nil {
-		return provider.RemoteEntry{}, err
-	}
+	createErr := c.doJSON(ctx, http.MethodPost, c.driveURL("/api/v5/files/folder"), body, nil)
 	for attempt := 0; attempt < 6; attempt++ {
-		child, findErr := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, name)
-		if findErr == nil {
-			return child.RemoteEntry, nil
+		child, err := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, name)
+		if err == nil {
+			if !child.IsDir {
+				return node{}, fmt.Errorf("%w: WPS 路径 %q 已存在同名文件", provider.ErrRemoteChanged, childPath)
+			}
+			return child, nil
 		}
-		if !errors.Is(findErr, provider.ErrNotFound) {
-			return provider.RemoteEntry{}, findErr
+		if !errors.Is(err, provider.ErrNotFound) {
+			return node{}, err
+		}
+		if createErr != nil {
+			// The folder was neither created nor created concurrently by someone else.
+			return node{}, createErr
 		}
 		if err := sleepContext(ctx, recoveryRetryDelay); err != nil {
-			return provider.RemoteEntry{}, err
+			return node{}, err
 		}
 	}
-	return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 目录 %q 已提交但尚未出现在列表中", provider.ErrRecoveryRequired, rel)
+	return node{}, fmt.Errorf("%w: WPS 目录 %q 已提交但尚未出现在列表中", provider.ErrRecoveryRequired, childPath)
 }
 
 func (c *Client) Delete(ctx context.Context, remotePath string) error {

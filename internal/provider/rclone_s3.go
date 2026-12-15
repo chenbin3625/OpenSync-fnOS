@@ -540,6 +540,7 @@ func (f *s3Fs) Rmdir(ctx context.Context, dir string) error {
 	if target == "" {
 		return nil
 	}
+	ctx = WithFreshMetadata(ctx)
 	entry, err := f.backend.Stat(ctx, target)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -560,7 +561,7 @@ func (f *s3Fs) Rmdir(ctx context.Context, dir string) error {
 	if len(entries) > 0 {
 		return fs.ErrorDirectoryNotEmpty
 	}
-	if err := f.backend.Delete(ctx, target); err != nil {
+	if err := DeleteIfUnchanged(ctx, f.backend, target, entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
@@ -580,7 +581,7 @@ func (f *s3Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Objec
 	}
 	srcFull := srcObj.fs.fullPath(srcObj.remote)
 	dstFull := f.fullPath(dstRel)
-	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
+	if err := MoveIfUnchanged(WithFreshMetadata(ctx), f.backend, srcFull, dstFull, srcObj.entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, fs.ErrorObjectNotFound
 		}
@@ -606,12 +607,23 @@ func (f *s3Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote stri
 	if srcFull == "" || dstFull == "" {
 		return fs.ErrorCantDirMove
 	}
+	ctx = WithFreshMetadata(ctx)
+	srcEntry, err := f.backend.Stat(ctx, srcFull)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return fs.ErrorDirNotFound
+		}
+		return err
+	}
+	if !srcEntry.IsDir {
+		return fs.ErrorIsFile
+	}
 	if _, err := f.backend.Stat(ctx, dstFull); err == nil {
 		return fs.ErrorDirExists
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if err := f.backend.Move(ctx, srcFull, dstFull); err != nil {
+	if err := MoveIfUnchanged(ctx, f.backend, srcFull, dstFull, srcEntry); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return fs.ErrorDirNotFound
 		}
@@ -651,6 +663,10 @@ func (o *s3Object) Size() int64 {
 
 func (o *s3Object) Storable() bool {
 	return true
+}
+
+func (o *s3Object) ETag() string {
+	return o.entry.ETag
 }
 
 func (o *s3Object) Hash(ctx context.Context, ty hash.Type) (string, error) {
@@ -711,7 +727,7 @@ func (o *s3Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 }
 
 func (o *s3Object) Remove(ctx context.Context) error {
-	err := o.fs.backend.Delete(ctx, o.fs.fullPath(o.remote))
+	err := DeleteIfUnchanged(WithFreshMetadata(ctx), o.fs.backend, o.fs.fullPath(o.remote), o.entry)
 	if errors.Is(err, ErrNotFound) {
 		return fs.ErrorObjectNotFound
 	}

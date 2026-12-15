@@ -17,10 +17,12 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
-// Compile-time checks that *Client implements provider.Backend and provider.PacerProvider.
+// Compile-time checks that *Client implements provider.Backend, provider.PacerProvider,
+// and provider.VersionedMover.
 var (
-	_ provider.Backend       = (*Client)(nil)
-	_ provider.PacerProvider = (*Client)(nil)
+	_ provider.Backend        = (*Client)(nil)
+	_ provider.PacerProvider  = (*Client)(nil)
+	_ provider.VersionedMover = (*Client)(nil)
 )
 
 func mapError(err error) error {
@@ -33,7 +35,9 @@ func mapError(err error) error {
 		errors.Is(err, provider.ErrAuthExpired) ||
 		errors.Is(err, provider.ErrRateLimited) ||
 		errors.Is(err, provider.ErrCursorExpired) ||
-		errors.Is(err, provider.ErrUnsupported) {
+		errors.Is(err, provider.ErrUnsupported) ||
+		errors.Is(err, provider.ErrRemoteChanged) ||
+		errors.Is(err, provider.ErrRecoveryRequired) {
 		return err
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -333,6 +337,61 @@ func (c *Client) deletePath(ctx context.Context, remotePath string, expected *pr
 // Move implements provider.Backend by server-side moving/renaming srcPath to dstPath.
 func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	return mapError(c.MoveWithOverwrite(ctx, srcPath, dstPath, true))
+}
+
+func hasVersionExpectation(expected provider.RemoteEntry) bool {
+	return expected.IsDir ||
+		expected.ETag != "" ||
+		expected.Size != 0 ||
+		expected.RemoteID != "" ||
+		expected.ParentID != "" ||
+		expected.Hash != "" ||
+		!expected.ModTime.IsZero()
+}
+
+// MoveIfUnchanged implements provider.VersionedMover by verifying the source
+// entry version and destination absence freshly before moving without
+// overwriting an existing destination.
+func (c *Client) MoveIfUnchanged(ctx context.Context, srcPath, dstPath string, expected provider.RemoteEntry) error {
+	srcClean := cleanRelPath(srcPath)
+	dstClean := cleanRelPath(dstPath)
+	if srcClean == "" || dstClean == "" {
+		return mapError(os.ErrPermission)
+	}
+	freshCtx := provider.WithFreshMetadata(ctx)
+
+	srcEntry, err := c.StatEntry(freshCtx, srcClean)
+	if err != nil {
+		if hasVersionExpectation(expected) && errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, srcClean)
+		}
+		return mapError(err)
+	}
+	if hasVersionExpectation(expected) {
+		if !provider.MatchesRemoteVersion(expected, entryToRemoteEntry(srcEntry, srcClean)) {
+			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, srcClean)
+		}
+	}
+	if srcClean == dstClean {
+		return nil
+	}
+
+	if existingDst, statErr := c.StatEntry(freshCtx, dstClean); statErr == nil {
+		if existingDst.FID == srcEntry.FID {
+			return nil
+		}
+		return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return mapError(statErr)
+	}
+
+	if err := c.MoveWithOverwrite(freshCtx, srcPath, dstPath, false); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: destination %q already exists", provider.ErrRemoteChanged, dstClean)
+		}
+		return mapError(err)
+	}
+	return nil
 }
 
 // DeltaList implements provider.Backend (123Pan does not expose a native delta cursor).

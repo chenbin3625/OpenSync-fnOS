@@ -281,11 +281,13 @@ func (c *Client) publishUpload(
 		if conflict.IsDir {
 			return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 目标 %q 已存在同名目录", provider.ErrRemoteChanged, conflict.RelPath)
 		}
-		if err := c.batchAction(ctx, "覆盖旧文件", "batchTrash", []string{conflict.RemoteID}, ""); err != nil {
-			return provider.RemoteEntry{}, err
+		final, err := c.replaceInDir(ctx, parent, conflict, uploaded, finalName)
+		if err != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("PikPak 覆盖 %q: %w", path.Join(parent.RelPath, finalName), err)
 		}
+		return final, nil
 	}
-	if err := c.renameFile(ctx, uploaded.RemoteID, finalName); err != nil {
+	if err := c.renameChecked(ctx, parent, uploaded.RemoteID, finalName); err != nil {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 已上传临时文件但无法重命名为 %q: %v", provider.ErrRecoveryRequired, finalName, err)
 	}
 	final, err := c.findChild(ctx, parent.RemoteID, parent.RelPath, finalName)

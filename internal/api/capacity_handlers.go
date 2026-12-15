@@ -13,7 +13,7 @@ func (s *Server) handleTaskTransferCapacity(w http.ResponseWriter, r *http.Reque
 		writeTrashTaskError(w, err)
 		return
 	}
-	root, _, err := s.openTaskTrashRoot(runtime)
+	root, _, err := s.openTaskTrashRoot(r.Context(), runtime)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "CAPACITY_PATH_UNAVAILABLE", err.Error())
 		return

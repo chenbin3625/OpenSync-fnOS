@@ -589,6 +589,11 @@ WHEN NEW.trigger_type<>'file_retry' AND NEW.status IN ('success','failed','parti
 END;
 `,
 	},
+	{
+		version: 32,
+		name:    "bind_sync_root_filesystem_id",
+		sql:     `ALTER TABLE sync_tasks ADD COLUMN local_root_fsid INTEGER NOT NULL DEFAULT 0;`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

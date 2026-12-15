@@ -142,16 +142,22 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	srcFIDs := make(map[string]string)
 	items := make([]pan115MoveItem, 0, len(reqs))
 	for i, req := range reqs {
+		cleanSrc := cleanRelPath(req.Src)
+		cleanDst := cleanRelPath(req.Dst)
+		if !provider.IsBatchableMove(cleanSrc, cleanDst) {
+			out[i].Err = provider.ErrUnsupported
+			continue
+		}
 		srcParent := strings.TrimSpace(req.Expected.ParentID)
 		if strings.TrimSpace(req.Expected.RemoteID) == "" || srcParent == "" {
 			out[i].Err = provider.ErrUnsupported
 			continue
 		}
-		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, cleanRelPath(req.Src), srcParent, c.resolveBatchParent); err != nil {
+		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, cleanSrc, srcParent, c.resolveBatchParent); err != nil {
 			out[i].Err = err
 			continue
 		}
-		dstParentRel := parentRelPath(cleanRelPath(req.Dst))
+		dstParentRel := parentRelPath(cleanDst)
 		if _, cached := dstFIDs[dstParentRel]; !cached {
 			fid, err := c.mkdirAll(ctx, dstParentRel)
 			if err != nil {

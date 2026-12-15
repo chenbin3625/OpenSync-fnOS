@@ -74,13 +74,24 @@ type VersionedMover interface {
 	MoveIfUnchanged(ctx context.Context, src, dst string, expected RemoteEntry) error
 }
 
+func hasRemoteVersionExpectation(expected RemoteEntry) bool {
+	return expected.IsDir ||
+		expected.ETag != "" ||
+		expected.Size != 0 ||
+		expected.RemoteID != "" ||
+		expected.ParentID != "" ||
+		expected.Hash != "" ||
+		!expected.ModTime.IsZero()
+}
+
 // MoveIfUnchanged uses atomic backend preconditions when available and otherwise
 // falls back to fresh checks followed by the existing Move implementation.
 func MoveIfUnchanged(ctx context.Context, backend Backend, src, dst string, expected RemoteEntry) error {
+	ctx = WithFreshMetadata(ctx)
 	if mover, ok := backend.(VersionedMover); ok {
 		return mover.MoveIfUnchanged(ctx, src, dst, expected)
 	}
-	if expected.ETag != "" || expected.Size != 0 || expected.RemoteID != "" || !expected.ModTime.IsZero() {
+	if hasRemoteVersionExpectation(expected) {
 		if err := CheckRemoteVersion(ctx, backend, src, &expected); err != nil {
 			return err
 		}

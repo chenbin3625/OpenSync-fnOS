@@ -81,6 +81,7 @@ type TaskRuntimeState struct {
 	LastFullScanAt  int64    `json:"last_full_scan_at"`
 	LocalRootDev    uint64   `json:"-"`
 	LocalRootIno    uint64   `json:"-"`
+	LocalRootFsid   uint64   `json:"-"`
 }
 
 const (
@@ -532,9 +533,10 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 			UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0, remote_scan_gen = 0,
 				last_full_scan_at = 0,
 				local_scan_gen = CASE WHEN ? THEN local_scan_gen ELSE 0 END,
+				mirror_pending = CASE WHEN NOT ? AND mode IN ('mirror_upload','mirror_download') THEN 1 ELSE mirror_pending END,
 				status = CASE WHEN status = 'auth_expired' THEN 'idle' ELSE status END,
 				last_error = CASE WHEN status = 'auth_expired' THEN '' ELSE last_error END
-			WHERE remote_id = ?`, boolToInt(preserveSyncHistory), id); err != nil {
+			WHERE remote_id = ?`, boolToInt(preserveSyncHistory), boolToInt(preserveSyncHistory), id); err != nil {
 			return Remote{}, err
 		}
 		tables := []string{"tree_remote"}
@@ -549,6 +551,13 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 		if !preserveSyncHistory {
 			if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status = 'open' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
 				return Remote{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE sync_actions
+				SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
+				WHERE state = 'pending' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`,
+				"云端连接配置已变更，中断断点已失效", now, id); err != nil {
+				return Remote{}, fmt.Errorf("invalidate pending sync actions for remote %s: %w", id, err)
 			}
 		}
 	}
@@ -766,7 +775,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	var rt TaskRuntimeState
 	var rulesRaw, categoriesRaw string
 	var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, mirrorFlag int
-	var rootDev, rootIno int64
+	var rootDev, rootIno, rootFsid int64
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, priority, sort_order, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
@@ -775,7 +784,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		       mass_delete_min_count, dir_delete_min_count,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending, mirror_pending,
 		       enabled, status, last_error,
-		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, last_full_scan_at, local_root_dev, local_root_ino,
+		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, last_full_scan_at, local_root_dev, local_root_ino, local_root_fsid,
 		       last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks WHERE id = ?;
 	`, id).Scan(
@@ -786,7 +795,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.MassDeleteMinCount, &rt.Task.DirDeleteMinCount,
 		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel, &normalizeNFCFlag, &restoreFlag, &mirrorFlag,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
-		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rt.LastFullScanAt, &rootDev, &rootIno,
+		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rt.LastFullScanAt, &rootDev, &rootIno, &rootFsid,
 		&rt.Task.LastSyncAt, &rt.Task.NextSyncAt, &rt.Task.CreatedAt, &rt.Task.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -801,7 +810,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	rt.Task.NormalizeNFC = normalizeNFCFlag == 1
 	rt.Task.RestorePending = restoreFlag == 1
 	rt.Task.MirrorPending = mirrorFlag == 1
-	rt.LocalRootDev, rt.LocalRootIno = uint64(rootDev), uint64(rootIno)
+	rt.LocalRootDev, rt.LocalRootIno, rt.LocalRootFsid = uint64(rootDev), uint64(rootIno), uint64(rootFsid)
 	if err := json.Unmarshal([]byte(rulesRaw), &rt.Task.IgnoreRules); err != nil {
 		return TaskRuntimeState{}, fmt.Errorf("decode task %s ignore rules: %w", id, err)
 	}
@@ -812,12 +821,13 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	return rt, nil
 }
 
-// BindTaskLocalRoot records the first verified directory identity for a task.
-func (s *Store) BindTaskLocalRoot(ctx context.Context, id string, dev, ino uint64) error {
+// BindTaskLocalRoot records the first verified directory identity for a task,
+// or adds the filesystem id to an identity that was bound without one.
+func (s *Store) BindTaskLocalRoot(ctx context.Context, id string, dev, ino, fsid uint64) error {
 	res, err := s.writeDB.ExecContext(ctx, `
-		UPDATE sync_tasks SET local_root_dev = ?, local_root_ino = ?
+		UPDATE sync_tasks SET local_root_dev = ?, local_root_ino = ?, local_root_fsid = ?
 		WHERE id = ? AND (local_root_ino = 0 OR (local_root_dev = ? AND local_root_ino = ?))`,
-		int64(dev), int64(ino), id, int64(dev), int64(ino))
+		int64(dev), int64(ino), int64(fsid), id, int64(dev), int64(ino))
 	if err != nil {
 		return err
 	}
@@ -826,6 +836,97 @@ func (s *Store) BindTaskLocalRoot(ctx context.Context, id string, dev, ino uint6
 		return ErrConflict
 	}
 	return err
+}
+
+// RebindTaskLocalRoot moves a task's bound root from oldRootDev to newRootDev
+// after the kernel renumbered the device of an unchanged directory, and
+// rewrites every stored device number through devMap in one transaction.
+// Each UPDATE maps old values with a single CASE so swapped numbers stay apart.
+func (s *Store) RebindTaskLocalRoot(ctx context.Context, id string, rootIno, oldRootDev, newRootDev, rootFsid uint64, devMap map[uint64]uint64) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin rebind local root: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sync_tasks SET local_root_dev = ?, local_root_fsid = ?
+		WHERE id = ? AND local_root_ino = ? AND local_root_dev = ?`,
+		int64(newRootDev), int64(rootFsid), id, int64(rootIno), int64(oldRootDev))
+	if err != nil {
+		return fmt.Errorf("rebind task %s root: %w", id, err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		// A concurrent caller may already have migrated this task.
+		var dev, ino int64
+		if err := tx.QueryRowContext(ctx, `SELECT local_root_dev, local_root_ino FROM sync_tasks WHERE id = ?`, id).Scan(&dev, &ino); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if uint64(dev) == newRootDev && uint64(ino) == rootIno {
+			return nil
+		}
+		return ErrConflict
+	}
+
+	pairs := make([][2]int64, 0, len(devMap))
+	for from, to := range devMap {
+		if from != to {
+			pairs = append(pairs, [2]int64{int64(from), int64(to)})
+		}
+	}
+	if len(pairs) > 0 {
+		var caseSQL strings.Builder
+		caseArgs := make([]any, 0, len(pairs)*2)
+		inArgs := make([]any, 0, len(pairs))
+		caseSQL.WriteString("CASE %[1]s")
+		for _, p := range pairs {
+			caseSQL.WriteString(" WHEN ? THEN ?")
+			caseArgs = append(caseArgs, p[0], p[1])
+			inArgs = append(inArgs, p[0])
+		}
+		caseSQL.WriteString(" ELSE %[1]s END")
+		in := strings.TrimSuffix(strings.Repeat("?,", len(pairs)), ",")
+		remap := func(table, col, filterSQL string, filterArgs []any) error {
+			q := fmt.Sprintf("UPDATE %s SET %s = %s WHERE task_id = ? AND %s IN (%s)%s",
+				table, col, fmt.Sprintf(caseSQL.String(), col), col, in, filterSQL)
+			args := append(append(append(append([]any{}, caseArgs...), id), inArgs...), filterArgs...)
+			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+				return fmt.Errorf("remap %s.%s for %s: %w", table, col, id, err)
+			}
+			return nil
+		}
+		if err := remap("tree_baseline", "local_dev", "", nil); err != nil {
+			return err
+		}
+		if err := remap("tree_local", "dev", "", nil); err != nil {
+			return err
+		}
+		// Unresolved conflicts compare the recorded local version on resolve.
+		for _, field := range []struct{ col, path string }{
+			{"local_meta_json", "$.dev"},
+			{"file_versions_json", "$.copy.local_dev"},
+			{"file_versions_json", "$.main.local_dev"},
+			{"file_versions_json", "$.winner.local_dev"},
+		} {
+			extract := fmt.Sprintf("json_extract(%s, '%s')", field.col, field.path)
+			q := fmt.Sprintf(`UPDATE conflicts SET %[1]s = json_set(%[1]s, '%[2]s', %[3]s)
+				WHERE task_id = ? AND status IN ('open', 'resolving') AND json_valid(%[1]s) AND %[4]s IN (%[5]s)`,
+				field.col, field.path, fmt.Sprintf(caseSQL.String(), extract), extract, in)
+			args := append(append(append([]any{}, caseArgs...), id), inArgs...)
+			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+				return fmt.Errorf("remap conflicts %s for %s: %w", field.path, id, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit rebind local root: %w", err)
+	}
+	return nil
 }
 
 // UpdateTaskStatus updates a task's status and last_error.
@@ -974,11 +1075,23 @@ func (s *Store) ResetTaskSyncState(ctx context.Context, taskID string) error {
 	return nil
 }
 
+func skipPendingSyncActionsForTaskTx(ctx context.Context, tx *sql.Tx, taskID string, now int64, reason string) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sync_actions
+		SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
+		WHERE task_id = ? AND state = 'pending';
+	`, reason, now, taskID); err != nil {
+		return fmt.Errorf("invalidate pending sync actions for %s: %w", taskID, err)
+	}
+	return nil
+}
+
 func resetTaskScanStateTx(ctx context.Context, tx *sql.Tx, taskID string) error {
+	now := time.Now().Unix()
 	res, err := tx.ExecContext(ctx, `
 		UPDATE sync_tasks SET remote_cursor = '', cursor_updated_at = 0,
 		       local_scan_gen = 0, remote_scan_gen = 0, last_full_scan_at = 0, updated_at = ? WHERE id = ?;
-	`, time.Now().Unix(), taskID)
+	`, now, taskID)
 	if err != nil {
 		return fmt.Errorf("clear task %s cursor: %w", taskID, err)
 	}
@@ -995,6 +1108,9 @@ func resetTaskScanStateTx(ctx context.Context, tx *sql.Tx, taskID string) error 
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM tree_remote WHERE task_id = ?;", taskID); err != nil {
 		return fmt.Errorf("clear tree_remote for %s: %w", taskID, err)
+	}
+	if err := skipPendingSyncActionsForTaskTx(ctx, tx, taskID, now, "任务扫描状态已重置，中断断点已失效"); err != nil {
+		return err
 	}
 
 	return nil

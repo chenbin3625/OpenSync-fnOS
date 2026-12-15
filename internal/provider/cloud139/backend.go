@@ -254,7 +254,7 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		if dstParentRel == "" {
 			dstParentID = c.rootFolderID
 		} else {
-			dstParentEntry, err := c.mkdirAll(ctx, dstParentRel)
+			dstParentEntry, err := c.mkdirAll(freshCtx, dstParentRel)
 			if err != nil {
 				return mapError(err)
 			}
@@ -647,10 +647,10 @@ func (c *Client) mkdirAll(ctx context.Context, relPath string) (fileEntry, error
 				if createdID != "" && createdID != realDir.FileID {
 					_ = c.deleteFilesByID(context.WithoutCancel(ctx), []string{createdID})
 				}
+				c.cache.invalidateDir(curID, curRel)
 				curID = realDir.FileID
 				curRel = nextRel
 				lastEntry = realDir
-				c.cache.invalidateDir(curID, curRel)
 				c.cache.setPathID(nextRel, realDir.FileID)
 				continue
 			}

@@ -401,6 +401,9 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 		return err
 	}
 
+	// Invalidate even if the HTTP response is lost/times out after server commit.
+	defer c.cache.invalidateSubtree(abs)
+
 	var resp fileManagerResp
 	_, err = c.doXpanPostForm(ctx, "/rest/2.0/xpan/file", map[string]string{
 		"method": "filemanager",
@@ -416,7 +419,6 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 		return itemErr
 	}
 
-	c.cache.invalidateSubtree(abs)
 	return nil
 }
 
@@ -479,6 +481,12 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		"ondup":    "fail",
 	}
 
+	// Invalidate both paths even if the response is lost after server commit.
+	defer func() {
+		c.cache.invalidateSubtree(srcAbs)
+		c.cache.invalidateSubtree(dstAbs)
+	}()
+
 	var resp fileManagerResp
 	_, err = c.doXpanPostForm(ctx, "/rest/2.0/xpan/file", map[string]string{
 		"method": "filemanager",
@@ -491,8 +499,6 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		return itemErr
 	}
 
-	c.cache.invalidateSubtree(srcAbs)
-	c.cache.invalidateSubtree(dstAbs)
 	return nil
 }
 

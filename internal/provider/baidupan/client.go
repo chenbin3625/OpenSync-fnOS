@@ -421,53 +421,35 @@ func (c *Client) listDirAbs(ctx context.Context, absDir string) ([]baiduFile, er
 		}
 	}
 
-	// Singleflight per absDir for non-fresh calls.
-	if !fresh {
-		c.cache.mu.Lock()
-		if flight, ok := c.cache.inFlight[absDir]; ok {
-			c.cache.mu.Unlock()
-			select {
-			case <-flight.done:
-				if flight.err != nil {
-					return nil, flight.err
-				}
-				out := make([]baiduFile, len(flight.entries))
-				copy(out, flight.entries)
-				return out, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		flight := &dirFlight{done: make(chan struct{})}
-		c.cache.inFlight[absDir] = flight
+	// Fresh requests supersede older listings. Invalidation detaches the
+	// flight, so a response that predates a mutation cannot repopulate the cache.
+	c.cache.mu.Lock()
+	if flight := c.cache.inFlight[absDir]; !fresh && flight != nil {
 		c.cache.mu.Unlock()
-
-		entries, err := c.fetchDirAbs(ctx, absDir)
-		flight.entries = entries
-		flight.err = err
-
-		c.cache.mu.Lock()
-		if c.cache.inFlight[absDir] == flight {
-			delete(c.cache.inFlight, absDir)
+		select {
+		case <-flight.done:
+			return append([]baiduFile(nil), flight.entries...), flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		c.cache.mu.Unlock()
-		close(flight.done)
+	}
+	flight := &dirFlight{done: make(chan struct{})}
+	c.cache.inFlight[absDir] = flight
+	c.cache.mu.Unlock()
 
-		if err != nil {
-			return nil, err
+	flight.entries, flight.err = c.fetchDirAbs(ctx, absDir)
+	c.cache.mu.Lock()
+	if c.cache.inFlight[absDir] == flight {
+		delete(c.cache.inFlight, absDir)
+		if flight.err == nil {
+			c.cache.setDirLocked(absDir, flight.entries)
+		} else if errors.Is(flight.err, provider.ErrNotFound) {
+			c.cache.invalidateSubtreeLocked(absDir)
 		}
-		c.cache.setDir(absDir, entries)
-		out := make([]baiduFile, len(entries))
-		copy(out, entries)
-		return out, nil
 	}
-
-	entries, err := c.fetchDirAbs(ctx, absDir)
-	if err != nil {
-		return nil, err
-	}
-	c.cache.setDir(absDir, entries)
-	return entries, nil
+	c.cache.mu.Unlock()
+	close(flight.done)
+	return append([]baiduFile(nil), flight.entries...), flight.err
 }
 
 func (c *Client) fetchDirAbs(ctx context.Context, absDir string) ([]baiduFile, error) {

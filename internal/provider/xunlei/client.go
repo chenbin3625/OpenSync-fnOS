@@ -34,6 +34,7 @@ const (
 	defaultUploadConcurrency = 3
 	maxJSONResponseSize      = 8 << 20
 	tokenRefreshWindow       = 5 * time.Minute
+	defaultCacheTTL          = 30 * time.Second
 )
 
 // Options configures the Xunlei Pan client.
@@ -105,8 +106,18 @@ type Client struct {
 	skipRefresh        bool
 	auth               authState
 
+	mkdirMu sync.Mutex
+
 	cacheMu   sync.Mutex
-	pathCache map[string]provider.RemoteEntry
+	cacheGen  uint64
+	cacheTTL  time.Duration
+	now       func() time.Time
+	pathCache map[string]cachedPathEntry
+}
+
+type cachedPathEntry struct {
+	entry    provider.RemoteEntry
+	expireAt time.Time
 }
 
 var (
@@ -232,7 +243,8 @@ func NewClient(opts Options) (*Client, error) {
 		uploadMinPartSize:  minPartSize,
 		onCredentialUpdate: opts.OnCredentialUpdate,
 		skipRefresh:        opts.SkipCredentialRefresh,
-		pathCache:          make(map[string]provider.RemoteEntry),
+		pathCache:          make(map[string]cachedPathEntry),
+		cacheTTL:           defaultCacheTTL,
 		auth: authState{
 			accessToken:      accessToken,
 			refreshToken:     refreshToken,
@@ -705,9 +717,26 @@ func isLocalHost(host string) bool {
 	return net.ParseIP(host) != nil
 }
 
+func (c *Client) cacheNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) effectiveCacheTTL() time.Duration {
+	if c.cacheTTL > 0 {
+		return c.cacheTTL
+	}
+	return defaultCacheTTL
+}
+
+// invalidateCache drops prefix and its descendants and advances the cache
+// generation so in-flight listings cannot write back entries observed earlier.
 func (c *Client) invalidateCache(prefix string) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+	c.cacheGen++
 	if c.pathCache == nil {
 		return
 	}
@@ -722,39 +751,72 @@ func (c *Client) invalidateCache(prefix string) {
 	}
 }
 
-func (c *Client) invalidateChildren(parent string) {
+// invalidateChildren drops cached descendants of parent and returns the new
+// generation, which a listing must still observe before caching its results.
+func (c *Client) invalidateChildren(parent string) uint64 {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+	c.cacheGen++
+	gen := c.cacheGen
 	if c.pathCache == nil {
-		return
+		return gen
 	}
-	childPrefix := parent + "/"
 	if parent == "" {
 		clear(c.pathCache)
-		return
+		return gen
 	}
+	childPrefix := parent + "/"
 	for key := range c.pathCache {
 		if strings.HasPrefix(key, childPrefix) {
 			delete(c.pathCache, key)
 		}
 	}
+	return gen
+}
+
+func (c *Client) cacheEntriesIfUnchanged(gen uint64, entries []provider.RemoteEntry) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.cacheGen != gen {
+		return
+	}
+	if c.pathCache == nil {
+		c.pathCache = make(map[string]cachedPathEntry)
+	}
+	expireAt := c.cacheNow().Add(c.effectiveCacheTTL())
+	for _, entry := range entries {
+		if entry.RelPath == "" {
+			continue
+		}
+		c.pathCache[entry.RelPath] = cachedPathEntry{entry: entry, expireAt: expireAt}
+	}
 }
 
 func (c *Client) cacheEntry(path string, entry provider.RemoteEntry) {
+	if path == "" {
+		return
+	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.pathCache == nil {
-		c.pathCache = make(map[string]provider.RemoteEntry)
+		c.pathCache = make(map[string]cachedPathEntry)
 	}
-	c.pathCache[path] = entry
+	c.pathCache[path] = cachedPathEntry{entry: entry, expireAt: c.cacheNow().Add(c.effectiveCacheTTL())}
 }
 
 func (c *Client) cachedEntry(path string, fresh bool) (provider.RemoteEntry, bool) {
-	if fresh {
+	if fresh || path == "" {
 		return provider.RemoteEntry{}, false
 	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	entry, ok := c.pathCache[path]
-	return entry, ok
+	cached, ok := c.pathCache[path]
+	if !ok {
+		return provider.RemoteEntry{}, false
+	}
+	if !c.cacheNow().Before(cached.expireAt) {
+		delete(c.pathCache, path)
+		return provider.RemoteEntry{}, false
+	}
+	return cached.entry, true
 }
