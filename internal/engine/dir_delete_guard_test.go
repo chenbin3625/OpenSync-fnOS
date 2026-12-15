@@ -141,56 +141,67 @@ func TestWholeDirectoryDeleteGuard(t *testing.T) {
 }
 
 func TestEmptyBaselineTypeReplacementDeleteGuard(t *testing.T) {
-	localRoot := t.TempDir()
-	writeLocalFile(t, localRoot, "item", "local replacement")
-	store := newMockStateStore()
-	backend := newMockBackend(provider.Capabilities{
-		HasFileID:          true,
-		SupportsServerMove: true,
-		SupportsSetModTime: true,
-		PreferredHash:      provider.HashMD5,
-		DefaultConcurrency: 4,
-	})
-	for i := 0; i < 50; i++ {
-		backend.seedFile(fmt.Sprintf("item/f%03d.txt", i), []byte(fmt.Sprintf("remote-%d", i)), time.Now().UTC())
-	}
-	store.addTask(TaskSpec{
-		ID: "task-empty-baseline", RemoteID: "rem-1", LocalPath: localRoot, RemotePath: "/dir",
-		Mode: ModeBidirectional, ConflictPolicy: ConflictLocalWins, DeletePolicy: DeletePropagate,
-		Concurrency: 4, Enabled: true,
-	})
-	sched := NewScheduler(store, backend, &mockEventSink{})
-	defer sched.Stop()
+	for _, tc := range []struct {
+		fileCount int
+		reason    string
+	}{
+		{10, "整目录删除保护"},
+		{50, "mass delete guard"},
+	} {
+		t.Run(fmt.Sprintf("%d_files", tc.fileCount), func(t *testing.T) {
+			const taskID = "task-empty-baseline"
+			localRoot := t.TempDir()
+			writeLocalFile(t, localRoot, "item", "local replacement")
+			store := newMockStateStore()
+			backend := restoreTestBackend()
+			for i := 0; i < tc.fileCount; i++ {
+				backend.seedFile(fmt.Sprintf("item/f%03d.txt", i), []byte("remote file"), fixedNow)
+			}
+			store.addTask(TaskSpec{
+				ID: taskID, RemoteID: "rem-1", LocalPath: localRoot, RemotePath: "/dir",
+				Mode: ModeBidirectional, ConflictPolicy: ConflictLocalWins, DeletePolicy: DeletePropagate,
+				Concurrency: 2, Enabled: true,
+			})
+			sched := NewScheduler(store, backend, &mockEventSink{})
+			defer sched.Stop()
 
-	runAndWait(t, sched, "task-empty-baseline")
-	run := store.lastRun()
-	if run.Status != RunStatusCircuitOpen || store.statusOf("task-empty-baseline") != StatusCircuitOpen {
-		t.Fatalf("run = %+v, task status %q; want circuit_open", run, store.statusOf("task-empty-baseline"))
-	}
-	planID := sched.DeletePlanID("task-empty-baseline")
-	if planID == "" {
-		t.Fatal("expected a deletion plan for the empty-baseline type replacement")
-	}
-	for i := 0; i < 50; i++ {
-		if _, ok := backend.readFile(fmt.Sprintf("item/f%03d.txt", i)); !ok {
-			t.Fatalf("remote file %d was deleted before approval", i)
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := sched.ApproveCircuit(ctx, "task-empty-baseline", planID); err != nil {
-		t.Fatalf("ApproveCircuit: %v", err)
-	}
-	if err := sched.WaitTaskIdle(ctx, "task-empty-baseline"); err != nil {
-		t.Fatal(err)
-	}
-	if run := store.lastRun(); run.Status != RunStatusSuccess || run.DeletedCnt != 51 {
-		t.Fatalf("approved run = %+v, want the directory and all 50 files deleted", run)
-	}
-	// A type replacement installs the new entry in the round after deletion.
-	runAndWait(t, sched, "task-empty-baseline")
-	if data, ok := backend.readFile("item"); !ok || string(data) != "local replacement" {
-		t.Fatalf("approved replacement = %q, exists=%v", data, ok)
+			runAndWait(t, sched, taskID)
+			if run := store.lastRun(); run.Status != RunStatusCircuitOpen || run.DeletedCnt != 0 || !strings.Contains(run.ErrorSummary, tc.reason) {
+				t.Fatalf("first run = %+v, want circuit_open with %q and no deletions", run, tc.reason)
+			}
+			if status := store.statusOf(taskID); status != StatusCircuitOpen {
+				t.Fatalf("task status = %q, want circuit_open", status)
+			}
+			planID := sched.DeletePlanID(taskID)
+			if planID == "" {
+				t.Fatal("expected a deletion plan for the directory replacement")
+			}
+			for i := 0; i < tc.fileCount; i++ {
+				if _, ok := backend.readFile(fmt.Sprintf("item/f%03d.txt", i)); !ok {
+					t.Fatalf("remote file %d was deleted before approval", i)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := sched.ApproveCircuit(ctx, taskID, planID); err != nil {
+				t.Fatalf("ApproveCircuit: %v", err)
+			}
+			if err := sched.WaitTaskIdle(ctx, taskID); err != nil {
+				t.Fatal(err)
+			}
+			if run := store.lastRun(); run.Status != RunStatusSuccess || run.DeletedCnt != tc.fileCount+1 {
+				t.Fatalf("approved run = %+v, want successful directory removal", run)
+			}
+			if paths := backend.listPaths(); len(paths) != 0 {
+				t.Fatalf("remote paths after approval = %v, want empty", paths)
+			}
+			// The next pass uploads the file after the old directory is gone.
+			runAndWait(t, sched, taskID)
+			if data, ok := backend.readFile("item"); !ok || string(data) != "local replacement" {
+				t.Fatalf("approved replacement = %q, exists=%v, run=%+v", data, ok, store.lastRun())
+			}
+		})
 	}
 }
 

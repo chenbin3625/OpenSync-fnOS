@@ -1070,6 +1070,42 @@ func TestCaseInsensitiveNonEmptyDirectoryLocalWinsRemainsPending(t *testing.T) {
 	}
 }
 
+func TestCaseInsensitiveDirectoryLocalWinsRemainsPending(t *testing.T) {
+	for _, name := range []string{"empty_without_server_move", "non_empty_with_baseline"} {
+		t.Run(name, func(t *testing.T) {
+			opts := defaultTestOpts()
+			opts.Caps.CaseInsensitive = true
+			opts.ConflictPolicy = ConflictLocalWins
+			local := map[string]LocalEntry{"Docs": {RelPath: "Docs", EntryType: EntryDir}}
+			remote := map[string]RemoteEntry{"docs": {RelPath: "docs", EntryType: EntryDir}}
+			var baseline map[string]BaselineEntry
+			conflictType := ConflictTypeCreateCreate
+			if name == "empty_without_server_move" {
+				opts.Caps.SupportsServerMove = false
+			} else {
+				baseline = map[string]BaselineEntry{
+					"docs":     {RelPath: "docs", EntryType: EntryDir},
+					"docs/old": baseFile("docs/old", 1, 100, "old", 1, "old-id"),
+				}
+				local["Docs/a"] = locFile("Docs/a", 1, 100, "ha", 11)
+				remote["docs/b"] = remFile("docs/b", 1, 100, "hb", "b-id")
+				remote["docs/old"] = remFile("docs/old", 1, 100, "old", "old-id")
+				conflictType = ConflictTypeModifyModify
+			}
+			for pass := 1; pass <= 2; pass++ {
+				res := ComputeDiff(baseline, local, remote, opts)
+				if len(res.Actions) != 0 || len(res.BaselineUpdates) != 0 || len(res.BaselineDeletes) != 0 {
+					t.Fatalf("pass %d: expected the pending conflict to preserve both subtrees and baseline, got %+v", pass, res)
+				}
+				if len(res.Conflicts) != 1 || res.Conflicts[0].RelPath != "Docs" ||
+					res.Conflicts[0].ConflictType != conflictType || res.Conflicts[0].ResolutionApplied != "skipped" {
+					t.Fatalf("pass %d: expected one skipped %s conflict on Docs, got %+v", pass, conflictType, res.Conflicts)
+				}
+			}
+		})
+	}
+}
+
 func TestCaseInsensitiveLocalWinsDeletesConflictingRemoteFile(t *testing.T) {
 	opts := defaultTestOpts()
 	opts.Caps.CaseInsensitive = true
