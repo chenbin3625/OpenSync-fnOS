@@ -263,3 +263,49 @@ func TestSkippedConflictKeepLocalRejectsFileReplacedByDir(t *testing.T) {
 		t.Fatalf("keep_local after file->dir replacement = %d %s, want 409 CONFLICT_FILES_CHANGED", rec.Code, rec.Body.String())
 	}
 }
+
+// Editing ignore rules through the API resets the cached trees; the following
+// watch run must rescan both sides instead of deleting the files it skipped.
+func TestIgnoreRuleEditDoesNotDeleteUnscannedFiles(t *testing.T) {
+	f := newSyncFixture(t, "bidirectional", false)
+	update := func(body map[string]any) {
+		t.Helper()
+		rec := f.do(t, "PUT", "/api/v1/tasks/"+f.id, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("update task = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	writeLocalTestFile(t, f.share, "keep.txt", []byte("important"))
+	writeLocalTestFile(t, f.share, "docs/old.txt", []byte("old"))
+	update(map[string]any{"watch_enabled": true, "delete_policy": "propagate"})
+	if seed := f.sync(t); seed.UploadedCnt != 2 {
+		t.Fatalf("seed run = %+v, want 2 uploads", seed)
+	}
+
+	update(map[string]any{"ignore_rules": []string{"*.bak"}})
+	writeLocalTestFile(t, f.share, "docs/new.txt", []byte("new"))
+
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, err := f.srv.store.ListSyncRuns(t.Context(), f.id, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range runs {
+			if run.TriggerType != engine.TriggerWatch || run.Status == "running" {
+				continue
+			}
+			f.dav.mu.RLock()
+			_, remote := f.dav.files["/sync/keep.txt"]
+			f.dav.mu.RUnlock()
+			_, localErr := os.Stat(filepath.Join(f.share, "keep.txt"))
+			if localErr != nil || !remote || run.DeletedCnt != 0 {
+				t.Fatalf("watch run %s deleted=%d uploaded=%d: remote keep.txt=%v local err=%v",
+					run.Status, run.DeletedCnt, run.UploadedCnt, remote, localErr)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("no watch run finished after the ignore rule edit")
+}
