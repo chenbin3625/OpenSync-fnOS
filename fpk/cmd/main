@@ -23,11 +23,52 @@ ETC_DIR="${TRIM_PKGETC}"
 PID_FILE="${VAR_DIR}/app.pid"
 LOG_FILE="${VAR_DIR}/logs/app.log"
 
-is_running() {
+# pid_is_opensync PID: succeeds only when PID is this package's opensync process,
+# so a stale PID file whose number was reused by an unrelated process is never
+# reported as running or sent a signal.
+pid_is_opensync() {
+    local pid="$1" exe want arg argv0="" first=1 has_data_dir=0
+    case "${pid}" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ -d "/proc/${pid}" ] || return 1
+
+    # Primary check: the executable image. " (deleted)" appears once an upgrade
+    # has replaced the binary under a still-running process.
+    exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+    exe="${exe% (deleted)}"
+    if [ -n "${exe}" ]; then
+        want="$(readlink -f "${BIN}" 2>/dev/null || true)"
+        if [ "${exe}" = "${BIN}" ] || { [ -n "${want}" ] && [ "${exe}" = "${want}" ]; }; then
+            return 0
+        fi
+    fi
+
+    # Fallback for an unreadable exe link (different owner) or a moved install
+    # directory: argv[0] is the binary path we launched and --data-dir is ours.
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    {
+        while IFS= read -r -d '' arg; do
+            if [ "${first}" -eq 1 ]; then
+                argv0="${arg}"
+                first=0
+            elif [ "${arg}" = "--data-dir=${VAR_DIR}" ]; then
+                has_data_dir=1
+            fi
+        done < "/proc/${pid}/cmdline"
+    } 2>/dev/null || return 1
+    [ "${argv0}" = "${BIN}" ] && [ "${has_data_dir}" -eq 1 ]
+}
+
+read_pid() {
     [ -f "${PID_FILE}" ] || return 1
+    cat "${PID_FILE}" 2>/dev/null || true
+}
+
+is_running() {
     local pid
-    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
-    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+    pid="$(read_pid)" || return 1
+    pid_is_opensync "${pid}"
 }
 
 case "${1:-}" in
@@ -54,14 +95,17 @@ case "${1:-}" in
             --data-dir="${VAR_DIR}" \
             --etc-dir="${ETC_DIR}" \
             >> "${LOG_FILE}" 2>&1 < /dev/null &
-        echo "$!" > "${PID_FILE}"
+        child_pid="$!"
+        echo "${child_pid}" > "${PID_FILE}"
 
         # Wait up to 10 seconds (50 * 0.2s) for the Unix domain socket to become ready.
+        # Liveness uses the PID just spawned: until nohup execs the binary, its
+        # /proc entry does not look like opensync yet.
         for ((i = 0; i < 50; i++)); do
             if [ -S "${SOCK}" ] && is_running; then
                 exit 0
             fi
-            if ! is_running; then
+            if ! kill -0 "${child_pid}" 2>/dev/null; then
                 break
             fi
             sleep 0.2
@@ -71,7 +115,7 @@ case "${1:-}" in
         if [ -f "${LOG_FILE}" ]; then
             detail="$(tail -n 5 "${LOG_FILE}" 2>/dev/null || true)"
         fi
-        if ! is_running; then
+        if ! kill -0 "${child_pid}" 2>/dev/null; then
             rm -f "${PID_FILE}" "${SOCK}" || true
         fi
         if [ -n "${detail}" ]; then
@@ -81,21 +125,22 @@ case "${1:-}" in
         ;;
     stop)
         if ! is_running; then
+            # Missing, stale or reused PID: never signal a process we do not own.
             rm -f "${PID_FILE}" "${SOCK}" || true
             exit 0
         fi
 
-        pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
-        if [ -n "${pid}" ]; then
-            # Send SIGTERM to trigger graceful Go shutdown (checkpointing & SQLite close).
-            kill -TERM "${pid}" 2>/dev/null || true
-            for ((i = 0; i < 50; i++)); do
-                if ! kill -0 "${pid}" 2>/dev/null; then
-                    rm -f "${PID_FILE}" "${SOCK}" || true
-                    exit 0
-                fi
-                sleep 0.2
-            done
+        pid="$(read_pid)"
+        # Send SIGTERM to trigger graceful Go shutdown (checkpointing & SQLite close).
+        kill -TERM "${pid}" 2>/dev/null || true
+        for ((i = 0; i < 50; i++)); do
+            if ! pid_is_opensync "${pid}"; then
+                rm -f "${PID_FILE}" "${SOCK}" || true
+                exit 0
+            fi
+            sleep 0.2
+        done
+        if pid_is_opensync "${pid}"; then
             kill -KILL "${pid}" 2>/dev/null || true
         fi
         rm -f "${PID_FILE}" "${SOCK}" || true
