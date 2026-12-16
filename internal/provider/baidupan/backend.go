@@ -244,11 +244,17 @@ func (c *Client) openOfficial(ctx context.Context, absPath string, offset int64)
 	}
 
 	meta := metaResp.List[0]
+	// The download link must describe the exact file we stat'ed. Returning a
+	// bare reader on mismatch would hide the identity check from callers that
+	// accept unreliable MD5 metadata based on file ID and size.
+	if meta.FsID != f.FsID || (meta.Size != 0 && meta.Size != f.Size) {
+		return nil, fmt.Errorf("%w: filemetas metadata does not match %q", provider.ErrRemoteChanged, absPath)
+	}
 	rc, err := c.downloadWithAuthRetry(ctx, strings.TrimSpace(meta.Dlink), DefaultOfficialDownloadUA, offset, true)
 	if err != nil {
 		return nil, err
 	}
-	if sum := normalizeMD5(meta.MD5); sum != "" && meta.FsID == f.FsID && meta.Size == f.Size {
+	if sum := normalizeMD5(meta.MD5); sum != "" {
 		return &provider.BaiduPanDownload{ReadCloser: rc, RemoteID: strconv.FormatInt(meta.FsID, 10), MD5: sum}, nil
 	}
 	return rc, nil

@@ -1505,6 +1505,77 @@ func TestOpenOfficialRedirectRangeAndCrackMode(t *testing.T) {
 	}
 }
 
+func TestOpenOfficialRejectsMismatchedFileMetas(t *testing.T) {
+	t.Parallel()
+
+	content := []byte("0123456789")
+	for _, tc := range []struct {
+		name string
+		fsID int64
+		size int
+	}{
+		{"different file id", 999999, len(content)},
+		{"different size", 424242, len(content) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var downloads atomic.Int32
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/rest/2.0/xpan/file" && r.URL.Query().Get("method") == "list":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"errno": 0,
+						"list": []map[string]any{{
+							"fs_id":           424242,
+							"path":            "/hello.txt",
+							"server_filename": "hello.txt",
+							"size":            len(content),
+							"isdir":           0,
+							"server_mtime":    1710000000,
+						}},
+					})
+				case r.URL.Path == "/rest/2.0/xpan/multimedia" && r.URL.Query().Get("method") == "filemetas":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"errno": 0,
+						"list": []map[string]any{{
+							"fs_id": tc.fsID,
+							"size":  tc.size,
+							"md5":   md5Hex(content),
+							"dlink": fmt.Sprintf("http://%s/file/dlink", r.Host),
+						}},
+					})
+				case r.URL.Path == "/file/dlink":
+					downloads.Add(1)
+					_, _ = w.Write(content)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer apiSrv.Close()
+
+			c, err := NewClient(provider.BaiduPanOptions{
+				AccessToken: "tok",
+				DownloadAPI: DownloadAPIOfficial,
+				APIBaseURL:  apiSrv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			defer c.Close()
+
+			rc, err := c.Open(context.Background(), "hello.txt", 0)
+			if !errors.Is(err, provider.ErrRemoteChanged) {
+				if rc != nil {
+					_ = rc.Close()
+				}
+				t.Fatalf("Open error = %v, want ErrRemoteChanged", err)
+			}
+			if got := downloads.Load(); got != 0 {
+				t.Fatalf("download requests = %d, want 0", got)
+			}
+		})
+	}
+}
+
 func TestMoveRenameAndDelete(t *testing.T) {
 	t.Parallel()
 
