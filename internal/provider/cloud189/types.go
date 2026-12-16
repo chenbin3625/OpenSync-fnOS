@@ -485,11 +485,15 @@ type cloud189Folder struct {
 }
 
 type listFilesResp struct {
-	FileListAO struct {
-		Count      int              `json:"count"`
-		FileList   []cloud189File   `json:"fileList"`
-		FolderList []cloud189Folder `json:"folderList"`
-	} `json:"fileListAO"`
+	// FileListAO is a pointer so a response without the field (for example
+	// HTTP 200 with "{}") is distinguishable from a genuinely empty folder.
+	FileListAO *listFilesAO `json:"fileListAO"`
+}
+
+type listFilesAO struct {
+	Count      int              `json:"count"`
+	FileList   []cloud189File   `json:"fileList"`
+	FolderList []cloud189Folder `json:"folderList"`
 }
 
 type downloadURLResp struct {

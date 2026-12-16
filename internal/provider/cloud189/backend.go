@@ -426,6 +426,28 @@ func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrit
 		backupName = swapBackupPrefix + randomHex(6) + "." + dstName
 		return renameWithUndo(*existingDst, dstName, backupName)
 	}
+	// verifyPlaced confirms, from a fresh listing, that the destination name
+	// now holds the source object. The backup is only deleted after this, so a
+	// task the server reported as done but did not apply cannot lose the old file.
+	verifyPlaced := func() error {
+		if existingDst == nil || backupName == "" {
+			return nil
+		}
+		entries, err := c.fetchAllFolderEntries(ctx, dstParentID, dstParentRel)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.Name == dstName {
+				if e.RemoteID == srcEntry.RemoteID {
+					return nil
+				}
+				break
+			}
+		}
+		return fmt.Errorf("cloud189: move %q -> %q reported success but %q does not hold the source %s",
+			srcClean, dstClean, dstClean, srcEntry.RemoteID)
+	}
 	deleteBackup := func() {
 		if existingDst == nil || backupName == "" {
 			return
@@ -463,6 +485,9 @@ func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrit
 		if err := c.renameEntry(ctx, srcEntry, dstName); err != nil {
 			return rollback(err)
 		}
+		if err := verifyPlaced(); err != nil {
+			return rollback(err)
+		}
 		deleteBackup()
 		return nil
 	}
@@ -481,7 +506,20 @@ func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrit
 
 	_, srcParentName := splitParentBase(srcParentRel)
 	moveBack := func(rbCtx context.Context) error {
-		return c.moveEntry(rbCtx, srcEntry, moveName, srcParentID, srcParentName)
+		// A task reported as done may not have been applied; only move the
+		// source back when it actually sits in the destination parent.
+		where, err := c.locateEntry(rbCtx, srcEntry.RemoteID, srcParentID, dstParentID)
+		if err != nil {
+			return err
+		}
+		switch where {
+		case srcParentID:
+			return nil
+		case dstParentID:
+			return c.moveEntry(rbCtx, srcEntry, moveName, srcParentID, srcParentName)
+		default:
+			return fmt.Errorf("cloud189: source %s not found in either parent during rollback", srcEntry.RemoteID)
+		}
 	}
 	if err := c.moveEntry(ctx, srcEntry, moveName, dstParentID, dstParentName); err != nil {
 		// The task may have been applied despite the error, so find the source
@@ -513,6 +551,9 @@ func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrit
 		if err := c.renameEntry(ctx, movedEntry, dstName); err != nil {
 			return rollback(err)
 		}
+	}
+	if err := verifyPlaced(); err != nil {
+		return rollback(err)
 	}
 	deleteBackup()
 	return nil
@@ -819,6 +860,14 @@ func (c *Client) getFilesWithPage(ctx context.Context, folderID string, isFamily
 	if err := c.doSignedRequest(ctx, http.MethodGet, endpoint, q, nil, nil, &resp, isFamily); err != nil {
 		return nil, err
 	}
+	// A listing that cannot be told apart from an empty folder must fail:
+	// callers delete "empty" directories based on it.
+	if resp.FileListAO == nil {
+		return nil, fmt.Errorf("cloud189: malformed listFiles response for folder %s page %d: missing fileListAO", folderID, pageNum)
+	}
+	if resp.FileListAO.Count < 0 {
+		return nil, fmt.Errorf("cloud189: malformed listFiles response for folder %s page %d: negative count %d", folderID, pageNum, resp.FileListAO.Count)
+	}
 	return &resp, nil
 }
 
@@ -1009,8 +1058,15 @@ func (c *Client) waitBatchTask(ctx context.Context, taskType, taskID, targetFold
 		}
 		switch state.TaskStatus {
 		case 4:
-			if state.FailedCount > 0 {
-				return fmt.Errorf("cloud189: batch %s task %s partially failed (succeeded=%d failed=%d)", taskType, taskID, state.SuccessedCount, state.FailedCount)
+			if state.FailedCount > 0 || state.SkipCount > 0 {
+				return fmt.Errorf("cloud189: batch %s task %s did not complete (succeeded=%d failed=%d skipped=%d subtasks=%d)",
+					taskType, taskID, state.SuccessedCount, state.FailedCount, state.SkipCount, state.SubTaskCount)
+			}
+			// Every task submitted here carries exactly one item. When the server
+			// reports counters, they must account for it as a success.
+			if (state.SubTaskCount > 0 || state.SuccessedCount > 0) && state.SuccessedCount < max(state.SubTaskCount, 1) {
+				return fmt.Errorf("cloud189: batch %s task %s finished without success (succeeded=%d subtasks=%d)",
+					taskType, taskID, state.SuccessedCount, state.SubTaskCount)
 			}
 			return nil
 		case 2:
