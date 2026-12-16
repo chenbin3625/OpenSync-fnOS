@@ -153,7 +153,7 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 	handler := srv.Handler()
 	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
 
-	// 1. Default setting must be 3 days (72h).
+	// 1. Default setting must be 7 days (168h).
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/settings", nil))
 	if rec.Code != http.StatusOK {
@@ -165,31 +165,31 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode GET settings: %v", err)
 	}
-	if resp.Data.FullRescanIntervalDays != 3 {
-		t.Fatalf("default full_rescan_interval_days = %d, want 3", resp.Data.FullRescanIntervalDays)
+	if resp.Data.FullRescanIntervalDays != 7 {
+		t.Fatalf("default full_rescan_interval_days = %d, want 7", resp.Data.FullRescanIntervalDays)
 	}
-	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 72*time.Hour {
-		t.Fatalf("default GlobalFullRescanInterval = %v, want 72h", got)
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 168*time.Hour {
+		t.Fatalf("default GlobalFullRescanInterval = %v, want 168h", got)
 	}
 
-	// 2. Updating to 7 days persists and propagates to StoreEngineAdapter.
+	// 2. Updating to 14 days persists and propagates to StoreEngineAdapter.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":7}`)))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":14}`)))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("PUT settings 7d failed: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("PUT settings 14d failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 7*24*time.Hour {
-		t.Fatalf("updated GlobalFullRescanInterval = %v, want 168h", got)
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 14*24*time.Hour {
+		t.Fatalf("updated GlobalFullRescanInterval = %v, want 336h", got)
 	}
 
-	// 3. Invalid/out-of-range values are normalized (0 -> 3, 999 -> 365).
+	// 3. Invalid/out-of-range values are normalized (0 -> 7, 999 -> 365).
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":0}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT settings 0 failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 72*time.Hour {
-		t.Fatalf("zero normalized GlobalFullRescanInterval = %v, want 72h", got)
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 168*time.Hour {
+		t.Fatalf("zero normalized GlobalFullRescanInterval = %v, want 168h", got)
 	}
 
 	rec = httptest.NewRecorder()
@@ -209,8 +209,8 @@ func TestGlobalSyncFolderLimitSettingsAPI(t *testing.T) {
 		method, body  string
 		status, limit int
 	}{
-		{http.MethodGet, "", http.StatusOK, 1},
-		{http.MethodPut, `{"sync_folders_per_remote":2}`, http.StatusOK, 2},
+		{http.MethodGet, "", http.StatusOK, 2},
+		{http.MethodPut, `{"sync_folders_per_remote":1}`, http.StatusOK, 1},
 		{http.MethodPut, `{"sync_folders_per_remote":3}`, http.StatusOK, 3},
 		{http.MethodPut, `{"sync_folders_per_remote":4}`, http.StatusBadRequest, 0},
 		{http.MethodPut, `{"sync_folders_per_remote":0}`, http.StatusBadRequest, 0},
@@ -298,6 +298,7 @@ func TestQueuedTaskLifecycleAPI(t *testing.T) {
 		}
 	}
 
+	request(http.MethodPut, "/api/v1/system/settings", `{"sync_folders_per_remote":1}`, http.StatusOK)
 	request(http.MethodPost, "/api/v1/tasks/active/run", "", http.StatusAccepted)
 	waitStarted()
 	rec := request(http.MethodPost, "/api/v1/tasks/waiting/rescan", "", http.StatusAccepted)

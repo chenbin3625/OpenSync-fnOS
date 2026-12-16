@@ -41,7 +41,7 @@ func TestEffectiveTaskIntervalsInheritConnectionPeriod(t *testing.T) {
 	}{
 		{name: "zero task values inherit connection", scan: 0, delta: 0, polling: 180, wantScan: 180, wantDelta: 180},
 		{name: "task overrides win", scan: 900, delta: 60, polling: 180, wantScan: 900, wantDelta: 60},
-		{name: "missing connection falls back to 30 minutes", scan: 0, delta: 0, polling: 0, wantScan: 1800, wantDelta: 1800},
+		{name: "missing connection falls back to 24 hours", scan: 0, delta: 0, polling: 0, wantScan: 86400, wantDelta: 86400},
 		{name: "only unset task value inherits", scan: 1800, delta: 0, polling: 120, wantScan: 1800, wantDelta: 120},
 	}
 	for _, tc := range cases {

@@ -722,7 +722,7 @@ func insertRemote(ctx context.Context, db sqlExecer, cipher *config.Cipher, r Re
 		r.Status = "ready"
 	}
 	if r.PollingIntervalSec < 10 || r.PollingIntervalSec > 86400 {
-		r.PollingIntervalSec = 1800
+		r.PollingIntervalSec = config.DefaultPollingIntervalSec
 	}
 	if r.BandwidthUpKBps < 0 {
 		r.BandwidthUpKBps = 0

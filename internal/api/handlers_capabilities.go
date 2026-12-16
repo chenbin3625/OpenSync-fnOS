@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
@@ -92,9 +93,9 @@ func (s *Server) handleDriverCapabilities(w http.ResponseWriter, r *http.Request
 func buildDriverCapabilityReport(driver provider.DriverType, fullRescan time.Duration) driverCapabilityReport {
 	rem := store.Remote{Driver: string(driver)}
 	caps := staticRemoteCapabilities(rem, driver)
-	polling := 1800
+	polling := config.DefaultPollingIntervalSec
 	if caps.SupportsDelta {
-		polling = 120
+		polling = config.DefaultDeltaPollingIntervalSec
 	}
 	rem.PollingIntervalSec = polling
 
@@ -211,7 +212,7 @@ func staticRemoteCapabilities(rem store.Remote, driver provider.DriverType) prov
 func buildCapabilityReport(rem store.Remote, driver provider.DriverType, caps provider.Capabilities, tasks []store.SyncTask, fullRescan time.Duration) capabilityReport {
 	polling := rem.PollingIntervalSec
 	if polling <= 0 {
-		polling = 1800
+		polling = config.DefaultPollingIntervalSec
 	}
 	report := capabilityReport{
 		RemoteID:              rem.ID,

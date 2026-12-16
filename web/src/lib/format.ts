@@ -50,9 +50,9 @@ export function defaultConnectionPollingIntervalSec(
   cryptEnabled = false,
 ): number {
   if (!cryptEnabled && DELTA_CAPABLE_DRIVERS.has(driver as DriverKey)) {
-    return 120;
+    return 1800;
   }
-  return 1800;
+  return 86400;
 }
 
 export const DRIVER_META: Record<

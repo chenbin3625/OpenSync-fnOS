@@ -48,7 +48,7 @@ func TestMigrationV3RemoteScheduleAndTaskMaxFileSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRemote default: %v", err)
 	}
-	if gotDef.PollingIntervalSec != 1800 || gotDef.BandwidthUpKBps != 0 ||
+	if gotDef.PollingIntervalSec != 86400 || gotDef.BandwidthUpKBps != 0 ||
 		gotDef.BandwidthDownKBps != 0 || gotDef.ScheduleEnabled || gotDef.ScheduleGrid != nil {
 		t.Fatalf("unexpected default remote fields: %+v", gotDef)
 	}

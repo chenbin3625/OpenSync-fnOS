@@ -375,7 +375,7 @@ func remoteHashAvailable(rem store.Remote) bool {
 // exposed in advanced settings; zero means inherit the connection period.
 func effectiveTaskIntervals(scan, delta, connectionPolling int) (int, int) {
 	if connectionPolling <= 0 {
-		connectionPolling = 1800
+		connectionPolling = config.DefaultPollingIntervalSec
 	}
 	if scan <= 0 {
 		scan = connectionPolling

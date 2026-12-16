@@ -91,7 +91,7 @@ func TestDefaultCapabilities(t *testing.T) {
 	}
 
 	c139 := DefaultCapabilities(DriverCloud139)
-	if !c139.HasFileID || c139.SupportsDelta || !c139.SupportsServerMove || c139.PreferredHash != HashSHA256 || c139.DefaultQPS != 3.0 || c139.DefaultConcurrency != 2 {
+	if !c139.HasFileID || c139.SupportsDelta || !c139.SupportsServerMove || c139.PreferredHash != HashSHA256 || c139.DefaultQPS != 3.0 || c139.DefaultConcurrency != 3 {
 		t.Fatalf("unexpected cloud139 capabilities: %+v", c139)
 	}
 

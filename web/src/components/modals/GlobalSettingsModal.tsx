@@ -98,10 +98,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   log_retention_days: 30,
   log_retention_max_entries: 100000,
   trash_retention_days: 14,
-  full_rescan_interval_days: 3,
-  sync_folders_per_remote: 1,
+  full_rescan_interval_days: 7,
+  sync_folders_per_remote: 2,
   transfer_memory_mb: 0,
-  remote_batch_size: 100,
+  remote_batch_size: 30,
   audit_interval_days: 0,
   hashless_audit_interval_days: 0,
   hashless_audit_sample_percent: 20,
@@ -166,13 +166,13 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     full_rescan_interval_days:
       raw.full_rescan_interval_days && raw.full_rescan_interval_days >= 1
         ? raw.full_rescan_interval_days
-        : 3,
+        : 7,
     sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
     transfer_memory_mb:
       raw.transfer_memory_mb === undefined ? 0 : Math.max(0, raw.transfer_memory_mb),
     remote_batch_size:
       raw.remote_batch_size === undefined
-        ? 100
+        ? 30
         : Math.max(1, Math.min(1000, raw.remote_batch_size)),
     audit_interval_days:
       raw.audit_interval_days === undefined
@@ -921,12 +921,12 @@ export default function GlobalSettingsModal({
                         onChange={(val) =>
                           setForm((prev) => ({
                             ...prev,
-                            full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 3)),
+                            full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 7)),
                           }))
                         }
                       />
                       <Text size="small" type="tertiary">
-                        平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 3 天）。
+                        平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 7 天）。
                       </Text>
                     </div>
                   </Col>
@@ -1201,7 +1201,7 @@ export default function GlobalSettingsModal({
                         onChange={(val) =>
                           setForm((prev) => ({
                             ...prev,
-                            remote_batch_size: Math.max(1, Math.min(1000, Number(val) || 100)),
+                            remote_batch_size: Math.max(1, Math.min(1000, Number(val) || 30)),
                           }))
                         }
                       />

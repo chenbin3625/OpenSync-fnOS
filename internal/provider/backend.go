@@ -321,7 +321,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			PreferredHash:       HashSHA256,
 			CaseInsensitive:     false,
 			AllowsDuplicateName: false,
-			DefaultConcurrency:  2,
+			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
 
 			SupportsMultipartUpload: true,

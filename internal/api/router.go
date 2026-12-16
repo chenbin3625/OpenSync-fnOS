@@ -869,7 +869,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pollingInterval := 1800
+	pollingInterval := config.DefaultPollingIntervalSec
 	if rawReq.PollingIntervalSec != nil {
 		if *rawReq.PollingIntervalSec < 10 || *rawReq.PollingIntervalSec > 86400 {
 			writeError(w, http.StatusBadRequest, "INVALID_POLLING_INTERVAL", "处理周期必须在 10 到 86400 秒之间")
@@ -879,7 +879,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 	} else if !rawReq.CryptEnabled {
 		if driver, err := provider.ParseDriverType(strings.ToLower(strings.TrimSpace(rawReq.Driver))); err == nil &&
 			provider.DefaultCapabilities(driver).SupportsDelta {
-			pollingInterval = 120
+			pollingInterval = config.DefaultDeltaPollingIntervalSec
 		}
 	}
 

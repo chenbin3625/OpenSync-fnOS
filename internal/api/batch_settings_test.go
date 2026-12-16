@@ -28,8 +28,8 @@ func TestRemoteBatchSizeSettingsAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil {
 		t.Fatalf("decode settings: %v", err)
 	}
-	if first.Data.RemoteBatchSize != 100 {
-		t.Fatalf("default remote_batch_size = %d, want 100", first.Data.RemoteBatchSize)
+	if first.Data.RemoteBatchSize != 30 {
+		t.Fatalf("default remote_batch_size = %d, want 30", first.Data.RemoteBatchSize)
 	}
 
 	// A valid value persists and reaches the engine adapter.

@@ -109,12 +109,13 @@ func TestSchedulerLimitsParallelFoldersPerRemote(t *testing.T) {
 	run("/first", TriggerManual)
 	waitStarted("/first")
 	run("/second", TriggerWatch)
+	waitStarted("/second")
 	run("/third", TriggerSchedule)
 	run("/fourth", TriggerManual)
 	run("/to-pause", TriggerManual)
-	for _, id := range primary[1:] {
+	for _, id := range primary[2:] {
 		if !sched.TaskQueued(id) {
-			t.Fatalf("%s should be queued with the default limit of 1", id)
+			t.Fatalf("%s should be queued with the default limit of 2", id)
 		}
 	}
 	run("/other-remote", TriggerManual)
@@ -127,11 +128,9 @@ func TestSchedulerLimitsParallelFoldersPerRemote(t *testing.T) {
 	if err := sched.UpdateSyncFolderLimit(3, func() error { return context.Canceled }); err != context.Canceled {
 		t.Fatalf("update with a failed save returned %v", err)
 	}
-	if !sched.TaskQueued("/second") {
+	if !sched.TaskQueued("/third") {
 		t.Fatal("the queued task should not start when the concurrency setting could not be saved")
 	}
-	setLimit(2)
-	waitStarted("/second")
 	setLimit(3)
 	waitStarted("/third")
 	setLimit(1)

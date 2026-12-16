@@ -37,11 +37,19 @@ const MaxTransferSpaceMiB = 1 << 30
 
 // DefaultFullRescanIntervalDays is the default number of days between periodic
 // full local+remote directory tree reconciliation rescans.
-const DefaultFullRescanIntervalDays = 3
+const DefaultFullRescanIntervalDays = 7
 
 const (
-	DefaultSyncFoldersPerRemote = 1
+	DefaultSyncFoldersPerRemote = 2
 	MaxSyncFoldersPerRemote     = 3
+
+	// DefaultPollingIntervalSec is the default connection-level polling cadence
+	// for remotes without a delta change-feed API (24 hours; local changes are
+	// still picked up immediately via inotify watch).
+	DefaultPollingIntervalSec = 86400
+	// DefaultDeltaPollingIntervalSec is the default connection-level polling
+	// cadence for delta-capable remotes such as Google Drive and OneDrive (30 min).
+	DefaultDeltaPollingIntervalSec = 1800
 
 	// DefaultHashlessAuditSamplePercent is the share of unchanged baseline
 	// files compared byte-for-byte when a hashless sampling audit runs and no
@@ -77,7 +85,7 @@ func (s *AppSettings) NormalizeWatchThresholds() {
 // Remote batch submission bounds for deletions and moves on backends with a
 // server-side batch API. A size of 1 submits every action on its own.
 const (
-	DefaultRemoteBatchSize = 100
+	DefaultRemoteBatchSize = 30
 	MaxRemoteBatchSize     = 1000
 )
 
@@ -126,7 +134,7 @@ func (s AppSettings) EffectiveRemoteBatchSize() int {
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
-// interval, defaulting to DefaultFullRescanIntervalDays (3 days) when unset.
+// interval, defaulting to DefaultFullRescanIntervalDays (7 days) when unset.
 func (s AppSettings) EffectiveFullRescanInterval() time.Duration {
 	days := s.FullRescanIntervalDays
 	if days < 1 {

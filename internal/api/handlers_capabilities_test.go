@@ -72,8 +72,8 @@ func TestDriverCapabilitiesUseDriverDefaults(t *testing.T) {
 	if report.Driver != string(provider.DriverOneDrive) || report.Source != capabilitySourceStatic {
 		t.Fatalf("driver capabilities = %+v", report)
 	}
-	if report.PollingIntervalSec != 120 {
-		t.Fatalf("polling = %d, want 120 for a delta-capable driver", report.PollingIntervalSec)
+	if report.PollingIntervalSec != 1800 {
+		t.Fatalf("polling = %d, want 1800 for a delta-capable driver", report.PollingIntervalSec)
 	}
 	if len(report.Items) == 0 {
 		t.Fatal("driver capabilities returned no items")

@@ -338,6 +338,9 @@ func TestSchedulerDispatchesHigherPriorityTaskFirst(t *testing.T) {
 	}}
 	sched := NewScheduler(store, opener, nil)
 	defer sched.Stop()
+	if err := sched.UpdateSyncFolderLimit(1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := sched.RunNow(ctx, "t-first", TriggerManual); err != nil {
 		t.Fatal(err)
