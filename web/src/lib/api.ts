@@ -41,6 +41,42 @@ export function wsUrl(path: string): string {
   return `${proto}//${window.location.host}${apiUrl(path)}`;
 }
 
+function apiError(message: string, code?: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+function isHtmlResponse(resp: Response, text: string): boolean {
+  const type = resp.headers.get('Content-Type') ?? '';
+  return /\btext\/html\b/i.test(type) || /^\s*<(?:!doctype|html|head|body)\b/i.test(text);
+}
+
+function invalidResponseError(resp: Response, text: string): Error {
+  if (isHtmlResponse(resp, text)) {
+    return apiError(
+      `服务器返回了网页而不是接口数据（HTTP ${resp.status}），可能登录已失效或请求被网关拦截，请刷新页面后重试`,
+      'INVALID_RESPONSE',
+    );
+  }
+  return apiError(`服务器响应无法识别（HTTP ${resp.status}），操作结果未知，请刷新页面确认`, 'INVALID_RESPONSE');
+}
+
+function parseEnvelope<T>(text: string): ApiEnvelope<T> | null {
+  if (text.trim() === '') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as ApiEnvelope<T>;
+}
+
+/**
+ * Calls an OpenSync API endpoint and unwraps its `{data}` / `{error}` envelope.
+ * A body that is not a JSON envelope (e.g. a gateway login page served with 200)
+ * is rejected instead of being reported as success. Only 204/205 may carry no body.
+ */
 export async function request<T>(path: string, init?: RequestInit, onErrorData?: (data: T) => void): Promise<T> {
   const resp = await fetch(apiUrl(path), {
     ...init,
@@ -49,14 +85,43 @@ export async function request<T>(path: string, init?: RequestInit, onErrorData?:
       ...(init?.headers ?? {}),
     },
   });
-  const body = (await resp.json().catch(() => ({}))) as ApiEnvelope<T>;
+  const text = await resp.text().catch(() => '');
   init?.signal?.throwIfAborted();
+  if (resp.ok && (resp.status === 204 || resp.status === 205)) {
+    return undefined as T;
+  }
+  const body = parseEnvelope<T>(text);
+  if (!body) {
+    if (!resp.ok) throw apiError(`HTTP ${resp.status}`);
+    throw invalidResponseError(resp, text);
+  }
   if (!resp.ok || body.error) {
     if (body.data !== undefined) onErrorData?.(body.data);
-    const msg = body.error?.message || `HTTP ${resp.status}`;
-    throw Object.assign(new Error(msg), { code: body.error?.code });
+    throw apiError(body.error?.message || `HTTP ${resp.status}`, body.error?.code);
+  }
+  if (!Object.prototype.hasOwnProperty.call(body, 'data')) {
+    throw invalidResponseError(resp, text);
   }
   return body.data as T;
+}
+
+/**
+ * Validates a file download response obtained with fetch. Rejects error statuses
+ * (using the API error message when present) and bodies whose Content-Type is not
+ * one of `acceptedTypes`, so an HTML login/error page is never saved as the file.
+ */
+export async function readDownloadResponse(resp: Response, acceptedTypes: string[]): Promise<Blob> {
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    const body = parseEnvelope<unknown>(text);
+    throw apiError(body?.error?.message || `HTTP ${resp.status}`, body?.error?.code);
+  }
+  const type = (resp.headers.get('Content-Type') ?? '').split(';')[0].trim().toLowerCase();
+  if (!acceptedTypes.includes(type)) {
+    const text = await resp.text().catch(() => '');
+    throw invalidResponseError(resp, text);
+  }
+  return resp.blob();
 }
 
 export interface SystemInfo {

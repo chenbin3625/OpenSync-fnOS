@@ -40,6 +40,7 @@ import {
 } from '@douyinfe/semi-icons';
 import {
   api,
+  readDownloadResponse,
   type AppSettings,
   type BandwidthSchedule,
   type CleanupResult,
@@ -384,20 +385,7 @@ export default function GlobalSettingsModal({
     setDownloadingDiag(true);
     try {
       const resp = await fetch(operationsApi.diagnosticsUrl(includeDiagnosticDetails));
-      if (!resp.ok) {
-        let message = `HTTP ${resp.status}`;
-        try {
-          const body = (await resp.json()) as { error?: { message?: string } };
-          if (body.error?.message) {
-            message = body.error.message;
-          }
-        } catch {
-          // non-JSON response
-        }
-        throw new Error(message);
-      }
-
-      const blob = await resp.blob();
+      const blob = await readDownloadResponse(resp, ['application/zip']);
       const cd = resp.headers.get('Content-Disposition') || '';
       const filenameMatch = /filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i.exec(cd);
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
