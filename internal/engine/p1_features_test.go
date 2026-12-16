@@ -635,8 +635,8 @@ func TestBaiduPanDownloadListMD5Mismatch(t *testing.T) {
 		{"verified by filemetas", "42", actualMD5, false, true},
 		{"verified after resume", "42", actualMD5, true, true},
 		{"different file", "43", actualMD5, false, false},
-		{"both checksums disagree", "42", listMD5, false, false},
-		{"missing filemetas", "", "", false, false},
+		{"unreliable metadata md5", "42", listMD5, false, true},
+		{"missing filemetas", "", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -678,8 +678,15 @@ func TestBaiduPanDownloadListMD5Mismatch(t *testing.T) {
 				want = content
 				baseline, _ := store.LoadBaseline(context.Background(), task.ID)
 				state, _ := classifyRemoteFile(remote[name], baseline[name], ProviderCaps{})
-				if state != sideUnchanged || baseline[name].LocalHash != actualMD5 {
-					t.Errorf("unexpected baseline after download: %+v", baseline[name])
+				loc := LocalEntry{
+					RelPath: name, EntryType: EntryFile, Size: int64(len(content)),
+					HashAlgo: "md5", Hash: actualMD5,
+					ModTimeNs: baseline[name].LocalModTimeNs, Dev: baseline[name].LocalDev, Ino: baseline[name].LocalIno,
+				}
+				localState, _ := classifyLocalFile(loc, baseline[name], ProviderCaps{})
+				if state != sideUnchanged || localState != sideUnchanged ||
+					baseline[name].LocalHash != actualMD5 || baseline[name].RemoteHash != listMD5 {
+					t.Errorf("unexpected baseline after download: %+v (remote=%v local=%v)", baseline[name], state, localState)
 				}
 			}
 			if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {

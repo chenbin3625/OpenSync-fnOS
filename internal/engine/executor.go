@@ -2558,10 +2558,19 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	}
 	if verifyHash && !strings.EqualFold(localHash, remoteHash) {
 		if !transformed && remoteHashAlgo == provider.HashMD5 && s.task.RemoteDriver == string(provider.DriverBaiduPan) {
-			// Keep the list hash for subsequent scans. Only accept an alternative
-			// checksum from the download link for the same file.
-			dl, ok := rc.(*provider.BaiduPanDownload)
-			if !ok || !sizeKnown || remMeta.RemoteID == "" || dl.RemoteID != remMeta.RemoteID || dl.MD5 != localHash {
+			// Baidu Netdisk's list/filemetas MD5 is unreliable for files uploaded
+			// in multiple slices: the recorded MD5 can differ from the actual
+			// bytes even though the downloaded content is intact. The byte count
+			// was already checked against the remote size above, so accept the
+			// download and keep the actual content hash locally while retaining
+			// the reported remote hash for change detection. Only reject when the
+			// download-link metadata identifies a different file.
+			if dl, ok := rc.(*provider.BaiduPanDownload); ok &&
+				(remMeta.RemoteID == "" || dl.RemoteID != remMeta.RemoteID) {
+				_ = s.localRoot.Remove(tmpName)
+				return stagedDownload{}, &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘返回的文件信息不一致", relPath)}
+			}
+			if !sizeKnown {
 				_ = s.localRoot.Remove(tmpName)
 				return stagedDownload{}, &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘 MD5 校验失败，已停止本轮重试", relPath)}
 			}
