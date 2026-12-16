@@ -134,7 +134,7 @@ type LocalWatcher struct {
 	rootSeqs        map[string]uint64
 	rootWatchStart  map[string]uint64
 	rootGenerations map[string]uint64
-	suppressed      map[string]time.Time
+	suppressed      map[string]echoSuppression
 	nextWatchEpoch  uint64
 	quotaAlerted    bool
 	started         bool
@@ -198,7 +198,7 @@ func NewLocalWatcher(onDirty func(taskID string), events EventSink, cfgs ...Watc
 		rootSeqs:        make(map[string]uint64),
 		rootWatchStart:  make(map[string]uint64),
 		rootGenerations: make(map[string]uint64),
-		suppressed:      make(map[string]time.Time),
+		suppressed:      make(map[string]echoSuppression),
 		ctx:             ctx,
 		cancel:          cancel,
 	}, nil
@@ -250,27 +250,103 @@ func (w *LocalWatcher) Close() error {
 	return err
 }
 
+// echoSuppression is an active echo-suppression entry. Once the engine has
+// finished writing the path, written holds the state it left behind; events
+// are then only echoes while the path still has exactly that state.
+type echoSuppression struct {
+	expires time.Time
+	written *localPathState
+}
+
+// localPathState is the observable state of a local path after an engine write.
+type localPathState struct {
+	exists       bool
+	isDir        bool
+	size         int64
+	modTimeNs    int64
+	changeTimeNs int64
+	dev, ino     uint64
+}
+
+func statLocalPathState(absPath string) localPathState {
+	fi, err := os.Lstat(absPath)
+	if err != nil {
+		return localPathState{}
+	}
+	st := localPathState{exists: true, isDir: fi.IsDir()}
+	st.dev, st.ino = extractDevIno(fi)
+	if !st.isDir {
+		// A directory's mtime also changes with engine writes to its children.
+		st.size = fi.Size()
+		st.modTimeNs = fi.ModTime().UnixNano()
+		st.changeTimeNs = localChangeTimeNs(fi)
+	}
+	return st
+}
+
 // Suppress adds absPath (and its symlink-resolved counterpart if any) to the echo
 // suppression set for ttl so self-initiated engine writes do not re-trigger syncs.
+// It forgets any state recorded by ConfirmSuppressed, since a new write is pending.
 func (w *LocalWatcher) Suppress(absPath string, ttl time.Duration) {
 	if w == nil || absPath == "" || ttl <= 0 {
 		return
 	}
 	clean := filepath.Clean(absPath)
-	exp := time.Now().Add(ttl)
+	entry := echoSuppression{expires: time.Now().Add(ttl)}
 
 	w.mu.Lock()
-	w.suppressed[clean] = exp
+	w.suppressed[clean] = entry
 	if alt := resolveCanonicalPath(clean); alt != "" && alt != clean {
-		w.suppressed[alt] = exp
+		w.suppressed[alt] = entry
 	}
 	w.mu.Unlock()
 }
 
+// ConfirmSuppressed records the state the engine left absPath in after
+// finishing its write. Until the suppression expires, events on absPath are
+// still treated as echoes only while the path keeps this state, so a user edit
+// made right after a download is not swallowed.
+func (w *LocalWatcher) ConfirmSuppressed(absPath string) {
+	if w == nil || absPath == "" {
+		return
+	}
+	clean := filepath.Clean(absPath)
+	alt := resolveCanonicalPath(clean)
+	state := statLocalPathState(clean)
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, key := range []string{clean, alt} {
+		if key == "" {
+			continue
+		}
+		if entry, ok := w.suppressed[key]; ok {
+			entry.written = &state
+			w.suppressed[key] = entry
+		}
+	}
+}
+
 // IsSuppressed reports whether absPath currently has an active echo suppression entry.
 func (w *LocalWatcher) IsSuppressed(absPath string) bool {
-	if w == nil || absPath == "" {
+	suppressed, _ := w.suppression(absPath)
+	return suppressed
+}
+
+// isEcho reports whether an event on absPath is an echo of an engine write:
+// the path is suppressed and, if the engine recorded the state it wrote, the
+// path still has that state.
+func (w *LocalWatcher) isEcho(absPath string) bool {
+	suppressed, written := w.suppression(absPath)
+	if !suppressed {
 		return false
+	}
+	return written == nil || statLocalPathState(filepath.Clean(absPath)) == *written
+}
+
+func (w *LocalWatcher) suppression(absPath string) (bool, *localPathState) {
+	if w == nil || absPath == "" {
+		return false, nil
 	}
 	clean := filepath.Clean(absPath)
 	alt := resolveCanonicalPath(clean)
@@ -281,28 +357,28 @@ func (w *LocalWatcher) IsSuppressed(absPath string) bool {
 
 	// Lazy prune when map grows.
 	if len(w.suppressed) > 256 {
-		for k, exp := range w.suppressed {
-			if !now.Before(exp) {
+		for k, entry := range w.suppressed {
+			if !now.Before(entry.expires) {
 				delete(w.suppressed, k)
 			}
 		}
 	}
 
-	if exp, ok := w.suppressed[clean]; ok {
-		if now.Before(exp) {
-			return true
+	if entry, ok := w.suppressed[clean]; ok {
+		if now.Before(entry.expires) {
+			return true, entry.written
 		}
 		delete(w.suppressed, clean)
 	}
 	if alt != "" && alt != clean {
-		if exp, ok := w.suppressed[alt]; ok {
-			if now.Before(exp) {
-				return true
+		if entry, ok := w.suppressed[alt]; ok {
+			if now.Before(entry.expires) {
+				return true, entry.written
 			}
 			delete(w.suppressed, alt)
 		}
 	}
-	return false
+	return false, nil
 }
 
 // WatchStats returns the current number of watched directories and the detected
@@ -869,7 +945,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		return
 	}
 
-	suppressed := w.IsSuppressed(cleanPath)
+	suppressed := w.isEcho(cleanPath)
 
 	for _, m := range matches {
 		if m.relPath != "" {

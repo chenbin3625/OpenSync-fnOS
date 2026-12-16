@@ -352,6 +352,7 @@ func (s *execState) resumeConflictKeepBoth(a Action, steps map[string]bool, acti
 	if err != nil {
 		return err
 	}
+	s.confirmSuppressed(srcAbs, copyAbs)
 	for _, done := range []struct {
 		key string
 		ok  bool
