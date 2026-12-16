@@ -1523,9 +1523,12 @@ func (c *Client) openDownloadStream(ctx context.Context, fid string, offset, end
 					return nil, -1, fmt.Errorf("advance stream to offset %d: %w", offset, err)
 				}
 			}
+			// HTTP 200 carries the whole object from byte 0, even after the
+			// offset bytes above were discarded, so ContentLength is already
+			// the full object size rather than the remaining range length.
 			total := int64(-1)
 			if resp.ContentLength >= 0 {
-				total = offset + resp.ContentLength
+				total = resp.ContentLength
 			}
 			return resp.Body, total, nil
 		case http.StatusPartialContent:

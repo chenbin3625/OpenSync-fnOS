@@ -38,7 +38,6 @@ type node struct {
 	provider.RemoteEntry
 	groupID     int64
 	fileID      int64
-	rawName     string
 	kind        string // root | group | folder | file
 	canDownload bool
 }
@@ -61,15 +60,32 @@ func groupRemoteID(id int64) string {
 	return "group:" + strconv.FormatInt(id, 10)
 }
 
+// isEscapedName reports whether name is the remote form of a hidden name:
+// one or more leading underscores immediately followed by a dot.
+func isEscapedName(name string) bool {
+	i := 0
+	for i < len(name) && name[i] == '_' {
+		i++
+	}
+	return i > 0 && i < len(name) && name[i] == '.'
+}
+
+// safeName maps a local display name to the raw name stored on WPS, which
+// rejects names starting with ".". Escape names that WPS would reject or that
+// already look escaped by prefixing one more "_", keeping the mapping
+// reversible: ".config" -> "_.config", "_.config" -> "__.config".
 func safeName(name string) string {
 	if strings.HasPrefix(name, ".") && name != "." && name != ".." {
+		return "_" + name
+	}
+	if isEscapedName(name) {
 		return "_" + name
 	}
 	return name
 }
 
 func displayName(name string) string {
-	if strings.HasPrefix(name, "_.") && len(name) > 2 {
+	if len(name) > 2 && isEscapedName(name) {
 		return name[1:]
 	}
 	return name
@@ -189,13 +205,8 @@ func (c *Client) findChild(ctx context.Context, groupID, parentID int64, parentP
 	if err != nil {
 		return node{}, err
 	}
-	alternate := ""
-	if strings.HasPrefix(name, ".") {
-		alternate = "_" + name
-	}
 	for _, file := range files {
-		if file.rawName == name || file.Name == name ||
-			(alternate != "" && (file.rawName == alternate || file.Name == alternate)) {
+		if file.Name == name {
 			return file, nil
 		}
 	}
@@ -271,7 +282,6 @@ func (c *Client) listFilesByID(ctx context.Context, groupID, parentID int64, par
 				},
 				groupID:     itemGroupID,
 				fileID:      file.ID,
-				rawName:     file.Name,
 				kind:        kind,
 				canDownload: !isDir && (file.Perms.Download != 0 || c.isPersonal()),
 			})
@@ -357,7 +367,7 @@ func (c *Client) ensureFolder(ctx context.Context, parent node, segment string) 
 	}
 	createErr := c.doJSON(ctx, http.MethodPost, c.driveURL("/api/v5/files/folder"), body, nil)
 	for attempt := 0; attempt < 6; attempt++ {
-		child, err := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, name)
+		child, err := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, segment)
 		if err == nil {
 			if !child.IsDir {
 				return node{}, fmt.Errorf("%w: WPS 路径 %q 已存在同名文件", provider.ErrRemoteChanged, childPath)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -144,4 +145,165 @@ func TestWPSPutMultipartEarlyErrorReturns(t *testing.T) {
 	if _, err := client.Put(context.Background(), "我的云文档/big.bin", bytes.NewReader(content), int64(len(content)), time.Time{}); err == nil {
 		t.Fatal("Put succeeded despite upload error")
 	}
+}
+
+func TestWPSHiddenNameEscapingIsReversible(t *testing.T) {
+	cases := []struct{ local, remote string }{
+		{".config", "_.config"},
+		{"_.config", "__.config"},
+		{"__.config", "___.config"},
+		{"_.", "__."},
+		{"_.a", "__.a"},
+		{"_foo", "_foo"},
+		{"__", "__"},
+		{"a.txt", "a.txt"},
+	}
+	for _, tc := range cases {
+		if got := safeName(tc.local); got != tc.remote {
+			t.Errorf("safeName(%q) = %q, want %q", tc.local, got, tc.remote)
+		}
+		if got := displayName(tc.remote); got != tc.local {
+			t.Errorf("displayName(%q) = %q, want %q", tc.remote, got, tc.local)
+		}
+	}
+}
+
+func TestWPSHiddenNamesDoNotCollide(t *testing.T) {
+	mock, server := newMockWPS(t)
+	client := newTestClient(t, server.URL, ModeAuto, "wps_sid=good")
+	ctx := context.Background()
+
+	dotContent := []byte("dot-config")
+	underContent := []byte("underscore-config")
+	dotEntry, err := client.Put(ctx, "我的云文档/.config", bytes.NewReader(dotContent), int64(len(dotContent)), time.Time{})
+	if err != nil {
+		t.Fatalf("put .config: %v", err)
+	}
+	underEntry, err := client.Put(ctx, "我的云文档/_.config", bytes.NewReader(underContent), int64(len(underContent)), time.Time{})
+	if err != nil {
+		t.Fatalf("put _.config: %v", err)
+	}
+	if dotEntry.RemoteID == underEntry.RemoteID {
+		t.Fatalf(".config and _.config collapsed to the same remote file %s", dotEntry.RemoteID)
+	}
+	if dotEntry.Name != ".config" || dotEntry.RelPath != "我的云文档/.config" {
+		t.Fatalf(".config entry = %+v", dotEntry)
+	}
+	if underEntry.Name != "_.config" || underEntry.RelPath != "我的云文档/_.config" {
+		t.Fatalf("_.config entry = %+v", underEntry)
+	}
+
+	for _, tc := range []struct {
+		path string
+		name string
+		want []byte
+	}{
+		{"我的云文档/.config", ".config", dotContent},
+		{"我的云文档/_.config", "_.config", underContent},
+	} {
+		reader, err := client.Open(ctx, tc.path, 0)
+		if err != nil {
+			t.Fatalf("open %s: %v", tc.path, err)
+		}
+		got, readErr := io.ReadAll(reader)
+		_ = reader.Close()
+		if readErr != nil || !bytes.Equal(got, tc.want) {
+			t.Fatalf("read %s = %q err=%v, want %q", tc.path, got, readErr, tc.want)
+		}
+		entry, err := client.Stat(ctx, tc.path)
+		if err != nil || entry.Name != tc.name {
+			t.Fatalf("stat %s = %+v err=%v", tc.path, entry, err)
+		}
+	}
+
+	entries, err := client.List(ctx, "我的云文档")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	names := map[string]bool{}
+	for _, entry := range entries {
+		names[entry.Name] = true
+	}
+	if !names[".config"] || !names["_.config"] || len(names) != 2 {
+		t.Fatalf("listed names = %v", names)
+	}
+
+	mock.mu.Lock()
+	dotRaw, _ := mock.findByName(10, 0, "_.config")
+	underRaw, _ := mock.findByName(10, 0, "__.config")
+	fileCount := len(mock.files)
+	mock.mu.Unlock()
+	if !bytes.Equal(dotRaw.Data, dotContent) || !bytes.Equal(underRaw.Data, underContent) || fileCount != 2 {
+		t.Fatalf("remote raw files: count=%d dot=%q under=%q", fileCount, dotRaw.Data, underRaw.Data)
+	}
+}
+
+func TestWPSLegacyHiddenRemoteNameStaysCompatible(t *testing.T) {
+	mock, server := newMockWPS(t)
+	legacy := mock.addFile(10, 0, "_.env", false, []byte("legacy-env"))
+	client := newTestClient(t, server.URL, ModeAuto, "wps_sid=good")
+	ctx := context.Background()
+
+	entry, err := client.Stat(ctx, "我的云文档/.env")
+	if err != nil || entry.RemoteID != fmtID(legacy.ID) || entry.Name != ".env" {
+		t.Fatalf("stat legacy .env = %+v err=%v", entry, err)
+	}
+	reader, err := client.Open(ctx, "我的云文档/.env", 0)
+	if err != nil {
+		t.Fatalf("open legacy .env: %v", err)
+	}
+	data, _ := io.ReadAll(reader)
+	_ = reader.Close()
+	if string(data) != "legacy-env" {
+		t.Fatalf("legacy .env content = %q", data)
+	}
+	// A local file literally named _.<name> must not resolve to the legacy
+	// remote name that belongs to .<name>.
+	if _, err := client.Stat(ctx, "我的云文档/_.env"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("stat _.env against legacy remote raw name = %v, want ErrNotFound", err)
+	}
+
+	updated := []byte("updated-env")
+	updatedEntry, err := client.Put(ctx, "我的云文档/.env", bytes.NewReader(updated), int64(len(updated)), time.Time{})
+	if err != nil || updatedEntry.RemoteID != entry.RemoteID {
+		t.Fatalf("put .env update = %+v err=%v", updatedEntry, err)
+	}
+	mock.mu.Lock()
+	fileCount := len(mock.files)
+	_, legacyNow, _ := mock.findID(legacy.ID)
+	mock.mu.Unlock()
+	if fileCount != 1 || legacyNow.Name != "_.env" || !bytes.Equal(legacyNow.Data, updated) {
+		t.Fatalf("legacy update created extra files: count=%d legacy=%+v", fileCount, legacyNow)
+	}
+
+	underContent := []byte("literal-underscore-env")
+	underEntry, err := client.Put(ctx, "我的云文档/_.env", bytes.NewReader(underContent), int64(len(underContent)), time.Time{})
+	if err != nil {
+		t.Fatalf("put _.env: %v", err)
+	}
+	if underEntry.RemoteID == entry.RemoteID {
+		t.Fatal("_.env overwrote legacy .env")
+	}
+	reader, err = client.Open(ctx, "我的云文档/.env", 0)
+	if err != nil {
+		t.Fatalf("reopen .env: %v", err)
+	}
+	data, _ = io.ReadAll(reader)
+	_ = reader.Close()
+	if !bytes.Equal(data, updated) {
+		t.Fatalf(".env content after _.env upload = %q", data)
+	}
+	reader, err = client.Open(ctx, "我的云文档/_.env", 0)
+	if err != nil {
+		t.Fatalf("open _.env: %v", err)
+	}
+	data, _ = io.ReadAll(reader)
+	_ = reader.Close()
+	if !bytes.Equal(data, underContent) {
+		t.Fatalf("_.env content = %q", data)
+	}
+}
+
+func fmtID(id int64) string {
+	return strconv.FormatInt(id, 10)
 }

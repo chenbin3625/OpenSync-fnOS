@@ -56,8 +56,9 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	actualName := safeName(path.Base(dstRel))
-	existing, findErr := c.destinationChild(ctx, parent, actualName)
+	targetName := path.Base(dstRel)
+	actualName := safeName(targetName)
+	existing, findErr := c.destinationChild(ctx, parent, targetName)
 	if findErr == nil {
 		if existing.RemoteID == src.RemoteID {
 			return nil
@@ -80,21 +81,23 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		srcParentID == fmt.Sprintf("%d", targetParentID)
 
 	if sameParent {
-		if err := c.rename(ctx, src.groupID, src.fileID, actualName); err != nil {
-			return err
+		if src.Name != targetName {
+			if err := c.rename(ctx, src.groupID, src.fileID, actualName); err != nil {
+				return err
+			}
 		}
 	} else {
 		if err := c.moveFile(ctx, src, parent); err != nil {
 			return err
 		}
-		if src.Name != actualName {
+		if src.Name != targetName {
 			if err := c.rename(ctx, parent.groupID, src.fileID, actualName); err != nil {
 				return err
 			}
 		}
 	}
 	for attempt := 0; attempt < 10; attempt++ {
-		if child, statErr := c.destinationChild(ctx, parent, actualName); statErr == nil {
+		if child, statErr := c.destinationChild(ctx, parent, targetName); statErr == nil {
 			if child.RemoteID == src.RemoteID {
 				return nil
 			}
