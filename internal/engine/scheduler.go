@@ -132,6 +132,9 @@ type taskRuntime struct {
 	consecutiveFailures int
 	retryAfter          time.Time
 	partialRetryPending bool
+	// scopeRescanPending forces full local and remote scans after a scan-scope edit
+	// (ignore rules, size filters, roots, NFC) until one run completes both.
+	scopeRescanPending  bool
 	resumePending       bool
 	verificationPending bool
 	supportsDelta       bool
@@ -571,10 +574,8 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 			s.tasks[spec.ID] = tr
 		} else {
 			ignoreChanged = !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules)
-			if ignoreChanged || tr.spec.MinFileSizeBytes != spec.MinFileSizeBytes ||
-				tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes || tr.spec.LocalPath != spec.LocalPath ||
-				tr.spec.NormalizeNFC != spec.NormalizeNFC {
-				tr.localWatchSynced = false
+			if scanScopeChanged(tr.spec, spec) {
+				tr.markScanScopeChanged()
 			}
 			if !tr.running {
 				tr.resumePending = !spec.Mode.IsMirror() && hasResumableActions(ctx, s.store, spec.ID)
@@ -797,7 +798,7 @@ func (s *Scheduler) UpdateGlobalSettings(limit int, taskIDs []string, save func(
 			tr.clearDeletePlan()
 			s.previewPlans[id].close()
 			delete(s.previewPlans, id)
-			tr.localWatchSynced = false
+			tr.markScanScopeChanged()
 		}
 	}
 	s.syncFoldersPerRemote = min(max(1, limit), config.MaxSyncFoldersPerRemote)
@@ -1079,6 +1080,8 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 			fullScanReason = "手动全量重扫"
 		case tr.spec.RestorePending:
 			fullScanReason = "从配置备份导入后首次全量核对"
+		case tr.scopeRescanPending:
+			fullScanReason = scanScopeRescanReason
 		case tr.resumePending:
 			// Reconcile checkpoints with the existing cursor before periodic verification.
 		case tr.verificationPending:
@@ -1109,6 +1112,27 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 	}()
 
 	return queue, nil
+}
+
+const scanScopeRescanReason = "扫描范围配置已变更，需要全量重扫"
+
+// scanScopeChanged reports whether an edit changes which paths a scan reports;
+// the store discards both cached trees and the cursor on such edits.
+func scanScopeChanged(old, next TaskSpec) bool {
+	return !slices.Equal(old.IgnoreRules, next.IgnoreRules) ||
+		old.MinFileSizeBytes != next.MinFileSizeBytes ||
+		old.MaxFileSizeBytes != next.MaxFileSizeBytes ||
+		old.LocalPath != next.LocalPath ||
+		old.RemotePath != next.RemotePath ||
+		old.NormalizeNFC != next.NormalizeNFC
+}
+
+// markScanScopeChanged drops trust in cached trees so no partial scan can read
+// paths missing from the reset caches as deletions. Caller holds s.mu.
+func (tr *taskRuntime) markScanScopeChanged() {
+	tr.localWatchSynced = false
+	tr.hasCompletedFull = false
+	tr.scopeRescanPending = true
 }
 
 func taskPriorityRank(priority string) int {
@@ -1220,12 +1244,8 @@ func (s *Scheduler) loadTaskLocked(ctx context.Context, taskID string) (*taskRun
 			resumePending:       !spec.Mode.IsMirror() && hasResumableActions(ctx, s.store, spec.ID),
 		}
 		s.tasks[taskID] = tr
-	} else if !slices.Equal(tr.spec.IgnoreRules, spec.IgnoreRules) ||
-		tr.spec.MinFileSizeBytes != spec.MinFileSizeBytes ||
-		tr.spec.MaxFileSizeBytes != spec.MaxFileSizeBytes ||
-		tr.spec.LocalPath != spec.LocalPath ||
-		tr.spec.NormalizeNFC != spec.NormalizeNFC {
-		tr.localWatchSynced = false
+	} else if scanScopeChanged(tr.spec, spec) {
+		tr.markScanScopeChanged()
 	}
 	if !tr.running {
 		tr.resumePending = !spec.Mode.IsMirror() && hasResumableActions(ctx, s.store, spec.ID)
@@ -2783,6 +2803,7 @@ func (s *Scheduler) executeTaskRun(
 		if localFull && remoteFull {
 			tr.lastFullAt = scanFinished
 			tr.lastFullAttemptAt = time.Time{}
+			tr.scopeRescanPending = false
 		}
 		s.mu.Unlock()
 		if localFull && remoteFull {
@@ -2984,6 +3005,11 @@ func (s *Scheduler) executeTaskRun(
 			finishRunWithNext(RunStatusPartial, taskStatus, errSummary, nextAt)
 		} else {
 			nextAt := recordBackoff(false, execRes.rateLimited, execRes.retryAfter)
+			// The persisted trees already absorbed this run's dirty paths, so nothing
+			// else (e.g. a complete upload_only watch) would replay the failed actions.
+			s.mu.Lock()
+			tr.partialRetryPending = true
+			s.mu.Unlock()
 			finishRunWithNext(RunStatusFailed, StatusError, errSummary, nextAt)
 		}
 		return
