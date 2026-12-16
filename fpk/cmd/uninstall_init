@@ -8,18 +8,54 @@ VAR_DIR="${TRIM_PKGVAR:-}"
 APP_DEST="${TRIM_APPDEST:-}"
 PID_FILE="${VAR_DIR:+${VAR_DIR}/app.pid}"
 SOCK="${APP_DEST:+${APP_DEST}/app.sock}"
+BIN="${APP_DEST:+${APP_DEST}/bin/opensync}"
+
+# pid_is_opensync PID: succeeds only when PID is this package's opensync process
+# (same check as cmd/main), so a reused PID is never signalled.
+pid_is_opensync() {
+    local pid="$1" exe want arg argv0="" first=1 has_data_dir=0
+    [ -n "${BIN}" ] || return 1
+    case "${pid}" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ -d "/proc/${pid}" ] || return 1
+
+    exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+    exe="${exe% (deleted)}"
+    if [ -n "${exe}" ]; then
+        want="$(readlink -f "${BIN}" 2>/dev/null || true)"
+        if [ "${exe}" = "${BIN}" ] || { [ -n "${want}" ] && [ "${exe}" = "${want}" ]; }; then
+            return 0
+        fi
+    fi
+
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    {
+        while IFS= read -r -d '' arg; do
+            if [ "${first}" -eq 1 ]; then
+                argv0="${arg}"
+                first=0
+            elif [ "${arg}" = "--data-dir=${VAR_DIR}" ]; then
+                has_data_dir=1
+            fi
+        done < "/proc/${pid}/cmdline"
+    } 2>/dev/null || return 1
+    [ "${argv0}" = "${BIN}" ] && [ "${has_data_dir}" -eq 1 ]
+}
 
 if [ -n "${PID_FILE}" ] && [ -f "${PID_FILE}" ]; then
     pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
-    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+    if pid_is_opensync "${pid}"; then
         kill -TERM "${pid}" 2>/dev/null || true
         for ((i = 0; i < 25; i++)); do
-            if ! kill -0 "${pid}" 2>/dev/null; then
+            if ! pid_is_opensync "${pid}"; then
                 break
             fi
             sleep 0.2
         done
-        kill -KILL "${pid}" 2>/dev/null || true
+        if pid_is_opensync "${pid}"; then
+            kill -KILL "${pid}" 2>/dev/null || true
+        fi
     fi
     rm -f "${PID_FILE}" 2>/dev/null || true
 fi

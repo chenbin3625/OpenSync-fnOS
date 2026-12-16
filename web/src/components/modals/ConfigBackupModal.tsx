@@ -14,6 +14,7 @@ import {
 import { IconDownload, IconUpload } from '@douyinfe/semi-icons';
 import {
   api,
+  readDownloadResponse,
   type ConfigImportPayload,
   type ConfigImportPlan,
   type ConfigImportTaskPlan,
@@ -96,17 +97,7 @@ function ExportPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ admin_password: adminPassword, passphrase, include_settings: includeSettings }),
       });
-      if (!resp.ok) {
-        let message = `HTTP ${resp.status}`;
-        try {
-          const body = (await resp.json()) as { error?: { message?: string } };
-          if (body.error?.message) message = body.error.message;
-        } catch {
-          // non-JSON response
-        }
-        throw new Error(message);
-      }
-      const blob = await resp.blob();
+      const blob = await readDownloadResponse(resp, ['application/json']);
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const filename = parseFilename(resp.headers.get('Content-Disposition') || '', `opensync-config-${stamp}.osbak`);
       const objectUrl = window.URL.createObjectURL(blob);
