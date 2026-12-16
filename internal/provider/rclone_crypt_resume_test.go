@@ -55,6 +55,9 @@ func (f *fakeResumeRawFS) Put(ctx context.Context, in io.Reader, src fs.ObjectIn
 	remote := src.Remote()
 	start := f.committed[remote]
 	if statePath := UploadResumePathFromContext(ctx); statePath != "" {
+		// Like the native drivers, resume only from persisted state; without
+		// it the upload starts over.
+		start = 0
 		if data, err := os.ReadFile(statePath); err == nil {
 			var state struct {
 				Committed int64 `json:"committed"`
@@ -76,6 +79,7 @@ func (f *fakeResumeRawFS) Put(ctx context.Context, in io.Reader, src fs.ObjectIn
 	if int64(len(buf)) < start {
 		return nil, errors.New("fake uploader has less committed data than the resume offset")
 	}
+	buf = buf[:start]
 	limit := src.Size() - start
 	shouldFail := f.failAfter > 0 && !f.failed && f.failAfter > start
 	if shouldFail && f.failAfter-start < limit {
@@ -253,5 +257,123 @@ func TestLogicalInfoCryptDerivesPlaintextSizeWithoutRemoteCall(t *testing.T) {
 	}
 	if info.Hash != "" {
 		t.Fatalf("crypt LogicalInfo unexpectedly exposed a hash: %+v", info)
+	}
+}
+
+// A resumed upload must not reuse a spool built from content that has since
+// been replaced by a file of the same size and mtime.
+func TestCryptSpoolResumeRebuildsWhenContentChangesWithSameSizeAndModTime(t *testing.T) {
+	cipher := newTestCryptCipher(t)
+	size := int64(9 << 20)
+	fake := newFakeResumeRawFS(cipher.EncryptedSize(size) * 85 / 100)
+	backend := &RcloneBackend{driver: DriverS3, cryptEnabled: true, cryptCipher: cipher, rawFS: fake}
+	dir := t.TempDir()
+	spoolPath := filepath.Join(dir, "task.cipher")
+	statePath := filepath.Join(dir, "task.json")
+	modTime := time.Unix(1700000000, 0)
+	upload := func(fill byte) error {
+		src := bytes.NewReader(bytes.Repeat([]byte{fill}, int(size)))
+		_, err := backend.PutCryptResumable(context.Background(), "file.bin", src, size, modTime, spoolPath, statePath)
+		return err
+	}
+
+	if err := upload('A'); err == nil {
+		t.Fatal("expected simulated interruption on first attempt")
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("resume state missing after interruption: %v", err)
+	}
+	if err := upload('B'); err != nil {
+		t.Fatalf("upload after content change: %v", err)
+	}
+	if len(fake.reads) != 2 || fake.reads[1] != cipher.EncryptedSize(size) {
+		t.Fatalf("reads = %v, want a full re-upload of %d bytes", fake.reads, cipher.EncryptedSize(size))
+	}
+
+	stored := fake.objects[cipher.EncryptFileName("file.bin")]
+	decrypted, err := cipher.DecryptData(io.NopCloser(bytes.NewReader(stored)))
+	if err != nil {
+		t.Fatalf("decrypt uploaded object: %v", err)
+	}
+	got, err := io.ReadAll(decrypted)
+	if err != nil {
+		t.Fatalf("read decrypted object: %v", err)
+	}
+	if !bytes.Equal(got, bytes.Repeat([]byte{'B'}, int(size))) {
+		t.Fatalf("uploaded %d stale A bytes and %d new B bytes", bytes.Count(got, []byte{'A'}), bytes.Count(got, []byte{'B'}))
+	}
+}
+
+// A spool written under another data key must be rebuilt even when the name
+// probe cannot tell the keys apart (filename_encryption=off).
+func TestCryptSpoolResumeRebuildsWhenDataKeyChanges(t *testing.T) {
+	newCipher := func(password string) *crypt.Cipher {
+		obscured, err := obscure.Obscure(password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := crypt.NewCipher(configmap.Simple{
+			"password":            obscured,
+			"filename_encryption": "off",
+			"filename_encoding":   "base32",
+			"suffix":              ".bin",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	oldCipher, newCipherValue := newCipher("old-password"), newCipher("new-password")
+	if oldCipher.EncryptFileName(cryptSpoolProbeName) != newCipherValue.EncryptFileName(cryptSpoolProbeName) {
+		t.Fatal("test precondition: probe should not distinguish data keys")
+	}
+	size := int64(9 << 20)
+	plain := bytes.Repeat([]byte{'x'}, int(size))
+	fake := newFakeResumeRawFS(oldCipher.EncryptedSize(size) * 85 / 100)
+	dir := t.TempDir()
+	spoolPath := filepath.Join(dir, "task.cipher")
+	statePath := filepath.Join(dir, "task.json")
+	modTime := time.Unix(1700000000, 0)
+	upload := func(c *crypt.Cipher) error {
+		backend := &RcloneBackend{driver: DriverS3, cryptEnabled: true, cryptCipher: c, rawFS: fake}
+		_, err := backend.PutCryptResumable(context.Background(), "file", bytes.NewReader(plain), size, modTime, spoolPath, statePath)
+		return err
+	}
+	if err := upload(oldCipher); err == nil {
+		t.Fatal("expected simulated interruption on first attempt")
+	}
+	if err := upload(newCipherValue); err != nil {
+		t.Fatalf("upload with new key: %v", err)
+	}
+	stored := fake.objects[newCipherValue.EncryptFileName("file")]
+	decrypted, err := newCipherValue.DecryptData(io.NopCloser(bytes.NewReader(stored)))
+	if err != nil {
+		t.Fatalf("decrypt with new key: %v", err)
+	}
+	got, err := io.ReadAll(decrypted)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("new key cannot read uploaded object: %d bytes, err %v", len(got), err)
+	}
+}
+
+func TestCryptSpoolProgressDoesNotOverflowForLargeFiles(t *testing.T) {
+	cipher := newTestCryptCipher(t)
+	for _, size := range []int64{4 << 30, 1 << 40, 1<<40 + 12345} {
+		cipherSize := cipher.EncryptedSize(size)
+		r := cryptSpoolReader{plainSize: size, cipherSize: cipherSize}
+		var prev int64
+		for _, pos := range []int64{0, 1, cipherSize / 4, cipherSize / 2, cipherSize - 1, cipherSize, cipherSize + 1} {
+			got := r.progressAt(pos)
+			if got < prev || got < 0 || got > size {
+				t.Fatalf("size %d: progressAt(%d) = %d after %d", size, pos, got, prev)
+			}
+			prev = got
+		}
+		if got := r.progressAt(cipherSize / 2); got < size/2-1<<20 || got > size/2 {
+			t.Fatalf("size %d: half progress = %d", size, got)
+		}
+		if got := r.progressAt(cipherSize); got != size {
+			t.Fatalf("size %d: end progress = %d, want %d", size, got, size)
+		}
 	}
 }
