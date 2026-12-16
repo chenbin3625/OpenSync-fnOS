@@ -254,6 +254,7 @@ type DiffOptions struct {
 	MassDeleteThreshold   float64 // default 0.5
 	DirDeleteMinCount     int     // default 10; see wholeDirDeleteTrip
 	BypassMassDeleteGuard bool    // set true only after explicit admin approval
+	DisableDeleteGuards   bool    // task master switch: skip every deletion/overwrite guard
 
 	// StrictHashVerification disables the hashless create-create size+mtime
 	// fallback. Files that cannot be content-verified become conflicts for the

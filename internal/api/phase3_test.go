@@ -147,6 +147,7 @@ func TestPhase3UpdateTask(t *testing.T) {
 		"bandwidth_up_kbps":      2048,
 		"bandwidth_down_kbps":    4096,
 		"mass_delete_threshold":  0.35,
+		"delete_guard_disabled":  true,
 		"enabled":                false,
 	})
 	rec := httptest.NewRecorder()
@@ -175,6 +176,7 @@ func TestPhase3UpdateTask(t *testing.T) {
 		resp.Data.BandwidthUpKBps != 2048 ||
 		resp.Data.BandwidthDownKBps != 4096 ||
 		resp.Data.MassDeleteThreshold != 0.35 ||
+		!resp.Data.DeleteGuardDisabled ||
 		resp.Data.Enabled ||
 		len(resp.Data.IgnoreRules) != 2 || resp.Data.IgnoreRules[0] != "*.tmp" {
 		t.Fatalf("unexpected updated task response: %+v", resp.Data)
@@ -184,7 +186,7 @@ func TestPhase3UpdateTask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if stored.LocalPath != wantSubB || stored.Mode != "bidirectional" || stored.Enabled {
+	if stored.LocalPath != wantSubB || stored.Mode != "bidirectional" || stored.Enabled || !stored.DeleteGuardDisabled {
 		t.Fatalf("persisted task mismatch: %+v", stored)
 	}
 	if baseline, err := st.LoadBaseline(ctx, stored.ID); err != nil || len(baseline) != 0 {

@@ -325,6 +325,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		MassDeleteThreshold:    t.MassDeleteThreshold,
 		MassDeleteMinCount:     t.MassDeleteMinCount,
 		DirDeleteMinCount:      t.DirDeleteMinCount,
+		DeleteGuardDisabled:    t.DeleteGuardDisabled,
 		Enabled:                t.Enabled,
 		Status:                 t.Status,
 		CryptEnabled:           cryptEnabled,

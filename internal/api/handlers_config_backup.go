@@ -77,6 +77,7 @@ type backupTask struct {
 	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
 	MassDeleteMinCount  int      `json:"mass_delete_min_count,omitempty"`
 	DirDeleteMinCount   int      `json:"dir_delete_min_count,omitempty"`
+	DeleteGuardDisabled bool     `json:"delete_guard_disabled,omitempty"`
 	CompressionEnabled  bool     `json:"compression_enabled"`
 	CompressionMode     string   `json:"compression_mode"`
 	CompressionLevel    int      `json:"compression_level"`
@@ -179,7 +180,8 @@ func (s *Server) buildConfigBackupPayload(ctx context.Context, includeSettings b
 			BandwidthDownKBps: t.BandwidthDownKBps, MinFileSizeBytes: t.MinFileSizeBytes, MaxFileSizeBytes: t.MaxFileSizeBytes,
 			MassDeleteThreshold: t.MassDeleteThreshold, CompressionEnabled: t.CompressionEnabled,
 			MassDeleteMinCount: t.MassDeleteMinCount, DirDeleteMinCount: t.DirDeleteMinCount,
-			CompressionMode: t.CompressionMode, CompressionLevel: t.CompressionLevel, NormalizeNFC: t.NormalizeNFC,
+			DeleteGuardDisabled: t.DeleteGuardDisabled,
+			CompressionMode:     t.CompressionMode, CompressionLevel: t.CompressionLevel, NormalizeNFC: t.NormalizeNFC,
 		})
 	}
 	if includeSettings {
@@ -540,7 +542,8 @@ func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, 
 			BandwidthDownKBps: bt.BandwidthDownKBps, MinFileSizeBytes: bt.MinFileSizeBytes, MaxFileSizeBytes: bt.MaxFileSizeBytes,
 			MassDeleteThreshold: bt.MassDeleteThreshold, CompressionEnabled: bt.CompressionEnabled,
 			MassDeleteMinCount: bt.MassDeleteMinCount, DirDeleteMinCount: bt.DirDeleteMinCount,
-			CompressionMode: bt.CompressionMode, CompressionLevel: bt.CompressionLevel, NormalizeNFC: bt.NormalizeNFC,
+			DeleteGuardDisabled: bt.DeleteGuardDisabled,
+			CompressionMode:     bt.CompressionMode, CompressionLevel: bt.CompressionLevel, NormalizeNFC: bt.NormalizeNFC,
 			// Imported tasks wait for the user to start them and full-scan before any deletion.
 			Enabled: true, Status: engine.StatusPaused, RestorePending: true,
 		})

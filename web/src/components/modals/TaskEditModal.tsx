@@ -310,6 +310,7 @@ export default function TaskEditModal({
   const [massDeletePct, setMassDeletePct] = useState<number>(50);
   const [massDeleteMinCount, setMassDeleteMinCount] = useState<number>(50);
   const [dirDeleteMinCount, setDirDeleteMinCount] = useState<number>(10);
+  const [deleteGuardDisabled, setDeleteGuardDisabled] = useState<boolean>(false);
   const [enabled, setEnabled] = useState<boolean>(true);
   const mirrorMode = isMirrorMode(mode);
   const mirrorScope = JSON.stringify([mode, localPath.trim(), remotePath.trim()]);
@@ -368,6 +369,7 @@ export default function TaskEditModal({
       setMassDeletePct(parseMassDeletePct(task.mass_delete_threshold));
       setMassDeleteMinCount(task.mass_delete_min_count && task.mass_delete_min_count > 0 ? task.mass_delete_min_count : 50);
       setDirDeleteMinCount(task.dir_delete_min_count && task.dir_delete_min_count > 0 ? task.dir_delete_min_count : 10);
+      setDeleteGuardDisabled(Boolean(task.delete_guard_disabled));
       setEnabled(task.enabled ?? true);
     } else {
       setLocalPath('');
@@ -402,6 +404,7 @@ export default function TaskEditModal({
       setMassDeletePct(50);
       setMassDeleteMinCount(50);
       setDirDeleteMinCount(10);
+      setDeleteGuardDisabled(false);
       setEnabled(true);
     }
   }, [visible, task, driverConcurrency]);
@@ -776,6 +779,7 @@ export default function TaskEditModal({
         massDeletePct > 0 ? Number((Math.min(100, massDeletePct) / 100).toFixed(2)) : 0,
       mass_delete_min_count: Math.max(1, Math.round(massDeleteMinCount) || 50),
       dir_delete_min_count: Math.max(1, Math.round(dirDeleteMinCount) || 10),
+      delete_guard_disabled: deleteGuardDisabled,
     };
 
     setSaving(true);
@@ -1542,11 +1546,29 @@ export default function TaskEditModal({
 
       <div className="cs-field">
         <div className="cs-field-header">
+          <label className="cs-field-label">删除保护总开关</label>
+          <Switch
+            size="small"
+            checked={!deleteGuardDisabled}
+            onChange={(checked) => setDeleteGuardDisabled(!checked)}
+          />
+        </div>
+        <Text size="small" type="tertiary">
+          {deleteGuardDisabled
+            ? '已关闭：批量删除熔断、整目录删除保护、首次镜像删除/覆盖确认、配置导入后首次删除确认及未验证空目录的远端删除确认全部停用，计划中的删除与覆盖会直接执行。'
+            : '开启：统一启用批量删除熔断、整目录删除保护、首次镜像同步删除/覆盖确认、配置导入后首次删除确认及未验证空目录的远端删除确认。'}
+        </Text>
+      </div>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
           <label className="cs-field-label">防误删熔断阈值（%）</label>
           <Text size="small" type="tertiary">
-            {massDeletePct === 0
-              ? '0（将使用默认 50% 保护阈值）'
-              : `计划删除至少 ${massDeleteMinCount} 个且超过 ${massDeletePct}% 文件时触发熔断拦截`}
+            {deleteGuardDisabled
+              ? '总开关已关闭，以下阈值不生效'
+              : massDeletePct === 0
+                ? '0（将使用默认 50% 保护阈值）'
+                : `计划删除至少 ${massDeleteMinCount} 个且超过 ${massDeletePct}% 文件时触发熔断拦截`}
           </Text>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -1555,6 +1577,7 @@ export default function TaskEditModal({
               min={0}
               max={100}
               step={5}
+              disabled={deleteGuardDisabled}
               value={massDeletePct}
               onChange={(v) => setMassDeletePct(Number(v) || 0)}
             />
@@ -1564,6 +1587,7 @@ export default function TaskEditModal({
             min={0}
             max={100}
             step={5}
+            disabled={deleteGuardDisabled}
             value={massDeletePct}
             onChange={(v) => setMassDeletePct(Math.max(0, Math.min(100, Number(v) || 0)))}
             style={{ width: 92 }}
@@ -1580,6 +1604,7 @@ export default function TaskEditModal({
             min={1}
             max={100000}
             step={10}
+            disabled={deleteGuardDisabled}
             value={massDeleteMinCount}
             onChange={(v) => setMassDeleteMinCount(Math.max(1, Math.round(Number(v) || 50)))}
             style={{ width: 120 }}
@@ -1599,6 +1624,7 @@ export default function TaskEditModal({
             min={1}
             max={100000}
             step={1}
+            disabled={deleteGuardDisabled}
             value={dirDeleteMinCount}
             onChange={(v) => setDirDeleteMinCount(Math.max(1, Math.round(Number(v) || 10)))}
             style={{ width: 120 }}

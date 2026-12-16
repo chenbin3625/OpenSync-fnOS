@@ -4999,6 +4999,7 @@ export default function CreateConnectionWizard({
   const [customExtensions, setCustomExtensions] = useState<string[]>([]);
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
+  const [deleteGuardDisabled, setDeleteGuardDisabled] = useState(false);
   const defaultPollingIntervalSec = nutstore
     ? 3600
     : defaultConnectionPollingIntervalSec(driver, cryptEnabled);
@@ -5124,6 +5125,7 @@ export default function CreateConnectionWizard({
     setRawIgnoreText('');
     setExcludePersonalVault(true);
     setMassDeleteThresholdPct(50);
+    setDeleteGuardDisabled(false);
     setCustomPollingIntervalSec(undefined);
     setBwUpKbps(0);
     setBwDownKbps(0);
@@ -5418,6 +5420,7 @@ export default function CreateConnectionWizard({
         bandwidth_down_kbps: Math.max(0, bwDownKbps),
         max_file_size_bytes: Math.max(0, Math.round(maxFileSizeMB)) * 1024 * 1024,
         mass_delete_threshold: Math.min(1, Math.max(0.1, massDeleteThresholdPct / 100)),
+        delete_guard_disabled: deleteGuardDisabled,
         compression_enabled: compressionEnabled,
         compression_mode: compressionEnabled ? compressionMode : '',
         compression_level: compressionEnabled ? compressionLevel : 0,
@@ -6264,18 +6267,35 @@ export default function CreateConnectionWizard({
           <Divider margin={2} />
 
           {/* Safety & Polling */}
+          <div style={FIELD_STYLE}>
+            <div style={FIELD_HEADER_STYLE}>
+              <label style={LABEL_STYLE}>删除保护总开关</label>
+              <Switch
+                size="small"
+                checked={!deleteGuardDisabled}
+                onChange={(checked) => setDeleteGuardDisabled(!checked)}
+              />
+            </div>
+            <span style={HINT_STYLE}>
+              {deleteGuardDisabled
+                ? '已关闭：批量删除熔断、整目录删除保护、首次镜像删除/覆盖确认等全部停用，删除与覆盖会直接执行。'
+                : '开启：统一启用批量删除熔断、整目录删除保护、首次镜像删除/覆盖确认等全部保护。'}
+            </span>
+          </div>
+
           <div className="cs-grid-2">
             <div style={FIELD_STYLE}>
               <div style={FIELD_HEADER_STYLE}>
                 <label style={LABEL_STYLE}>大量删除熔断阈值</label>
                 <Text size="small" className="cs-mono">
-                  {massDeleteThresholdPct}%
+                  {deleteGuardDisabled ? '已关闭' : `${massDeleteThresholdPct}%`}
                 </Text>
               </div>
               <Slider
                 min={10}
                 max={100}
                 step={5}
+                disabled={deleteGuardDisabled}
                 value={massDeleteThresholdPct}
                 onChange={(v) => setMassDeleteThresholdPct(Number(v) || 50)}
               />

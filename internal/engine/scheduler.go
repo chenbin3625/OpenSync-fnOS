@@ -577,6 +577,10 @@ func (s *Scheduler) ReloadTasks(ctx context.Context) error {
 			if scanScopeChanged(tr.spec, spec) {
 				tr.markScanScopeChanged()
 			}
+			if !tr.running && tr.finalization == nil && tr.circuitOpen && spec.Status != StatusCircuitOpen {
+				tr.circuitOpen = false
+				tr.clearDeletePlan()
+			}
 			if !tr.running {
 				tr.resumePending = !spec.Mode.IsMirror() && hasResumableActions(ctx, s.store, spec.ID)
 				if spec.Mode != tr.spec.Mode {
@@ -981,7 +985,7 @@ func (s *Scheduler) enqueueRunLocked(ctx context.Context, taskID, triggerType, p
 	}
 
 	var approved *deletePlan
-	if retry != nil && (tr.circuitOpen || tr.authExpired || tr.paused || !spec.Enabled || tr.resumePending || tr.conflictScanPending || spec.RestorePending || spec.MirrorPending) {
+	if retry != nil && (tr.circuitOpen || tr.authExpired || tr.paused || !spec.Enabled || tr.resumePending || tr.conflictScanPending || (!spec.DeleteGuardDisabled && (spec.RestorePending || spec.MirrorPending))) {
 		return nil, ErrFileRetryBlocked
 	}
 	if planID != "" {
@@ -2575,6 +2579,7 @@ func (s *Scheduler) executeTaskRun(
 		DirDeleteMinCount:      spec.DirDeleteMinCount,
 		StrictHashVerification: spec.StrictHashVerification,
 		MassDeleteThreshold:    spec.MassDeleteThreshold, Now: time.Now().UTC(),
+		DisableDeleteGuards:  spec.DeleteGuardDisabled,
 		Quarantine:           quarantineRoots(remoteIssues),
 		SnapshotsPreFiltered: true,
 		BaselinePreFiltered:  true,
@@ -2671,19 +2676,19 @@ func (s *Scheduler) executeTaskRun(
 		diffOpts.Quarantine = quarantineRoots(remoteIssues)
 		diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	}
-	if spec.LocalRootIno == 0 && len(localSnap) == 0 && diffRes.RemoteDeleteCount > 0 {
+	if !spec.DeleteGuardDisabled && spec.LocalRootIno == 0 && len(localSnap) == 0 && diffRes.RemoteDeleteCount > 0 {
 		diffRes.CircuitOpen = true
 		diffRes.CircuitReason = "当前本地目录为空，尚未验证它是原同步目录，请确认远端删除计划"
 	}
 	diffRes.Conflicts = append(diffRes.Conflicts, pathIssueConflicts(remoteIssues)...)
 	// Until the first clean full sync, require confirmation for any deletion on imported tasks.
-	if spec.RestorePending && !diffRes.CircuitOpen {
+	if !spec.DeleteGuardDisabled && spec.RestorePending && !diffRes.CircuitOpen {
 		if n := countDeleteActions(diffRes.Actions); n > 0 {
 			diffRes.CircuitOpen = true
 			diffRes.CircuitReason = fmt.Sprintf("该任务从配置备份导入，首次全量扫描计划删除 %d 个条目，请确认删除计划后再执行", n)
 		}
 	}
-	if checkingCircuit && !diffRes.CircuitOpen && countDeleteActions(diffRes.Actions) > 0 {
+	if !spec.DeleteGuardDisabled && checkingCircuit && !diffRes.CircuitOpen && countDeleteActions(diffRes.Actions) > 0 {
 		diffRes.CircuitOpen = true
 		diffRes.CircuitReason = "复核后的计划仍包含删除，请核对并重新批准"
 	}

@@ -163,7 +163,8 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 		Mode: spec.Mode, ConflictPolicy: spec.ConflictPolicy, DeletePolicy: spec.DeletePolicy, Caps: diffCaps,
 		Ignore: ignore, MassDeleteThreshold: spec.MassDeleteThreshold, MassDeleteMinCount: spec.MassDeleteMinCount,
 		DirDeleteMinCount: spec.DirDeleteMinCount, StrictHashVerification: spec.StrictHashVerification,
-		Quarantine: quarantineRoots(issues), MirrorPending: spec.MirrorPending || spec.RestorePending || spec.Status == StatusCircuitOpen,
+		DisableDeleteGuards: spec.DeleteGuardDisabled,
+		Quarantine:          quarantineRoots(issues), MirrorPending: spec.MirrorPending || spec.RestorePending || spec.Status == StatusCircuitOpen,
 		Now: time.Now().UTC(),
 	}
 	var diff DiffResult
@@ -180,10 +181,10 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 			}
 		}
 		diff = ComputeDiff(baseline, local, remote, opts)
-		if spec.LocalRootIno == 0 && len(local) == 0 && diff.RemoteDeleteCount > 0 {
+		if !spec.DeleteGuardDisabled && spec.LocalRootIno == 0 && len(local) == 0 && diff.RemoteDeleteCount > 0 {
 			diff.CircuitOpen, diff.CircuitReason = true, "本地目录为空且尚未绑定，远端删除需要确认"
 		}
-		if spec.RestorePending && !diff.CircuitOpen && countDeleteActions(diff.Actions) > 0 {
+		if !spec.DeleteGuardDisabled && spec.RestorePending && !diff.CircuitOpen && countDeleteActions(diff.Actions) > 0 {
 			diff.CircuitReason = "导入后首次全量扫描涉及删除，需要确认"
 		}
 	}

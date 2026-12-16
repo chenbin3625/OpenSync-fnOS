@@ -233,7 +233,7 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		return left.RelPath < right.RelPath
 	})
 	checkDeleteGuards(&result, targetFiles, deletes, opts)
-	if !result.CircuitOpen {
+	if !opts.DisableDeleteGuards && !result.CircuitOpen {
 		if len(deletes) > 0 && sourceCount == 0 {
 			result.CircuitOpen = true
 			result.CircuitReason = "镜像源目录在同步范围内为空，请确认目标目录清理计划"

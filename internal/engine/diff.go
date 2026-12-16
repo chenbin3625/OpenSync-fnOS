@@ -691,6 +691,9 @@ func ComputeDiff(
 			guardDeletes = append(guardDeletes, a)
 		}
 	}
+	if opts.DisableDeleteGuards {
+		opts.BypassMassDeleteGuard = true
+	}
 	checkDeleteGuards(&res, baseMap, guardDeletes, opts)
 	if res.BaselineFileCount == 0 && !opts.BypassMassDeleteGuard {
 		checkInitialDeleteGuards(&res, localMap, remoteMap, guardDeletes, opts)

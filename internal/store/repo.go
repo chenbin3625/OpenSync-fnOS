@@ -464,10 +464,12 @@ type SyncTask struct {
 	MassDeleteThreshold float64  `json:"mass_delete_threshold"`
 	MassDeleteMinCount  int      `json:"mass_delete_min_count"`
 	DirDeleteMinCount   int      `json:"dir_delete_min_count"`
-	CompressionEnabled  bool     `json:"compression_enabled"`
-	CompressionMode     string   `json:"compression_mode"`
-	CompressionLevel    int      `json:"compression_level"`
-	NormalizeNFC        bool     `json:"normalize_nfc"`
+	// DeleteGuardDisabled turns off every deletion/overwrite confirmation guard for the task.
+	DeleteGuardDisabled bool   `json:"delete_guard_disabled"`
+	CompressionEnabled  bool   `json:"compression_enabled"`
+	CompressionMode     string `json:"compression_mode"`
+	CompressionLevel    int    `json:"compression_level"`
+	NormalizeNFC        bool   `json:"normalize_nfc"`
 	// RestorePending marks a task imported from a configuration backup that has not yet
 	// completed its first clean full sync; deletions in that run require confirmation.
 	RestorePending bool   `json:"restore_pending"`
@@ -1021,7 +1023,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 			priority, conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 			scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 			bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-			mass_delete_min_count, dir_delete_min_count,
+			mass_delete_min_count, dir_delete_min_count, delete_guard_disabled,
 			compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending, mirror_pending,
 			enabled, status, last_error, created_at, updated_at, sort_order
 		) VALUES (
@@ -1029,7 +1031,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?,
 			?, ?, ?, ?, ?,
-			?, ?,
+			?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			COALESCE(NULLIF(?, 0), (SELECT COALESCE(NULLIF(MAX(sort_order), 0) + 1, 0) FROM sync_tasks WHERE remote_id = ?))
@@ -1039,7 +1041,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 		t.Priority, t.ConflictPolicy, t.DeletePolicy, string(rulesJSON), categoriesJSON, watchFlag,
 		t.ScanIntervalSec, t.DeltaIntervalSec, t.FullScanIntervalSec, t.Concurrency,
 		t.BandwidthUpKBps, t.BandwidthDownKBps, t.MinFileSizeBytes, t.MaxFileSizeBytes, t.MassDeleteThreshold,
-		t.MassDeleteMinCount, t.DirDeleteMinCount,
+		t.MassDeleteMinCount, t.DirDeleteMinCount, boolToInt(t.DeleteGuardDisabled),
 		boolToInt(t.CompressionEnabled), t.CompressionMode, t.CompressionLevel, boolToInt(t.NormalizeNFC), boolToInt(t.RestorePending), boolToInt(t.MirrorPending),
 		enabledFlag, t.Status, t.LastError, t.CreatedAt, t.UpdatedAt, t.SortOrder, t.RemoteID,
 	)
@@ -1082,7 +1084,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		       conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-		       mass_delete_min_count, dir_delete_min_count,
+		       mass_delete_min_count, dir_delete_min_count, delete_guard_disabled,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
@@ -1096,13 +1098,13 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	for rows.Next() {
 		var t SyncTask
 		var rulesRaw, categoriesRaw string
-		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag int
+		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, deleteGuardFlag int
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.SortOrder, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &categoriesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.FullScanIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
-			&t.MassDeleteMinCount, &t.DirDeleteMinCount,
+			&t.MassDeleteMinCount, &t.DirDeleteMinCount, &deleteGuardFlag,
 			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag, &restoreFlag,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
@@ -1113,6 +1115,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		t.CompressionEnabled = compressionFlag == 1
 		t.NormalizeNFC = normalizeNFCFlag == 1
 		t.RestorePending = restoreFlag == 1
+		t.DeleteGuardDisabled = deleteGuardFlag == 1
 		if err := json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules); err != nil {
 			return nil, fmt.Errorf("decode task %s ignore rules: %w", t.ID, err)
 		}

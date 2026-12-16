@@ -90,6 +90,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		MassDeleteThreshold *float64  `json:"mass_delete_threshold"`
 		MassDeleteMinCount  *int      `json:"mass_delete_min_count"`
 		DirDeleteMinCount   *int      `json:"dir_delete_min_count"`
+		DeleteGuardDisabled *bool     `json:"delete_guard_disabled"`
 		CompressionEnabled  *bool     `json:"compression_enabled"`
 		CompressionMode     *string   `json:"compression_mode"`
 		CompressionLevel    *int      `json:"compression_level"`
@@ -284,6 +285,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing.DirDeleteMinCount = *req.DirDeleteMinCount
+	}
+	if req.DeleteGuardDisabled != nil {
+		existing.DeleteGuardDisabled = *req.DeleteGuardDisabled
 	}
 	if req.CompressionEnabled != nil {
 		existing.CompressionEnabled = *req.CompressionEnabled

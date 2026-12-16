@@ -774,14 +774,14 @@ func (s *Store) GetTask(ctx context.Context, id string) (SyncTask, error) {
 func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState, error) {
 	var rt TaskRuntimeState
 	var rulesRaw, categoriesRaw string
-	var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, mirrorFlag int
+	var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, mirrorFlag, deleteGuardFlag int
 	var rootDev, rootIno, rootFsid int64
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT id, remote_id, local_path, remote_path, priority, sort_order, mode,
 		       conflict_policy, delete_policy, ignore_rules_json, excluded_categories_json, watch_enabled,
 		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
-		       mass_delete_min_count, dir_delete_min_count,
+		       mass_delete_min_count, dir_delete_min_count, delete_guard_disabled,
 		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending, mirror_pending,
 		       enabled, status, last_error,
 		       remote_cursor, cursor_updated_at, local_scan_gen, remote_scan_gen, last_full_scan_at, local_root_dev, local_root_ino, local_root_fsid,
@@ -792,7 +792,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 		&rt.Task.ConflictPolicy, &rt.Task.DeletePolicy, &rulesRaw, &categoriesRaw, &watchFlag,
 		&rt.Task.ScanIntervalSec, &rt.Task.DeltaIntervalSec, &rt.Task.FullScanIntervalSec, &rt.Task.Concurrency,
 		&rt.Task.BandwidthUpKBps, &rt.Task.BandwidthDownKBps, &rt.Task.MinFileSizeBytes, &rt.Task.MaxFileSizeBytes, &rt.Task.MassDeleteThreshold,
-		&rt.Task.MassDeleteMinCount, &rt.Task.DirDeleteMinCount,
+		&rt.Task.MassDeleteMinCount, &rt.Task.DirDeleteMinCount, &deleteGuardFlag,
 		&compressionFlag, &rt.Task.CompressionMode, &rt.Task.CompressionLevel, &normalizeNFCFlag, &restoreFlag, &mirrorFlag,
 		&enabledFlag, &rt.Task.Status, &rt.Task.LastError,
 		&rt.RemoteCursor, &rt.CursorUpdatedAt, &rt.LocalScanGen, &rt.RemoteScanGen, &rt.LastFullScanAt, &rootDev, &rootIno, &rootFsid,
@@ -810,6 +810,7 @@ func (s *Store) GetTaskRuntime(ctx context.Context, id string) (TaskRuntimeState
 	rt.Task.NormalizeNFC = normalizeNFCFlag == 1
 	rt.Task.RestorePending = restoreFlag == 1
 	rt.Task.MirrorPending = mirrorFlag == 1
+	rt.Task.DeleteGuardDisabled = deleteGuardFlag == 1
 	rt.LocalRootDev, rt.LocalRootIno, rt.LocalRootFsid = uint64(rootDev), uint64(rootIno), uint64(rootFsid)
 	if err := json.Unmarshal([]byte(rulesRaw), &rt.Task.IgnoreRules); err != nil {
 		return TaskRuntimeState{}, fmt.Errorf("decode task %s ignore rules: %w", id, err)

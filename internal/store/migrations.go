@@ -594,6 +594,11 @@ END;
 		name:    "bind_sync_root_filesystem_id",
 		sql:     `ALTER TABLE sync_tasks ADD COLUMN local_root_fsid INTEGER NOT NULL DEFAULT 0;`,
 	},
+	{
+		version: 33,
+		name:    "task_delete_guard_disabled",
+		sql:     `ALTER TABLE sync_tasks ADD COLUMN delete_guard_disabled INTEGER NOT NULL DEFAULT 0;`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

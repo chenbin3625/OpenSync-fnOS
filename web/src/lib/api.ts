@@ -924,6 +924,8 @@ export interface SyncTaskItem {
   mass_delete_threshold?: number;
   mass_delete_min_count?: number;
   dir_delete_min_count?: number;
+  /** Master switch: disables every deletion/overwrite confirmation guard for this task. */
+  delete_guard_disabled?: boolean;
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;
   enabled: boolean;
