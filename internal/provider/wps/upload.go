@@ -69,7 +69,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	}
 	requestedName := path.Base(rel)
 	uploadName := safeName(requestedName)
-	existing, findErr := c.destinationChildByName(ctx, parentNode, uploadName)
+	existing, findErr := c.destinationChildByName(ctx, parentNode, requestedName)
 	if findErr == nil && existing.IsDir {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 路径 %q 已有同名目录", provider.ErrRemoteChanged, rel)
 	}
@@ -372,8 +372,9 @@ func (c *Client) commitUpload(ctx context.Context, parent node, name string, siz
 		}
 		return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 上传数据已写入对象存储但提交失败: %v", provider.ErrRecoveryRequired, err)
 	}
+	lookupName := displayName(name)
 	for attempt := 0; attempt < 10; attempt++ {
-		child, findErr := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, name)
+		child, findErr := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, lookupName)
 		if findErr == nil {
 			if child.IsDir || child.Size != size {
 				return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 提交后的条目 %q 大小或类型不符", provider.ErrRecoveryRequired, child.RelPath)
@@ -387,7 +388,7 @@ func (c *Client) commitUpload(ctx context.Context, parent node, name string, siz
 			return provider.RemoteEntry{}, err
 		}
 	}
-	return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 上传已提交但条目 %q 尚未出现", provider.ErrRecoveryRequired, path.Join(parent.RelPath, name))
+	return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 上传已提交但条目 %q 尚未出现", provider.ErrRecoveryRequired, path.Join(parent.RelPath, lookupName))
 }
 
 func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
