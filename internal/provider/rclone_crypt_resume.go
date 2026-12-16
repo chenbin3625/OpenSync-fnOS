@@ -3,9 +3,12 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,8 +22,10 @@ import (
 )
 
 const (
-	// cryptSpoolMetaVersion guards the on-disk spool metadata format.
-	cryptSpoolMetaVersion = 1
+	// cryptSpoolMetaVersion guards the on-disk spool metadata format. Version 2
+	// binds the spool to a SHA-256 of the plaintext it encrypts; version 1
+	// spools carry no content digest and are rebuilt.
+	cryptSpoolMetaVersion = 2
 	// cryptSpoolProbeName is encrypted with the configured name key and stored
 	// in the spool metadata. If any crypt setting changes the probe changes and
 	// a stale spool is discarded instead of being uploaded with the wrong key.
@@ -133,7 +138,7 @@ func (b *RcloneBackend) PutCryptResumable(
 	}
 
 	probe := b.cryptCipher.EncryptFileName(cryptSpoolProbeName)
-	if err := b.ensureCryptSpool(ctx, spoolPath, r, size, modTime, probe); err != nil {
+	if err := b.ensureCryptSpool(ctx, spoolPath, strings.TrimSpace(statePath), r, size, modTime, probe); err != nil {
 		return RemoteEntry{}, err
 	}
 
@@ -189,9 +194,32 @@ func (b *RcloneBackend) PutCryptResumable(
 }
 
 // ensureCryptSpool creates (or reuses) the ciphertext spool for src.
-func (b *RcloneBackend) ensureCryptSpool(ctx context.Context, spoolPath string, r io.Reader, size int64, modTime time.Time, probe string) error {
-	if cryptSpoolReusable(spoolPath, size, modTime, probe) {
+//
+// A spool is reused only when its metadata matches, the current cipher can
+// decrypt it, and the source still hashes to the plaintext digest recorded when
+// the spool was built. Size and mtime alone cannot prove the content is
+// unchanged. Whenever the spool is rebuilt the native multipart resume state is
+// removed too: a new spool carries a new nonce, so parts committed from the old
+// ciphertext must never be combined with it.
+func (b *RcloneBackend) ensureCryptSpool(ctx context.Context, spoolPath, statePath string, r io.Reader, size int64, modTime time.Time, probe string) error {
+	open := cryptPlainOpener(r, size)
+	reusable, err := b.cryptSpoolReusable(ctx, spoolPath, open, size, modTime, probe)
+	if err != nil {
+		return err
+	}
+	if reusable {
 		return nil
+	}
+	RemoveCryptSpool(spoolPath)
+	if statePath != "" {
+		if err := os.Remove(statePath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("discard stale upload resume state: %w", err)
+		}
+	}
+	if open == nil {
+		// A non-replayable source is never reused (the check above does
+		// not read it), so it can be encrypted straight from the reader.
+		open = func() (io.Reader, error) { return io.LimitReader(r, size), nil }
 	}
 	dir := filepath.Dir(spoolPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -207,16 +235,15 @@ func (b *RcloneBackend) ensureCryptSpool(ctx context.Context, spoolPath string, 
 		_ = os.Remove(tmpPath)
 	}
 
-	// Prefer a ReaderAt view of the source so local encryption never consumes
-	// network bandwidth tokens or skews transfer progress. The engine's upload
-	// source is seekable in practice (an open *os.File).
-	var plain io.Reader = io.LimitReader(r, size)
-	if src, ok := r.(UploadSource); ok {
-		if ra := src.UnthrottledReaderAt(); ra != nil {
-			plain = io.NewSectionReader(ra, 0, size)
-		}
+	src, err := open()
+	if err != nil {
+		cleanup()
+		return err
 	}
-	plain = &ctxReader{ctx: ctx, r: plain}
+	// Hash the exact plaintext bytes fed to the cipher so the digest always
+	// describes this spool, even if the source changes during encryption.
+	plainHash := sha256.New()
+	plain := io.TeeReader(&ctxReader{ctx: ctx, r: src}, plainHash)
 
 	encrypted, err := b.cryptCipher.EncryptData(plain)
 	if err != nil {
@@ -261,6 +288,7 @@ func (b *RcloneBackend) ensureCryptSpool(ctx context.Context, spoolPath string, 
 		ModTimeNs:  modTime.UnixNano(),
 		CipherSize: wantCipherSize,
 		Probe:      probe,
+		PlainSHA:   hex.EncodeToString(plainHash.Sum(nil)),
 	}
 	if err := writeCryptSpoolMeta(spoolPath, meta); err != nil {
 		RemoveCryptSpool(spoolPath)
@@ -275,39 +303,104 @@ type cryptSpoolMeta struct {
 	ModTimeNs  int64  `json:"mod_time_ns"`
 	CipherSize int64  `json:"cipher_size"`
 	Probe      string `json:"probe"`
+	// PlainSHA is the hex SHA-256 of the plaintext encrypted into the spool.
+	PlainSHA string `json:"plain_sha256"`
 }
 
 func cryptSpoolMetaPath(spoolPath string) string { return spoolPath + ".json" }
 
-func cryptSpoolReusable(spoolPath string, size int64, modTime time.Time, probe string) bool {
+// cryptPlainOpener returns a function that yields the plaintext source from
+// its first byte each time it is called, or nil when the reader cannot be
+// replayed. A ReaderAt view of the engine's upload source is preferred so local
+// hashing and encryption never consume bandwidth tokens or skew progress.
+func cryptPlainOpener(r io.Reader, size int64) func() (io.Reader, error) {
+	if src, ok := r.(UploadSource); ok {
+		if ra := src.UnthrottledReaderAt(); ra != nil {
+			return func() (io.Reader, error) { return io.NewSectionReader(ra, 0, size), nil }
+		}
+	}
+	if seeker, ok := r.(io.ReadSeeker); ok {
+		start, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil
+		}
+		return func() (io.Reader, error) {
+			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
+				return nil, fmt.Errorf("rewind upload source: %w", err)
+			}
+			return io.LimitReader(seeker, size), nil
+		}
+	}
+	return nil
+}
+
+// cryptSpoolReusable reports whether the spool at spoolPath still encrypts the
+// current source with the current cipher. Cheap metadata checks run first;
+// the source is re-hashed only when everything else matches. A read error on
+// the source is returned so the caller does not silently re-encrypt from a
+// broken reader.
+func (b *RcloneBackend) cryptSpoolReusable(ctx context.Context, spoolPath string, open func() (io.Reader, error), size int64, modTime time.Time, probe string) (bool, error) {
+	if open == nil {
+		return false, nil
+	}
 	data, err := os.ReadFile(cryptSpoolMetaPath(spoolPath))
 	if err != nil {
-		return false
+		return false, nil
 	}
 	var meta cryptSpoolMeta
 	if json.Unmarshal(data, &meta) != nil {
-		return false
+		return false, nil
 	}
 	if meta.Version != cryptSpoolMetaVersion ||
 		meta.Size != size ||
 		meta.ModTimeNs != modTime.UnixNano() ||
-		meta.Probe != probe {
-		return false
+		meta.Probe != probe ||
+		len(meta.PlainSHA) != sha256.Size*2 {
+		return false, nil
 	}
 	info, err := os.Stat(spoolPath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != meta.CipherSize || meta.CipherSize <= 0 {
-		return false
+		return false, nil
 	}
-	header := make([]byte, len(cryptFileMagic))
+	if !b.cryptSpoolDecryptsWithCurrentKey(spoolPath, size) {
+		return false, nil
+	}
+	src, err := open()
+	if err != nil {
+		return false, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, &ctxReader{ctx: ctx, r: src})
+	if err != nil {
+		return false, fmt.Errorf("verify crypt upload source: %w", err)
+	}
+	return n == size && hex.EncodeToString(h.Sum(nil)) == meta.PlainSHA, nil
+}
+
+// cryptSpoolDecryptsWithCurrentKey checks the rclone crypt header and
+// authenticates the first data block with the configured data key. The name
+// probe alone does not cover the data key: with filename_encryption=off it is
+// the same for every password.
+func (b *RcloneBackend) cryptSpoolDecryptsWithCurrentKey(spoolPath string, size int64) bool {
 	f, err := os.Open(spoolPath)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	if _, err := io.ReadFull(f, header); err != nil {
+	header := make([]byte, len(cryptFileMagic))
+	if _, err := io.ReadFull(f, header); err != nil || !bytes.Equal(header, []byte(cryptFileMagic)) {
 		return false
 	}
-	return bytes.Equal(header, []byte(cryptFileMagic))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	dec, err := b.cryptCipher.DecryptData(f)
+	if err != nil {
+		return false
+	}
+	const cryptBlockSize = 64 * 1024
+	_, err = io.CopyN(io.Discard, dec, min(size, cryptBlockSize))
+	return err == nil
 }
 
 // cryptFileMagic mirrors the rclone crypt file header magic. It is used only
@@ -399,10 +492,19 @@ func (r *cryptSpoolReader) progressAt(cipherPos int64) int64 {
 	if cipherPos < 0 {
 		cipherPos = 0
 	}
-	if cipherPos > r.cipherSize {
-		cipherPos = r.cipherSize
+	if cipherPos >= r.cipherSize {
+		return r.plainSize
 	}
-	return cipherPos * r.plainSize / r.cipherSize
+	// cipherPos*plainSize overflows int64 for multi-GiB files, so compute
+	// the exact quotient from the 128-bit product. hi < cipherSize because
+	// cipherPos < cipherSize and plainSize <= cipherSize, so Div64 cannot
+	// overflow and the result is monotonic in cipherPos.
+	hi, lo := bits.Mul64(uint64(cipherPos), uint64(r.plainSize))
+	if hi >= uint64(r.cipherSize) {
+		return r.plainSize
+	}
+	q, _ := bits.Div64(hi, lo, uint64(r.cipherSize))
+	return min(int64(q), r.plainSize)
 }
 
 func (r *cryptSpoolReader) reportUpTo(plainPos int64) {
