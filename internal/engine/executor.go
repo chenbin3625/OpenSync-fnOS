@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -614,6 +615,32 @@ func (e *Executor) executeWithOutcome(
 				st.recordFailure("", err)
 			}
 		}
+	} else if len(replaceDeletes)+len(replaceMkdirs)+len(replaceXfers) > 0 {
+		// File <-> directory replacement: remove the losing entry, then create
+		// the winner at the same path. Creation under a path whose removal did
+		// not complete is skipped so the next run plans the replacement again.
+		runDeletePhase(replaceDeletes)
+		var blocked []string
+		for _, qa := range replaceDeletes {
+			if st.replacementRemovalPending(qa.action) {
+				blocked = append(blocked, qa.action.RelPath)
+			}
+		}
+		pending := func(actions []queuedAction) []queuedAction {
+			kept := actions[:0:0]
+			for _, qa := range actions {
+				if st.aborted() || slices.ContainsFunc(blocked, func(p string) bool {
+					return qa.action.RelPath == p || strings.HasPrefix(qa.action.RelPath, p+"/") || strings.HasPrefix(p, qa.action.RelPath+"/")
+				}) {
+					st.setActionState(qa.id, "skipped", "the replaced entry was not removed")
+					continue
+				}
+				kept = append(kept, qa)
+			}
+			return kept
+		}
+		runMkdirs(pending(replaceMkdirs))
+		runTransfers(pending(replaceXfers))
 	}
 	runDeletePhase(delFiles)
 
@@ -833,6 +860,24 @@ func (s *execState) shouldSkipDeletion(a Action) bool {
 	default:
 		return false
 	}
+}
+
+// replacementRemovalPending reports whether the removal half of a file <->
+// directory replacement did not complete: it failed, or was skipped and the
+// entry is still recorded on its side.
+func (s *execState) replacementRemovalPending(a Action) bool {
+	if s.hasRelatedFailure(a.RelPath) {
+		return true
+	}
+	switch a.Type {
+	case ActionDeleteRemote:
+		exists, _ := s.remoteSnapshotExists(a.RelPath)
+		return exists
+	case ActionDeleteLocal, ActionTrashLocal:
+		_, exists, _ := s.lookupLocalSnap(a.RelPath)
+		return exists
+	}
+	return false
 }
 
 func (s *execState) hasRelatedFailure(rel string) bool {
@@ -1087,6 +1132,17 @@ func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool, srcActual, 
 func (s *execState) suppress(absPath string) {
 	if s.exec.watcher != nil && absPath != "" {
 		s.exec.watcher.Suppress(absPath, echoSuppressTTL)
+	}
+}
+
+// confirmSuppressed records the state an engine write left absPath in, so
+// later user changes inside the suppression window are not taken for echoes.
+func (s *execState) confirmSuppressed(absPaths ...string) {
+	if s.exec.watcher == nil {
+		return
+	}
+	for _, absPath := range absPaths {
+		s.exec.watcher.ConfirmSuppressed(absPath)
 	}
 }
 
@@ -1588,6 +1644,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			}
 			return fmt.Errorf("move local %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
+		s.confirmSuppressed(srcAbs, dstAbs)
 		moved = true
 		if applied != nil {
 			*applied = true
@@ -2549,6 +2606,7 @@ func (s *execState) publishDownload(relPath string, expectEmpty bool, staged sta
 		_ = s.localRoot.Remove(tmpName)
 		return BaselineEntry{}, 0, wrapPermissionHint("atomic rename download", relPath, err)
 	}
+	s.confirmSuppressed(absPath)
 
 	fi, err := s.localRoot.Stat(name)
 	if err != nil {
@@ -2604,6 +2662,7 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	if err := s.localRoot.Remove(filepath.FromSlash(localActual)); err != nil && !os.IsNotExist(err) {
 		return wrapPermissionHint("delete local", a.RelPath, err)
 	}
+	s.confirmSuppressed(absPath)
 	s.deleteLocalSnapEntry(a.RelPath)
 
 	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
@@ -2664,6 +2723,7 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 		}
 		state.moved = true
 		state.trashRel = trashRel
+		s.confirmSuppressed(absPath)
 		s.deleteLocalSnapEntry(a.RelPath)
 	}
 
@@ -2807,6 +2867,7 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 			}
 			return fmt.Errorf("conflict rename %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
+		s.confirmSuppressed(srcAbs, copyAbs)
 		state.renamed = true
 		s.ensureLocalSnapAncestors(a.TargetPath)
 		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.LocalSideEntryType == EntryDir, srcActual, copyActual)

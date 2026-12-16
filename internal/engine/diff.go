@@ -192,6 +192,10 @@ func ComputeDiff(
 		deferredRoots = make(map[string]bool)
 		swapSeq       = 0
 	)
+	// replaceActions hold file <-> directory replacements: removal of the losing
+	// entry (Phase 35), then creation of the winner (Phases 36/37), all before
+	// ordinary deletions.
+	var replaceActions []Action
 
 	isDeferred := func(p string) bool {
 		if deferredRoots[p] {
@@ -252,27 +256,33 @@ func ComputeDiff(
 		canReplaceRemote := remoteUntouched && opts.DeletePolicy != DeleteIgnore
 		canReplaceLocal := localUntouched && opts.DeletePolicy != DeleteIgnore
 
+		// A type replacement vacates p on the losing side and then recreates the
+		// winner's entry (and its whole subtree) there in the same run. The
+		// subtree stays deferred so later stages do not plan it a second time.
 		replaceRemote := func() {
+			var removes []Action
 			if rem.EntryType == EntryFile {
-				delFileActs = append(delFileActs, Action{
-					Phase:     PhaseDeleteFile,
+				removes = append(removes, Action{
 					Type:      ActionDeleteRemote,
 					RelPath:   p,
 					EntryType: EntryFile,
 					Size:      rem.Size,
 				})
 			} else {
-				deleteRemoteSubtree(p, allPaths, remoteMap, &delFileActs, &rmdirActions)
+				deleteRemoteSubtree(p, allPaths, remoteMap, &removes, &removes)
 			}
+			replaceActions = appendReplacement(replaceActions, removes, p, allPaths, localMap, nil)
 			deferredRoots[p] = true
 			handled[p] = true
 		}
 		replaceLocal := func() {
+			var removes []Action
 			if loc.EntryType == EntryFile {
-				delFileActs = append(delFileActs, localFileDeleteAction(p, loc.Size, opts.DeletePolicy))
+				removes = append(removes, localFileDeleteAction(p, loc.Size, opts.DeletePolicy))
 			} else {
-				deleteLocalSubtree(p, allPaths, localMap, opts.DeletePolicy, &delFileActs, &rmdirActions)
+				deleteLocalSubtree(p, allPaths, localMap, opts.DeletePolicy, &removes, &removes)
 			}
+			replaceActions = appendReplacement(replaceActions, removes, p, allPaths, nil, remoteMap)
 			deferredRoots[p] = true
 			handled[p] = true
 		}
@@ -632,10 +642,13 @@ func ComputeDiff(
 		return rmdirActions[i].Type < rmdirActions[j].Type
 	})
 
-	actions := make([]Action, 0, len(mkdirActions)+len(moveActions)+len(xferActions)+len(delFileActs)+len(rmdirActions))
+	sortReplacementActions(replaceActions)
+
+	actions := make([]Action, 0, len(mkdirActions)+len(moveActions)+len(xferActions)+len(replaceActions)+len(delFileActs)+len(rmdirActions))
 	actions = append(actions, mkdirActions...)
 	actions = append(actions, moveActions...)
 	actions = append(actions, xferActions...)
+	actions = append(actions, replaceActions...)
 	actions = append(actions, delFileActs...)
 	actions = append(actions, rmdirActions...)
 
@@ -672,11 +685,95 @@ func ComputeDiff(
 		BaselineUpdates: baseUpdateList,
 		BaselineDeletes: baseDeleteList,
 	}
-	checkDeleteGuards(&res, baseMap, delFileActs, opts)
+	guardDeletes := delFileActs
+	for _, a := range replaceActions {
+		if a.Phase == PhaseMirrorRemove && a.EntryType == EntryFile {
+			guardDeletes = append(guardDeletes, a)
+		}
+	}
+	checkDeleteGuards(&res, baseMap, guardDeletes, opts)
 	if res.BaselineFileCount == 0 && !opts.BypassMassDeleteGuard {
-		checkInitialDeleteGuards(&res, localMap, remoteMap, delFileActs, opts)
+		checkInitialDeleteGuards(&res, localMap, remoteMap, guardDeletes, opts)
 	}
 	return res
+}
+
+// appendReplacement appends the removal of the losing entry at root (removes)
+// followed by the creation of the winning side's subtree at root. Exactly one
+// of winnerLocal (the remote side is replaced) or winnerRemote (the local side
+// is replaced) is non-nil. The executor only creates the winner once every
+// removal under root has succeeded.
+func appendReplacement(
+	out, removes []Action,
+	root string,
+	allPaths []string,
+	winnerLocal map[string]LocalEntry,
+	winnerRemote map[string]RemoteEntry,
+) []Action {
+	for _, a := range removes {
+		a.Phase = PhaseMirrorRemove
+		out = append(out, a)
+	}
+	create := func(p string) {
+		var (
+			entryType EntryType
+			size      int64
+			ok        bool
+		)
+		if winnerLocal != nil {
+			var e LocalEntry
+			e, ok = winnerLocal[p]
+			entryType, size = e.EntryType, e.Size
+		} else {
+			var e RemoteEntry
+			e, ok = winnerRemote[p]
+			entryType, size = e.EntryType, e.Size
+		}
+		if !ok {
+			return
+		}
+		a := Action{RelPath: p, EntryType: entryType}
+		switch {
+		case entryType == EntryDir && winnerLocal != nil:
+			a.Phase, a.Type = PhaseMirrorMkdir, ActionMkdirRemote
+		case entryType == EntryDir:
+			a.Phase, a.Type = PhaseMirrorMkdir, ActionMkdirLocal
+		case winnerLocal != nil:
+			a.Phase, a.Type, a.Size = PhaseMirrorTransfer, ActionUpload, size
+		default:
+			a.Phase, a.Type, a.Size = PhaseMirrorTransfer, ActionDownload, size
+		}
+		out = append(out, a)
+	}
+	create(root)
+	prefix := root + "/"
+	for i := sort.SearchStrings(allPaths, prefix); i < len(allPaths) && strings.HasPrefix(allPaths[i], prefix); i++ {
+		create(allPaths[i])
+	}
+	return out
+}
+
+// sortReplacementActions orders replacement actions by phase: removals
+// deepest-first, directory creations shallowest-first, then transfers.
+func sortReplacementActions(actions []Action) {
+	sort.Slice(actions, func(i, j int) bool {
+		left, right := actions[i], actions[j]
+		if left.Phase != right.Phase {
+			return left.Phase < right.Phase
+		}
+		if dl, dr := PathDepth(left.RelPath), PathDepth(right.RelPath); dl != dr {
+			switch left.Phase {
+			case PhaseMirrorRemove:
+				return dl > dr
+			case PhaseMirrorMkdir:
+				return dl < dr
+			}
+		}
+		if left.RelPath != right.RelPath {
+			return left.RelPath < right.RelPath
+		}
+		return left.Type < right.Type
+	})
 }
 
 func checkDeleteGuards(res *DiffResult, baseMap map[string]BaselineEntry, delFileActs []Action, opts DiffOptions) {

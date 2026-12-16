@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -193,13 +194,16 @@ func TestEmptyBaselineTypeReplacementDeleteGuard(t *testing.T) {
 			if run := store.lastRun(); run.Status != RunStatusSuccess || run.DeletedCnt != tc.fileCount+1 {
 				t.Fatalf("approved run = %+v, want successful directory removal", run)
 			}
-			if paths := backend.listPaths(); len(paths) != 0 {
-				t.Fatalf("remote paths after approval = %v, want empty", paths)
+			// The approved run removes the old directory and uploads the file in place.
+			if paths := backend.listPaths(); !slices.Equal(paths, []string{"item"}) {
+				t.Fatalf("remote paths after approval = %v, want [item]", paths)
 			}
-			// The next pass uploads the file after the old directory is gone.
-			runAndWait(t, sched, taskID)
 			if data, ok := backend.readFile("item"); !ok || string(data) != "local replacement" {
 				t.Fatalf("approved replacement = %q, exists=%v, run=%+v", data, ok, store.lastRun())
+			}
+			runAndWait(t, sched, taskID)
+			if run := store.lastRun(); run.Status != RunStatusSuccess || run.UploadedCnt+run.DeletedCnt != 0 {
+				t.Fatalf("follow-up run = %+v, want no further actions", run)
 			}
 		})
 	}
