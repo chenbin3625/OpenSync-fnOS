@@ -37,6 +37,10 @@
 
 <img src="docs/screenshots/mobile.png" alt="移动端界面" width="360">
 
+平板与桌面端同样支持宽屏布局：
+
+<img src="docs/screenshots/tablet.png" alt="平板端界面" width="720">
+
 > 截图中的云盘、目录与文件均为演示数据。
 
 ## 安装
