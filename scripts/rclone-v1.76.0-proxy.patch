@@ -1484,7 +1484,15 @@ index 3b7ddcc0..e435bece 100644
  		_, err := blb.Delete(ctx, &opt)
 --- a/backend/compress/compress.go
 +++ b/backend/compress/compress.go
-@@ -588,15 +588,15 @@
+@@ -32,6 +32,7 @@
+ 	"github.com/rclone/rclone/fs/object"
+ 	"github.com/rclone/rclone/fs/operations"
+ 	"github.com/rclone/rclone/lib/multipart"
++	"github.com/rclone/rclone/lib/random"
+ )
+ 
+ // Globals
+@@ -588,15 +589,15 @@
  
  	fs.Debugf(f, "Target remote doesn't support streaming uploads, creating temporary local file")
  	tempFile, err := os.CreateTemp("", "rclone-press-")
@@ -1503,7 +1511,42 @@ index 3b7ddcc0..e435bece 100644
  	if _, err = io.Copy(tempFile, in); err != nil {
  		return nil, fmt.Errorf("failed to write temporary local file: %w", err)
  	}
-@@ -882,6 +882,9 @@
+@@ -715,11 +716,11 @@
+ 
+ 	mo, err := f.putMetadata(ctx, meta, src, options, putMeta)
+ 
+-	// meta data upload may fail. in this case we try to remove the original object
++	// meta data upload may fail. in this case we try to remove the newly uploaded data object
+ 	if err != nil {
+ 		removeError := dataObject.Remove(ctx)
+ 		if removeError != nil {
+-			return nil, removeError
++			return nil, fmt.Errorf("%w; remove uploaded data %q: %w", err, dataObject.Remote(), removeError)
+ 		}
+ 		return nil, err
+ 	}
+@@ -762,7 +763,19 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	newObj, err := f.putWithCustomFunctions(ctx, in, src, options, f.Fs.Features().PutStream, f.Fs.Put, compressible, mimeType)
++	// When overwriting, a failed metadata upload must not hand the existing
++	// metadata object back to putMetadata, which removes returned objects.
++	putMeta := f.Fs.Put
++	if found {
++		putMeta = func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
++			mo, err := f.Fs.Put(ctx, in, src, options...)
++			if err != nil {
++				return nil, err
++			}
++			return mo, nil
++		}
++	}
++	newObj, err := f.putWithCustomFunctions(ctx, in, src, options, f.Fs.Features().PutStream, putMeta, compressible, mimeType)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -882,6 +895,9 @@
  	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
  	oResult, err := do(ctx, o.Object, newFilename)
  	if err != nil {
@@ -1513,7 +1556,7 @@ index 3b7ddcc0..e435bece 100644
  		return nil, err
  	}
  	return f.newObject(oResult, moResult, o.meta), nil
-@@ -905,6 +908,16 @@
+@@ -905,6 +921,16 @@
  	if !ok {
  		return nil, fs.ErrorCantMove
  	}
@@ -1530,7 +1573,7 @@ index 3b7ddcc0..e435bece 100644
  	// We might be trying to overwrite a file with a newer version but due to size difference the name
  	// is different. Therefore we have to remove the old file first (if it exists).
  	dstFile, err := f.NewObject(ctx, remote)
-@@ -919,11 +932,6 @@
+@@ -919,11 +945,6 @@
  	}
  
  	// Move metadata
@@ -1542,7 +1585,7 @@ index 3b7ddcc0..e435bece 100644
  	moResult, err := do(ctx, o.mo, newFilename)
  	if err != nil {
  		return nil, err
-@@ -933,6 +941,13 @@
+@@ -933,6 +954,13 @@
  	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
  	oResult, err := do(ctx, o.Object, newFilename)
  	if err != nil {
@@ -1556,6 +1599,105 @@ index 3b7ddcc0..e435bece 100644
  		return nil, err
  	}
  	return f.newObject(oResult, moResult, o.meta), nil
+@@ -1173,14 +1201,24 @@
+ }
+ 
+ // Update in to the object with the modTime given of the given size
++//
++// The previous version must stay readable if any step fails. The new data is
++// written before the metadata is overwritten in place, and the metadata object
++// is never removed on failure. When the new data object would reuse the name
++// of the previous one (same size and mode, or both uncompressed) the previous
++// data is first moved to a backup name, and moved back if the update fails.
+ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
+ 	err = o.loadMetadataIfNotLoaded(ctx) // Loads metadata object too
+ 	if err != nil {
+ 		return err
+ 	}
+-	// Function that updates metadata object
++	// Function that updates metadata object. It must not return the existing
++	// metadata object on failure, as callers remove returned objects on error.
+ 	updateMeta := func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+-		return o.mo, o.mo.Update(ctx, in, src, options...)
++		if err := o.mo.Update(ctx, in, src, options...); err != nil {
++			return nil, err
++		}
++		return o.mo, nil
+ 	}
+ 
+ 	in, compressible, mimeType, err := checkCompressAndType(in, o.meta.Mode, o.f.modeHandler)
+@@ -1188,30 +1226,39 @@
+ 		return err
+ 	}
+ 
+-	// Since we are storing the filesize in the name the new object may have different name than the old
+-	// We'll make sure to delete the old object in this case
+-	var newObject *Object
+ 	origName := o.Remote()
+-	if o.meta.Mode != Uncompressed || compressible {
+-		newObject, err = o.f.putWithCustomFunctions(ctx, in, o.f.wrapInfo(src, origName, src.Size()), options, o.f.Fs.Put, updateMeta, compressible, mimeType)
++	oldData := o.Object
++	var backup fs.Object
++	if o.f.dataName(origName, src.Size(), compressible) == oldData.Remote() {
++		backup, err = operations.Move(ctx, o.f.Fs, nil, makeBackupName(oldData.Remote()), oldData)
+ 		if err != nil {
+-			return err
++			return fmt.Errorf("couldn't move previous data aside: %w", err)
+ 		}
+-		if newObject.Object.Remote() != o.Object.Remote() {
+-			if removeErr := o.Object.Remove(ctx); removeErr != nil {
+-				return removeErr
+-			}
++		if backup == nil {
++			return errors.New("couldn't move previous data aside")
+ 		}
+-	} else {
+-		// We can only support update when BOTH the old and the new object are uncompressed because only then
+-		// the filesize will be known beforehand and name will stay the same
+-		update := func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+-			return o.Object, o.Object.Update(ctx, in, src, options...)
++	}
++	newObject, err := o.f.putWithCustomFunctions(ctx, in, o.f.wrapInfo(src, origName, src.Size()), options, o.f.Fs.Put, updateMeta, compressible, mimeType)
++	if err != nil {
++		if backup != nil {
++			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
++			defer cancel()
++			restored, restoreErr := operations.Move(restoreCtx, o.f.Fs, nil, oldData.Remote(), backup)
++			if restoreErr != nil {
++				return fmt.Errorf("%w; restore previous data from %q: %w", err, backup.Remote(), restoreErr)
++			}
++			o.Object = restored
+ 		}
+-		// If we are, just update the object and metadata
+-		newObject, err = o.f.putWithCustomFunctions(ctx, in, src, options, update, updateMeta, compressible, mimeType)
+-		if err != nil {
+-			return err
++		return err
++	}
++	// The new version is committed; drop the previous data object.
++	if backup != nil {
++		if removeErr := backup.Remove(ctx); removeErr != nil {
++			fs.Errorf(backup, "Failed to remove previous data: %v", removeErr)
++		}
++	} else if newObject.Object.Remote() != oldData.Remote() {
++		if removeErr := oldData.Remove(ctx); removeErr != nil {
++			return removeErr
+ 		}
+ 	}
+ 	// Update object metadata and return
+@@ -1221,6 +1268,12 @@
+ 	return nil
+ }
+ 
++// makeBackupName returns a temporary name for a data object being replaced.
++// The name never parses as a data or metadata file, so listings skip it.
++func makeBackupName(dataName string) string {
++	return dataName + ".rclone-press-backup-" + random.String(8)
++}
++
+ // This will initialize the variables of a new press Object. The metadata object, mo, and metadata struct, meta, must be specified.
+ func (f *Fs) newObject(o fs.Object, mo fs.Object, meta *ObjectMetadata) *Object {
+ 	if o == nil {
 --- /dev/null
 +++ b/backend/compress/rollback_test.go
 @@ -0,0 +1,106 @@
@@ -1663,5 +1805,252 @@ index 3b7ddcc0..e435bece 100644
 +	got, err := f.Move(context.Background(), src, "a")
 +	if err != nil || got != src || !m.entries[md] || !m.entries[data] {
 +		t.Errorf("self move err=%v, entries=%v", err, m.entries)
++	}
++}
+--- /dev/null
++++ b/backend/compress/overwrite_test.go
+@@ -0,0 +1,244 @@
++package compress
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"sort"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/hash"
++	"github.com/rclone/rclone/fs/object"
++)
++
++var errMetaRejected = errors.New("metadata write rejected")
++
++// memFs is an in-memory wrapped remote. Writes to ".json" names fail while
++// failMeta is set, mirroring a server that rejects metadata uploads but still
++// allows deletes.
++type memFs struct {
++	mu       sync.Mutex
++	files    map[string][]byte
++	failMeta bool
++}
++
++type memObject struct {
++	f      *memFs
++	remote string
++}
++
++func (m *memFs) Name() string             { return "mem" }
++func (m *memFs) Root() string             { return "" }
++func (m *memFs) String() string           { return "mem" }
++func (m *memFs) Precision() time.Duration { return time.Second }
++func (m *memFs) Hashes() hash.Set         { return hash.Set(hash.None) }
++func (m *memFs) Features() *fs.Features {
++	return &fs.Features{Move: m.move}
++}
++func (m *memFs) List(context.Context, string) (fs.DirEntries, error) { return nil, nil }
++func (m *memFs) Mkdir(context.Context, string) error                 { return nil }
++func (m *memFs) Rmdir(context.Context, string) error                 { return nil }
++
++func (m *memFs) NewObject(_ context.Context, remote string) (fs.Object, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if _, ok := m.files[remote]; !ok {
++		return nil, fs.ErrorObjectNotFound
++	}
++	return &memObject{f: m, remote: remote}, nil
++}
++
++func (m *memFs) write(remote string, in io.Reader) error {
++	data, err := io.ReadAll(in)
++	if err != nil {
++		return err
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.failMeta && strings.HasSuffix(remote, metaFileExt) {
++		return errMetaRejected
++	}
++	m.files[remote] = data
++	return nil
++}
++
++func (m *memFs) Put(_ context.Context, in io.Reader, src fs.ObjectInfo, _ ...fs.OpenOption) (fs.Object, error) {
++	o := &memObject{f: m, remote: src.Remote()}
++	return o, m.write(src.Remote(), in)
++}
++
++func (m *memFs) move(_ context.Context, src fs.Object, remote string) (fs.Object, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	data, ok := m.files[src.Remote()]
++	if !ok {
++		return nil, fs.ErrorObjectNotFound
++	}
++	delete(m.files, src.Remote())
++	m.files[remote] = data
++	return &memObject{f: m, remote: remote}, nil
++}
++
++func (m *memFs) names() []string {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	var out []string
++	for k := range m.files {
++		out = append(out, k)
++	}
++	sort.Strings(out)
++	return out
++}
++
++func (o *memObject) Fs() fs.Info                                 { return o.f }
++func (o *memObject) String() string                              { return o.remote }
++func (o *memObject) Remote() string                              { return o.remote }
++func (o *memObject) ModTime(context.Context) time.Time           { return time.Unix(0, 0) }
++func (o *memObject) Storable() bool                              { return true }
++func (o *memObject) SetModTime(context.Context, time.Time) error { return nil }
++func (o *memObject) Hash(context.Context, hash.Type) (string, error) {
++	return "", hash.ErrUnsupported
++}
++func (o *memObject) Size() int64 {
++	o.f.mu.Lock()
++	defer o.f.mu.Unlock()
++	return int64(len(o.f.files[o.remote]))
++}
++func (o *memObject) Open(_ context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
++	o.f.mu.Lock()
++	data, ok := o.f.files[o.remote]
++	o.f.mu.Unlock()
++	if !ok {
++		return nil, fs.ErrorObjectNotFound
++	}
++	var offset, limit int64 = 0, -1
++	for _, option := range options {
++		switch x := option.(type) {
++		case *fs.RangeOption:
++			offset, limit = x.Decode(int64(len(data)))
++		case *fs.SeekOption:
++			offset = x.Offset
++		}
++	}
++	data = data[offset:]
++	if limit >= 0 && limit < int64(len(data)) {
++		data = data[:limit]
++	}
++	return io.NopCloser(bytes.NewReader(data)), nil
++}
++func (o *memObject) Update(_ context.Context, in io.Reader, _ fs.ObjectInfo, _ ...fs.OpenOption) error {
++	return o.f.write(o.remote, in)
++}
++func (o *memObject) Remove(context.Context) error {
++	o.f.mu.Lock()
++	defer o.f.mu.Unlock()
++	delete(o.f.files, o.remote)
++	return nil
++}
++
++func newOverwriteFs(t *testing.T, mode int) (*Fs, *memFs) {
++	t.Helper()
++	m := &memFs{files: map[string][]byte{}}
++	f := &Fs{Fs: m, name: "press", mode: mode, opt: Options{CompressionLevel: -1, RAMCacheLimit: 20 * 1024 * 1024}}
++	switch mode {
++	case Gzip:
++		f.modeHandler = &gzipModeHandler{}
++		f.opt.CompressionMode = "gzip"
++	case Zstd:
++		f.modeHandler = &zstdModeHandler{}
++		f.opt.CompressionMode = "zstd"
++		f.opt.CompressionLevel = 1
++	}
++	return f, m
++}
++
++func putFile(ctx context.Context, t *testing.T, f *Fs, remote string, data []byte) {
++	t.Helper()
++	src := object.NewStaticObjectInfo(remote, time.Now(), int64(len(data)), true, nil, nil)
++	if _, err := f.Put(ctx, bytes.NewReader(data), src); err != nil {
++		t.Fatalf("put %s: %v", remote, err)
++	}
++}
++
++func readFile(ctx context.Context, t *testing.T, f *Fs, remote string) []byte {
++	t.Helper()
++	o, err := f.NewObject(ctx, remote)
++	if err != nil {
++		t.Fatalf("previous version is no longer readable: %v", err)
++	}
++	rc, err := o.Open(ctx)
++	if err != nil {
++		t.Fatalf("open previous version: %v", err)
++	}
++	defer func() { _ = rc.Close() }()
++	got, err := io.ReadAll(rc)
++	if err != nil {
++		t.Fatalf("read previous version: %v", err)
++	}
++	return got
++}
++
++// A failed metadata write while overwriting must leave the previous version
++// intact, whether or not the new data object gets a different name.
++func TestOverwriteKeepsPreviousVersionWhenMetadataFails(t *testing.T) {
++	compressible := func(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
++	random := func(n int) []byte {
++		out := make([]byte, n)
++		x := uint32(2463534242)
++		for i := range out {
++			x ^= x << 13
++			x ^= x >> 17
++			x ^= x << 5
++			out[i] = byte(x)
++		}
++		return out
++	}
++	for _, tc := range []struct {
++		name     string
++		mode     int
++		old, new []byte
++	}{
++		{"gzip different size", Gzip, compressible('a', 8192), compressible('b', 9000)},
++		{"gzip same size", Gzip, compressible('a', 8192), compressible('b', 8192)},
++		{"zstd same size", Zstd, compressible('a', 8192), compressible('b', 8192)},
++		{"uncompressed to uncompressed", Gzip, random(8192), random(8192)[1:]},
++		{"compressed to uncompressed", Gzip, compressible('a', 8192), random(8192)},
++		{"uncompressed to compressed", Gzip, random(8192), compressible('b', 8192)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := context.Background()
++			f, m := newOverwriteFs(t, tc.mode)
++			putFile(ctx, t, f, "dir/file.txt", tc.old)
++			before := m.names()
++
++			m.failMeta = true
++			src := object.NewStaticObjectInfo("dir/file.txt", time.Now(), int64(len(tc.new)), true, nil, nil)
++			if _, err := f.Put(ctx, bytes.NewReader(tc.new), src); !errors.Is(err, errMetaRejected) {
++				t.Fatalf("overwrite error = %v, want %v", err, errMetaRejected)
++			}
++			m.failMeta = false
++
++			if after := m.names(); strings.Join(after, ",") != strings.Join(before, ",") {
++				t.Fatalf("remote objects changed from %v to %v", before, after)
++			}
++			if got := readFile(ctx, t, f, "dir/file.txt"); !bytes.Equal(got, tc.old) {
++				t.Fatalf("previous content changed: got %d bytes", len(got))
++			}
++
++			// A later successful overwrite replaces the previous version and
++			// leaves no backup or stale data objects behind.
++			putFile(ctx, t, f, "dir/file.txt", tc.new)
++			if got := readFile(ctx, t, f, "dir/file.txt"); !bytes.Equal(got, tc.new) {
++				t.Fatalf("new content mismatch: got %d bytes", len(got))
++			}
++			if names := m.names(); len(names) != 2 {
++				t.Fatalf("expected data and metadata objects only, got %v", names)
++			}
++		})
 +	}
 +}

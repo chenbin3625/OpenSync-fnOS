@@ -32,6 +32,7 @@ import (
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/multipart"
+	"github.com/rclone/rclone/lib/random"
 )
 
 // Globals
@@ -715,11 +716,11 @@ func (f *Fs) putWithCustomFunctions(ctx context.Context, in io.Reader, src fs.Ob
 
 	mo, err := f.putMetadata(ctx, meta, src, options, putMeta)
 
-	// meta data upload may fail. in this case we try to remove the original object
+	// meta data upload may fail. in this case we try to remove the newly uploaded data object
 	if err != nil {
 		removeError := dataObject.Remove(ctx)
 		if removeError != nil {
-			return nil, removeError
+			return nil, fmt.Errorf("%w; remove uploaded data %q: %w", err, dataObject.Remote(), removeError)
 		}
 		return nil, err
 	}
@@ -762,7 +763,19 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 	if err != nil {
 		return nil, err
 	}
-	newObj, err := f.putWithCustomFunctions(ctx, in, src, options, f.Fs.Features().PutStream, f.Fs.Put, compressible, mimeType)
+	// When overwriting, a failed metadata upload must not hand the existing
+	// metadata object back to putMetadata, which removes returned objects.
+	putMeta := f.Fs.Put
+	if found {
+		putMeta = func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+			mo, err := f.Fs.Put(ctx, in, src, options...)
+			if err != nil {
+				return nil, err
+			}
+			return mo, nil
+		}
+	}
+	newObj, err := f.putWithCustomFunctions(ctx, in, src, options, f.Fs.Features().PutStream, putMeta, compressible, mimeType)
 	if err != nil {
 		return nil, err
 	}
@@ -1188,14 +1201,24 @@ type ReadCloserWrapper struct {
 }
 
 // Update in to the object with the modTime given of the given size
+//
+// The previous version must stay readable if any step fails. The new data is
+// written before the metadata is overwritten in place, and the metadata object
+// is never removed on failure. When the new data object would reuse the name
+// of the previous one (same size and mode, or both uncompressed) the previous
+// data is first moved to a backup name, and moved back if the update fails.
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
 	err = o.loadMetadataIfNotLoaded(ctx) // Loads metadata object too
 	if err != nil {
 		return err
 	}
-	// Function that updates metadata object
+	// Function that updates metadata object. It must not return the existing
+	// metadata object on failure, as callers remove returned objects on error.
 	updateMeta := func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-		return o.mo, o.mo.Update(ctx, in, src, options...)
+		if err := o.mo.Update(ctx, in, src, options...); err != nil {
+			return nil, err
+		}
+		return o.mo, nil
 	}
 
 	in, compressible, mimeType, err := checkCompressAndType(in, o.meta.Mode, o.f.modeHandler)
@@ -1203,30 +1226,39 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 
-	// Since we are storing the filesize in the name the new object may have different name than the old
-	// We'll make sure to delete the old object in this case
-	var newObject *Object
 	origName := o.Remote()
-	if o.meta.Mode != Uncompressed || compressible {
-		newObject, err = o.f.putWithCustomFunctions(ctx, in, o.f.wrapInfo(src, origName, src.Size()), options, o.f.Fs.Put, updateMeta, compressible, mimeType)
+	oldData := o.Object
+	var backup fs.Object
+	if o.f.dataName(origName, src.Size(), compressible) == oldData.Remote() {
+		backup, err = operations.Move(ctx, o.f.Fs, nil, makeBackupName(oldData.Remote()), oldData)
 		if err != nil {
-			return err
+			return fmt.Errorf("couldn't move previous data aside: %w", err)
 		}
-		if newObject.Object.Remote() != o.Object.Remote() {
-			if removeErr := o.Object.Remove(ctx); removeErr != nil {
-				return removeErr
+		if backup == nil {
+			return errors.New("couldn't move previous data aside")
+		}
+	}
+	newObject, err := o.f.putWithCustomFunctions(ctx, in, o.f.wrapInfo(src, origName, src.Size()), options, o.f.Fs.Put, updateMeta, compressible, mimeType)
+	if err != nil {
+		if backup != nil {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			restored, restoreErr := operations.Move(restoreCtx, o.f.Fs, nil, oldData.Remote(), backup)
+			if restoreErr != nil {
+				return fmt.Errorf("%w; restore previous data from %q: %w", err, backup.Remote(), restoreErr)
 			}
+			o.Object = restored
 		}
-	} else {
-		// We can only support update when BOTH the old and the new object are uncompressed because only then
-		// the filesize will be known beforehand and name will stay the same
-		update := func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-			return o.Object, o.Object.Update(ctx, in, src, options...)
+		return err
+	}
+	// The new version is committed; drop the previous data object.
+	if backup != nil {
+		if removeErr := backup.Remove(ctx); removeErr != nil {
+			fs.Errorf(backup, "Failed to remove previous data: %v", removeErr)
 		}
-		// If we are, just update the object and metadata
-		newObject, err = o.f.putWithCustomFunctions(ctx, in, src, options, update, updateMeta, compressible, mimeType)
-		if err != nil {
-			return err
+	} else if newObject.Object.Remote() != oldData.Remote() {
+		if removeErr := oldData.Remove(ctx); removeErr != nil {
+			return removeErr
 		}
 	}
 	// Update object metadata and return
@@ -1234,6 +1266,12 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	o.meta = newObject.meta
 	o.size = newObject.size
 	return nil
+}
+
+// makeBackupName returns a temporary name for a data object being replaced.
+// The name never parses as a data or metadata file, so listings skip it.
+func makeBackupName(dataName string) string {
+	return dataName + ".rclone-press-backup-" + random.String(8)
 }
 
 // This will initialize the variables of a new press Object. The metadata object, mo, and metadata struct, meta, must be specified.
