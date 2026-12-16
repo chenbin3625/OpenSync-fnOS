@@ -49,7 +49,9 @@ func TestFPKLaunchSetsInMemoryRcloneConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher := "#!/bin/bash\nexec " + strconv.Quote(testBinary) + " -test.run=^TestFPKLaunchHelper$ -- \"$@\"\n"
+	// exec -a keeps argv[0] as the installed path, as a real launch would, so the
+	// start script's PID ownership check recognises the helper process.
+	launcher := "#!/bin/bash\nexec -a \"$0\" " + strconv.Quote(testBinary) + " -test.run=^TestFPKLaunchHelper$ -- \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "bin", "opensync"), []byte(launcher), 0o700); err != nil {
 		t.Fatal(err)
 	}
