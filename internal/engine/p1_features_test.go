@@ -624,6 +624,71 @@ func TestDownloadHashMismatchPreservesExistingFile(t *testing.T) {
 	}
 }
 
+func TestBaiduPanDownloadListMD5Mismatch(t *testing.T) {
+	const name, content = "archive.bin", "new-content"
+	listSum, actualSum := md5.Sum([]byte("wrong-value")), md5.Sum([]byte(content))
+	listMD5, actualMD5 := hex.EncodeToString(listSum[:]), hex.EncodeToString(actualSum[:])
+	for _, tc := range []struct {
+		name, id, sum string
+		resume, valid bool
+	}{
+		{"verified by filemetas", "42", actualMD5, false, true},
+		{"verified after resume", "42", actualMD5, true, true},
+		{"different file", "43", actualMD5, false, false},
+		{"both checksums disagree", "42", listMD5, false, false},
+		{"missing filemetas", "", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeLocalFile(t, root, name, "original")
+			backend := newCustomTestBackend(provider.DefaultCapabilities(provider.DriverBaiduPan))
+			backend.openFn = func(_ context.Context, _ string, offset int64) (io.ReadCloser, error) {
+				if tc.resume && backend.openCalls.Load() == 1 {
+					return &truncatedErrorReader{data: []byte(content[:4]), err: io.ErrUnexpectedEOF}, nil
+				}
+				if tc.resume && offset != 4 {
+					t.Errorf("resumed at %d, want 4", offset)
+				}
+				rc := io.NopCloser(strings.NewReader(content[offset:]))
+				if tc.sum == "" {
+					return rc, nil
+				}
+				return &provider.BaiduPanDownload{ReadCloser: rc, RemoteID: tc.id, MD5: tc.sum}, nil
+			}
+			store := newMockStateStore()
+			exec := NewExecutor(store, nil, nil, nil, nil, nil)
+			exec.retryBaseBackoff = time.Millisecond
+			task := TaskSpec{ID: "task", LocalPath: root, RemoteDriver: string(provider.DriverBaiduPan)}
+			run := &RunRecord{ID: "run", TaskID: task.ID}
+			diff := DiffResult{Actions: []Action{{Phase: PhaseTransfer, Type: ActionDownload, RelPath: name}}}
+			remote := map[string]RemoteEntry{name: {RemoteID: "42", Size: int64(len(content)), EntryType: EntryFile, HashAlgo: "md5", Hash: listMD5}}
+			_, err := exec.Execute(context.Background(), task, run, backend, diff, nil, remote, nil)
+			if (err == nil) != tc.valid {
+				t.Errorf("download error = %v, want success = %v", err, tc.valid)
+			}
+			wantCalls := int32(1)
+			if tc.resume {
+				wantCalls++
+			}
+			if got := backend.openCalls.Load(); got != wantCalls {
+				t.Errorf("download attempts = %d, want %d", got, wantCalls)
+			}
+			want := "original"
+			if tc.valid {
+				want = content
+				baseline, _ := store.LoadBaseline(context.Background(), task.ID)
+				state, _ := classifyRemoteFile(remote[name], baseline[name], ProviderCaps{})
+				if state != sideUnchanged || baseline[name].LocalHash != actualMD5 {
+					t.Errorf("unexpected baseline after download: %+v", baseline[name])
+				}
+			}
+			if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
+				t.Fatalf("download = %q, %v; want %q", got, err, want)
+			}
+		})
+	}
+}
+
 func TestFailedTransferSkipsDeletions(t *testing.T) {
 	root := t.TempDir()
 	writeLocalFile(t, root, "old.txt", "original")

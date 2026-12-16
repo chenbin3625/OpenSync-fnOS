@@ -2557,8 +2557,18 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 		}
 	}
 	if verifyHash && !strings.EqualFold(localHash, remoteHash) {
-		_ = s.localRoot.Remove(tmpName)
-		return stagedDownload{}, fmt.Errorf("download %q content hash mismatch", relPath)
+		if !transformed && remoteHashAlgo == provider.HashMD5 && s.task.RemoteDriver == string(provider.DriverBaiduPan) {
+			// Keep the list hash for subsequent scans. Only accept an alternative
+			// checksum from the download link for the same file.
+			dl, ok := rc.(*provider.BaiduPanDownload)
+			if !ok || !sizeKnown || remMeta.RemoteID == "" || dl.RemoteID != remMeta.RemoteID || dl.MD5 != localHash {
+				_ = s.localRoot.Remove(tmpName)
+				return stagedDownload{}, &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘 MD5 校验失败，已停止本轮重试", relPath)}
+			}
+		} else {
+			_ = s.localRoot.Remove(tmpName)
+			return stagedDownload{}, fmt.Errorf("download %q content hash mismatch", relPath)
+		}
 	}
 	if !hasRem {
 		remMeta.Size = totalWritten

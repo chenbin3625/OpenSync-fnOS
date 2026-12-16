@@ -243,8 +243,15 @@ func (c *Client) openOfficial(ctx context.Context, absPath string, offset int64)
 		return nil, fmt.Errorf("%w: empty dlink for %q", provider.ErrNotFound, absPath)
 	}
 
-	dlink := strings.TrimSpace(metaResp.List[0].Dlink)
-	return c.downloadWithAuthRetry(ctx, dlink, DefaultOfficialDownloadUA, offset, true)
+	meta := metaResp.List[0]
+	rc, err := c.downloadWithAuthRetry(ctx, strings.TrimSpace(meta.Dlink), DefaultOfficialDownloadUA, offset, true)
+	if err != nil {
+		return nil, err
+	}
+	if sum := normalizeMD5(meta.MD5); sum != "" && meta.FsID == f.FsID && meta.Size == f.Size {
+		return &provider.BaiduPanDownload{ReadCloser: rc, RemoteID: strconv.FormatInt(meta.FsID, 10), MD5: sum}, nil
+	}
+	return rc, nil
 }
 
 func (c *Client) openCrack(ctx context.Context, absPath string, offset int64) (io.ReadCloser, error) {
