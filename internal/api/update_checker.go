@@ -460,11 +460,6 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 	}
 
 	latestVer := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(gh.TagName), "v"), "V")
-	// These releases still use a root service on fnOS.
-	if currentVer == "0.0.57" && CompareVersions(latestVer, "0.32.0") <= 0 {
-		baseRes.Error = "当前正式版仍以 root 运行，暂不可从应用内升级"
-		return baseRes, false
-	}
 	allowLocalHTTP := strings.TrimSpace(s.updateAPIBaseURL) != ""
 	assets := make([]ReleaseAsset, 0, len(gh.Assets))
 	for _, a := range gh.Assets {

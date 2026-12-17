@@ -85,27 +85,27 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 			apiHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tag_name":     "v0.32.1",
-				"name":         "opensync v0.32.1",
+				"tag_name":     "v0.32.0",
+				"name":         "opensync v0.32.0",
 				"body":         "## Highlights\n- Auto update checker",
-				"html_url":     "https://github.com/" + config.GitHubRepo + "/releases/tag/v0.32.1",
+				"html_url":     "https://github.com/" + config.GitHubRepo + "/releases/tag/v0.32.0",
 				"published_at": "2026-12-08T08:00:00Z",
 				"assets": []map[string]any{
 					{
-						"name":                 "opensync-0.32.1-x86.fpk",
+						"name":                 "opensync-0.32.0-x86.fpk",
 						"size":                 11,
-						"browser_download_url": mockServer.URL + "/download/opensync-0.32.1-x86.fpk",
+						"browser_download_url": mockServer.URL + "/download/opensync-0.32.0-x86.fpk",
 						"content_type":         "application/octet-stream",
 					},
 					{
-						"name":                 "opensync-0.32.1-arm.fpk",
+						"name":                 "opensync-0.32.0-arm.fpk",
 						"size":                 11,
-						"browser_download_url": mockServer.URL + "/download/opensync-0.32.1-arm.fpk",
+						"browser_download_url": mockServer.URL + "/download/opensync-0.32.0-arm.fpk",
 						"content_type":         "application/octet-stream",
 					},
 				},
 			})
-		case "/download/opensync-0.32.1-x86.fpk":
+		case "/download/opensync-0.32.0-x86.fpk":
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write([]byte("fake-fpk-ok"))
 		default:
@@ -139,10 +139,10 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if !env.Data.HasUpdate || env.Data.LatestVersion != "0.32.1" || env.Data.TagName != "v0.32.1" {
+	if !env.Data.HasUpdate || env.Data.LatestVersion != "0.32.0" || env.Data.TagName != "v0.32.0" {
 		t.Fatalf("unexpected update result: %+v", env.Data)
 	}
-	if env.Data.RecommendedAsset == nil || env.Data.RecommendedAsset.Name != "opensync-0.32.1-x86.fpk" {
+	if env.Data.RecommendedAsset == nil || env.Data.RecommendedAsset.Name != "opensync-0.32.0-x86.fpk" {
 		t.Fatalf("unexpected recommended asset: %+v", env.Data.RecommendedAsset)
 	}
 	if apiHits.Load() != 1 {
@@ -168,14 +168,14 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 
 	// 4. Download known asset succeeds and streams content.
 	dlRec := httptest.NewRecorder()
-	handler.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=opensync-0.32.1-x86.fpk", nil))
+	handler.ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=opensync-0.32.0-x86.fpk", nil))
 	if dlRec.Code != http.StatusOK {
 		t.Fatalf("download status = %d, body = %s", dlRec.Code, dlRec.Body.String())
 	}
 	if dlRec.Body.String() != "fake-fpk-ok" {
 		t.Fatalf("download body = %q, want %q", dlRec.Body.String(), "fake-fpk-ok")
 	}
-	if cd := dlRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "opensync-0.32.1-x86.fpk") {
+	if cd := dlRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "opensync-0.32.0-x86.fpk") {
 		t.Fatalf("unexpected Content-Disposition: %q", cd)
 	}
 
@@ -190,26 +190,6 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 	handler.ServeHTTP(missingRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=nonexistent.fpk", nil))
 	if missingRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown asset, got %d", missingRec.Code)
-	}
-}
-
-func TestStoreReviewVersionBlocksRootRelease(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"tag_name":"v0.32.0","assets":[{"name":"opensync-0.32.0-x86.fpk","browser_download_url":"https://github.com/chenbin3625/OpenSync-fnOS/releases/download/v0.32.0/opensync-0.32.0-x86.fpk"}]}`))
-	}))
-	t.Cleanup(upstream.Close)
-	srv, _ := setupTestServer(t, true)
-	srv.updateAPIBaseURL = upstream.URL
-	srv.updateVersionOverride = "0.0.57"
-
-	res := srv.CheckForUpdate(t.Context(), true)
-	if res.HasUpdate || len(res.Assets) != 0 || res.RecommendedAsset != nil || res.Error == "" {
-		t.Fatalf("updater exposed a release that runs as root: %+v", res)
-	}
-	response := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=opensync-0.32.0-x86.fpk", nil))
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("blocked download returned %d: %s", response.Code, response.Body.String())
 	}
 }
 
