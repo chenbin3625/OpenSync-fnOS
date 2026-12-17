@@ -812,19 +812,17 @@ export default function OverviewTab({
           style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
           {hasOverallProgress && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '0 2px' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
-                <Text size="small" type="tertiary">
+            <div className="cs-overview-progress">
+              <div className="cs-overview-progress-head">
+                <Text
+                  size="small"
+                  type="tertiary"
+                  className="cs-overview-progress-files"
+                  ellipsis={{ showTooltip: true }}
+                >
                   整体进度 · {overallProgress.filesDone}/{overallProgress.filesTotal} 个文件
                 </Text>
-                <Text size="small" type="tertiary" className="cs-mono">
+                <Text size="small" type="tertiary" className="cs-mono cs-overview-progress-meta">
                   {formatBytes(overallProgress.bytesDone)} / {formatBytes(overallProgress.bytesTotal)}
                   {combinedSpeedBps > 0 ? ` · ${formatSpeed(combinedSpeedBps)}` : ''}
                 </Text>
@@ -836,7 +834,7 @@ export default function OverviewTab({
             <List
               size="small"
               bordered
-              style={{ maxHeight: isWide ? 280 : 220, overflowY: 'auto' }}
+              className="cs-overview-list cs-overview-queue-list"
               dataSource={remoteTransfers}
               renderItem={(tr) => {
                 const pct =
@@ -848,39 +846,23 @@ export default function OverviewTab({
                     key={`${tr.task_id}-${tr.rel_path}-${tr.direction}`}
                     style={{ padding: '8px 10px' }}
                     main={
-                      <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            minWidth: 0,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-                            {tr.direction === 'upload' ? (
-                              <IconArrowUp size="small" style={{ color: 'var(--semi-color-primary)', flexShrink: 0 }} />
-                            ) : (
-                              <IconArrowDown size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
-                            )}
-                            <Text
-                              className="cs-mono"
-                              ellipsis={{ showTooltip: true }}
-                              style={{ minWidth: 0, flex: 1 }}
-                            >
-                              {tr.rel_path}
-                            </Text>
-                          </div>
+                      <div className="cs-overview-queue-item">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          {tr.direction === 'upload' ? (
+                            <IconArrowUp size="small" style={{ color: 'var(--semi-color-primary)', flexShrink: 0 }} />
+                          ) : (
+                            <IconArrowDown size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
+                          )}
+                          <Text
+                            className="cs-mono"
+                            ellipsis={{ showTooltip: true }}
+                            style={{ minWidth: 0, flex: 1 }}
+                          >
+                            {tr.rel_path}
+                          </Text>
                         </div>
                         <Progress percent={pct} size="small" />
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                          }}
-                        >
+                        <div className="cs-overview-queue-meta">
                           <Text size="small" type="tertiary" className="cs-mono">
                             {formatBytes(tr.bytes_done)} / {formatBytes(tr.bytes_total)}
                           </Text>
@@ -960,8 +942,8 @@ export default function OverviewTab({
             <List
               size="small"
               bordered
-              style={{ maxHeight: isWide ? 340 : 268, overflowY: 'auto' }}
-              dataSource={tasks.slice(0, isWide ? 10 : 6)}
+              className="cs-overview-list cs-overview-task-list"
+              dataSource={tasks}
               renderItem={(task) => {
                 const modeLabel = SYNOLOGY_MODE_LABELS[task.mode]?.short ?? task.mode;
                 const isRun = ['running', 'scanning', 'diffing'].includes(task.status);
@@ -1016,21 +998,19 @@ export default function OverviewTab({
                           return (
                             <div
                               key={`${task.id}-${progress.direction}`}
-                              style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 6 }}
+                              className="cs-overview-task-progress"
                             >
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: 8,
-                                }}
-                              >
-                                <Text size="small" type="tertiary">
+                              <div className="cs-overview-task-progress-head">
+                                <Text
+                                  size="small"
+                                  type="tertiary"
+                                  className="cs-overview-task-progress-files"
+                                  ellipsis={{ showTooltip: true }}
+                                >
                                   {progress.direction === 'upload' ? '上传' : '下载'}{' '}
                                   {progress.files_done}/{progress.files_total} · {pct}%
                                 </Text>
-                                <Text size="small" type="tertiary" className="cs-mono">
+                                <Text size="small" type="tertiary" className="cs-mono cs-overview-task-progress-bytes">
                                   {formatBytes(progress.bytes_done)} / {formatBytes(progress.bytes_total)}
                                 </Text>
                               </div>

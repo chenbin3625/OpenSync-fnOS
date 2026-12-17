@@ -3461,3 +3461,87 @@ h4.semi-typography.cs-kpi-value {
     gap: 4px 12px;
   }
 }
+
+/* =========================================================
+   Overview Queue / Task Lists & Progress Rows
+   ========================================================= */
+
+.cs-overview-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 2px;
+  min-width: 0;
+}
+
+.cs-overview-progress-head,
+.cs-overview-task-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cs-overview-progress-files,
+.cs-overview-task-progress-files {
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: nowrap;
+}
+
+.cs-overview-progress-meta,
+.cs-overview-task-progress-bytes {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.cs-overview-list.semi-list {
+  overflow: visible;
+}
+
+.cs-overview-list .semi-list-items,
+.cs-overview-list .semi-list-item,
+.cs-overview-list .semi-list-item-body {
+  min-width: 0;
+}
+
+.cs-overview-list .semi-list-item-body {
+  width: 100%;
+}
+
+.cs-overview-list .semi-list-item-body-main {
+  min-width: 0;
+  flex: 1;
+  width: 100%;
+}
+
+.cs-overview-queue-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.cs-overview-queue-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cs-overview-queue-meta > .semi-typography,
+.cs-overview-task-progress-bytes {
+  white-space: nowrap;
+}
+
+.cs-overview-task-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  min-width: 0;
+}
