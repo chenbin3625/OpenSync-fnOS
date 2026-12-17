@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-# Post-upgrade hook preserves existing state.db and master.key (including upgrades from
-# run-as: package to run-as: root) while ensuring runtime directory layout and safe modes.
+# Post-upgrade hook preserves existing state.db and master.key while ensuring
+# the runtime directory layout and safe modes.
 
 fail() {
     local msg="$1"

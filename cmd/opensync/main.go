@@ -66,6 +66,10 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
+	if os.Geteuid() == 0 {
+		slog.Error("OpenSync must run as an unprivileged user")
+		os.Exit(1)
+	}
 	if !devMode && strings.TrimSpace(socketPath) == "" {
 		slog.Error("production mode requires the fnOS gateway Unix socket")
 		os.Exit(1)

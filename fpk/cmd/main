@@ -73,6 +73,9 @@ is_running() {
 
 case "${1:-}" in
     start)
+        if (( EUID == 0 )) || [[ -n "${TRIM_UID:-}" && "${TRIM_UID}" != "${EUID}" ]]; then
+            fail "OpenSync 必须以 fnOS 分配的应用专用用户启动"
+        fi
         if is_running; then
             exit 0
         fi
@@ -80,6 +83,7 @@ case "${1:-}" in
             fail "opensync 可执行文件缺失或无执行权限：${BIN}"
         fi
 
+        umask 077
         mkdir -p "${VAR_DIR}/logs" "${ETC_DIR}" || fail "无法创建运行目录：${VAR_DIR}/logs 或 ${ETC_DIR}"
         chmod 0750 "${VAR_DIR}/logs" 2>/dev/null || true
         if [ "${VAR_DIR}" != "${TRIM_APPDEST}" ]; then

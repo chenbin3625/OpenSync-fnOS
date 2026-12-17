@@ -37,6 +37,9 @@ func TestFPKLaunchHelper(t *testing.T) {
 }
 
 func TestFPKLaunchSetsInMemoryRcloneConfig(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("the fnOS launcher requires an unprivileged user")
+	}
 	dir, err := os.MkdirTemp("", "fncs-launch-")
 	if err != nil {
 		t.Fatal(err)

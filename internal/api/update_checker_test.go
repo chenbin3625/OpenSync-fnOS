@@ -116,7 +116,7 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 
 	srv, _ := setupTestServer(t, true)
 	srv.updateAPIBaseURL = mockServer.URL
-	srv.updateVersionOverride = "0.8.2"
+	srv.updateVersionOverride = "0.0.57"
 	srv.updateArchOverride = "amd64"
 	// Ensure direct HTTP to local mock server even if host has HTTP_PROXY set.
 	settings := config.DefaultAppSettings()
@@ -190,6 +190,26 @@ func TestUpdateCheckAndDownloadAPI(t *testing.T) {
 	handler.ServeHTTP(missingRec, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=nonexistent.fpk", nil))
 	if missingRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown asset, got %d", missingRec.Code)
+	}
+}
+
+func TestStoreReviewVersionBlocksRootRelease(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"tag_name":"v0.32.0","assets":[{"name":"opensync-0.32.0-x86.fpk","browser_download_url":"https://github.com/chenbin3625/OpenSync-fnOS/releases/download/v0.32.0/opensync-0.32.0-x86.fpk"}]}`))
+	}))
+	t.Cleanup(upstream.Close)
+	srv, _ := setupTestServer(t, true)
+	srv.updateAPIBaseURL = upstream.URL
+	srv.updateVersionOverride = "0.0.57"
+
+	res := srv.CheckForUpdate(t.Context(), true)
+	if res.HasUpdate || len(res.Assets) != 0 || res.RecommendedAsset != nil || res.Error == "" {
+		t.Fatalf("updater exposed a release that runs as root: %+v", res)
+	}
+	response := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/system/update/download?asset=opensync-0.32.0-x86.fpk", nil))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("blocked download returned %d: %s", response.Code, response.Body.String())
 	}
 }
 
