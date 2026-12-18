@@ -389,3 +389,87 @@ func TestMkdirAutoRenameInvalidatesParentListing(t *testing.T) {
 		t.Fatal("auto-renamed duplicate folder was not cleaned up")
 	}
 }
+
+func TestSnapshotUploadReusesDirectoryListingAcrossFiles(t *testing.T) {
+	fs := newMockCloud139FS(t)
+	client := fs.newClient(t, nil)
+	fs.mu.Lock()
+	fs.nodes["photos"] = &mockNode{id: "photos", parentID: "/", name: "photos", isDir: true}
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("old-%02d", i)
+		name := fmt.Sprintf("old-%02d.jpg", i)
+		fs.nodes[id] = &mockNode{id: id, parentID: "photos", name: name, data: []byte("old"), hash: fmt.Sprintf("%064x", i)}
+	}
+	fs.mu.Unlock()
+
+	snapCtx := provider.WithDirectorySnapshot(t.Context())
+	// Simulate the run's remote scan: one fresh traversal of root + photos.
+	if _, err := client.List(provider.WithFreshMetadata(snapCtx), "photos"); err != nil {
+		t.Fatalf("initial snapshot List: %v", err)
+	}
+	fs.mu.Lock()
+	scanLists := fs.listRequests
+	fs.mu.Unlock()
+	// Root (1 page) + photos (20 items / 2 per mock page = 10 pages).
+	if scanLists != 11 {
+		t.Fatalf("initial scan made %d list requests, want 11", scanLists)
+	}
+
+	for i := 0; i < 6; i++ {
+		rel := fmt.Sprintf("photos/new-%d.jpg", i)
+		body := bytes.Repeat([]byte{byte(i + 1)}, 4*1024*1024/1024)
+		if _, err := client.Put(snapCtx, rel, bytes.NewReader(body), int64(len(body)), time.Now()); err != nil {
+			t.Fatalf("Put %s: %v", rel, err)
+		}
+	}
+
+	fs.mu.Lock()
+	afterUploads := fs.listRequests
+	fs.mu.Unlock()
+	if afterUploads != scanLists {
+		t.Fatalf("uploading 6 files into a 20-entry directory made %d extra list requests, want 0", afterUploads-scanLists)
+	}
+
+	// Fresh Stat checks inside the same sync run must also resolve from the
+	// incrementally updated snapshot rather than re-listing the directory.
+	if st, err := client.Stat(provider.WithFreshMetadata(snapCtx), "photos/new-5.jpg"); err != nil || st.Size == 0 {
+		t.Fatalf("Stat uploaded file in snapshot: %+v, %v", st, err)
+	}
+	if _, err := client.Stat(provider.WithFreshMetadata(snapCtx), "photos/missing.jpg"); !errors.Is(err, provider.ErrNotFound) {
+		t.Fatalf("Stat missing file in snapshot: %v, want ErrNotFound", err)
+	}
+	fs.mu.Lock()
+	afterStats := fs.listRequests
+	fs.mu.Unlock()
+	if afterStats != scanLists {
+		t.Fatalf("fresh Stat checks in snapshot made %d extra list requests, want 0", afterStats-scanLists)
+	}
+}
+
+func TestRateLimitResponseCountedOnceWhenEngineRecordsError(t *testing.T) {
+	fs := newMockCloud139FS(t)
+	client := fs.newClient(t, serveVia(fs, func(path string, _ []byte) (*http.Response, bool) {
+		if path != "/personal/file/list" {
+			return nil, false
+		}
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"1"}, "Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"success":false,"code":"429","message":"rate limited"}`)),
+		}, true
+	}))
+	_, err := client.List(t.Context(), "")
+	var rateLimit *provider.RateLimitError
+	if !errors.As(err, &rateLimit) {
+		t.Fatalf("List 429 error = %v, want RateLimitError", err)
+	}
+	// The engine/scanner calls RecordRateLimit on the returned error; cloud139
+	// already recorded the 429 on its shared pacer, so this must be a no-op.
+	client.Pacer().RecordRateLimit(err)
+	if qps := client.Pacer().CurrentQPS(); qps != 50 {
+		t.Fatalf("CurrentQPS after one 429 = %g, want 50 (recorded exactly once)", qps)
+	}
+	if n := client.Pacer().ConsecutiveRateLimits(); n != 1 {
+		t.Fatalf("ConsecutiveRateLimits after one 429 = %d, want 1", n)
+	}
+}

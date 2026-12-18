@@ -269,6 +269,17 @@ func (c *Client) waitPacer(ctx context.Context) error {
 	return c.pacer.Wait(ctx)
 }
 
+// rateLimitError records a throttling response on the shared pacer exactly once
+// and marks the error as already recorded so the engine/scanner does not count
+// the same 429 again (which would halve QPS twice and double the cooldown).
+func (c *Client) rateLimitError(retryAfter time.Duration, message string) error {
+	err := &provider.RateLimitError{RetryAfter: retryAfter, Message: message}
+	if c.pacer == nil {
+		return err
+	}
+	return c.pacer.RecordRateLimit(err)
+}
+
 func (c *Client) clientInfoHeader() string {
 	typeCode := "13" // PC client -> 500 GB single-file upload ceiling
 	if c.clientType == ClientTypeWeb {
@@ -478,13 +489,7 @@ func (c *Client) signedPostOnce(ctx context.Context, rawURL, auth string, body, 
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			if c.pacer != nil {
-				c.pacer.OnRateLimit(retryAfter)
-			}
-			return &provider.RateLimitError{
-				RetryAfter: retryAfter,
-				Message:    fmt.Sprintf("cloud139 HTTP 429: %s", c.scrubSecrets(truncateSnippet(respData, 200))),
-			}
+			return c.rateLimitError(retryAfter, fmt.Sprintf("cloud139 HTTP 429: %s", c.scrubSecrets(truncateSnippet(respData, 200))))
 		}
 
 		if resp.StatusCode >= 500 {
@@ -528,10 +533,7 @@ func (c *Client) signedPostOnce(ctx context.Context, rawURL, auth string, body, 
 				Message: c.scrubSecrets(strings.TrimSpace(env.Message)),
 			}
 			if apiErr.isRateLimit() {
-				if c.pacer != nil {
-					c.pacer.OnRateLimit(0)
-				}
-				return &provider.RateLimitError{Message: apiErr.Error()}
+				return c.rateLimitError(0, apiErr.Error())
 			}
 			return apiErr
 		}

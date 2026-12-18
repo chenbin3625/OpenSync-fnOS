@@ -132,13 +132,7 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
-			if c.pacer != nil {
-				c.pacer.OnRateLimit(retryAfter)
-			}
-			return nil, &provider.RateLimitError{
-				RetryAfter: retryAfter,
-				Message:    fmt.Sprintf("cloud139 download rate limited (http 429): %s", c.scrubSecrets(strings.TrimSpace(string(snippet)))),
-			}
+			return nil, c.rateLimitError(retryAfter, fmt.Sprintf("cloud139 download rate limited (http 429): %s", c.scrubSecrets(strings.TrimSpace(string(snippet)))))
 		}
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
@@ -434,10 +428,12 @@ func (c *Client) listDirByIDRaw(ctx context.Context, parentID string) ([]fileEnt
 }
 
 func (c *Client) listDirByIDWithPath(ctx context.Context, parentID, dirRel string) ([]fileEntry, error) {
-	if provider.FreshMetadataRequired(ctx) {
+	fresh := provider.FreshMetadataRequired(ctx)
+	snapshot := provider.DirectorySnapshotEnabled(ctx)
+	if fresh && !snapshot {
 		return c.listDirByIDRaw(ctx, parentID)
 	}
-	if cached, ok := c.cache.getDir(parentID); ok {
+	if cached, ok := c.cache.getDir(parentID, snapshot); ok {
 		return cached, nil
 	}
 
@@ -495,6 +491,26 @@ func (c *Client) statChildFresh(ctx context.Context, parentID, name string) (fil
 	return fileEntry{}, provider.ErrNotFound
 }
 
+// lookupChildForUpload resolves a direct child by name. Inside a sync run
+// (DirectorySnapshotEnabled), it reuses the run-scoped directory snapshot that
+// is kept up to date by this client's mutations; otherwise it forces a fresh
+// listing. This avoids re-enumerating large photo directories for every file.
+func (c *Client) lookupChildForUpload(ctx context.Context, parentID, name string) (fileEntry, error) {
+	if !provider.DirectorySnapshotEnabled(ctx) {
+		return c.statChildFresh(ctx, parentID, name)
+	}
+	entries, err := c.listDirByIDWithPath(ctx, parentID, "\x00")
+	if err != nil {
+		return fileEntry{}, err
+	}
+	for _, e := range entries {
+		if e.Name == name {
+			return e, nil
+		}
+	}
+	return fileEntry{}, provider.ErrNotFound
+}
+
 func (c *Client) statEntry(ctx context.Context, relPath string) (fileEntry, error) {
 	clean := cleanRelPath(relPath)
 	if clean == "" {
@@ -506,13 +522,14 @@ func (c *Client) statEntry(ctx context.Context, relPath string) (fileEntry, erro
 	}
 
 	fresh := provider.FreshMetadataRequired(ctx)
+	snapshot := provider.DirectorySnapshotEnabled(ctx)
 	parts := strings.Split(clean, "/")
 	curID, curRel := c.rootFolderID, ""
 	for i, seg := range parts {
 		var child fileEntry
 		var found, cached bool
-		if !fresh {
-			child, found, cached = c.cache.getChild(curID, seg)
+		if !fresh || snapshot {
+			child, found, cached = c.cache.getChild(curID, seg, snapshot)
 		}
 		if !cached {
 			entries, err := c.listDirByIDWithPath(ctx, curID, curRel)
@@ -545,9 +562,10 @@ func (c *Client) listDir(ctx context.Context, relPath string) ([]fileEntry, erro
 	if clean == "" {
 		return c.listDirByIDWithPath(ctx, c.rootFolderID, "")
 	}
-	if !provider.FreshMetadataRequired(ctx) {
+	snapshot := provider.DirectorySnapshotEnabled(ctx)
+	if !provider.FreshMetadataRequired(ctx) || snapshot {
 		if id, ok := c.cache.getPathID(clean); ok {
-			if entries, hit := c.cache.getDir(id); hit {
+			if entries, hit := c.cache.getDir(id, snapshot); hit {
 				return entries, nil
 			}
 		}
@@ -595,7 +613,9 @@ func (c *Client) mkdirAll(ctx context.Context, relPath string) (fileEntry, error
 
 		// Always check a fresh listing when creating directories to avoid
 		// 139's force_rename creating duplicate folders like "dir (1)".
-		entries, err := c.listDirByIDRaw(ctx, curID)
+		// Inside a sync run, a fresh request resolves through the run-scoped
+		// snapshot cache so repeated creates reuse one directory listing.
+		entries, err := c.listDirByIDWithPath(provider.WithFreshMetadata(ctx), curID, curRel)
 		if err != nil {
 			return fileEntry{}, err
 		}
@@ -664,12 +684,16 @@ func (c *Client) mkdirAll(ctx context.Context, relPath string) (fileEntry, error
 			}
 		}
 
-		c.cache.invalidateDir(curID, curRel)
 		lastEntry = fileEntry{
 			FileID:       createdID,
 			ParentFileID: curID,
 			Name:         seg,
 			IsDir:        true,
+		}
+		if provider.DirectorySnapshotEnabled(ctx) {
+			c.cache.upsertChild(curID, curRel, lastEntry)
+		} else {
+			c.cache.invalidateDir(curID, curRel)
 		}
 		curID = createdID
 		curRel = nextRel
