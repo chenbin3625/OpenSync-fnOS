@@ -630,52 +630,44 @@ func (c *Client) listPersonalGroups(ctx context.Context) ([]Group, error) {
 	return groups, nil
 }
 
+type groupListResponse struct {
+	Groups []struct {
+		GroupID int64  `json:"group_id"`
+		ID      int64  `json:"id"`
+		Name    string `json:"name"`
+	} `json:"groups"`
+}
+
+func (r groupListResponse) toGroups() []Group {
+	groups := make([]Group, 0, len(r.Groups))
+	for _, group := range r.Groups {
+		id := group.GroupID
+		if id == 0 {
+			id = group.ID
+		}
+		groups = append(groups, Group{ID: id, Name: group.Name})
+	}
+	return groups
+}
+
 func (c *Client) listBusinessGroups(ctx context.Context) ([]Group, error) {
 	c.stateMu.RLock()
 	companyID := c.companyID
 	c.stateMu.RUnlock()
 	endpoint := fmt.Sprintf("%s/3rd/plus/groups/v1/companies/%d/users/self/groups/private", c.businessBaseURL, companyID)
-	var response struct {
-		Groups []struct {
-			GroupID int64  `json:"group_id"`
-			ID      int64  `json:"id"`
-			Name    string `json:"name"`
-		} `json:"groups"`
-	}
+	var response groupListResponse
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &response); err != nil {
 		return nil, err
 	}
-	groups := make([]Group, 0, len(response.Groups))
-	for _, group := range response.Groups {
-		id := group.GroupID
-		if id == 0 {
-			id = group.ID
-		}
-		groups = append(groups, Group{ID: id, Name: group.Name})
-	}
-	return groups, nil
+	return response.toGroups(), nil
 }
 
 func (c *Client) listDriveGroups(ctx context.Context) ([]Group, error) {
-	var response struct {
-		Groups []struct {
-			GroupID int64  `json:"group_id"`
-			ID      int64  `json:"id"`
-			Name    string `json:"name"`
-		} `json:"groups"`
-	}
+	var response groupListResponse
 	if err := c.doJSON(ctx, http.MethodGet, c.driveURL("/api/v3/groups"), nil, &response); err != nil {
 		return nil, err
 	}
-	groups := make([]Group, 0, len(response.Groups))
-	for _, group := range response.Groups {
-		id := group.GroupID
-		if id == 0 {
-			id = group.ID
-		}
-		groups = append(groups, Group{ID: id, Name: group.Name})
-	}
-	return groups, nil
+	return response.toGroups(), nil
 }
 
 // Pacer returns the account-level adaptive pacer shared by this remote.

@@ -120,12 +120,6 @@ func NormalizeBoxConfig(cfg map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
-// ValidateBoxConfig checks a Box configuration before it is persisted.
-func ValidateBoxConfig(cfg map[string]string) error {
-	_, err := NormalizeBoxConfig(cfg)
-	return err
-}
-
 func validateBoxJWTCredentials(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

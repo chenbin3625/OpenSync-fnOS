@@ -107,7 +107,7 @@ export const DEFAULT_XUNLEI_AUTH_VALUES: XunleiAuthValues = {
   uploadConcurrency: 3,
 };
 
-export function validateXunleiAuthValues(values: XunleiAuthValues): XunleiAuthFieldErrors {
+function validateXunleiAuthValues(values: XunleiAuthValues): XunleiAuthFieldErrors {
   const errors: XunleiAuthFieldErrors = {};
   const access = values.accessToken.trim();
   const refresh = values.refreshToken.trim();

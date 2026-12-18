@@ -229,37 +229,6 @@ export const DRIVER_META: Record<
   },
 };
 
-export const MODE_META: Record<
-  SyncModeKey,
-  { label: string; color: TagColor; desc: string }
-> = {
-  upload_only: {
-    label: '仅上传',
-    color: 'blue',
-    desc: '本地变更单向推送至云盘',
-  },
-  download_only: {
-    label: '仅下载',
-    color: 'cyan',
-    desc: '云盘变更单向拉取至本地',
-  },
-  bidirectional: {
-    label: '双向同步',
-    color: 'green',
-    desc: '本地与云端双向同步，默认保留冲突副本并内置大量删除熔断保护',
-  },
-  mirror_upload: {
-    label: '镜像上传',
-    color: 'orange',
-    desc: '以 NAS 为准覆盖云端文件并清理多余项',
-  },
-  mirror_download: {
-    label: '镜像下载',
-    color: 'orange',
-    desc: '以云端为准覆盖 NAS 文件并清理多余项',
-  },
-};
-
 export const CONFLICT_POLICY_LABELS: Record<string, string> = {
   keep_both_rename_local: '保留两份（本地重命名副本）',
   local_wins: '本地优先覆盖远端',
@@ -276,14 +245,6 @@ export const DELETE_POLICY_LABELS: Record<string, string> = {
 export const MIRROR_LOCAL_DELETE_OPTIONS = [
   { value: 'trash_local', label: '移入本地回收站 (.opensync_trash)' },
   { value: 'propagate', label: '直接删除本地文件' },
-];
-
-export const PRESET_IGNORE_RULES = [
-  '.DS_Store',
-  '@eaDir',
-  '#recycle',
-  '*.tmp',
-  '.git',
 ];
 
 export function getStatusTagMeta(status: string): { label: string; color: TagColor } {

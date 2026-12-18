@@ -70,12 +70,6 @@ func NormalizeSeafileConfig(cfg map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
-// ValidateSeafileConfig checks a Seafile configuration before persistence.
-func ValidateSeafileConfig(cfg map[string]string) error {
-	_, err := NormalizeSeafileConfig(cfg)
-	return err
-}
-
 // NormalizeSeafileURL validates the base URL and ensures a trailing slash so
 // rclone can append API paths consistently.
 func NormalizeSeafileURL(raw string) (string, error) {

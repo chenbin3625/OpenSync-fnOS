@@ -143,16 +143,6 @@ func (cs *CookieStore) publish(updated string) {
 	}
 }
 
-// MergeCookieString is a pure helper that merges Set-Cookie entries into an existing raw Cookie string.
-func MergeCookieString(existing string, setCookies []*http.Cookie) (merged string, changed bool) {
-	store := NewCookieStore(existing, nil)
-	changed, updated := store.Merge(setCookies)
-	if !changed {
-		return store.Header(), false
-	}
-	return updated, true
-}
-
 // ValidateCookieFormat checks that raw looks like a valid Quark/UC cookie string.
 func ValidateCookieFormat(raw string) bool {
 	order, values := parseCookieHeader(raw)

@@ -66,7 +66,7 @@ function joinPosixPath(base: string, rel: string): string {
   return `${cleanBase}/${cleanRel}`;
 }
 
-export function escapeBashDoubleQuoted(value: string): string {
+function escapeBashDoubleQuoted(value: string): string {
   return value.replace(/([\\"`$])/g, '\\$1');
 }
 
@@ -76,7 +76,7 @@ export function isTrimAclPermissionError(message?: string | null): boolean {
   return PERMISSION_ERROR_PATTERNS.some((re) => re.test(text));
 }
 
-export function extractOffendingPath(
+function extractOffendingPath(
   message?: string | null,
   context?: TrimAclContext,
 ): string | null {

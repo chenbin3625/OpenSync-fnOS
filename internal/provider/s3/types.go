@@ -220,10 +220,6 @@ func cleanRemotePath(p string) string {
 	return cleaned
 }
 
-func parseETag(raw string) (etag string, hashAlgo provider.HashAlgo, hashVal string) {
-	return parseETagWithMode(raw, etagMD5Auto, "")
-}
-
 func parseETagWithMode(raw, mode, serverSideEncryption string) (etag string, hashAlgo provider.HashAlgo, hashVal string) {
 	clean := strings.TrimSpace(raw)
 	clean = strings.TrimPrefix(clean, "W/")

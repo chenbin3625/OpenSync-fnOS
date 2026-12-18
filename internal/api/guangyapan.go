@@ -398,8 +398,7 @@ func (s *Server) handleGuangYaPanQRCancel(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) testGuangYaPanRemote(ctx context.Context, rem store.Remote, proxyURL string, updateCredentials func(map[string]string) error) (map[string]any, error) {
-	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 20*time.Second)
+	httpClient, insecure, err := newTestRemoteHTTPClient(rem, proxyURL, 20*time.Second)
 	if err != nil {
 		return nil, err
 	}

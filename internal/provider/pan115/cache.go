@@ -173,11 +173,3 @@ func (dc *dirCache) invalidateSubtree(parentFID, targetRel string) {
 	}
 	dc.mu.Unlock()
 }
-
-func (dc *dirCache) invalidateAll() {
-	dc.mu.Lock()
-	dc.dirs = make(map[string]*dirListing)
-	clear(dc.inFlight)
-	dc.pathFID = map[string]string{"": dc.rootFID}
-	dc.mu.Unlock()
-}

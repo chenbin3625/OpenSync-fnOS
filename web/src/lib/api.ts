@@ -16,7 +16,7 @@ const GATEWAY_PREFIX = '/app/opensync';
  * Resolves the active base path so API & WebSocket calls work seamlessly
  * under fnOS gateway (/app/opensync or /app/opensync/) and local dev (/).
  */
-export function getGatewayBasePath(): string {
+function getGatewayBasePath(): string {
   const p = window.location.pathname;
   if (p === GATEWAY_PREFIX || p.startsWith(`${GATEWAY_PREFIX}/`)) {
     return `${GATEWAY_PREFIX}/`;

@@ -145,10 +145,3 @@ func (dc *dirCache) invalidatePathWithAncestors(absPath, rootPath string) {
 		cur = next
 	}
 }
-
-func (dc *dirCache) invalidateAll() {
-	dc.mu.Lock()
-	clear(dc.dirs)
-	clear(dc.inFlight)
-	dc.mu.Unlock()
-}

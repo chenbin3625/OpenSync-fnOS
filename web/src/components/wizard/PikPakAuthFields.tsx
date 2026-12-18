@@ -90,7 +90,7 @@ function normalizedConcurrency(value: number): number {
   return Math.min(16, Math.max(1, Math.round(Number(value) || 4)));
 }
 
-export function validatePikPakAuthState(
+function validatePikPakAuthState(
   state: PikPakAuthState,
   mode: 'create' | 'edit' = 'create',
   existingConfig: Record<string, string> = {},

@@ -29,6 +29,12 @@ const (
 	cloud139QRSessionTTL = 5 * time.Minute
 )
 
+func newTestRemoteHTTPClient(rem store.Remote, proxyURL string, timeout time.Duration) (*http.Client, bool, error) {
+	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
+	client, err := provider.NewHTTPClient(proxyURL, insecure, timeout)
+	return client, insecure, err
+}
+
 type cloud139QRSessionEntry struct {
 	mu         *sync.Mutex
 	Session    *cloud139.QRSession
@@ -187,8 +193,7 @@ func (s *Server) testCloud189Remote(
 	proxyURL string,
 	updateCredentials func(map[string]string) error,
 ) (map[string]any, error) {
-	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
+	httpClient, insecure, err := newTestRemoteHTTPClient(rem, proxyURL, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -264,8 +269,7 @@ func (s *Server) testPan115Remote(
 	proxyURL string,
 	updateCredentials func(map[string]string) error,
 ) (map[string]any, error) {
-	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
+	httpClient, insecure, err := newTestRemoteHTTPClient(rem, proxyURL, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -343,8 +347,7 @@ func (s *Server) testAliyunDriveRemote(
 	if err := aliyundrive.ValidateConfig(rem.Config); err != nil {
 		return nil, err
 	}
-	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
+	httpClient, insecure, err := newTestRemoteHTTPClient(rem, proxyURL, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -413,8 +416,7 @@ func (s *Server) testBaiduPanRemote(
 	proxyURL string,
 	updateCredentials func(map[string]string) error,
 ) (map[string]any, error) {
-	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
+	httpClient, insecure, err := newTestRemoteHTTPClient(rem, proxyURL, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -1032,8 +1034,7 @@ func (s *Server) testCloud139Remote(
 	proxyURL string,
 	updateCredentials func(map[string]string) error,
 ) (map[string]any, error) {
-	insecure := parseAPIBool(rem.Config["insecure_skip_verify"])
-	httpClient, err := provider.NewHTTPClient(proxyURL, insecure, 25*time.Second)
+	httpClient, insecure, err := newTestRemoteHTTPClient(rem, proxyURL, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}

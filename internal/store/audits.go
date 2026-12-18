@@ -223,23 +223,30 @@ func (s *Store) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]
 	return out, rows.Err()
 }
 
-func (s *Store) LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bool, error) {
+const auditRunColumns = `id, task_id, trigger_type, status, total_files, processed_files,
+	matched_files, mismatch_files, unverifiable_files, skipped_files,
+	error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
+	read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at`
+
+func scanAuditRun(row *sql.Row) (AuditRun, error) {
 	var run AuditRun
-	err := s.readDB.QueryRowContext(ctx, `
-		SELECT id, task_id, trigger_type, status, total_files, processed_files,
-		       matched_files, mismatch_files, unverifiable_files, skipped_files,
-		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
-		FROM audit_runs
-		WHERE task_id = ?
-		ORDER BY started_at DESC, id DESC
-		LIMIT 1;
-	`, taskID).Scan(
+	err := row.Scan(
 		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
 		&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
 		&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
 		&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
 	)
+	return run, err
+}
+
+func (s *Store) LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bool, error) {
+	run, err := scanAuditRun(s.readDB.QueryRowContext(ctx, `
+		SELECT `+auditRunColumns+`
+		FROM audit_runs
+		WHERE task_id = ?
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1;
+	`, taskID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRun{}, false, nil
 	}
@@ -250,22 +257,13 @@ func (s *Store) LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bo
 }
 
 func (s *Store) LatestAuditRunByMode(ctx context.Context, taskID, mode string) (AuditRun, bool, error) {
-	var run AuditRun
-	err := s.readDB.QueryRowContext(ctx, `
-		SELECT id, task_id, trigger_type, status, total_files, processed_files,
-		       matched_files, mismatch_files, unverifiable_files, skipped_files,
-		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
+	run, err := scanAuditRun(s.readDB.QueryRowContext(ctx, `
+		SELECT `+auditRunColumns+`
 		FROM audit_runs
 		WHERE task_id = ? AND audit_mode = ?
 		ORDER BY started_at DESC, id DESC
 		LIMIT 1;
-	`, taskID, auditRunMode(mode)).Scan(
-		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
-		&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
-		&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-		&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
-	)
+	`, taskID, auditRunMode(mode)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRun{}, false, nil
 	}
@@ -276,19 +274,10 @@ func (s *Store) LatestAuditRunByMode(ctx context.Context, taskID, mode string) (
 }
 
 func (s *Store) GetAuditRun(ctx context.Context, id string) (AuditRun, error) {
-	var run AuditRun
-	err := s.readDB.QueryRowContext(ctx, `
-		SELECT id, task_id, trigger_type, status, total_files, processed_files,
-		       matched_files, mismatch_files, unverifiable_files, skipped_files,
-		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
+	run, err := scanAuditRun(s.readDB.QueryRowContext(ctx, `
+		SELECT `+auditRunColumns+`
 		FROM audit_runs WHERE id = ?;
-	`, id).Scan(
-		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
-		&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
-		&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-		&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
-	)
+	`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRun{}, ErrNotFound
 	}

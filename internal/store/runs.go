@@ -491,9 +491,7 @@ func (s *Store) InsertSyncActions(ctx context.Context, runID, taskID string, act
 // ListPendingSyncActions returns all pending actions for runID ordered strictly by phase ASC, id ASC.
 func (s *Store) ListPendingSyncActions(ctx context.Context, runID string) ([]SyncActionRow, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, run_id, task_id, phase, action_type, rel_path, target_path,
-		       entry_type, size, state, retry_count, next_retry_at, error_msg,
-		       progress_json, created_at, updated_at
+		SELECT `+syncActionColumns+`
 		FROM sync_actions
 		WHERE run_id = ? AND state = 'pending'
 		ORDER BY phase ASC, id ASC;
@@ -503,19 +501,7 @@ func (s *Store) ListPendingSyncActions(ctx context.Context, runID string) ([]Syn
 	}
 	defer rows.Close()
 
-	res := make([]SyncActionRow, 0)
-	for rows.Next() {
-		var a SyncActionRow
-		if err := rows.Scan(
-			&a.ID, &a.RunID, &a.TaskID, &a.Phase, &a.ActionType, &a.RelPath, &a.TargetPath,
-			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg,
-			&a.ProgressJSON, &a.CreatedAt, &a.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan sync action: %w", err)
-		}
-		res = append(res, a)
-	}
-	return res, rows.Err()
+	return scanSyncActions(rows, "sync action")
 }
 
 // UpdateSyncActionState updates the state and error_msg of a sync action.
@@ -566,9 +552,7 @@ func (s *Store) CheckpointSyncActionProgress(ctx context.Context, actionID int64
 // runs that carry a step checkpoint, ordered by phase and id.
 func (s *Store) ListResumableSyncActions(ctx context.Context, taskID string) ([]SyncActionRow, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, run_id, task_id, phase, action_type, rel_path, target_path,
-		       entry_type, size, state, retry_count, next_retry_at, error_msg,
-		       progress_json, created_at, updated_at
+		SELECT `+syncActionColumns+`
 		FROM sync_actions
 		WHERE task_id = ? AND state IN ('pending', 'running') AND progress_json <> ''
 		  AND run_id IN (SELECT id FROM sync_runs WHERE status = 'cancelled')
@@ -579,19 +563,7 @@ func (s *Store) ListResumableSyncActions(ctx context.Context, taskID string) ([]
 	}
 	defer rows.Close()
 
-	res := make([]SyncActionRow, 0)
-	for rows.Next() {
-		var a SyncActionRow
-		if err := rows.Scan(
-			&a.ID, &a.RunID, &a.TaskID, &a.Phase, &a.ActionType, &a.RelPath, &a.TargetPath,
-			&a.EntryType, &a.Size, &a.State, &a.RetryCount, &a.NextRetryAt, &a.ErrorMsg,
-			&a.ProgressJSON, &a.CreatedAt, &a.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan resumable sync action: %w", err)
-		}
-		res = append(res, a)
-	}
-	return res, rows.Err()
+	return scanSyncActions(rows, "resumable sync action")
 }
 
 // CompletedMoveTarget identifies a move action that already finished in a run.
@@ -781,18 +753,7 @@ func (s *Store) CommitFileBaselineAndLog(ctx context.Context, taskID string, ups
 
 // InsertConflict inserts a detected sync conflict record.
 func (s *Store) InsertConflict(ctx context.Context, c ConflictRecord) error {
-	if c.Status == "" {
-		c.Status = "open"
-	}
-	if c.CreatedAt == 0 {
-		c.CreatedAt = time.Now().Unix()
-	}
-	if c.LocalMetaJSON == "" {
-		c.LocalMetaJSON = "{}"
-	}
-	if c.RemoteMetaJSON == "" {
-		c.RemoteMetaJSON = "{}"
-	}
+	c = normalizeConflictRecord(c)
 	_, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO conflicts(
 			id, task_id, run_id, rel_path, conflict_type, resolution_applied,

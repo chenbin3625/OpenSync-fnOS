@@ -922,6 +922,44 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 	return tx.Commit()
 }
 
+// normalizeTaskCommonDefaults applies validation-independent defaults and
+// clamping shared by task creation and updates.
+func normalizeTaskCommonDefaults(t *SyncTask) {
+	if t.DeletePolicy == "" {
+		t.DeletePolicy = "propagate"
+	}
+	if t.ScanIntervalSec < 0 {
+		t.ScanIntervalSec = 0
+	} else if t.ScanIntervalSec > 0 && t.ScanIntervalSec < 10 {
+		t.ScanIntervalSec = 10
+	}
+	if t.DeltaIntervalSec < 0 {
+		t.DeltaIntervalSec = 0
+	} else if t.DeltaIntervalSec > 0 && t.DeltaIntervalSec < 10 {
+		t.DeltaIntervalSec = 10
+	}
+	if t.Concurrency <= 0 {
+		t.Concurrency = 3
+	}
+	if t.MinFileSizeBytes < 0 {
+		t.MinFileSizeBytes = 0
+	}
+	if t.MaxFileSizeBytes < 0 {
+		t.MaxFileSizeBytes = 0
+	}
+	if t.MaxFileSizeBytes > 0 && t.MinFileSizeBytes > t.MaxFileSizeBytes {
+		t.MinFileSizeBytes = t.MaxFileSizeBytes
+	}
+	if t.MassDeleteThreshold <= 0 {
+		t.MassDeleteThreshold = 0.5
+	}
+	normalizeTaskDeleteGuard(t)
+	t.FullScanIntervalSec = normalizeFullScanIntervalSec(t.FullScanIntervalSec)
+	if t.IgnoreRules == nil {
+		t.IgnoreRules = []string{}
+	}
+}
+
 // insertTaskTx normalizes t, validates its local path against existing tasks, and inserts it.
 func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 	t.RemoteID = strings.TrimSpace(t.RemoteID)
@@ -961,39 +999,7 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 			t.ConflictPolicy = "keep_both_rename_local"
 		}
 	}
-	if t.DeletePolicy == "" {
-		t.DeletePolicy = "propagate"
-	}
-	if t.ScanIntervalSec < 0 {
-		t.ScanIntervalSec = 0
-	} else if t.ScanIntervalSec > 0 && t.ScanIntervalSec < 10 {
-		t.ScanIntervalSec = 10
-	}
-	if t.DeltaIntervalSec < 0 {
-		t.DeltaIntervalSec = 0
-	} else if t.DeltaIntervalSec > 0 && t.DeltaIntervalSec < 10 {
-		t.DeltaIntervalSec = 10
-	}
-	if t.Concurrency <= 0 {
-		t.Concurrency = 3
-	}
-	if t.MinFileSizeBytes < 0 {
-		t.MinFileSizeBytes = 0
-	}
-	if t.MaxFileSizeBytes < 0 {
-		t.MaxFileSizeBytes = 0
-	}
-	if t.MaxFileSizeBytes > 0 && t.MinFileSizeBytes > t.MaxFileSizeBytes {
-		t.MinFileSizeBytes = t.MaxFileSizeBytes
-	}
-	if t.MassDeleteThreshold <= 0 {
-		t.MassDeleteThreshold = 0.5
-	}
-	normalizeTaskDeleteGuard(&t)
-	t.FullScanIntervalSec = normalizeFullScanIntervalSec(t.FullScanIntervalSec)
-	if t.IgnoreRules == nil {
-		t.IgnoreRules = []string{}
-	}
+	normalizeTaskCommonDefaults(&t)
 	rulesJSON, err := json.Marshal(t.IgnoreRules)
 	if err != nil {
 		return err

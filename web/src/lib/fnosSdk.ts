@@ -15,11 +15,6 @@ declare global {
   }
 }
 
-export interface FnOSPlatformInfo {
-  theme?: string;
-  systemVersion?: string;
-}
-
 const APP_NAME = 'opensync';
 const HOST_READY_TIMEOUT_MS = 10_000;
 const HOST_ACTION_TIMEOUT_MS = 5_000;
@@ -68,7 +63,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
  * Lazily creates and caches the TrimApp singleton for opensync.
  * Returns null if construction throws in a restricted environment.
  */
-export function getTrimApp(): TrimApp | null {
+function getTrimApp(): TrimApp | null {
   if (trimAppSingleton !== undefined) {
     return trimAppSingleton;
   }
@@ -225,27 +220,4 @@ export async function openExternalUrl(url: string): Promise<void> {
     }
   }
   window.open(url, '_blank', 'noopener,noreferrer');
-}
-
-/**
- * Queries fnOS platform config (theme, systemVersion) with a strict 1.5s timeout
- * so standalone browsers never hang.
- */
-export async function getFnOSPlatformInfo(): Promise<FnOSPlatformInfo | null> {
-  const app = getTrimApp();
-  if (!app) {
-    return null;
-  }
-  try {
-    const config = await withTimeout(app.getPlatformConfig(), 1500);
-    if (!config) {
-      return null;
-    }
-    return {
-      theme: config.theme,
-      systemVersion: config.systemVersion,
-    };
-  } catch {
-    return null;
-  }
 }

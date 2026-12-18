@@ -33,11 +33,6 @@ type PathPrecheckReport struct {
 	UnreadableCount       int                 `json:"unreadable_count,omitempty"`
 }
 
-// PathPrecheckSource returns the official-reference note for driver.
-func PathPrecheckSource(driver provider.DriverType) string {
-	return provider.NamingRulesFor(driver).Source
-}
-
 func precheckDriverName(driver provider.DriverType) string {
 	switch driver {
 	case provider.DriverOneDrive:

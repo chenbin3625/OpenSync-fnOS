@@ -252,12 +252,6 @@ func NormalizeAzureBlobConfig(cfg map[string]string) (map[string]string, error) 
 	return out, nil
 }
 
-// ValidateAzureBlobConfig checks an Azure Blob configuration before persistence.
-func ValidateAzureBlobConfig(cfg map[string]string) error {
-	_, err := NormalizeAzureBlobConfig(cfg)
-	return err
-}
-
 func validateAzureSASURL(raw, container string) error {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {

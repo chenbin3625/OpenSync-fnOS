@@ -632,19 +632,6 @@ func (c *Client) fetchListObjectsV2(
 	return &parsed, nil
 }
 
-// listObjectsV2Page is retained for focused V2 callers and tests; provider
-// listing paths go through listPage so auto fallback and pagination semantics
-// stay consistent.
-func (c *Client) listObjectsV2Page(
-	ctx context.Context,
-	prefix string,
-	delimiter string,
-	continuationToken string,
-	maxKeys int,
-) (*listBucketResultV2, error) {
-	return c.fetchListObjectsV2(ctx, prefix, delimiter, continuationToken, maxKeys)
-}
-
 func (c *Client) listAllKeys(ctx context.Context, prefix string) ([]string, error) {
 	objects, err := c.listAllObjects(ctx, prefix)
 	if err != nil {

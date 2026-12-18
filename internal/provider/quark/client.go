@@ -1098,21 +1098,10 @@ func (c *Client) Rename(ctx context.Context, fid, newName string) error {
 	return nil
 }
 
-// MoveFIDs moves one or more FIDs into toParentFID and waits for async task completion if needed.
-func (c *Client) MoveFIDs(ctx context.Context, fids []string, toParentFID string) error {
-	if len(fids) == 0 {
-		return nil
-	}
-	if strings.TrimSpace(toParentFID) == "" {
-		toParentFID = c.rootFID
-	}
-	payload := map[string]any{
-		"action_type":  1,
-		"to_pdir_fid":  toParentFID,
-		"filelist":     fids,
-		"exclude_fids": []string{},
-	}
-	env, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/move", nil, payload)
+// runFIDTask posts an async batch operation, waits for its task to finish,
+// and evicts per-FID caches before applying onDone.
+func (c *Client) runFIDTask(ctx context.Context, endpoint string, payload map[string]any, fids []string, onDone func([]string)) error {
+	env, err := c.doJSON(ctx, http.MethodPost, endpoint, nil, payload)
 	if err != nil {
 		c.dirCache.invalidateAll()
 		return err
@@ -1134,8 +1123,27 @@ func (c *Client) MoveFIDs(ctx context.Context, fids []string, toParentFID string
 		c.evictDownloadURL(fid)
 		c.fidCache.DeleteFID(fid)
 	}
-	c.dirCache.move(fids, toParentFID)
+	onDone(fids)
 	return nil
+}
+
+// MoveFIDs moves one or more FIDs into toParentFID and waits for async task completion if needed.
+func (c *Client) MoveFIDs(ctx context.Context, fids []string, toParentFID string) error {
+	if len(fids) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(toParentFID) == "" {
+		toParentFID = c.rootFID
+	}
+	payload := map[string]any{
+		"action_type":  1,
+		"to_pdir_fid":  toParentFID,
+		"filelist":     fids,
+		"exclude_fids": []string{},
+	}
+	return c.runFIDTask(ctx, "/1/clouddrive/file/move", payload, fids, func(fids []string) {
+		c.dirCache.move(fids, toParentFID)
+	})
 }
 
 // Move implements provider.Backend, supporting in-place rename, cross-directory move, or both.
@@ -1192,30 +1200,9 @@ func (c *Client) DeleteFIDs(ctx context.Context, fids []string) error {
 		"filelist":     fids,
 		"exclude_fids": []string{},
 	}
-	env, err := c.doJSON(ctx, http.MethodPost, "/1/clouddrive/file/delete", nil, payload)
-	if err != nil {
-		c.dirCache.invalidateAll()
-		return err
-	}
-	var data struct {
-		TaskID string `json:"task_id"`
-		Finish bool   `json:"finish"`
-	}
-	if len(env.Data) > 0 {
-		_ = json.Unmarshal(env.Data, &data)
-	}
-	if data.TaskID != "" && !data.Finish {
-		if _, err := c.WaitTask(ctx, data.TaskID); err != nil {
-			c.dirCache.invalidateAll()
-			return err
-		}
-	}
-	for _, fid := range fids {
-		c.evictDownloadURL(fid)
-		c.fidCache.DeleteFID(fid)
-	}
-	c.dirCache.remove(fids)
-	return nil
+	return c.runFIDTask(ctx, "/1/clouddrive/file/delete", payload, fids, func(fids []string) {
+		c.dirCache.remove(fids)
+	})
 }
 
 // Delete implements provider.Backend by resolving remotePath and deleting its FID.

@@ -224,7 +224,7 @@ function isDirectByDefaultDriver(drv: DriverKey): boolean {
   );
 }
 
-export function getDefaultProxyForDriver(drv: DriverKey): string {
+function getDefaultProxyForDriver(drv: DriverKey): string {
   return isDirectByDefaultDriver(drv) ? 'direct' : '';
 }
 

@@ -550,6 +550,24 @@ func (a *StoreEngineAdapter) PruneLocalSnapshots(ctx context.Context, before int
 	return a.store.PruneLocalSnapshots(ctx, before, maxSnapshots)
 }
 
+func localTreeRow(taskID string, gen int64, e engine.LocalEntry) store.TreeLocalRow {
+	return store.TreeLocalRow{
+		TaskID:     taskID,
+		RelPath:    e.RelPath,
+		RawRelPath: e.RawRelPath,
+		ParentPath: engine.ParentPath(e.RelPath),
+		EntryType:  string(e.EntryType),
+		Size:       e.Size,
+		ModTimeNs:  e.ModTimeNs,
+		Dev:        e.Dev,
+		Ino:        e.Ino,
+		HashAlgo:   e.HashAlgo,
+		Hash:       e.Hash,
+		SnapshotID: e.SnapshotID,
+		ScanGen:    gen,
+	}
+}
+
 func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string, entries map[string]engine.LocalEntry) error {
 	gen, err := a.store.NextLocalScanGen(ctx, taskID)
 	if err != nil {
@@ -557,21 +575,7 @@ func (a *StoreEngineAdapter) ReplaceLocalTree(ctx context.Context, taskID string
 	}
 	rows := make([]store.TreeLocalRow, 0, len(entries))
 	for _, e := range entries {
-		rows = append(rows, store.TreeLocalRow{
-			TaskID:     taskID,
-			RelPath:    e.RelPath,
-			RawRelPath: e.RawRelPath,
-			ParentPath: engine.ParentPath(e.RelPath),
-			EntryType:  string(e.EntryType),
-			Size:       e.Size,
-			ModTimeNs:  e.ModTimeNs,
-			Dev:        e.Dev,
-			Ino:        e.Ino,
-			HashAlgo:   e.HashAlgo,
-			Hash:       e.Hash,
-			SnapshotID: e.SnapshotID,
-			ScanGen:    gen,
-		})
+		rows = append(rows, localTreeRow(taskID, gen, e))
 	}
 	return a.store.ReplaceLocalTree(ctx, taskID, gen, rows)
 }
@@ -586,21 +590,7 @@ func (a *StoreEngineAdapter) ApplyLocalTreeDelta(ctx context.Context, taskID str
 	}
 	rows := make([]store.TreeLocalRow, 0, len(upserts))
 	for _, e := range upserts {
-		rows = append(rows, store.TreeLocalRow{
-			TaskID:     taskID,
-			RelPath:    e.RelPath,
-			RawRelPath: e.RawRelPath,
-			ParentPath: engine.ParentPath(e.RelPath),
-			EntryType:  string(e.EntryType),
-			Size:       e.Size,
-			ModTimeNs:  e.ModTimeNs,
-			Dev:        e.Dev,
-			Ino:        e.Ino,
-			HashAlgo:   e.HashAlgo,
-			Hash:       e.Hash,
-			SnapshotID: e.SnapshotID,
-			ScanGen:    gen,
-		})
+		rows = append(rows, localTreeRow(taskID, gen, e))
 	}
 	return a.store.ApplyLocalDelta(ctx, taskID, gen, rows, deletes)
 }
@@ -628,6 +618,24 @@ func (a *StoreEngineAdapter) LoadRemoteTree(ctx context.Context, taskID string) 
 	return out, nil
 }
 
+func remoteTreeRow(taskID string, gen int64, e engine.RemoteEntry) store.TreeRemoteRow {
+	return store.TreeRemoteRow{
+		TaskID:         taskID,
+		RelPath:        e.RelPath,
+		RawRelPath:     e.RawRelPath,
+		ParentPath:     engine.ParentPath(e.RelPath),
+		EntryType:      string(e.EntryType),
+		RemoteID:       e.RemoteID,
+		RemoteParentID: e.RemoteParentID,
+		Size:           e.Size,
+		ModTimeNs:      e.ModTimeNs,
+		HashAlgo:       e.HashAlgo,
+		Hash:           e.Hash,
+		ETag:           e.ETag,
+		ScanGen:        gen,
+	}
+}
+
 func (a *StoreEngineAdapter) ReplaceRemoteTree(ctx context.Context, taskID string, entries map[string]engine.RemoteEntry) error {
 	gen, err := a.store.NextRemoteScanGen(ctx, taskID)
 	if err != nil {
@@ -635,21 +643,7 @@ func (a *StoreEngineAdapter) ReplaceRemoteTree(ctx context.Context, taskID strin
 	}
 	rows := make([]store.TreeRemoteRow, 0, len(entries))
 	for _, e := range entries {
-		rows = append(rows, store.TreeRemoteRow{
-			TaskID:         taskID,
-			RelPath:        e.RelPath,
-			RawRelPath:     e.RawRelPath,
-			ParentPath:     engine.ParentPath(e.RelPath),
-			EntryType:      string(e.EntryType),
-			RemoteID:       e.RemoteID,
-			RemoteParentID: e.RemoteParentID,
-			Size:           e.Size,
-			ModTimeNs:      e.ModTimeNs,
-			HashAlgo:       e.HashAlgo,
-			Hash:           e.Hash,
-			ETag:           e.ETag,
-			ScanGen:        gen,
-		})
+		rows = append(rows, remoteTreeRow(taskID, gen, e))
 	}
 	return a.store.ReplaceRemoteTree(ctx, taskID, gen, rows)
 }
@@ -664,21 +658,7 @@ func (a *StoreEngineAdapter) ApplyRemoteTreeDelta(ctx context.Context, taskID st
 	}
 	rows := make([]store.TreeRemoteRow, 0, len(upserts))
 	for _, e := range upserts {
-		rows = append(rows, store.TreeRemoteRow{
-			TaskID:         taskID,
-			RelPath:        e.RelPath,
-			RawRelPath:     e.RawRelPath,
-			ParentPath:     engine.ParentPath(e.RelPath),
-			EntryType:      string(e.EntryType),
-			RemoteID:       e.RemoteID,
-			RemoteParentID: e.RemoteParentID,
-			Size:           e.Size,
-			ModTimeNs:      e.ModTimeNs,
-			HashAlgo:       e.HashAlgo,
-			Hash:           e.Hash,
-			ETag:           e.ETag,
-			ScanGen:        gen,
-		})
+		rows = append(rows, remoteTreeRow(taskID, gen, e))
 	}
 	return a.store.ApplyRemoteDelta(ctx, taskID, gen, rows, deletes)
 }

@@ -193,21 +193,6 @@ func (e *Executor) Execute(
 	return res.authExpired, res.err
 }
 
-func (e *Executor) execute(
-	ctx context.Context,
-	task TaskSpec,
-	root *os.Root,
-	run *RunRecord,
-	backend provider.Backend,
-	diff DiffResult,
-	localSnap map[string]LocalEntry,
-	remoteSnap map[string]RemoteEntry,
-	baseline map[string]BaselineEntry,
-) (bool, error) {
-	res := e.executeWithOutcome(ctx, task, root, run, backend, diff, localSnap, remoteSnap, baseline)
-	return res.authExpired, res.err
-}
-
 func (e *Executor) executeWithOutcome(
 	ctx context.Context,
 	task TaskSpec,

@@ -38,23 +38,11 @@ var ErrTaskResolvingConflict = errors.New("sync task is resolving a conflict")
 type SchedulerOption func(*schedulerOptions)
 
 type schedulerOptions struct {
-	tickInterval       time.Duration
-	watcherCfg         WatcherConfig
-	progressInterval   time.Duration
-	fullRescanInterval time.Duration
-	validateLocalPath  func(string) (string, error)
-	uploadResumeDir    string
-	maxConcurrentRuns  int
-}
-
-// WithFullRescanInterval overrides the periodic full local+remote reconciliation
-// interval (defaults to the global setting full_rescan_interval_days, 3 days).
-func WithFullRescanInterval(d time.Duration) SchedulerOption {
-	return func(o *schedulerOptions) {
-		if d > 0 {
-			o.fullRescanInterval = d
-		}
-	}
+	tickInterval      time.Duration
+	watcherCfg        WatcherConfig
+	progressInterval  time.Duration
+	validateLocalPath func(string) (string, error)
+	uploadResumeDir   string
 }
 
 // WithTickInterval overrides the periodic schedule check tick duration.
@@ -91,13 +79,6 @@ func WithLocalPathValidator(validate func(string) (string, error)) SchedulerOpti
 // state files are persisted across restarts (for non-crypt tasks).
 func WithUploadResumeDir(dir string) SchedulerOption {
 	return func(o *schedulerOptions) { o.uploadResumeDir = strings.TrimSpace(dir) }
-}
-
-// WithMaxConcurrentRuns overrides the process-wide limit on simultaneous sync
-// runs. A negative value disables the limit; zero keeps the memory-derived
-// default.
-func WithMaxConcurrentRuns(limit int) SchedulerOption {
-	return func(o *schedulerOptions) { o.maxConcurrentRuns = limit }
 }
 
 type taskRuntime struct {
@@ -310,9 +291,6 @@ func NewScheduler(store StateStore, opener BackendOpener, events EventSink, opts
 		s.localSnapshots.persist = snapshots
 	}
 	runLimit := defaultGlobalRunConcurrency()
-	if cfg.maxConcurrentRuns != 0 {
-		runLimit = cfg.maxConcurrentRuns
-	}
 	if runLimit > 0 {
 		s.globalRunSem = make(chan struct{}, runLimit)
 	}
@@ -941,9 +919,6 @@ func (s *Scheduler) runNow(ctx context.Context, taskID, triggerType, planID stri
 }
 
 func (s *Scheduler) effectiveFullRescanInterval(ctx context.Context) time.Duration {
-	if s.opts.fullRescanInterval > 0 {
-		return s.opts.fullRescanInterval
-	}
 	if fr, ok := s.store.(FullRescanStore); ok {
 		if ctx == nil {
 			ctx = context.Background()
@@ -1313,10 +1288,7 @@ func (s *Scheduler) AcquireTaskForConflict(ctx context.Context, taskID string, w
 		tr.localWatchSynced = false
 		if fullScan {
 			tr.conflictScanPending = true
-			fullInterval := s.opts.fullRescanInterval
-			if fullInterval <= 0 {
-				fullInterval = defaultFullRescanInterval
-			}
+			fullInterval := defaultFullRescanInterval
 			_ = s.runNowLocked(schedulerCtx, taskID, TriggerSchedule, "", true, fullInterval)
 		}
 		s.mu.Unlock()
@@ -1458,11 +1430,7 @@ func (s *Scheduler) unpause(ctx context.Context, taskID string, runNow bool) err
 	tr.paused = false
 	var err error
 	if runNow {
-		fullInterval := s.opts.fullRescanInterval
-		if fullInterval <= 0 {
-			fullInterval = defaultFullRescanInterval
-		}
-		err = s.runNowLocked(ctx, taskID, TriggerResume, "", false, fullInterval)
+		err = s.runNowLocked(ctx, taskID, TriggerResume, "", false, defaultFullRescanInterval)
 	}
 	s.mu.Unlock()
 	s.broadcastTaskState(taskID, StatusIdle, "", nil)
@@ -3078,16 +3046,6 @@ func (s *Scheduler) acquireGlobalRunSlot(ctx context.Context) (func(), error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-func joinSummaries(parts ...string) string {
-	nonEmpty := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			nonEmpty = append(nonEmpty, trimmed)
-		}
-	}
-	return strings.Join(nonEmpty, "；")
 }
 
 func (s *Scheduler) recordPathPrecheckIssues(ctx context.Context, spec TaskSpec, runID string, report PathPrecheckReport) {

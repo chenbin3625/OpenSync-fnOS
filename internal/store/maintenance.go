@@ -75,44 +75,12 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if t.ConflictPolicy == "" {
 		t.ConflictPolicy = "keep_both_rename_local"
 	}
-	if t.DeletePolicy == "" {
-		t.DeletePolicy = "propagate"
-	}
-	if t.ScanIntervalSec < 0 {
-		t.ScanIntervalSec = 0
-	} else if t.ScanIntervalSec > 0 && t.ScanIntervalSec < 10 {
-		t.ScanIntervalSec = 10
-	}
-	if t.DeltaIntervalSec < 0 {
-		t.DeltaIntervalSec = 0
-	} else if t.DeltaIntervalSec > 0 && t.DeltaIntervalSec < 10 {
-		t.DeltaIntervalSec = 10
-	}
-	t.FullScanIntervalSec = normalizeFullScanIntervalSec(t.FullScanIntervalSec)
-	if t.Concurrency <= 0 {
-		t.Concurrency = 3
-	}
+	normalizeTaskCommonDefaults(&t)
 	if t.BandwidthUpKBps < 0 {
 		t.BandwidthUpKBps = 0
 	}
 	if t.BandwidthDownKBps < 0 {
 		t.BandwidthDownKBps = 0
-	}
-	if t.MinFileSizeBytes < 0 {
-		t.MinFileSizeBytes = 0
-	}
-	if t.MaxFileSizeBytes < 0 {
-		t.MaxFileSizeBytes = 0
-	}
-	if t.MaxFileSizeBytes > 0 && t.MinFileSizeBytes > t.MaxFileSizeBytes {
-		t.MinFileSizeBytes = t.MaxFileSizeBytes
-	}
-	if t.MassDeleteThreshold <= 0 {
-		t.MassDeleteThreshold = 0.5
-	}
-	normalizeTaskDeleteGuard(&t)
-	if t.IgnoreRules == nil {
-		t.IgnoreRules = []string{}
 	}
 	rulesJSON, err := json.Marshal(t.IgnoreRules)
 	if err != nil {

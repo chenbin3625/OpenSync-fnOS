@@ -55,7 +55,7 @@ function isMaskedCookieValue(raw: string | undefined): boolean {
 }
 
 /** Accepts a raw Cookie header, a `Cookie:` line, or a bare wps_sid value. */
-export function normalizeWPSCookie(raw: string): string {
+function normalizeWPSCookie(raw: string): string {
   let value = raw.trim();
   if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
     value = value.slice(1, -1).trim();
@@ -78,7 +78,7 @@ export function normalizeWPSCookie(raw: string): string {
 }
 
 /** Keeps cookie names for diagnostics while hiding every value. */
-export function maskWPSCookie(raw: string): string {
+function maskWPSCookie(raw: string): string {
   const normalized = normalizeWPSCookie(raw);
   if (!normalized) return '';
   const names = normalized
@@ -88,7 +88,7 @@ export function maskWPSCookie(raw: string): string {
   return names.length > 0 ? names.map((name) => `${name}=****`).join('; ') : '****';
 }
 
-export function validateWPSAuthState(
+function validateWPSAuthState(
   state: WPSAuthState,
   options: { isEdit?: boolean; maskedCookie?: boolean } = {},
 ): string | null {
@@ -130,12 +130,12 @@ export function buildWPSConfig(
   return { config };
 }
 
-export function isWPSCookieExpired(expiresAt: string): boolean {
+function isWPSCookieExpired(expiresAt: string): boolean {
   const parsed = Date.parse(expiresAt);
   return Number.isFinite(parsed) && parsed <= Date.now();
 }
 
-export function isWPSCookieExpiringSoon(expiresAt: string, days = 3): boolean {
+function isWPSCookieExpiringSoon(expiresAt: string, days = 3): boolean {
   const parsed = Date.parse(expiresAt);
   return Number.isFinite(parsed) && parsed > Date.now() && parsed - Date.now() <= days * 24 * 60 * 60 * 1000;
 }

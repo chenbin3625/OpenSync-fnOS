@@ -196,27 +196,6 @@ func (b *Budget) ReleaseBytes(n int64) {
 	b.mu.Unlock()
 }
 
-type heldKey struct{}
-
-// WithHeld marks ctx as already holding budget. Requests made with the
-// returned context are charged without waiting.
-func WithHeld(ctx context.Context) context.Context {
-	return context.WithValue(ctx, heldKey{}, true)
-}
-
-func isHeld(ctx context.Context) bool {
-	held, _ := ctx.Value(heldKey{}).(bool)
-	return held
-}
-
-func (b *Budget) charge(ctx context.Context, n int64) error {
-	if isHeld(ctx) {
-		b.ChargeBytes(n)
-		return nil
-	}
-	return b.AcquireBytes(ctx, n)
-}
-
 // Lease is a byte reservation without a buffer. Release is idempotent.
 type Lease struct {
 	b    *Budget
@@ -226,7 +205,7 @@ type Lease struct {
 
 // Reserve charges n bytes and returns a Lease that must be released.
 func (b *Budget) Reserve(ctx context.Context, n int64) (*Lease, error) {
-	if err := b.charge(ctx, n); err != nil {
+	if err := b.AcquireBytes(ctx, n); err != nil {
 		return nil, err
 	}
 	return &Lease{b: b, n: n}, nil
@@ -265,7 +244,7 @@ func (b *Budget) GetBuffer(ctx context.Context, n int) (*Buffer, error) {
 		return &Buffer{B: []byte{}}, nil
 	}
 	size := roundSize(n)
-	if err := b.charge(ctx, int64(size)); err != nil {
+	if err := b.AcquireBytes(ctx, int64(size)); err != nil {
 		return nil, err
 	}
 	buf := b.takeCached(size)

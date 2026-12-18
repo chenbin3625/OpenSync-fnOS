@@ -27,8 +27,6 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
-func boolPtr(b bool) *bool { return &b }
-
 func TestListDirRejectsIncompletePages(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"missing list", `{"code":0,"data":{},"metadata":{"_total":0}}`},
@@ -104,7 +102,6 @@ type testQuarkServer struct {
 	seenRanges      []string
 	seenEncodings   []string
 	seenCookies     []string
-	cookieUpdates   string
 	emitNewPuus     string
 
 	partSize int64

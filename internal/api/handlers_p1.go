@@ -283,16 +283,15 @@ func renderOAuthCallbackErrorHTML(w http.ResponseWriter, status int, title, deta
 </html>`, html.EscapeString(title), html.EscapeString(title), html.EscapeString(detail), string(typeJS), string(errJS))
 }
 
-func renderOneDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string, messagePayload map[string]any) {
+func renderOAuthCallbackSuccessHTML(w http.ResponseWriter, title, heading, paragraph, postMessageJS, tokenJSON string) {
 	tokenJS, _ := json.Marshal(tokenJSON)
-	payloadJS, _ := json.Marshal(messagePayload)
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OneDrive 授权成功 - opensync</title>
+<title>%s 授权成功 - opensync</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1f2329;margin:0;padding:32px 16px;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}
   .card{background:#fff;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.08);max-width:560px;width:100%%;padding:28px;}
@@ -309,8 +308,8 @@ func renderOneDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string, 
 <body>
   <div class="card">
     <div class="badge">授权成功</div>
-    <h1>OneDrive 已完成授权</h1>
-    <p>授权令牌与 Drive 信息已自动回传至原配置窗口。如原窗口未自动填充，可点击下方按钮复制令牌 JSON 并手动粘贴：</p>
+    <h1>%s</h1>
+    <p>%s</p>
     <textarea id="token-json" readonly>%s</textarea>
     <div class="actions">
       <button type="button" onclick="copyToken()">复制令牌 JSON</button>
@@ -321,10 +320,7 @@ func renderOneDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string, 
   <script>
   (function () {
     const token_json = %s;
-    const payload = %s;
-    try {
-      window.opener?.postMessage(payload, window.location.origin);
-    } catch (e) {}
+    %s
     window.copyToken = function () {
       const el = document.getElementById('token-json');
       const tip = document.getElementById('copy-tip');
@@ -345,70 +341,22 @@ func renderOneDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string, 
   })();
   </script>
 </body>
-</html>`, html.EscapeString(tokenJSON), string(tokenJS), string(payloadJS))
+</html>`, title, heading, paragraph, html.EscapeString(tokenJSON), string(tokenJS), postMessageJS)
+}
+
+func renderOneDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string, messagePayload map[string]any) {
+	payloadJS, _ := json.Marshal(messagePayload)
+	postMessageJS := fmt.Sprintf("const payload = %s;\n    try {\n      window.opener?.postMessage(payload, window.location.origin);\n    } catch (e) {}", string(payloadJS))
+	renderOAuthCallbackSuccessHTML(w, "OneDrive", "OneDrive 已完成授权",
+		"授权令牌与 Drive 信息已自动回传至原配置窗口。如原窗口未自动填充，可点击下方按钮复制令牌 JSON 并手动粘贴：",
+		postMessageJS, tokenJSON)
 }
 
 func renderGDriveCallbackSuccessHTML(w http.ResponseWriter, tokenJSON string) {
-	tokenJS, _ := json.Marshal(tokenJSON)
-	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Google Drive 授权成功 - opensync</title>
-<style>
-  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1f2329;margin:0;padding:32px 16px;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}
-  .card{background:#fff;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.08);max-width:560px;width:100%%;padding:28px;}
-  .badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#e8ffea;color:#009a29;margin-bottom:12px;}
-  h1{font-size:20px;margin:0 0 10px;}
-  p{font-size:14px;line-height:1.6;color:#4e5969;margin:0 0 14px;}
-  textarea{width:100%%;height:120px;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:10px;border:1px solid #d9d9d9;border-radius:8px;background:#fafafa;color:#1f2329;resize:vertical;}
-  .actions{display:flex;gap:10px;margin-top:14px;align-items:center;}
-  button{background:#165dff;color:#fff;border:none;border-radius:6px;padding:8px 16px;font-size:14px;cursor:pointer;}
-  button.secondary{background:#f2f3f5;color:#1f2329;}
-  #copy-tip{font-size:13px;color:#009a29;}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="badge">授权成功</div>
-    <h1>Google Drive 已完成授权</h1>
-    <p>授权令牌已自动回传至原配置窗口。如原窗口未自动填充，可点击下方按钮复制令牌 JSON 并手动粘贴：</p>
-    <textarea id="token-json" readonly>%s</textarea>
-    <div class="actions">
-      <button type="button" onclick="copyToken()">复制令牌 JSON</button>
-      <button type="button" class="secondary" onclick="window.close()">关闭窗口</button>
-      <span id="copy-tip"></span>
-    </div>
-  </div>
-  <script>
-  (function () {
-    const token_json = %s;
-    try {
-      window.opener?.postMessage({ type: 'opensync:gdrive-token', token_json }, window.location.origin);
-    } catch (e) {}
-    window.copyToken = function () {
-      const el = document.getElementById('token-json');
-      const tip = document.getElementById('copy-tip');
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(token_json).then(function () {
-          tip.textContent = '已复制';
-        }).catch(function () {
-          el.select();
-          document.execCommand('copy');
-          tip.textContent = '已复制';
-        });
-      } else {
-        el.select();
-        document.execCommand('copy');
-        tip.textContent = '已复制';
-      }
-    };
-  })();
-  </script>
-</body>
-</html>`, html.EscapeString(tokenJSON), string(tokenJS))
+	postMessageJS := "try {\n      window.opener?.postMessage({ type: 'opensync:gdrive-token', token_json }, window.location.origin);\n    } catch (e) {}"
+	renderOAuthCallbackSuccessHTML(w, "Google Drive", "Google Drive 已完成授权",
+		"授权令牌已自动回传至原配置窗口。如原窗口未自动填充，可点击下方按钮复制令牌 JSON 并手动粘贴：",
+		postMessageJS, tokenJSON)
 }
 
 // resolveConflictFiles reports whether the restored directory needs a follow-up scan.

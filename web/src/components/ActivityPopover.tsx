@@ -34,9 +34,6 @@ import SpeedChart from './SpeedChart';
 
 const { Text } = Typography;
 
-export type SpeedPoint = SpeedSample;
-export type TransferItem = ActiveTransfer;
-
 export interface ActivityPopoverProps {
   stats?: SystemStats | null;
   speedHistory: SpeedSample[];

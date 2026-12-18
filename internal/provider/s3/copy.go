@@ -17,17 +17,6 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
-// copyObject copies a single object. Small objects use CopyObject; objects
-// above the single-copy limit, or servers that reject the copy as too large,
-// fall back to UploadPartCopy.
-func (c *Client) copyObject(ctx context.Context, srcKey, dstKey string) error {
-	entry, err := c.headObject(ctx, srcKey)
-	if err != nil {
-		return err
-	}
-	return c.copyObjectWithVersion(ctx, srcKey, dstKey, entry.Size, entry.ETag)
-}
-
 // copyObjectWithVersion keeps every multipart request pinned to the source
 // version observed by the caller.
 func (c *Client) copyObjectWithVersion(ctx context.Context, srcKey, dstKey string, size int64, sourceETag string) error {

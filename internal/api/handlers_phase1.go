@@ -1090,19 +1090,27 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, newRemoteResponse(saved))
 }
 
-func (s *Server) handlePauseRemote(w http.ResponseWriter, r *http.Request) {
+func (s *Server) loadRemoteTasks(w http.ResponseWriter, r *http.Request) (string, []store.SyncTask, bool) {
 	id := r.PathValue("id")
 	if _, err := s.store.GetRemote(r.Context(), s.cipher, id); isNotFound(err) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
-		return
+		return "", nil, false
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
-		return
+		return "", nil, false
 	}
 
 	tasks, err := s.store.ListTasks(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+		return "", nil, false
+	}
+	return id, tasks, true
+}
+
+func (s *Server) handlePauseRemote(w http.ResponseWriter, r *http.Request) {
+	id, tasks, ok := s.loadRemoteTasks(w, r)
+	if !ok {
 		return
 	}
 
@@ -1132,18 +1140,8 @@ func (s *Server) handlePauseRemote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if _, err := s.store.GetRemote(r.Context(), s.cipher, id); isNotFound(err) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
-		return
-	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
-		return
-	}
-
-	tasks, err := s.store.ListTasks(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+	id, tasks, ok := s.loadRemoteTasks(w, r)
+	if !ok {
 		return
 	}
 
@@ -1183,18 +1181,8 @@ func (s *Server) handleResumeRemote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunRemote(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if _, err := s.store.GetRemote(r.Context(), s.cipher, id); isNotFound(err) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "网盘不存在")
-		return
-	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, "REMOTE_READ_FAILED", err.Error())
-		return
-	}
-
-	tasks, err := s.store.ListTasks(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "TASKS_LIST_FAILED", err.Error())
+	id, tasks, ok := s.loadRemoteTasks(w, r)
+	if !ok {
 		return
 	}
 

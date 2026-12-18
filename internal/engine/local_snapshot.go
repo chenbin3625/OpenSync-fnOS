@@ -329,13 +329,6 @@ func (c *localSnapshotCache) has(key localSnapshotKey) bool {
 	return c.snapshots[key] != nil
 }
 
-func (c *localSnapshotCache) needsVerification(key localSnapshotKey) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	snap := c.snapshots[key]
-	return snap != nil && snap.needsVerification
-}
-
 func (c *localSnapshotCache) removeKey(key localSnapshotKey) {
 	c.remove(key)
 }

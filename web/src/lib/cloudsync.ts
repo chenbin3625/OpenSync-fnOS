@@ -256,7 +256,7 @@ export interface DecomposedIgnoreRules {
  * - Checked file-type groups (only when all rules of a group are present)
  * - Remaining custom rules
  */
-export function decomposeIgnoreRules(rawRules: string[] | undefined): DecomposedIgnoreRules {
+function decomposeIgnoreRules(rawRules: string[] | undefined): DecomposedIgnoreRules {
   const rules = Array.isArray(rawRules) ? rawRules.map((r) => r.trim()).filter(Boolean) : [];
   // Last match wins. Keep an ordered rule list together, including repeats.
   if (rules.some((rule) => rule.startsWith('!'))) {
