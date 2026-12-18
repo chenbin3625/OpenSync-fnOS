@@ -123,12 +123,27 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		parentID = parentEntry.FileID
 	}
 
-	// uploadFile can mutate the parent (staging file, swap, publish) before it
-	// fails, so invalidate on every exit path.
-	defer c.cache.invalidateDir(parentID, parentRel)
 	entry, err := c.uploadFile(ctx, parentID, parentRel, clean, fileName, ra, actualSize, modTime, throttleBytes, reportProg)
 	if err != nil {
+		// uploadFile can mutate the parent (staging file, swap, publish) before
+		// failing, so drop any cached listing on error.
+		c.cache.invalidateDir(parentID, parentRel)
 		return provider.RemoteEntry{}, mapError(err)
+	}
+	if provider.DirectorySnapshotEnabled(ctx) {
+		// Keep the run-scoped snapshot accurate without forcing the next file
+		// in this directory to re-enumerate every sibling.
+		c.cache.upsertChild(parentID, parentRel, fileEntry{
+			FileID:       entry.RemoteID,
+			ParentFileID: parentID,
+			Name:         fileName,
+			Size:         actualSize,
+			ModTime:      modTime,
+			HashAlgo:     provider.HashSHA256,
+			Hash:         entry.Hash,
+		})
+	} else {
+		c.cache.invalidateDir(parentID, parentRel)
 	}
 	return entry, nil
 }
@@ -147,7 +162,7 @@ func (c *Client) uploadFile(
 	// Inspect fresh directory listing so we know whether an existing file needs atomic swap
 	// and never overwrite a directory.
 	var existingFile *fileEntry
-	if existing, statErr := c.statChildFresh(ctx, parentID, fileName); statErr == nil && existing.FileID != "" {
+	if existing, statErr := c.lookupChildForUpload(ctx, parentID, fileName); statErr == nil && existing.FileID != "" {
 		if existing.IsDir {
 			return provider.RemoteEntry{}, fmt.Errorf("cloud139: cannot overwrite directory %q with file", cleanRel)
 		}
@@ -665,13 +680,7 @@ func (c *Client) putUploadPart(
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			if c.pacer != nil {
-				c.pacer.OnRateLimit(retryAfter)
-			}
-			return &provider.RateLimitError{
-				RetryAfter: retryAfter,
-				Message:    fmt.Sprintf("cloud139: upload part %d rate limited (HTTP 429)", part.PartNumber),
-			}
+			return c.rateLimitError(retryAfter, fmt.Sprintf("cloud139: upload part %d rate limited (HTTP 429)", part.PartNumber))
 		}
 
 		if isUploadPartURLExpired(resp.StatusCode, data) {

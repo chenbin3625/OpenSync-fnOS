@@ -62,11 +62,11 @@ func parentRelPath(clean string) string {
 	return p
 }
 
-func (dc *dirCache) getDir(parentID string) ([]fileEntry, bool) {
+func (dc *dirCache) getDir(parentID string, snapshot bool) ([]fileEntry, bool) {
 	dc.mu.RLock()
+	defer dc.mu.RUnlock()
 	listing, ok := dc.dirs[parentID]
-	dc.mu.RUnlock()
-	if !ok || time.Now().After(listing.expireAt) {
+	if !ok || (!snapshot && time.Now().After(listing.expireAt)) {
 		return nil, false
 	}
 	out := make([]fileEntry, len(listing.entries))
@@ -74,16 +74,54 @@ func (dc *dirCache) getDir(parentID string) ([]fileEntry, bool) {
 	return out, true
 }
 
-func (dc *dirCache) getChild(parentID, name string) (fileEntry, bool, bool) {
+func (dc *dirCache) getChild(parentID, name string, snapshot bool) (fileEntry, bool, bool) {
 	dc.mu.RLock()
 	listing, ok := dc.dirs[parentID]
-	if !ok || time.Now().After(listing.expireAt) {
+	if !ok || (!snapshot && time.Now().After(listing.expireAt)) {
 		dc.mu.RUnlock()
 		return fileEntry{}, false, false
 	}
 	e, found := listing.byName[name]
 	dc.mu.RUnlock()
 	return e, found, true
+}
+
+// upsertChild incrementally updates a cached parent listing after a successful
+// mutation by this client, preserving the directory snapshot instead of
+// forcing the next operation to re-enumerate the whole directory.
+func (dc *dirCache) upsertChild(parentID, dirRel string, entry fileEntry) {
+	if entry.Name == "" || entry.FileID == "" {
+		return
+	}
+	cleanDir := cleanRelPath(dirRel)
+	childRel := entry.Name
+	if cleanDir != "" {
+		childRel = cleanDir + "/" + entry.Name
+	}
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	dc.pathID[childRel] = entry.FileID
+	listing, ok := dc.dirs[parentID]
+	if !ok {
+		return
+	}
+	entries := make([]fileEntry, 0, len(listing.entries)+1)
+	replaced := false
+	for _, e := range listing.entries {
+		if e.Name == entry.Name {
+			if !replaced {
+				entries = append(entries, entry)
+				replaced = true
+			}
+			continue
+		}
+		entries = append(entries, e)
+	}
+	if !replaced {
+		entries = append(entries, entry)
+	}
+	listing.entries = entries
+	listing.byName[entry.Name] = entry
 }
 
 func (dc *dirCache) setDirLocked(parentID, dirRel string, entries []fileEntry) {

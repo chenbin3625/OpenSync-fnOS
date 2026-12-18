@@ -325,13 +325,7 @@ func (c *Client) postTokenRefresh(ctx context.Context, ticket, account string) (
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-		if c.pacer != nil {
-			c.pacer.OnRateLimit(retryAfter)
-		}
-		return "", false, &provider.RateLimitError{
-			RetryAfter: retryAfter,
-			Message:    "cloud139 令牌续期请求过于频繁 (HTTP 429)",
-		}
+		return "", false, c.rateLimitError(retryAfter, "cloud139 令牌续期请求过于频繁 (HTTP 429)")
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return "", false, fmt.Errorf("%w: cloud139 令牌续期被拒绝 (HTTP %d)", provider.ErrAuthExpired, resp.StatusCode)
@@ -354,10 +348,7 @@ func (c *Client) postTokenRefresh(ctx context.Context, ticket, account string) (
 		lower := strings.ToLower(desc)
 		switch {
 		case strings.Contains(lower, "too many requests"), strings.Contains(desc, "频繁"), strings.Contains(desc, "限流"):
-			if c.pacer != nil {
-				c.pacer.OnRateLimit(0)
-			}
-			return "", false, &provider.RateLimitError{Message: "cloud139 认证请求过于频繁"}
+			return "", false, c.rateLimitError(0, "cloud139 认证请求过于频繁")
 		case strings.Contains(lower, "token does not exist"),
 			strings.Contains(lower, "token expired"),
 			strings.Contains(lower, "invalid token"),
