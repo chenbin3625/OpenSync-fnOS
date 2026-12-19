@@ -86,7 +86,7 @@ type uploadPayload struct {
 
 // Put implements provider.Backend for GuangYaPan uploads. Existing files are
 // staged under a hidden name so a failed upload can be rolled back atomically.
-func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size int64, modTime time.Time) (entry provider.RemoteEntry, err error) {
+func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size int64, _ time.Time) (entry provider.RemoteEntry, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -103,11 +103,6 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	parentPath, fileName := splitParentBase(clean)
 	if !validObjectName(fileName) {
 		return provider.RemoteEntry{}, fmt.Errorf("无效的光鸭云盘文件名: %q", fileName)
-	}
-	if modTime.IsZero() {
-		modTime = time.Now().UTC()
-	} else {
-		modTime = modTime.UTC()
 	}
 
 	parent, err := c.makeDirPath(ctx, parentPath)
@@ -223,7 +218,6 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		RelPath:  clean,
 		IsDir:    false,
 		Size:     payload.size,
-		ModTime:  modTime,
 	}
 	published = true
 
@@ -234,6 +228,18 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		}
 	}
 	c.invalidateChildren(parentPath)
+	// GuangYaPan assigns its own remote mtime (utime) and cannot apply the
+	// local one. Prefer the authoritative metadata returned by a fresh listing;
+	// never report the local mtime as the remote version, otherwise hashless
+	// change detection treats every uploaded file as remotely modified and
+	// blocks bidirectional deletions.
+	if confirmed, found, findErr := c.findChild(ctx, parent.RemoteID, parentPath, fileName, true); findErr == nil && found {
+		confirmed.Name = fileName
+		confirmed.RelPath = clean
+		confirmed.ParentID = parent.RemoteID
+		c.cacheEntry(clean, confirmed)
+		return confirmed, nil
+	}
 	return entry, nil
 }
 

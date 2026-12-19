@@ -32,6 +32,10 @@ type uploadTestAPI struct {
 	renameCalls   []uploadRenameCall
 	deleteCalls   [][]string
 	listCalls     int
+
+	pendingName   string
+	pendingParent string
+	pendingSize   int64
 }
 
 func newUploadTestAPI(t *testing.T) *uploadTestAPI {
@@ -91,6 +95,14 @@ func (a *uploadTestAPI) handleToken(w http.ResponseWriter, r *http.Request) {
 	body := decodeTestBody(a.t, r)
 	a.mu.Lock()
 	a.tokenBodies = append(a.tokenBodies, body)
+	a.pendingName, _ = body["name"].(string)
+	a.pendingParent, _ = body["parentId"].(string)
+	a.pendingSize = 0
+	if res, ok := body["res"].(map[string]any); ok {
+		if size, ok := res["fileSize"].(float64); ok {
+			a.pendingSize = int64(size)
+		}
+	}
 	response := a.tokenResponse
 	a.mu.Unlock()
 	if response == nil {
@@ -109,12 +121,28 @@ func (a *uploadTestAPI) handleWait(w http.ResponseWriter, r *http.Request) {
 		response = a.waitResponses[0]
 		a.waitResponses = a.waitResponses[1:]
 	}
-	a.mu.Unlock()
 	if response == nil {
-		writeTestJSON(a.t, w, http.StatusOK, uploadTaskResult("uploaded-file"))
-		return
+		response = uploadTaskResult("uploaded-file")
 	}
+	if fileID := uploadFileIDFromResponse(response); fileID != "" {
+		item := testFile(fileID, a.pendingParent, a.pendingName, a.pendingSize, 1)
+		a.entries[fileID] = item
+	}
+	a.mu.Unlock()
 	writeTestJSON(a.t, w, http.StatusOK, response)
+}
+
+func uploadFileIDFromResponse(response any) string {
+	payload, ok := response.(map[string]any)
+	if !ok {
+		return ""
+	}
+	data, ok := payload["data"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	fileID, _ := data["fileId"].(string)
+	return fileID
 }
 
 func (a *uploadTestAPI) handleRename(w http.ResponseWriter, r *http.Request) {
@@ -313,7 +341,8 @@ func TestPutInstantUploadSkipsOSS(t *testing.T) {
 	if entry.RemoteID != "instant-file" || entry.ParentID != "root" ||
 		entry.Name != "instant.txt" || entry.RelPath != "instant.txt" ||
 		entry.IsDir || entry.Size != int64(len(content)) ||
-		!entry.ModTime.Equal(modTime.UTC()) {
+		!entry.ModTime.Equal(time.Unix(1700000100, 0).UTC()) ||
+		entry.ModTime.Equal(modTime.UTC()) {
 		t.Fatalf("unexpected entry: %+v", entry)
 	}
 
@@ -363,7 +392,8 @@ func TestPutUploadsViaFakeOSS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if entry.RemoteID != "uploaded-file" || entry.Size != int64(len(content)) || !entry.ModTime.Equal(modTime) {
+	if entry.RemoteID != "uploaded-file" || entry.Size != int64(len(content)) ||
+		!entry.ModTime.Equal(time.Unix(1700000100, 0).UTC()) {
 		t.Fatalf("unexpected entry: %+v", entry)
 	}
 
