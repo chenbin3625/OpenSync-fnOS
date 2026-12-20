@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Banner,
   Button,
   Card,
-  Checkbox,
   Col,
-  Descriptions,
   Input,
   InputNumber,
   List,
   Modal,
-  Popconfirm,
-  Progress,
   Row,
   Select,
   SideSheet,
@@ -26,40 +23,21 @@ import {
   Typography,
 } from '@douyinfe/semi-ui';
 import type { ColumnProps } from '@douyinfe/semi-ui/lib/es/table';
-import {
-  IconBolt,
-  IconClock,
-  IconDelete,
-  IconDownload,
-  IconExternalOpen,
-  IconFolder,
-  IconPlus,
-  IconRefresh,
-  IconTickCircle,
-  IconUpload,
-} from '@douyinfe/semi-icons';
+import { IconBolt, IconClock, IconRefresh } from '@douyinfe/semi-icons';
 import {
   api,
-  readDownloadResponse,
   type AppSettings,
   type BandwidthSchedule,
-  type CleanupResult,
   type ProxyTargetResult,
 } from '../../lib/api';
 import { FILE_CATEGORY_IDS, formatSpeedLimitHint, makeScheduleGrid, normalizeCategoryExtension } from '../../lib/cloudsync';
 import { useFileCategories } from '../FileCategoryCheckboxes';
-import { DRIVER_META, formatBytes, formatDuration, type DriverKey } from '../../lib/format';
-import {
-  hasPickSharedFileSupport,
-  invokePickSharedFile,
-  isInFnOSIframe,
-  openFnOSAppSettings,
-} from '../../lib/fnosSdk';
+import { DRIVER_META, formatBytes, type DriverKey } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import ConfigBackupModal, { type ConfigBackupMode } from './ConfigBackupModal';
 import NotificationSettingsPanel, { type NotificationSettingsState } from './NotificationSettingsPanel';
-import { operationsApi } from '../../lib/operationsApi';
+import SystemMaintenanceTab from './SystemMaintenanceTab';
 import { useViewport } from '../../lib/useViewport';
 import ScheduleGrid7x24 from '../ScheduleGrid7x24';
 import {
@@ -196,6 +174,78 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
   };
 }
 
+function isGridEqual(a?: boolean[][], b?: boolean[][]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const rowA = a[i];
+    const rowB = b[i];
+    if (!rowA || !rowB || rowA.length !== rowB.length) return false;
+    for (let j = 0; j < rowA.length; j += 1) {
+      if (Boolean(rowA[j]) !== Boolean(rowB[j])) return false;
+    }
+  }
+  return true;
+}
+
+function isCategoryExtensionsEqual(
+  a?: Record<string, string[]>,
+  b?: Record<string, string[]>,
+): boolean {
+  for (const id of FILE_CATEGORY_IDS) {
+    const arrA = a?.[id] ?? [];
+    const arrB = b?.[id] ?? [];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (arrA[i] !== arrB[i]) return false;
+    }
+  }
+  return true;
+}
+
+function isSettingsEqual(a: AppSettings, b: AppSettings): boolean {
+  if (
+    a.proxy_url !== b.proxy_url ||
+    a.bandwidth_up_kbps !== b.bandwidth_up_kbps ||
+    a.bandwidth_down_kbps !== b.bandwidth_down_kbps ||
+    (a.local_space_reserve_mib ?? 0) !== (b.local_space_reserve_mib ?? 0) ||
+    (a.cloud_space_reserve_mib ?? 0) !== (b.cloud_space_reserve_mib ?? 0) ||
+    (a.audit_read_budget_mib ?? 1024) !== (b.audit_read_budget_mib ?? 1024) ||
+    a.log_retention_days !== b.log_retention_days ||
+    a.log_retention_max_entries !== b.log_retention_max_entries ||
+    a.trash_retention_days !== b.trash_retention_days ||
+    a.full_rescan_interval_days !== b.full_rescan_interval_days ||
+    a.sync_folders_per_remote !== b.sync_folders_per_remote ||
+    a.transfer_memory_mb !== b.transfer_memory_mb ||
+    a.remote_batch_size !== b.remote_batch_size ||
+    a.audit_interval_days !== b.audit_interval_days ||
+    a.hashless_audit_interval_days !== b.hashless_audit_interval_days ||
+    a.hashless_audit_sample_percent !== b.hashless_audit_sample_percent ||
+    Boolean(a.strict_hash_verification) !== Boolean(b.strict_hash_verification) ||
+    Boolean(a.enable_beta_bidi_sync) !== Boolean(b.enable_beta_bidi_sync) ||
+    (a.auto_check_updates ?? true) !== (b.auto_check_updates ?? true) ||
+    (a.watch_dirty_path_limit ?? 0) !== (b.watch_dirty_path_limit ?? 0) ||
+    (a.watch_dirty_dir_limit ?? 0) !== (b.watch_dirty_dir_limit ?? 0) ||
+    (a.watch_quota_percent ?? 0) !== (b.watch_quota_percent ?? 0)
+  ) {
+    return false;
+  }
+  const sa = a.bandwidth_schedule ?? DEFAULT_SCHEDULE;
+  const sb = b.bandwidth_schedule ?? DEFAULT_SCHEDULE;
+  if (
+    Boolean(sa.enabled) !== Boolean(sb.enabled) ||
+    (sa.start_hour ?? 9) !== (sb.start_hour ?? 9) ||
+    (sa.end_hour ?? 22) !== (sb.end_hour ?? 22) ||
+    (sa.up_kbps ?? 0) !== (sb.up_kbps ?? 0) ||
+    (sa.down_kbps ?? 0) !== (sb.down_kbps ?? 0) ||
+    (sa.time_zone ?? '') !== (sb.time_zone ?? '') ||
+    !isGridEqual(sa.grid, sb.grid)
+  ) {
+    return false;
+  }
+  return isCategoryExtensionsEqual(a.category_extensions, b.category_extensions);
+}
+
 type SettingsTabKey = 'bandwidth' | 'sync' | 'retention' | 'network' | 'system' | 'notifications';
 
 export default function GlobalSettingsModal({
@@ -215,21 +265,22 @@ export default function GlobalSettingsModal({
     saving: false,
   });
   const [draft, setDraft] = useState<AppSettings | null>(null);
-  const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
   const [downloadingDiag, setDownloadingDiag] = useState(false);
-  const [includeDiagnosticDetails, setIncludeDiagnosticDetails] = useState(false);
   const [backupMode, setBackupMode] = useState<ConfigBackupMode | null>(null);
-  const [authorizingRoot, setAuthorizingRoot] = useState(false);
-  const [openingSettings, setOpeningSettings] = useState(false);
 
-  const { data: savedSettings, isLoading: settingsLoading } = useQuery({
+  const {
+    data: savedSettings,
+    isLoading: settingsLoading,
+    isError: settingsError,
+    error: settingsErrorObj,
+    refetch: refetchSettings,
+  } = useQuery({
     queryKey: ['settings'],
     queryFn: api.getSettings,
     enabled: visible,
   });
 
   const normalizedSaved = useMemo(() => normalizeSettings(savedSettings), [savedSettings]);
-  const normalizedSavedJson = useMemo(() => JSON.stringify(normalizedSaved), [normalizedSaved]);
   const form = draft ?? normalizedSaved;
 
   const { result: proxyTest, testing: testingProxy, run: runProxyTest } = useConnectivityTest<
@@ -238,33 +289,19 @@ export default function GlobalSettingsModal({
   const proxyResults = proxyTest?.results ?? null;
   const testedProxyUrl = proxyTest?.proxy_url ?? '';
 
-  const {
-    data: sysInfo,
-    isLoading: sysInfoLoading,
-    isFetching: sysInfoFetching,
-    refetch: refetchSysInfo,
-  } = useQuery({
-    queryKey: ['system-info'],
-    queryFn: api.getSystemInfo,
-    enabled: visible,
-  });
-
-  const {
-    data: sysStats,
-    isLoading: sysStatsLoading,
-    isFetching: sysStatsFetching,
-    refetch: refetchSysStats,
-  } = useQuery({
+  // One-shot non-polling read solely to display the auto-computed memory budget hint on the sync tab.
+  const { data: syncTabStats } = useQuery({
     queryKey: ['system-stats'],
-    queryFn: api.getSystemStats,
-    enabled: visible,
-    // The system tab shows live transfer memory usage.
-    refetchInterval: visible && activeTab === 'system' ? 3000 : false,
+    queryFn: ({ signal }) => api.getSystemStats(signal),
+    enabled: visible && activeTab === 'sync',
+    refetchInterval: false,
   });
 
   useEffect(() => {
     if (!visible) {
       setDraft(null);
+      setBackupMode(null);
+      setDownloadingDiag(false);
       setNotificationsVisited(false);
       setNotificationState({ dirty: false, saving: false });
       return;
@@ -282,8 +319,8 @@ export default function GlobalSettingsModal({
   }, [visible, activeTab]);
 
   const isDirty = useMemo(
-    () => Boolean(savedSettings && draft !== null && JSON.stringify(draft) !== normalizedSavedJson),
-    [savedSettings, draft, normalizedSavedJson],
+    () => Boolean(savedSettings && draft !== null && !isSettingsEqual(draft, normalizedSaved)),
+    [savedSettings, draft, normalizedSaved],
   );
 
   useEffect(() => {
@@ -296,14 +333,14 @@ export default function GlobalSettingsModal({
     (updater: (prev: AppSettings) => AppSettings) => {
       setDraft((prev) => {
         const next = updater(prev ?? normalizedSaved);
-        return JSON.stringify(next) === normalizedSavedJson ? null : next;
+        return isSettingsEqual(next, normalizedSaved) ? null : next;
       });
     },
-    [normalizedSaved, normalizedSavedJson],
+    [normalizedSaved],
   );
 
   const schedule = form.bandwidth_schedule ?? DEFAULT_SCHEDULE;
-  const { categories: fileCategories } = useFileCategories(visible);
+  const { categories: fileCategories } = useFileCategories(visible && activeTab === 'sync');
 
   const updateCategoryExtensions = (id: string, values: string[]) => {
     const defaults = fileCategories.find((c) => c.id === id)?.default_extensions ?? [];
@@ -364,85 +401,7 @@ export default function GlobalSettingsModal({
     (err) => notify.error(err instanceof Error ? err.message : '存储连通性测试失败'),
   );
 
-  const cleanupMutation = useMutation({
-    mutationFn: api.triggerCleanup,
-    onSuccess: (res) => {
-      setLastCleanup(res);
-      notify.success(
-        `已清理 ${res.logs_deleted} 条日志、${res.runs_deleted} 条批次记录、${res.trash_dirs_deleted} 个回收站目录`,
-      );
-      queryClient.invalidateQueries({ queryKey: ['system-info'] });
-      queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-      queryClient.invalidateQueries({ queryKey: ['transfer-logs'] });
-      queryClient.invalidateQueries({ queryKey: ['sync-runs'] });
-    },
-    onError: (err) => {
-      notify.error(err instanceof Error ? err.message : '执行数据清理失败');
-    },
-  });
-
-  const handleDownloadDiagnostics = async () => {
-    setDownloadingDiag(true);
-    try {
-      const resp = await fetch(operationsApi.diagnosticsUrl(includeDiagnosticDetails));
-      const blob = await readDownloadResponse(resp, ['application/zip']);
-      const cd = resp.headers.get('Content-Disposition') || '';
-      const filenameMatch = /filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i.exec(cd);
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      let filename = `opensync-diagnostics-${stamp}.zip`;
-      if (filenameMatch?.[1]) {
-        try {
-          filename = decodeURIComponent(filenameMatch[1].trim());
-        } catch {
-          filename = filenameMatch[1].trim();
-        }
-      }
-
-      const objectUrl = window.URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
-
-      notify.success(`脱敏诊断包已导出：${filename}`);
-    } catch (err) {
-      notify.error(err instanceof Error ? `导出诊断包失败：${err.message}` : '导出脱敏诊断包失败');
-    } finally {
-      setDownloadingDiag(false);
-    }
-  };
-
-  const handleAuthorizeNewRoot = async () => {
-    setAuthorizingRoot(true);
-    try {
-      const picked = await invokePickSharedFile();
-      if (picked) {
-        notify.success(`已选择目录：${picked}，正在刷新授权列表`);
-        await refetchSysInfo();
-      } else {
-        notify.info('未选择新目录，如需调整目录权限也可打开 fnOS 应用设置');
-      }
-    } finally {
-      setAuthorizingRoot(false);
-    }
-  };
-
-  const handleOpenAppSettings = async () => {
-    if (openingSettings) return;
-    setOpeningSettings(true);
-    try {
-      const ok = await openFnOSAppSettings();
-      if (!ok) {
-        notify.warning('未能唤起系统应用设置，请从桌面「应用中心 → OpenSync → 应用设置」手动打开');
-      }
-    } finally {
-      setOpeningSettings(false);
-    }
-  };
+  const memoryLimit = syncTabStats?.memory_budget?.limit_bytes ?? 0;
 
   const renderProxySourceTag = (record: ProxyTargetResult) => {
     if (record.proxy_source === 'direct') {
@@ -573,29 +532,6 @@ export default function GlobalSettingsModal({
     },
   ];
 
-  const authorizedRoots = sysInfo?.fnos?.authorized_roots ?? [];
-  const watchUsed = sysStats?.watch_used ?? 0;
-  const watchLimit =
-    sysStats?.watch_limit ?? sysInfo?.fnos?.inotify?.max_user_watches ?? 0;
-  const watchPercent =
-    watchLimit > 0 ? Math.min(100, Math.round((watchUsed / watchLimit) * 100)) : 0;
-  const watchRatioLabel =
-    watchLimit > 0 ? `${((watchUsed / watchLimit) * 100).toFixed(1)}%` : '—';
-
-  const memoryBudget = sysStats?.memory_budget;
-  const memoryLimit = memoryBudget?.limit_bytes ?? 0;
-  const memoryUsed = memoryBudget?.used_bytes ?? 0;
-  const memoryCached = memoryBudget?.cached_bytes ?? 0;
-  const memoryPeak = memoryBudget?.peak_bytes ?? 0;
-  const memoryWaiting = memoryBudget?.waiting_requests ?? 0;
-  const memoryPercent =
-    memoryLimit > 0 ? Math.min(100, Math.round((memoryUsed / memoryLimit) * 100)) : 0;
-  const memoryRatioLabel =
-    memoryLimit > 0 ? `${((memoryUsed / memoryLimit) * 100).toFixed(1)}%` : '—';
-
-  const canPickFolder = hasPickSharedFileSupport();
-  const inFnOS = isInFnOSIframe();
-
   const bandwidthGrid = useMemo(() => schedule.grid ?? makeScheduleGrid((_, hour) => {
     if (schedule.start_hour === schedule.end_hour) return true;
     if (schedule.start_hour < schedule.end_hour) return hour >= schedule.start_hour && hour < schedule.end_hour;
@@ -605,7 +541,7 @@ export default function GlobalSettingsModal({
   const cardHeaderStyle = { padding: isMobile ? '10px 12px' : '12px 16px' };
   const cardBodyStyle = { padding: isMobile ? '12px' : '16px' };
   const isNotificationsTab = activeTab === 'notifications';
-  const anySaving = saveMutation.isPending || notificationState.saving;
+  const anySaving = saveMutation.isPending || notificationState.saving || downloadingDiag;
   const anyDirty = isDirty || notificationState.dirty;
 
   const handleRequestClose = () => {
@@ -630,6 +566,7 @@ export default function GlobalSettingsModal({
   };
 
   const handleSaveGlobalSettings = () => {
+    if (!savedSettings) return;
     if (notificationState.dirty) {
       Modal.confirm({
         title: '通知设置尚未保存',
@@ -716,7 +653,7 @@ export default function GlobalSettingsModal({
                 theme="solid"
                 type="primary"
                 loading={saveMutation.isPending}
-                disabled={(settingsLoading && !savedSettings) || notificationState.saving}
+                disabled={!savedSettings || notificationState.saving || downloadingDiag}
                 onClick={handleSaveGlobalSettings}
               >
                 保存设置
@@ -728,6 +665,34 @@ export default function GlobalSettingsModal({
     >
       {settingsLoading && !savedSettings ? (
         <FormSkeleton rows={3} />
+      ) : settingsError || !savedSettings ? (
+        <div className="cs-modal-tab-body" style={{ gap: 12 }}>
+          <Banner
+            type="danger"
+            fullMode={false}
+            closeIcon={null}
+            description={
+              settingsErrorObj instanceof Error
+                ? `读取全局设置失败：${settingsErrorObj.message}`
+                : '未能读取全局设置，为避免覆盖现有配置，已禁用保存。'
+            }
+          />
+          <EmptyState
+            variant="failure"
+            title="无法加载全局设置"
+            description="请检查网络或服务状态后重试。"
+          >
+            <Button
+              theme="solid"
+              type="primary"
+              icon={<IconRefresh />}
+              loading={settingsLoading}
+              onClick={() => void refetchSettings()}
+            >
+              重试
+            </Button>
+          </EmptyState>
+        </div>
       ) : (
         <Tabs
           type="line"
@@ -1449,327 +1414,31 @@ export default function GlobalSettingsModal({
             )}
           </TabPane>
           <TabPane itemKey="system" tab="系统与维护">
-            <div className="cs-modal-tab-body" style={{ gap: 16 }}>
-              {(sysInfoLoading || sysStatsLoading) && !sysInfo ? (
-                <ListSkeleton rows={5} />
-              ) : (
-                <>
-                  {/* fnOS Authorized Roots */}
-                  <Card
-                    title={`fnOS 已授权本地共享目录（${authorizedRoots.length}）`}
-                    headerExtraContent={
-                      <Space spacing={6}>
-                        {canPickFolder && (
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconPlus />}
-                            loading={authorizingRoot}
-                            onClick={() => void handleAuthorizeNewRoot()}
-                          >
-                            授权新目录
-                          </Button>
-                        )}
-                        {inFnOS && (
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconExternalOpen />}
-                            loading={openingSettings}
-                            onClick={() => void handleOpenAppSettings()}
-                          >
-                            打开应用设置
-                          </Button>
-                        )}
-                        <Button
-                          size="small"
-                          theme="borderless"
-                          type="tertiary"
-                          icon={<IconRefresh />}
-                          loading={sysInfoFetching || sysStatsFetching}
-                          onClick={() => {
-                            void refetchSysInfo();
-                            void refetchSysStats();
-                          }}
-                          aria-label="刷新系统状态"
-                        />
-                      </Space>
-                    }
-                    headerStyle={cardHeaderStyle}
-                    bodyStyle={cardBodyStyle}
-                  >
-                    {authorizedRoots.length === 0 ? (
-                      <EmptyState
-                        variant="noAccess"
-                        layout="horizontal"
-                        compact
-                        title="暂无已授权的 fnOS 共享目录"
-                        description="请在 fnOS「应用中心 → OpenSync → 应用设置」中授权本地共享目录"
-                      />
-                    ) : (
-                      <Space wrap spacing={6}>
-                        {authorizedRoots.map((root) => (
-                          <Tag
-                            key={root}
-                            size="small"
-                            color="grey"
-                            type="light"
-                            prefixIcon={<IconFolder size="small" />}
-                            style={{
-                              maxWidth: '100%',
-                              height: 'auto',
-                              whiteSpace: 'normal',
-                              wordBreak: 'break-all',
-                            }}
-                          >
-                            <span className="cs-mono">{root}</span>
-                          </Tag>
-                        ))}
-                      </Space>
-                    )}
-                  </Card>
-
-                  {/* Runtime & Quota Info */}
-                  <Card
-                    title="运行状态与监听配额"
-                    headerStyle={cardHeaderStyle}
-                    bodyStyle={{ ...cardBodyStyle, display: 'flex', flexDirection: 'column', gap: 14 }}
-                  >
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <Text strong>
-                          实时文件监听配额（inotify watches）
-                        </Text>
-                        <Text size="small" type="secondary" className="cs-mono">
-                          {watchUsed.toLocaleString()} / {watchLimit > 0 ? watchLimit.toLocaleString() : '—'}{' '}
-                          ({watchRatioLabel})
-                        </Text>
-                      </div>
-                      <Progress
-                        percent={watchPercent}
-                        size="small"
-                        stroke={
-                          watchPercent >= 85
-                            ? 'var(--semi-color-danger)'
-                            : watchPercent >= 65
-                              ? 'var(--semi-color-warning)'
-                              : 'var(--semi-color-primary)'
-                        }
-                        aria-label="inotify watch quota"
-                      />
-                    </div>
-
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <Text strong>
-                          传输内存预算（实时）
-                        </Text>
-                        <Text size="small" type="secondary" className="cs-mono">
-                          {formatBytes(memoryUsed)} / {memoryLimit > 0 ? formatBytes(memoryLimit) : '—'}{' '}
-                          ({memoryRatioLabel})
-                        </Text>
-                      </div>
-                      <Progress
-                        percent={memoryPercent}
-                        size="small"
-                        stroke={
-                          memoryPercent >= 85
-                            ? 'var(--semi-color-danger)'
-                            : memoryPercent >= 65
-                              ? 'var(--semi-color-warning)'
-                              : 'var(--semi-color-primary)'
-                        }
-                        aria-label="transfer memory budget"
-                      />
-                      <Space spacing={12} wrap>
-                        <Text size="small" type="tertiary">
-                          已缓存 {formatBytes(memoryCached)}
-                        </Text>
-                        <Text size="small" type="tertiary">
-                          峰值 {formatBytes(memoryPeak)}
-                        </Text>
-                        <Text size="small" type="tertiary">
-                          等待中的分片请求 {memoryWaiting}
-                        </Text>
-                      </Space>
-                      <Text size="small" type="tertiary">
-                        所有任务与云盘分片共享该上限；超出预算的分片缓冲会排队等待，传输变慢但不会报错。
-                      </Text>
-                    </div>
-
-                    {sysInfo && (
-                      <Descriptions
-                        className="cs-desc-grid-4"
-                        row
-                        size="small"
-                        data={[
-                          { key: '应用版本', value: <span className="cs-mono">v{sysInfo.version}</span> },
-                          { key: '运行时长', value: <span className="cs-mono">{formatDuration(sysInfo.uptime_sec)}</span> },
-                          {
-                            key: '数据库',
-                            value: (
-                              <span className="cs-mono">
-                                {formatBytes(sysInfo.db.file_size_bytes)} · {sysInfo.db.journal_mode}
-                              </span>
-                            ),
-                          },
-                          {
-                            key: '运行环境',
-                            value: (
-                              <span className="cs-mono">
-                                {sysInfo.os}/{sysInfo.arch} · {sysInfo.go_version}
-                              </span>
-                            ),
-                          },
-                        ]}
-                      />
-                    )}
-                  </Card>
-
-                  {/* Maintenance Actions */}
-                  <Card
-                    title="维护工具"
-                    headerStyle={cardHeaderStyle}
-                    bodyStyle={{ padding: 0 }}
-                  >
-                    <List size="small" split>
-                      <List.Item
-                        className="cs-list-item-responsive"
-                        style={{ padding: '12px 16px' }}
-                        main={
-                          <div style={{ minWidth: 0 }}>
-                            <Text strong style={{ display: 'block' }}>
-                              清理过期日志与残留数据
-                            </Text>
-                            <Text size="small" type="tertiary" style={{ display: 'block', marginTop: 2 }}>
-                              按已保存策略清理超期日志（{savedSettings?.log_retention_days ?? form.log_retention_days}{' '}
-                              天）、执行批次与本地过期回收站（{savedSettings?.trash_retention_days ?? form.trash_retention_days}{' '}
-                              天）。
-                            </Text>
-                            {lastCleanup && (
-                              <div style={{ marginTop: 6 }}>
-                                <Tag size="small" color="grey" type="light" prefixIcon={<IconTickCircle />}>
-                                  已清理：{lastCleanup.logs_deleted} 条日志 · {lastCleanup.runs_deleted} 条批次 ·{' '}
-                                  {lastCleanup.trash_dirs_deleted} 个回收站目录
-                                </Tag>
-                              </div>
-                            )}
-                          </div>
-                        }
-                        extra={
-                          <Popconfirm
-                            title="确认立即清理过期日志与残留数据？"
-                            content="将按已保存的保留天数清理超期传输日志、执行批次及本地过期回收站目录，操作不可撤销。"
-                            okType="warning"
-                            okText="确认清理"
-                            cancelText="取消"
-                            onConfirm={async () => {
-                              try {
-                                await cleanupMutation.mutateAsync();
-                              } catch {
-                                // Error toast handled by cleanupMutation.onError
-                              }
-                            }}
-                          >
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="warning"
-                              icon={<IconDelete />}
-                              loading={cleanupMutation.isPending}
-                            >
-                              立即清理
-                            </Button>
-                          </Popconfirm>
-                        }
-                      />
-
-                      <List.Item
-                        className="cs-list-item-responsive"
-                        style={{ padding: '12px 16px' }}
-                        main={
-                          <div style={{ minWidth: 0 }}>
-                            <Text strong style={{ display: 'block' }}>
-                              导出诊断报告（.zip）
-                            </Text>
-                            <Text size="small" type="tertiary">
-                              包含系统信息、设置、连接和任务摘要、最近批次、冲突与日志。分享模式用代号替换路径，隐藏连接名称、文件名和错误原文。
-                            </Text>
-                            <div style={{ marginTop: 6 }}>
-                              <Checkbox checked={includeDiagnosticDetails} onChange={(e) => setIncludeDiagnosticDetails(Boolean(e.target.checked))}>
-                                保留连接名、目录及详细日志，供本机排查
-                              </Checkbox>
-                            </div>
-                          </div>
-                        }
-                        extra={
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconDownload />}
-                            loading={downloadingDiag}
-                            onClick={() => void handleDownloadDiagnostics()}
-                          >
-                            导出报告 (.zip)
-                          </Button>
-                        }
-                      />
-
-                      <List.Item
-                        className="cs-list-item-responsive"
-                        style={{ padding: '12px 16px' }}
-                        main={
-                          <div style={{ minWidth: 0 }}>
-                            <Text strong style={{ display: 'block' }}>
-                              配置备份与恢复
-                            </Text>
-                            <Text size="small" type="tertiary">
-                              加密保存网盘连接、同步任务和全局设置，支持手动导出、导入预检及定时备份。
-                            </Text>
-                          </div>
-                        }
-                        extra={
-                          <Space spacing={8} wrap>
-                            <Button size="small" theme="light" type="tertiary" icon={<IconClock />} onClick={() => setBackupMode('automatic')}>
-                              自动备份
-                            </Button>
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="tertiary"
-                              icon={<IconDownload />}
-                              onClick={() => setBackupMode('export')}
-                            >
-                              导出备份
-                            </Button>
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="tertiary"
-                              icon={<IconUpload />}
-                              onClick={() => setBackupMode('import')}
-                            >
-                              导入备份
-                            </Button>
-                          </Space>
-                        }
-                      />
-                    </List>
-                  </Card>
-                </>
-              )}
-            </div>
+            {visible && activeTab === 'system' && (
+              <SystemMaintenanceTab
+                active={visible && activeTab === 'system'}
+                cardHeaderStyle={cardHeaderStyle}
+                cardBodyStyle={cardBodyStyle}
+                logRetentionDays={savedSettings.log_retention_days}
+                trashRetentionDays={savedSettings.trash_retention_days}
+                autoCheckUpdates={Boolean(form.auto_check_updates ?? true)}
+                onAutoCheckUpdatesChange={(checked) =>
+                  setForm((prev) => ({ ...prev, auto_check_updates: checked }))
+                }
+                onOpenBackup={(mode) => setBackupMode(mode)}
+                onDiagBusyChange={setDownloadingDiag}
+              />
+            )}
           </TabPane>
         </Tabs>
       )}
-      <ConfigBackupModal
-        visible={backupMode !== null}
-        mode={backupMode ?? 'export'}
-        onCancel={() => setBackupMode(null)}
-      />
+      {backupMode !== null && (
+        <ConfigBackupModal
+          visible
+          mode={backupMode}
+          onCancel={() => setBackupMode(null)}
+        />
+      )}
     </SideSheet>
   );
 }

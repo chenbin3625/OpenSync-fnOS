@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Banner,
@@ -157,6 +157,32 @@ function resolveActionSuccessText(action: ConflictResolveAction): string {
   }
 }
 
+function getKeepVersionConfirmMeta(
+  side: SnapshotSide,
+  hasCopy: boolean,
+  conflictCopyPath?: string,
+  recommended = false,
+): { title: string; content: string; okText: string } {
+  const isLocal = side === 'local';
+  const title = recommended
+    ? `确认保留较新的${isLocal ? '本地 NAS' : '远端云盘'}版本？`
+    : isLocal
+      ? '确认保留本地 NAS 版本并覆盖远端？'
+      : '确认保留远端云盘版本？';
+  const content = isLocal
+    ? hasCopy
+      ? `将使用冲突副本「${conflictCopyPath}」恢复本地主文件并上传覆盖云端，同时清理冲突副本。`
+      : '将使用当前本地主文件上传覆盖云端文件，并标记冲突已解决。'
+    : hasCopy
+      ? `将保留当前同步主文件（远端版本），并删除本地与云端的冲突副本「${conflictCopyPath}」。`
+      : '将确认远端版本为最终版本并标记冲突已解决。';
+  return {
+    title,
+    content,
+    okText: isLocal ? '确认覆盖远端' : '确认保留远端',
+  };
+}
+
 export default function ConflictDiffModal({
   visible,
   conflict,
@@ -166,6 +192,14 @@ export default function ConflictDiffModal({
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
   const [pendingAction, setPendingAction] = useState<ConflictResolveAction | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const cachedTasks = queryClient.getQueryData<SyncTaskItem[]>(['tasks']);
   const taskPath = useMemo(() => {
@@ -216,17 +250,17 @@ export default function ConflictDiffModal({
     try {
       await api.resolveConflict(conflict.id, action);
       notify.success(resolveActionSuccessText(action));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['conflicts'] }),
-        queryClient.invalidateQueries({ queryKey: ['global-conflicts'] }),
-        queryClient.invalidateQueries({ queryKey: ['system-info'] }),
-        queryClient.invalidateQueries({ queryKey: ['tasks'] }),
-      ]);
-      onResolved();
+      void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+      void queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
+      void queryClient.invalidateQueries({ queryKey: ['system-info'] });
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      if (mountedRef.current) onResolved();
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '冲突处理失败');
+      if (mountedRef.current) {
+        notify.error(err instanceof Error ? err.message : '冲突处理失败');
+      }
     } finally {
-      setPendingAction(null);
+      if (mountedRef.current) setPendingAction(null);
     }
   };
 
@@ -466,39 +500,45 @@ export default function ConflictDiffModal({
   const orderedKeepSides: SnapshotSide[] =
     recommendedSide === 'remote' ? ['remote', 'local'] : ['local', 'remote'];
 
-  const renderKeepVersionButton = (side: SnapshotSide) => {
+  const renderKeepVersionPopconfirm = (
+    side: SnapshotSide,
+    options?: {
+      recommended?: boolean;
+      size?: 'small' | 'default';
+      label?: string;
+    },
+  ) => {
     const isLocal = side === 'local';
     const action: ConflictResolveAction = isLocal ? 'keep_local' : 'keep_remote';
-    const preferred = recommendedSide === side;
+    const preferred = options?.recommended || recommendedSide === side;
+    const meta = getKeepVersionConfirmMeta(
+      side,
+      hasCopy,
+      conflict?.conflict_copy_path,
+      options?.recommended,
+    );
 
     return (
       <Popconfirm
-        key={side}
+        key={options?.recommended ? `rec-${side}` : side}
         position="top"
-        title={isLocal ? '确认保留本地 NAS 版本并覆盖远端？' : '确认保留远端云盘版本？'}
-        content={
-          isLocal
-            ? hasCopy
-              ? `将使用冲突副本「${conflict?.conflict_copy_path}」恢复本地主文件并上传覆盖云端，同时清理冲突副本。`
-              : '将使用当前本地主文件上传覆盖云端文件，并标记冲突已解决。'
-            : hasCopy
-              ? `将保留当前同步主文件（远端版本），并删除本地与云端的冲突副本「${conflict?.conflict_copy_path}」。`
-              : '将确认远端版本为最终版本并标记冲突已解决。'
-        }
+        title={meta.title}
+        content={meta.content}
         okType="warning"
-        okText={isLocal ? '确认覆盖远端' : '确认保留远端'}
+        okText={meta.okText}
         cancelText="取消"
         onConfirm={async () => {
           await handleResolve(action);
         }}
       >
         <Button
+          size={options?.size}
           theme={preferred ? 'solid' : 'light'}
           type={preferred ? 'primary' : 'tertiary'}
           disabled={busy && pendingAction !== action}
           loading={pendingAction === action}
         >
-          {isLocal ? '保留本地覆盖远端' : '保留远端覆盖本地'}
+          {options?.label ?? (isLocal ? '保留本地覆盖远端' : '保留远端覆盖本地')}
         </Button>
       </Popconfirm>
     );
@@ -508,6 +548,9 @@ export default function ConflictDiffModal({
     <SideSheet
       title="冲突双端快照对比"
       visible={visible && Boolean(conflict)}
+      closable={!busy}
+      maskClosable={!busy}
+      closeOnEsc={!busy}
       onCancel={busy ? undefined : onCancel}
       placement="right"
       width="min(1100px, 100vw)"
@@ -535,7 +578,7 @@ export default function ConflictDiffModal({
               </Button>
               {isOpenConflict && (
                 <>
-                  {!isPathQuarantine && orderedKeepSides.map((side) => renderKeepVersionButton(side))}
+                  {!isPathQuarantine && orderedKeepSides.map((side) => renderKeepVersionPopconfirm(side))}
 
                   {!isPathQuarantine && hasCopy && (
                     <Popconfirm
@@ -701,44 +744,11 @@ export default function ConflictDiffModal({
                   <Text size="small">
                     {freshness.description}，建议保留{recommendedSideLabel}版本。
                   </Text>
-                  <Popconfirm
-                    position="top"
-                    title={`确认保留较新的${recommendedSide === 'local' ? '本地 NAS' : '远端云盘'}版本？`}
-                    content={
-                      recommendedSide === 'local'
-                        ? hasCopy
-                          ? `将使用冲突副本「${conflict.conflict_copy_path}」恢复本地主文件并上传覆盖云端，同时清理冲突副本。`
-                          : '将使用当前本地主文件上传覆盖云端文件，并标记冲突已解决。'
-                        : hasCopy
-                          ? `将保留当前同步主文件（远端版本），并删除本地与云端的冲突副本「${conflict.conflict_copy_path}」。`
-                          : '将确认远端版本为最终版本并标记冲突已解决。'
-                    }
-                    okType="warning"
-                    okText={recommendedSide === 'local' ? '确认覆盖远端' : '确认保留远端'}
-                    cancelText="取消"
-                    onConfirm={async () => {
-                      await handleResolve(
-                        recommendedSide === 'local' ? 'keep_local' : 'keep_remote',
-                      );
-                    }}
-                  >
-                    <Button
-                      size="small"
-                      theme="solid"
-                      type="primary"
-                      disabled={
-                        busy &&
-                        pendingAction !==
-                          (recommendedSide === 'local' ? 'keep_local' : 'keep_remote')
-                      }
-                      loading={
-                        pendingAction ===
-                        (recommendedSide === 'local' ? 'keep_local' : 'keep_remote')
-                      }
-                    >
-                      保留较新（{recommendedSideLabel}）
-                    </Button>
-                  </Popconfirm>
+                  {renderKeepVersionPopconfirm(recommendedSide, {
+                    recommended: true,
+                    size: 'small',
+                    label: `保留较新（${recommendedSideLabel}）`,
+                  })}
                 </div>
               }
             />

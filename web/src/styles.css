@@ -6,14 +6,12 @@
     'Segoe UI', Roboto, 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --fn-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
   --fn-font-xs: 12px;   /* Auxiliary: hints, captions, metadata, tags, table th, descriptions key, code */
-  --fn-font-sm: 13px;   /* Alias of primary body/control size */
   --fn-font-base: 13px; /* Global primary: body, labels, buttons, inputs, selects, tabs, table td, descriptions value */
   --fn-font-md: 14px;   /* Section/Card/Banner/Empty/Popconfirm titles & top brand */
   --fn-font-lg: 16px;   /* Modal/SideSheet/Connection/Page titles */
   --fn-font-xl: 20px;   /* KPI display figures & verification codes */
   --fn-radius-sm: 6px;
   --fn-radius-md: 8px;
-  --fn-control-height-sm: 24px;
   --fn-control-height-md: 32px;
   --fn-control-height-lg: 40px;
 }
@@ -407,14 +405,6 @@ h5.semi-typography.semi-modal-title,
   line-height: 1.4;
 }
 
-.cs-kpi-value,
-h4.semi-typography.cs-kpi-value {
-  font-size: var(--fn-font-xl);
-  font-weight: 600;
-  line-height: 1.25;
-  font-variant-numeric: tabular-nums;
-}
-
 /* Monospace inherits container font-size so table cells, descriptions,
    inputs and small captions all stay aligned with sibling sans text. */
 .cs-mono,
@@ -798,13 +788,6 @@ h4.semi-typography.cs-kpi-value {
   word-break: break-word;
 }
 
-@media (max-width: 991px) {
-  .cs-desc-grid-4.semi-descriptions-double tbody {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px 14px;
-  }
-}
-
 .cs-row-selected > td {
   background-color: var(--semi-color-primary-light-default) !important;
 }
@@ -957,12 +940,6 @@ h4.semi-typography.cs-kpi-value {
   min-height: 0;
 }
 
-@media (max-width: 991px) {
-  .cs-overview-split {
-    grid-template-columns: 1fr;
-  }
-}
-
 .cs-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -973,18 +950,6 @@ h4.semi-typography.cs-kpi-value {
 .cs-kpi-grid > * {
   min-width: 0;
   height: 100%;
-}
-
-@media (max-width: 991px) {
-  .cs-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 767px) {
-  .cs-kpi-grid {
-    gap: 8px;
-  }
 }
 
 .cs-cold-start {
@@ -1064,18 +1029,6 @@ h4.semi-typography.cs-kpi-value {
   flex-wrap: wrap;
   flex: 1;
   min-width: 0;
-}
-
-.cs-filter-select {
-  width: 156px;
-}
-
-.cs-filter-select-sm {
-  width: 114px;
-}
-
-.cs-filter-search {
-  width: 220px;
 }
 
 .cs-mobile-drawer .semi-sidesheet-body {
@@ -1304,93 +1257,12 @@ h4.semi-typography.cs-kpi-value {
   font-weight: 600;
 }
 
-@media (max-width: 767px) {
-  .cs-global-history-drawer .semi-sidesheet-header {
-    padding: 8px 14px;
-  }
-
-  .cs-global-history-drawer .semi-sidesheet-title {
-    font-size: var(--fn-font-lg);
-    line-height: 1.4;
-  }
-
-  .cs-global-history-drawer .semi-sidesheet-body {
-    padding: 4px 12px 0;
-  }
-
-  .cs-app-drawer .semi-sidesheet-header {
-    padding: 8px 14px;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
-
-  .cs-app-drawer .semi-sidesheet-footer {
-    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .cs-update-drawer-content {
-    gap: 10px;
-  }
-
-  .cs-update-summary-row,
-  .cs-update-download-row {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .cs-update-summary-meta {
-    margin-left: 0;
-  }
-
-  .cs-update-download-info {
-    width: 100%;
-    flex-basis: auto;
-  }
-
-  .cs-update-download-row > .semi-button {
-    width: 100%;
-  }
-
-  .cs-update-footer .semi-space {
-    width: 100%;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar,
-  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar {
-    display: flex;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar::-webkit-scrollbar,
-  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar .semi-tabs-tab,
-  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar .semi-tabs-tab {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-}
-
 .cs-mobile-drawer-inner {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   background-color: var(--semi-color-bg-1);
-}
-
-.cs-mobile-drawer-inner .cs-sidebar-footer {
-  height: calc(44px + env(safe-area-inset-bottom, 0px));
-  padding: 0 10px env(safe-area-inset-bottom, 0px);
 }
 
 .cs-mobile-sheet .semi-sidesheet-body {
@@ -1557,7 +1429,8 @@ h4.semi-typography.cs-kpi-value {
 
 .cs-mobile-quickbar > .semi-button {
   width: 100%;
-  height: var(--fn-control-height-md);
+  min-height: 40px;
+  height: var(--fn-control-height-lg);
 }
 
 .cs-mobile-menu-trigger {
@@ -1592,12 +1465,6 @@ h4.semi-typography.cs-kpi-value {
   display: flex !important;
   flex-wrap: wrap;
   gap: 6px 14px;
-}
-
-.cs-radio-button-wrap {
-  display: inline-flex;
-  flex-wrap: wrap;
-  max-width: 100%;
 }
 
 .cs-schedule-presets {
@@ -1726,12 +1593,6 @@ h4.semi-typography.cs-kpi-value {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.cs-field-hint {
-  font-size: var(--fn-font-xs);
-  color: var(--semi-color-text-2);
-  line-height: 1.5;
 }
 
 .cs-modal-footer {
@@ -1966,822 +1827,8 @@ h4.semi-typography.cs-kpi-value {
   color: var(--semi-color-success);
 }
 
-/* =========================================================
-   SpeedChart Styles
-   ========================================================= */
-
-.fn-speed-chart {
-  border: 1px solid var(--semi-color-border);
-  border-radius: var(--fn-radius-md);
-  background-color: var(--semi-color-bg-0);
-  padding: 10px 12px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.fn-speed-chart-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: var(--fn-font-xs);
-}
-
-.fn-speed-chart-legend {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.fn-speed-chart-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background-color: var(--semi-color-fill-0);
-  color: var(--semi-color-text-1);
-  font-size: var(--fn-font-xs);
-}
-
-.fn-speed-chart-badge strong {
-  color: var(--semi-color-text-0);
-}
-
-.fn-speed-chart-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.fn-speed-chart-dot.upload {
-  background-color: var(--semi-color-primary);
-}
-
-.fn-speed-chart-dot.download {
-  background-color: var(--semi-color-success);
-}
-
-.fn-speed-chart-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fn-font-xs);
-  color: var(--semi-color-text-2);
-}
-
-.fn-speed-chart-body {
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-}
-
-.fn-speed-chart-yaxis {
-  min-width: 68px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  text-align: right;
-  font-size: var(--fn-font-xs);
-  line-height: 1;
-  color: var(--semi-color-text-2);
-  padding: 4px 0 3px;
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.fn-speed-chart-canvas {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.fn-speed-chart-svg {
-  display: block;
-  width: 100%;
-}
-
-.fn-speed-chart-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-left: 76px;
-  font-size: var(--fn-font-xs);
-  color: var(--semi-color-text-2);
-  user-select: none;
-}
-
-/* =========================================================
-   Large Desktop & Ultrawide Enhancements (1440px / 1600px / 2300x1200)
-   ========================================================= */
-
-@media (min-width: 1440px) {
-  .cs-settings-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
-    align-items: stretch;
-  }
-
-  .cs-overview-split {
-    gap: 14px;
-  }
-
-  .cs-kpi-grid {
-    gap: 14px;
-  }
-}
-
-@media (min-width: 1600px) {
-  :root {
-    --cs-sidebar-width: 288px;
-    --fn-font-xs: 12.5px;
-    --fn-font-sm: 13.5px;
-    --fn-font-base: 13.5px;
-    --fn-font-md: 15px;
-    --fn-font-lg: 17px;
-    --fn-font-xl: 22px;
-  }
-
-  .cs-sidebar-head {
-    min-height: 50px;
-    padding: 12px 16px;
-  }
-
-  .cs-sidebar-top-actions {
-    padding: 12px 12px;
-  }
-
-  .cs-sidebar-utility-row {
-    margin: -12px -12px 4px 0;
-  }
-
-  .cs-sidebar-primary-actions .semi-button {
-    height: var(--fn-control-height-md);
-  }
-
-  .cs-sidebar-list {
-    padding: 10px;
-  }
-
-  .cs-conn-item.semi-list-item {
-    padding: 10px 12px;
-  }
-
-  .cs-sidebar-footer {
-    height: 48px;
-    padding: 0 12px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    padding: 0 26px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
-    padding: 14px 4px 12px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
-    padding: 20px 26px 28px;
-  }
-
-  .cs-tab-pane,
-  .cs-stack,
-  .cs-settings-grid {
-    gap: 16px;
-  }
-
-  .cs-kpi-grid,
-  .cs-overview-split {
-    gap: 16px;
-  }
-
-  .semi-table-thead > .semi-table-row > .semi-table-row-head,
-  .semi-table-tbody > .semi-table-row > .semi-table-row-cell {
-    padding: 11px 14px;
-  }
-
-  .cs-grid-7x24 {
-    grid-template-columns: 60px repeat(24, minmax(28px, 1fr));
-    gap: 4px;
-  }
-
-  .cs-grid-hdr,
-  .cs-grid-day,
-  .cs-grid-cell {
-    height: 34px;
-  }
-
-  .cs-filter-toolbar {
-    padding: 10px 16px;
-    gap: 10px;
-  }
-
-  .cs-filter-select {
-    width: 196px;
-  }
-
-  .cs-filter-select-sm {
-    width: 132px;
-  }
-
-  .cs-filter-search {
-    width: 280px;
-  }
-
-  .cs-popover-body {
-    width: 480px;
-    max-height: min(720px, calc(100dvh - 80px));
-  }
-
-  .cs-cold-start-inner {
-    max-width: 1240px;
-  }
-}
-
-@media (min-width: 2000px) {
-  :root {
-    --cs-sidebar-width: 308px;
-    --fn-font-xs: 13px;
-    --fn-font-sm: 14px;
-    --fn-font-base: 14px;
-    --fn-font-md: 15.5px;
-    --fn-font-lg: 18px;
-    --fn-font-xl: 24px;
-  }
-
-  .cs-sidebar-head {
-    min-height: 54px;
-    padding: 14px 18px;
-  }
-
-  .cs-sidebar-top-actions {
-    padding: 12px 14px;
-  }
-
-  .cs-sidebar-utility-row {
-    margin: -12px -14px 4px 0;
-  }
-
-  .cs-sidebar-list {
-    padding: 10px 12px;
-  }
-
-  .cs-conn-item.semi-list-item {
-    padding: 11px 12px;
-  }
-
-  .cs-sidebar-footer {
-    height: 52px;
-    padding: 0 14px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    padding: 0 32px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
-    padding: 15px 6px 13px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
-    padding: 24px 32px 32px;
-  }
-
-  .cs-tab-pane,
-  .cs-stack,
-  .cs-settings-grid,
-  .cs-kpi-grid,
-  .cs-overview-split {
-    gap: 18px;
-  }
-
-  .cs-grid-hdr,
-  .cs-grid-day,
-  .cs-grid-cell {
-    height: 38px;
-  }
-
-  .cs-filter-select {
-    width: 220px;
-  }
-
-  .cs-filter-select-sm {
-    width: 140px;
-  }
-
-  .cs-filter-search {
-    width: 340px;
-  }
-
-  .cs-cold-start {
-    padding: 40px 36px calc(48px + env(safe-area-inset-bottom, 0px));
-    align-items: center;
-  }
-
-  .cs-cold-start-inner {
-    max-width: 1360px;
-  }
-
-  .cs-cold-start-card > .semi-card-body {
-    padding: 28px 34px;
-  }
-
-  .cs-wizard-body {
-    padding: 22px 26px;
-    max-height: none;
-  }
-
-  .cs-app-drawer .semi-sidesheet-header,
-  .cs-global-history-drawer .semi-sidesheet-header {
-    padding: 10px 28px;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body,
-  .cs-global-history-drawer .semi-sidesheet-body {
-    padding-left: 28px;
-    padding-right: 28px;
-  }
-
-  .cs-app-drawer .semi-sidesheet-footer {
-    padding: 16px 28px calc(16px + env(safe-area-inset-bottom, 0px));
-  }
-}
-
-/* =========================================================
-   Responsive Adjustments for Tablet, Narrow Windows & Mobile
-   ========================================================= */
-
 .semi-popover-content {
   max-width: calc(100vw - 16px);
-}
-
-@media (max-width: 1120px) {
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    flex-wrap: wrap;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-bar-extra {
-    padding: 6px 0 6px 8px;
-  }
-}
-
-@media (max-width: 900px) {
-  :root {
-    --cs-sidebar-width: 224px;
-  }
-
-  .cs-conn-header {
-    padding: 10px 14px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    padding: 0 14px;
-    flex-wrap: wrap;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
-    padding: 12px 4px 10px 4px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:not(:last-of-type) {
-    margin-right: 14px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-bar-extra {
-    padding: 6px 0 6px 4px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
-    padding: 12px 14px 20px;
-  }
-
-  .fn-speed-chart {
-    padding: 8px 10px 6px;
-  }
-
-  .fn-speed-chart-yaxis {
-    min-width: 62px;
-  }
-
-  .fn-speed-chart-footer {
-    padding-left: 70px;
-  }
-}
-
-@media (max-width: 767px) {
-  .cs-sidebar {
-    display: none !important;
-  }
-
-  .cs-cold-start {
-    padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
-    align-items: flex-start;
-  }
-
-  .cs-cold-start-card > .semi-card-body {
-    padding: 14px 14px;
-  }
-
-  .cs-cold-start-footer {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-
-  .cs-conn-header {
-    padding: 10px 12px;
-    gap: 10px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    padding: 0 12px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
-    flex-shrink: 0;
-    white-space: nowrap;
-    padding: 10px 4px 9px;
-    font-size: var(--fn-font-base);
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:nth-of-type(1) {
-    padding-left: 0;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:not(:last-of-type) {
-    margin-right: 16px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:last-of-type {
-    margin-right: 0;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab-active {
-    position: relative;
-    z-index: 1;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
-    padding: 10px 10px calc(22px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .cs-tab-pane,
-  .cs-stack,
-  .cs-settings-grid {
-    gap: 10px;
-  }
-
-  .cs-kpi-value,
-  h4.semi-typography.cs-kpi-value {
-    font-size: var(--fn-font-xl);
-  }
-
-  /* Reflow row-mode Semi Descriptions into clean 2-column grid on mobile */
-  .semi-descriptions-double table {
-    display: block;
-    width: 100%;
-  }
-
-  .semi-descriptions-double tbody {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px 12px;
-    width: 100%;
-  }
-
-  .semi-descriptions-double.cs-desc-3col tbody {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px 8px;
-  }
-
-  .semi-descriptions-double tr {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .semi-descriptions-double .semi-descriptions-item {
-    padding-right: 0 !important;
-    min-width: 0;
-  }
-
-  .semi-descriptions-double .semi-descriptions-key {
-    font-size: var(--fn-font-xs);
-  }
-
-  .semi-descriptions-double .semi-descriptions-value {
-    font-size: var(--fn-font-base);
-    line-height: 1.45;
-    word-break: break-word;
-  }
-
-  /* Wrap non-row Descriptions values cleanly on mobile (e.g., Wizard Step 3 summary) */
-  .semi-descriptions:not(.semi-descriptions-double) .semi-descriptions-value {
-    word-break: break-word;
-    overflow-wrap: anywhere;
-  }
-
-  /* Stack snapshot diff descriptions vertically on mobile to prevent right-edge clipping */
-  .cs-conflict-desc table,
-  .cs-conflict-desc tbody {
-    display: block;
-    width: 100%;
-  }
-
-  .cs-conflict-desc tr {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    padding: 6px 0;
-    border-bottom: 1px dashed var(--semi-color-border);
-  }
-
-  .cs-conflict-desc tr:last-child {
-    border-bottom: none;
-    padding-bottom: 0;
-  }
-
-  .cs-conflict-desc th.semi-descriptions-item,
-  .cs-conflict-desc td.semi-descriptions-item {
-    display: block;
-    width: 100%;
-    padding: 0 !important;
-    text-align: left !important;
-  }
-
-  .cs-conflict-desc .semi-descriptions-value {
-    word-break: break-word;
-  }
-
-  /* Responsive filters */
-  .cs-filter-toolbar {
-    padding: 10px 12px;
-  }
-
-  .cs-filter-controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    width: 100%;
-  }
-
-  .cs-filter-select,
-  .cs-filter-select-sm,
-  .cs-filter-search {
-    width: 100% !important;
-    min-width: 0;
-  }
-
-  .cs-filter-search,
-  .cs-filter-span-full {
-    grid-column: 1 / -1;
-  }
-
-  .cs-search-input {
-    width: 100% !important;
-  }
-
-  /* Schedule grid touch improvements */
-  .cs-grid-7x24 {
-    grid-template-columns: 46px repeat(24, minmax(28px, 1fr));
-    min-width: 760px;
-    gap: 4px;
-  }
-
-  .cs-grid-hdr,
-  .cs-grid-day,
-  .cs-grid-cell {
-    height: 34px;
-  }
-
-  .cs-grid-cell {
-    cursor: pointer;
-    touch-action: pan-x pan-y;
-  }
-
-  .cs-grid-day {
-    padding-right: 6px;
-    font-size: var(--fn-font-xs);
-    box-shadow: 2px 0 4px -2px rgba(0, 0, 0, 0.14);
-  }
-
-  .cs-schedule-presets {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-    gap: 6px;
-  }
-
-  .cs-schedule-presets > .semi-button {
-    width: 100%;
-  }
-
-  /* Responsive modal layout so headers/footers never clip off-screen */
-  .semi-modal {
-    margin: 10px auto !important;
-    max-width: calc(100vw - 16px) !important;
-  }
-
-  .semi-modal-content {
-    padding: 0 14px;
-    max-height: calc(100vh - 20px);
-    max-height: calc(100dvh - 20px);
-  }
-
-  .semi-modal-header {
-    margin: 14px 0 10px;
-  }
-
-  h5.semi-typography.semi-modal-title,
-  .semi-typography.semi-modal-title,
-  .semi-modal-title {
-    font-size: var(--fn-font-lg);
-    line-height: 1.4;
-    padding-right: 28px;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-    min-width: 0;
-  }
-
-  .cs-app-drawer .semi-sidesheet-title {
-    flex: 1 1 auto;
-    font-size: var(--fn-font-lg);
-    line-height: 1.4;
-    padding-right: 28px;
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .semi-modal-body .semi-tabs-bar {
-    display: flex;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-
-  .semi-modal-body .semi-tabs-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .semi-modal-body .semi-tabs-bar .semi-tabs-tab {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar,
-  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar {
-    display: flex;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar::-webkit-scrollbar,
-  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar .semi-tabs-tab,
-  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar .semi-tabs-tab {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-
-  .semi-modal-body-wrapper,
-  .semi-modal-body {
-    overflow-y: auto;
-    min-height: 0;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .semi-modal-footer {
-    margin: 10px 0 calc(12px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .cs-modal-footer {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-
-  .cs-modal-footer > :first-child:not(:last-child) {
-    margin-right: 0;
-  }
-
-  .cs-modal-footer > :last-child {
-    justify-content: flex-end;
-    width: 100%;
-  }
-
-  .cs-modal-tab-body {
-    min-height: 0;
-    gap: 12px;
-  }
-
-  .cs-wizard-steps {
-    padding: 10px 14px;
-  }
-
-  .cs-wizard-body {
-    padding: 12px 14px;
-    min-height: 0;
-    max-height: none;
-  }
-
-  /* Collapse multi-column form grids on mobile */
-  .cs-grid-2,
-  .cs-grid-3 {
-    grid-template-columns: 1fr !important;
-    gap: 10px;
-  }
-
-  /* Radio button groups wrap gracefully on mobile */
-  .semi-radioGroup-buttonRadio {
-    flex-wrap: wrap;
-    height: auto !important;
-    gap: 4px;
-  }
-
-  /* Horizontal Semi Steps inside auth panels wrap/scroll cleanly */
-  .semi-steps-horizontal {
-    overflow-x: auto;
-    padding-bottom: 4px;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .semi-steps-horizontal .semi-steps-item {
-    min-width: 140px;
-    flex-shrink: 0;
-  }
-
-  /* Larger tap targets in mobile drawer connection list */
-  .cs-conn-item.semi-list-item {
-    padding: 11px 10px;
-  }
-}
-
-@media (max-width: 480px) {
-  .cs-mobile-header {
-    padding: 8px 10px;
-    gap: 7px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    padding: 0 10px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
-    padding: 10px 2px 8px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:not(:last-of-type) {
-    margin-right: 12px;
-  }
-
-  .fn-speed-chart {
-    padding: 8px 8px 6px;
-  }
-
-  .fn-speed-chart-yaxis {
-    min-width: 60px;
-    font-size: var(--fn-font-xs);
-  }
-
-  .fn-speed-chart-footer {
-    padding-left: 68px;
-    font-size: var(--fn-font-xs);
-  }
-
-  .fn-speed-chart-badge {
-    padding: 2px 6px;
-    font-size: var(--fn-font-xs);
-  }
-
-  .cs-list-item-responsive > .semi-list-item-body-extra {
-    margin-left: 0 !important;
-    width: 100%;
-    display: flex;
-    justify-content: flex-end;
-  }
 }
 
 /* =========================================================
@@ -2920,15 +1967,6 @@ h4.semi-typography.cs-kpi-value {
   gap: 4px;
 }
 
-.cs-mobile-quickbar > .semi-button {
-  min-height: 40px;
-}
-
-.cs-mobile-topbar-right .semi-button {
-  min-height: 32px;
-  min-width: 32px;
-}
-
 .cs-grid-shell.disabled .cs-grid-cell.run {
   background-color: var(--semi-color-fill-2);
   border-color: var(--semi-color-border);
@@ -2937,53 +1975,6 @@ h4.semi-typography.cs-kpi-value {
 .cs-grid-shell.disabled .cs-grid-hdr,
 .cs-grid-shell.disabled .cs-grid-day {
   color: var(--semi-color-text-3);
-}
-
-@media (max-width: 1023px) {
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
-    padding: 0 12px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
-    flex-shrink: 0;
-    white-space: nowrap;
-    padding: 10px 4px 9px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:not(:last-of-type) {
-    margin-right: 16px;
-  }
-
-  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
-    padding: 10px 10px calc(22px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .cs-runtime-strip {
-    padding: 6px 12px;
-    align-items: flex-start;
-    flex-wrap: wrap;
-  }
-
-  .cs-runtime-strip-text {
-    flex: 1 1 calc(100% - 32px);
-  }
-
-  .cs-runtime-strip .semi-button {
-    margin-left: 22px;
-  }
-
-  .semi-banner .semi-button {
-    min-height: 36px;
-  }
 }
 
 /* =========================================================
@@ -2997,6 +1988,11 @@ h4.semi-typography.cs-kpi-value {
   flex-direction: column;
   align-items: stretch;
   gap: 2px;
+}
+
+.cs-mobile-drawer-inner .cs-sidebar-footer.cs-sidebar-footer-v2 {
+  height: auto;
+  padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
 }
 
 .cs-sidebar-footer-v2 .cs-sidebar-nav-btn.semi-button {
@@ -3144,38 +2140,6 @@ h4.semi-typography.cs-kpi-value {
   min-width: 0;
 }
 
-@media (max-width: 767px) {
-  .cs-metric-btn.semi-button,
-  .cs-metric-static {
-    padding: 10px 12px;
-    gap: 4px;
-  }
-
-  .cs-metric-label {
-    font-size: 12px;
-    gap: 6px;
-  }
-
-  .cs-tile {
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
-  }
-
-  .cs-metric-value {
-    font-size: 20px;
-  }
-
-  .cs-metric-value-text {
-    font-size: 16px;
-  }
-
-  .cs-metric-unit,
-  .cs-metric-detail {
-    font-size: 11px;
-  }
-}
-
 /* =========================================================
    Compact History Tabs & Single-Row Filter Bar
    ========================================================= */
@@ -3218,31 +2182,6 @@ h4.semi-typography.cs-kpi-value {
 .cs-filter-search-flex {
   flex: 1 1 160px;
   min-width: 120px;
-}
-
-@media (max-width: 900px) {
-  .cs-history-filter-controls {
-    flex-wrap: wrap;
-  }
-}
-
-@media (max-width: 767px) {
-  .cs-history-filter-controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .cs-filter-select-compact,
-  .cs-filter-select-xs,
-  .cs-filter-search-flex {
-    width: 100% !important;
-    min-width: 0;
-  }
-
-  .cs-filter-search-flex {
-    grid-column: 1 / -1;
-  }
 }
 
 /* =========================================================
@@ -3396,47 +2335,6 @@ h4.semi-typography.cs-kpi-value {
   font-weight: 600;
 }
 
-@media (max-width: 1120px) {
-  .cs-health-row-inner {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-
-  .cs-health-row-title {
-    flex: initial;
-  }
-
-  .cs-health-metrics {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 16px;
-  }
-
-  .cs-health-metric-fail,
-  .cs-health-metric-pending {
-    justify-content: flex-start;
-  }
-}
-
-@media (max-width: 767px) {
-  .cs-health-cred-bar {
-    padding: 8px 10px;
-  }
-
-  .cs-health-row.semi-list-item {
-    padding: 9px 10px 9px 12px;
-  }
-
-  .cs-health-row-title {
-    flex-wrap: wrap;
-  }
-
-  .cs-health-metrics {
-    gap: 4px 12px;
-  }
-}
-
 /* =========================================================
    Overview Queue / Task Lists & Progress Rows
    ========================================================= */
@@ -3519,4 +2417,815 @@ h4.semi-typography.cs-kpi-value {
   gap: 2px;
   margin-top: 6px;
   min-width: 0;
+}
+
+/* =========================================================
+   Responsive Breakpoints: Desktop Upward (min-width asc)
+   ========================================================= */
+
+@media (min-width: 1440px) {
+  .cs-settings-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .cs-overview-split {
+    gap: 14px;
+  }
+
+  .cs-kpi-grid {
+    gap: 14px;
+  }
+}
+
+@media (min-width: 1600px) {
+  :root {
+    --cs-sidebar-width: 288px;
+    --fn-font-xs: 12.5px;
+    --fn-font-base: 13.5px;
+    --fn-font-md: 15px;
+    --fn-font-lg: 17px;
+    --fn-font-xl: 22px;
+  }
+
+  .cs-sidebar-head {
+    min-height: 50px;
+    padding: 12px 16px;
+  }
+
+  .cs-sidebar-top-actions {
+    padding: 12px 12px;
+  }
+
+  .cs-sidebar-utility-row {
+    margin: -12px -12px 4px 0;
+  }
+
+  .cs-sidebar-primary-actions .semi-button {
+    height: var(--fn-control-height-md);
+  }
+
+  .cs-sidebar-list {
+    padding: 10px;
+  }
+
+  .cs-conn-item.semi-list-item {
+    padding: 10px 12px;
+  }
+
+  .cs-sidebar-footer {
+    height: 48px;
+    padding: 0 12px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
+    padding: 0 26px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
+    padding: 14px 4px 12px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
+    padding: 20px 26px 28px;
+  }
+
+  .cs-tab-pane,
+  .cs-stack,
+  .cs-settings-grid {
+    gap: 16px;
+  }
+
+  .cs-kpi-grid,
+  .cs-overview-split {
+    gap: 16px;
+  }
+
+  .semi-table-thead > .semi-table-row > .semi-table-row-head,
+  .semi-table-tbody > .semi-table-row > .semi-table-row-cell {
+    padding: 11px 14px;
+  }
+
+  .cs-grid-7x24 {
+    grid-template-columns: 60px repeat(24, minmax(28px, 1fr));
+    gap: 4px;
+  }
+
+  .cs-grid-hdr,
+  .cs-grid-day,
+  .cs-grid-cell {
+    height: 34px;
+  }
+
+  .cs-filter-toolbar {
+    padding: 10px 16px;
+    gap: 10px;
+  }
+
+  .cs-popover-body {
+    width: 480px;
+    max-height: min(720px, calc(100dvh - 80px));
+  }
+
+  .cs-cold-start-inner {
+    max-width: 1240px;
+  }
+}
+
+@media (min-width: 2000px) {
+  :root {
+    --cs-sidebar-width: 308px;
+    --fn-font-xs: 13px;
+    --fn-font-base: 14px;
+    --fn-font-md: 15.5px;
+    --fn-font-lg: 18px;
+    --fn-font-xl: 24px;
+  }
+
+  .cs-sidebar-head {
+    min-height: 54px;
+    padding: 14px 18px;
+  }
+
+  .cs-sidebar-top-actions {
+    padding: 12px 14px;
+  }
+
+  .cs-sidebar-utility-row {
+    margin: -12px -14px 4px 0;
+  }
+
+  .cs-sidebar-list {
+    padding: 10px 12px;
+  }
+
+  .cs-conn-item.semi-list-item {
+    padding: 11px 12px;
+  }
+
+  .cs-sidebar-footer {
+    height: 52px;
+    padding: 0 14px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
+    padding: 0 32px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
+    padding: 15px 6px 13px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
+    padding: 24px 32px 32px;
+  }
+
+  .cs-tab-pane,
+  .cs-stack,
+  .cs-settings-grid,
+  .cs-kpi-grid,
+  .cs-overview-split {
+    gap: 18px;
+  }
+
+  .cs-grid-hdr,
+  .cs-grid-day,
+  .cs-grid-cell {
+    height: 38px;
+  }
+
+  .cs-cold-start {
+    padding: 40px 36px calc(48px + env(safe-area-inset-bottom, 0px));
+    align-items: center;
+  }
+
+  .cs-cold-start-inner {
+    max-width: 1360px;
+  }
+
+  .cs-cold-start-card > .semi-card-body {
+    padding: 28px 34px;
+  }
+
+  .cs-wizard-body {
+    padding: 22px 26px;
+    max-height: none;
+  }
+
+  .cs-app-drawer .semi-sidesheet-header,
+  .cs-global-history-drawer .semi-sidesheet-header {
+    padding: 10px 28px;
+  }
+
+  .cs-app-drawer .semi-sidesheet-body,
+  .cs-global-history-drawer .semi-sidesheet-body {
+    padding-left: 28px;
+    padding-right: 28px;
+  }
+
+  .cs-app-drawer .semi-sidesheet-footer {
+    padding: 16px 28px calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* =========================================================
+   Responsive Breakpoints: Tablet & Mobile (max-width desc)
+   ========================================================= */
+
+@media (max-width: 1120px) {
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
+    flex-wrap: wrap;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-bar-extra {
+    padding: 6px 0 6px 8px;
+  }
+
+  .cs-health-row-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .cs-health-row-title {
+    flex: initial;
+  }
+
+  .cs-health-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+  }
+
+  .cs-health-metric-fail,
+  .cs-health-metric-pending {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 1023px) {
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
+    padding: 0 12px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 10px 4px 9px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:not(:last-of-type) {
+    margin-right: 16px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-content {
+    padding: 10px 10px calc(22px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cs-runtime-strip {
+    padding: 6px 12px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .cs-runtime-strip-text {
+    flex: 1 1 calc(100% - 32px);
+  }
+
+  .cs-runtime-strip .semi-button {
+    margin-left: 22px;
+  }
+
+  .semi-banner .semi-button {
+    min-height: 36px;
+  }
+}
+
+@media (max-width: 991px) {
+  .cs-desc-grid-4.semi-descriptions-double tbody {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+  }
+
+  .cs-overview-split {
+    grid-template-columns: 1fr;
+  }
+
+  .cs-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  :root {
+    --cs-sidebar-width: 224px;
+  }
+
+  .cs-conn-header {
+    padding: 10px 14px;
+  }
+
+  .cs-history-filter-controls {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 767px) {
+  .cs-kpi-grid {
+    gap: 8px;
+  }
+
+  .cs-global-history-drawer .semi-sidesheet-header {
+    padding: 8px 14px;
+  }
+
+  .cs-global-history-drawer .semi-sidesheet-title {
+    font-size: var(--fn-font-lg);
+    line-height: 1.4;
+  }
+
+  .cs-global-history-drawer .semi-sidesheet-body {
+    padding: 4px 12px 0;
+  }
+
+  .cs-app-drawer .semi-sidesheet-header {
+    padding: 8px 14px;
+  }
+
+  .cs-app-drawer .semi-sidesheet-body {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .cs-app-drawer .semi-sidesheet-footer {
+    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cs-update-drawer-content {
+    gap: 10px;
+  }
+
+  .cs-update-summary-row,
+  .cs-update-download-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .cs-update-summary-meta {
+    margin-left: 0;
+  }
+
+  .cs-update-download-info {
+    width: 100%;
+    flex-basis: auto;
+  }
+
+  .cs-update-download-row > .semi-button {
+    width: 100%;
+  }
+
+  .cs-update-footer .semi-space {
+    width: 100%;
+  }
+
+  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar,
+  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar::-webkit-scrollbar,
+  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .cs-app-drawer .semi-sidesheet-body .semi-tabs-bar .semi-tabs-tab,
+  .cs-global-history-drawer .semi-sidesheet-body .semi-tabs-bar .semi-tabs-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .cs-sidebar {
+    display: none !important;
+  }
+
+  .cs-cold-start {
+    padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+    align-items: flex-start;
+  }
+
+  .cs-cold-start-card > .semi-card-body {
+    padding: 14px 14px;
+  }
+
+  .cs-cold-start-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .cs-conn-header {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
+    font-size: var(--fn-font-base);
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:nth-of-type(1) {
+    padding-left: 0;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:last-of-type {
+    margin-right: 0;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab-active {
+    position: relative;
+    z-index: 1;
+  }
+
+  .cs-tab-pane,
+  .cs-stack,
+  .cs-settings-grid {
+    gap: 10px;
+  }
+
+  /* Reflow row-mode Semi Descriptions into clean 2-column grid on mobile */
+  .semi-descriptions-double table {
+    display: block;
+    width: 100%;
+  }
+
+  .semi-descriptions-double tbody {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+    width: 100%;
+  }
+
+  .semi-descriptions-double tr {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .semi-descriptions-double .semi-descriptions-item {
+    padding-right: 0 !important;
+    min-width: 0;
+  }
+
+  .semi-descriptions-double .semi-descriptions-key {
+    font-size: var(--fn-font-xs);
+  }
+
+  .semi-descriptions-double .semi-descriptions-value {
+    font-size: var(--fn-font-base);
+    line-height: 1.45;
+    word-break: break-word;
+  }
+
+  /* Wrap non-row Descriptions values cleanly on mobile (e.g., Wizard Step 3 summary) */
+  .semi-descriptions:not(.semi-descriptions-double) .semi-descriptions-value {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  /* Stack snapshot diff descriptions vertically on mobile to prevent right-edge clipping */
+  .cs-conflict-desc table,
+  .cs-conflict-desc tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .cs-conflict-desc tr {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 0;
+    border-bottom: 1px dashed var(--semi-color-border);
+  }
+
+  .cs-conflict-desc tr:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .cs-conflict-desc th.semi-descriptions-item,
+  .cs-conflict-desc td.semi-descriptions-item {
+    display: block;
+    width: 100%;
+    padding: 0 !important;
+    text-align: left !important;
+  }
+
+  .cs-conflict-desc .semi-descriptions-value {
+    word-break: break-word;
+  }
+
+  /* Responsive filters */
+  .cs-filter-toolbar {
+    padding: 10px 12px;
+  }
+
+  .cs-filter-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    width: 100%;
+  }
+
+  .cs-filter-span-full {
+    grid-column: 1 / -1;
+  }
+
+  .cs-search-input {
+    width: 100% !important;
+  }
+
+  /* Schedule grid touch improvements */
+  .cs-grid-7x24 {
+    grid-template-columns: 46px repeat(24, minmax(28px, 1fr));
+    min-width: 760px;
+    gap: 4px;
+  }
+
+  .cs-grid-hdr,
+  .cs-grid-day,
+  .cs-grid-cell {
+    height: 34px;
+  }
+
+  .cs-grid-cell {
+    cursor: pointer;
+    touch-action: pan-x pan-y;
+  }
+
+  .cs-grid-day {
+    padding-right: 6px;
+    font-size: var(--fn-font-xs);
+    box-shadow: 2px 0 4px -2px rgba(0, 0, 0, 0.14);
+  }
+
+  .cs-schedule-presets {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    gap: 6px;
+  }
+
+  .cs-schedule-presets > .semi-button {
+    width: 100%;
+  }
+
+  /* Responsive modal layout so headers/footers never clip off-screen */
+  .semi-modal {
+    margin: 10px auto !important;
+    max-width: calc(100vw - 16px) !important;
+  }
+
+  .semi-modal-content {
+    padding: 0 14px;
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+  }
+
+  .semi-modal-header {
+    margin: 14px 0 10px;
+  }
+
+  h5.semi-typography.semi-modal-title,
+  .semi-typography.semi-modal-title,
+  .semi-modal-title {
+    font-size: var(--fn-font-lg);
+    line-height: 1.4;
+    padding-right: 28px;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .cs-app-drawer .semi-sidesheet-title {
+    flex: 1 1 auto;
+    font-size: var(--fn-font-lg);
+    line-height: 1.4;
+    padding-right: 28px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .semi-modal-body .semi-tabs-bar {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .semi-modal-body .semi-tabs-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .semi-modal-body .semi-tabs-bar .semi-tabs-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .semi-modal-body-wrapper,
+  .semi-modal-body {
+    overflow-y: auto;
+    min-height: 0;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .semi-modal-footer {
+    margin: 10px 0 calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cs-modal-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .cs-modal-footer > :first-child:not(:last-child) {
+    margin-right: 0;
+  }
+
+  .cs-modal-footer > :last-child {
+    justify-content: flex-end;
+    width: 100%;
+  }
+
+  .cs-modal-tab-body {
+    min-height: 0;
+    gap: 12px;
+  }
+
+  .cs-wizard-steps {
+    padding: 10px 14px;
+  }
+
+  .cs-wizard-body {
+    padding: 12px 14px;
+    min-height: 0;
+    max-height: none;
+  }
+
+  /* Collapse multi-column form grids on mobile */
+  .cs-grid-2,
+  .cs-grid-3 {
+    grid-template-columns: 1fr !important;
+    gap: 10px;
+  }
+
+  /* Radio button groups wrap gracefully on mobile */
+  .semi-radioGroup-buttonRadio {
+    flex-wrap: wrap;
+    height: auto !important;
+    gap: 4px;
+  }
+
+  /* Horizontal Semi Steps inside auth panels wrap/scroll cleanly */
+  .semi-steps-horizontal {
+    overflow-x: auto;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .semi-steps-horizontal .semi-steps-item {
+    min-width: 140px;
+    flex-shrink: 0;
+  }
+
+  /* Larger tap targets in mobile drawer connection list */
+  .cs-conn-item.semi-list-item {
+    padding: 11px 10px;
+  }
+
+  .cs-metric-btn.semi-button,
+  .cs-metric-static {
+    padding: 10px 12px;
+    gap: 4px;
+  }
+
+  .cs-metric-label {
+    font-size: 12px;
+    gap: 6px;
+  }
+
+  .cs-tile {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+  }
+
+  .cs-metric-value {
+    font-size: 20px;
+  }
+
+  .cs-metric-value-text {
+    font-size: 16px;
+  }
+
+  .cs-metric-unit,
+  .cs-metric-detail {
+    font-size: 11px;
+  }
+
+  .cs-history-filter-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .cs-filter-select-compact,
+  .cs-filter-select-xs,
+  .cs-filter-search-flex {
+    width: 100% !important;
+    min-width: 0;
+  }
+
+  .cs-filter-search-flex {
+    grid-column: 1 / -1;
+  }
+
+  .cs-health-cred-bar {
+    padding: 8px 10px;
+  }
+
+  .cs-health-row.semi-list-item {
+    padding: 9px 10px 9px 12px;
+  }
+
+  .cs-health-row-title {
+    flex-wrap: wrap;
+  }
+
+  .cs-health-metrics {
+    gap: 4px 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  .cs-mobile-header {
+    padding: 8px 10px;
+    gap: 7px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar {
+    padding: 0 10px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar > .semi-tabs-tab {
+    padding: 10px 2px 8px;
+  }
+
+  .cs-tabs-wrap > .semi-tabs > .semi-tabs-bar.semi-tabs-bar-top > .semi-tabs-tab:not(:last-of-type) {
+    margin-right: 12px;
+  }
+
+  .fn-speed-chart {
+    padding: 8px 8px 6px;
+  }
+
+  .fn-speed-chart-yaxis {
+    min-width: 60px;
+    font-size: var(--fn-font-xs);
+  }
+
+  .fn-speed-chart-footer {
+    padding-left: 68px;
+    font-size: var(--fn-font-xs);
+  }
+
+  .fn-speed-chart-badge {
+    padding: 2px 6px;
+    font-size: var(--fn-font-xs);
+  }
+
+  .cs-list-item-responsive > .semi-list-item-body-extra {
+    margin-left: 0 !important;
+    width: 100%;
+    display: flex;
+    justify-content: flex-end;
+  }
 }

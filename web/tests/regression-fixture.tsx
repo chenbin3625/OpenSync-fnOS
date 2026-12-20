@@ -59,7 +59,6 @@ function show(panel: string, options: ShowOptions = {}) {
   const onSaved = options.onSaved ?? (() => { counters.savedCalls += 1; });
 
   const panels: Record<string, JSX.Element | null> = {
-    none: null,
     app: <App />,
     settings: (
       <ConnectionSettingsTab

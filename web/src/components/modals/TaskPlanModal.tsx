@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Banner, Button, Input, Select, SideSheet, Space, Spin, Typography } from '@douyinfe/semi-ui';
 import { taskPlansApi, type DryRunResult } from '../../lib/taskPlansApi';
 import { formatBytes, formatTimestamp } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { useDebouncedValue } from '../../lib/useDebouncedValue';
 
 const { Text } = Typography;
 const operations: Record<string, string> = {
@@ -16,6 +17,8 @@ const destinations: Record<string, string> = { permanent_local: '永久删除', 
 const options = (labels: Record<string, string>, all: string) => [
   { value: '', label: all }, ...Object.entries(labels).map(([value, label]) => ({ value, label })),
 ];
+const OPERATION_OPTIONS = options(operations, '全部操作');
+const DIRECTION_OPTIONS = options(directions, '全部方向');
 
 interface Props {
   taskId: string;
@@ -28,7 +31,7 @@ interface Props {
   onApprove?: () => void;
   onRecheck?: () => void;
   onClose: () => void;
-  onDiscarded: () => void;
+  onDiscarded?: () => void;
 }
 
 export default function TaskPlanModal({ taskId, planId, title, paths, reason, dryRun, approving, onApprove, onRecheck, onClose, onDiscarded }: Props) {
@@ -39,23 +42,50 @@ export default function TaskPlanModal({ taskId, planId, title, paths, reason, dr
   const [direction, setDirection] = useState('');
   const [directory, setDirectory] = useState('');
   const [query, setQuery] = useState('');
+  const debouncedQuery = useDebouncedValue(query.trim(), 300);
   const [offset, setOffset] = useState(0);
   const [discarding, setDiscarding] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const mountedRef = useRef(true);
+  const previewAbortRef = useRef<AbortController | null>(null);
   const id = planId ?? preview?.plan_id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewAbortRef.current?.abort();
+    };
+  }, []);
+
   useEffect(() => {
     if (!dryRun) return;
     const controller = new AbortController();
+    previewAbortRef.current = controller;
+    setScanning(true);
+    setScanError('');
     taskPlansApi.preview(taskId, controller.signal).then((result) => {
-      if (!controller.signal.aborted) setPreview(result);
+      if (!controller.signal.aborted && mountedRef.current) setPreview(result);
     }).catch((error: Error) => {
-      if (!controller.signal.aborted) setScanError(error.message);
+      if (!controller.signal.aborted && mountedRef.current) setScanError(error.message);
     }).finally(() => {
-      if (!controller.signal.aborted) setScanning(false);
+      if (previewAbortRef.current === controller) previewAbortRef.current = null;
+      if (!controller.signal.aborted && mountedRef.current) setScanning(false);
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (previewAbortRef.current === controller) previewAbortRef.current = null;
+    };
   }, [dryRun, taskId]);
-  const filters = useMemo(() => new URLSearchParams({ operation, direction, directory, q: query }), [operation, direction, directory, query]);
+
+  useEffect(() => {
+    setOffset(0);
+  }, [debouncedQuery]);
+
+  const filters = useMemo(
+    () => new URLSearchParams({ operation, direction, directory, q: debouncedQuery }),
+    [operation, direction, directory, debouncedQuery],
+  );
   const plan = useQuery({
     queryKey: ['task-plan', taskId, id, filters.toString(), offset],
     queryFn: ({ signal }) => taskPlansApi.page(taskId, id!, new URLSearchParams({ ...Object.fromEntries(filters), offset: String(offset), limit: '50' }), signal),
@@ -63,6 +93,7 @@ export default function TaskPlanModal({ taskId, planId, title, paths, reason, dr
   });
   const summary = plan.data?.summary ?? preview?.summary;
   const closePreview = () => {
+    previewAbortRef.current?.abort();
     if (dryRun && id) void taskPlansApi.discard(taskId, id).catch(() => undefined);
     onClose();
   };
@@ -71,12 +102,15 @@ export default function TaskPlanModal({ taskId, planId, title, paths, reason, dr
     setDiscarding(true);
     try {
       await taskPlansApi.discard(taskId, id);
-      onDiscarded();
+      if (!mountedRef.current) return;
+      onDiscarded?.();
       onClose();
     } catch (error) {
-      notify.error(error instanceof Error ? error.message : '取消计划失败');
+      if (mountedRef.current) {
+        notify.error(error instanceof Error ? error.message : '取消计划失败');
+      }
     } finally {
-      setDiscarding(false);
+      if (mountedRef.current) setDiscarding(false);
     }
   };
   return (
@@ -129,8 +163,8 @@ export default function TaskPlanModal({ taskId, planId, title, paths, reason, dr
         {id && <>
           <Space wrap>
             <Input aria-label="搜索路径" placeholder="搜索路径" value={query} onChange={(value) => { setQuery(value); setOffset(0); }} />
-            <Select aria-label="操作" value={operation} optionList={options(operations, '全部操作')} onChange={(value) => { setOperation(String(value)); setOffset(0); }} />
-            <Select aria-label="方向" value={direction} optionList={options(directions, '全部方向')} onChange={(value) => { setDirection(String(value)); setOffset(0); }} />
+            <Select aria-label="操作" value={operation} optionList={OPERATION_OPTIONS} onChange={(value) => { setOperation(String(value)); setOffset(0); }} />
+            <Select aria-label="方向" value={direction} optionList={DIRECTION_OPTIONS} onChange={(value) => { setDirection(String(value)); setOffset(0); }} />
             <a
               href={taskPlansApi.csvURL(taskId, id, filters)}
               download

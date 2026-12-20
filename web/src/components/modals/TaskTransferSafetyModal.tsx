@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Banner, Button, Checkbox, Input, Pagination, SideSheet, Space, Spin, Typography } from '@douyinfe/semi-ui';
 import { api, type SyncTaskItem } from '../../lib/api';
 import { formatBytes, formatTimestamp } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { transferSafetyApi, type TrashItem, type TrashRestoreResult } from '../../lib/transferSafetyApi';
-import { useViewport } from '../../lib/useViewport';
 import FolderPickerModal from '../FolderPickerModal';
 
 const { Text } = Typography;
@@ -18,20 +17,37 @@ interface SafetyModalProps {
 }
 
 export default function TaskTransferSafetyModal({ task, view, onClose, onChanged }: SafetyModalProps) {
-  const { isMobile } = useViewport();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [destination, setDestination] = useState<string | null>(task.mode === 'mirror_download' ? null : '');
   const [selectingFolder, setSelectingFolder] = useState(false);
   const [mirrorConfirmed, setMirrorConfirmed] = useState(false);
-  const [paused, setPaused] = useState(task.status === 'paused');
-  const [busy, setBusy] = useState(false);
+  const [pausedLocallyForTaskId, setPausedLocallyForTaskId] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const [results, setResults] = useState<TrashRestoreResult[]>([]);
+  const mountedRef = useRef(true);
   const restoreRequest = useRef<AbortController | null>(null);
-  useEffect(() => () => restoreRequest.current?.abort(), []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      restoreRequest.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (task.status === 'paused') {
+      setPausedLocallyForTaskId(null);
+    }
+  }, [task.status]);
+
+  const isPaused = task.status === 'paused' || pausedLocallyForTaskId === task.id;
+  const busy = restoring || pausing;
 
   const trash = useQuery({
     queryKey: ['task-trash', task.id, query, offset],
@@ -43,14 +59,14 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
     if (!trash.data || offset <= 0 || trash.data.items.length > 0) return;
     if (trash.data.total <= 0) {
       setOffset(0);
-      setSelected([]);
+      setSelected(new Set());
       return;
     }
     const limit = trash.data.limit > 0 ? trash.data.limit : 50;
     const clamped = Math.floor((trash.data.total - 1) / limit) * limit;
     if (clamped !== offset) {
       setOffset(clamped);
-      setSelected([]);
+      setSelected(new Set());
     }
   }, [trash.data, offset]);
   const capacity = useQuery({
@@ -60,7 +76,10 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
     retry: false,
   });
   const items = trash.data?.items ?? [];
-  const chosen = items.filter((item) => selected.includes(item.path));
+  const chosen = useMemo(
+    () => items.filter((item) => selected.has(item.path)),
+    [items, selected],
+  );
   const local = task.local_path.replace(/\/+$/, '');
   const mirrorInPlace = task.mode === 'mirror_download' && destination !== null &&
     (destination === '' || destination === local || destination.startsWith(`${local}/`));
@@ -69,33 +88,43 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
     if (chosen.length === 0 || destination === null) return;
     const controller = new AbortController();
     restoreRequest.current = controller;
-    setBusy(true);
+    setRestoring(true);
     setResults([]);
     try {
       const next = await transferSafetyApi.restore(task.id, chosen, destination, mirrorConfirmed, controller.signal);
+      if (!mountedRef.current) return;
       setResults(next);
       const restored = next.filter((item) => item.target).length;
       if (restored > 0) notify.success(`已恢复 ${restored} 个文件`);
     } catch (error) {
-      if (!controller.signal.aborted) notify.error(error instanceof Error ? error.message : '恢复失败');
+      if (!controller.signal.aborted && mountedRef.current) {
+        notify.error(error instanceof Error ? error.message : '恢复失败');
+      }
     } finally {
-      restoreRequest.current = null;
-      setBusy(false);
-      setSelected([]);
+      if (restoreRequest.current === controller) {
+        restoreRequest.current = null;
+      }
+      if (mountedRef.current) {
+        setRestoring(false);
+        setSelected(new Set());
+      }
       void queryClient.invalidateQueries({ queryKey: ['task-trash', task.id] });
     }
   };
 
   const pauseTask = async () => {
-    setBusy(true);
+    setPausing(true);
     try {
       await api.pauseTask(task.id);
-      setPaused(true);
+      if (!mountedRef.current) return;
+      setPausedLocallyForTaskId(task.id);
       onChanged();
     } catch (error) {
-      notify.error(error instanceof Error ? error.message : '暂停失败');
+      if (mountedRef.current) {
+        notify.error(error instanceof Error ? error.message : '暂停失败');
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setPausing(false);
     }
   };
 
@@ -103,7 +132,17 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
   const activeQuery = view === 'trash' ? trash : capacity;
 
   return (
-    <SideSheet visible title={view === 'trash' ? '本地回收站' : '传输空间'} width={isMobile ? '100%' : 630} onCancel={onClose}>
+    <SideSheet
+      visible
+      title={view === 'trash' ? '本地回收站' : '传输空间'}
+      placement="right"
+      className="cs-app-drawer"
+      width="min(560px, 100vw)"
+      closable={!busy}
+      maskClosable={!busy}
+      closeOnEsc={!busy}
+      onCancel={busy ? undefined : onClose}
+    >
       <Space vertical align="start" spacing={14} style={{ width: '100%' }}>
         <Text type="secondary" style={{ overflowWrap: 'anywhere' }}>{task.local_path}</Text>
         {activeQuery.error && (
@@ -133,21 +172,39 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
           <>
             <Space wrap>
               <Input aria-label="搜索回收站" placeholder="搜索文件名或路径" value={search} disabled={busy} onChange={setSearch}
-                onEnterPress={() => { setQuery(search); setOffset(0); setSelected([]); }} />
-              <Button disabled={busy} onClick={() => { setQuery(search); setOffset(0); setSelected([]); }}>搜索</Button>
+                onEnterPress={() => { setQuery(search); setOffset(0); setSelected(new Set()); }} />
+              <Button disabled={busy} onClick={() => { setQuery(search); setOffset(0); setSelected(new Set()); }}>搜索</Button>
               <Button disabled={busy} onClick={() => void trash.refetch()}>刷新</Button>
             </Space>
             {trash.isFetching && <Spin />}
             {trash.isSuccess && items.length === 0 && <Text type="secondary">没有符合条件的回收站文件</Text>}
             {items.length > 0 && (
-              <Checkbox disabled={busy} checked={chosen.length === items.length} indeterminate={chosen.length > 0 && chosen.length < items.length}
-                onChange={(event) => setSelected(event.target.checked ? items.map((item) => item.path) : [])}>全选本页</Checkbox>
+              <Checkbox
+                disabled={busy}
+                checked={chosen.length === items.length}
+                indeterminate={chosen.length > 0 && chosen.length < items.length}
+                onChange={(event) =>
+                  setSelected(event.target.checked ? new Set(items.map((item) => item.path)) : new Set())
+                }
+              >
+                全选本页
+              </Checkbox>
             )}
             <div style={{ width: '100%' }}>
               {items.map((item) => (
                 <div key={item.path} style={{ padding: '8px 0', borderBottom: '1px solid var(--semi-color-border)', overflowWrap: 'anywhere' }}>
-                  <Checkbox disabled={busy} checked={selected.includes(item.path)}
-                    onChange={(event) => setSelected((previous) => event.target.checked ? [...previous, item.path] : previous.filter((path) => path !== item.path))}>
+                  <Checkbox
+                    disabled={busy}
+                    checked={selected.has(item.path)}
+                    onChange={(event) =>
+                      setSelected((previous) => {
+                        const next = new Set(previous);
+                        if (event.target.checked) next.add(item.path);
+                        else next.delete(item.path);
+                        return next;
+                      })
+                    }
+                  >
                     {restoreTargetLabel(item)}
                   </Checkbox>
                   {!item.original_path && <div><Text size="small">{item.path}</Text></div>}
@@ -163,7 +220,7 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
                 onPageChange={(page) => {
                   if (!busy) {
                     setOffset((page - 1) * (trash.data?.limit || 50));
-                    setSelected([]);
+                    setSelected(new Set());
                   }
                 }}
               />
@@ -178,24 +235,31 @@ export default function TaskTransferSafetyModal({ task, view, onClose, onChanged
             </Space>
             {mirrorInPlace && (
               <Space wrap>
-                {!paused && <Button disabled={busy} onClick={() => void pauseTask()}>暂停镜像任务</Button>}
+                {!isPaused && <Button loading={pausing} disabled={busy} onClick={() => void pauseTask()}>暂停镜像任务</Button>}
                 <Checkbox checked={mirrorConfirmed} disabled={busy} onChange={(event) => setMirrorConfirmed(Boolean(event.target.checked))}>确认镜像范围内恢复风险</Checkbox>
               </Space>
             )}
             {destination === '' && chosen.some((item) => !item.original_path) && <Text type="warning">所选文件的原路径待确认，请选择授权目录。</Text>}
             <Space wrap>
-              <Button theme="solid" loading={busy && restoreRequest.current !== null}
-                disabled={busy || chosen.length === 0 || destination === null || (destination === '' && chosen.some((item) => !item.original_path)) || (mirrorInPlace && (!paused || !mirrorConfirmed))}
+              <Button theme="solid" loading={restoring}
+                disabled={busy || chosen.length === 0 || destination === null || (destination === '' && chosen.some((item) => !item.original_path)) || (mirrorInPlace && (!isPaused || !mirrorConfirmed))}
                 onClick={() => void restore()}>恢复选中的 {chosen.length} 个文件</Button>
-              {restoreRequest.current && <Button onClick={() => restoreRequest.current?.abort()}>取消本批剩余恢复</Button>}
+              {restoring && <Button onClick={() => restoreRequest.current?.abort()}>取消本批剩余恢复</Button>}
             </Space>
             {results.map((result) => (
               <Text key={result.path} type={result.error ? 'danger' : 'success'} style={{ overflowWrap: 'anywhere' }}>
                 {result.error ? `${result.path} · ${result.error}` : `已恢复至 ${result.target}`}
               </Text>
             ))}
-            <FolderPickerModal visible={selectingFolder} mode="local" title="选择回收站恢复目录" onCancel={() => setSelectingFolder(false)}
-              onSelect={(path) => { setDestination(path); setSelectingFolder(false); setMirrorConfirmed(false); }} />
+            {selectingFolder && !busy && (
+              <FolderPickerModal
+                visible
+                mode="local"
+                title="选择回收站恢复目录"
+                onCancel={() => setSelectingFolder(false)}
+                onSelect={(path) => { setDestination(path); setSelectingFolder(false); setMirrorConfirmed(false); }}
+              />
+            )}
           </>
         )}
       </Space>

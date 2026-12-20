@@ -58,14 +58,20 @@
       })();
     </script>
     <div id="root">
-      <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Roboto,'Helvetica Neue',Helvetica,Arial,sans-serif;padding:24px;font-size:13px;line-height:1.5;">
+      <div
+        data-opensync-booting="true"
+        style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Roboto,'Helvetica Neue',Helvetica,Arial,sans-serif;padding:24px;font-size:13px;line-height:1.5;"
+      >
         正在加载 OpenSync 界面...
       </div>
     </div>
     <script>
-      function showBootError(msg) {
-        var el = document.getElementById('root');
-        if (el && el.innerText.indexOf('正在加载') !== -1) {
+      (function () {
+        function showBootError(msg) {
+          var el = document.getElementById('root');
+          if (!el || !el.querySelector('[data-opensync-booting]')) {
+            return;
+          }
           var box = document.createElement('div');
           box.style.cssText = 'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",Roboto,"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:13px;line-height:1.5;padding:24px;color:#c0392b;';
           var title = document.createElement('h3');
@@ -78,18 +84,25 @@
           box.appendChild(detail);
           el.replaceChildren(box);
         }
-      }
-      window.addEventListener('error', function (e) {
-        var target = e.target;
-        if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
-          showBootError('Resource failed to load: ' + (target.src || target.href));
-          return;
+        function onBootError(e) {
+          var target = e.target;
+          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+            showBootError('Resource failed to load: ' + (target.src || target.href));
+            return;
+          }
+          showBootError(String(e.message || e.error || 'Unknown script error'));
         }
-        showBootError(String(e.message || e.error || 'Unknown script error'));
-      }, true);
-      window.addEventListener('unhandledrejection', function (e) {
-        showBootError('Unhandled rejection: ' + String(e.reason));
-      });
+        function onBootRejection(e) {
+          showBootError('Unhandled rejection: ' + String(e.reason));
+        }
+        window.addEventListener('error', onBootError, true);
+        window.addEventListener('unhandledrejection', onBootRejection);
+        window.__OPENSYNC_CLEAR_BOOT_LISTENERS__ = function () {
+          window.removeEventListener('error', onBootError, true);
+          window.removeEventListener('unhandledrejection', onBootRejection);
+          delete window.__OPENSYNC_CLEAR_BOOT_LISTENERS__;
+        };
+      })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>

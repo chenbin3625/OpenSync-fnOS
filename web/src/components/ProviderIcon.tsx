@@ -2,7 +2,7 @@
 import type { CSSProperties } from 'react';
 import { Avatar } from '@douyinfe/semi-ui';
 import { IconCloud } from '@douyinfe/semi-icons';
-import { DRIVER_META, type DriverKey } from '../lib/format';
+import { DRIVER_META, isNutstoreWebDAV, type DriverKey } from '../lib/format';
 
 import aliyundriveIcon from '../assets/providers/aliyundrive.webp';
 import azureblobIcon from '../assets/providers/azureblob.svg';
@@ -34,18 +34,17 @@ import xunleiIcon from '../assets/providers/xunlei.webp';
 export interface ProviderIconProps {
   driver: DriverKey;
   vendor?: string;
-  size?: 'xs' | 'sm' | 'md' | 'lg'; // 22px | 28px | 34px | 40px container
-  framed?: boolean; // default true: restrained Semi Design neutral square frame
+  size?: 'xs' | 'sm' | 'md'; // 22px | 28px | 34px container
+  framed?: true; // restrained Semi Design neutral square frame
 }
 
 const SIZE_SPECS: Record<
   NonNullable<ProviderIconProps['size']>,
-  { box: number; framedIcon: number; unframedIcon: number; radius: number }
+  { box: number; framedIcon: number; radius: number }
 > = {
-  xs: { box: 22, framedIcon: 14, unframedIcon: 18, radius: 5 },
-  sm: { box: 28, framedIcon: 18, unframedIcon: 22, radius: 6 },
-  md: { box: 34, framedIcon: 21, unframedIcon: 26, radius: 7 },
-  lg: { box: 40, framedIcon: 25, unframedIcon: 32, radius: 8 },
+  xs: { box: 22, framedIcon: 14, radius: 5 },
+  sm: { box: 28, framedIcon: 18, radius: 6 },
+  md: { box: 34, framedIcon: 21, radius: 7 },
 };
 
 const BRAND_ICON_SRC: Partial<Record<DriverKey, string>> = {
@@ -149,40 +148,30 @@ export default function ProviderIcon({
   driver,
   vendor,
   size = 'md',
-  framed = true,
 }: ProviderIconProps): JSX.Element {
   const spec = SIZE_SPECS[size];
-  const iconPx = framed ? spec.framedIcon : spec.unframedIcon;
+  const iconPx = spec.framedIcon;
   const label = DRIVER_META[driver]?.label ?? driver;
-  const brandSrc =
-    driver === 'webdav' && vendor?.trim().toLowerCase() === 'nutstore'
-      ? nutstoreIcon
-      : BRAND_ICON_SRC[driver];
+  const brandSrc = isNutstoreWebDAV(driver, vendor)
+    ? nutstoreIcon
+    : BRAND_ICON_SRC[driver];
 
-  const avatarStyle: CSSProperties = framed
-    ? {
-        width: spec.box,
-        height: spec.box,
-        borderRadius: spec.radius,
-        backgroundColor: 'var(--semi-color-bg-1)',
-        border: '1px solid var(--semi-color-border)',
-        boxShadow: '0 1px 2px rgba(0, 0, 0, 0.04)',
-        color: 'var(--semi-color-text-1)',
-        flexShrink: 0,
-      }
-    : {
-        width: spec.box,
-        height: spec.box,
-        backgroundColor: 'transparent',
-        color: 'var(--semi-color-text-1)',
-        flexShrink: 0,
-      };
+  const avatarStyle: CSSProperties = {
+    width: spec.box,
+    height: spec.box,
+    borderRadius: spec.radius,
+    backgroundColor: 'var(--semi-color-bg-1)',
+    border: '1px solid var(--semi-color-border)',
+    boxShadow: '0 1px 2px rgba(0, 0, 0, 0.04)',
+    color: 'var(--semi-color-text-1)',
+    flexShrink: 0,
+  };
 
   return (
     <Avatar
       shape="square"
       alt={label}
-      className={`fn-provider-icon fn-provider-icon-${size}${framed ? ' fn-provider-icon-framed' : ''}`}
+      className={`fn-provider-icon fn-provider-icon-${size} fn-provider-icon-framed`}
       style={avatarStyle}
     >
       {brandSrc ? (

@@ -78,12 +78,19 @@ function parseEnvelope<T>(text: string): ApiEnvelope<T> | null {
  * is rejected instead of being reported as success. Only 204/205 may carry no body.
  */
 export async function request<T>(path: string, init?: RequestInit, onErrorData?: (data: T) => void): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (
+    init?.body !== undefined &&
+    !headers.has('Content-Type') &&
+    !(typeof FormData !== 'undefined' && init.body instanceof FormData) &&
+    !(typeof Blob !== 'undefined' && init.body instanceof Blob) &&
+    !(typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams)
+  ) {
+    headers.set('Content-Type', 'application/json');
+  }
   const resp = await fetch(apiUrl(path), {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
   const text = await resp.text().catch(() => '');
   init?.signal?.throwIfAborted();
@@ -175,19 +182,6 @@ export interface FolderEntry {
   display_path?: string;
   is_root: boolean;
   readable: boolean;
-}
-
-export interface FolderProbeResult {
-  path: string;
-  authorized: boolean;
-  exists: boolean;
-  readable: boolean;
-  writable: boolean;
-  entry_count: number;
-  dir_mode: string;
-  probe_file_mode?: string;
-  error?: string;
-  checked_at: number;
 }
 
 export interface BandwidthSchedule {
@@ -975,6 +969,16 @@ export interface TaskFilterOptions {
   normalize_nfc?: boolean;
 }
 
+export interface FilterPreviewResult {
+  path: string;
+  excluded: boolean;
+  reason: string;
+  rule?: string;
+  rule_source?: string;
+  rule_order?: number;
+  matched_path?: string;
+}
+
 export type LocalScanType = 'incremental' | 'partial' | 'full';
 
 export interface LocalScanInfo {
@@ -1245,17 +1249,24 @@ export interface TransferSnapshot {
   task_progress: TaskTransferProgress[];
 }
 
+export type AbortSignalArg = AbortSignal | { signal?: AbortSignal };
+
+export function unwrapSignal(arg?: AbortSignalArg): AbortSignal | undefined {
+  if (!arg) return undefined;
+  if (typeof AbortSignal !== 'undefined' && arg instanceof AbortSignal) {
+    return arg;
+  }
+  return 'aborted' in arg ? (arg as AbortSignal) : arg.signal;
+}
+
 export const api = {
-  getSystemInfo: () => request<SystemInfo>('api/v1/system/info'),
-  listFolders: (path = '') =>
+  getSystemInfo: (signal?: AbortSignalArg) =>
+    request<SystemInfo>('api/v1/system/info', { signal: unwrapSignal(signal) }),
+  listFolders: (path = '', signal?: AbortSignal) =>
     request<{ path: string; entries: FolderEntry[] }>(
       `api/v1/system/folders${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+      { signal },
     ),
-  probeFolder: (path: string) =>
-    request<FolderProbeResult>('api/v1/system/folders/probe', {
-      method: 'POST',
-      body: JSON.stringify({ path }),
-    }),
   getSettings: () => request<AppSettings>('api/v1/system/settings'),
   listFileCategories: () => request<FileCategory[]>('api/v1/system/file-categories'),
   saveSettings: (settings: AppSettings) =>
@@ -1271,7 +1282,8 @@ export const api = {
     }),
 
   // Remotes
-  listRemotes: () => request<RemoteItem[]>('api/v1/remotes'),
+  listRemotes: (signal?: AbortSignalArg) =>
+    request<RemoteItem[]>('api/v1/remotes', { signal: unwrapSignal(signal) }),
   createRemote: (payload: Partial<RemoteItem>) =>
     request<RemoteItem>('api/v1/remotes', {
       method: 'POST',
@@ -1311,13 +1323,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getRemoteCapabilities: (id: string, signal?: AbortSignal) =>
-    request<RemoteCapabilityReport>(`api/v1/remotes/${encodeURIComponent(id)}/capabilities`, { signal }),
+  getRemoteCapabilities: (
+    id: string,
+    optsOrSignal?: AbortSignal | { quota?: boolean; signal?: AbortSignal },
+  ) => {
+    const isSignal =
+      optsOrSignal !== undefined &&
+      (typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal
+        ? true
+        : 'aborted' in optsOrSignal);
+    const opts = isSignal ? { signal: optsOrSignal as AbortSignal } : (optsOrSignal as { quota?: boolean; signal?: AbortSignal } | undefined);
+    const qs = opts?.quota ? '?quota=true' : '';
+    return request<RemoteCapabilityReport>(
+      `api/v1/remotes/${encodeURIComponent(id)}/capabilities${qs}`,
+      { signal: opts?.signal },
+    );
+  },
   getDriverCapabilities: (driver: DriverKey, signal?: AbortSignal) =>
     request<DriverCapabilityReport>(`api/v1/drivers/${encodeURIComponent(driver)}/capabilities`, { signal }),
-  browseRemote: (id: string, path = '') =>
+  browseRemote: (id: string, path = '', signal?: AbortSignal) =>
     request<RemoteBrowseResult>(
       `api/v1/remotes/${encodeURIComponent(id)}/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+      { signal },
     ),
 
   // Remote OAuth & Cookie Helpers
@@ -1596,7 +1623,21 @@ export const api = {
     }),
 
   // Tasks
-  listTasks: () => request<SyncTaskItem[]>('api/v1/tasks'),
+  listTasks: (signal?: AbortSignalArg) =>
+    request<SyncTaskItem[]>('api/v1/tasks', { signal: unwrapSignal(signal) }),
+  filterPreviewTask: (
+    payload: TaskFilterOptions & {
+      path: string;
+      type: 'file' | 'dir';
+      size: number;
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<FilterPreviewResult>('api/v1/tasks/filter-preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
   precheckTask: (payload: TaskFilterOptions & {
     task_id?: string;
     remote_id: string;
@@ -1659,20 +1700,23 @@ export const api = {
     request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/audit/cancel`, {
       method: 'POST',
     }),
-  listTaskAudits: (id: string, limit = 30) =>
+  listTaskAudits: (id: string, limit = 30, signal?: AbortSignal) =>
     request<AuditRunItem[]>(
       `api/v1/tasks/${encodeURIComponent(id)}/audits?limit=${encodeURIComponent(String(limit))}`,
+      { signal },
     ),
-  getAudit: (id: string) =>
-    request<AuditRunItem>(`api/v1/audits/${encodeURIComponent(id)}`),
-  listAuditItems: (id: string, params?: { status?: AuditItemStatus | 'all'; q?: string; limit?: number; offset?: number }) => {
+  listAuditItems: (
+    id: string,
+    params?: { status?: AuditItemStatus | 'all'; q?: string; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => {
     const query = new URLSearchParams();
     if (params?.status && params.status !== 'all') query.set('status', params.status);
     if (params?.q) query.set('q', params.q);
     if (params?.limit) query.set('limit', String(params.limit));
     if (params?.offset) query.set('offset', String(params.offset));
     const suffix = query.toString() ? `?${query.toString()}` : '';
-    return request<AuditItemPage>(`api/v1/audits/${encodeURIComponent(id)}/items${suffix}`);
+    return request<AuditItemPage>(`api/v1/audits/${encodeURIComponent(id)}/items${suffix}`, { signal });
   },
   approveTaskCircuit: (id: string, planId: string) =>
     request<Record<string, unknown>>(`api/v1/tasks/${encodeURIComponent(id)}/circuit/approve`, {
@@ -1687,23 +1731,20 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<SyncRunItem[]>(`api/v1/runs${suffix}`, { signal });
   },
-  listTaskRuns: (id: string, limit = 20) =>
-    request<SyncRunItem[]>(`api/v1/tasks/${encodeURIComponent(id)}/runs?limit=${encodeURIComponent(String(limit))}`),
-  listTaskActions: (id: string, limit = 100) =>
-    request<SyncActionItem[]>(
-      `api/v1/tasks/${encodeURIComponent(id)}/actions?limit=${encodeURIComponent(String(limit))}`,
-    ),
 
-  // Conflicts, Logs, Active Transfers, Stats & Maintenance
-  listConflicts: (params?: { remote_id?: string; task_id?: string; status?: string }) => {
+  // Conflicts, Logs, Stats & Maintenance
+  listConflicts: (params?: { remote_id?: string; task_id?: string; status?: string }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params?.remote_id && params.remote_id !== 'all') qs.set('remote_id', params.remote_id);
     if (params?.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<ConflictItem[]>(`api/v1/conflicts${suffix}`);
+    return request<ConflictItem[]>(`api/v1/conflicts${suffix}`, { signal });
   },
-  searchConflicts: (params: { status?: string; task_id?: string; remote_id?: string; q?: string; before_id?: string; before_created_at?: number }) => {
+  searchConflicts: (
+    params: { status?: string; task_id?: string; remote_id?: string; q?: string; before_id?: string; before_created_at?: number },
+    signal?: AbortSignal,
+  ) => {
     const query = new URLSearchParams();
     if (params.status && params.status !== 'all') query.set('status', params.status);
     if (params.task_id && params.task_id !== 'all') query.set('task_id', params.task_id);
@@ -1715,6 +1756,7 @@ export const api = {
     }
     return request<{ items: ConflictItem[]; next_id?: string; next_created_at?: number }>(
       `api/v1/conflicts/search?${query}`,
+      { signal },
     );
   },
   resolveConflict: (id: string, action: ConflictResolveAction) =>
@@ -1727,7 +1769,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(params ?? {}),
     }),
-  listLogs: () => request<TransferLogItem[]>('api/v1/logs'),
   searchLogs: (params: TransferLogFilters & { before_id?: number; limit?: number }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params.task_id && params.task_id !== 'all') qs.set('task_id', params.task_id);
@@ -1745,23 +1786,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(params),
     }),
-  getActiveTransfers: () => request<TransferSnapshot>('api/v1/transfers/active'),
-  getSystemStats: () => request<SystemStats>('api/v1/system/stats'),
+  getSystemStats: (signal?: AbortSignalArg) =>
+    request<SystemStats>('api/v1/system/stats', { signal: unwrapSignal(signal) }),
   triggerCleanup: () =>
     request<CleanupResult>('api/v1/system/maintenance/cleanup', {
       method: 'POST',
     }),
-  diagnosticsDownloadUrl: () => apiUrl('api/v1/system/diagnostics'),
   configExportUrl: () => apiUrl('api/v1/system/config/export'),
-  previewConfigImport: (payload: ConfigImportPayload) =>
+  previewConfigImport: (payload: ConfigImportPayload, signal?: AbortSignal) =>
     request<ConfigImportPlan>('api/v1/system/config/import/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
-  importConfig: (payload: ConfigImportPayload) =>
+  importConfig: (payload: ConfigImportPayload, signal?: AbortSignal) =>
     request<ConfigImportPlan>('api/v1/system/config/import', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
   checkUpdate: (force = false) =>
     request<UpdateCheckResult>(`api/v1/system/update${force ? '?force=true' : ''}`, {

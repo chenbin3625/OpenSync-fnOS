@@ -404,8 +404,45 @@ export function getQpsHintForDriver(drv: DriverKey, webDavVendor?: string): stri
 
 export const MAX_CONNECTION_QPS = 100;
 
+export type TaskStatusTone = 'normal' | 'syncing' | 'warn' | 'error' | 'paused';
+
+export function getTaskStatusTone(status: string, enabled = true): TaskStatusTone {
+  if (status === 'circuit_open' || status === 'error' || status === 'failed' || status === 'auth_expired') {
+    return 'error';
+  }
+  if (status === 'running' || status === 'scanning' || status === 'diffing') {
+    return 'syncing';
+  }
+  if (status === 'paused' || !enabled) {
+    return 'paused';
+  }
+  if (status === 'partial') {
+    return 'warn';
+  }
+  return 'normal';
+}
+
+export function calcProgressPercent(done: number, total: number): number {
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+}
+
+export function formatShortTime(ts: number): string {
+  const full = formatTimestamp(ts);
+  if (full === '—') return '—';
+  return full.length >= 19 ? full.slice(11, 19) : full;
+}
+
+export function isMaskedSecret(value: string | null | undefined, allowEmpty = true): boolean {
+  const trimmed = (value ?? '').trim();
+  if (trimmed === '') return allowEmpty;
+  return trimmed === '[REDACTED]' || /^\*+$/.test(trimmed);
+}
+
 export function defaultTaskConcurrency(driver?: DriverKey, vendor?: string): number {
   if (isNutstoreWebDAV(driver, vendor)) return 1;
-  if (driver && ['mega', 'quark', 'uc', 'cloud139', 'pan115', 'wopan', 'aliyundrive', 'huaweidrive', 'wps'].includes(driver)) return 2;
+  if (driver && ['mega', 'quark', 'uc', 'pan115', 'wopan', 'aliyundrive', 'huaweidrive', 'wps'].includes(driver)) return 2;
   return 3;
 }

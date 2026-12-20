@@ -178,8 +178,51 @@ export const S3_PROVIDER_PRESETS: S3ProviderPreset[] = [
 
 const OTHER_PRESET = S3_PROVIDER_PRESETS[S3_PROVIDER_PRESETS.length - 1];
 
+const S3_PROVIDER_ALIASES: Record<string, string> = {
+  aws: 'AWS',
+  awss3: 'AWS',
+  amazon: 'AWS',
+  amazons3: 'AWS',
+  cloudflare: 'Cloudflare',
+  r2: 'Cloudflare',
+  cloudflarer2: 'Cloudflare',
+  minio: 'Minio',
+  alibaba: 'Alibaba',
+  aliyun: 'Alibaba',
+  aliyunoss: 'Alibaba',
+  oss: 'Alibaba',
+  tencent: 'TencentCOS',
+  tencentcos: 'TencentCOS',
+  cos: 'TencentCOS',
+  backblaze: 'Backblaze',
+  b2: 'Backblaze',
+  backblazeb2: 'Backblaze',
+  ceph: 'Ceph',
+  cephrgw: 'Ceph',
+  seaweed: 'SeaweedFS',
+  seaweedfs: 'SeaweedFS',
+  garage: 'Garage',
+  rustfs: 'RustFS',
+  huawei: 'HuaweiOBS',
+  huaweiobs: 'HuaweiOBS',
+  obs: 'HuaweiOBS',
+  volc: 'VolcengineTOS',
+  volcengine: 'VolcengineTOS',
+  volcenginetos: 'VolcengineTOS',
+  tos: 'VolcengineTOS',
+  other: 'Other',
+};
+
 export function s3PresetFor(provider: string): S3ProviderPreset {
-  return S3_PROVIDER_PRESETS.find((preset) => preset.value === provider) ?? {
+  const exact = S3_PROVIDER_PRESETS.find((preset) => preset.value === provider);
+  if (exact) return exact;
+  const normalized = provider.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  const canonical = S3_PROVIDER_ALIASES[normalized];
+  if (canonical) {
+    const matched = S3_PROVIDER_PRESETS.find((preset) => preset.value === canonical);
+    if (matched) return matched;
+  }
+  return {
     ...OTHER_PRESET,
     value: provider,
   };

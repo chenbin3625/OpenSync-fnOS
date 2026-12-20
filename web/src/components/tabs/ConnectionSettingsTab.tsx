@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Button,
@@ -6,7 +6,6 @@ import {
   Col,
   Input,
   InputNumber,
-  Popover,
   Radio,
   RadioGroup,
   Row,
@@ -15,9 +14,8 @@ import {
   Tag,
   Typography,
 } from '@douyinfe/semi-ui';
-import { IconCopy, IconKey, IconLock } from '@douyinfe/semi-icons';
+import { IconKey, IconLock } from '@douyinfe/semi-icons';
 import { api, type RemoteItem, type RemoteTestResult } from '../../lib/api';
-import { copyText } from '../../lib/clipboard';
 import {
   formatDriverStatusText,
   formatSpeedLimitHint,
@@ -35,6 +33,7 @@ import { notify } from '../../lib/notify';
 import { describeRemoteError } from '../../lib/remoteError';
 import { useConnectivityTest } from '../../lib/useConnectivityTest';
 import { useViewport } from '../../lib/useViewport';
+import ErrorDetailPopover from '../ErrorDetailPopover';
 import ProviderIcon from '../ProviderIcon';
 import { StatusBadge, type StatusTone } from '../SemiFeedback';
 
@@ -133,26 +132,32 @@ export default function ConnectionSettingsTab({
     });
   };
 
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  const proxyDirty =
+    draft.proxyMode !== initialDraft.proxyMode ||
+    (draft.proxyMode === 'custom' && draft.proxyUrl.trim() !== initialDraft.proxyUrl.trim());
+
   const isDirty = useMemo(() => {
     return (
       draft.name !== initialDraft.name ||
       draft.pollingIntervalSec !== initialDraft.pollingIntervalSec ||
       draft.bwUpKbps !== initialDraft.bwUpKbps ||
       draft.bwDownKbps !== initialDraft.bwDownKbps ||
-      draft.proxyMode !== initialDraft.proxyMode ||
-      (draft.proxyMode === 'custom' && draft.proxyUrl.trim() !== initialDraft.proxyUrl.trim()) ||
+      proxyDirty ||
       draft.rateLimitQps !== initialDraft.rateLimitQps
     );
-  }, [draft, initialDraft]);
+  }, [draft, initialDraft, proxyDirty]);
 
   useEffect(() => {
     if (!isDirty && Object.keys(edits).length > 0) setEdits({});
-    onDirtyChange?.(isDirty);
-  }, [isDirty, edits, onDirtyChange]);
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty, edits]);
 
   useEffect(() => {
-    return () => onDirtyChange?.(false);
-  }, [onDirtyChange]);
+    return () => onDirtyChangeRef.current?.(false);
+  }, []);
 
   const driverMeta = DRIVER_META[remote.driver];
   const accountSummary = useMemo(() => getRemoteAccountSummary(remote), [remote]);
@@ -170,21 +175,26 @@ export default function ConnectionSettingsTab({
         ? 'error'
         : 'paused';
 
-  const handleTest = () => runTest(
-    (signal) => api.testRemote(remote.id, signal),
-    (res) => {
-      if (res.ok) {
-        const quotaPart =
-          res.account?.total_bytes && res.account.total_bytes > 0
-            ? ` · 已用 ${formatBytes(res.account.used_bytes ?? 0)} / ${formatBytes(res.account.total_bytes)}`
-            : '';
-        notify.success(`连接「${remote.name}」正常（延迟 ${res.latency_ms} ms${quotaPart}）`);
-      } else {
-        notify.error(res.message || '连接测试失败');
-      }
-    },
-    (err) => notify.error(err instanceof Error ? err.message : '测试连接失败'),
-  );
+  const handleTest = () => {
+    if (proxyDirty) {
+      notify.warning('代理设置尚未保存，本次测试将使用当前已保存的代理配置');
+    }
+    return runTest(
+      (signal) => api.testRemote(remote.id, signal),
+      (res) => {
+        if (res.ok) {
+          const quotaPart =
+            res.account?.total_bytes && res.account.total_bytes > 0
+              ? ` · 已用 ${formatBytes(res.account.used_bytes ?? 0)} / ${formatBytes(res.account.total_bytes)}`
+              : '';
+          notify.success(`连接「${remote.name}」正常（延迟 ${res.latency_ms} ms${quotaPart}）`);
+        } else {
+          notify.error(res.message || '连接测试失败');
+        }
+      },
+      (err) => notify.error(err instanceof Error ? err.message : '测试连接失败'),
+    );
+  };
 
   const handleApply = async () => {
     const trimmedName = draft.name.trim();
@@ -245,15 +255,6 @@ export default function ConnectionSettingsTab({
     }
   };
 
-  const handleCopyError = async () => {
-    const copied = await copyText(remote.last_error);
-    if (copied) {
-      notify.success('原始错误已复制');
-    } else {
-      notify.error('复制失败，请手动选择错误详情');
-    }
-  };
-
   const qpsHint = getQpsHintForDriver(remote.driver, remote.config?.vendor);
   const nutstore = isNutstoreWebDAV(remote.driver, remote.config?.vendor);
 
@@ -277,34 +278,6 @@ export default function ConnectionSettingsTab({
             title="基本设置"
             headerStyle={cardHeaderStyle}
             bodyStyle={{ padding: cardBodyPadding }}
-            headerExtraContent={
-              <Space spacing={8} align="center" wrap>
-                {isDirty && !isMobile && (
-                  <Tag size="small" color="amber" type="light">
-                    未保存
-                  </Tag>
-                )}
-                <Button
-                  size="small"
-                  theme="light"
-                  type="tertiary"
-                  disabled={!isDirty || saving}
-                  onClick={() => setEdits({})}
-                >
-                  重置
-                </Button>
-                <Button
-                  size="small"
-                  theme="solid"
-                  type="primary"
-                  disabled={!isDirty}
-                  loading={saving}
-                  onClick={() => void handleApply()}
-                >
-                  保存
-                </Button>
-              </Space>
-            }
           >
           <Row gutter={[16, 12]}>
             <Col xs={24} sm={12}>
@@ -412,58 +385,14 @@ export default function ConnectionSettingsTab({
                       <Text size="small" type="tertiary">
                         {remoteErrorInfo?.hint}
                       </Text>
-                      <Popover
-                        trigger="click"
-                        position="bottomLeft"
-                        content={
-                          <div
-                            style={{
-                              maxWidth: 'min(520px, calc(100vw - 48px))',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 10,
-                            }}
-                          >
-                            <Text strong size="small">
-                              原始错误
-                            </Text>
-                            <div
-                              style={{
-                                maxHeight: 220,
-                                overflowY: 'auto',
-                                whiteSpace: 'pre-wrap',
-                                wordBreak: 'break-word',
-                                fontFamily:
-                                  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                                fontSize: 12,
-                                lineHeight: 1.6,
-                              }}
-                            >
-                              {remote.last_error}
-                            </div>
-                            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                              <Button
-                                size="small"
-                                theme="light"
-                                type="tertiary"
-                                icon={<IconCopy />}
-                                onClick={() => void handleCopyError()}
-                              >
-                                复制
-                              </Button>
-                            </div>
-                          </div>
-                        }
-                      >
-                        <Button
-                          size="small"
-                          theme="borderless"
-                          type="tertiary"
-                          style={{ paddingInline: 0 }}
-                        >
-                          查看技术详情
-                        </Button>
-                      </Popover>
+                      <ErrorDetailPopover
+                        variant="button"
+                        title="原始错误"
+                        label="查看技术详情"
+                        message={remote.last_error}
+                        showAclHint={false}
+                        triggerStyle={{ paddingInline: 0 }}
+                      />
                     </div>
                   ) : (
                     <Text size="small" type="tertiary">
@@ -563,6 +492,11 @@ export default function ConnectionSettingsTab({
                     placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
                   />
                 )}
+                {proxyDirty && (
+                  <Text size="small" type="warning">
+                    代理设置尚未保存，点击「测试连接」将使用已保存的配置。
+                  </Text>
+                )}
               </div>
             </Col>
 
@@ -641,6 +575,57 @@ export default function ConnectionSettingsTab({
             )}
           </div>
         </Card>
+        </div>
+
+        <div
+          style={{
+            position: 'sticky',
+            bottom: 0,
+            zIndex: 5,
+            backgroundColor: 'var(--semi-color-bg-1)',
+            borderTop: '1px solid var(--semi-color-border)',
+            borderRadius: 'var(--fn-radius-md, 8px)',
+            padding: isMobile ? '10px 12px' : '10px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+            boxShadow: '0 -2px 8px rgba(0, 0, 0, 0.04)',
+          }}
+        >
+          <Space spacing={8}>
+            {isDirty ? (
+              <Tag size="small" color="amber" type="light">
+                有未保存的更改
+              </Tag>
+            ) : (
+              <Text size="small" type="tertiary">
+                当前连接设置已生效
+              </Text>
+            )}
+          </Space>
+          <Space spacing={8}>
+            <Button
+              size="small"
+              theme="light"
+              type="tertiary"
+              disabled={!isDirty || saving}
+              onClick={() => setEdits({})}
+            >
+              重置
+            </Button>
+            <Button
+              size="small"
+              theme="solid"
+              type="primary"
+              disabled={!isDirty}
+              loading={saving}
+              onClick={() => void handleApply()}
+            >
+              保存
+            </Button>
+          </Space>
         </div>
       </div>
     </Spin>

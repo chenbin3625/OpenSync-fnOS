@@ -28,10 +28,15 @@ import {
   IconRefresh,
   IconSetting,
 } from '@douyinfe/semi-icons';
-import { api, type FolderEntry, type SyncTaskItem } from '../lib/api';
+import { api, type FolderEntry, type RemoteBrowseEntry, type SyncTaskItem } from '../lib/api';
 import { isTrimAclPermissionError } from '../lib/aclDiagnosis';
-import { findLocalPathConflict, formatLocalPathConflictMessage } from '../lib/cloudsync';
+import {
+  findLocalPathConflict,
+  formatLocalPathConflictMessage,
+  type LocalPathConflict,
+} from '../lib/cloudsync';
 import { formatBytes } from '../lib/format';
+import { describeRemoteError } from '../lib/remoteError';
 import {
   hasPickSharedFileSupport,
   invokePickSharedFile,
@@ -44,6 +49,9 @@ import TrimAclHint from './TrimAclHint';
 
 const { Text } = Typography;
 
+const EMPTY_FOLDER_ENTRIES: FolderEntry[] = [];
+const EMPTY_REMOTE_ENTRIES: RemoteBrowseEntry[] = [];
+
 export interface FolderPickerModalProps {
   visible: boolean;
   mode: 'local' | 'remote';
@@ -54,7 +62,7 @@ export interface FolderPickerModalProps {
   title?: string;
   existingTasks?: SyncTaskItem[];
   excludeTaskId?: string;
-  onCancel: () => void;
+  onCancel?: () => void;
   onSelect: (path: string) => void;
 }
 
@@ -130,20 +138,6 @@ function resolveFriendlyLocalPath(
   return `${rootDisplay}${target.slice(rootPath.length)}`;
 }
 
-function isAuthExpiredMessage(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
-  return (
-    msg.includes('auth_expired') ||
-    msg.includes('expired') ||
-    msg.includes('401') ||
-    msg.includes('unauthorized') ||
-    msg.includes('过期') ||
-    msg.includes('凭据') ||
-    msg.includes('重新授权') ||
-    msg.includes('cookie')
-  );
-}
-
 export default function FolderPickerModal({
   visible,
   mode,
@@ -166,27 +160,34 @@ export default function FolderPickerModal({
   const sdkSupported = hasPickSharedFileSupport();
   const inIframe = isInFnOSIframe();
 
+  // Always reset browse state when switching connection or picker mode (including inline mode).
   useEffect(() => {
-    if (!visible) return;
+    setBrowsePath('');
+    setNewSubName('');
+    setCreatingSub(false);
+  }, [remoteId, mode]);
+
+  // Sync selectedPath from initialPath when modal opens (do not stomp inline user navigation on keystroke).
+  useEffect(() => {
+    if (!visible || inline) return;
     setSelectedPath(
       mode === 'remote'
         ? normalizeRemotePath(initialPath || '/')
         : (initialPath || '').trim(),
     );
-    if (!inline) {
-      setBrowsePath('');
-      setNewSubName('');
-      setCreatingSub(false);
-    }
+    setBrowsePath('');
+    setNewSubName('');
+    setCreatingSub(false);
   }, [visible, mode, initialPath, remoteId, inline]);
 
-  const { data: localRootsResp, refetch: refetchLocalRoots } = useQuery({
-    queryKey: ['folders', ''],
-    queryFn: () => api.listFolders(''),
-    enabled: visible && mode === 'local',
-    staleTime: 30_000,
-  });
-  const localRoots = localRootsResp?.entries ?? [];
+  useEffect(() => {
+    if (!visible || !inline) return;
+    setSelectedPath(
+      mode === 'remote'
+        ? normalizeRemotePath(initialPath || '/')
+        : (initialPath || '').trim(),
+    );
+  }, [visible, inline, mode, remoteId, initialPath]);
 
   const {
     data: localFolderResp,
@@ -196,9 +197,22 @@ export default function FolderPickerModal({
     refetch: refetchLocal,
   } = useQuery({
     queryKey: ['folders', browsePath],
-    queryFn: () => api.listFolders(browsePath),
+    queryFn: ({ signal }) => api.listFolders(browsePath, signal),
     enabled: visible && mode === 'local',
+    staleTime: browsePath === '' ? 30_000 : 0,
   });
+
+  const { data: localRootsResp, refetch: refetchLocalRoots } = useQuery({
+    queryKey: ['folders', ''],
+    queryFn: ({ signal }) => api.listFolders('', signal),
+    enabled: visible && mode === 'local' && browsePath !== '',
+    staleTime: 30_000,
+  });
+
+  const localRoots =
+    browsePath === ''
+      ? (localFolderResp?.entries ?? EMPTY_FOLDER_ENTRIES)
+      : (localRootsResp?.entries ?? EMPTY_FOLDER_ENTRIES);
 
   const {
     data: remoteBrowseResp,
@@ -208,19 +222,35 @@ export default function FolderPickerModal({
     refetch: refetchRemote,
   } = useQuery({
     queryKey: ['remote-browse', remoteId ?? '', browsePath],
-    queryFn: () => api.browseRemote(remoteId!, browsePath),
+    queryFn: ({ signal }) => api.browseRemote(remoteId!, browsePath, signal),
     enabled: visible && mode === 'remote' && Boolean(remoteId),
+    staleTime: 30_000,
     retry: false,
   });
 
-  const localEntries = localFolderResp?.entries ?? [];
+  const localEntries = localFolderResp?.entries ?? EMPTY_FOLDER_ENTRIES;
   const remoteEntries = useMemo(() => {
-    const raw = remoteBrowseResp?.entries ?? [];
+    const raw = remoteBrowseResp?.entries ?? EMPTY_REMOTE_ENTRIES;
     return [...raw].sort((a, b) => {
       if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
   }, [remoteBrowseResp]);
+
+  const localEntryConflicts = useMemo(() => {
+    const map = new Map<string, LocalPathConflict>();
+    if (mode !== 'local') return map;
+    for (const entry of localEntries) {
+      const conflict = findLocalPathConflict(
+        entry.path,
+        existingTasks,
+        remoteId,
+        excludeTaskId,
+      );
+      if (conflict) map.set(entry.path, conflict);
+    }
+    return map;
+  }, [mode, localEntries, existingTasks, remoteId, excludeTaskId]);
 
   const isAtRoot =
     mode === 'local' ? browsePath === '' : browsePath.replace(/^\/+|\/+$/g, '') === '';
@@ -280,10 +310,10 @@ export default function FolderPickerModal({
       if (picked) {
         commitSelection(picked);
         setBrowsePath('');
-        await refetchLocalRoots();
-        await refetchLocal();
-        queryClient.invalidateQueries({ queryKey: ['folders'] });
-        queryClient.invalidateQueries({ queryKey: ['system-info'] });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['folders'] }),
+          queryClient.invalidateQueries({ queryKey: ['system-info'] }),
+        ]);
         notify.success(`已授权并选择目录：${picked}`);
       }
     } catch (err) {
@@ -353,7 +383,11 @@ export default function FolderPickerModal({
   const isLocalPermissionErr =
     mode === 'local' && Boolean(localErrorMessage) && isTrimAclPermissionError(localErrorMessage);
   const isRemoteAuthErr =
-    mode === 'remote' && Boolean(remoteError) && isAuthExpiredMessage(remoteError);
+    mode === 'remote' &&
+    Boolean(remoteError) &&
+    describeRemoteError(
+      remoteError instanceof Error ? remoteError.message : String(remoteError),
+    ).category === 'auth';
   const showEmptyLocalNoRoots =
     mode === 'local' && !loading && !error && localEntries.length === 0 && isAtRoot;
 
@@ -426,7 +460,9 @@ export default function FolderPickerModal({
           loading={fetching}
           onClick={() => {
             if (mode === 'local') {
-              void refetchLocalRoots();
+              if (browsePath !== '') {
+                void refetchLocalRoots();
+              }
               void refetchLocal();
             } else {
               void refetchRemote();
@@ -652,12 +688,7 @@ export default function FolderPickerModal({
                       const isSelected = selectedPath === entry.path;
                       const friendly = getDistinctDisplayPath(entry);
                       const primaryLabel = friendly || (entry.is_root ? entry.path : entry.name);
-                      const entryConflict = findLocalPathConflict(
-                        entry.path,
-                        existingTasks,
-                        remoteId,
-                        excludeTaskId,
-                      );
+                      const entryConflict = localEntryConflicts.get(entry.path) ?? null;
                       const blocksSubtree =
                         entryConflict?.kind === 'duplicate' ||
                         entryConflict?.kind === 'subdir_of_synced_parent';
@@ -744,7 +775,7 @@ export default function FolderPickerModal({
                                     content={
                                       <div style={{ maxWidth: 'min(440px, calc(100vw - 32px))', padding: 8 }}>
                                         <TrimAclHint
-                                          error={`open ${entry.path}: permission denied`}
+                                          force
                                           localPath={entry.path}
                                           compact
                                         />

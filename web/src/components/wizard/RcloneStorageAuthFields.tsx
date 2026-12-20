@@ -1,8 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Banner,
   Button,
-  Card,
   Collapse,
   Input,
   Radio,
@@ -10,13 +9,19 @@ import {
   Select,
   Space,
   Switch,
-  Tag,
   TextArea,
   Typography,
 } from '@douyinfe/semi-ui';
-import { IconCheckCircleStroked, IconTickCircle } from '@douyinfe/semi-icons';
+import { IconCheckCircleStroked } from '@douyinfe/semi-icons';
 import { api } from '../../lib/api';
 import { notify } from '../../lib/notify';
+import {
+  AUTH_HINT_STYLE,
+  AuthField,
+  AuthSection,
+  SavedSecretTag,
+  VerifyResultCard,
+} from './shared/AuthFormPrimitives';
 import {
   buildAzureBlobConfig,
   buildBoxConfig,
@@ -38,83 +43,34 @@ export interface RcloneStorageAuthFieldsProps {
   isEdit?: boolean;
   existingConfig?: Record<string, string>;
   proxyUrl?: string;
+  active?: boolean;
   disabled?: boolean;
 }
 
-const SECTION_STYLE: React.CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: 12,
-};
+function useActiveRequestGuard(active: boolean) {
+  const mountedRef = useRef(true);
+  const activeRef = useRef(active);
+  const genRef = useRef(0);
+  activeRef.current = active;
 
-const FIELD_STYLE: React.CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: 5,
-  minWidth: 0,
-};
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      genRef.current += 1;
+    };
+  }, []);
 
-const LABEL_STYLE: React.CSSProperties = {
-  fontSize: 'var(--fn-font-base)',
-  fontWeight: 500,
-  color: 'var(--semi-color-text-0)',
-};
+  useEffect(() => {
+    if (!active) {
+      genRef.current += 1;
+    }
+  }, [active]);
 
-const HINT_STYLE: React.CSSProperties = {
-  fontSize: 'var(--fn-font-xs)',
-  color: 'var(--semi-color-text-2)',
-  lineHeight: 1.5,
-};
+  const isCurrent = (gen: number) =>
+    mountedRef.current && activeRef.current && gen === genRef.current;
 
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div style={FIELD_STYLE}>
-      <label style={LABEL_STYLE}>{label}</label>
-      {children}
-      {hint ? <Text type="tertiary" size="small">{hint}</Text> : null}
-    </div>
-  );
-}
-
-function SavedTag({ show, children }: { show: boolean; children: ReactNode }) {
-  if (!show) return null;
-  return (
-    <Tag size="small" color="grey" type="light">
-      {children}
-    </Tag>
-  );
-}
-
-function VerifyResultCard({
-  result,
-}: {
-  result: { title: string; detail?: string } | null;
-}) {
-  if (!result) return null;
-  return (
-    <Card
-      style={{ backgroundColor: 'var(--semi-color-fill-0)' }}
-      bodyStyle={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}
-    >
-      <Space spacing={6}>
-        <IconTickCircle style={{ color: 'var(--semi-color-success)' }} />
-        <Text strong>{result.title}</Text>
-      </Space>
-      {result.detail ? (
-        <Text type="tertiary" size="small" className="cs-mono" style={{ wordBreak: 'break-all' }}>
-          {result.detail}
-        </Text>
-      ) : null}
-    </Card>
-  );
+  return { genRef, isCurrent };
 }
 
 function BoxFields({
@@ -123,6 +79,7 @@ function BoxFields({
   isEdit,
   existingConfig,
   proxyUrl,
+  active,
   disabled,
 }: {
   state: BoxAuthState;
@@ -130,11 +87,23 @@ function BoxFields({
   isEdit: boolean;
   existingConfig: Record<string, string>;
   proxyUrl: string;
+  active: boolean;
   disabled?: boolean;
 }) {
   const [verifying, setVerifying] = useState(false);
   const [verified, setVerified] = useState<{ title: string; detail?: string } | null>(null);
+  const { genRef, isCurrent } = useActiveRequestGuard(active);
+
+  useEffect(() => {
+    if (!active) {
+      setVerifying(false);
+      setVerified(null);
+    }
+  }, [active]);
+
   const patch = (next: Partial<BoxAuthState>) => {
+    genRef.current += 1;
+    setVerifying(false);
     setVerified(null);
     onChange(next);
   };
@@ -146,24 +115,30 @@ function BoxFields({
       notify.warning(built.error);
       return;
     }
+    const gen = ++genRef.current;
     setVerifying(true);
     try {
       const result = await api.verifyBox({ config: built.config, proxy_url: proxyUrl.trim() || undefined });
-      if (result.token) patch({ token: result.token, hasToken: true });
+      if (!isCurrent(gen)) return;
+      if (result.token) onChange({ token: result.token, hasToken: true });
       setVerified({
         title: `Box 连接正常${result.root_folder_id && result.root_folder_id !== '0' ? `（根目录 ${result.root_folder_id}）` : ''}`,
         detail: result.auth_mode ? `认证方式：${result.auth_mode === 'jwt' ? 'JWT 服务账号' : 'OAuth Token'}` : undefined,
       });
       notify.success('Box 连接验证成功');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : 'Box 连接验证失败');
+      if (isCurrent(gen)) {
+        notify.error(err instanceof Error ? err.message : 'Box 连接验证失败');
+      }
     } finally {
-      setVerifying(false);
+      if (isCurrent(gen)) {
+        setVerifying(false);
+      }
     }
   };
 
   return (
-    <div style={SECTION_STYLE}>
+    <AuthSection>
       <Banner
         type="info"
         description="推荐使用 Box App 的 JWT 服务账号，避免 60 天 Refresh Token 失效和并发刷新冲突。"
@@ -182,7 +157,7 @@ function BoxFields({
 
       {state.authMode === 'jwt' ? (
         <>
-          <Field
+          <AuthField
             label="Box App config.json"
             hint="在 Box Developer Console 创建 JWT 应用后下载的 config.json，直接粘贴完整内容。"
           >
@@ -194,9 +169,9 @@ function BoxFields({
               className="cs-mono"
               disabled={disabled}
             />
-          </Field>
+          </AuthField>
           <div className="cs-grid-2">
-            <Field label="服务账号类型">
+            <AuthField label="服务账号类型">
               <Select
                 style={{ width: '100%' }}
                 value={state.boxSubType}
@@ -207,8 +182,8 @@ function BoxFields({
                 ]}
                 disabled={disabled}
               />
-            </Field>
-            <Field label="模拟用户 ID（可选）" hint="JWT 服务账号以指定用户身份操作时填写。">
+            </AuthField>
+            <AuthField label="模拟用户 ID（可选）" hint="JWT 服务账号以指定用户身份操作时填写。">
               <Input
                 value={state.impersonate}
                 onChange={(value) => patch({ impersonate: value })}
@@ -216,7 +191,7 @@ function BoxFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
+            </AuthField>
           </div>
         </>
       ) : (
@@ -225,7 +200,7 @@ function BoxFields({
             type="warning"
             description="rclone 的 Box 共享 OAuth client 已进入退役期。长期使用请填写自建 Box App 的 Client ID / Secret，或改用 JWT。"
           />
-          <Field label="Box Token JSON" hint="支持 rclone authorize box 或自建 App 获取的 token JSON。">
+          <AuthField label="Box Token JSON" hint="支持 rclone authorize box 或自建 App 获取的 token JSON。">
             <TextArea
               value={state.token}
               onChange={(value) => patch({ token: value })}
@@ -234,9 +209,9 @@ function BoxFields({
               className="cs-mono"
               disabled={disabled}
             />
-          </Field>
+          </AuthField>
           <div className="cs-grid-2">
-            <Field label="OAuth Client ID（可选）">
+            <AuthField label="OAuth Client ID（可选）">
               <Input
                 value={state.clientId}
                 onChange={(value) => patch({ clientId: value })}
@@ -244,8 +219,8 @@ function BoxFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
-            <Field label="OAuth Client Secret（可选）">
+            </AuthField>
+            <AuthField label="OAuth Client Secret（可选）">
               <Input
                 mode="password"
                 value={state.clientSecret}
@@ -254,13 +229,13 @@ function BoxFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
+            </AuthField>
           </div>
         </>
       )}
 
       <div className="cs-grid-2">
-        <Field label="根目录 Folder ID" hint="默认 0 表示 Box 根目录；可填写子目录 ID。">
+        <AuthField label="根目录 Folder ID" hint="默认 0 表示 Box 根目录；可填写子目录 ID。">
           <Input
             value={state.rootFolderId}
             onChange={(value) => patch({ rootFolderId: value })}
@@ -268,8 +243,8 @@ function BoxFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
-        <Field label="仅显示指定所有者（可选）">
+        </AuthField>
+        <AuthField label="仅显示指定所有者（可选）">
           <Input
             value={state.ownedBy}
             onChange={(value) => patch({ ownedBy: value })}
@@ -277,14 +252,14 @@ function BoxFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       </div>
 
       <Collapse>
         <Collapse.Panel header="Box 高级传输选项" itemKey="box-adv">
-          <div style={SECTION_STYLE}>
+          <AuthSection>
             <div className="cs-grid-2">
-              <Field label="分片上传阈值 upload_cutoff" hint="不得小于 50MiB。">
+              <AuthField label="分片上传阈值 upload_cutoff" hint="不得小于 50MiB。">
                 <Input
                   value={state.uploadCutoff}
                   onChange={(value) => patch({ uploadCutoff: value })}
@@ -292,8 +267,8 @@ function BoxFields({
                   className="cs-mono"
                   disabled={disabled}
                 />
-              </Field>
-              <Field label="分片提交重试 commit_retries">
+              </AuthField>
+              <AuthField label="分片提交重试 commit_retries">
                 <Input
                   value={state.commitRetries}
                   onChange={(value) => patch({ commitRetries: value })}
@@ -301,9 +276,9 @@ function BoxFields({
                   className="cs-mono"
                   disabled={disabled}
                 />
-              </Field>
+              </AuthField>
             </div>
-            <Field label="列表分页 list_chunk" hint="1–1000，默认 1000。">
+            <AuthField label="列表分页 list_chunk" hint="1–1000，默认 1000。">
               <Input
                 value={state.listChunk}
                 onChange={(value) => patch({ listChunk: value })}
@@ -311,8 +286,8 @@ function BoxFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
-          </div>
+            </AuthField>
+          </AuthSection>
         </Collapse.Panel>
       </Collapse>
 
@@ -329,11 +304,11 @@ function BoxFields({
           验证 Box 连接
         </Button>
         {!canVerify ? <Text type="tertiary" size="small">编辑已保存连接时，请重新填写凭据后再验证。</Text> : null}
-        <SavedTag show={isEdit && state.hasConfigCredentials}>已保存 JWT 凭据</SavedTag>
-        <SavedTag show={isEdit && state.hasToken}>已保存 Token</SavedTag>
+        <SavedSecretTag show={isEdit && state.hasConfigCredentials}>已保存 JWT 凭据</SavedSecretTag>
+        <SavedSecretTag show={isEdit && state.hasToken}>已保存 Token</SavedSecretTag>
       </Space>
       <VerifyResultCard result={verified} />
-    </div>
+    </AuthSection>
   );
 }
 
@@ -343,6 +318,7 @@ function AzureBlobFields({
   isEdit,
   existingConfig,
   proxyUrl,
+  active,
   disabled,
 }: {
   state: AzureBlobAuthState;
@@ -350,11 +326,23 @@ function AzureBlobFields({
   isEdit: boolean;
   existingConfig: Record<string, string>;
   proxyUrl: string;
+  active: boolean;
   disabled?: boolean;
 }) {
   const [verifying, setVerifying] = useState(false);
   const [verified, setVerified] = useState<{ title: string; detail?: string } | null>(null);
+  const { genRef, isCurrent } = useActiveRequestGuard(active);
+
+  useEffect(() => {
+    if (!active) {
+      setVerifying(false);
+      setVerified(null);
+    }
+  }, [active]);
+
   const patch = (next: Partial<AzureBlobAuthState>) => {
+    genRef.current += 1;
+    setVerifying(false);
     setVerified(null);
     onChange(next);
   };
@@ -372,28 +360,34 @@ function AzureBlobFields({
       notify.warning(built.error);
       return;
     }
+    const gen = ++genRef.current;
     setVerifying(true);
     try {
       const result = await api.verifyAzureBlob({ config: built.config, proxy_url: proxyUrl.trim() || undefined });
+      if (!isCurrent(gen)) return;
       setVerified({
         title: `Azure Blob 连接正常：${result.container || state.container}`,
         detail: result.endpoint,
       });
       notify.success('Azure Blob 连接验证成功');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : 'Azure Blob 连接验证失败');
+      if (isCurrent(gen)) {
+        notify.error(err instanceof Error ? err.message : 'Azure Blob 连接验证失败');
+      }
     } finally {
-      setVerifying(false);
+      if (isCurrent(gen)) {
+        setVerifying(false);
+      }
     }
   };
 
   return (
-    <div style={SECTION_STYLE}>
+    <AuthSection>
       <Banner
         type="info"
         description="Azure Blob 是对象存储；空目录通过 directory marker 保留。目录改名会使用服务端 Copy + Delete。"
       />
-      <Field label="认证方式">
+      <AuthField label="认证方式">
         <Select
           style={{ width: '100%' }}
           value={state.authMode}
@@ -407,10 +401,10 @@ function AzureBlobFields({
           ]}
           disabled={disabled}
         />
-      </Field>
+      </AuthField>
 
       <div className="cs-grid-2">
-        <Field label="容器 Container *" hint="3–63 位小写字母、数字或连字符。">
+        <AuthField label="容器 Container" required hint="3–63 位小写字母、数字或连字符。">
           <Input
             value={state.container}
             onChange={(value) => patch({ container: value })}
@@ -418,8 +412,8 @@ function AzureBlobFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
-        <Field label="服务 Endpoint（可选）" hint="Azure China、US Gov 或 Azurite 时填写；留空使用全球 Azure。">
+        </AuthField>
+        <AuthField label="服务 Endpoint（可选）" hint="Azure China、US Gov 或 Azurite 时填写；留空使用全球 Azure。">
           <Input
             value={state.endpoint}
             onChange={(value) => patch({ endpoint: value })}
@@ -427,12 +421,12 @@ function AzureBlobFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       </div>
 
       {state.authMode === 'key' && (
         <div className="cs-grid-2">
-          <Field label="Storage Account *">
+          <AuthField label="Storage Account" required>
             <Input
               value={state.account}
               onChange={(value) => patch({ account: value })}
@@ -440,8 +434,8 @@ function AzureBlobFields({
               className="cs-mono"
               disabled={disabled}
             />
-          </Field>
-          <Field label="Account Key *">
+          </AuthField>
+          <AuthField label="Account Key" required>
             <Input
               mode="password"
               value={state.key}
@@ -450,12 +444,12 @@ function AzureBlobFields({
               className="cs-mono"
               disabled={disabled}
             />
-          </Field>
+          </AuthField>
         </div>
       )}
 
       {state.authMode === 'sas' && (
-        <Field label="SAS URL *" hint="支持账户级或容器级 SAS；容器级 SAS 的容器名必须与上方一致。">
+        <AuthField label="SAS URL" required hint="支持账户级或容器级 SAS；容器级 SAS 的容器名必须与上方一致。">
           <Input
             mode="password"
             value={state.sasUrl}
@@ -464,11 +458,11 @@ function AzureBlobFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       )}
 
       {state.authMode === 'connection_string' && (
-        <Field label="Connection String *" hint="可包含 AccountKey、SAS 或 Azurite 的 BlobEndpoint。">
+        <AuthField label="Connection String" required hint="可包含 AccountKey、SAS 或 Azurite 的 BlobEndpoint。">
           <Input
             mode="password"
             value={state.connectionString}
@@ -477,13 +471,13 @@ function AzureBlobFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       )}
 
       {state.authMode === 'entra' && (
         <>
           <div className="cs-grid-2">
-            <Field label="Storage Account *">
+            <AuthField label="Storage Account" required>
               <Input
                 value={state.account}
                 onChange={(value) => patch({ account: value })}
@@ -491,8 +485,8 @@ function AzureBlobFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
-            <Field label="Tenant ID *">
+            </AuthField>
+            <AuthField label="Tenant ID" required>
               <Input
                 value={state.tenant}
                 onChange={(value) => patch({ tenant: value })}
@@ -500,10 +494,10 @@ function AzureBlobFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
+            </AuthField>
           </div>
           <div className="cs-grid-2">
-            <Field label="Client ID *">
+            <AuthField label="Client ID" required>
               <Input
                 value={state.clientId}
                 onChange={(value) => patch({ clientId: value })}
@@ -511,8 +505,8 @@ function AzureBlobFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
-            <Field label="Client Secret *">
+            </AuthField>
+            <AuthField label="Client Secret" required>
               <Input
                 mode="password"
                 value={state.clientSecret}
@@ -521,14 +515,14 @@ function AzureBlobFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
+            </AuthField>
           </div>
         </>
       )}
 
       {state.authMode === 'msi' && (
         <>
-          <Field label="Storage Account *">
+          <AuthField label="Storage Account" required>
             <Input
               value={state.account}
               onChange={(value) => patch({ account: value })}
@@ -536,17 +530,17 @@ function AzureBlobFields({
               className="cs-mono"
               disabled={disabled}
             />
-          </Field>
+          </AuthField>
           <div className="cs-grid-2">
-            <Field label="MSI Client ID（可选）" hint="用户分配身份填 Client ID。">
+            <AuthField label="MSI Client ID（可选）" hint="用户分配身份填 Client ID。">
               <Input
                 value={state.msiClientId}
                 onChange={(value) => patch({ msiClientId: value })}
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
-            <Field label="MSI Resource ID（可选）">
+            </AuthField>
+            <AuthField label="MSI Resource ID（可选）">
               <Input
                 value={state.msiMiResId}
                 onChange={(value) => patch({ msiMiResId: value })}
@@ -554,7 +548,7 @@ function AzureBlobFields({
                 className="cs-mono"
                 disabled={disabled}
               />
-            </Field>
+            </AuthField>
           </div>
           <Text type="tertiary" size="small">MSI 仅在 Azure VM、容器实例等支持托管身份的运行环境可用。</Text>
         </>
@@ -562,42 +556,42 @@ function AzureBlobFields({
 
       <Collapse>
         <Collapse.Panel header="Azure 高级传输选项" itemKey="azure-adv">
-          <div style={SECTION_STYLE}>
+          <AuthSection>
             <div className="cs-grid-2">
-              <Field label="分片大小 chunk_size" hint="1Mi–256Mi，默认 4Mi。">
+              <AuthField label="分片大小 chunk_size" hint="1Mi–256Mi，默认 4Mi。">
                 <Input
                   value={state.chunkSize}
                   onChange={(value) => patch({ chunkSize: value })}
                   className="cs-mono"
                   disabled={disabled}
                 />
-              </Field>
-              <Field label="分片并发 upload_concurrency" hint="1–64，默认 16。">
+              </AuthField>
+              <AuthField label="分片并发 upload_concurrency" hint="1–64，默认 16。">
                 <Input
                   value={state.uploadConcurrency}
                   onChange={(value) => patch({ uploadConcurrency: value })}
                   className="cs-mono"
                   disabled={disabled}
                 />
-              </Field>
+              </AuthField>
             </div>
             <div className="cs-grid-2">
-              <Field label="复制分片阈值 copy_cutoff">
+              <AuthField label="复制分片阈值 copy_cutoff">
                 <Input
                   value={state.copyCutoff}
                   onChange={(value) => patch({ copyCutoff: value })}
                   className="cs-mono"
                   disabled={disabled}
                 />
-              </Field>
-              <Field label="复制并发 copy_concurrency">
+              </AuthField>
+              <AuthField label="复制并发 copy_concurrency">
                 <Input
                   value={state.copyConcurrency}
                   onChange={(value) => patch({ copyConcurrency: value })}
                   className="cs-mono"
                   disabled={disabled}
                 />
-              </Field>
+              </AuthField>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <Switch
@@ -608,7 +602,7 @@ function AzureBlobFields({
               />
               <Text size="small">用 0 字节 marker 保留空目录（推荐开启）</Text>
             </div>
-          </div>
+          </AuthSection>
         </Collapse.Panel>
       </Collapse>
 
@@ -625,12 +619,12 @@ function AzureBlobFields({
           验证 Azure Blob 连接
         </Button>
         {!canVerify ? <Text type="tertiary" size="small">编辑已保存连接时，请重新填写密钥后再验证。</Text> : null}
-        <SavedTag show={isEdit && state.hasKey}>已保存 Account Key</SavedTag>
-        <SavedTag show={isEdit && state.hasSasUrl}>已保存 SAS</SavedTag>
-        <SavedTag show={isEdit && state.hasConnectionString}>已保存连接串</SavedTag>
+        <SavedSecretTag show={isEdit && state.hasKey}>已保存 Account Key</SavedSecretTag>
+        <SavedSecretTag show={isEdit && state.hasSasUrl}>已保存 SAS</SavedSecretTag>
+        <SavedSecretTag show={isEdit && state.hasConnectionString}>已保存连接串</SavedSecretTag>
       </Space>
       <VerifyResultCard result={verified} />
-    </div>
+    </AuthSection>
   );
 }
 
@@ -640,6 +634,7 @@ function SeafileFields({
   isEdit,
   existingConfig,
   proxyUrl,
+  active,
   disabled,
 }: {
   state: SeafileAuthState;
@@ -647,12 +642,26 @@ function SeafileFields({
   isEdit: boolean;
   existingConfig: Record<string, string>;
   proxyUrl: string;
+  active: boolean;
   disabled?: boolean;
 }) {
   const [authing, setAuthing] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verified, setVerified] = useState<{ title: string; detail?: string } | null>(null);
+  const { genRef, isCurrent } = useActiveRequestGuard(active);
+
+  useEffect(() => {
+    if (!active) {
+      setAuthing(false);
+      setVerifying(false);
+      setVerified(null);
+    }
+  }, [active]);
+
   const patch = (next: Partial<SeafileAuthState>) => {
+    genRef.current += 1;
+    setAuthing(false);
+    setVerifying(false);
     setVerified(null);
     onChange(next);
   };
@@ -664,6 +673,7 @@ function SeafileFields({
       notify.warning('请填写 Seafile 地址、用户名和密码');
       return;
     }
+    const gen = ++genRef.current;
     setAuthing(true);
     try {
       const result = await api.seafileAuthToken({
@@ -674,8 +684,9 @@ function SeafileFields({
         proxy_url: proxyUrl.trim() || undefined,
         insecure_skip_verify: state.insecureSkipVerify,
       });
+      if (!isCurrent(gen)) return;
       if (result.requires_2fa) {
-        patch({ requires2FA: true, authToken: '', hasAuthToken: false });
+        onChange({ requires2FA: true, authToken: '', hasAuthToken: false });
         notify.info(result.message || '请输入两步验证码后重试');
         return;
       }
@@ -683,7 +694,7 @@ function SeafileFields({
         notify.error('Seafile 未返回 Auth Token');
         return;
       }
-      patch({
+      onChange({
         authToken: result.auth_token,
         hasAuthToken: true,
         password: '',
@@ -692,9 +703,13 @@ function SeafileFields({
       });
       notify.success('Seafile Auth Token 获取成功');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : 'Seafile 认证失败');
+      if (isCurrent(gen)) {
+        notify.error(err instanceof Error ? err.message : 'Seafile 认证失败');
+      }
     } finally {
-      setAuthing(false);
+      if (isCurrent(gen)) {
+        setAuthing(false);
+      }
     }
   };
 
@@ -704,28 +719,34 @@ function SeafileFields({
       notify.warning(built.error);
       return;
     }
+    const gen = ++genRef.current;
     setVerifying(true);
     try {
       const result = await api.verifySeafile({ config: built.config, proxy_url: proxyUrl.trim() || undefined });
+      if (!isCurrent(gen)) return;
       setVerified({
         title: `Seafile 连接正常${result.library ? `：${result.library}` : ''}`,
         detail: result.url,
       });
       notify.success('Seafile 连接验证成功');
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : 'Seafile 连接验证失败');
+      if (isCurrent(gen)) {
+        notify.error(err instanceof Error ? err.message : 'Seafile 连接验证失败');
+      }
     } finally {
-      setVerifying(false);
+      if (isCurrent(gen)) {
+        setVerifying(false);
+      }
     }
   };
 
   return (
-    <div style={SECTION_STYLE}>
+    <AuthSection>
       <Banner
         type="info"
         description="OpenSync 会先用账号密码（可带 2FA）换取 auth_token，只保存 token，不保存密码。"
       />
-      <Field label="Seafile 服务地址 *" hint="例如 https://seafile.example.com/；支持子路径部署。">
+      <AuthField label="Seafile 服务地址" required hint="例如 https://seafile.example.com/；支持子路径部署。">
         <Input
           value={state.url}
           onChange={(value) => patch({ url: value })}
@@ -733,9 +754,9 @@ function SeafileFields({
           className="cs-mono"
           disabled={disabled}
         />
-      </Field>
+      </AuthField>
       <div className="cs-grid-2">
-        <Field label="用户名 *">
+        <AuthField label="用户名" required>
           <Input
             value={state.user}
             onChange={(value) => patch({ user: value })}
@@ -743,8 +764,8 @@ function SeafileFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
-        <Field label="密码 *">
+        </AuthField>
+        <AuthField label="密码" required>
           <Input
             mode="password"
             value={state.password}
@@ -753,10 +774,10 @@ function SeafileFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       </div>
       {state.requires2FA ? (
-        <Field label="两步验证码" hint="输入认证器 App 生成的 6 位动态验证码。">
+        <AuthField label="两步验证码" hint="输入认证器 App 生成的 6 位动态验证码。">
           <Input
             value={state.otp}
             onChange={(value) => patch({ otp: value })}
@@ -764,7 +785,7 @@ function SeafileFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       ) : null}
       <Space>
         <Button
@@ -777,12 +798,12 @@ function SeafileFields({
         >
           {state.requires2FA ? '提交验证码并获取 Token' : '获取 Auth Token'}
         </Button>
-        <SavedTag show={hasAnyToken}>已获取 Auth Token</SavedTag>
+        <SavedSecretTag show={hasAnyToken}>已获取 Auth Token</SavedSecretTag>
       </Space>
 
       <Collapse>
         <Collapse.Panel header="手动导入 Auth Token（高级）" itemKey="seafile-token">
-          <Field
+          <AuthField
             label="Auth Token"
             hint="一般无需手动填写；如需迁移已有 rclone 配置，可粘贴 auth_token。"
           >
@@ -794,12 +815,12 @@ function SeafileFields({
               className="cs-mono"
               disabled={disabled}
             />
-          </Field>
+          </AuthField>
         </Collapse.Panel>
       </Collapse>
 
       <div className="cs-grid-2">
-        <Field label="资料库 Library" hint="留空表示 root 模式（仅非加密库）；加密库必须填写。">
+        <AuthField label="资料库 Library" hint="留空表示 root 模式（仅非加密库）；加密库必须填写。">
           <Input
             value={state.library}
             onChange={(value) => patch({ library: value })}
@@ -807,8 +828,8 @@ function SeafileFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
-        <Field label="资料库密码 Library Key" hint="仅加密资料库需要；保存时使用 rclone obscure 混淆。">
+        </AuthField>
+        <AuthField label="资料库密码 Library Key" hint="仅加密资料库需要；保存时使用 rclone obscure 混淆。">
           <Input
             mode="password"
             value={state.libraryKey}
@@ -817,7 +838,7 @@ function SeafileFields({
             className="cs-mono"
             disabled={disabled}
           />
-        </Field>
+        </AuthField>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         <Switch
@@ -853,10 +874,10 @@ function SeafileFields({
         {!canVerify ? <Text type="tertiary" size="small">请先获取或粘贴 Auth Token 后再验证。</Text> : null}
       </Space>
       <VerifyResultCard result={verified} />
-      <Text type="tertiary" size="small" style={HINT_STYLE}>
+      <Text type="tertiary" size="small" style={AUTH_HINT_STYLE}>
         提示：Seafile 加密资料库会忽略 HTTP Range，断点下载会退化为整文件下载。仅支持账号 Auth Token，不支持资料库 API Token。
       </Text>
-    </div>
+    </AuthSection>
   );
 }
 
@@ -867,16 +888,24 @@ export default function RcloneStorageAuthFields({
   isEdit = false,
   existingConfig = {},
   proxyUrl = '',
+  active = true,
   disabled = false,
 }: RcloneStorageAuthFieldsProps) {
+  const stateRef = useRef(state);
+  const onChangeRef = useRef(onChange);
+  stateRef.current = state;
+  onChangeRef.current = onChange;
+
   if (driver === 'box') {
     return (
       <BoxFields
+        key="box"
         state={state.box}
-        onChange={(patch) => onChange({ box: { ...state.box, ...patch } })}
+        onChange={(patch) => onChangeRef.current({ box: { ...stateRef.current.box, ...patch } })}
         isEdit={isEdit}
         existingConfig={existingConfig}
         proxyUrl={proxyUrl}
+        active={active}
         disabled={disabled}
       />
     );
@@ -884,22 +913,26 @@ export default function RcloneStorageAuthFields({
   if (driver === 'azureblob') {
     return (
       <AzureBlobFields
+        key="azureblob"
         state={state.azureBlob}
-        onChange={(patch) => onChange({ azureBlob: { ...state.azureBlob, ...patch } })}
+        onChange={(patch) => onChangeRef.current({ azureBlob: { ...stateRef.current.azureBlob, ...patch } })}
         isEdit={isEdit}
         existingConfig={existingConfig}
         proxyUrl={proxyUrl}
+        active={active}
         disabled={disabled}
       />
     );
   }
   return (
     <SeafileFields
+      key="seafile"
       state={state.seafile}
-      onChange={(patch) => onChange({ seafile: { ...state.seafile, ...patch } })}
+      onChange={(patch) => onChangeRef.current({ seafile: { ...stateRef.current.seafile, ...patch } })}
       isEdit={isEdit}
       existingConfig={existingConfig}
       proxyUrl={proxyUrl}
+      active={active}
       disabled={disabled}
     />
   );

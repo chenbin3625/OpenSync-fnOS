@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Banner,
   Button,
   Card,
   List,
-  Popover,
   Progress,
   Skeleton,
   Space,
@@ -33,7 +32,6 @@ import {
   api,
   type ActiveTransfer,
   type RemoteItem,
-  type RemoteTestResult,
   type SyncTaskItem,
   type SystemStats,
   type TaskTransferProgress,
@@ -47,16 +45,24 @@ import {
   getSyncDirectionArrow,
 } from '../../lib/cloudsync';
 import {
+  calcProgressPercent,
   formatBytes,
   formatDuration,
   formatSpeed,
   formatTimestamp,
   getStatusTagMeta,
+  getTaskStatusTone,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
-import { operationsApi, type HealthTask, type PendingItem } from '../../lib/operationsApi';
-import { useConnectivityTest } from '../../lib/useConnectivityTest';
+import {
+  operationsApi,
+  type CredentialExpiry,
+  type HealthTask,
+} from '../../lib/operationsApi';
+import type { PendingItem } from '../../lib/operationsApi';
 import { useViewport } from '../../lib/useViewport';
+import ErrorDetailPopover from '../ErrorDetailPopover';
+import RemoteErrorNotice from '../RemoteErrorNotice';
 import {
   EmptyState,
   ListSkeleton,
@@ -66,8 +72,6 @@ import {
   TableSkeleton,
   type StatusTone,
 } from '../SemiFeedback';
-import RemoteErrorNotice from '../RemoteErrorNotice';
-import TrimAclHint from '../TrimAclHint';
 
 const { Text } = Typography;
 
@@ -88,10 +92,10 @@ function progressPercent(
   bytesTotal: number,
 ): number {
   if (bytesTotal > 0) {
-    return Math.min(100, Math.max(0, Math.round((bytesDone / bytesTotal) * 100)));
+    return calcProgressPercent(bytesDone, bytesTotal);
   }
   if (filesTotal > 0) {
-    return Math.min(100, Math.max(0, Math.round((filesDone / filesTotal) * 100)));
+    return calcProgressPercent(filesDone, filesTotal);
   }
   return 0;
 }
@@ -131,6 +135,491 @@ function getHealthTaskMeta(report: HealthTask): {
     accent: report.consecutive_failures > 0 || report.long_time_without_sync ? 'warn' : 'normal',
   };
 }
+
+const KPI_PLACEHOLDER = (
+  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+    <Skeleton.Title style={{ width: '58%', height: 22 }} />
+    <Skeleton.Paragraph rows={1} style={{ width: '82%' }} />
+  </div>
+);
+
+const LiveSpeedKpiCard = memo(function LiveSpeedKpiCard({
+  isCompact,
+  combinedSpeedBps,
+  hasOverallProgress,
+  overallPercent,
+  overallBytesDone,
+  overallBytesTotal,
+  transferCount,
+}: {
+  isCompact: boolean;
+  combinedSpeedBps: number;
+  hasOverallProgress: boolean;
+  overallPercent: number;
+  overallBytesDone: number;
+  overallBytesTotal: number;
+  transferCount: number;
+}) {
+  const speedParts = useMemo(() => splitSpeedDisplay(combinedSpeedBps), [combinedSpeedBps]);
+  return (
+    <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
+      <div className="cs-metric-static">
+        <span className="cs-metric-label">
+          {!isCompact && (
+            <span className="cs-tile cs-tile-purple">
+              <IconActivity />
+            </span>
+          )}
+          <span>实时传输</span>
+        </span>
+        <span className="cs-metric-value-row">
+          <strong className="cs-metric-value">
+            {speedParts.value}
+            {speedParts.unit && <small className="cs-metric-unit">{speedParts.unit}</small>}
+          </strong>
+        </span>
+        <span className="cs-metric-detail cs-truncate">
+          {hasOverallProgress
+            ? `${overallPercent}% · ${formatBytes(overallBytesDone)} / ${formatBytes(overallBytesTotal)}`
+            : transferCount > 0
+              ? `${transferCount} 个文件传输中`
+              : '当前无传输'}
+        </span>
+      </div>
+    </Card>
+  );
+});
+
+const OverviewHealthCard = memo(function OverviewHealthCard({
+  remote,
+  tasks,
+  pendingKindsCount,
+  showExpiryWarning,
+  expiry,
+  expiryIsError,
+  healthIsError,
+  healthErrorMessage,
+  healthIsPending,
+  healthRows,
+  healthSummary,
+  cardHeaderPadding,
+  cardBodyPadding,
+  onOpenReauth,
+  onRetryHealth,
+}: {
+  remote: RemoteItem;
+  tasks: SyncTaskItem[];
+  pendingKindsCount: number;
+  showExpiryWarning: boolean;
+  expiry?: CredentialExpiry;
+  expiryIsError: boolean;
+  healthIsError: boolean;
+  healthErrorMessage?: string;
+  healthIsPending: boolean;
+  healthRows: Array<{
+    task: SyncTaskItem;
+    report: HealthTask;
+    meta: { label: string; color: TagColor; accent: StatusTone };
+  }>;
+  healthSummary: { errorCount: number; warnCount: number; pendingTotal: number };
+  cardHeaderPadding: string;
+  cardBodyPadding: string;
+  onOpenReauth: (remote: RemoteItem) => void;
+  onRetryHealth: () => void;
+}) {
+  return (
+    <Card
+      title="同步健康"
+      headerExtraContent={
+        healthRows.length > 0 ? (
+          <Space spacing={8} wrap>
+            {healthSummary.errorCount > 0 && (
+              <StatusBadge tone="error" label={`${healthSummary.errorCount} 项异常`} />
+            )}
+            {healthSummary.warnCount > 0 && (
+              <StatusBadge tone="warn" label={`${healthSummary.warnCount} 项需关注`} />
+            )}
+            {healthSummary.errorCount === 0 && healthSummary.warnCount === 0 && (
+              <StatusBadge tone="normal" label="运行健康" />
+            )}
+            {healthSummary.pendingTotal > 0 && !pendingKindsCount && (
+              <Tag size="small" color="blue" type="light" className="cs-mono">
+                待处理 {healthSummary.pendingTotal}
+              </Tag>
+            )}
+          </Space>
+        ) : undefined
+      }
+      headerStyle={{ padding: cardHeaderPadding }}
+      bodyStyle={{
+        padding: cardBodyPadding,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+      }}
+    >
+      {showExpiryWarning && expiry ? (
+        <Banner
+          fullMode={false}
+          type={expiry.status === 'expired' ? 'danger' : 'warning'}
+          bordered
+          closeIcon={null}
+          description={
+            <div className="cs-health-banner-row">
+              <div className="cs-health-banner-text">
+                <strong>
+                  {expiry.status === 'expired' ? '访问凭据的有效期已到' : '访问凭据将在七天内到期'}
+                </strong>
+                <Text size="small" type="secondary" className="cs-mono">
+                  凭据有效期 {formatTimestamp(expiry.expires_at)} · 需要手动更新
+                </Text>
+              </div>
+              <Button
+                size="small"
+                theme="light"
+                type={expiry.status === 'expired' ? 'danger' : 'warning'}
+                icon={<IconKey />}
+                onClick={() => onOpenReauth(remote)}
+              >
+                检查授权
+              </Button>
+            </div>
+          }
+        />
+      ) : (
+        <div className="cs-health-cred-bar">
+          <div className="cs-health-cred-main">
+            <IconKey size="small" className="cs-health-cred-icon" />
+            <Text size="small" type="secondary">
+              凭据有效期
+            </Text>
+            <Text
+              size="small"
+              className="cs-mono"
+              strong={!expiryIsError && Boolean(expiry?.expires_at)}
+              type={expiryIsError || !expiry?.expires_at ? 'tertiary' : undefined}
+            >
+              {expiryIsError || !expiry?.expires_at
+                ? '未知'
+                : formatTimestamp(expiry.expires_at)}
+            </Text>
+          </div>
+          {Boolean(expiry?.expires_at) && !expiryIsError && (
+            <Tag
+              size="small"
+              type="light"
+              color={expiry?.auto_refresh ? 'green' : 'amber'}
+              style={{ flexShrink: 0 }}
+            >
+              {expiry?.auto_refresh ? '驱动支持自动刷新' : '需要手动更新'}
+            </Tag>
+          )}
+        </div>
+      )}
+
+      {healthIsError ? (
+        <Banner
+          fullMode={false}
+          type="danger"
+          bordered
+          closeIcon={null}
+          description={
+            <div className="cs-health-banner-row">
+              <span>健康报告读取失败：{healthErrorMessage}</span>
+              <Button
+                size="small"
+                theme="light"
+                type="danger"
+                icon={<IconRefresh />}
+                onClick={onRetryHealth}
+              >
+                重试
+              </Button>
+            </div>
+          }
+        />
+      ) : healthIsPending ? (
+        <ListSkeleton rows={Math.max(2, Math.min(tasks.length || 3, 4))} compact />
+      ) : tasks.length === 0 ? null : healthRows.length === 0 ? (
+        <Text size="small" type="tertiary" style={{ padding: '4px 2px' }}>
+          暂无任务健康数据
+        </Text>
+      ) : (
+        <List
+          size="small"
+          bordered
+          className="cs-health-list"
+          dataSource={healthRows}
+          renderItem={({ task, report, meta }) => {
+            const hasFailures = report.consecutive_failures > 0;
+            const hasPending = typeof report.pending_count === 'number' && report.pending_count > 0;
+            return (
+              <List.Item
+                key={task.id}
+                className={`cs-health-row cs-health-row-${meta.accent}`}
+                main={
+                  <div className="cs-health-row-inner">
+                    <div className="cs-health-row-title">
+                      <Text
+                        strong
+                        className="cs-mono"
+                        ellipsis={{ showTooltip: true }}
+                        style={{ minWidth: 0, flex: '0 1 auto', maxWidth: '100%' }}
+                      >
+                        {task.local_path}
+                      </Text>
+                      <StatusTag label={meta.label} color={meta.color} />
+                      {report.long_time_without_sync && (
+                        <Tag size="small" color="orange" type="light" style={{ flexShrink: 0 }}>
+                          长期未成功
+                        </Tag>
+                      )}
+                    </div>
+                    <div className="cs-health-metrics">
+                      <span className="cs-health-metric cs-health-metric-time">
+                        <span className="cs-health-metric-label">上次成功</span>
+                        <span
+                          className={`cs-health-metric-value cs-mono${
+                            report.last_success_known ? '' : ' is-muted'
+                          }`}
+                        >
+                          {report.last_success_known ? formatTimestamp(report.last_success_at) : '未知'}
+                        </span>
+                      </span>
+                      <span className="cs-health-metric cs-health-metric-fail">
+                        <span className="cs-health-metric-label">连续失败</span>
+                        <span
+                          className={`cs-health-metric-value cs-mono${
+                            hasFailures ? ' is-danger' : ' is-muted'
+                          }`}
+                        >
+                          {report.consecutive_failures}
+                        </span>
+                      </span>
+                      <span className="cs-health-metric cs-health-metric-pending">
+                        <span className="cs-health-metric-label">待处理</span>
+                        <span
+                          className={`cs-health-metric-value cs-mono${
+                            hasPending ? ' is-active' : ' is-muted'
+                          }`}
+                        >
+                          {report.pending_count ?? '未知'}
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                }
+              />
+            );
+          }}
+        />
+      )}
+    </Card>
+  );
+});
+
+const OverviewRecentLogsCard = memo(function OverviewRecentLogsCard({
+  recentLogs,
+  logsLoading,
+  showCardLayout,
+  taskPathMap,
+  cardHeaderPadding,
+}: {
+  recentLogs: TransferLogItem[];
+  logsLoading: boolean;
+  showCardLayout: boolean;
+  taskPathMap: Map<string, string>;
+  cardHeaderPadding: string;
+}) {
+  const logColumns = useMemo<ColumnProps<TransferLogItem>[]>(() => [
+    {
+      title: '时间',
+      dataIndex: 'created_at',
+      width: '18%',
+      render: (ts: number) => (
+        <Text
+          className="cs-mono"
+          ellipsis={{ showTooltip: true }}
+          style={{ display: 'block', maxWidth: '100%' }}
+        >
+          {formatTimestamp(ts)}
+        </Text>
+      ),
+    },
+    {
+      title: '动作',
+      dataIndex: 'action_type',
+      width: '12%',
+      render: (action: string, record) => {
+        const isFailed = record.status === 'failed' || record.status === 'error';
+        return (
+          <span title={ACTION_TYPE_TEXT[action] ?? action} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+            <Tag
+              size="small"
+              color={isFailed ? 'red' : 'grey'}
+              type="light"
+              style={{ whiteSpace: 'nowrap' }}
+            >
+              {ACTION_TYPE_TEXT[action] ?? action}
+            </Tag>
+          </span>
+        );
+      },
+    },
+    {
+      title: '文件路径 / 任务',
+      dataIndex: 'rel_path',
+      width: '50%',
+      ellipsis: { showTitle: false },
+      render: (path: string, record) => (
+        <div style={{ minWidth: 0, width: '100%' }}>
+          <Text
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%' }}
+          >
+            {path}
+          </Text>
+          <Text
+            size="small"
+            type="tertiary"
+            className="cs-mono"
+            ellipsis={{ showTooltip: true }}
+            style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
+          >
+            {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+          </Text>
+          {record.error_msg && (
+            <ErrorDetailPopover
+              title="传输权限异常"
+              message={record.error_msg}
+              localPath={taskPathMap.get(record.task_id)}
+              relPath={record.rel_path}
+            />
+          )}
+        </div>
+      ),
+    },
+    {
+      title: '大小',
+      dataIndex: 'bytes',
+      width: '10%',
+      render: (bytes: number) => (
+        <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
+          {formatBytes(bytes)}
+        </span>
+      ),
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: '10%',
+      render: (status: string) => {
+        const meta = getStatusTagMeta(status);
+        return (
+          <StatusTag
+            label={status === 'failed' || status === 'error' ? '失败' : meta.label}
+            color={meta.color}
+          />
+        );
+      },
+    },
+  ], [taskPathMap]);
+
+  return (
+    <Card
+      title="最近同步文件"
+      headerStyle={{ padding: cardHeaderPadding }}
+      bodyStyle={{ padding: 0 }}
+    >
+      {logsLoading && recentLogs.length === 0 ? (
+        showCardLayout ? (
+          <ListSkeleton rows={4} />
+        ) : (
+          <TableSkeleton rows={4} />
+        )
+      ) : showCardLayout ? (
+        recentLogs.length === 0 ? (
+          <EmptyState
+            variant="noContent"
+            compact
+            title="暂无最近同步记录"
+          />
+        ) : (
+          <List
+            size="small"
+            split
+            dataSource={recentLogs}
+            renderItem={(record) => {
+              const isFailed = record.status === 'failed' || record.status === 'error';
+              const statusMeta = getStatusTagMeta(record.status);
+              return (
+                <List.Item
+                  key={record.id}
+                  className="cs-mobile-card-item"
+                  main={
+                    <div className="cs-mobile-card-body">
+                      <div className="cs-mobile-card-row">
+                        <Space spacing={6}>
+                          <Tag size="small" color={isFailed ? 'red' : 'grey'} type="light">
+                            {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
+                          </Tag>
+                          <StatusTag
+                            label={isFailed ? '失败' : statusMeta.label}
+                            color={statusMeta.color}
+                          />
+                        </Space>
+                        <Text size="small" type="tertiary" className="cs-mono">
+                          {formatTimestamp(record.created_at)}
+                        </Text>
+                      </div>
+
+                      <div className="cs-mobile-card-path">{record.rel_path}</div>
+
+                      {record.error_msg && (
+                        <ErrorDetailPopover
+                          title="传输错误详情"
+                          message={record.error_msg}
+                          localPath={taskPathMap.get(record.task_id)}
+                          relPath={record.rel_path}
+                        />
+                      )}
+
+                      <div className="cs-mobile-card-row">
+                        <Text size="small" type="tertiary" className="cs-mono" ellipsis>
+                          {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
+                        </Text>
+                        <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
+                          {formatBytes(record.bytes)}
+                        </Text>
+                      </div>
+                    </div>
+                  }
+                />
+              );
+            }}
+          />
+        )
+      ) : (
+        <Table
+          size="small"
+          rowKey="id"
+          loading={logsLoading}
+          pagination={false}
+          columns={logColumns}
+          dataSource={recentLogs}
+          empty={
+            <EmptyState
+              variant="noContent"
+              compact
+              title="暂无最近同步记录"
+            />
+          }
+        />
+      )}
+    </Card>
+  );
+});
 
 export interface OverviewTabProps {
   remote: RemoteItem;
@@ -172,19 +661,38 @@ export default function OverviewTab({
 }: OverviewTabProps) {
   const { isMobile, isCompact, isWide, isNarrow } = useViewport();
   const showCardLayout = isMobile || isNarrow;
-  const { result: testResult, testing, run: runTest } = useConnectivityTest<RemoteTestResult>(
-    JSON.stringify([remote.id, remote.proxy_url]),
-  );
   const [triggeringTaskId, setTriggeringTaskId] = useState<string | null>(null);
+
+  const remoteTestQuery = useQuery({
+    queryKey: ['remote-test', remote.id, remote.proxy_url, remote.updated_at],
+    queryFn: ({ signal }) => api.testRemote(remote.id, signal),
+    staleTime: 120_000,
+    retry: false,
+  });
+  const testResult = remoteTestQuery.data ?? null;
+  const testing = remoteTestQuery.isFetching;
+
   const { data: recentLogsPage, isFetching: logsLoading } = useQuery({
-    queryKey: ['transfer-logs', 'overview', remote.id, tasks.length],
-    staleTime: 0,
+    queryKey: ['transfer-logs', 'overview', remote.id],
+    staleTime: 30_000,
     queryFn: ({ signal }) => api.searchLogs({ remote_id: remote.id, limit: 12 }, signal),
   });
   const recentLogs = recentLogsPage?.items ?? [];
-  const health = useQuery({ queryKey: ['health-report'], queryFn: operationsApi.getHealthReport, refetchInterval: 30000 });
-  const credentialExpiry = useQuery({ queryKey: ['credential-expiry'], queryFn: operationsApi.getCredentialExpiry, refetchInterval: 30000 });
-  const expiry = credentialExpiry.data?.find((item) => item.remote_id === remote.id);
+
+  const health = useQuery({
+    queryKey: ['health-report'],
+    queryFn: ({ signal }) => operationsApi.getHealthReport(signal),
+    refetchInterval: 30_000,
+  });
+  const credentialExpiry = useQuery({
+    queryKey: ['credential-expiry'],
+    queryFn: ({ signal }) => operationsApi.getCredentialExpiry(signal),
+    refetchInterval: 30_000,
+  });
+  const expiry = useMemo(
+    () => credentialExpiry.data?.find((item) => item.remote_id === remote.id),
+    [credentialExpiry.data, remote.id],
+  );
   const healthByTask = useMemo(
     () => new Map(health.data?.tasks.map((task) => [task.task_id, task])),
     [health.data],
@@ -215,7 +723,11 @@ export default function OverviewTab({
     }
     return { errorCount, warnCount, pendingTotal };
   }, [healthRows]);
-  const pendingKinds = new Set(pendingItems.map((item) => item.kind));
+
+  const pendingKinds = useMemo(
+    () => new Set(pendingItems.map((item) => item.kind)),
+    [pendingItems],
+  );
   const hasCenterIssue = pendingItems.length > 0;
   const showExpiryWarning =
     !pendingLoading &&
@@ -278,8 +790,11 @@ export default function OverviewTab({
     () => tasks.filter((t) => ['running', 'scanning', 'diffing'].includes(t.status)),
     [tasks],
   );
-  const circuitTasks = tasks.filter((task) => task.status === 'circuit_open' &&
-    !pendingItems.some((item) => item.kind === 'circuit_open' && item.task_id === task.id));
+  const circuitTasks = useMemo(
+    () => tasks.filter((task) => task.status === 'circuit_open' &&
+      !pendingItems.some((item) => item.kind === 'circuit_open' && item.task_id === task.id)),
+    [tasks, pendingItems],
+  );
   const pausedTasks = useMemo(
     () => tasks.filter((t) => t.status === 'paused' || !t.enabled),
     [tasks],
@@ -292,35 +807,25 @@ export default function OverviewTab({
     [remoteTransfers],
   );
 
-  const handleTestRemote = () => runTest(
-    (signal) => api.testRemote(remote.id, signal),
-    (res) => {
-      if (res.ok) {
-        const quotaPart =
-          res.account?.total_bytes && res.account.total_bytes > 0
-            ? ` · 已用 ${formatBytes(res.account.used_bytes ?? 0)} / ${formatBytes(res.account.total_bytes)}`
-            : '';
-        notify.success(`连接「${remote.name}」正常（延迟 ${res.latency_ms} ms${quotaPart}）`);
-      } else {
-        notify.error(res.message || '连接测试未通过');
-      }
-    },
-    (err) => notify.error(err instanceof Error ? err.message : '测试连接失败'),
-  );
-
-  const handleTestCard = () => {
-    if (!testing) void handleTestRemote();
+  const handleTestCard = async () => {
+    if (testing) return;
+    const outcome = await remoteTestQuery.refetch();
+    if (outcome.error) {
+      notify.error(outcome.error instanceof Error ? outcome.error.message : '测试连接失败');
+      return;
+    }
+    const res = outcome.data;
+    if (!res) return;
+    if (res.ok) {
+      const quotaPart =
+        res.account?.total_bytes && res.account.total_bytes > 0
+          ? ` · 已用 ${formatBytes(res.account.used_bytes ?? 0)} / ${formatBytes(res.account.total_bytes)}`
+          : '';
+      notify.success(`连接「${remote.name}」正常（延迟 ${res.latency_ms} ms${quotaPart}）`);
+    } else {
+      notify.error(res.message || '连接测试未通过');
+    }
   };
-
-  const runTestRef = useRef(runTest);
-  runTestRef.current = runTest;
-  useEffect(() => {
-    void runTestRef.current(
-      (signal) => api.testRemote(remote.id, signal),
-      () => {},
-      () => {},
-    );
-  }, [remote.id]);
 
   const handleQuickRunTask = async (task: SyncTaskItem) => {
     setTriggeringTaskId(task.id);
@@ -339,176 +844,7 @@ export default function OverviewTab({
 
   const quotaTotal = testResult?.account?.total_bytes ?? 0;
   const quotaUsed = testResult?.account?.used_bytes ?? 0;
-  const quotaPercent = quotaTotal > 0 ? Math.min(100, Math.round((quotaUsed / quotaTotal) * 100)) : 0;
-
-  const kpiPlaceholder = (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
-      <Skeleton.Title style={{ width: '58%', height: 22 }} />
-      <Skeleton.Paragraph rows={1} style={{ width: '82%' }} />
-    </div>
-  );
-
-  const logColumns = useMemo<ColumnProps<TransferLogItem>[]>(() => [
-    {
-      title: '时间',
-      dataIndex: 'created_at',
-      width: '18%',
-      render: (ts: number) => (
-        <Text
-          className="cs-mono"
-          ellipsis={{ showTooltip: true }}
-          style={{ display: 'block', maxWidth: '100%' }}
-        >
-          {formatTimestamp(ts)}
-        </Text>
-      ),
-    },
-    {
-      title: '动作',
-      dataIndex: 'action_type',
-      width: '12%',
-      render: (action: string, record) => (
-        <span title={ACTION_TYPE_TEXT[action] ?? action} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
-          <Tag
-            size="small"
-            color={record.status === 'failed' ? 'red' : 'grey'}
-            type="light"
-            style={{ whiteSpace: 'nowrap' }}
-          >
-            {ACTION_TYPE_TEXT[action] ?? action}
-          </Tag>
-        </span>
-      ),
-    },
-    {
-      title: '文件路径 / 任务',
-      dataIndex: 'rel_path',
-      width: '50%',
-      ellipsis: { showTitle: false },
-      render: (path: string, record) => {
-        const isAclErr = Boolean(record.error_msg && isTrimAclPermissionError(record.error_msg));
-        return (
-          <div style={{ minWidth: 0, width: '100%' }}>
-            <Text
-              className="cs-mono"
-              ellipsis={{ showTooltip: true }}
-              style={{ display: 'block', maxWidth: '100%' }}
-            >
-              {path}
-            </Text>
-            <Text
-              size="small"
-              type="tertiary"
-              className="cs-mono"
-              ellipsis={{ showTooltip: true }}
-              style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
-            >
-              {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
-            </Text>
-            {record.error_msg &&
-              (isAclErr ? (
-                <Popover
-                  trigger="click"
-                  position="bottomLeft"
-                  content={
-                    <div
-                      style={{
-                        maxWidth: 'min(480px, calc(100vw - 32px))',
-                        padding: '10px 12px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                      }}
-                    >
-                      <Text strong type="danger" size="small">
-                        传输权限异常
-                      </Text>
-                      <div
-                        className="cs-code"
-                        style={{
-                          maxHeight: 160,
-                          overflowY: 'auto',
-                          whiteSpace: 'pre-wrap',
-                          wordBreak: 'break-all',
-                          color: 'var(--semi-color-danger)',
-                        }}
-                      >
-                        {record.error_msg}
-                      </div>
-                      <TrimAclHint
-                        error={record.error_msg}
-                        localPath={taskPathMap.get(record.task_id)}
-                        relPath={record.rel_path}
-                        compact
-                      />
-                    </div>
-                  }
-                >
-                  <span
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      marginTop: 2,
-                      cursor: 'pointer',
-                      minWidth: 0,
-                      width: '100%',
-                    }}
-                  >
-                    <Text
-                      size="small"
-                      type="danger"
-                      ellipsis={{ showTooltip: true }}
-                      style={{ minWidth: 0, flex: '0 1 auto' }}
-                    >
-                      {record.error_msg}
-                    </Text>
-                    <Tag size="small" color="amber" type="light" style={{ flexShrink: 0 }}>
-                      权限排查
-                    </Tag>
-                  </span>
-                </Popover>
-              ) : (
-                <Text
-                  size="small"
-                  type="danger"
-                  ellipsis={{ showTooltip: true }}
-                  style={{ display: 'block', maxWidth: '100%', marginTop: 2 }}
-                >
-                  {record.error_msg}
-                </Text>
-              ))}
-          </div>
-        );
-      },
-    },
-    {
-      title: '大小',
-      dataIndex: 'bytes',
-      width: '10%',
-      render: (bytes: number) => (
-        <span className="cs-mono" style={{ color: 'var(--semi-color-text-2)', whiteSpace: 'nowrap' }}>
-          {formatBytes(bytes)}
-        </span>
-      ),
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      width: '10%',
-      render: (status: string) => {
-        const meta = getStatusTagMeta(status);
-        return (
-          <StatusTag
-            label={status === 'failed' || status === 'error' ? '失败' : meta.label}
-            color={meta.color}
-          />
-        );
-      },
-    },
-  ], [taskPathMap]);
-
-  const speedParts = useMemo(() => splitSpeedDisplay(combinedSpeedBps), [combinedSpeedBps]);
+  const quotaPercent = quotaTotal > 0 ? calcProgressPercent(quotaUsed, quotaTotal) : 0;
 
   const cardHeaderPadding = isMobile ? '10px 12px' : isWide ? '13px 18px' : '11px 16px';
   const cardBodyPadding = isMobile ? '10px 12px' : isWide ? '14px 18px' : '12px 16px';
@@ -522,7 +858,7 @@ export default function OverviewTab({
           message={remote.last_error}
           status={remote.status}
           onEdit={() => onOpenReauth(remote)}
-          onTest={handleTestCard}
+          onTest={() => void handleTestCard()}
           testing={testing}
         />
       )}
@@ -646,7 +982,7 @@ export default function OverviewTab({
               )}
               <span>同步任务</span>
             </span>
-            <Skeleton active loading={tasksLoading} placeholder={kpiPlaceholder}>
+            <Skeleton active loading={tasksLoading} placeholder={KPI_PLACEHOLDER}>
               <span className="cs-metric-value-row">
                 <strong className="cs-metric-value">
                   {tasks.length}
@@ -678,7 +1014,7 @@ export default function OverviewTab({
               )}
               <span>今日同步</span>
             </span>
-            <Skeleton active loading={statsLoading && !stats} placeholder={kpiPlaceholder}>
+            <Skeleton active loading={statsLoading && !stats} placeholder={KPI_PLACEHOLDER}>
               <span className="cs-metric-value-row">
                 <strong className="cs-metric-value">
                   {todayFiles}
@@ -692,31 +1028,15 @@ export default function OverviewTab({
           </Button>
         </Card>
 
-        <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
-          <div className="cs-metric-static">
-            <span className="cs-metric-label">
-              {!isCompact && (
-                <span className="cs-tile cs-tile-purple">
-                  <IconActivity />
-                </span>
-              )}
-              <span>实时传输</span>
-            </span>
-            <span className="cs-metric-value-row">
-              <strong className="cs-metric-value">
-                {speedParts.value}
-                {speedParts.unit && <small className="cs-metric-unit">{speedParts.unit}</small>}
-              </strong>
-            </span>
-            <span className="cs-metric-detail cs-truncate">
-              {hasOverallProgress
-                ? `${overallPercent}% · ${formatBytes(overallProgress.bytesDone)} / ${formatBytes(overallProgress.bytesTotal)}`
-                : remoteTransfers.length > 0
-                  ? `${remoteTransfers.length} 个文件传输中`
-                  : '当前无传输'}
-            </span>
-          </div>
-        </Card>
+        <LiveSpeedKpiCard
+          isCompact={isCompact}
+          combinedSpeedBps={combinedSpeedBps}
+          hasOverallProgress={hasOverallProgress}
+          overallPercent={overallPercent}
+          overallBytesDone={overallProgress.bytesDone}
+          overallBytesTotal={overallProgress.bytesTotal}
+          transferCount={remoteTransfers.length}
+        />
 
         <Card className="cs-metric-card" shadows="hover" bodyStyle={{ padding: 0 }}>
           <Button
@@ -725,7 +1045,7 @@ export default function OverviewTab({
             block
             className="cs-metric-btn"
             aria-label="测试云端连通性与配额"
-            onClick={handleTestCard}
+            onClick={() => void handleTestCard()}
           >
             <span className="cs-metric-label">
               {!isCompact && (
@@ -777,12 +1097,12 @@ export default function OverviewTab({
                   {testResult?.ok
                     ? `延迟 ${testResult.latency_ms} ms`
                     : testResult
-                        ? hasCenterIssue
-                          ? '待处理中心有重要通知'
-                          : describeRemoteError(
-                          testResult.message || remote.last_error,
-                          remote.status,
-                            ).summary
+                      ? hasCenterIssue
+                        ? '待处理中心有重要通知'
+                        : describeRemoteError(
+                            testResult.message || remote.last_error,
+                            remote.status,
+                          ).summary
                       : '点击测试连接与配额'}
                 </span>
               </>
@@ -837,10 +1157,7 @@ export default function OverviewTab({
               className="cs-overview-list cs-overview-queue-list"
               dataSource={remoteTransfers}
               renderItem={(tr) => {
-                const pct =
-                  tr.bytes_total > 0
-                    ? Math.min(100, Math.round((tr.bytes_done / tr.bytes_total) * 100))
-                    : 0;
+                const pct = calcProgressPercent(tr.bytes_done, tr.bytes_total);
                 return (
                   <List.Item
                     key={`${tr.task_id}-${tr.rel_path}-${tr.direction}`}
@@ -947,18 +1264,8 @@ export default function OverviewTab({
               renderItem={(task) => {
                 const modeLabel = SYNOLOGY_MODE_LABELS[task.mode]?.short ?? task.mode;
                 const isRun = ['running', 'scanning', 'diffing'].includes(task.status);
-                const isErr =
-                  task.status === 'circuit_open' ||
-                  task.status === 'error' ||
-                  task.status === 'auth_expired';
-                const isPaused = task.status === 'paused' || !task.enabled;
-                const tone: StatusTone = isErr
-                  ? 'error'
-                  : isRun
-                    ? 'syncing'
-                    : isPaused
-                      ? 'paused'
-                      : 'normal';
+                const tone = getTaskStatusTone(task.status, task.enabled);
+                const isAclErr = isTrimAclPermissionError(task.last_error);
 
                 return (
                   <List.Item
@@ -1023,47 +1330,14 @@ export default function OverviewTab({
                             label={getStatusTagMeta(task.status).label}
                             color={STATUS_TONE_TAG_COLOR[tone]}
                           />
-                          {isTrimAclPermissionError(task.last_error) && (
-                            <Popover
-                              trigger="click"
-                              position="bottomLeft"
-                              content={
-                                <div
-                                  style={{
-                                    maxWidth: 'min(480px, calc(100vw - 32px))',
-                                    padding: '10px 12px',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: 8,
-                                  }}
-                                >
-                                  <Text strong type="danger" size="small">
-                                    任务权限异常（{task.local_path}）
-                                  </Text>
-                                  <div
-                                    className="cs-code"
-                                    style={{
-                                      maxHeight: 160,
-                                      overflowY: 'auto',
-                                      whiteSpace: 'pre-wrap',
-                                      wordBreak: 'break-all',
-                                      color: 'var(--semi-color-danger)',
-                                    }}
-                                  >
-                                    {task.last_error}
-                                  </div>
-                                  <TrimAclHint
-                                    error={task.last_error}
-                                    localPath={task.local_path}
-                                    compact
-                                  />
-                                </div>
-                              }
-                            >
-                              <Tag size="small" color="amber" type="light" style={{ cursor: 'pointer' }}>
-                                权限排查
-                              </Tag>
-                            </Popover>
+                          {isAclErr && (
+                            <ErrorDetailPopover
+                              variant="tag"
+                              label="权限排查"
+                              title={`任务权限异常（${task.local_path}）`}
+                              message={task.last_error}
+                              localPath={task.local_path}
+                            />
                           )}
                           <Text size="small" type="tertiary" className="cs-mono">
                             · {task.last_sync_at ? formatTimestamp(task.last_sync_at) : '尚未同步'}
@@ -1105,292 +1379,33 @@ export default function OverviewTab({
         </Card>
       </div>
 
-      {/* Sync Health Card (2nd from bottom) */}
-      <Card
-        title="同步健康"
-        headerExtraContent={
-          healthRows.length > 0 ? (
-            <Space spacing={8} wrap>
-              {healthSummary.errorCount > 0 && (
-                <StatusBadge tone="error" label={`${healthSummary.errorCount} 项异常`} />
-              )}
-              {healthSummary.warnCount > 0 && (
-                <StatusBadge tone="warn" label={`${healthSummary.warnCount} 项需关注`} />
-              )}
-              {healthSummary.errorCount === 0 && healthSummary.warnCount === 0 && (
-                <StatusBadge tone="normal" label="运行健康" />
-              )}
-              {healthSummary.pendingTotal > 0 && !pendingKinds.size && (
-                <Tag size="small" color="blue" type="light" className="cs-mono">
-                  待处理 {healthSummary.pendingTotal}
-                </Tag>
-              )}
-            </Space>
-          ) : undefined
-        }
-        headerStyle={{ padding: cardHeaderPadding }}
-        bodyStyle={{
-          padding: cardBodyPadding,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
-        {showExpiryWarning && expiry ? (
-          <Banner
-            fullMode={false}
-            type={expiry.status === 'expired' ? 'danger' : 'warning'}
-            bordered
-            closeIcon={null}
-            description={
-              <div className="cs-health-banner-row">
-                <div className="cs-health-banner-text">
-                  <strong>
-                    {expiry.status === 'expired' ? '访问凭据的有效期已到' : '访问凭据将在七天内到期'}
-                  </strong>
-                  <Text size="small" type="secondary" className="cs-mono">
-                    凭据有效期 {formatTimestamp(expiry.expires_at)} · 需要手动更新
-                  </Text>
-                </div>
-                <Button
-                  size="small"
-                  theme="light"
-                  type={expiry.status === 'expired' ? 'danger' : 'warning'}
-                  icon={<IconKey />}
-                  onClick={() => onOpenReauth(remote)}
-                >
-                  检查授权
-                </Button>
-              </div>
-            }
-          />
-        ) : (
-          <div className="cs-health-cred-bar">
-            <div className="cs-health-cred-main">
-              <IconKey size="small" className="cs-health-cred-icon" />
-              <Text size="small" type="secondary">
-                凭据有效期
-              </Text>
-              <Text
-                size="small"
-                className="cs-mono"
-                strong={!credentialExpiry.isError && Boolean(expiry?.expires_at)}
-                type={credentialExpiry.isError || !expiry?.expires_at ? 'tertiary' : undefined}
-              >
-                {credentialExpiry.isError || !expiry?.expires_at
-                  ? '未知'
-                  : formatTimestamp(expiry.expires_at)}
-              </Text>
-            </div>
-            {Boolean(expiry?.expires_at) && !credentialExpiry.isError && (
-              <Tag
-                size="small"
-                type="light"
-                color={expiry?.auto_refresh ? 'green' : 'amber'}
-                style={{ flexShrink: 0 }}
-              >
-                {expiry?.auto_refresh ? '驱动支持自动刷新' : '需要手动更新'}
-              </Tag>
-            )}
-          </div>
-        )}
+      {/* Sync Health Card (Memoized so WS ticks never re-render it) */}
+      <OverviewHealthCard
+        remote={remote}
+        tasks={tasks}
+        pendingKindsCount={pendingKinds.size}
+        showExpiryWarning={showExpiryWarning}
+        expiry={expiry}
+        expiryIsError={credentialExpiry.isError}
+        healthIsError={health.isError}
+        healthErrorMessage={health.error?.message}
+        healthIsPending={health.isPending}
+        healthRows={healthRows}
+        healthSummary={healthSummary}
+        cardHeaderPadding={cardHeaderPadding}
+        cardBodyPadding={cardBodyPadding}
+        onOpenReauth={onOpenReauth}
+        onRetryHealth={() => void health.refetch()}
+      />
 
-        {health.isError ? (
-          <Banner
-            fullMode={false}
-            type="danger"
-            bordered
-            closeIcon={null}
-            description={
-              <div className="cs-health-banner-row">
-                <span>健康报告读取失败：{health.error.message}</span>
-                <Button
-                  size="small"
-                  theme="light"
-                  type="danger"
-                  icon={<IconRefresh />}
-                  onClick={() => void health.refetch()}
-                >
-                  重试
-                </Button>
-              </div>
-            }
-          />
-        ) : health.isPending ? (
-          <ListSkeleton rows={Math.max(2, Math.min(tasks.length || 3, 4))} compact />
-        ) : tasks.length === 0 ? null : healthRows.length === 0 ? (
-          <Text size="small" type="tertiary" style={{ padding: '4px 2px' }}>
-            暂无任务健康数据
-          </Text>
-        ) : (
-          <List
-            size="small"
-            bordered
-            className="cs-health-list"
-            dataSource={healthRows}
-            renderItem={({ task, report, meta }) => {
-              const hasFailures = report.consecutive_failures > 0;
-              const hasPending = typeof report.pending_count === 'number' && report.pending_count > 0;
-              return (
-                <List.Item
-                  key={task.id}
-                  className={`cs-health-row cs-health-row-${meta.accent}`}
-                  main={
-                    <div className="cs-health-row-inner">
-                      <div className="cs-health-row-title">
-                        <Text
-                          strong
-                          className="cs-mono"
-                          ellipsis={{ showTooltip: true }}
-                          style={{ minWidth: 0, flex: '0 1 auto', maxWidth: '100%' }}
-                        >
-                          {task.local_path}
-                        </Text>
-                        <StatusTag label={meta.label} color={meta.color} />
-                        {report.long_time_without_sync && (
-                          <Tag size="small" color="orange" type="light" style={{ flexShrink: 0 }}>
-                            长期未成功
-                          </Tag>
-                        )}
-                      </div>
-                      <div className="cs-health-metrics">
-                        <span className="cs-health-metric cs-health-metric-time">
-                          <span className="cs-health-metric-label">上次成功</span>
-                          <span
-                            className={`cs-health-metric-value cs-mono${
-                              report.last_success_known ? '' : ' is-muted'
-                            }`}
-                          >
-                            {report.last_success_known ? formatTimestamp(report.last_success_at) : '未知'}
-                          </span>
-                        </span>
-                        <span className="cs-health-metric cs-health-metric-fail">
-                          <span className="cs-health-metric-label">连续失败</span>
-                          <span
-                            className={`cs-health-metric-value cs-mono${
-                              hasFailures ? ' is-danger' : ' is-muted'
-                            }`}
-                          >
-                            {report.consecutive_failures}
-                          </span>
-                        </span>
-                        <span className="cs-health-metric cs-health-metric-pending">
-                          <span className="cs-health-metric-label">待处理</span>
-                          <span
-                            className={`cs-health-metric-value cs-mono${
-                              hasPending ? ' is-active' : ' is-muted'
-                            }`}
-                          >
-                            {report.pending_count ?? '未知'}
-                          </span>
-                        </span>
-                      </div>
-                    </div>
-                  }
-                />
-              );
-            }}
-          />
-        )}
-      </Card>
-
-      {/* Bottom Recent Synced Files Table */}
-      <Card
-        title="最近同步文件"
-        headerStyle={{ padding: cardHeaderPadding }}
-        bodyStyle={{ padding: 0 }}
-      >
-        {logsLoading && recentLogs.length === 0 ? (
-          showCardLayout ? (
-            <ListSkeleton rows={4} />
-          ) : (
-            <TableSkeleton rows={4} />
-          )
-        ) : showCardLayout ? (
-          recentLogs.length === 0 ? (
-            <EmptyState
-              variant="noContent"
-              compact
-              title="暂无最近同步记录"
-            />
-          ) : (
-            <List
-              size="small"
-              split
-              dataSource={recentLogs}
-              renderItem={(record) => {
-                const isFailed = record.status === 'failed' || record.status === 'error';
-                const statusMeta = getStatusTagMeta(record.status);
-                return (
-                  <List.Item
-                    key={record.id}
-                    className="cs-mobile-card-item"
-                    main={
-                      <div className="cs-mobile-card-body">
-                        <div className="cs-mobile-card-row">
-                          <Space spacing={6}>
-                            <Tag size="small" color={isFailed ? 'red' : 'grey'} type="light">
-                              {ACTION_TYPE_TEXT[record.action_type] ?? record.action_type}
-                            </Tag>
-                            <StatusTag
-                              label={isFailed ? '失败' : statusMeta.label}
-                              color={statusMeta.color}
-                            />
-                          </Space>
-                          <Text size="small" type="tertiary" className="cs-mono">
-                            {formatTimestamp(record.created_at)}
-                          </Text>
-                        </div>
-
-                        <div className="cs-mobile-card-path">{record.rel_path}</div>
-
-                        {record.error_msg && (
-                          <>
-                            <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
-                              {record.error_msg}
-                            </Text>
-                            <TrimAclHint
-                              error={record.error_msg}
-                              localPath={taskPathMap.get(record.task_id)}
-                              relPath={record.rel_path}
-                              compact
-                            />
-                          </>
-                        )}
-
-                        <div className="cs-mobile-card-row">
-                          <Text size="small" type="tertiary" className="cs-mono" ellipsis>
-                            {taskPathMap.get(record.task_id) ?? record.task_id.slice(0, 8)}
-                          </Text>
-                          <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                            {formatBytes(record.bytes)}
-                          </Text>
-                        </div>
-                      </div>
-                    }
-                  />
-                );
-              }}
-            />
-          )
-        ) : (
-          <Table
-            size="small"
-            rowKey="id"
-            loading={logsLoading}
-            pagination={false}
-            columns={logColumns}
-            dataSource={recentLogs}
-            empty={
-              <EmptyState
-                variant="noContent"
-                compact
-                title="暂无最近同步记录"
-              />
-            }
-          />
-        )}
-      </Card>
+      {/* Bottom Recent Synced Files Table (Memoized so WS ticks never re-render it) */}
+      <OverviewRecentLogsCard
+        recentLogs={recentLogs}
+        logsLoading={logsLoading}
+        showCardLayout={showCardLayout}
+        taskPathMap={taskPathMap}
+        cardHeaderPadding={cardHeaderPadding}
+      />
     </div>
   );
 }

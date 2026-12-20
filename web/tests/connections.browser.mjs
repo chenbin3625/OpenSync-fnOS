@@ -1,53 +1,8 @@
 import assert from 'node:assert/strict';
-import { before, after, test } from 'node:test';
-import { build } from 'vite';
-import { chromium } from 'playwright-core';
+import { test } from 'node:test';
+import { createBrowserHarness, makeRemote as remote } from './browser-harness.mjs';
 
-let browser, script;
-before(async () => {
-  const bundle = await build({
-    configFile: false, logLevel: 'error',
-    plugins: [{
-      name: 'omit-help-content',
-      enforce: 'pre',
-      load(id) { if (id.endsWith('.md?raw')) return 'export default ""'; },
-    }],
-    define: { 'process.env.NODE_ENV': '"production"' },
-    build: {
-      write: false, minify: false,
-      lib: { entry: 'tests/connection-fixture.tsx', formats: ['iife'], name: 'fixture' },
-      rollupOptions: { output: { inlineDynamicImports: true } },
-    },
-  });
-  script = bundle[0].output.find((item) => item.type === 'chunk').code;
-  browser = await chromium.launch();
-});
-after(async () => browser?.close());
-
-async function setup(t, respond = () => undefined) {
-  const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = [];
-  page.on('pageerror', (err) => errors.push(err.stack ?? err.message));
-  t.after(async () => {
-    await page.close();
-    assert.deepEqual(errors, []);
-  });
-  await page.route('**/*', async (route) => {
-    const req = route.request();
-    const path = new URL(req.url()).pathname;
-    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' });
-    if (path.endsWith('/system/health')) return route.fulfill({ json: { data: { tasks: [] } } });
-    if (path.endsWith('/system/pending')) return route.fulfill({ json: { data: { items: [], count: 0 } } });
-    const response = await respond(req, path);
-    await route.fulfill(response ?? { json: { data: [] } });
-  });
-  await page.goto('http://opensync.test/');
-  await page.addScriptTag({ content: script });
-  return page;
-}
-
-const remote = (id) => ({ id, name: id, driver: 'webdav', config: {}, status: 'ready' });
+const { setup } = createBrowserHarness('tests/connection-fixture.tsx', 'fixture');
 
 test('connection refresh keeps unsaved edits and switching connections resets them', async (t) => {
   const page = await setup(t);
@@ -55,7 +10,7 @@ test('connection refresh keeps unsaved edits and switching connections resets th
   const name = page.getByPlaceholder(/OneDrive 家庭备份/);
   await name.fill('draft');
   await page.evaluate(() => window.show('settings', 'a', 'refreshed'));
-  await page.getByText('未保存', { exact: true }).first().waitFor();
+  await page.getByText('有未保存的更改').first().waitFor();
   assert.equal(await name.inputValue(), 'draft');
   await page.evaluate(() => window.show('settings', 'b'));
   await page.waitForFunction(() => document.querySelector('input').value === 'b');
@@ -80,9 +35,9 @@ test('saving notifications refreshes the cache before reopening', async (t) => {
 test('conflicts refresh after resolution and never carry over on a failed switch', async (t) => {
   let file = 'first.txt';
   const page = await setup(t, (req, path) => {
-    if (path.endsWith('/conflicts')) {
+    if (path.endsWith('/conflicts/search')) {
       if (req.url().includes('remote_id=b')) return { status: 500, json: { error: { message: 'offline' } } };
-      return { json: { data: [{ id: '1', task_id: 'task', status: 'open', rel_path: file, conflict_type: 'modify_modify', created_at: 100 }] } };
+      return { json: { data: { items: [{ id: '1', task_id: 'task', status: 'open', rel_path: file, conflict_type: 'modify_modify', created_at: 100 }] } } };
     }
   });
   await page.evaluate(() => window.show('history'));
@@ -167,14 +122,17 @@ test('backup import waits for the current file, password and path preview', asyn
   await pass.fill('first');
   const first = page.waitForRequest('**/import/preview');
   await check.click();
-  await first;
+  const oldReq = await first;
+  const oldDone = Promise.race([
+    page.waitForResponse((res) => res.request() === oldReq).then((r) => r.finished()),
+    page.waitForEvent('requestfailed', (req) => req === oldReq),
+  ]);
   await select('new');
   await pass.fill('second');
   await check.click();
   await page.getByText('new', { exact: true }).waitFor();
-  const oldResponse = page.waitForResponse('**/import/preview');
   pending.resolve();
-  await oldResponse;
+  await oldDone;
   const override = page.getByPlaceholder(/新的本地目录/);
   await override.fill('/new');
   assert.equal(await submit.isDisabled(), true);

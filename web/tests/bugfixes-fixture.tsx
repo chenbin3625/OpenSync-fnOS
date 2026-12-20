@@ -33,7 +33,7 @@ interface ShowOptions {
   view?: 'trash' | 'capacity';
 }
 
-const counters = { savedCalls: 0, createdCalls: 0, cancelCalls: 0, changedCalls: 0 };
+const counters = { createdCalls: 0 };
 
 function makeRemote(id = 'r1', overrides: Partial<RemoteItem> = {}): RemoteItem {
   return {
@@ -82,14 +82,13 @@ function show(panel: string, options: ShowOptions = {}) {
   const tasks = options.tasks ?? (task ? [task] : []);
 
   const panels: Record<string, JSX.Element | null> = {
-    none: null,
     app: <App />,
     taskPlan: (
       <TaskPlanModal
         taskId={options.taskId ?? 't1'}
         planId={options.planId ?? 'plan-1'}
         title="确认同步计划"
-        onClose={() => { counters.cancelCalls += 1; }}
+        onClose={noop}
         onDiscarded={noop}
       />
     ),
@@ -107,8 +106,8 @@ function show(panel: string, options: ShowOptions = {}) {
       <AuditHistoryModal
         visible={options.visible ?? true}
         task={task}
-        onClose={() => { counters.cancelCalls += 1; }}
-        onChanged={() => { counters.changedCalls += 1; }}
+        onClose={noop}
+        onChanged={noop}
       />
     ),
     wizard: (
@@ -116,7 +115,7 @@ function show(panel: string, options: ShowOptions = {}) {
         visible={options.visible ?? true}
         initialDriver={options.initialDriver ?? 'webdav'}
         existingRemoteCount={0}
-        onCancel={() => { counters.cancelCalls += 1; }}
+        onCancel={noop}
         onCreated={() => { counters.createdCalls += 1; }}
       />
     ),
@@ -124,16 +123,16 @@ function show(panel: string, options: ShowOptions = {}) {
       <ReauthRemoteModal
         visible={options.visible ?? true}
         remote={remote}
-        onCancel={() => { counters.cancelCalls += 1; }}
-        onSaved={() => { counters.savedCalls += 1; }}
+        onCancel={noop}
+        onSaved={noop}
       />
     ),
     transferSafety: task ? (
       <TaskTransferSafetyModal
         task={task}
         view={options.view ?? 'trash'}
-        onClose={() => { counters.cancelCalls += 1; }}
-        onChanged={() => { counters.changedCalls += 1; }}
+        onClose={noop}
+        onChanged={noop}
       />
     ) : null,
     autoBackup: <AutomaticBackupPanel />,
@@ -146,15 +145,8 @@ function show(panel: string, options: ShowOptions = {}) {
   );
 }
 
-function resetCounters() {
-  counters.savedCalls = 0;
-  counters.createdCalls = 0;
-  counters.cancelCalls = 0;
-  counters.changedCalls = 0;
-}
-
 function triggerAuditWSRevision() {
   useWSStore.setState((state) => ({ auditRevision: state.auditRevision + 1 }));
 }
 
-Object.assign(window, { show, client, counters, resetCounters, triggerAuditWSRevision });
+Object.assign(window, { show, client, counters, triggerAuditWSRevision });

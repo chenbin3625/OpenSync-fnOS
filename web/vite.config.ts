@@ -24,7 +24,7 @@ export default defineConfig(({ command }) => ({
           const normalized = id.replace(/\\/g, '/');
           const parts = normalized.split('/node_modules/');
           const pkgPath = parts[parts.length - 1];
-          if (pkgPath.startsWith('@douyinfe/semi-icons') || pkgPath.startsWith('classnames/')) {
+          if (pkgPath.startsWith('@douyinfe/semi-icons')) {
             return 'semi-icons';
           }
           // Keep Semi components in Rollup's normal import graph. Forcing every
@@ -34,12 +34,19 @@ export default defineConfig(({ command }) => ({
             return 'tanstack-query';
           }
           if (
+            pkgPath.startsWith('react-markdown/') ||
+            pkgPath.startsWith('remark-gfm/') ||
+            pkgPath.startsWith('remark-') ||
+            pkgPath.startsWith('micromark') ||
+            pkgPath.startsWith('unified/') ||
+            pkgPath.startsWith('mdast-')
+          ) {
+            return 'markdown';
+          }
+          if (
             pkgPath.startsWith('react/') ||
             pkgPath.startsWith('react-dom/') ||
-            pkgPath.startsWith('scheduler/') ||
-            pkgPath.startsWith('react-router/') ||
-            pkgPath.startsWith('react-router-dom/') ||
-            pkgPath.startsWith('@remix-run/router/')
+            pkgPath.startsWith('scheduler/')
           ) {
             return 'react-vendor';
           }

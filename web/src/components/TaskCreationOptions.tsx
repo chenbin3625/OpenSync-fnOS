@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Banner, Button, Input, InputNumber, Radio, RadioGroup, Select, Space, Typography } from '@douyinfe/semi-ui';
 import { useQuery } from '@tanstack/react-query';
-import { api, request, type PathPrecheckReport, type TaskFilterOptions } from '../lib/api';
+import { api, type PathPrecheckReport, type TaskFilterOptions } from '../lib/api';
 import { SYNOLOGY_MODE_LABELS } from '../lib/cloudsync';
 import { type SyncModeKey } from '../lib/format';
+import { useDebouncedValue } from '../lib/useDebouncedValue';
 
 const { Text } = Typography;
 
@@ -53,9 +54,10 @@ export function TaskPolicyExamples({ mode, deletion, conflict }: { mode: SyncMod
 }
 
 export function useTaskPrecheck(payload: Parameters<typeof api.precheckTask>[0], active: boolean) {
+  const debouncedPayload = useDebouncedValue(payload, 300);
   return useQuery({
-    queryKey: ['task-path-precheck', payload],
-    queryFn: ({ signal }) => api.precheckTask(payload, signal),
+    queryKey: ['task-path-precheck', debouncedPayload],
+    queryFn: ({ signal }) => api.precheckTask(debouncedPayload, signal),
     enabled: active,
     retry: false,
     gcTime: 0,
@@ -89,14 +91,13 @@ export function TaskPrecheckResult({ query }: { query: ReturnType<typeof useTask
 
 export function TaskFilterTester({ options }: { options: TaskFilterOptions }) {
   const [path, setPath] = useState('');
-  const [type, setType] = useState('file');
+  const [type, setType] = useState<'file' | 'dir'>('file');
   const [size, setSize] = useState(0);
-  const payload = { ...options, path, type, size };
+  const trimmedPath = path.trim();
+  const payload = { ...options, path: trimmedPath, type, size };
   const query = useQuery({
     queryKey: ['task-filter-preview', payload],
-    queryFn: ({ signal }) => request<{ path: string; excluded: boolean; reason: string; rule?: string; rule_source?: string; rule_order?: number; matched_path?: string }>(
-      'api/v1/tasks/filter-preview', { method: 'POST', body: JSON.stringify(payload), signal },
-    ),
+    queryFn: ({ signal }) => api.filterPreviewTask(payload, signal),
     enabled: false,
     retry: false,
     gcTime: 0,
@@ -106,10 +107,10 @@ export function TaskFilterTester({ options }: { options: TaskFilterOptions }) {
       <Text strong>测试过滤规则</Text>
       <Input value={path} onChange={setPath} placeholder="相对路径，如 photos/示例.jpg" aria-label="测试相对路径" />
       <Space wrap>
-        <Select value={type} onChange={(value) => setType(String(value))} aria-label="测试路径类型"
+        <Select value={type} onChange={(value) => setType(value === 'dir' ? 'dir' : 'file')} aria-label="测试路径类型"
           optionList={[{ label: '文件', value: 'file' }, { label: '目录', value: 'dir' }]} />
         {type === 'file' && <InputNumber min={0} precision={0} value={size} onChange={(value) => setSize(Number(value) || 0)} suffix="字节" aria-label="测试文件大小" />}
-        <Button disabled={!path.trim()} loading={query.isFetching} onClick={() => void query.refetch()}>测试</Button>
+        <Button disabled={!trimmedPath} loading={query.isFetching} onClick={() => void query.refetch()}>测试</Button>
       </Space>
       {query.error && <Text type="danger" size="small">{query.error.message}</Text>}
       {query.data && <Text size="small">

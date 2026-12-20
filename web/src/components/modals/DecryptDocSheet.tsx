@@ -1,9 +1,8 @@
 /// <reference types="vite/client" />
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { Button, SideSheet } from '@douyinfe/semi-ui';
 import decryptDoc from '../../../../docs/RCLONE_CRYPT_DECRYPT.md?raw';
 import { useViewport } from '../../lib/useViewport';
+import SafeMarkdown from './SafeMarkdown';
 
 const ALERT_LABELS: Record<string, string> = {
   TIP: '提示',
@@ -47,27 +46,7 @@ export default function DecryptDocSheet({ visible, onClose, zIndex }: DecryptDoc
       }
     >
       <div className="cs-update-release-notes">
-        <Markdown
-          remarkPlugins={[remarkGfm]}
-          skipHtml
-          components={{
-            a: ({ node: _node, href, ...props }) => (
-              <a
-                {...props}
-                href={href || undefined}
-                target={href && !href.startsWith('#') ? '_blank' : undefined}
-                rel="noopener noreferrer"
-              />
-            ),
-            table: ({ node: _node, ...props }) => (
-              <div className="cs-update-release-notes-table">
-                <table {...props} />
-              </div>
-            ),
-          }}
-        >
-          {DOC_MARKDOWN}
-        </Markdown>
+        <SafeMarkdown>{DOC_MARKDOWN}</SafeMarkdown>
       </div>
     </SideSheet>
   );

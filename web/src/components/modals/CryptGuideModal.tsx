@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Banner,
   Button,
@@ -21,30 +21,33 @@ import {
   IconTerminal,
 } from '@douyinfe/semi-icons';
 import { api, type CryptExportMode, type CryptExportResult, type RemoteItem } from '../../lib/api';
-import { copyText } from '../../lib/clipboard';
-import { DRIVER_META, NUTSTORE_DAV_URL, isNutstoreWebDAV } from '../../lib/format';
+import { copyTextWithToast } from '../../lib/clipboard';
+import { downloadText } from '../../lib/download';
+import { DRIVER_META, isMaskedSecret, isNutstoreWebDAV, NUTSTORE_DAV_URL } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
 import ProviderIcon from '../ProviderIcon';
-import DecryptDocSheet from './DecryptDocSheet';
+
+const DecryptDocSheet = lazy(() => import('./DecryptDocSheet'));
 
 const { Text } = Typography;
 
 // Drivers official rclone can open directly; mirrors provider.OfficialRcloneSupports.
 const OFFICIAL_RCLONE_DRIVERS = new Set([
-  'webdav', 'sftp', 'smb', 's3', 'onedrive', 'gdrive', 'dropbox', 'mega', 'pcloud', 'iclouddrive',
+  'webdav',
+  'sftp',
+  'smb',
+  's3',
+  'onedrive',
+  'gdrive',
+  'dropbox',
+  'mega',
+  'pcloud',
+  'iclouddrive',
+  'box',
+  'azureblob',
+  'seafile',
 ]);
-
-function downloadTextFile(filename: string, content: string) {
-  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export interface CryptGuideModalProps {
   visible: boolean;
@@ -56,12 +59,6 @@ interface CryptGuideCommand {
   step: string;
   desc: string;
   cmd: string;
-}
-
-function isMaskedPlaceholder(value: string | undefined): boolean {
-  if (!value) return true;
-  const trimmed = value.trim();
-  return trimmed === '' || /^\*+$/.test(trimmed) || trimmed === '******' || trimmed === '[REDACTED]';
 }
 
 function buildRcloneCryptGuide(rm: RemoteItem): {
@@ -79,6 +76,13 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
   let baseSection: string;
   let cryptRemoteTarget: string;
 
+  const pushOptional = (lines: string[], key: string) => {
+    const val = cfg[key]?.trim();
+    if (val && !isMaskedSecret(val)) {
+      lines.push(`${key} = ${val}`);
+    }
+  };
+
   if (rm.driver === 'webdav') {
     const nutstore = isNutstoreWebDAV(rm.driver, cfg.vendor);
     const vendor =
@@ -93,20 +97,84 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
     ].join('\n');
     cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
   } else if (rm.driver === 'onedrive') {
-    baseSection = [
-      '[myremote]',
-      'type = onedrive',
-      `region = ${cfg.region === 'cn' ? 'cn' : 'global'}`,
-      'token = <运行 rclone authorize "onedrive" 获取的 Token JSON>',
-    ].join('\n');
+    const lines = ['[myremote]', 'type = onedrive', `region = ${cfg.region === 'cn' ? 'cn' : 'global'}`];
+    pushOptional(lines, 'drive_id');
+    pushOptional(lines, 'drive_type');
+    lines.push('token = <运行 rclone authorize "onedrive" 获取的 Token JSON>');
+    baseSection = lines.join('\n');
     cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
   } else if (rm.driver === 'gdrive') {
+    const lines = ['[myremote]', 'type = drive', 'scope = drive'];
+    pushOptional(lines, 'root_folder_id');
+    pushOptional(lines, 'team_drive');
+    lines.push('token = <运行 rclone authorize "drive" 获取的 Token JSON>');
+    baseSection = lines.join('\n');
+    cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
+  } else if (rm.driver === 'dropbox') {
     baseSection = [
       '[myremote]',
-      'type = drive',
-      'scope = drive',
-      'token = <运行 rclone authorize "drive" 获取的 Token JSON>',
+      'type = dropbox',
+      'token = <运行 rclone authorize "dropbox" 获取的 Token JSON>',
     ].join('\n');
+    cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
+  } else if (rm.driver === 'mega') {
+    baseSection = [
+      '[myremote]',
+      'type = mega',
+      `user = ${cfg.user && !isMaskedSecret(cfg.user) ? cfg.user.trim() : '<你的 MEGA 邮箱>'}`,
+      'pass = <用 rclone obscure 生成的 MEGA 密码>',
+    ].join('\n');
+    cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
+  } else if (rm.driver === 'pcloud') {
+    const lines = ['[myremote]', 'type = pcloud'];
+    pushOptional(lines, 'hostname');
+    lines.push('token = <运行 rclone authorize "pcloud" 获取的 Token JSON>');
+    baseSection = lines.join('\n');
+    cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
+  } else if (rm.driver === 'iclouddrive') {
+    const lines = ['[myremote]', 'type = iclouddrive'];
+    if (cfg.apple_id && !isMaskedSecret(cfg.apple_id)) {
+      lines.push(`apple_id = ${cfg.apple_id.trim()}`);
+    } else {
+      lines.push('apple_id = <你的 Apple ID>');
+    }
+    lines.push('# iCloud 需运行 rclone config reconnect myremote: 完成双重认证');
+    baseSection = lines.join('\n');
+    cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
+  } else if (rm.driver === 'box') {
+    const lines = ['[myremote]', 'type = box'];
+    pushOptional(lines, 'root_folder_id');
+    pushOptional(lines, 'box_sub_type');
+    pushOptional(lines, 'impersonate');
+    pushOptional(lines, 'owned_by');
+    lines.push('# config_credentials = <Box App config.json 内容，或改用 token>');
+    lines.push('token = <运行 rclone authorize "box" 获取的 Token JSON>');
+    baseSection = lines.join('\n');
+    cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
+  } else if (rm.driver === 'azureblob') {
+    const lines = ['[myremote]', 'type = azureblob'];
+    pushOptional(lines, 'account');
+    pushOptional(lines, 'endpoint');
+    pushOptional(lines, 'tenant');
+    pushOptional(lines, 'client_id');
+    pushOptional(lines, 'chunk_size');
+    pushOptional(lines, 'upload_concurrency');
+    pushOptional(lines, 'directory_markers');
+    lines.push('# key = <Storage Account Key>');
+    lines.push('# sas_url = <容器级或账户级 SAS URL>');
+    lines.push('# connection_string = <Azure Storage Connection String>');
+    lines.push('# client_secret = <Entra Client Secret>');
+    baseSection = lines.join('\n');
+    cryptRemoteTarget = `myremote:${cfg.container || '<你的容器名>'}/<你在同步任务中配置的远端目录>`;
+  } else if (rm.driver === 'seafile') {
+    const lines = ['[myremote]', 'type = seafile'];
+    pushOptional(lines, 'url');
+    pushOptional(lines, 'user');
+    pushOptional(lines, 'library');
+    pushOptional(lines, 'create_library');
+    lines.push('auth_token = <Seafile 账号 auth_token>');
+    lines.push('# library_key = <加密资料库密码（用 rclone obscure 生成）>');
+    baseSection = lines.join('\n');
     cryptRemoteTarget = 'myremote:/<你在同步任务中配置的远端目录>';
   } else if (rm.driver === 'sftp') {
     const lines = [
@@ -128,7 +196,7 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
       lines.push('pass = <用 rclone obscure 生成的 SSH 密码>');
       lines.push('# key_file = /path/to/your_private_key');
     }
-    if (cfg.host_keys && !isMaskedPlaceholder(cfg.host_keys)) {
+    if (cfg.host_keys && !isMaskedSecret(cfg.host_keys)) {
       lines.push(`host_keys = ${cfg.host_keys}`);
     }
     baseSection = lines.join('\n');
@@ -143,7 +211,7 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
       'pass = <用 rclone obscure 生成的 SMB 密码>',
       `domain = ${cfg.domain || 'WORKGROUP'}`,
     ];
-    if (cfg.spn && !isMaskedPlaceholder(cfg.spn)) {
+    if (cfg.spn && !isMaskedSecret(cfg.spn)) {
       lines.push(`spn = ${cfg.spn}`);
     }
     if (cfg.hide_special_share === 'false') {
@@ -156,7 +224,7 @@ function buildRcloneCryptGuide(rm: RemoteItem): {
     cryptRemoteTarget = 'myremote:<共享名>/<你在同步任务中配置的远端目录>';
   } else if (rm.driver === 's3') {
     const accessKey =
-      cfg.access_key_id && !isMaskedPlaceholder(cfg.access_key_id)
+      cfg.access_key_id && !isMaskedSecret(cfg.access_key_id)
         ? cfg.access_key_id
         : '<你的 Access Key ID>';
     const lines = [
@@ -247,11 +315,27 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
   const [exporting, setExporting] = useState(false);
   const [exported, setExported] = useState<CryptExportResult | null>(null);
 
+  const mountedRef = useRef(true);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const activeRemoteIdRef = useRef<string | null>(visible ? (remote?.id ?? null) : null);
+  activeRemoteIdRef.current = visible ? (remote?.id ?? null) : null;
+
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
     setAdminPassword('');
     setExported(null);
+    setExporting(false);
     setExportMode(remote && OFFICIAL_RCLONE_DRIVERS.has(remote.driver) ? 'remote' : 'local');
-  }, [remote, visible]);
+  }, [remote?.id, remote?.driver, visible]);
 
   const handleExport = async () => {
     if (!remote) return;
@@ -259,30 +343,51 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
       notify.warning('请输入 fnOS 管理员密码');
       return;
     }
+    const targetRemoteId = remote.id;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     setExporting(true);
     try {
-      const res = await api.exportRemoteCrypt(remote.id, {
+      const res = await api.exportRemoteCrypt(targetRemoteId, {
         admin_password: adminPassword,
         mode: exportMode,
       });
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeRemoteIdRef.current !== targetRemoteId
+      ) {
+        return;
+      }
       setExported(res);
       notify.success('已生成 rclone 配置，请妥善保管');
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        activeRemoteIdRef.current !== targetRemoteId
+      ) {
+        return;
+      }
       notify.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setAdminPassword('');
-      setExporting(false);
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        activeRemoteIdRef.current === targetRemoteId
+      ) {
+        setAdminPassword('');
+        setExporting(false);
+      }
     }
   };
 
-  const handleCopy = async (value: string, label: string) => {
-    const ok = await copyText(value);
-    if (ok) {
-      notify.success(`已复制${label}`);
-    } else {
-      notify.warning('浏览器限制剪贴板写入，请手动选中复制');
-    }
-  };
+  const handleCopy = (value: string, label: string) =>
+    copyTextWithToast(value, `已复制${label}`, '浏览器限制剪贴板写入，请手动选中复制');
 
   return (
     <SideSheet
@@ -422,7 +527,7 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
                   <Button
                     size="small"
                     icon={<IconDownload />}
-                    onClick={() => downloadTextFile('rclone.conf', exported.config)}
+                    onClick={() => downloadText(exported.config, 'rclone.conf')}
                   >
                     下载 rclone.conf
                   </Button>
@@ -572,7 +677,11 @@ export default function CryptGuideModal({ visible, remote, onCancel }: CryptGuid
           </Card>
         </div>
       )}
-      <DecryptDocSheet visible={docOpen} zIndex={1004} onClose={() => setDocOpen(false)} />
+      {docOpen && (
+        <Suspense fallback={null}>
+          <DecryptDocSheet visible={docOpen} zIndex={1004} onClose={() => setDocOpen(false)} />
+        </Suspense>
+      )}
     </SideSheet>
   );
 }

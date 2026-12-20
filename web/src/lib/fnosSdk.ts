@@ -25,7 +25,7 @@ function isFnOSMobileWebView(): boolean {
   try {
     return typeof window !== 'undefined' && Boolean((window as { flutter_inappwebview?: unknown }).flutter_inappwebview);
   } catch (err) {
-    console.warn('[opensync] unable to open fnOS app settings', err);
+    console.warn('[opensync] unable to detect fnOS mobile WebView', err);
     return false;
   }
 }

@@ -24,31 +24,34 @@ const eventLabels = {
 
 const channelLabels = { webhook: 'Webhook', wecom: '企业微信机器人', smtp: 'SMTP 邮件' };
 
-function normalizeNotificationSettings(raw: NotificationSettings): NotificationSettings {
-  const events: Record<string, boolean> = {};
-  const eventKeys = new Set([...Object.keys(eventLabels), ...Object.keys(raw.events ?? {})]);
-  for (const key of [...eventKeys].sort()) {
-    events[key] = Boolean(raw.events?.[key]);
+const EVENT_KEYS = Object.keys(eventLabels);
+const CHANNEL_KEYS = Object.keys(channelLabels);
+
+function isNotificationSettingsEqual(a: NotificationSettings, b: NotificationSettings): boolean {
+  if (Boolean(a.enabled) !== Boolean(b.enabled)) return false;
+
+  const eventKeys = new Set([...EVENT_KEYS, ...Object.keys(a.events ?? {}), ...Object.keys(b.events ?? {})]);
+  for (const key of eventKeys) {
+    if (Boolean(a.events?.[key]) !== Boolean(b.events?.[key])) return false;
   }
-  const channels: Record<string, NotificationChannel> = {};
-  const channelKeys = new Set([...Object.keys(channelLabels), ...Object.keys(raw.channels ?? {})]);
-  for (const key of [...channelKeys].sort()) {
-    const channel = raw.channels?.[key];
-    channels[key] = {
-      enabled: Boolean(channel?.enabled),
-      credential: channel?.credential ?? '',
-      configured: Boolean(channel?.configured),
-      sender: channel?.sender ?? '',
-      recipient: channel?.recipient ?? '',
-      address: channel?.address ?? '',
-      username: channel?.username ?? '',
-    };
+
+  const channelKeys = new Set([...CHANNEL_KEYS, ...Object.keys(a.channels ?? {}), ...Object.keys(b.channels ?? {})]);
+  for (const key of channelKeys) {
+    const ca = a.channels?.[key];
+    const cb = b.channels?.[key];
+    if (
+      Boolean(ca?.enabled) !== Boolean(cb?.enabled) ||
+      (ca?.credential ?? '') !== (cb?.credential ?? '') ||
+      Boolean(ca?.configured) !== Boolean(cb?.configured) ||
+      (ca?.sender ?? '') !== (cb?.sender ?? '') ||
+      (ca?.recipient ?? '') !== (cb?.recipient ?? '') ||
+      (ca?.address ?? '') !== (cb?.address ?? '') ||
+      (ca?.username ?? '') !== (cb?.username ?? '')
+    ) {
+      return false;
+    }
   }
-  return {
-    enabled: Boolean(raw.enabled),
-    events,
-    channels,
-  };
+  return true;
 }
 
 function NotificationForm({
@@ -60,11 +63,10 @@ function NotificationForm({
 }) {
   const queryClient = useQueryClient();
   const [draft, setForm] = useState<NotificationSettings | null>(null);
-  const normalizedSaved = useMemo(() => JSON.stringify(normalizeNotificationSettings(settings)), [settings]);
   const form = draft ?? settings;
   const dirty = useMemo(
-    () => draft !== null && JSON.stringify(normalizeNotificationSettings(draft)) !== normalizedSaved,
-    [draft, normalizedSaved],
+    () => draft !== null && !isNotificationSettingsEqual(draft, settings),
+    [draft, settings],
   );
   const save = useMutation({
     mutationFn: operationsApi.saveNotificationSettings,
@@ -106,7 +108,7 @@ function NotificationForm({
     setForm((previous) => {
       const current = previous ?? settings;
       const next = updater(current);
-      return JSON.stringify(normalizeNotificationSettings(next)) === normalizedSaved ? null : next;
+      return isNotificationSettingsEqual(next, settings) ? null : next;
     });
   };
 
@@ -120,11 +122,14 @@ function NotificationForm({
     }));
   };
 
+  const saving = save.isPending;
+
   return (
     <Space vertical align="start" style={{ width: '100%' }}>
       <Space wrap>
         <Switch
           aria-label="启用站外通知"
+          disabled={saving}
           checked={form.enabled}
           onChange={(enabled) => updateForm((current) => ({ ...current, enabled }))}
         />
@@ -135,6 +140,7 @@ function NotificationForm({
         {Object.entries(eventLabels).map(([kind, label]) => (
           <Checkbox
             key={kind}
+            disabled={saving}
             checked={form.events[kind] ?? false}
             onChange={(event) => {
               const checked = Boolean(event.target.checked);
@@ -150,34 +156,57 @@ function NotificationForm({
         return (
           <Card key={name} title={label} style={{ width: '100%' }}>
             <Space vertical align="start" style={{ width: '100%' }}>
-              <Space wrap><Switch aria-label={`启用${label}`} checked={channel?.enabled ?? false} onChange={(enabled) => updateChannel(name, { enabled })} />启用渠道</Space>
+              <Space wrap>
+                <Switch
+                  aria-label={`启用${label}`}
+                  disabled={saving}
+                  checked={channel?.enabled ?? false}
+                  onChange={(enabled) => updateChannel(name, { enabled })}
+                />
+                启用渠道
+              </Space>
               {name === 'smtp' && (
                 <>
-                  <Input aria-label="SMTP 主机和端口" placeholder="主机:端口（465 TLS，其他 STARTTLS）" value={channel?.address ?? ''} onChange={(address) => updateChannel(name, { address })} />
-                  <Input aria-label="SMTP 用户名" placeholder="SMTP 用户名" value={channel?.username ?? ''} onChange={(username) => updateChannel(name, { username })} />
+                  <Input aria-label="SMTP 主机和端口" disabled={saving} placeholder="主机:端口（465 TLS，其他 STARTTLS）" value={channel?.address ?? ''} onChange={(address) => updateChannel(name, { address })} />
+                  <Input aria-label="SMTP 用户名" disabled={saving} placeholder="SMTP 用户名" value={channel?.username ?? ''} onChange={(username) => updateChannel(name, { username })} />
                   <Text type="tertiary" size="small">更改服务器或用户名后请重新输入密码。清空用户名和密码可取消认证。</Text>
-                  <Input aria-label="发件邮箱" placeholder="发件邮箱" value={channel?.sender ?? ''} onChange={(sender) => updateChannel(name, { sender })} />
-                  <Input aria-label="收件邮箱" placeholder="收件邮箱" value={channel?.recipient ?? ''} onChange={(recipient) => updateChannel(name, { recipient })} />
+                  <Input aria-label="发件邮箱" disabled={saving} placeholder="发件邮箱" value={channel?.sender ?? ''} onChange={(sender) => updateChannel(name, { sender })} />
+                  <Input aria-label="收件邮箱" disabled={saving} placeholder="收件邮箱" value={channel?.recipient ?? ''} onChange={(recipient) => updateChannel(name, { recipient })} />
                 </>
               )}
-              <Input mode="password" aria-label={name === 'smtp' ? 'SMTP 密码' : 'Webhook 地址'}
+              <Input
+                mode="password"
+                disabled={saving}
+                aria-label={name === 'smtp' ? 'SMTP 密码' : 'Webhook 地址'}
                 placeholder={channel?.configured ? '已加密保存，留空保留原值' : name === 'smtp' ? 'SMTP 密码' : 'Webhook 地址'}
-                value={channel?.credential ?? ''} onChange={(credential) => updateChannel(name, { credential })} />
-              <Button size="small" disabled={dirty || !channel?.enabled} loading={test.isPending && test.variables === name} onClick={() => test.mutate(name)}>发送测试通知</Button>
+                value={channel?.credential ?? ''}
+                onChange={(credential) => updateChannel(name, { credential })}
+              />
+              <Button
+                size="small"
+                disabled={saving || dirty || test.isPending || !channel?.enabled}
+                loading={test.isPending && test.variables === name}
+                onClick={() => test.mutate(name)}
+              >
+                发送测试通知
+              </Button>
             </Space>
           </Card>
         );
       })}
       <Space wrap>
-        <Button theme="solid" loading={save.isPending} disabled={!dirty} onClick={() => save.mutate(form)}>保存通知设置</Button>
-        <Button loading={test.isPending && test.variables === 'in_app'} onClick={() => test.mutate('in_app')}>测试应用内通知</Button>
+        <Button theme="solid" loading={saving} disabled={!dirty || saving} onClick={() => save.mutate(form)}>保存通知设置</Button>
+        <Button disabled={saving || test.isPending} loading={test.isPending && test.variables === 'in_app'} onClick={() => test.mutate('in_app')}>测试应用内通知</Button>
       </Space>
     </Space>
   );
 }
 
 export default function NotificationSettingsPanel({ onStateChange }: NotificationSettingsPanelProps) {
-  const query = useQuery({ queryKey: ['notification-settings'], queryFn: operationsApi.getNotificationSettings });
+  const query = useQuery({
+    queryKey: ['notification-settings'],
+    queryFn: ({ signal }) => operationsApi.getNotificationSettings(signal),
+  });
   if (query.isPending) return <Text type="secondary">正在读取通知设置…</Text>;
   if (query.isError) return <Banner type="danger" description={query.error.message} />;
   return <NotificationForm settings={query.data} onStateChange={onStateChange} />;

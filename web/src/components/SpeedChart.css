@@ -1,16 +1,114 @@
 /* =========================================================
-   SpeedChart Interactive Hover Overlay & Detail Tooltip
+   SpeedChart Core Layout & Interactive Hover Overlay
    ========================================================= */
+
+.fn-speed-chart {
+  border: 1px solid var(--semi-color-border);
+  border-radius: var(--fn-radius-md);
+  background-color: var(--semi-color-bg-0);
+  padding: 10px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fn-speed-chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--fn-font-xs);
+}
+
+.fn-speed-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fn-speed-chart-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--semi-color-fill-0);
+  color: var(--semi-color-text-1);
+  font-size: var(--fn-font-xs);
+}
+
+.fn-speed-chart-badge strong {
+  color: var(--semi-color-text-0);
+}
+
+.fn-speed-chart-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.fn-speed-chart-dot.upload {
+  background-color: var(--semi-color-primary);
+}
+
+.fn-speed-chart-dot.download {
+  background-color: var(--semi-color-success);
+}
+
+.fn-speed-chart-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fn-font-xs);
+  color: var(--semi-color-text-2);
+}
+
+.fn-speed-chart-body {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.fn-speed-chart-yaxis {
+  min-width: 68px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+  font-size: var(--fn-font-xs);
+  line-height: 1;
+  color: var(--semi-color-text-2);
+  padding: 4px 0 3px;
+  flex-shrink: 0;
+  user-select: none;
+}
 
 .fn-speed-chart .fn-speed-chart-canvas {
   position: relative;
+  flex: 1;
+  min-width: 0;
   overflow: visible;
   cursor: crosshair;
   touch-action: pan-y;
 }
 
 .fn-speed-chart .fn-speed-chart-svg {
+  display: block;
+  width: 100%;
   overflow: hidden;
+  user-select: none;
+}
+
+.fn-speed-chart-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 76px;
+  font-size: var(--fn-font-xs);
+  color: var(--semi-color-text-2);
   user-select: none;
 }
 
@@ -113,6 +211,20 @@
   margin-top: 2px;
   padding-top: 3px;
   border-top: 1px dashed var(--semi-color-border);
+}
+
+@media (max-width: 1023px) {
+  .fn-speed-chart {
+    padding: 8px 10px 6px;
+  }
+
+  .fn-speed-chart-yaxis {
+    min-width: 62px;
+  }
+
+  .fn-speed-chart-footer {
+    padding-left: 70px;
+  }
 }
 
 @media (max-width: 600px) {

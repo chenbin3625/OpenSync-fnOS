@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Banner,
   Button,
-  Card,
   Input,
   TabPane,
   Tabs,
@@ -10,13 +9,7 @@ import {
   TextArea,
   Typography,
 } from '@douyinfe/semi-ui';
-import {
-  IconCheckCircleStroked,
-  IconKey,
-  IconQrCode,
-  IconRefresh,
-  IconSync,
-} from '@douyinfe/semi-icons';
+import { IconCheckCircleStroked, IconKey } from '@douyinfe/semi-icons';
 import {
   api,
   type GuangYaPanQRPollResult,
@@ -25,32 +18,29 @@ import {
   type GuangYaPanVerifyResult,
 } from '../../lib/api';
 import { notify } from '../../lib/notify';
+import { AUTH_ERROR_STYLE, AuthField, AuthSection } from './shared/AuthFormPrimitives';
+import QrLoginCard from './shared/QrLoginCard';
+import { useQrAuthSession } from './shared/useQrAuthSession';
+import {
+  DEFAULT_GUANGYAPAN_AUTH_VALUES,
+  DEFAULT_GUANGYAPAN_CLIENT_ID,
+  toGuangYaPanConfigPayload,
+  usableGuangYaPanToken,
+  type GuangYaPanAuthTab,
+  type GuangYaPanAuthValues,
+  type GuangYaPanConfigPayload,
+} from './providers/extraDriverConfigs';
+
+export {
+  DEFAULT_GUANGYAPAN_AUTH_VALUES,
+  DEFAULT_GUANGYAPAN_CLIENT_ID,
+  toGuangYaPanConfigPayload,
+  type GuangYaPanAuthTab,
+  type GuangYaPanAuthValues,
+  type GuangYaPanConfigPayload,
+};
 
 const { Text } = Typography;
-
-export type GuangYaPanAuthTab = 'qr' | 'token';
-
-export interface GuangYaPanAuthValues {
-  tab: GuangYaPanAuthTab;
-  accessToken: string;
-  refreshToken: string;
-  tokenExpiresAt: string;
-  clientId: string;
-  rootFolderId: string;
-}
-
-export type GuangYaPanConfigPayload = Record<string, string>;
-
-export const DEFAULT_GUANGYAPAN_CLIENT_ID = 'aMe-8VSlkrbQXpUR';
-
-export const DEFAULT_GUANGYAPAN_AUTH_VALUES: GuangYaPanAuthValues = {
-  tab: 'qr',
-  accessToken: '',
-  refreshToken: '',
-  tokenExpiresAt: '',
-  clientId: DEFAULT_GUANGYAPAN_CLIENT_ID,
-  rootFolderId: '',
-};
 
 export interface GuangYaPanAuthFieldsProps {
   values: GuangYaPanAuthValues;
@@ -63,86 +53,7 @@ export interface GuangYaPanAuthFieldsProps {
   onVerify?: (payload: GuangYaPanVerifyPayload) => Promise<GuangYaPanVerifyResult | void>;
 }
 
-const SECTION_STYLE: React.CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: 12,
-};
-
-const FIELD_STYLE: React.CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: 5,
-  minWidth: 0,
-};
-
-const LABEL_STYLE: React.CSSProperties = {
-  fontSize: 'var(--fn-font-base)',
-  fontWeight: 500,
-  color: 'var(--semi-color-text-0)',
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 6,
-};
-
-const HINT_STYLE: React.CSSProperties = {
-  fontSize: 'var(--fn-font-xs)',
-  color: 'var(--semi-color-text-2)',
-  lineHeight: 1.5,
-};
-
-const ERROR_STYLE: React.CSSProperties = {
-  fontSize: 'var(--fn-font-xs)',
-  color: 'var(--semi-color-danger)',
-  lineHeight: 1.5,
-};
-
 const QR_POLL_INTERVAL_MS = 2200;
-
-function isMaskedSecret(value: string | undefined): boolean {
-  const trimmed = (value ?? '').trim();
-  return trimmed === '********' || trimmed === '******' || trimmed === '[REDACTED]' || /^\*+$/.test(trimmed);
-}
-
-function usableToken(value: string | undefined): string {
-  const trimmed = (value ?? '').trim();
-  return trimmed && !isMaskedSecret(trimmed) ? trimmed : '';
-}
-
-export function toGuangYaPanConfigPayload(values: GuangYaPanAuthValues): GuangYaPanConfigPayload {
-  const payload: GuangYaPanConfigPayload = {
-    client_id: values.clientId.trim() || DEFAULT_GUANGYAPAN_CLIENT_ID,
-  };
-  const accessToken = usableToken(values.accessToken);
-  const refreshToken = usableToken(values.refreshToken);
-  const rootFolderId = values.rootFolderId.trim();
-  const tokenExpiresAt = values.tokenExpiresAt.trim();
-  if (accessToken) payload.access_token = accessToken;
-  if (refreshToken) payload.refresh_token = refreshToken;
-  if (tokenExpiresAt) payload.token_expires_at = tokenExpiresAt;
-  if (rootFolderId) payload.root_folder_id = rootFolderId;
-  return payload;
-}
-
-function Field({
-  label,
-  hint,
-  error,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  error?: string;
-  children: React.ReactNode;
-}): JSX.Element {
-  return (
-    <div style={FIELD_STYLE}>
-      <div style={LABEL_STYLE}>{label}</div>
-      {children}
-      {error ? <div style={ERROR_STYLE}>{error}</div> : hint ? <div style={HINT_STYLE}>{hint}</div> : null}
-    </div>
-  );
-}
 
 export default function GuangYaPanAuthFields({
   values,
@@ -154,193 +65,98 @@ export default function GuangYaPanAuthFields({
   proxyUrl = '',
   onVerify,
 }: GuangYaPanAuthFieldsProps): JSX.Element {
-  const [qrSession, setQrSession] = useState<GuangYaPanQRStartResult | null>(null);
-  const [qrStarting, setQrStarting] = useState(false);
-  const [qrStatus, setQrStatus] = useState<'idle' | GuangYaPanQRPollResult['status']>('idle');
-  const [qrMessage, setQrMessage] = useState('');
-  const [qrError, setQrError] = useState('');
-  const [qrRemainingSec, setQrRemainingSec] = useState(0);
   const [verifying, setVerifying] = useState(false);
-
-  const sessionIdRef = useRef<string | null>(null);
-  const requestGenerationRef = useRef(0);
-  const pollInFlightRef = useRef(false);
   const onChangeRef = useRef(onChange);
   const valuesRef = useRef(values);
   const mountedRef = useRef(true);
   const activeRef = useRef(active);
+  const verifyGenRef = useRef(0);
   onChangeRef.current = onChange;
   valuesRef.current = values;
   activeRef.current = active;
 
-  const accessToken = usableToken(values.accessToken);
-  const refreshToken = usableToken(values.refreshToken);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      verifyGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      verifyGenRef.current += 1;
+      setVerifying(false);
+    }
+  }, [active]);
+
+  const accessToken = usableGuangYaPanToken(values.accessToken);
+  const refreshToken = usableGuangYaPanToken(values.refreshToken);
   const savedAccessToken = isEdit && Boolean((existingConfig.access_token ?? '').trim());
   const savedRefreshToken = isEdit && Boolean((existingConfig.refresh_token ?? '').trim());
   const hasNewToken = Boolean(accessToken || refreshToken);
   const hasStoredToken = isEdit && (savedAccessToken || savedRefreshToken);
   const hasToken = hasNewToken || hasStoredToken;
 
-  const resetQR = useCallback(() => {
-    requestGenerationRef.current += 1;
-    const sessionId = sessionIdRef.current;
-    sessionIdRef.current = null;
-    pollInFlightRef.current = false;
-    if (sessionId) {
-      void api.cancelGuangYaPanQR(sessionId).catch(() => {});
-    }
-    setQrSession(null);
-    setQrStatus('idle');
-    setQrMessage('');
-    setQrError('');
-    setQrRemainingSec(0);
-    setQrStarting(false);
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      requestGenerationRef.current += 1;
-      const sessionId = sessionIdRef.current;
-      sessionIdRef.current = null;
-      if (sessionId) {
-        void api.cancelGuangYaPanQR(sessionId).catch(() => {});
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (values.tab === 'qr') return;
-    resetQR();
-  }, [resetQR, values.tab]);
-
-  useEffect(() => {
-    if (active) return;
-    resetQR();
-  }, [active, resetQR]);
-
-  useEffect(() => {
-    if (!qrSession || qrStatus !== 'waiting') return;
-
-    let disposed = false;
-    const sessionId = qrSession.session_id;
-
-    const pollOnce = async () => {
-      if (disposed || pollInFlightRef.current || sessionIdRef.current !== sessionId) return;
-      pollInFlightRef.current = true;
-      try {
-        const result = await api.pollGuangYaPanQR(sessionId);
-        if (disposed || sessionIdRef.current !== sessionId) return;
-
-        if (result.status === 'confirmed') {
-          const nextAccessToken = result.access_token?.trim() || valuesRef.current.accessToken;
-          const nextRefreshToken = result.refresh_token?.trim() || valuesRef.current.refreshToken;
-          const nextExpiresAt = result.token_expires_at?.trim() || valuesRef.current.tokenExpiresAt;
-          sessionIdRef.current = null;
-          setQrStatus('confirmed');
-          setQrError('');
-          setQrRemainingSec(0);
-          setQrMessage(result.message || '扫码登录成功，Token 已自动填入');
-          onChangeRef.current({
-            accessToken: nextAccessToken,
-            refreshToken: nextRefreshToken,
-            tokenExpiresAt: nextExpiresAt,
-          });
-          notify.success(
-            result.sub?.trim()
-              ? `光鸭云盘扫码登录成功（${result.sub.trim()}），Token 已自动填入`
-              : '光鸭云盘扫码登录成功，Token 已自动填入',
-          );
-        } else if (result.status === 'expired' || result.status === 'denied') {
-          sessionIdRef.current = null;
-          setQrStatus(result.status);
-          setQrMessage(
-            result.message ||
-              (result.status === 'denied'
-                ? '用户已拒绝扫描授权，请重新生成二维码'
-                : '二维码已过期，请重新生成'),
-          );
-        } else {
-          setQrStatus('waiting');
-          setQrMessage(result.message || '等待使用光鸭云盘 App 扫描并确认登录');
-        }
-      } catch (error) {
-        if (!disposed && sessionIdRef.current === sessionId) {
-          setQrStatus('waiting');
-          setQrMessage(error instanceof Error ? `轮询暂遇异常：${error.message}` : '轮询暂遇异常，稍后重试…');
-        }
-      } finally {
-        pollInFlightRef.current = false;
-      }
-    };
-
-    void pollOnce();
-    const pollTimer = window.setInterval(() => {
-      void pollOnce();
-    }, QR_POLL_INTERVAL_MS);
-    const countdownTimer = window.setInterval(() => {
-      setQrRemainingSec((previous) => Math.max(0, previous - 1));
-    }, 1000);
-
-    return () => {
-      disposed = true;
-      window.clearInterval(pollTimer);
-      window.clearInterval(countdownTimer);
-    };
-  }, [qrSession, qrStatus]);
-
-  useEffect(() => {
-    if (qrStatus !== 'waiting' || qrRemainingSec > 0) return;
-    const sessionId = sessionIdRef.current;
-    sessionIdRef.current = null;
-    if (sessionId) {
-      void api.cancelGuangYaPanQR(sessionId).catch(() => {});
-    }
-    setQrStatus('expired');
-    setQrMessage('二维码已过期，请重新生成');
-  }, [qrRemainingSec, qrStatus]);
-
-  const handleStartQR = async () => {
-    if (disabled || qrStarting) return;
-    const requestGeneration = requestGenerationRef.current + 1;
-    requestGenerationRef.current = requestGeneration;
-    const oldSessionId = sessionIdRef.current;
-    sessionIdRef.current = null;
-    pollInFlightRef.current = false;
-    if (oldSessionId) {
-      void api.cancelGuangYaPanQR(oldSessionId).catch(() => {});
-    }
-
-    setQrStarting(true);
-    setQrSession(null);
-    setQrStatus('idle');
-    setQrMessage('');
-    setQrError('');
-    setQrRemainingSec(0);
-    try {
-      const result = await api.startGuangYaPanQR({
-        client_id: values.clientId.trim() || DEFAULT_GUANGYAPAN_CLIENT_ID,
+  const qr = useQrAuthSession<GuangYaPanQRStartResult, GuangYaPanQRPollResult>({
+    active: active && values.tab === 'qr',
+    pollIntervalMs: QR_POLL_INTERVAL_MS,
+    defaultExpiresInSec: 180,
+    minExpiresInSec: 30,
+    immediatePoll: true,
+    initialMessage: '请使用光鸭云盘 App 扫描二维码，并在手机上确认登录',
+    expiredMessage: '二维码已过期，请重新生成',
+    startErrorMessage: '生成光鸭云盘登录二维码失败',
+    startSession: () =>
+      api.startGuangYaPanQR({
+        client_id: valuesRef.current.clientId.trim() || DEFAULT_GUANGYAPAN_CLIENT_ID,
         proxy_url: proxyUrl.trim() || undefined,
+      }),
+    pollSession: (sid) => api.pollGuangYaPanQR(sid),
+    cancelSession: (sid) => api.cancelGuangYaPanQR(sid),
+    evaluatePoll: (result) => {
+      if (result.status === 'confirmed') {
+        return {
+          kind: 'confirmed',
+          message: result.message || '扫码登录成功，Token 已自动填入',
+        };
+      }
+      if (result.status === 'expired') {
+        return {
+          kind: 'expired',
+          message: result.message || '二维码已过期，请重新生成',
+        };
+      }
+      if (result.status === 'denied') {
+        return {
+          kind: 'denied',
+          message: result.message || '用户已拒绝扫描授权，请重新生成二维码',
+        };
+      }
+      return {
+        kind: 'continue',
+        status: 'waiting',
+        message: result.message || '等待使用光鸭云盘 App 扫描并确认登录',
+      };
+    },
+    onConfirmed: (result) => {
+      onChangeRef.current({
+        accessToken: result.access_token?.trim() || valuesRef.current.accessToken,
+        refreshToken: result.refresh_token?.trim() || valuesRef.current.refreshToken,
+        tokenExpiresAt: result.token_expires_at?.trim() || valuesRef.current.tokenExpiresAt,
       });
-      if (requestGeneration !== requestGenerationRef.current) {
-        void api.cancelGuangYaPanQR(result.session_id).catch(() => {});
-        return;
-      }
-      sessionIdRef.current = result.session_id;
-      setQrSession(result);
-      setQrStatus('waiting');
-      setQrRemainingSec(Math.max(0, Number(result.expires_in) || 0));
-      setQrMessage('请使用光鸭云盘 App 扫描二维码，并在手机上确认登录');
-    } catch (error) {
-      if (requestGeneration !== requestGenerationRef.current) return;
-      setQrError(error instanceof Error ? error.message : '生成光鸭云盘登录二维码失败');
-    } finally {
-      if (requestGeneration === requestGenerationRef.current) {
-        setQrStarting(false);
-      }
-    }
-  };
+      notify.success(
+        result.sub?.trim()
+          ? `光鸭云盘扫码登录成功（${result.sub.trim()}），Token 已自动填入`
+          : '光鸭云盘扫码登录成功，Token 已自动填入',
+      );
+    },
+    onPollError: (error) => ({
+      status: 'waiting',
+      stop: false,
+      message: error instanceof Error ? `轮询暂遇异常：${error.message}` : '轮询暂遇异常，稍后重试…',
+    }),
+  });
 
   const handleVerify = async () => {
     if (!onVerify) return;
@@ -352,43 +168,27 @@ export default function GuangYaPanAuthFields({
       );
       return;
     }
+    const gen = ++verifyGenRef.current;
     setVerifying(true);
     try {
       const result = await onVerify(toGuangYaPanConfigPayload(values));
-      if (!mountedRef.current || !activeRef.current) return;
+      if (!mountedRef.current || !activeRef.current || gen !== verifyGenRef.current) return;
       if (result && !result.valid) {
         throw new Error('光鸭云盘凭据校验未通过');
       }
       notify.success('光鸭云盘连接验证成功');
     } catch (error) {
-      if (!mountedRef.current || !activeRef.current) return;
+      if (!mountedRef.current || !activeRef.current || gen !== verifyGenRef.current) return;
       notify.error(error instanceof Error ? error.message : '验证光鸭云盘连接失败');
     } finally {
-      if (mountedRef.current) setVerifying(false);
+      if (mountedRef.current && gen === verifyGenRef.current) {
+        setVerifying(false);
+      }
     }
   };
 
-  const qrTagColor =
-    qrStatus === 'confirmed'
-      ? 'green'
-      : qrStatus === 'waiting'
-        ? 'blue'
-        : qrStatus === 'expired' || qrStatus === 'denied'
-          ? 'red'
-          : 'grey';
-  const qrTagText =
-    qrStatus === 'confirmed'
-      ? '已登录'
-      : qrStatus === 'waiting'
-        ? `等待扫码（剩余 ${qrRemainingSec}s）`
-        : qrStatus === 'expired'
-          ? '二维码已过期'
-          : qrStatus === 'denied'
-            ? '已拒绝授权'
-            : '尚未生成二维码';
-
   return (
-    <div style={SECTION_STYLE}>
+    <AuthSection>
       <Banner
         type="info"
         closeIcon={null}
@@ -401,94 +201,34 @@ export default function GuangYaPanAuthFields({
         onChange={(key) => onChange({ tab: key as GuangYaPanAuthTab })}
       >
         <TabPane tab="扫码登录（推荐）" itemKey="qr">
-          <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <IconQrCode style={{ color: 'var(--semi-color-primary)' }} />
-                <Text strong>光鸭云盘设备扫码登录</Text>
-                <Tag size="small" color={qrTagColor} type="light">
-                  {qrTagText}
-                </Tag>
-              </div>
-              <Button
-                size="small"
-                type={qrSession ? 'tertiary' : 'primary'}
-                theme={qrSession ? 'light' : 'solid'}
-                icon={qrSession ? <IconRefresh /> : <IconSync />}
-                loading={qrStarting}
-                disabled={disabled}
-                onClick={() => void handleStartQR()}
-              >
-                {qrSession
-                  ? qrStatus === 'expired' || qrStatus === 'denied'
-                    ? '重新生成二维码'
-                    : '刷新二维码'
-                  : '获取登录二维码'}
-              </Button>
-            </div>
-
-            {qrError ? (
-              <Banner
-                fullMode={false}
-                type="danger"
-                bordered
-                closeIcon={null}
-                description={`获取二维码失败：${qrError}`}
-              />
-            ) : null}
-
-            {qrSession ? (
-              <Card bodyStyle={{ padding: 14, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-                <img
-                  src={qrSession.qr_code_image}
-                  alt="光鸭云盘扫码登录二维码"
-                  style={{
-                    width: 156,
-                    height: 156,
-                    objectFit: 'contain',
-                    borderRadius: 8,
-                    border: '1px solid var(--semi-color-border)',
-                    background: '#fff',
-                    opacity: qrStatus === 'expired' || qrStatus === 'denied' ? 0.3 : 1,
-                  }}
-                />
-                <div style={{ flex: '1 1 220px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <Tag
-                    color={
-                      qrStatus === 'confirmed'
-                        ? 'green'
-                        : qrStatus === 'expired' || qrStatus === 'denied'
-                          ? 'red'
-                          : 'blue'
-                    }
-                    type="light"
-                  >
-                    {qrTagText}
-                  </Tag>
-                  <Text size="small">{qrMessage || '请使用光鸭云盘 App 扫描二维码'}</Text>
-                  <Text size="small" type="tertiary">
-                    打开光鸭云盘 App → 扫一扫 → 扫描二维码并在手机端确认登录。二维码过期或授权被拒绝后可重新生成。
-                  </Text>
-                  {qrStatus === 'confirmed' && (
-                    <Text size="small" type="success">
-                      Access Token、Refresh Token 与有效期已自动填入，可切换到「Token 导入」查看或验证。
-                    </Text>
-                  )}
-                </div>
-              </Card>
-            ) : (
-              !qrError && (
-                <Text size="small" type="tertiary">
-                  点击「获取登录二维码」开始设备授权。设备授权会话在切换标签或离开当前驱动时会自动取消。
+          <AuthSection style={{ paddingTop: 10 }}>
+            <QrLoginCard
+              title="光鸭云盘设备扫码登录"
+              qrImage={qr.session?.qr_code_image}
+              qrAlt="光鸭云盘扫码登录二维码"
+              starting={qr.starting}
+              disabled={disabled}
+              status={qr.status}
+              message={qr.message}
+              remainingSec={qr.remainingSec}
+              idleDescription="点击「获取登录二维码」开始设备授权。设备授权会话在切换标签或离开当前驱动时会自动取消。"
+              scanGuide="打开光鸭云盘 App → 扫一扫 → 扫描二维码并在手机端确认登录。二维码过期或授权被拒绝后可重新生成。"
+              confirmedLabel="已登录"
+              startLabel="获取登录二维码"
+              refreshLabel={qr.status === 'expired' || qr.status === 'denied' ? '重新生成二维码' : '刷新二维码'}
+              onStart={() => void qr.start()}
+              confirmedSlot={
+                <Text size="small" type="success">
+                  Access Token、Refresh Token 与有效期已自动填入，可切换到「Token 导入」查看或验证。
                 </Text>
-              )
-            )}
-          </div>
+              }
+            />
+          </AuthSection>
         </TabPane>
 
         <TabPane tab="Token 导入" itemKey="token">
-          <div style={{ ...SECTION_STYLE, paddingTop: 10 }}>
-            <Field
+          <AuthSection style={{ paddingTop: 10 }}>
+            <AuthField
               label={`Access Token${isEdit ? '（留空保持不变）' : ''}`}
               hint={
                 isEdit && savedAccessToken
@@ -508,9 +248,9 @@ export default function GuangYaPanAuthFields({
                 }
                 onChange={(value) => onChange({ accessToken: value, tokenExpiresAt: '' })}
               />
-            </Field>
+            </AuthField>
 
-            <Field
+            <AuthField
               label={`Refresh Token${isEdit ? '（留空保持不变）' : ''}`}
               hint={
                 isEdit && savedRefreshToken
@@ -530,13 +270,13 @@ export default function GuangYaPanAuthFields({
                 }
                 onChange={(value) => onChange({ refreshToken: value })}
               />
-            </Field>
+            </AuthField>
 
             {!hasToken && (
-              <div style={ERROR_STYLE}>请至少填写 Access Token 或 Refresh Token。</div>
+              <div style={AUTH_ERROR_STYLE}>请至少填写 Access Token 或 Refresh Token。</div>
             )}
 
-            <Field label="Root Folder ID（可选）" hint="留空使用光鸭云盘根目录；也可填写要隔离同步的目录 ID">
+            <AuthField label="Root Folder ID（可选）" hint="留空使用光鸭云盘根目录；也可填写要隔离同步的目录 ID">
               <Input
                 className="cs-mono"
                 value={values.rootFolderId}
@@ -544,7 +284,7 @@ export default function GuangYaPanAuthFields({
                 placeholder="留空使用根目录"
                 onChange={(value) => onChange({ rootFolderId: value })}
               />
-            </Field>
+            </AuthField>
 
             {values.tokenExpiresAt.trim() && (
               <Tag size="small" color="grey" type="light" className="cs-mono">
@@ -556,8 +296,8 @@ export default function GuangYaPanAuthFields({
               <summary style={{ cursor: 'pointer', fontSize: 'var(--fn-font-base)', fontWeight: 500 }}>
                 高级参数
               </summary>
-              <div style={{ ...SECTION_STYLE, marginTop: 12 }}>
-                <Field label="Client ID" hint={`光鸭云盘 OAuth 客户端 ID，默认 ${DEFAULT_GUANGYAPAN_CLIENT_ID}`}>
+              <AuthSection style={{ marginTop: 12 }}>
+                <AuthField label="Client ID" hint={`光鸭云盘 OAuth 客户端 ID，默认 ${DEFAULT_GUANGYAPAN_CLIENT_ID}`}>
                   <Input
                     className="cs-mono"
                     value={values.clientId}
@@ -565,8 +305,8 @@ export default function GuangYaPanAuthFields({
                     placeholder={DEFAULT_GUANGYAPAN_CLIENT_ID}
                     onChange={(value) => onChange({ clientId: value })}
                   />
-                </Field>
-              </div>
+                </AuthField>
+              </AuthSection>
             </details>
 
             {onVerify && (
@@ -590,9 +330,9 @@ export default function GuangYaPanAuthFields({
               <IconKey style={{ marginRight: 4 }} />
               编辑时留空会保留服务端已加密保存的 Token，不会把掩码字符写回配置。
             </Text>
-          </div>
+          </AuthSection>
         </TabPane>
       </Tabs>
-    </div>
+    </AuthSection>
   );
 }

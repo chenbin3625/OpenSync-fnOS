@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Banner, Button, Input, Modal, Select, Space, Spin, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Checkbox, Input, Modal, Select, Space, Spin, Typography } from '@douyinfe/semi-ui';
 import type { SyncTaskItem, TransferLogItem } from '../lib/api';
 import { ACTION_TYPE_TEXT } from '../lib/cloudsync';
 import { formatBytes, formatTimestamp } from '../lib/format';
@@ -11,7 +11,8 @@ const { Text } = Typography;
 const labels: Record<string, string> = {
   not_scanned: '无扫描记录', synced: '已同步', pending: '待处理', missing: '扫描记录中缺失（忽略删除）', ignored: '已过滤', failed: '失败', moved: '已移动', removed: '已删除',
 };
-const canRetry = (log: TransferLogItem) => (log.status === 'failed' || log.status === 'error') && (log.action_type === 'upload' || log.action_type === 'download');
+const isTransferLog = (log: TransferLogItem) => log.action_type === 'upload' || log.action_type === 'download';
+const canRetry = (log: TransferLogItem) => (log.status === 'failed' || log.status === 'error') && isTransferLog(log);
 
 interface Props {
   tasks: SyncTaskItem[];
@@ -26,24 +27,56 @@ export default function FileHistoryTools({ tasks, logs, onRetried }: Props) {
   const [search, setSearch] = useState<{ task: string; path: string }>();
   const [chosen, setChosen] = useState<number[]>([]);
   const [sending, setSending] = useState(false);
-  const candidates = useMemo(() => {
-    const seen = new Set<string>();
-    return logs.filter((log) => {
+
+  const taskIdSet = useMemo(() => new Set(tasks.map((task) => task.id)), [tasks]);
+
+  // Only newer upload/download logs supersede prior failures for the same task+path.
+  const retryableLogs = useMemo(() => {
+    const latestByKey = new Map<string, TransferLogItem>();
+    for (const log of logs) {
+      if (!taskIdSet.has(log.task_id) || !isTransferLog(log)) continue;
       const key = `${log.task_id}\0${log.rel_path}`;
-      if (log.task_id !== taskId || seen.has(key)) return false;
-      seen.add(key);
-      return canRetry(log);
-    });
-  }, [logs, taskId]);
-  const validChosen = chosen.filter((id) => candidates.some((log) => log.id === id));
-  const options = tasks.map((task) => ({ value: task.id, label: `${task.local_path} → ${task.remote_path}` }));
+      const prev = latestByKey.get(key);
+      if (
+        !prev ||
+        log.created_at > prev.created_at ||
+        (log.created_at === prev.created_at && log.id > prev.id)
+      ) {
+        latestByKey.set(key, log);
+      }
+    }
+    return Array.from(latestByKey.values())
+      .filter(canRetry)
+      .sort((a, b) => b.created_at - a.created_at || b.id - a.id);
+  }, [logs, taskIdSet]);
+
+  const candidates = useMemo(
+    () => retryableLogs.filter((log) => log.task_id === taskId),
+    [retryableLogs, taskId],
+  );
+  const candidateIdSet = useMemo(() => new Set(candidates.map((log) => log.id)), [candidates]);
+  const validChosenSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const id of chosen) {
+      if (candidateIdSet.has(id)) set.add(id);
+    }
+    return set;
+  }, [chosen, candidateIdSet]);
+  const validChosen = useMemo(() => Array.from(validChosenSet), [validChosenSet]);
+
+  const options = useMemo(
+    () => tasks.map((task) => ({ value: task.id, label: `${task.local_path} → ${task.remote_path}` })),
+    [tasks],
+  );
+
+  const trimmedPath = path.trim();
   const status = useQuery({
     queryKey: ['file-history-status', search],
     queryFn: ({ signal }) => taskPlansApi.fileStatus(search!.task, search!.path, signal),
     enabled: view === 'status' && Boolean(search), retry: false, staleTime: 0,
   });
   const open = (next: 'status' | 'retry') => {
-    const failed = logs.find((log) => canRetry(log) && tasks.some((task) => task.id === log.task_id));
+    const failed = retryableLogs[0];
     setTaskId(next === 'retry' ? failed?.task_id ?? tasks[0]?.id ?? '' : tasks.length === 1 ? tasks[0].id : '');
     setChosen([]);
     setSearch(undefined);
@@ -67,14 +100,14 @@ export default function FileHistoryTools({ tasks, logs, onRetried }: Props) {
   return <>
     <Space wrap style={{ padding: '8px 14px' }}>
       <Button size="small" onClick={() => open('status')} disabled={!tasks.length}>按路径查询</Button>
-      <Button size="small" onClick={() => open('retry')} disabled={!logs.some(canRetry)}>重试失败文件</Button>
+      <Button size="small" onClick={() => open('retry')} disabled={!retryableLogs.length}>重试失败文件</Button>
     </Space>
     {view && <Modal visible title={view === 'status' ? '查询文件状态' : '重试失败文件'} width="min(600px, calc(100vw - 24px))"
       onCancel={() => setView(undefined)} maskClosable={false} footer={<Space>
         <Button onClick={() => setView(undefined)}>关闭</Button>
-        {view === 'status' ? <Button theme="solid" disabled={!taskId || !path} onClick={() => {
-          if (search?.task === taskId && search.path === path) void status.refetch();
-          else setSearch({ task: taskId, path });
+        {view === 'status' ? <Button theme="solid" disabled={!taskId || !trimmedPath} onClick={() => {
+          if (search?.task === taskId && search.path === trimmedPath) void status.refetch();
+          else setSearch({ task: taskId, path: trimmedPath });
         }}>查询</Button> : <Button theme="solid" disabled={!validChosen.length} loading={sending} onClick={() => void retry()}>
           重试 {validChosen.length} 项
         </Button>}
@@ -101,14 +134,31 @@ export default function FileHistoryTools({ tasks, logs, onRetried }: Props) {
           <Text type="secondary">选择当前列表中的文件。每批限同一任务的 100 项，执行前会重新核对源、目标和过滤规则。</Text>
           <Space wrap>
             <Button size="small" disabled={!candidates.length} onClick={() => setChosen(candidates.slice(0, 100).map((log) => log.id))}>选择当前失败项</Button>
-            <Button size="small" disabled={!chosen.length} onClick={() => setChosen([])}>清空选择</Button>
+            <Button size="small" disabled={!validChosen.length} onClick={() => setChosen([])}>清空选择</Button>
           </Space>
           <div style={{ display: 'grid', gap: 6, maxHeight: 300, overflow: 'auto' }}>
-            {candidates.map((log) => <label key={log.id} style={{ overflowWrap: 'anywhere' }}>
-              <input type="checkbox" checked={validChosen.includes(log.id)} disabled={validChosen.length >= 100 && !validChosen.includes(log.id)}
-                onChange={(event) => setChosen(event.target.checked ? [...validChosen, log.id] : validChosen.filter((id) => id !== log.id))} />
-              {' '}{log.rel_path} · {ACTION_TYPE_TEXT[log.action_type] ?? log.action_type} · {formatTimestamp(log.created_at)}
-            </label>)}
+            {candidates.map((log) => {
+              const checked = validChosenSet.has(log.id);
+              return (
+                <Checkbox
+                  key={log.id}
+                  checked={checked}
+                  disabled={validChosenSet.size >= 100 && !checked}
+                  style={{ overflowWrap: 'anywhere' }}
+                  onChange={(event) => {
+                    const nextChecked = Boolean(event.target.checked);
+                    setChosen((prev) => {
+                      if (nextChecked) {
+                        return prev.includes(log.id) ? prev : [...prev, log.id];
+                      }
+                      return prev.filter((id) => id !== log.id);
+                    });
+                  }}
+                >
+                  {log.rel_path} · {ACTION_TYPE_TEXT[log.action_type] ?? log.action_type} · {formatTimestamp(log.created_at)}
+                </Checkbox>
+              );
+            })}
             {!candidates.length && <Text type="secondary">当前列表没有此任务的可选失败传输。</Text>}
           </div>
         </>}

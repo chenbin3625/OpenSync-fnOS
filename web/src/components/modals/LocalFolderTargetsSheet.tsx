@@ -48,6 +48,24 @@ export default function LocalFolderTargetsSheet({
   onClose,
 }: LocalFolderTargetsSheetProps) {
   const remoteById = useMemo(() => new Map(remotes.map((r) => [r.id, r])), [remotes]);
+  const progressByTaskId = useMemo(() => {
+    const map = new Map<string, TaskTransferProgress[]>();
+    for (const p of taskProgress) {
+      const list = map.get(p.task_id);
+      if (list) list.push(p);
+      else map.set(p.task_id, [p]);
+    }
+    return map;
+  }, [taskProgress]);
+  const transfersByTaskId = useMemo(() => {
+    const map = new Map<string, ActiveTransfer[]>();
+    for (const tr of activeTransfers) {
+      const list = map.get(tr.task_id);
+      if (list) list.push(tr);
+      else map.set(tr.task_id, [tr]);
+    }
+    return map;
+  }, [activeTransfers]);
 
   const errorCount = targets.filter((t) => taskTone(t) === 'error').length;
   const syncingCount = targets.filter((t) => taskTone(t) === 'syncing').length;
@@ -86,8 +104,8 @@ export default function LocalFolderTargetsSheet({
           {targets.map((task) => {
             const remote = remoteById.get(task.remote_id);
             const tone = taskTone(task);
-            const progress = taskProgress.filter((p) => p.task_id === task.id);
-            const transfer = activeTransfers.find((tr) => tr.task_id === task.id);
+            const progress = progressByTaskId.get(task.id) ?? [];
+            const transfers = transfersByTaskId.get(task.id) ?? [];
             const hasError = Boolean(task.last_error && task.last_error.trim());
             return (
               <div
@@ -103,7 +121,7 @@ export default function LocalFolderTargetsSheet({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                  {remote && <ProviderIcon driver={remote.driver} size="xs" />}
+                  {remote && <ProviderIcon driver={remote.driver} vendor={remote.config?.vendor} size="xs" />}
                   <Text strong ellipsis={{ showTooltip: true }} style={{ flex: 1, minWidth: 0 }}>
                     {remote?.name ?? task.remote_id}
                   </Text>
@@ -131,11 +149,17 @@ export default function LocalFolderTargetsSheet({
                     </div>
                   );
                 })}
-                {transfer && (
-                  <Text size="small" type="tertiary" className="cs-mono" ellipsis={{ showTooltip: true }}>
+                {transfers.map((transfer, idx) => (
+                  <Text
+                    key={`${transfer.direction}:${transfer.rel_path}:${idx}`}
+                    size="small"
+                    type="tertiary"
+                    className="cs-mono"
+                    ellipsis={{ showTooltip: true }}
+                  >
                     正在传输：{transfer.rel_path}
                   </Text>
-                )}
+                ))}
                 {hasError && (
                   <div
                     className="cs-code"

@@ -7,7 +7,6 @@ const state = {
   p115Cookie: '',
   p115HasCookie: false,
   p115ClientId: '',
-  p115ClientSecret: '',
   p115AccessToken: '',
   p115HasAccessToken: false,
   p115RefreshToken: '',

@@ -24,7 +24,6 @@ import {
   Dropdown,
   List,
   Modal,
-  Popover,
   Progress,
   SideSheet,
   Space,
@@ -45,7 +44,6 @@ import {
   IconFolder,
   IconHandle,
   IconHistory,
-  IconInfoCircle,
   IconLock,
   IconMore,
   IconPause,
@@ -71,22 +69,24 @@ import {
   CONFLICT_POLICY_LABELS,
   DELETE_POLICY_LABELS,
   DRIVER_META,
+  calcProgressPercent,
   formatTimestamp,
   getStatusTagMeta,
+  getTaskStatusTone,
   isMirrorMode,
 } from '../../lib/format';
 import { notify } from '../../lib/notify';
 import { useViewport } from '../../lib/useViewport';
+import ErrorDetailPopover from '../ErrorDetailPopover';
+import LocalScanTag from '../LocalScanTag';
 import {
   EmptyState,
   ListSkeleton,
   STATUS_TONE_TAG_COLOR,
   StatusTag,
   TableSkeleton,
-  type StatusTone,
 } from '../SemiFeedback';
 import TrimAclHint from '../TrimAclHint';
-import LocalScanTag from '../LocalScanTag';
 import TaskPlanModal from '../modals/TaskPlanModal';
 import AuditHistoryModal from '../modals/AuditHistoryModal';
 import TaskTransferSafetyModal from '../modals/TaskTransferSafetyModal';
@@ -157,6 +157,8 @@ function SortableTaskRow({
   );
 }
 
+const TABLE_COMPONENTS = { body: { row: SortableTaskRow } };
+
 function SortableTaskCard({ taskId, main, ...props }: ComponentProps<typeof List.Item> & { taskId: string }) {
   const sortable = useSortable({ id: taskId });
   const { setNodeRef } = sortable;
@@ -172,6 +174,22 @@ function SortableTaskCard({ taskId, main, ...props }: ComponentProps<typeof List
         main={<div ref={setCardRef}>{main}</div>}
       />
     </TaskDragContext.Provider>
+  );
+}
+
+function isTaskMenuBusy(busySet: Set<string>, taskId: string, includeRunAndPause: boolean): boolean {
+  if (
+    busySet.has(`rescan:${taskId}`) ||
+    busySet.has(`delete:${taskId}`) ||
+    busySet.has(`audit:${taskId}`) ||
+    busySet.has(`sample-audit:${taskId}`)
+  ) {
+    return true;
+  }
+  return includeRunAndPause && (
+    busySet.has(`run:${taskId}`) ||
+    busySet.has(`pause:${taskId}`) ||
+    busySet.has(`resume:${taskId}`)
   );
 }
 
@@ -207,12 +225,15 @@ export default function TaskListTab({
     onError: (err) => notify.error(err instanceof Error ? err.message : '保存同步顺序失败'),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ['tasks'] }),
   });
+
   const orderedTasks = useMemo(() => [...tasks].sort((a, b) => {
     const aOrder = a.sort_order || Infinity;
     const bOrder = b.sort_order || Infinity;
     if (aOrder !== bOrder) return aOrder - bOrder;
     return priorityRank[a.priority ?? 'medium'] - priorityRank[b.priority ?? 'medium'];
   }), [tasks]);
+  const orderedTaskIds = useMemo(() => orderedTasks.map((task) => task.id), [orderedTasks]);
+
   const showDragHandles = tasks.length > 1;
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -220,7 +241,7 @@ export default function TaskListTab({
   );
 
   const [selectedId, setSelectedId] = useState<string | null>(() => orderedTasks[0]?.id ?? null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busySet, setBusySet] = useState<Set<string>>(() => new Set());
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<TaskConfirmAction>(null);
   const [dryRunTask, setDryRunTask] = useState<SyncTaskItem | null>(null);
@@ -232,9 +253,27 @@ export default function TaskListTab({
   const [transferSafety, setTransferSafety] = useState<{ task: SyncTaskItem; view: 'trash' | 'capacity' } | null>(null);
   const [folderTargetsPath, setFolderTargetsPath] = useState<string | null>(null);
 
+  const addBusy = useCallback((key: string) => {
+    setBusySet((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }, []);
+
+  const removeBusy = useCallback((key: string) => {
+    setBusySet((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
   const targetsByLocalPath = useMemo(() => groupTargetsByLocalPath(allTasks), [allTasks]);
 
-  const renderTargetsTag = (task: SyncTaskItem) => {
+  const renderTargetsTag = useCallback((task: SyncTaskItem) => {
     const key = normalizeLocalPath(task.local_path);
     const targets = targetsByLocalPath.get(key);
     if (!targets) return null;
@@ -255,7 +294,7 @@ export default function TaskListTab({
         </Tag>
       </Tooltip>
     );
-  };
+  }, [targetsByLocalPath]);
 
   useEffect(() => {
     setAuditTaskId(null);
@@ -289,8 +328,6 @@ export default function TaskListTab({
     return tasks.find((t) => isTrimAclPermissionError(t.last_error)) ?? null;
   }, [selectedTask, tasks]);
 
-  // Connections whose driver exposes no content hash cannot rely on
-  // size+mtime alone; surface the blind spot on the task page.
   const hashlessRemote = remote.hash_available === false;
   const driverLabel = DRIVER_META[remote.driver]?.label ?? remote.driver;
 
@@ -302,7 +339,7 @@ export default function TaskListTab({
     return map;
   }, [activeTransfers]);
 
-  const renderTaskActivity = (task: SyncTaskItem) => {
+  const renderTaskActivity = useCallback((task: SyncTaskItem) => {
     const isRunning = ['running', 'scanning', 'diffing'].includes(task.status);
     if (!isRunning) return null;
     const transfer = activeTransferByTask.get(task.id);
@@ -319,10 +356,7 @@ export default function TaskListTab({
         </Text>
       );
     }
-    const percent =
-      transfer.bytes_total > 0
-        ? Math.min(100, Math.round((transfer.bytes_done / transfer.bytes_total) * 100))
-        : 0;
+    const percent = calcProgressPercent(transfer.bytes_done, transfer.bytes_total);
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
         <Progress percent={percent} showInfo={false} size="small" />
@@ -337,7 +371,7 @@ export default function TaskListTab({
         </Text>
       </div>
     );
-  };
+  }, [activeTransferByTask]);
 
   const renderLocalScan = (task: SyncTaskItem) =>
     task.last_local_scan ? (
@@ -349,7 +383,29 @@ export default function TaskListTab({
       />
     ) : null;
 
-  const renderEnabledSwitch = (task: SyncTaskItem) => (
+  const handleToggleEnabled = useCallback(async (task: SyncTaskItem, next: boolean) => {
+    setTogglingId(task.id);
+    try {
+      const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(task.status);
+      if (!next && isBusy) {
+        await api.pauseTask(task.id);
+      }
+      await api.updateTask(task.id, { enabled: next });
+      if (next && task.status === 'paused') {
+        await api.resumeTask(task.id);
+      }
+      notify.success(
+        next ? `已启用任务「${task.local_path}」` : `已停用任务「${task.local_path}」`,
+      );
+      onRefresh();
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '切换启用状态失败');
+    } finally {
+      setTogglingId((prev) => (prev === task.id ? null : prev));
+    }
+  }, [onRefresh]);
+
+  const renderEnabledSwitch = useCallback((task: SyncTaskItem) => (
     <Tooltip content="启用后参与自动同步与计划；关闭后任务停用">
       <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex' }}>
         <Switch
@@ -360,9 +416,31 @@ export default function TaskListTab({
         />
       </span>
     </Tooltip>
-  );
+  ), [togglingId, handleToggleEnabled]);
 
-  const renderStatusTag = (task: SyncTaskItem, label: string, tone: StatusTone) => {
+  const handleApproveCircuit = useCallback(async (task: SyncTaskItem, recheck = false) => {
+    const key = `approve:${task.id}`;
+    addBusy(key);
+    try {
+      if (task.delete_plan_id && !recheck) {
+        const result = await api.approveTaskCircuit(task.id, task.delete_plan_id);
+        const planLabel = isMirrorMode(task.mode) ? '镜像计划' : '删除计划';
+        notify.success(result.status === 'queued' ? `已提交${planLabel}，任务已排队` : `已提交${planLabel}，正在重新核对`);
+      } else {
+        const result = await api.runTask(task.id);
+        notify.info(result.status === 'queued' ? '任务已排队，等待重新检查' : '正在重新检查，若仍需确认，请在任务列表查看新计划');
+      }
+      setApprovalTaskId(null);
+      onRefresh();
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : '提交执行计划失败');
+      onRefresh();
+    } finally {
+      removeBusy(key);
+    }
+  }, [addBusy, removeBusy, setApprovalTaskId, onRefresh]);
+
+  const renderStatusTag = useCallback((task: SyncTaskItem, label: string, tone: ReturnType<typeof getTaskStatusTone>) => {
     const tag = <StatusTag label={label} color={STATUS_TONE_TAG_COLOR[tone]} />;
     if (task.status === 'circuit_open') {
       const mirror = isMirrorMode(task.mode);
@@ -374,7 +452,7 @@ export default function TaskListTab({
             theme="solid"
             type="warning"
             icon={task.delete_plan_id ? <IconAlertTriangle /> : <IconSync />}
-            loading={busyKey === `approve:${task.id}`}
+            loading={busySet.has(`approve:${task.id}`)}
             onClick={(event) => {
               event.stopPropagation();
               if (task.delete_plan_id) setApprovalTaskId(task.id);
@@ -401,29 +479,32 @@ export default function TaskListTab({
         <span style={{ display: 'inline-flex' }}>{tag}</span>
       </Tooltip>
     );
-  };
+  }, [busySet, setApprovalTaskId, handleApproveCircuit]);
 
-  const handleDeleteTask = async (target: SyncTaskItem) => {
-    setBusyKey(`delete:${target.id}`);
+  const handleDeleteTask = useCallback(async (target: SyncTaskItem): Promise<boolean> => {
+    const key = `delete:${target.id}`;
+    addBusy(key);
     try {
       await api.deleteTask(target.id);
       notify.success(`已删除任务「${target.local_path}」`);
       onRefresh();
+      return true;
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '删除任务失败');
+      return false;
     } finally {
-      setBusyKey(null);
+      removeBusy(key);
     }
-  };
+  }, [addBusy, removeBusy, onRefresh]);
 
-  const handleConfirmDeleteTask = (target: SyncTaskItem) => {
+  const handleConfirmDeleteTask = useCallback((target: SyncTaskItem) => {
     setConfirmAction({ kind: 'delete', task: target });
-  };
+  }, []);
 
-  const handleTogglePauseTask = async (target: SyncTaskItem) => {
+  const handleTogglePauseTask = useCallback(async (target: SyncTaskItem) => {
     const paused = target.status === 'paused' || !target.enabled;
-    const action = paused ? 'resume' : 'pause';
-    setBusyKey(`${action}:${target.id}`);
+    const key = `${paused ? 'resume' : 'pause'}:${target.id}`;
+    addBusy(key);
     try {
       if (paused) {
         if (!target.enabled) {
@@ -441,12 +522,13 @@ export default function TaskListTab({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '切换任务运行状态失败');
     } finally {
-      setBusyKey(null);
+      removeBusy(key);
     }
-  };
+  }, [addBusy, removeBusy, onRefresh]);
 
-  const handleTriggerSync = async (task: SyncTaskItem) => {
-    setBusyKey(`run:${task.id}`);
+  const handleTriggerSync = useCallback(async (task: SyncTaskItem) => {
+    const key = `run:${task.id}`;
+    addBusy(key);
     try {
       const result = await api.runTask(task.id);
       notify.success(result.status === 'queued'
@@ -456,11 +538,11 @@ export default function TaskListTab({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '触发同步失败');
     } finally {
-      setBusyKey(null);
+      removeBusy(key);
     }
-  };
+  }, [addBusy, removeBusy, onRefresh]);
 
-  const handleTriggerSamplingAudit = (task: SyncTaskItem) => {
+  const handleTriggerSamplingAudit = useCallback((task: SyncTaskItem) => {
     Modal.confirm({
       title: `开始「${task.local_path}」的抽样内容审计？`,
       content:
@@ -468,7 +550,8 @@ export default function TaskListTab({
       okText: '开始抽样审计',
       cancelText: '取消',
       onOk: async () => {
-        setBusyKey(`sample-audit:${task.id}`);
+        const key = `sample-audit:${task.id}`;
+        addBusy(key);
         try {
           await api.startTaskAudit(task.id, { mode: 'sample' });
           notify.success(`已开始「${task.local_path}」的抽样内容审计`);
@@ -478,22 +561,22 @@ export default function TaskListTab({
         } catch (err) {
           notify.error(err instanceof Error ? err.message : '启动抽样审计失败');
         } finally {
-          setBusyKey(null);
+          removeBusy(key);
         }
       },
     });
-  };
+  }, [addBusy, removeBusy, onRefresh]);
 
-  const handleTriggerRescan = (task: SyncTaskItem) => {
+  const handleTriggerRescan = useCallback((task: SyncTaskItem) => {
     setConfirmAction({ kind: 'rescan', task });
-  };
+  }, []);
 
-  const handleOpenAuditHistory = (task: SyncTaskItem) => {
+  const handleOpenAuditHistory = useCallback((task: SyncTaskItem) => {
     setSelectedId(task.id);
     setAuditTaskId(task.id);
-  };
+  }, []);
 
-  const handleTriggerAudit = (task: SyncTaskItem) => {
+  const handleTriggerAudit = useCallback((task: SyncTaskItem) => {
     Modal.confirm({
       title: `开始「${task.local_path}」的哈希校验？`,
       content:
@@ -501,7 +584,8 @@ export default function TaskListTab({
       okText: '开始校验',
       cancelText: '取消',
       onOk: async () => {
-        setBusyKey(`audit:${task.id}`);
+        const key = `audit:${task.id}`;
+        addBusy(key);
         try {
           await api.startTaskAudit(task.id);
           notify.success(`已开始「${task.local_path}」的哈希校验`);
@@ -511,20 +595,21 @@ export default function TaskListTab({
         } catch (err) {
           notify.error(err instanceof Error ? err.message : '启动哈希校验失败');
         } finally {
-          setBusyKey(null);
+          removeBusy(key);
         }
       },
     });
-  };
+  }, [addBusy, removeBusy, onRefresh]);
 
   const handleConfirmAction = async () => {
     if (!confirmAction) return;
     if (confirmAction.kind === 'delete') {
-      await handleDeleteTask(confirmAction.task);
-      setConfirmAction(null);
+      const deleted = await handleDeleteTask(confirmAction.task);
+      if (deleted) setConfirmAction(null);
       return;
     }
-    setBusyKey(`rescan:${confirmAction.task.id}`);
+    const key = `rescan:${confirmAction.task.id}`;
+    addBusy(key);
     try {
       const result = await api.rescanTask(confirmAction.task.id);
       notify.success(result.status === 'queued'
@@ -534,55 +619,126 @@ export default function TaskListTab({
     } catch (err) {
       notify.error(err instanceof Error ? err.message : '触发全量重扫失败');
     } finally {
-      setBusyKey(null);
+      removeBusy(key);
       setConfirmAction(null);
     }
   };
 
-  const handleApproveCircuit = async (task: SyncTaskItem, recheck = false) => {
-    setBusyKey(`approve:${task.id}`);
-    try {
-      if (task.delete_plan_id && !recheck) {
-        const result = await api.approveTaskCircuit(task.id, task.delete_plan_id);
-        const planLabel = isMirrorMode(task.mode) ? '镜像计划' : '删除计划';
-        notify.success(result.status === 'queued' ? `已提交${planLabel}，任务已排队` : `已提交${planLabel}，正在重新核对`);
-      } else {
-        const result = await api.runTask(task.id);
-        notify.info(result.status === 'queued' ? '任务已排队，等待重新检查' : '正在重新检查，若仍需确认，请在任务列表查看新计划');
-      }
-      setApprovalTaskId(null);
-      onRefresh();
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '提交执行计划失败');
-      onRefresh();
-    } finally {
-      setBusyKey(null);
-    }
-  };
+  const renderTaskActionMenu = useCallback((
+    record: SyncTaskItem,
+    { compact }: { compact: boolean },
+  ) => {
+    const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(record.status);
+    const isPaused = record.status === 'paused' || !record.enabled;
+    return (
+      <Dropdown.Menu>
+        {!compact && (
+          <Dropdown.Item
+            icon={<IconSync />}
+            disabled={isBusy}
+            onClick={() => {
+              setSelectedId(record.id);
+              void handleTriggerSync(record);
+            }}
+          >
+            立即同步
+          </Dropdown.Item>
+        )}
+        <Dropdown.Item
+          icon={<IconBeaker />}
+          onClick={() => setDryRunTask(record)}
+        >
+          试运行
+        </Dropdown.Item>
+        <Dropdown.Item
+          icon={<IconRedo />}
+          disabled={isBusy}
+          onClick={() => {
+            setSelectedId(record.id);
+            handleTriggerRescan(record);
+          }}
+        >
+          全量重扫
+        </Dropdown.Item>
+        <Dropdown.Item
+          icon={<IconVerify />}
+          disabled={isBusy || Boolean(record.audit_running)}
+          onClick={() => {
+            setSelectedId(record.id);
+            handleTriggerAudit(record);
+          }}
+        >
+          哈希校验
+        </Dropdown.Item>
+        {hashlessRemote && (
+          <Dropdown.Item
+            icon={<IconSearch />}
+            disabled={isBusy || Boolean(record.audit_running)}
+            onClick={() => {
+              setSelectedId(record.id);
+              handleTriggerSamplingAudit(record);
+            }}
+          >
+            抽样审计
+          </Dropdown.Item>
+        )}
+        <Dropdown.Item
+          icon={<IconHistory />}
+          onClick={() => {
+            setSelectedId(record.id);
+            handleOpenAuditHistory(record);
+          }}
+        >
+          校验历史
+        </Dropdown.Item>
+        <Dropdown.Item
+          icon={<IconArchive />}
+          onClick={() => setTransferSafety({ task: record, view: 'trash' })}
+        >
+          本地回收站
+        </Dropdown.Item>
+        <Dropdown.Item
+          icon={<IconServer />}
+          onClick={() => setTransferSafety({ task: record, view: 'capacity' })}
+        >
+          传输空间
+        </Dropdown.Item>
+        {!compact && (
+          <Dropdown.Item
+            icon={isPaused ? <IconPlay /> : <IconPause />}
+            onClick={() => {
+              setSelectedId(record.id);
+              void handleTogglePauseTask(record);
+            }}
+          >
+            {isPaused ? '恢复' : '暂停'}
+          </Dropdown.Item>
+        )}
+        <Dropdown.Divider />
+        <Dropdown.Item
+          type="danger"
+          icon={<IconDelete />}
+          onClick={() => {
+            setSelectedId(record.id);
+            handleConfirmDeleteTask(record);
+          }}
+        >
+          {compact ? '删除任务' : '删除'}
+        </Dropdown.Item>
+      </Dropdown.Menu>
+    );
+  }, [
+    hashlessRemote,
+    handleTriggerSync,
+    handleTriggerRescan,
+    handleTriggerAudit,
+    handleTriggerSamplingAudit,
+    handleOpenAuditHistory,
+    handleTogglePauseTask,
+    handleConfirmDeleteTask,
+  ]);
 
-  const handleToggleEnabled = async (task: SyncTaskItem, next: boolean) => {
-    setTogglingId(task.id);
-    try {
-      const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(task.status);
-      if (!next && isBusy) {
-        await api.pauseTask(task.id);
-      }
-      await api.updateTask(task.id, { enabled: next });
-      if (next && task.status === 'paused') {
-        await api.resumeTask(task.id);
-      }
-      notify.success(
-        next ? `已启用任务「${task.local_path}」` : `已停用任务「${task.local_path}」`,
-      );
-      onRefresh();
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '切换启用状态失败');
-    } finally {
-      setTogglingId((prev) => (prev === task.id ? null : prev));
-    }
-  };
-
-  const columns: ColumnProps<SyncTaskItem>[] = [
+  const columns = useMemo<ColumnProps<SyncTaskItem>[]>(() => [
     {
       title: '同步目录',
       dataIndex: 'local_path',
@@ -645,16 +801,8 @@ export default function TaskListTab({
       dataIndex: 'status',
       width: 320,
       render: (status: string, record) => {
-        const isRun = ['running', 'scanning', 'diffing'].includes(status);
-        const isErr = status === 'circuit_open' || status === 'error' || status === 'auth_expired';
-        const isPaused = status === 'paused' || !record.enabled;
-        const tone: StatusTone = isErr
-          ? 'error'
-          : isRun
-            ? 'syncing'
-            : isPaused
-              ? 'paused'
-              : 'normal';
+        const tone = getTaskStatusTone(status, record.enabled);
+        const isErr = tone === 'error';
         const statusLabel =
           status === 'paused' && record.enabled
             ? '已暂停（已启用）'
@@ -672,69 +820,24 @@ export default function TaskListTab({
                 </Tag>
               )}
               {isAclError ? (
-                <Popover
-                  trigger="click"
-                  position="bottomLeft"
+                <ErrorDetailPopover
+                  variant="tag"
+                  label="权限排查"
+                  title={`任务权限异常（${record.local_path}）`}
+                  message={record.last_error}
+                  localPath={record.local_path}
                   stopPropagation
-                  content={
-                    <div
-                      style={{
-                        maxWidth: 'min(480px, calc(100vw - 32px))',
-                        padding: '10px 12px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8,
-                      }}
-                    >
-                      <Text strong type="danger" size="small">
-                        任务权限异常（{record.local_path}）
-                      </Text>
-                      <div
-                        className="cs-code"
-                        style={{
-                          maxHeight: 160,
-                          overflowY: 'auto',
-                          whiteSpace: 'pre-wrap',
-                          wordBreak: 'break-all',
-                          color: 'var(--semi-color-danger)',
-                        }}
-                      >
-                        {record.last_error}
-                      </div>
-                      <TrimAclHint
-                        error={record.last_error}
-                        localPath={record.local_path}
-                        compact
-                      />
-                    </div>
-                  }
-                >
-                  <Tag
-                    size="small"
-                    color="amber"
-                    type="light"
-                    style={{ cursor: 'pointer', flexShrink: 0 }}
-                  >
-                    权限排查
-                  </Tag>
-                </Popover>
+                />
               ) : (
                 hasError && (
-                  <Tooltip
-                    content={
-                      <div style={{ maxWidth: 340, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                        {record.last_error}
-                      </div>
-                    }
-                  >
-                    <IconInfoCircle
-                      size="small"
-                      style={{
-                        color: isErr ? 'var(--semi-color-danger)' : 'var(--semi-color-text-2)',
-                        cursor: 'help',
-                      }}
-                    />
-                  </Tooltip>
+                  <ErrorDetailPopover
+                    variant="icon"
+                    title="任务异常详情"
+                    message={record.last_error}
+                    localPath={record.local_path}
+                    iconTone={isErr ? 'danger' : 'muted'}
+                    stopPropagation
+                  />
                 )
               )}
             </Space>
@@ -767,160 +870,83 @@ export default function TaskListTab({
       dataIndex: 'id',
       width: 116,
       align: 'right',
-      render: (_id: string, record) => {
-        const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(record.status);
-        const isPaused = record.status === 'paused' || !record.enabled;
-        return (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
+      render: (_id: string, record) => (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
+        >
+          <Tooltip content="编辑任务">
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconEdit />}
+              aria-label="编辑任务"
+              onClick={() => {
+                setSelectedId(record.id);
+                onEditTask(record);
+              }}
+            />
+          </Tooltip>
+          <Dropdown
+            trigger="click"
+            position="bottomRight"
+            render={renderTaskActionMenu(record, { compact: false })}
           >
-            <Tooltip content="编辑任务">
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                icon={<IconEdit />}
-                aria-label="编辑任务"
-                onClick={() => {
-                  setSelectedId(record.id);
-                  onEditTask(record);
-                }}
-              />
-            </Tooltip>
-            <Dropdown
-              trigger="click"
-              position="bottomRight"
-              render={
-                <Dropdown.Menu>
-                  <Dropdown.Item
-                    icon={<IconSync />}
-                    disabled={isBusy}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      void handleTriggerSync(record);
-                    }}
-                  >
-                    立即同步
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={<IconBeaker />}
-                    onClick={() => setDryRunTask(record)}
-                  >
-                    试运行
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={<IconRedo />}
-                    disabled={isBusy}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      handleTriggerRescan(record);
-                    }}
-                  >
-                    全量重扫
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={<IconVerify />}
-                    disabled={isBusy || Boolean(record.audit_running)}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      handleTriggerAudit(record);
-                    }}
-                  >
-                    哈希校验
-                  </Dropdown.Item>
-                  {hashlessRemote && (
-                    <Dropdown.Item
-                      icon={<IconSearch />}
-                      disabled={isBusy || Boolean(record.audit_running)}
-                      onClick={() => {
-                        setSelectedId(record.id);
-                        handleTriggerSamplingAudit(record);
-                      }}
-                    >
-                      抽样审计
-                    </Dropdown.Item>
-                  )}
-                  <Dropdown.Item
-                    icon={<IconHistory />}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      handleOpenAuditHistory(record);
-                    }}
-                  >
-                    校验历史
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={<IconArchive />}
-                    onClick={() => setTransferSafety({ task: record, view: 'trash' })}
-                  >
-                    本地回收站
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={<IconServer />}
-                    onClick={() => setTransferSafety({ task: record, view: 'capacity' })}
-                  >
-                    传输空间
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    icon={isPaused ? <IconPlay /> : <IconPause />}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      void handleTogglePauseTask(record);
-                    }}
-                  >
-                    {isPaused ? '恢复' : '暂停'}
-                  </Dropdown.Item>
-                  <Dropdown.Divider />
-                  <Dropdown.Item
-                    type="danger"
-                    icon={<IconDelete />}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      handleConfirmDeleteTask(record);
-                    }}
-                  >
-                    删除
-                  </Dropdown.Item>
-                </Dropdown.Menu>
-              }
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconMore />}
+              loading={isTaskMenuBusy(busySet, record.id, true)}
             >
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                icon={<IconMore />}
-                loading={
-                  busyKey === `run:${record.id}` ||
-                  busyKey === `rescan:${record.id}` ||
-                  busyKey === `pause:${record.id}` ||
-                  busyKey === `resume:${record.id}` ||
-                  busyKey === `delete:${record.id}`
-                }
-              >
-                更多
-              </Button>
-            </Dropdown>
-          </div>
-        );
-      },
+              更多
+            </Button>
+          </Dropdown>
+        </div>
+      ),
     },
-  ];
+  ], [
+    showDragHandles,
+    remote.crypt_enabled,
+    hashlessRemote,
+    renderTargetsTag,
+    renderStatusTag,
+    renderTaskActivity,
+    renderEnabledSwitch,
+    renderTaskActionMenu,
+    busySet,
+    onEditTask,
+  ]);
+
+  const confirmBusy = Boolean(confirmAction) && busySet.has(`${confirmAction?.kind}:${confirmAction?.task.id}`);
 
   const content = (
     <div className="cs-stack">
       {approvalTask && (
-        <TaskPlanModal key={approvalTask.delete_plan_id ?? approvalTask.id} taskId={approvalTask.id} planId={approvalTask.delete_plan_id}
-          title={isMirrorMode(approvalTask.mode) ? '确认镜像同步' : '确认同步计划'} reason={approvalTask.last_error}
+        <TaskPlanModal
+          key={approvalTask.delete_plan_id ?? approvalTask.id}
+          taskId={approvalTask.id}
+          planId={approvalTask.delete_plan_id}
+          title={isMirrorMode(approvalTask.mode) ? '确认镜像同步' : '确认同步计划'}
+          reason={approvalTask.last_error}
           paths={`${approvalTask.local_path} ${getSyncDirectionArrow(approvalTask.mode)} ${remote.name} ${approvalTask.remote_path}`}
-          approving={busyKey === `approve:${approvalTask.id}`}
+          approving={busySet.has(`approve:${approvalTask.id}`)}
           onApprove={approvalTask.delete_plan_id ? () => void handleApproveCircuit(approvalTask) : undefined}
           onRecheck={() => void handleApproveCircuit(approvalTask, true)}
-          onClose={() => setApprovalTaskId(null)} onDiscarded={onRefresh} />
+          onClose={() => setApprovalTaskId(null)}
+          onDiscarded={onRefresh}
+        />
       )}
       {dryRunTask && (
-        <TaskPlanModal key={`dry:${dryRunTask.id}`} taskId={dryRunTask.id} title="试运行计划" dryRun
-          onClose={() => setDryRunTask(null)} onDiscarded={onRefresh} />
+        <TaskPlanModal
+          key={`dry:${dryRunTask.id}`}
+          taskId={dryRunTask.id}
+          title="试运行计划"
+          dryRun
+          onClose={() => setDryRunTask(null)}
+          onDiscarded={onRefresh}
+        />
       )}
 
       {hashlessRemote && (
@@ -959,11 +985,7 @@ export default function TaskListTab({
         bodyStyle={{ padding: 0 }}
       >
         {loading && tasks.length === 0 ? (
-          showCardLayout ? (
-            <ListSkeleton rows={4} />
-          ) : (
-            <TableSkeleton rows={4} />
-          )
+          showCardLayout ? <ListSkeleton rows={4} /> : <TableSkeleton rows={4} />
         ) : showCardLayout ? (
           tasks.length === 0 ? (
             <EmptyState
@@ -971,265 +993,174 @@ export default function TaskListTab({
               title="该连接下尚无同步任务"
             />
           ) : (
-              <List
-                size="small"
-                split
-                dataSource={orderedTasks}
-                renderItem={(record) => {
-                  const isSelected = selectedTask?.id === record.id;
-                  const isRun = ['running', 'scanning', 'diffing'].includes(record.status);
-                  const isBusy = isRun || record.status === 'queued';
-                  const isErr =
-                    record.status === 'circuit_open' ||
-                    record.status === 'error' ||
-                    record.status === 'auth_expired';
-                  const isPaused = record.status === 'paused' || !record.enabled;
-                  const tone: StatusTone = isErr
-                    ? 'error'
-                    : isRun
-                      ? 'syncing'
-                      : isPaused
-                        ? 'paused'
-                        : 'normal';
-                  const hasError = Boolean(record.last_error && record.last_error.trim());
+            <List
+              size="small"
+              split
+              dataSource={orderedTasks}
+              renderItem={(record) => {
+                const isSelected = selectedTask?.id === record.id;
+                const isBusy = ['queued', 'running', 'scanning', 'diffing'].includes(record.status);
+                const tone = getTaskStatusTone(record.status, record.enabled);
+                const isPaused = record.status === 'paused' || !record.enabled;
+                const hasError = Boolean(record.last_error && record.last_error.trim());
 
-                  return (
-                    <SortableTaskCard
-                      key={record.id}
-                      taskId={record.id}
-                      className={`cs-mobile-card-item ${isSelected ? 'cs-mobile-card-item-selected' : ''}`}
-                      onClick={() => setSelectedId(record.id)}
-                      main={
-                        <div className="cs-mobile-card-body">
-                          <div className="cs-mobile-card-row">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-                              {showDragHandles && <TaskDragHandle task={record} />}
-                              <IconFolder style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
-                              <Text
-                                strong
-                                className="cs-mono"
-                                ellipsis={{ showTooltip: false }}
-                                style={{ minWidth: 0 }}
-                              >
-                                {record.local_path}
-                              </Text>
-                              {renderTargetsTag(record)}
-                              {remote.crypt_enabled && (
-                                <IconLock size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
-                              )}
-                            </div>
-                            <span style={{ flexShrink: 0 }}>{renderEnabledSwitch(record)}</span>
-                          </div>
-
-                          <Text
-                            size="small"
-                            type="secondary"
-                            className="cs-mono"
-                            style={{ wordBreak: 'break-all' }}
-                          >
-                            {getSyncDirectionArrow(record.mode)} {record.remote_path}
-                          </Text>
-
-                          <Space spacing={6} wrap>
-                            <Tag size="small" color={isMirrorMode(record.mode) ? 'orange' : 'grey'} type="light">
-                              {SYNOLOGY_MODE_LABELS[record.mode]?.short ?? record.mode}
-                            </Tag>
-                            {renderStatusTag(
-                              record,
-                              record.status === 'paused' && record.enabled
-                                ? '已暂停（已启用）'
-                                : getStatusTagMeta(record.status).label,
-                              tone,
-                            )}
-                            {record.audit_running && (
-                              <Tag size="small" color="blue" type="light">
-                                哈希校验中
-                              </Tag>
-                            )}
-                            {hashlessRemote && (
-                              <Tooltip content="此云盘不提供文件内容哈希；同大小同修改时间的内容替换可能被漏检。">
-                                <Tag size="small" color="amber" type="light">
-                                  无内容哈希
-                                </Tag>
-                              </Tooltip>
-                            )}
-                            <Text size="small" type="tertiary" className="cs-mono">
-                              {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
+                return (
+                  <SortableTaskCard
+                    key={record.id}
+                    taskId={record.id}
+                    className={`cs-mobile-card-item ${isSelected ? 'cs-mobile-card-item-selected' : ''}`}
+                    onClick={() => setSelectedId(record.id)}
+                    main={
+                      <div className="cs-mobile-card-body">
+                        <div className="cs-mobile-card-row">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                            {showDragHandles && <TaskDragHandle task={record} />}
+                            <IconFolder style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
+                            <Text
+                              strong
+                              className="cs-mono"
+                              ellipsis={{ showTooltip: false }}
+                              style={{ minWidth: 0 }}
+                            >
+                              {record.local_path}
                             </Text>
-                            {renderLocalScan(record)}
-                          </Space>
-
-                          {record.last_local_scan?.reason && (
-                            <Text size="small" type="tertiary" style={{ wordBreak: 'break-word' }}>
-                              扫描原因：{record.last_local_scan.reason}
-                            </Text>
-                          )}
-
-                          {renderTaskActivity(record)}
-
-                          <Text size="small" type="tertiary">
-                            删除：{DELETE_POLICY_LABELS[record.delete_policy] ?? record.delete_policy} · 冲突：
-                            {CONFLICT_POLICY_LABELS[record.conflict_policy] ?? record.conflict_policy}
-                          </Text>
-
-                          {hasError && (
-                            <>
-                              <Text size="small" type="danger" style={{ wordBreak: 'break-word' }}>
-                                {record.last_error}
-                              </Text>
-                              <TrimAclHint
-                                error={record.last_error}
-                                localPath={record.local_path}
-                                compact
-                              />
-                            </>
-                          )}
-
-                          <div
-                            className="cs-mobile-card-actions"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="primary"
-                              icon={<IconSync />}
-                              disabled={isBusy}
-                              loading={busyKey === `run:${record.id}`}
-                              onClick={() => {
-                                setSelectedId(record.id);
-                                void handleTriggerSync(record);
-                              }}
-                            >
-                              同步
-                            </Button>
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="tertiary"
-                              icon={<IconEdit />}
-                              onClick={() => {
-                                setSelectedId(record.id);
-                                onEditTask(record);
-                              }}
-                            >
-                              编辑
-                            </Button>
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="tertiary"
-                              icon={isPaused ? <IconPlay /> : <IconPause />}
-                              loading={
-                                busyKey === `pause:${record.id}` ||
-                                busyKey === `resume:${record.id}`
-                              }
-                              onClick={() => {
-                                setSelectedId(record.id);
-                                void handleTogglePauseTask(record);
-                              }}
-                            >
-                              {isPaused ? '恢复' : '暂停'}
-                            </Button>
-                            <Dropdown
-                              trigger="click"
-                              position="bottomRight"
-                              render={
-                                <Dropdown.Menu>
-                                  <Dropdown.Item
-                                    icon={<IconBeaker />}
-                                    onClick={() => setDryRunTask(record)}
-                                  >
-                                    试运行
-                                  </Dropdown.Item>
-                                  <Dropdown.Item
-                                    icon={<IconRedo />}
-                                    disabled={isBusy}
-                                    onClick={() => {
-                                      setSelectedId(record.id);
-                                      handleTriggerRescan(record);
-                                    }}
-                                  >
-                                    全量重扫
-                                  </Dropdown.Item>
-                                  <Dropdown.Item
-                                    icon={<IconVerify />}
-                                    disabled={isBusy || Boolean(record.audit_running)}
-                                    onClick={() => {
-                                      setSelectedId(record.id);
-                                      handleTriggerAudit(record);
-                                    }}
-                                  >
-                                    哈希校验
-                                  </Dropdown.Item>
-                                  {hashlessRemote && (
-                                    <Dropdown.Item
-                                      icon={<IconSearch />}
-                                      disabled={isBusy || Boolean(record.audit_running)}
-                                      onClick={() => {
-                                        setSelectedId(record.id);
-                                        handleTriggerSamplingAudit(record);
-                                      }}
-                                    >
-                                      抽样审计
-                                    </Dropdown.Item>
-                                  )}
-                                  <Dropdown.Item
-                                    icon={<IconHistory />}
-                                    onClick={() => {
-                                      setSelectedId(record.id);
-                                      handleOpenAuditHistory(record);
-                                    }}
-                                  >
-                                    校验历史
-                                  </Dropdown.Item>
-                                  <Dropdown.Item
-                                    icon={<IconArchive />}
-                                    onClick={() => setTransferSafety({ task: record, view: 'trash' })}
-                                  >
-                                    本地回收站
-                                  </Dropdown.Item>
-                                  <Dropdown.Item
-                                    icon={<IconServer />}
-                                    onClick={() => setTransferSafety({ task: record, view: 'capacity' })}
-                                  >
-                                    传输空间
-                                  </Dropdown.Item>
-                                  <Dropdown.Divider />
-                                  <Dropdown.Item
-                                    type="danger"
-                                    icon={<IconDelete />}
-                                    onClick={() => {
-                                      setSelectedId(record.id);
-                                      handleConfirmDeleteTask(record);
-                                    }}
-                                  >
-                                    删除任务
-                                  </Dropdown.Item>
-                                </Dropdown.Menu>
-                              }
-                            >
-                              <Button
-                                size="small"
-                                theme="light"
-                                type="tertiary"
-                                loading={
-                                  busyKey === `rescan:${record.id}` ||
-                                  busyKey === `delete:${record.id}`
-                                }
-                                icon={<IconChevronDown />}
-                                iconPosition="right"
-                              >
-                                更多
-                              </Button>
-                            </Dropdown>
+                            {renderTargetsTag(record)}
+                            {remote.crypt_enabled && (
+                              <IconLock size="small" style={{ color: 'var(--semi-color-text-2)', flexShrink: 0 }} />
+                            )}
                           </div>
+                          <span style={{ flexShrink: 0 }}>{renderEnabledSwitch(record)}</span>
                         </div>
-                      }
-                    />
-                  );
-                }}
-              />
+
+                        <Text
+                          size="small"
+                          type="secondary"
+                          className="cs-mono"
+                          style={{ wordBreak: 'break-all' }}
+                        >
+                          {getSyncDirectionArrow(record.mode)} {record.remote_path}
+                        </Text>
+
+                        <Space spacing={6} wrap>
+                          <Tag size="small" color={isMirrorMode(record.mode) ? 'orange' : 'grey'} type="light">
+                            {SYNOLOGY_MODE_LABELS[record.mode]?.short ?? record.mode}
+                          </Tag>
+                          {renderStatusTag(
+                            record,
+                            record.status === 'paused' && record.enabled
+                              ? '已暂停（已启用）'
+                              : getStatusTagMeta(record.status).label,
+                            tone,
+                          )}
+                          {record.audit_running && (
+                            <Tag size="small" color="blue" type="light">
+                              哈希校验中
+                            </Tag>
+                          )}
+                          {hashlessRemote && (
+                            <Tooltip content="此云盘不提供文件内容哈希；同大小同修改时间的内容替换可能被漏检。">
+                              <Tag size="small" color="amber" type="light">
+                                无内容哈希
+                              </Tag>
+                            </Tooltip>
+                          )}
+                          <Text size="small" type="tertiary" className="cs-mono">
+                            {record.last_sync_at ? formatTimestamp(record.last_sync_at) : '尚未同步'}
+                          </Text>
+                          {renderLocalScan(record)}
+                        </Space>
+
+                        {record.last_local_scan?.reason && (
+                          <Text size="small" type="tertiary" style={{ wordBreak: 'break-word' }}>
+                            扫描原因：{record.last_local_scan.reason}
+                          </Text>
+                        )}
+
+                        {renderTaskActivity(record)}
+
+                        <Text size="small" type="tertiary">
+                          删除：{DELETE_POLICY_LABELS[record.delete_policy] ?? record.delete_policy} · 冲突：
+                          {CONFLICT_POLICY_LABELS[record.conflict_policy] ?? record.conflict_policy}
+                        </Text>
+
+                        {hasError && (
+                          <ErrorDetailPopover
+                            title={`任务异常（${record.local_path}）`}
+                            message={record.last_error}
+                            localPath={record.local_path}
+                            stopPropagation
+                          />
+                        )}
+
+                        <div
+                          className="cs-mobile-card-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="primary"
+                            icon={<IconSync />}
+                            disabled={isBusy}
+                            loading={busySet.has(`run:${record.id}`)}
+                            onClick={() => {
+                              setSelectedId(record.id);
+                              void handleTriggerSync(record);
+                            }}
+                          >
+                            同步
+                          </Button>
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={<IconEdit />}
+                            onClick={() => {
+                              setSelectedId(record.id);
+                              onEditTask(record);
+                            }}
+                          >
+                            编辑
+                          </Button>
+                          <Button
+                            size="small"
+                            theme="light"
+                            type="tertiary"
+                            icon={isPaused ? <IconPlay /> : <IconPause />}
+                            loading={
+                              busySet.has(`pause:${record.id}`) ||
+                              busySet.has(`resume:${record.id}`)
+                            }
+                            onClick={() => {
+                              setSelectedId(record.id);
+                              void handleTogglePauseTask(record);
+                            }}
+                          >
+                            {isPaused ? '恢复' : '暂停'}
+                          </Button>
+                          <Dropdown
+                            trigger="click"
+                            position="bottomRight"
+                            render={renderTaskActionMenu(record, { compact: true })}
+                          >
+                            <Button
+                              size="small"
+                              theme="light"
+                              type="tertiary"
+                              loading={isTaskMenuBusy(busySet, record.id, false)}
+                              icon={<IconChevronDown />}
+                              iconPosition="right"
+                            >
+                              更多
+                            </Button>
+                          </Dropdown>
+                        </div>
+                      </div>
+                    }
+                  />
+                );
+              }}
+            />
           )
         ) : (
           <Table
@@ -1237,7 +1168,7 @@ export default function TaskListTab({
             rowKey="id"
             columns={columns}
             dataSource={orderedTasks}
-            components={{ body: { row: SortableTaskRow } }}
+            components={TABLE_COMPONENTS}
             pagination={false}
             scroll={{ x: 'max(100%, 680px)' }}
             empty={
@@ -1263,24 +1194,22 @@ export default function TaskListTab({
         placement="right"
         width="min(520px, 100vw)"
         className="cs-app-drawer"
-        onCancel={
-          confirmAction && busyKey === `${confirmAction.kind}:${confirmAction.task.id}`
-            ? undefined
-            : () => setConfirmAction(null)
-        }
+        onCancel={confirmBusy ? undefined : () => setConfirmAction(null)}
         footer={
           <div className="cs-modal-footer">
             <Space spacing={8}>
-              <Button theme="borderless" type="tertiary" onClick={() => setConfirmAction(null)}>
+              <Button
+                theme="borderless"
+                type="tertiary"
+                disabled={confirmBusy}
+                onClick={() => setConfirmAction(null)}
+              >
                 取消
               </Button>
               <Button
                 theme="solid"
                 type={confirmAction?.kind === 'delete' ? 'danger' : 'primary'}
-                loading={
-                  Boolean(confirmAction) &&
-                  busyKey === `${confirmAction?.kind}:${confirmAction?.task.id}`
-                }
+                loading={confirmBusy}
                 onClick={() => void handleConfirmAction()}
               >
                 {confirmAction?.kind === 'delete' ? '确认删除' : '确认重扫'}
@@ -1311,24 +1240,34 @@ export default function TaskListTab({
         )}
       </SideSheet>
 
-      <LocalFolderTargetsSheet
-        visible={Boolean(folderTargetsPath)}
-        localPath={folderTargetsPath}
-        targets={folderTargetsPath ? targetsByLocalPath.get(folderTargetsPath) ?? [] : []}
-        remotes={remotes}
-        taskProgress={taskProgress}
-        activeTransfers={activeTransfers}
-        onClose={() => setFolderTargetsPath(null)}
-      />
+      {folderTargetsPath && (
+        <LocalFolderTargetsSheet
+          visible
+          localPath={folderTargetsPath}
+          targets={targetsByLocalPath.get(folderTargetsPath) ?? []}
+          remotes={remotes}
+          taskProgress={taskProgress}
+          activeTransfers={activeTransfers}
+          onClose={() => setFolderTargetsPath(null)}
+        />
+      )}
 
-      <AuditHistoryModal
-        visible={Boolean(auditTask)}
-        task={auditTask}
-        onClose={() => setAuditTaskId(null)}
-        onChanged={onRefresh}
-      />
+      {auditTask && (
+        <AuditHistoryModal
+          visible
+          task={auditTask}
+          onClose={() => setAuditTaskId(null)}
+          onChanged={onRefresh}
+        />
+      )}
+
       {transferSafety && (
-        <TaskTransferSafetyModal task={transferSafety.task} view={transferSafety.view} onClose={() => setTransferSafety(null)} onChanged={onRefresh} />
+        <TaskTransferSafetyModal
+          task={transferSafety.task}
+          view={transferSafety.view}
+          onClose={() => setTransferSafety(null)}
+          onChanged={onRefresh}
+        />
       )}
     </div>
   );
@@ -1344,7 +1283,7 @@ export default function TaskListTab({
         },
       }}
     >
-      <SortableContext items={orderedTasks} strategy={verticalListSortingStrategy} disabled={savingTaskOrder}>
+      <SortableContext items={orderedTaskIds} strategy={verticalListSortingStrategy} disabled={savingTaskOrder}>
         {content}
       </SortableContext>
     </DndContext>

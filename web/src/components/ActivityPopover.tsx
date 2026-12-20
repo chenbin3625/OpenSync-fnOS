@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Button,
@@ -27,7 +27,7 @@ import {
 } from '../lib/api';
 import type { SpeedSample } from '../lib/ws';
 import { ACTION_TYPE_TEXT } from '../lib/cloudsync';
-import { formatBytes, formatDuration, formatSpeed, formatTimestamp } from '../lib/format';
+import { formatBytes, formatDuration, formatShortTime, formatSpeed } from '../lib/format';
 import { useViewport } from '../lib/useViewport';
 import { ListSkeleton } from './SemiFeedback';
 import SpeedChart from './SpeedChart';
@@ -42,13 +42,7 @@ export interface ActivityPopoverProps {
   tasks: SyncTaskItem[];
 }
 
-function formatShortLogTime(ts: number): string {
-  const full = formatTimestamp(ts);
-  if (full === '—') return '—';
-  return full.length >= 19 ? full.slice(11, 19) : full;
-}
-
-export default function ActivityPopover({
+export default memo(function ActivityPopover({
   stats,
   speedHistory,
   activeTransfers,
@@ -118,7 +112,7 @@ export default function ActivityPopover({
   const recentLogs = recentLogsPage?.items ?? [];
   const visibleTransfers = activeTransfers.slice(0, 4);
 
-  const popoverContent = (
+  const popoverContent = open ? (
     <div className="cs-popover-body">
       <div className="cs-popover-head">
         <Space spacing={8} align="center">
@@ -170,7 +164,7 @@ export default function ActivityPopover({
               size="small"
               bordered
               dataSource={visibleTransfers}
-              renderItem={(tr, idx) => {
+              renderItem={(tr) => {
                 const pct =
                   tr.bytes_total > 0
                     ? Math.min(100, Math.round((tr.bytes_done / tr.bytes_total) * 100))
@@ -184,7 +178,7 @@ export default function ActivityPopover({
 
                 return (
                   <List.Item
-                    key={`${tr.task_id}-${tr.rel_path}-${idx}`}
+                    key={`${tr.task_id}-${tr.rel_path}-${tr.direction}`}
                     style={{ padding: '7px 10px' }}
                     main={
                       <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -278,7 +272,7 @@ export default function ActivityPopover({
                               )}
                             </Space>
                             <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                              {formatShortLogTime(log.created_at)}
+                              {formatShortTime(log.created_at)}
                             </Text>
                           </div>
                           <Text
@@ -314,7 +308,7 @@ export default function ActivityPopover({
                     extra={
                       isMobile ? undefined : (
                         <Text size="small" type="tertiary" className="cs-mono" style={{ flexShrink: 0 }}>
-                          {formatShortLogTime(log.created_at)}
+                          {formatShortTime(log.created_at)}
                         </Text>
                       )
                     }
@@ -326,7 +320,7 @@ export default function ActivityPopover({
         </div>
       </div>
     </div>
-  );
+  ) : null;
 
   const triggerButton = (
     <Button
@@ -405,4 +399,4 @@ export default function ActivityPopover({
       {triggerButton}
     </Popover>
   );
-}
+});

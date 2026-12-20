@@ -1,115 +1,8 @@
 import assert from 'node:assert/strict';
-import { before, after, test } from 'node:test';
-import { build } from 'vite';
-import { chromium } from 'playwright-core';
+import { test } from 'node:test';
+import { createBrowserHarness, makeRemote, makeTask, waitForRender } from './browser-harness.mjs';
 
-let browser, script;
-before(async () => {
-  const bundle = await build({
-    configFile: false,
-    logLevel: 'error',
-    plugins: [{
-      name: 'omit-help-content',
-      enforce: 'pre',
-      load(id) {
-        if (id.endsWith('.md?raw')) return 'export default ""';
-      },
-    }],
-    define: { 'process.env.NODE_ENV': '"production"' },
-    build: {
-      write: false,
-      minify: false,
-      lib: { entry: 'tests/regression-fixture.tsx', formats: ['iife'], name: 'regressionFixture' },
-      rollupOptions: { output: { inlineDynamicImports: true } },
-    },
-  });
-  script = bundle[0].output.find((item) => item.type === 'chunk').code;
-  browser = await chromium.launch();
-});
-after(async () => browser?.close());
-
-async function setup(t, respond = () => undefined) {
-  const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = [];
-  page.on('pageerror', (err) => errors.push(err.stack ?? err.message));
-  t.after(async () => {
-    await page.close();
-    assert.deepEqual(errors, []);
-  });
-  await page.route('**/*', async (route) => {
-    const req = route.request();
-    const path = new URL(req.url()).pathname;
-    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' });
-    if (path.endsWith('/system/health')) return route.fulfill({ json: { data: { tasks: [] } } });
-    if (path.endsWith('/system/pending')) return route.fulfill({ json: { data: { items: [], count: 0 } } });
-    if (path.endsWith('/system/info')) {
-      return route.fulfill({
-        json: {
-          data: {
-            version: '1.0.0',
-            uptime_sec: 100,
-            os: 'linux',
-            arch: 'amd64',
-            go_version: 'go1.24',
-            db: { file_size_bytes: 1024, journal_mode: 'wal', open_conflicts: 0 },
-            fnos: { authorized_roots: ['/vol1'] },
-          },
-        },
-      });
-    }
-    if (path.endsWith('/system/stats')) return route.fulfill({ json: { data: {} } });
-    if (path.endsWith('/system/update')) return route.fulfill({ json: { data: { current_version: '1.0.0', has_update: false } } });
-    if (path.endsWith('/file-categories')) return route.fulfill({ json: { data: [] } });
-    if (path.endsWith('/config/auto-backup')) {
-      return route.fulfill({
-        json: { data: { enabled: false, path: '', interval_hours: 24, retain: 5, last_success_at: 0, last_export_at: 0, passphrase_configured: false, backups: [] } },
-      });
-    }
-    const response = await respond(req, path);
-    await route.fulfill(response ?? { json: { data: [] } });
-  });
-  await page.goto('http://opensync.test/');
-  await page.addScriptTag({ content: script });
-  return page;
-}
-
-const makeRemote = (id, overrides = {}) => ({
-  id,
-  name: id,
-  driver: 'webdav',
-  config: {},
-  status: 'ready',
-  proxy_url: '',
-  crypt_enabled: false,
-  rate_limit_qps: 0,
-  bandwidth_up_kbps: 0,
-  bandwidth_down_kbps: 0,
-  polling_interval_sec: 60,
-  schedule_enabled: false,
-  last_error: '',
-  created_at: 0,
-  updated_at: 0,
-  ...overrides,
-});
-
-const makeTask = (id, remoteId, overrides = {}) => ({
-  id,
-  remote_id: remoteId,
-  local_path: `/vol1/${id}`,
-  remote_path: `/${id}`,
-  mode: 'bidirectional',
-  delete_policy: 'trash_local',
-  conflict_policy: 'keep_both_rename_local',
-  ignore_rules: [],
-  watch_enabled: true,
-  concurrency: 2,
-  enabled: true,
-  status: 'idle',
-  created_at: 100,
-  updated_at: 100,
-  ...overrides,
-});
+const { setup } = createBrowserHarness('tests/regression-fixture.tsx', 'regressionFixture');
 
 test('1. GlobalSettingsModal preserves unsaved edits across refetches and cancels stale queries on save', async (t) => {
   let serverSettings = { bandwidth_up_kbps: 100, bandwidth_down_kbps: 200 };
@@ -369,22 +262,26 @@ test('5. App deleting selected connection optimistically updates caches/selectio
 
   // Navigate to History -> Runs and verify refreshAll invalidates ['sync-runs']
   await page.getByRole('tab', { name: '历史记录' }).click();
+  const initialRunsRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/runs'));
   await page.getByText('执行批次', { exact: true }).click();
-  await page.waitForFunction(() => true);
-  await page.waitForTimeout(100);
+  await initialRunsRes;
+  await waitForRender(page);
   const beforeRuns = runsFetches;
+  const refreshedRunsRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/runs'));
   await page.getByLabel('刷新').first().click();
-  await page.waitForFunction(() => true);
-  await page.waitForTimeout(100);
+  await refreshedRunsRes;
   assert.ok(runsFetches > beforeRuns, 'refreshAll should refetch sync-runs');
 
   // Verify App.tsx GlobalSettingsModal onSaved invalidates ['settings'] (not ['app-settings'])
   await page.getByRole('button', { name: '全局设置' }).click();
   await page.getByRole('button', { name: '保存设置' }).waitFor();
   const beforeSettings = settingsInvalidated;
+  const settingsRefetch = page.waitForResponse(
+    (res) => new URL(res.url()).pathname.endsWith('/settings') && res.request().method() === 'GET',
+  );
   await page.getByRole('button', { name: '保存设置' }).click();
   await page.getByRole('button', { name: '保存设置' }).waitFor({ state: 'detached' });
-  await page.waitForTimeout(100);
+  await settingsRefetch;
   assert.ok(settingsInvalidated > beforeSettings, 'GlobalSettingsModal onSaved should invalidate ["settings"]');
 });
 
@@ -396,13 +293,15 @@ test('6. ConnectionHistoryTab tracks concurrent conflict resolutions in a Set an
   let c2Calls = 0;
 
   const page = await setup(t, async (req, path) => {
-    if (path.endsWith('/conflicts')) {
+    if (path.endsWith('/conflicts/search')) {
       return {
         json: {
-          data: [
-            { id: 'c1', task_id: 't1', status: 'open', rel_path: 'one.txt', conflict_type: 'modify_modify', created_at: 100 },
-            { id: 'c2', task_id: 't1', status: 'open', rel_path: 'two.txt', conflict_type: 'modify_modify', created_at: 200 },
-          ],
+          data: {
+            items: [
+              { id: 'c1', task_id: 't1', status: 'open', rel_path: 'one.txt', conflict_type: 'modify_modify', created_at: 100 },
+              { id: 'c2', task_id: 't1', status: 'open', rel_path: 'two.txt', conflict_type: 'modify_modify', created_at: 200 },
+            ],
+          },
         },
       };
     }
@@ -498,17 +397,16 @@ test('7. TaskEditModal copy mode does not leak task.id or task.last_sync_at', as
       return {
         json: {
           data: {
-            path: '/vol1',
             entries: [
-              { name: 'photos', path: '/vol1/photos', is_dir: true },
-              { name: 'docs', path: '/vol1/docs', is_dir: true },
+              { name: 'photos', path: '/vol1/photos', is_root: false, readable: true },
+              { name: 'docs', path: '/vol1/docs', is_root: false, readable: true },
             ],
           },
         },
       };
     }
     if (path.endsWith('/capabilities')) {
-      return { json: { data: { driver: 'webdav', features: {} } } };
+      return { json: { data: { items: [], recommendations: [] } } };
     }
   });
 
@@ -671,7 +569,11 @@ test('8. ConfigBackupModal locks sheet & checkboxes while importing, preserves r
   await page.getByPlaceholder('再次输入口令').fill('passphrase123');
   const exportReq = page.waitForRequest('**/config/export');
   await page.getByRole('button', { name: /导出加密备份/ }).click();
-  await exportReq;
+  const req = await exportReq;
+  const exportDone = Promise.race([
+    page.waitForResponse((res) => res.request() === req).then((r) => r.finished()),
+    page.waitForEvent('requestfailed', (r) => r === req),
+  ]);
 
   // Parent closes and reopens modal with a fresh session
   await page.evaluate(() => window.show('backup', { visible: false, mode: 'export' }));
@@ -679,7 +581,8 @@ test('8. ConfigBackupModal locks sheet & checkboxes while importing, preserves r
   await page.evaluate(() => window.show('backup', { visible: true, mode: 'export' }));
   await page.getByPlaceholder('验证管理员身份').waitFor();
   exportGate.resolve();
-  await page.waitForTimeout(150);
+  await exportDone;
+  await waitForRender(page);
   assert.equal(await page.evaluate(() => window.counters.cancelCalls), 0);
 });
 
@@ -718,8 +621,16 @@ test('9. ScheduleGrid7x24 survives background polls, resets on remote switch, an
   await page.getByText('有未保存的更改', { exact: true }).waitFor();
 
   // Trigger background poll of ['remotes'] returning untouched remoteA
+  const prevRemotesUpdate = await page.evaluate(
+    () => window.client.getQueryState(['remotes'])?.dataUpdateCount ?? 0,
+  );
+  const remotesPollRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/remotes'));
   await page.evaluate(() => window.client.invalidateQueries({ queryKey: ['remotes'] }));
-  await page.waitForTimeout(100);
+  await remotesPollRes;
+  await page.waitForFunction(
+    (prev) => (window.client.getQueryState(['remotes'])?.dataUpdateCount ?? 0) > prev,
+    prevRemotesUpdate,
+  );
   assert.equal(await page.getByText('有未保存的更改', { exact: true }).isVisible(), true);
   assert.equal(await page.getByText('本周运行 49 / 168 小时').isVisible(), true);
 
@@ -730,7 +641,8 @@ test('9. ScheduleGrid7x24 survives background polls, resets on remote switch, an
   try {
     // Immediately switch tab while refetch is still pending: NO discard modal should appear!
     await page.getByRole('tab', { name: '总览' }).click();
-    await page.waitForTimeout(100);
+    await page.getByRole('tab', { name: '总览', selected: true }).waitFor();
+    await waitForRender(page);
     assert.equal(await page.getByText('放弃未保存的更改？').count(), 0);
   } finally {
     holdNextRemotes = false;

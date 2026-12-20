@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mockWindow } from './test-env.mjs';
 
 class FakeWebSocket {
   static CONNECTING = 0;
@@ -31,15 +32,12 @@ class FakeWebSocket {
 }
 
 test('useWSStore ignores stale events from CLOSING socket, clears pending timers, and recovers from constructor errors', async (t) => {
-  const prevWindow = globalThis.window;
   const prevWebSocket = globalThis.WebSocket;
   const scheduled = [];
   let nextTimerId = 1;
   const cleared = new Set();
 
-  globalThis.window = {
-    location: { protocol: 'http:', host: 'opensync.test', pathname: '/' },
-  };
+  mockWindow(t, { protocol: 'http:', host: 'opensync.test' });
   globalThis.WebSocket = FakeWebSocket;
   FakeWebSocket.instances = [];
   FakeWebSocket.throwNext = false;
@@ -54,8 +52,6 @@ test('useWSStore ignores stale events from CLOSING socket, clears pending timers
   });
 
   t.after(() => {
-    if (prevWindow === undefined) delete globalThis.window;
-    else globalThis.window = prevWindow;
     if (prevWebSocket === undefined) delete globalThis.WebSocket;
     else globalThis.WebSocket = prevWebSocket;
   });

@@ -28,7 +28,7 @@ import {
   createDriverAuthStateFromRemote,
   validateAndBuildDriverConfig,
   type DriverAuthState,
-} from '../wizard/CreateConnectionWizard';
+} from '../wizard/providers/DriverAuthHost';
 
 const { Text } = Typography;
 
@@ -55,6 +55,7 @@ export default function ReauthRemoteModal({
   const queryClient = useQueryClient();
   const { isMobile } = useViewport();
 
+  const [currentRemote, setCurrentRemote] = useState<RemoteItem | null>(remote);
   const [name, setName] = useState('');
   const [proxyMode, setProxyMode] = useState<'global' | 'direct' | 'custom'>('global');
   const [customProxyUrl, setCustomProxyUrl] = useState('');
@@ -62,20 +63,42 @@ export default function ReauthRemoteModal({
   const [authState, setAuthState] = useState<DriverAuthState>(() => createDefaultDriverAuthState());
   const [savingAction, setSavingAction] = useState<'save' | 'save-test' | null>(null);
   const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const saveTestAbortRef = useRef<AbortController | null>(null);
   const [saveTestResult, setSaveTestResult] = useState<RemoteTestResult | null>(null);
   const [preserveSyncHistory, setPreserveSyncHistory] = useState(true);
   const saving = savingAction !== null;
+  const activeRemote = currentRemote ?? remote;
   const {
     result: testResult,
     testing,
     run: runTest,
     cancel: cancelTest,
   } = useConnectivityTest<RemoteTestResult>(
-    visible && remote ? JSON.stringify([remote.id, remote.proxy_url, proxyMode, customProxyUrl]) : null,
+    visible && activeRemote
+      ? JSON.stringify([activeRemote.id, activeRemote.proxy_url, proxyMode, customProxyUrl])
+      : null,
   );
 
   useEffect(() => {
-    if (!visible || !remote) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      saveTestAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      saveTestAbortRef.current?.abort();
+      saveTestAbortRef.current = null;
+      return;
+    }
+    if (!remote) {
+      setCurrentRemote(null);
+      return;
+    }
+    setCurrentRemote(remote);
     setName(remote.name || '');
     const pMode = getProxyModeFromUrl(remote.proxy_url || '');
     setProxyMode(pMode);
@@ -86,7 +109,10 @@ export default function ReauthRemoteModal({
     savingRef.current = false;
     setSavingAction(null);
     setSaveTestResult(null);
-  }, [visible, remote]);
+    // Reset form only when opening or switching to a different remote ID, so post-save invalidation
+    // refetches don't wipe the failure banner or overwrite live state mid-edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, remote?.id]);
 
   const effectiveProxyUrl = useMemo(() => {
     if (proxyMode === 'direct') return 'direct';
@@ -95,10 +121,10 @@ export default function ReauthRemoteModal({
   }, [proxyMode, customProxyUrl]);
 
   const handleTest = () => {
-    if (!remote || savingRef.current) return;
+    if (!activeRemote || savingRef.current) return;
     setSaveTestResult(null);
     return runTest(
-      (signal) => api.testRemote(remote.id, signal),
+      (signal) => api.testRemote(activeRemote.id, signal),
       (res) => {
         if (res.ok) {
           const parts: string[] = [`连通正常 (${res.latency_ms} ms)`];
@@ -110,20 +136,20 @@ export default function ReauthRemoteModal({
           } else if (res.message) {
             parts.push(res.message);
           }
-          notify.success(`${remote.name}：${parts.join(' · ')}`);
+          notify.success(`${activeRemote.name}：${parts.join(' · ')}`);
         } else {
           notify.error(
-            `${remote.name} 连通性测试失败 (${res.latency_ms} ms)：${res.message || '请编辑连接与凭据或检查代理配置'}`,
+            `${activeRemote.name} 连通性测试失败 (${res.latency_ms} ms)：${res.message || '请编辑连接与凭据或检查代理配置'}`,
           );
         }
-        queryClient.invalidateQueries({ queryKey: ['remotes'] });
+        void queryClient.invalidateQueries({ queryKey: ['remotes'] });
       },
       (err) => notify.error(err instanceof Error ? `测试失败：${err.message}` : '连通性测试失败'),
     );
   };
 
   const buildUpdatePayload = () => {
-    if (!remote) return;
+    if (!activeRemote) return null;
     const trimmedName = name.trim();
     if (!trimmedName) {
       notify.warning('连接名称不能为空');
@@ -135,10 +161,10 @@ export default function ReauthRemoteModal({
     }
 
     const built = validateAndBuildDriverConfig({
-      driver: remote.driver,
+      driver: activeRemote.driver,
       mode: 'edit',
       state: authState,
-      existingConfig: remote.config,
+      existingConfig: activeRemote.config,
     });
     if ('error' in built) {
       notify.warning(built.error);
@@ -154,50 +180,64 @@ export default function ReauthRemoteModal({
     };
   };
 
-  const persistChanges = async (): Promise<boolean> => {
-    if (!remote) return false;
+  const persistChanges = async (): Promise<RemoteItem | null> => {
+    if (!activeRemote) return null;
     const payload = buildUpdatePayload();
-    if (!payload) return false;
+    if (!payload) return null;
 
     try {
-      await api.updateRemote(remote.id, payload);
-      queryClient.invalidateQueries({ queryKey: ['remotes'] });
-      queryClient.invalidateQueries({ queryKey: ['system-info'] });
-      return true;
+      const updated = await api.updateRemote(activeRemote.id, payload);
+      if (mountedRef.current) {
+        setCurrentRemote(updated);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['remotes'] });
+      void queryClient.invalidateQueries({ queryKey: ['system-info'] });
+      return updated;
     } catch (err) {
-      notify.error(err instanceof Error ? err.message : '保存连接与凭据失败');
-      return false;
+      if (mountedRef.current) {
+        notify.error(err instanceof Error ? err.message : '保存连接与凭据失败');
+      }
+      return null;
     }
   };
 
   const handleSave = async () => {
-    if (!remote || savingRef.current) return;
+    if (!activeRemote || savingRef.current) return;
     cancelTest();
     savingRef.current = true;
     setSavingAction('save');
     try {
-      if (!(await persistChanges())) return;
+      const saved = await persistChanges();
+      if (!saved || !mountedRef.current) return;
       notify.success('连接与凭据配置已保存');
       onSaved();
     } finally {
       savingRef.current = false;
-      setSavingAction(null);
+      if (mountedRef.current) {
+        setSavingAction(null);
+      }
     }
   };
 
   const handleSaveAndTest = async () => {
-    if (!remote || savingRef.current) return;
+    if (!activeRemote || savingRef.current) return;
     cancelTest();
+    saveTestAbortRef.current?.abort();
+    const controller = new AbortController();
+    saveTestAbortRef.current = controller;
     savingRef.current = true;
     setSavingAction('save-test');
     setSaveTestResult(null);
     try {
-      if (!(await persistChanges())) return;
+      const saved = await persistChanges();
+      if (!saved || controller.signal.aborted || !mountedRef.current) return;
 
       try {
-        const result = await api.testRemote(remote.id);
+        const result = await api.testRemote(saved.id, controller.signal);
+        if (controller.signal.aborted || !mountedRef.current) return;
+        void queryClient.invalidateQueries({ queryKey: ['remotes'] });
         if (result.ok) {
-          notify.success(`已保存并连通「${remote.name}」（${result.latency_ms} ms）`);
+          notify.success(`已保存并连通「${saved.name}」（${result.latency_ms} ms）`);
           onSaved();
           return;
         }
@@ -206,33 +246,40 @@ export default function ReauthRemoteModal({
           `配置已保存，但测试未通过：${result.message || '请检查连接配置后重试'}`,
         );
       } catch (err) {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        void queryClient.invalidateQueries({ queryKey: ['remotes'] });
         const message = err instanceof Error ? err.message : '测试连接失败';
         setSaveTestResult({ ok: false, latency_ms: 0, message });
         notify.error(`配置已保存，但测试未通过：${message}`);
       }
     } finally {
+      if (saveTestAbortRef.current === controller) {
+        saveTestAbortRef.current = null;
+      }
       savingRef.current = false;
-      setSavingAction(null);
+      if (mountedRef.current) {
+        setSavingAction(null);
+      }
     }
   };
 
-  const isAuthExpired = remote?.status === 'auth_expired';
-  const remoteErrorInfo = describeRemoteError(remote?.last_error, remote?.status);
+  const isAuthExpired = activeRemote?.status === 'auth_expired';
+  const remoteErrorInfo = describeRemoteError(activeRemote?.last_error, activeRemote?.status);
 
   return (
     <SideSheet
-      visible={visible && Boolean(remote)}
+      visible={visible && Boolean(activeRemote)}
       title={
-        remote ? (
+        activeRemote ? (
           <Space spacing={8} wrap>
             <ProviderIcon
-              driver={remote.driver}
-              vendor={remote.config?.vendor}
+              driver={activeRemote.driver}
+              vendor={activeRemote.config?.vendor}
               size="xs"
             />
-            <span>编辑连接与凭据 — {remote.name}</span>
+            <span>编辑连接与凭据 — {activeRemote.name}</span>
             <Tag size="small" color="grey" type="light">
-              {DRIVER_META[remote.driver].label}
+              {DRIVER_META[activeRemote.driver].label}
             </Tag>
           </Space>
         ) : (
@@ -242,7 +289,9 @@ export default function ReauthRemoteModal({
       placement="right"
       width="min(760px, 100vw)"
       className="cs-app-drawer"
+      closable={!saving}
       maskClosable={!saving}
+      closeOnEsc={!saving}
       onCancel={saving ? undefined : onCancel}
       bodyStyle={{ paddingTop: isMobile ? 8 : 10 }}
       footer={
@@ -256,7 +305,7 @@ export default function ReauthRemoteModal({
             </Text>
           </Space>
           <Space spacing={8} wrap>
-            {remote && (
+            {activeRemote && (
               <Button
                 theme="light"
                 type="tertiary"
@@ -293,7 +342,7 @@ export default function ReauthRemoteModal({
         </div>
       }
     >
-      {remote && (
+      {activeRemote && (
         <Spin
           spinning={saving}
           tip={savingAction === 'save-test' ? '正在保存并测试连接…' : '正在保存连接与凭据…'}
@@ -329,7 +378,7 @@ export default function ReauthRemoteModal({
               />
             )}
 
-            {(isAuthExpired || remote.last_error) && (
+            {(isAuthExpired || activeRemote.last_error) && (
               <Banner
                 fullMode={false}
                 type="danger"
@@ -339,18 +388,18 @@ export default function ReauthRemoteModal({
                 description={
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <span>
-                      {remote.last_error
+                      {activeRemote.last_error
                         ? remoteErrorInfo.hint
                         : '请通过下方表单编辑连接与凭据，保存后状态将自动恢复就绪。'}
                     </span>
-                    {remote.last_error && (
+                    {activeRemote.last_error && (
                       <Text
                         size="small"
                         type="tertiary"
                         className="cs-mono"
                         style={{ wordBreak: 'break-word', whiteSpace: 'pre-wrap' }}
                       >
-                        {remote.last_error}
+                        {activeRemote.last_error}
                       </Text>
                     )}
                   </div>
@@ -411,11 +460,11 @@ export default function ReauthRemoteModal({
             </div>
 
             <DriverAuthPanel
-              driver={remote.driver}
+              driver={activeRemote.driver}
               mode="edit"
-              active={visible && Boolean(remote)}
+              active={visible && Boolean(activeRemote)}
               state={authState}
-              existingConfig={remote?.config}
+              existingConfig={activeRemote.config}
               proxyUrl={effectiveProxyUrl}
               rateLimitQps={rateLimitQps}
               onChange={(patch) => setAuthState((prev) => ({ ...prev, ...patch }))}
@@ -454,12 +503,12 @@ export default function ReauthRemoteModal({
                       style={{ width: '100%', maxWidth: 220 }}
                       min={0}
                       max={MAX_CONNECTION_QPS}
-                      step={remote.driver === 'webdav' && authState.wdVendor === 'nutstore' ? 0.1 : 0.5}
+                      step={activeRemote.driver === 'webdav' && authState.wdVendor === 'nutstore' ? 0.1 : 0.5}
                       value={rateLimitQps}
                       onChange={(val) => setRateLimitQps(Number(val) || 0)}
                     />
                     <Text size="small" type="tertiary">
-                      {getQpsHintForDriver(remote.driver, authState.wdVendor)}
+                      {getQpsHintForDriver(activeRemote.driver, authState.wdVendor)}
                     </Text>
                   </div>
                 </div>

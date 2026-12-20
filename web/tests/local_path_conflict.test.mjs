@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   findLocalPathConflict,
   formatLocalPathConflictMessage,
+  normalizeLocalPath,
 } from '../src/lib/cloudsync.ts';
 
 const baseTasks = [
@@ -67,4 +68,8 @@ test('allows prefix-similar siblings and excludes self when editing', () => {
   );
   assert.equal(editConflict?.kind, 'duplicate');
   assert.equal(editConflict?.existingTask.id, 'task-r1-docs-work');
+});
+
+test('normalizeLocalPath resolves parent segments and trailing slashes', () => {
+  assert.equal(normalizeLocalPath('/vol1/a/../b/'), '/vol1/b');
 });

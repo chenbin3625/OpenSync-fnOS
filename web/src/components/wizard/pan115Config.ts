@@ -3,7 +3,6 @@ export interface Pan115AuthState {
   p115Cookie: string;
   p115HasCookie: boolean;
   p115ClientId: string;
-  p115ClientSecret: string;
   p115AccessToken: string;
   p115HasAccessToken: boolean;
   p115RefreshToken: string;
@@ -36,7 +35,6 @@ export function buildPan115Config(
       return { error: '请先使用 115 App 扫码授权，或手动填写 Refresh Token / Access Token' };
     }
     if (state.p115ClientId.trim()) config.client_id = state.p115ClientId.trim();
-    if (state.p115ClientSecret.trim()) config.client_secret = state.p115ClientSecret.trim();
     if (access) config.access_token = access;
     if (refresh) config.refresh_token = refresh;
     if ((access || refresh) && state.p115TokenExpiresAt.trim()) config.token_expires_at = state.p115TokenExpiresAt.trim();

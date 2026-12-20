@@ -1,10 +1,13 @@
 import {
-  Fragment,
+  memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -32,6 +35,8 @@ import { useViewport } from '../lib/useViewport';
 
 const { Text } = Typography;
 
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+
 interface ConnectionScheduleGridProps {
   remote: RemoteItem;
   onSaved: () => void;
@@ -58,6 +63,91 @@ function gridsEqual(a: boolean[][], b: boolean[][]): boolean {
   return true;
 }
 
+function readCellCoords(target: EventTarget | null): { day: number; hour: number } | null {
+  if (!(target instanceof Element)) return null;
+  const cell = target.closest<HTMLElement>('[data-day][data-hour]');
+  if (!cell) return null;
+  const day = Number(cell.dataset.day);
+  const hour = Number(cell.dataset.hour);
+  if (!Number.isInteger(day) || !Number.isInteger(hour) || day < 0 || day > 6 || hour < 0 || hour > 23) {
+    return null;
+  }
+  return { day, hour };
+}
+
+interface ScheduleRowProps {
+  dayIdx: number;
+  dayLabel: string;
+  row: boolean[];
+  focusHour: number | null;
+  draftEnabled: boolean;
+  selectedLabel: string;
+  unselectedLabel: string;
+  onToggleDay: (dayIdx: number) => void;
+  onCellFocus: (dayIdx: number, hour: number) => void;
+  onCellKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>, dayIdx: number, hour: number) => void;
+  registerCellRef: (dayIdx: number, hour: number, el: HTMLDivElement | null) => void;
+}
+
+const ScheduleRow = memo(function ScheduleRow({
+  dayIdx,
+  dayLabel,
+  row,
+  focusHour,
+  draftEnabled,
+  selectedLabel,
+  unselectedLabel,
+  onToggleDay,
+  onCellFocus,
+  onCellKeyDown,
+  registerCellRef,
+}: ScheduleRowProps) {
+  return (
+    <div role="row" style={{ display: 'contents' }}>
+      <div
+        className="cs-grid-day"
+        role="rowheader"
+        tabIndex={draftEnabled ? 0 : -1}
+        aria-label={`切换 ${dayLabel} 整行时段`}
+        aria-disabled={!draftEnabled}
+        title={`点击整行切换 ${dayLabel}`}
+        onClick={() => onToggleDay(dayIdx)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onToggleDay(dayIdx);
+          }
+        }}
+      >
+        {dayLabel}
+      </div>
+      {HOURS.map((hour) => {
+        const isActive = Boolean(row[hour]);
+        const hourLabel = `${String(hour).padStart(2, '0')}:00 - ${String(
+          hour + 1,
+        ).padStart(2, '0')}:00`;
+        return (
+          <div
+            key={hour}
+            data-day={dayIdx}
+            data-hour={hour}
+            className={`cs-grid-cell ${isActive ? 'run' : ''}`}
+            role="gridcell"
+            tabIndex={focusHour === hour ? 0 : -1}
+            aria-selected={isActive}
+            aria-disabled={!draftEnabled}
+            aria-label={`${dayLabel} ${hourLabel}，${isActive ? selectedLabel : unselectedLabel}`}
+            title={`${dayLabel} ${hourLabel}（${isActive ? selectedLabel : unselectedLabel}）`}
+            ref={(el) => registerCellRef(dayIdx, hour, el)}
+            onFocus={() => onCellFocus(dayIdx, hour)}
+            onKeyDown={(event) => onCellKeyDown(event, dayIdx, hour)}
+          />
+        );
+      })}
+    </div>
+  );
+});
+
 export default function ScheduleGrid7x24({
   remote,
   onSaved,
@@ -78,25 +168,32 @@ export default function ScheduleGrid7x24({
   const draftGrid = bandwidthGrid?.grid ?? (draftGridOverride ?? savedGrid);
   const selectedLabel = bandwidthGrid ? '分时限速' : '运行';
   const unselectedLabel = bandwidthGrid ? '基础限速' : '暂停';
+
   const setDraftEnabled = (checked: boolean) => {
     setDraftEnabledOverride(checked === savedEnabled ? null : checked);
   };
-  const setDraftGrid = (value: boolean[][] | ((previous: boolean[][]) => boolean[][])) => {
-    if (bandwidthGrid) {
-      bandwidthGrid.onChange(typeof value === 'function' ? value(bandwidthGrid.grid) : value);
-    } else {
-      setDraftGridOverride((prev) => {
-        const base = prev ?? savedGrid;
-        const next = typeof value === 'function' ? value(base) : value;
-        return gridsEqual(next, savedGrid) ? null : next;
-      });
-    }
-  };
+
+  const setDraftGrid = useCallback(
+    (value: boolean[][] | ((previous: boolean[][]) => boolean[][])) => {
+      if (bandwidthGrid) {
+        bandwidthGrid.onChange(typeof value === 'function' ? value(bandwidthGrid.grid) : value);
+      } else {
+        setDraftGridOverride((prev) => {
+          const base = prev ?? savedGrid;
+          const next = typeof value === 'function' ? value(base) : value;
+          return next === base || gridsEqual(next, savedGrid) ? null : next;
+        });
+      }
+    },
+    [bandwidthGrid, savedGrid],
+  );
+
   const [brush, setBrush] = useState<BrushMode>('run');
-  const [painting, setPainting] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [focusCell, setFocusCell] = useState<{ day: number; hour: number }>({ day: 0, hour: 0 });
   const cellRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const paintingRef = useRef(false);
+  const stopPaintListenersRef = useRef<(() => void) | null>(null);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
 
@@ -105,23 +202,31 @@ export default function ScheduleGrid7x24({
     setDraftGridOverride(null);
   }, [remote?.id]);
 
-  useEffect(() => {
-    if (draftEnabledOverride !== null && draftEnabledOverride === savedEnabled) {
-      setDraftEnabledOverride(null);
-    }
-  }, [draftEnabledOverride, savedEnabled]);
-
-  useEffect(() => {
-    if (draftGridOverride !== null && gridsEqual(draftGridOverride, savedGrid)) {
-      setDraftGridOverride(null);
-    }
-  }, [draftGridOverride, savedGrid]);
-
-  useEffect(() => {
-    const handleMouseUp = () => setPainting(false);
-    window.addEventListener('mouseup', handleMouseUp);
-    return () => window.removeEventListener('mouseup', handleMouseUp);
+  const stopPainting = useCallback(() => {
+    paintingRef.current = false;
+    stopPaintListenersRef.current?.();
+    stopPaintListenersRef.current = null;
   }, []);
+
+  const startPainting = useCallback(() => {
+    paintingRef.current = true;
+    if (stopPaintListenersRef.current) return;
+    const handleEnd = () => {
+      stopPainting();
+    };
+    window.addEventListener('pointerup', handleEnd);
+    window.addEventListener('pointercancel', handleEnd);
+    window.addEventListener('blur', handleEnd);
+    stopPaintListenersRef.current = () => {
+      window.removeEventListener('pointerup', handleEnd);
+      window.removeEventListener('pointercancel', handleEnd);
+      window.removeEventListener('blur', handleEnd);
+    };
+  }, [stopPainting]);
+
+  useEffect(() => () => {
+    stopPainting();
+  }, [stopPainting]);
 
   const isDirty = useMemo(() => {
     if (bandwidthGrid) return false;
@@ -142,56 +247,73 @@ export default function ScheduleGrid7x24({
     [],
   );
 
-  const paintCell = (dayIdx: number, hour: number) => {
+  const paintCell = useCallback((dayIdx: number, hour: number) => {
     if (!draftEnabled) return;
     const nextVal = brush === 'run';
     setDraftGrid((prev) => {
-      if (prev[dayIdx][hour] === nextVal) return prev;
-      const next = prev.map((row) => [...row]);
-      next[dayIdx][hour] = nextVal;
+      if (Boolean(prev[dayIdx]?.[hour]) === nextVal) return prev;
+      const next = prev.slice();
+      const row = prev[dayIdx].slice();
+      row[hour] = nextVal;
+      next[dayIdx] = row;
       return next;
     });
-  };
+  }, [draftEnabled, brush, setDraftGrid]);
 
-  const toggleCell = (dayIdx: number, hour: number) => {
+  const toggleCell = useCallback((dayIdx: number, hour: number) => {
     if (!draftEnabled) return;
     setDraftGrid((prev) => {
-      const next = prev.map((row) => [...row]);
-      next[dayIdx][hour] = !prev[dayIdx][hour];
+      const next = prev.slice();
+      const row = prev[dayIdx].slice();
+      row[hour] = !row[hour];
+      next[dayIdx] = row;
       return next;
     });
-  };
+  }, [draftEnabled, setDraftGrid]);
 
-  const toggleDay = (dayIdx: number) => {
+  const toggleDay = useCallback((dayIdx: number) => {
     if (!draftEnabled) return;
     setDraftGrid((prev) => {
       const allActive = prev[dayIdx].every(Boolean);
-      const next = prev.map((row) => [...row]);
-      next[dayIdx] = next[dayIdx].map(() => !allActive);
+      const next = prev.slice();
+      next[dayIdx] = prev[dayIdx].map(() => !allActive);
       return next;
     });
-  };
+  }, [draftEnabled, setDraftGrid]);
 
-  const toggleHour = (hour: number) => {
+  const toggleHour = useCallback((hour: number) => {
     if (!draftEnabled) return;
     setDraftGrid((prev) => {
       const allActive = prev.every((row) => row[hour]);
       return prev.map((row) => {
-        const copy = [...row];
+        const copy = row.slice();
         copy[hour] = !allActive;
         return copy;
       });
     });
-  };
+  }, [draftEnabled, setDraftGrid]);
 
-  const focusCellAt = (dayIdx: number, hour: number) => {
+  const registerCellRef = useCallback((dayIdx: number, hour: number, el: HTMLDivElement | null) => {
+    const key = `${dayIdx}-${hour}`;
+    if (el) {
+      cellRefs.current.set(key, el);
+    } else {
+      cellRefs.current.delete(key);
+    }
+  }, []);
+
+  const handleCellFocus = useCallback((day: number, hour: number) => {
+    setFocusCell({ day, hour });
+  }, []);
+
+  const focusCellAt = useCallback((dayIdx: number, hour: number) => {
     const nextDay = Math.min(6, Math.max(0, dayIdx));
     const nextHour = Math.min(23, Math.max(0, hour));
     setFocusCell({ day: nextDay, hour: nextHour });
     cellRefs.current.get(`${nextDay}-${nextHour}`)?.focus();
-  };
+  }, []);
 
-  const handleCellKeyDown = (
+  const handleCellKeyDown = useCallback((
     event: ReactKeyboardEvent<HTMLDivElement>,
     dayIdx: number,
     hour: number,
@@ -229,7 +351,34 @@ export default function ScheduleGrid7x24({
       default:
         break;
     }
-  };
+  }, [focusCellAt, toggleCell]);
+
+  const handleGridPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draftEnabled || isMobile) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const coords = readCellCoords(event.target);
+    if (!coords) return;
+    event.preventDefault();
+    startPainting();
+    paintCell(coords.day, coords.hour);
+  }, [draftEnabled, isMobile, startPainting, paintCell]);
+
+  const handleGridPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!paintingRef.current || !draftEnabled || isMobile) return;
+    const target = event.pointerType === 'mouse'
+      ? event.target
+      : document.elementFromPoint(event.clientX, event.clientY);
+    const coords = readCellCoords(target);
+    if (!coords) return;
+    paintCell(coords.day, coords.hour);
+  }, [draftEnabled, isMobile, paintCell]);
+
+  const handleGridClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!draftEnabled || !isMobile) return;
+    const coords = readCellCoords(event.target);
+    if (!coords) return;
+    toggleCell(coords.day, coords.hour);
+  }, [draftEnabled, isMobile, toggleCell]);
 
   const applyPreset = (preset: SchedulePreset) => {
     if (!draftEnabled) return;
@@ -254,7 +403,7 @@ export default function ScheduleGrid7x24({
     const submittedEnabled = draftEnabledOverride;
     const submittedGrid = draftGridOverride;
     const nextEnabled = draftEnabled;
-    const nextGrid = draftGrid.map((row) => [...row]);
+    const nextGrid = draftGrid.map((row) => row.slice());
     setSaving(true);
     try {
       const saved = await api.updateRemote(remote.id, {
@@ -280,7 +429,7 @@ export default function ScheduleGrid7x24({
     <Spin spinning={saving} tip="正在保存同步计划…">
       <Card
         bodyStyle={{ padding: 0 }}
-        footerLine
+        footerLine={!bandwidthGrid}
         footerStyle={{
           padding: isMobile ? '10px 12px' : isWide ? '12px 22px' : '10px 16px',
           display: 'flex',
@@ -289,7 +438,7 @@ export default function ScheduleGrid7x24({
           gap: 12,
           flexWrap: 'wrap',
         }}
-        footer={!bandwidthGrid &&
+        footer={bandwidthGrid ? undefined : (
           <>
             <Space spacing={8}>
               {isDirty ? (
@@ -324,7 +473,7 @@ export default function ScheduleGrid7x24({
               </Button>
             </Space>
           </>
-        }
+        )}
       >
         <div
           style={{
@@ -450,7 +599,7 @@ export default function ScheduleGrid7x24({
                           opacity: 0.82,
                         }}
                       />
-                    <span>{selectedLabel}</span>
+                      <span>{selectedLabel}</span>
                     </Space>
                   </Radio>
                   <Radio value="pause">
@@ -465,7 +614,7 @@ export default function ScheduleGrid7x24({
                           border: '1px solid var(--semi-color-border)',
                         }}
                       />
-                    <span>{unselectedLabel}</span>
+                      <span>{unselectedLabel}</span>
                     </Space>
                   </Radio>
                 </RadioGroup>
@@ -500,99 +649,51 @@ export default function ScheduleGrid7x24({
                   : '7×24 小时同步计划，计划未启用，当前全天候运行'
               }
               aria-disabled={!draftEnabled}
+              onPointerDown={handleGridPointerDown}
+              onPointerMove={handleGridPointerMove}
+              onPointerUp={stopPainting}
+              onPointerCancel={stopPainting}
+              onClick={handleGridClick}
             >
-              <div className="cs-grid-corner" aria-hidden="true" />
-              {Array.from({ length: 24 }, (_, hour) => (
-                <div
-                  key={`hdr-${hour}`}
-                  className="cs-grid-hdr cs-mono"
-                  role="columnheader"
-                  tabIndex={0}
-                  aria-label={`切换 ${String(hour).padStart(2, '0')}:00 整列时段`}
-                  aria-disabled={!draftEnabled}
-                  title={`点击整列切换 ${String(hour).padStart(2, '0')}:00`}
-                  onClick={() => toggleHour(hour)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault();
-                      toggleHour(hour);
-                    }
-                  }}
-                >
-                  {String(hour).padStart(2, '0')}
-                </div>
-              ))}
-
-              {SCHEDULE_DAYS.map((dayLabel, dayIdx) => (
-                <Fragment key={dayLabel}>
+              <div role="row" style={{ display: 'contents' }}>
+                <div className="cs-grid-corner" role="columnheader" aria-hidden="true" />
+                {HOURS.map((hour) => (
                   <div
-                    className="cs-grid-day"
-                    role="rowheader"
-                    tabIndex={0}
-                    aria-label={`切换 ${dayLabel} 整行时段`}
+                    key={`hdr-${hour}`}
+                    className="cs-grid-hdr cs-mono"
+                    role="columnheader"
+                    tabIndex={draftEnabled ? 0 : -1}
+                    aria-label={`切换 ${String(hour).padStart(2, '0')}:00 整列时段`}
                     aria-disabled={!draftEnabled}
-                    title={`点击整行切换 ${dayLabel}`}
-                    onClick={() => toggleDay(dayIdx)}
+                    title={`点击整列切换 ${String(hour).padStart(2, '0')}:00`}
+                    onClick={() => toggleHour(hour)}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
-                        toggleDay(dayIdx);
+                        toggleHour(hour);
                       }
                     }}
                   >
-                    {dayLabel}
+                    {String(hour).padStart(2, '0')}
                   </div>
-                  {Array.from({ length: 24 }, (_, hour) => {
-                    const isActive = Boolean(draftGrid[dayIdx]?.[hour]);
-                    const hourLabel = `${String(hour).padStart(2, '0')}:00 - ${String(
-                      hour + 1,
-                    ).padStart(2, '0')}:00`;
-                    return (
-                      <div
-                        key={`${dayIdx}-${hour}`}
-                        className={`cs-grid-cell ${isActive ? 'run' : ''}`}
-                        role="gridcell"
-                        tabIndex={
-                          focusCell.day === dayIdx && focusCell.hour === hour ? 0 : -1
-                        }
-                        aria-selected={isActive}
-                        aria-disabled={!draftEnabled}
-                        aria-label={`${dayLabel} ${hourLabel}，${isActive ? selectedLabel : unselectedLabel}`}
-                        title={`${dayLabel} ${hourLabel}（${isActive ? selectedLabel : unselectedLabel}）`}
-                        ref={(el) => {
-                          if (el) {
-                            cellRefs.current.set(`${dayIdx}-${hour}`, el);
-                          } else {
-                            cellRefs.current.delete(`${dayIdx}-${hour}`);
-                          }
-                        }}
-                        onFocus={() => setFocusCell({ day: dayIdx, hour })}
-                        onKeyDown={(event) => handleCellKeyDown(event, dayIdx, hour)}
-                        onClick={
-                          isMobile
-                            ? () => toggleCell(dayIdx, hour)
-                            : undefined
-                        }
-                        onMouseDown={
-                          !isMobile
-                            ? (e) => {
-                                e.preventDefault();
-                                setPainting(true);
-                                paintCell(dayIdx, hour);
-                              }
-                            : undefined
-                        }
-                        onMouseEnter={
-                          !isMobile
-                            ? () => {
-                                if (painting) paintCell(dayIdx, hour);
-                              }
-                            : undefined
-                        }
-                      />
-                    );
-                  })}
-                </Fragment>
+                ))}
+              </div>
+
+              {SCHEDULE_DAYS.map((dayLabel, dayIdx) => (
+                <ScheduleRow
+                  key={dayLabel}
+                  dayIdx={dayIdx}
+                  dayLabel={dayLabel}
+                  row={draftGrid[dayIdx] ?? []}
+                  focusHour={focusCell.day === dayIdx ? focusCell.hour : null}
+                  draftEnabled={draftEnabled}
+                  selectedLabel={selectedLabel}
+                  unselectedLabel={unselectedLabel}
+                  onToggleDay={toggleDay}
+                  onCellFocus={handleCellFocus}
+                  onCellKeyDown={handleCellKeyDown}
+                  registerCellRef={registerCellRef}
+                />
               ))}
             </div>
           </div>

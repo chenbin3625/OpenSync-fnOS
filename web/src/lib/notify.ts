@@ -46,7 +46,4 @@ export const notify = {
       ...(opts?.id ? { id: opts.id } : {}),
     });
   },
-  close(id: string) {
-    Toast.close(id);
-  },
 };

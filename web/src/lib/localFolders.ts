@@ -1,11 +1,7 @@
 import type { SyncTaskItem } from './api';
+import { normalizeLocalPath } from './cloudsync.ts';
 
-/** Normalizes a local path for grouping: trims, collapses slashes, drops trailing slash. */
-export function normalizeLocalPath(p: string): string {
-  const trimmed = p.trim().replace(/\/+/g, '/');
-  if (trimmed.length > 1 && trimmed.endsWith('/')) return trimmed.slice(0, -1);
-  return trimmed;
-}
+export { normalizeLocalPath };
 
 /**
  * Groups tasks by local folder. Only folders with more than one target are returned,

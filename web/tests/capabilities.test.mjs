@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { api } from '../src/lib/api.ts';
+import { mockWindow } from './test-env.mjs';
 
 test('capability report is fetched per connection and returned as-is', async (t) => {
-  globalThis.window = { location: { pathname: '/' } };
-  t.after(() => { delete globalThis.window; });
+  mockWindow(t);
   const report = {
     remote_id: 'remote id',
     driver: 'future-drive',
@@ -19,8 +19,7 @@ test('capability report is fetched per connection and returned as-is', async (t)
 });
 
 test('driver defaults are fetched before a connection exists', async (t) => {
-  globalThis.window = { location: { pathname: '/' } };
-  t.after(() => { delete globalThis.window; });
+  mockWindow(t);
   const report = {
     driver: 'future drive',
     source: 'driver_default',

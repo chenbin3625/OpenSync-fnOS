@@ -2,26 +2,22 @@ import { useState } from 'react';
 import { Banner, Button, Popover, Tag, Typography } from '@douyinfe/semi-ui';
 import { IconInfoCircle } from '@douyinfe/semi-icons';
 import { useQuery } from '@tanstack/react-query';
-import { api, type CapabilityRecommendation, type RemoteItem, type SyncTaskItem } from '../lib/api';
+import { api, type CapabilityRecommendation, type RemoteItem } from '../lib/api';
 import type { DriverKey } from '../lib/format';
+import { useViewport } from '../lib/useViewport';
 
 const { Text } = Typography;
 
 /**
  * Loads the capability report of a saved connection. The query key includes
- * the fields that change the report (connection revision and task intervals)
- * so edits refresh it.
+ * the connection revision so edits refresh it.
  */
 function useRemoteCapabilities(
   remote: Pick<RemoteItem, 'id' | 'updated_at'> | null | undefined,
-  tasks?: SyncTaskItem[],
 ) {
-  const taskKey = (tasks ?? [])
-    .map((t) => `${t.id}:${t.mode}:${t.scan_interval_sec}:${t.delta_interval_sec}:${t.compression_enabled ? 1 : 0}`)
-    .join('|');
   return useQuery({
-    queryKey: ['remote-capabilities', remote?.id, remote?.updated_at, taskKey],
-    queryFn: ({ signal }) => api.getRemoteCapabilities(remote!.id, signal),
+    queryKey: ['remote-capabilities', remote?.id, remote?.updated_at],
+    queryFn: ({ signal }) => api.getRemoteCapabilities(remote!.id, { signal }),
     enabled: Boolean(remote?.id),
     staleTime: 60_000,
     retry: false,
@@ -29,10 +25,11 @@ function useRemoteCapabilities(
 }
 
 /**
- * Hover hint shown while choosing a driver. The capability list comes from the
- * backend driver defaults; the saved connection re-probes the real backend.
+ * Hover/click hint shown while choosing a driver. The capability list comes
+ * from the backend driver defaults; the saved connection re-probes the real backend.
  */
 export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
+  const { isMobile } = useViewport();
   const [visible, setVisible] = useState(false);
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ['driver-capabilities', driver],
@@ -45,7 +42,7 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
   return (
     <Popover
       position="right"
-      trigger="custom"
+      trigger={isMobile ? 'click' : 'hover'}
       visible={visible}
       onVisibleChange={setVisible}
       showArrow
@@ -96,14 +93,7 @@ export function DriverCapabilityTip({ driver }: { driver: DriverKey }) {
         size="small"
         icon={<IconInfoCircle size="small" />}
         aria-label={`查看 ${driver} 云盘能力`}
-        onClick={(event) => {
-          event.stopPropagation();
-          setVisible((current) => !current);
-        }}
-        onMouseEnter={() => setVisible(true)}
-        onMouseLeave={() => setVisible(false)}
-        onFocus={() => setVisible(true)}
-        onBlur={() => setVisible(false)}
+        onClick={(event) => event.stopPropagation()}
       />
     </Popover>
   );

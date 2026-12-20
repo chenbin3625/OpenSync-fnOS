@@ -1,7 +1,5 @@
 /// <reference types="vite/client" />
-import { useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useMemo, useState } from 'react';
 import {
   Banner,
   Button,
@@ -23,7 +21,9 @@ import {
 } from '@douyinfe/semi-icons';
 import changelog from '../../../../CHANGELOG.md?raw';
 import { api, type ReleaseAsset, type UpdateCheckResult } from '../../lib/api';
+import { triggerUrlDownload } from '../../lib/download';
 import { formatBytes } from '../../lib/format';
+import SafeMarkdown from './SafeMarkdown';
 
 const { Text, Title } = Typography;
 
@@ -61,14 +61,7 @@ function getChangelogNotes(version: string): string | undefined {
 }
 
 function triggerAssetDownload(asset: ReleaseAsset) {
-  const url = api.updateAssetDownloadUrl(asset.name);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = asset.name;
-  a.rel = 'noopener noreferrer';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  triggerUrlDownload(api.updateAssetDownloadUrl(asset.name), asset.name);
 }
 
 export default function UpdateModal({
@@ -87,7 +80,12 @@ export default function UpdateModal({
   const hasUpdate = Boolean(updateInfo?.has_update);
   const latestVersion = updateInfo?.latest_version || '';
   const notesVersion = latestVersion || currentVersion;
-  const releaseNotes = (notesVersion && getChangelogNotes(notesVersion)) || updateInfo?.release_notes;
+  const releaseNotes = useMemo(() => {
+    if (notesVersion && notesVersion === currentVersion) {
+      return getChangelogNotes(notesVersion) || updateInfo?.release_notes;
+    }
+    return updateInfo?.release_notes;
+  }, [notesVersion, currentVersion, updateInfo?.release_notes]);
   const releaseTitle = updateInfo?.release_name || updateInfo?.tag_name || (notesVersion && `v${notesVersion}`);
   const recommended = updateInfo?.recommended_asset;
   const assets = updateInfo?.assets ?? [];
@@ -299,27 +297,7 @@ export default function UpdateModal({
               }}
             >
               <div className="cs-update-release-notes">
-                <Markdown
-                  remarkPlugins={[remarkGfm]}
-                  skipHtml
-                  components={{
-                    a: ({ node: _node, href, ...props }) => (
-                      <a
-                        {...props}
-                        href={href || undefined}
-                        target={href && !href.startsWith('#') ? '_blank' : undefined}
-                        rel="noopener noreferrer"
-                      />
-                    ),
-                    table: ({ node: _node, ...props }) => (
-                      <div className="cs-update-release-notes-table">
-                        <table {...props} />
-                      </div>
-                    ),
-                  }}
-                >
-                  {releaseNotes}
-                </Markdown>
+                <SafeMarkdown>{releaseNotes}</SafeMarkdown>
               </div>
             </Card>
           </div>

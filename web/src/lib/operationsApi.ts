@@ -1,4 +1,4 @@
-import { apiUrl, request, type TodayStats } from './api';
+import { apiUrl, request, unwrapSignal, type AbortSignalArg, type TodayStats } from './api';
 
 export interface NotificationEvent {
   id: string;
@@ -85,19 +85,24 @@ export interface AutomaticBackupInfo {
 }
 
 export const operationsApi = {
-  getCenterHistory: () =>
-    request<{ items: NotificationEvent[]; open_count: number }>('api/v1/notifications?view=center-history'),
+  getCenterHistory: (signal?: AbortSignalArg) =>
+    request<{ items: NotificationEvent[]; open_count: number }>('api/v1/notifications?view=center-history', { signal: unwrapSignal(signal) }),
   markNotificationsRead: (ids: string[]) =>
     request<{ read: number }>('api/v1/notifications/read', { method: 'POST', body: JSON.stringify({ ids }) }),
-  getNotificationSettings: () => request<NotificationSettings>('api/v1/system/notification-settings'),
+  getNotificationSettings: (signal?: AbortSignalArg) =>
+    request<NotificationSettings>('api/v1/system/notification-settings', { signal: unwrapSignal(signal) }),
   saveNotificationSettings: (settings: NotificationSettings) =>
     request<NotificationSettings>('api/v1/system/notification-settings', { method: 'PUT', body: JSON.stringify(settings) }),
   testNotification: (channel: string) =>
     request<{ ok: boolean; channel: string; message: string }>('api/v1/system/notification-test', { method: 'POST', body: JSON.stringify({ channel }) }),
-  getHealthReport: () => request<HealthReport>('api/v1/system/health'),
-  getPendingCenter: () => request<{ items: PendingItem[]; count: number; generated_at: number }>('api/v1/system/pending'),
-  getCredentialExpiry: () => request<CredentialExpiry[]>('api/v1/remotes/credential-expiry'),
-  getAutomaticBackup: () => request<AutomaticBackupInfo>('api/v1/system/config/auto-backup'),
+  getHealthReport: (signal?: AbortSignalArg) =>
+    request<HealthReport>('api/v1/system/health', { signal: unwrapSignal(signal) }),
+  getPendingCenter: (signal?: AbortSignalArg) =>
+    request<{ items: PendingItem[]; count: number; generated_at: number }>('api/v1/system/pending', { signal: unwrapSignal(signal) }),
+  getCredentialExpiry: (signal?: AbortSignalArg) =>
+    request<CredentialExpiry[]>('api/v1/remotes/credential-expiry', { signal: unwrapSignal(signal) }),
+  getAutomaticBackup: (signal?: AbortSignalArg) =>
+    request<AutomaticBackupInfo>('api/v1/system/config/auto-backup', { signal: unwrapSignal(signal) }),
   saveAutomaticBackup: (payload: { admin_password: string; enabled: boolean; path?: string; interval_hours?: number; retain?: number; passphrase?: string }) =>
     request<{ saved: boolean }>('api/v1/system/config/auto-backup', { method: 'PUT', body: JSON.stringify(payload) }),
   runAutomaticBackup: (admin_password: string) => request<{ id: string; path: string; size_bytes: number; checksum: string; created_at: number }>('api/v1/system/config/auto-backup/run', { method: 'POST', body: JSON.stringify({ admin_password }) }),

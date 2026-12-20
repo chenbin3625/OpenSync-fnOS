@@ -2,35 +2,34 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Button, Card, Empty, LocaleProvider, Typography } from '@douyinfe/semi-ui';
-import { IllustrationFailure, IllustrationFailureDark } from '@douyinfe/semi-illustrations';
 import zh_CN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
-import '@douyinfe/semi-ui/dist/css/semi.min.css';
+import { initTheme } from './lib/theme';
 import './styles.css';
 import App from './App';
 
-const THEME_STORAGE_KEY = 'opensync-theme';
-
-function initTheme(): void {
-  let preferDark = false;
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    preferDark =
-      saved === 'dark' ||
-      (saved === null && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    if (preferDark) {
-      document.body.setAttribute('theme-mode', 'dark');
-    } else {
-      document.body.removeAttribute('theme-mode');
-    }
-  } catch {
-    // ignore storage access errors in sandboxed iframes
+declare global {
+  interface Window {
+    __OPENSYNC_CLEAR_BOOT_LISTENERS__?: () => void;
   }
-  document.documentElement.setAttribute('data-theme', preferDark ? 'dark' : 'light');
-  document.documentElement.style.colorScheme = preferDark ? 'dark' : 'light';
-  document.documentElement.removeAttribute('data-booting');
 }
 
 initTheme();
+
+function BootFailureIcon(): JSX.Element {
+  return (
+    <svg
+      width="96"
+      height="96"
+      viewBox="0 0 96 96"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="48" cy="48" r="40" fill="var(--semi-color-danger-light-default)" />
+      <circle cx="48" cy="48" r="28" stroke="var(--semi-color-danger)" strokeWidth="4" />
+      <path d="M38 38L58 58M58 38L38 58" stroke="var(--semi-color-danger)" strokeWidth="4" strokeLinecap="round" />
+    </svg>
+  );
+}
 
 class RootErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -60,8 +59,8 @@ class RootErrorBoundary extends React.Component<
         >
           <Card style={{ width: '100%', maxWidth: 640 }}>
             <Empty
-              image={<IllustrationFailure style={{ width: 136, height: 136 }} />}
-              darkModeImage={<IllustrationFailureDark style={{ width: 136, height: 136 }} />}
+              image={<BootFailureIcon />}
+              darkModeImage={<BootFailureIcon />}
               title="界面渲染异常"
               description={this.state.error.message || '发生了未预期的渲染错误'}
             >
@@ -99,7 +98,8 @@ const queryClient = new QueryClient({
   },
 });
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+const rootEl = document.getElementById('root')!;
+ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
     <RootErrorBoundary>
       <LocaleProvider locale={zh_CN}>
@@ -110,3 +110,4 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     </RootErrorBoundary>
   </React.StrictMode>,
 );
+window.__OPENSYNC_CLEAR_BOOT_LISTENERS__?.();

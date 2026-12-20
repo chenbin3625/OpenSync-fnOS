@@ -48,7 +48,6 @@ export interface EmptyStateProps {
   description?: ReactNode;
   layout?: 'vertical' | 'horizontal';
   compact?: boolean;
-  style?: CSSProperties;
   children?: ReactNode;
 }
 
@@ -95,7 +94,6 @@ export function EmptyState({
   description,
   layout = 'vertical',
   compact = false,
-  style,
   children,
 }: EmptyStateProps) {
   const sizePx = compact ? (layout === 'horizontal' ? 68 : 88) : layout === 'horizontal' ? 92 : 120;
@@ -111,7 +109,6 @@ export function EmptyState({
       description={description}
       style={{
         padding: compact ? '12px 8px' : '28px 16px',
-        ...style,
       }}
     >
       {children}
@@ -147,35 +144,26 @@ export function getBadgeTypeForStatus(tone: StatusTone): BadgeType {
 
 export interface StatusBadgeProps {
   tone: StatusTone;
-  label?: ReactNode;
-  size?: 'small' | 'normal';
-  textType?: 'primary' | 'secondary' | 'tertiary' | 'danger' | 'warning' | 'success';
+  label: ReactNode;
 }
 
 export function StatusBadge({
   tone,
   label,
-  size = 'small',
-  textType,
 }: StatusBadgeProps) {
   const resolvedTextType =
-    textType ??
-    (tone === 'error'
+    tone === 'error'
       ? 'danger'
       : tone === 'warn'
         ? 'warning'
         : tone === 'paused'
           ? 'tertiary'
-          : 'secondary');
-
-  if (!label) {
-    return <Badge dot type={STATUS_BADGE_TYPE[tone]} />;
-  }
+          : 'secondary';
 
   return (
     <Space spacing={6} align="center" style={{ display: 'inline-flex' }}>
       <Badge dot type={STATUS_BADGE_TYPE[tone]} />
-      <Text size={size} type={resolvedTextType}>
+      <Text size="small" type={resolvedTextType}>
         {label}
       </Text>
     </Space>

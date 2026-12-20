@@ -20,7 +20,7 @@ export function usePersonalVaultFilter(remote: RemoteItem | null | undefined, re
       if (!remoteId) return '';
       const result = await api.testRemote(remoteId, signal);
       if (!result.ok) throw new Error(result.message || '连接测试失败');
-      const remotes = await api.listRemotes();
+      const remotes = await api.listRemotes(signal);
       return remotes.find((item) => item.id === remoteId)?.config?.drive_type ?? '';
     },
   });

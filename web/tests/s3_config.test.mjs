@@ -158,3 +158,12 @@ test('S3 save and verify use the same suffix and send blank values to clear a dr
   }
   assert.equal(buildS3VerifyPayload(baseState).user_agent_suffix, '');
 });
+
+test('s3PresetFor normalizes provider aliases case-insensitively', () => {
+  assert.equal(s3PresetFor('aliyun').value, 'Alibaba');
+  assert.equal(s3PresetFor('ALIYUN').value, 'Alibaba');
+  assert.equal(s3PresetFor('  AliYun_OSS ').value, 'Alibaba');
+  assert.equal(s3PresetFor('r2').value, 'Cloudflare');
+  assert.equal(s3PresetFor('R2').value, 'Cloudflare');
+  assert.equal(s3PresetFor('Cloudflare-R2').value, 'Cloudflare');
+});

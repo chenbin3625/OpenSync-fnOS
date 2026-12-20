@@ -1,4 +1,9 @@
 import type { RemoteItem } from '../../lib/api';
+import {
+  extractJsonObject,
+  extractTokenJson,
+  isMaskedSecret,
+} from './shared/credentialUtils.ts';
 
 export type BoxAuthMode = 'jwt' | 'token';
 export type AzureBlobAuthMode = 'key' | 'sas' | 'connection_string' | 'entra' | 'msi';
@@ -35,7 +40,6 @@ export interface AzureBlobAuthState {
   clientId: string;
   clientSecret: string;
   hasClientSecret: boolean;
-  useMsi: boolean;
   msiClientId: string;
   msiMiResId: string;
   endpoint: string;
@@ -100,7 +104,6 @@ export function defaultRcloneStorageAuthState(): RcloneStorageAuthState {
       clientId: '',
       clientSecret: '',
       hasClientSecret: false,
-      useMsi: false,
       msiClientId: '',
       msiMiResId: '',
       endpoint: '',
@@ -125,42 +128,6 @@ export function defaultRcloneStorageAuthState(): RcloneStorageAuthState {
       requires2FA: false,
     },
   };
-}
-
-function isMasked(value: string | undefined): boolean {
-  const trimmed = (value ?? '').trim();
-  return !trimmed || /^\*+$/.test(trimmed) || trimmed === '[REDACTED]';
-}
-
-function extractTokenJson(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const start = trimmed.indexOf('{');
-  const end = trimmed.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(trimmed.slice(start, end + 1));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    if (!parsed.access_token && !parsed.refresh_token) return null;
-    return JSON.stringify(parsed);
-  } catch {
-    return null;
-  }
-}
-
-function extractJsonObject(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const start = trimmed.indexOf('{');
-  const end = trimmed.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(trimmed.slice(start, end + 1));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return JSON.stringify(parsed);
-  } catch {
-    return null;
-  }
 }
 
 function validateAzureContainer(container: string): string | null {
@@ -190,7 +157,7 @@ export function rcloneStorageAuthStateFromRemote(rm: RemoteItem): RcloneStorageA
         hasConfigCredentials: Boolean(cfg.config_credentials),
         token: '',
         hasToken: Boolean(cfg.token),
-        clientId: isMasked(cfg.client_id) ? '' : cfg.client_id || '',
+        clientId: isMaskedSecret(cfg.client_id, { treatEmptyAsMasked: true }) ? '' : cfg.client_id || '',
         clientSecret: '',
         hasClientSecret: Boolean(cfg.client_secret),
         ownedBy: cfg.owned_by || '',
@@ -235,7 +202,6 @@ export function rcloneStorageAuthStateFromRemote(rm: RemoteItem): RcloneStorageA
         clientId: cfg.client_id || '',
         clientSecret: '',
         hasClientSecret: Boolean(cfg.client_secret),
-        useMsi: cfg.use_msi === 'true',
         msiClientId: cfg.msi_client_id || '',
         msiMiResId: cfg.msi_mi_res_id || '',
         endpoint: cfg.endpoint || '',
@@ -307,7 +273,7 @@ export function buildBoxConfig(
       return { error: '切换 Box 授权方式后，请重新粘贴 JWT config.json' };
     }
   } else {
-    const token = extractTokenJson(state.token);
+    const token = extractTokenJson(state.token)?.json ?? null;
     if (token) {
       config.token = token;
     } else if (!isEdit || !existingConfig.token) {

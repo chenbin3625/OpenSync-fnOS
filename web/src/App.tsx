@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Badge,
@@ -43,16 +43,18 @@ import {
   type ConflictItem,
   type RemoteItem,
   type SyncTaskItem,
+  type SystemStats,
+  type TaskTransferProgress,
 } from './lib/api';
 import { formatTimestamp, type DriverKey } from './lib/format';
 import { isInFnOSIframe, openFnOSAppSettings, warmUpFnOSHostBridge } from './lib/fnosSdk';
 import { notify } from './lib/notify';
 import { operationsApi, type PendingItem } from './lib/operationsApi';
+import { toggleTheme as persistToggleTheme } from './lib/theme';
 import { useViewport } from './lib/useViewport';
 import { useWSStore } from './lib/ws';
 import ActivityPopover from './components/ActivityPopover';
 import ProviderIcon from './components/ProviderIcon';
-import ScheduleGrid7x24 from './components/ScheduleGrid7x24';
 import {
   AppShellSkeleton,
   EmptyState,
@@ -73,13 +75,131 @@ const UpdateModal = lazy(() => import('./components/modals/UpdateModal'));
 const ConnectionHistoryTab = lazy(() => import('./components/tabs/ConnectionHistoryTab'));
 const ConnectionSettingsTab = lazy(() => import('./components/tabs/ConnectionSettingsTab'));
 const OverviewTab = lazy(() => import('./components/tabs/OverviewTab'));
+const ScheduleGrid7x24 = lazy(() => import('./components/ScheduleGrid7x24'));
 const TaskListTab = lazy(() => import('./components/tabs/TaskListTab'));
 
 const { Text } = Typography;
 
-const THEME_STORAGE_KEY = 'opensync-theme';
 const SELECTED_REMOTE_KEY = 'opensync-selected-remote';
 const DISMISSED_UPDATE_KEY = 'opensync-dismissed-update';
+const EMPTY_REMOTES: RemoteItem[] = [];
+const EMPTY_TASKS: SyncTaskItem[] = [];
+const EMPTY_TASK_PROGRESS: TaskTransferProgress[] = [];
+
+const ActivityPopoverSlot = memo(function ActivityPopoverSlot({
+  stats,
+  remotes,
+  tasks,
+}: {
+  stats: SystemStats | null;
+  remotes: RemoteItem[];
+  tasks: SyncTaskItem[];
+}) {
+  const transferSnapshot = useWSStore((s) => s.transferSnapshot);
+  const speedHistory = useWSStore((s) => s.speedHistory);
+  return (
+    <ActivityPopover
+      stats={stats}
+      speedHistory={speedHistory}
+      activeTransfers={transferSnapshot.transfers}
+      remotes={remotes}
+      tasks={tasks}
+    />
+  );
+});
+
+const OverviewTabSlot = memo(function OverviewTabSlot({
+  remote,
+  tasks,
+  tasksLoading,
+  stats,
+  statsLoading,
+  conflictCount,
+  pendingItems,
+  pendingLoading,
+  onRefreshAll,
+  onOpenReauth,
+  onSwitchTab,
+  onCreateTask,
+  onEditTask,
+}: {
+  remote: RemoteItem;
+  tasks: SyncTaskItem[];
+  tasksLoading: boolean;
+  stats: SystemStats | null;
+  statsLoading: boolean;
+  conflictCount: number;
+  pendingItems?: PendingItem[];
+  pendingLoading: boolean;
+  onRefreshAll: () => void;
+  onOpenReauth: (r: RemoteItem) => void;
+  onSwitchTab: (tab: ConnectionTabKey, subView?: GlobalHistoryTabKey) => void;
+  onCreateTask: () => void;
+  onEditTask: (task: SyncTaskItem) => void;
+}) {
+  const transferSnapshot = useWSStore((s) => s.transferSnapshot);
+  return (
+    <OverviewTab
+      remote={remote}
+      tasks={tasks}
+      tasksLoading={tasksLoading}
+      stats={stats}
+      statsLoading={statsLoading}
+      activeTransfers={transferSnapshot.transfers}
+      taskProgress={transferSnapshot.task_progress ?? EMPTY_TASK_PROGRESS}
+      conflictCount={conflictCount}
+      pendingItems={pendingItems}
+      pendingLoading={pendingLoading}
+      onRefreshAll={onRefreshAll}
+      onOpenReauth={onOpenReauth}
+      onSwitchTab={onSwitchTab}
+      onCreateTask={onCreateTask}
+      onEditTask={onEditTask}
+    />
+  );
+});
+
+const TaskListTabSlot = memo(function TaskListTabSlot({
+  remote,
+  tasks,
+  approvalTask,
+  setApprovalTaskId,
+  loading,
+  allTasks,
+  remotes,
+  onRefresh,
+  onCreateTask,
+  onEditTask,
+}: {
+  remote: RemoteItem;
+  tasks: SyncTaskItem[];
+  approvalTask?: SyncTaskItem;
+  setApprovalTaskId: (id: string | null) => void;
+  loading: boolean;
+  allTasks: SyncTaskItem[];
+  remotes: RemoteItem[];
+  onRefresh: () => void;
+  onCreateTask: () => void;
+  onEditTask: (task: SyncTaskItem) => void;
+}) {
+  const transferSnapshot = useWSStore((s) => s.transferSnapshot);
+  return (
+    <TaskListTab
+      remote={remote}
+      tasks={tasks}
+      approvalTask={approvalTask}
+      setApprovalTaskId={setApprovalTaskId}
+      loading={loading}
+      activeTransfers={transferSnapshot.transfers}
+      allTasks={allTasks}
+      remotes={remotes}
+      taskProgress={transferSnapshot.task_progress ?? EMPTY_TASK_PROGRESS}
+      onRefresh={onRefresh}
+      onCreateTask={onCreateTask}
+      onEditTask={onEditTask}
+    />
+  );
+});
 
 function TabLoading(): JSX.Element {
   return (
@@ -204,11 +324,18 @@ export default function App() {
   const [unlinking, setUnlinking] = useState(false);
   const [bulkActionLoading, setBulkActionLoading] = useState(false);
 
-  // WebSocket live store
+  // WebSocket live store (avoid high-frequency transferSnapshot/speedHistory subscriptions at root)
   const wsStatus = useWSStore((s) => s.status);
   const connectWs = useWSStore((s) => s.connect);
-  const transferSnapshot = useWSStore((s) => s.transferSnapshot);
-  const speedHistory = useWSStore((s) => s.speedHistory);
+  const activeTaskIdsKey = useWSStore((s) => {
+    const transfers = s.transferSnapshot.transfers;
+    if (transfers.length === 0) return '';
+    const ids = new Set<string>();
+    for (const tr of transfers) {
+      if (tr.task_id) ids.add(tr.task_id);
+    }
+    return Array.from(ids).sort().join('\0');
+  });
   const lastAlert = useWSStore((s) => s.lastAlert);
   const taskStateRevision = useWSStore((s) => s.taskStateRevision);
   const conflictRevision = useWSStore((s) => s.conflictRevision);
@@ -218,11 +345,14 @@ export default function App() {
   const hasConnectedOnceRef = useRef(false);
   const prevWsStatusRef = useRef(wsStatus);
   const warnedNoRootsRef = useRef(false);
+  const taskStateRefreshTimerRef = useRef<number | null>(null);
+  const auditRefreshTimerRef = useRef<number | null>(null);
   const conflictRefreshTimerRef = useRef<number | null>(null);
+  const pollIntervalMs = wsStatus === 'connected' ? 60_000 : 15_000;
 
   // Core queries
   const {
-    data: remotes = [],
+    data: remotes = EMPTY_REMOTES,
     isSuccess: remotesReady,
     isLoading: remotesLoading,
     isFetching: remotesFetching,
@@ -231,19 +361,19 @@ export default function App() {
     dataUpdatedAt: remotesUpdatedAt,
   } = useQuery({
     queryKey: ['remotes'],
-    queryFn: api.listRemotes,
-    refetchInterval: 15_000,
+    queryFn: ({ signal }) => api.listRemotes(signal),
+    refetchInterval: pollIntervalMs,
   });
 
   const {
-    data: tasks = [],
+    data: tasks = EMPTY_TASKS,
     isLoading: tasksLoading,
     isFetching: tasksFetching,
     isError: tasksError,
   } = useQuery({
     queryKey: ['tasks'],
-    queryFn: api.listTasks,
-    refetchInterval: 10_000,
+    queryFn: ({ signal }) => api.listTasks(signal),
+    refetchInterval: pollIntervalMs,
   });
 
   const {
@@ -252,26 +382,20 @@ export default function App() {
     isError: statsError,
   } = useQuery({
     queryKey: ['system-stats'],
-    queryFn: api.getSystemStats,
-    refetchInterval: 8_000,
+    queryFn: ({ signal }) => api.getSystemStats(signal),
+    refetchInterval: pollIntervalMs,
   });
 
   const { data: sysInfo } = useQuery({
     queryKey: ['system-info'],
-    queryFn: api.getSystemInfo,
-    refetchInterval: 30_000,
+    queryFn: ({ signal }) => api.getSystemInfo(signal),
+    refetchInterval: 120_000,
   });
 
   const { data: pendingCenter, isPending: pendingLoading } = useQuery({
     queryKey: ['pending-center'],
-    queryFn: operationsApi.getPendingCenter,
-    refetchInterval: 15_000,
-  });
-
-  const { data: openConflicts = [] } = useQuery({
-    queryKey: ['conflicts', 'open-summary'],
-    queryFn: () => api.listConflicts({ status: 'open' }),
-    refetchInterval: 15_000,
+    queryFn: ({ signal }) => operationsApi.getPendingCenter(signal),
+    refetchInterval: pollIntervalMs,
   });
 
   const { data: updateInfo } = useQuery({
@@ -487,20 +611,27 @@ export default function App() {
     }
   }, [isMobile, mobileDrawerOpen]);
 
-  // Refresh task/remote state on live WS task.state frames
+  // Coalesce task/remote state invalidations on live WS task.state frames (omit system-info)
   useEffect(() => {
     if (taskStateRevision === 0) return;
-    void queryClient.invalidateQueries({ queryKey: ['tasks'] });
-    void queryClient.invalidateQueries({ queryKey: ['remotes'] });
-    void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-    void queryClient.invalidateQueries({ queryKey: ['system-info'] });
+    if (taskStateRefreshTimerRef.current !== null) return;
+    taskStateRefreshTimerRef.current = window.setTimeout(() => {
+      taskStateRefreshTimerRef.current = null;
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      void queryClient.invalidateQueries({ queryKey: ['remotes'] });
+      void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
+    }, 350);
   }, [taskStateRevision, queryClient]);
 
   useEffect(() => {
     if (auditRevision === 0) return;
-    void queryClient.invalidateQueries({ queryKey: ['audits'] });
-    void queryClient.invalidateQueries({ queryKey: ['audit-items'] });
-    void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+    if (auditRefreshTimerRef.current !== null) return;
+    auditRefreshTimerRef.current = window.setTimeout(() => {
+      auditRefreshTimerRef.current = null;
+      void queryClient.invalidateQueries({ queryKey: ['audits'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit-items'] });
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+    }, 350);
   }, [auditRevision, queryClient]);
 
   // Keep selectedRemoteId valid and persisted in sessionStorage
@@ -570,6 +701,14 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      if (taskStateRefreshTimerRef.current !== null) {
+        window.clearTimeout(taskStateRefreshTimerRef.current);
+        taskStateRefreshTimerRef.current = null;
+      }
+      if (auditRefreshTimerRef.current !== null) {
+        window.clearTimeout(auditRefreshTimerRef.current);
+        auditRefreshTimerRef.current = null;
+      }
       if (conflictRefreshTimerRef.current !== null) {
         window.clearTimeout(conflictRefreshTimerRef.current);
         conflictRefreshTimerRef.current = null;
@@ -630,22 +769,9 @@ export default function App() {
     }
   }, [sysInfo]);
 
-  const toggleTheme = () => {
-    const next = !darkMode;
-    setDarkMode(next);
-    document.documentElement.setAttribute('data-theme', next ? 'dark' : 'light');
-    document.documentElement.style.colorScheme = next ? 'dark' : 'light';
-    if (next) {
-      document.body.setAttribute('theme-mode', 'dark');
-    } else {
-      document.body.removeAttribute('theme-mode');
-    }
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next ? 'dark' : 'light');
-    } catch {
-      // ignore storage failure
-    }
-  };
+  const toggleTheme = useCallback(() => {
+    setDarkMode((prev) => persistToggleTheme(prev));
+  }, []);
 
   // Derived maps
   const tasksByRemote = useMemo(() => {
@@ -664,14 +790,6 @@ export default function App() {
     return map;
   }, [remotes, tasks]);
 
-  const taskRemoteMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const t of tasks) {
-      map.set(t.id, t.remote_id);
-    }
-    return map;
-  }, [tasks]);
-
   const conflictCountByRemote = useMemo(() => {
     const counts = new Map<string, number>();
     if (stats?.open_conflicts_by_remote) {
@@ -680,31 +798,25 @@ export default function App() {
           counts.set(rid, count);
         }
       }
-      return counts;
-    }
-    for (const c of openConflicts) {
-      if (c.status !== 'open') continue;
-      const rid = taskRemoteMap.get(c.task_id);
-      if (rid) {
-        counts.set(rid, (counts.get(rid) ?? 0) + 1);
-      }
     }
     return counts;
-  }, [stats?.open_conflicts_by_remote, openConflicts, taskRemoteMap]);
+  }, [stats?.open_conflicts_by_remote]);
 
   const totalOpenConflicts = useMemo(() => {
-    const fromList = openConflicts.filter((c) => c.status === 'open').length;
+    const fromStats = stats?.open_conflicts_by_remote
+      ? Object.values(stats.open_conflicts_by_remote).reduce(
+          (sum, count) => sum + (count > 0 ? count : 0),
+          0,
+        )
+      : 0;
     const fromSysInfo = sysInfo?.db?.open_conflicts ?? 0;
-    return Math.max(fromList, fromSysInfo);
-  }, [openConflicts, sysInfo]);
+    return Math.max(fromStats, fromSysInfo);
+  }, [stats?.open_conflicts_by_remote, sysInfo?.db?.open_conflicts]);
 
-  const activeTaskIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const tr of transferSnapshot.transfers) {
-      if (tr.task_id) set.add(tr.task_id);
-    }
-    return set;
-  }, [transferSnapshot.transfers]);
+  const activeTaskIds = useMemo(
+    () => new Set(activeTaskIdsKey ? activeTaskIdsKey.split('\0') : []),
+    [activeTaskIdsKey],
+  );
 
   const selectedRemote = useMemo(() => {
     if (!selectedRemoteId) return remotes[0] ?? null;
@@ -774,15 +886,6 @@ export default function App() {
       setSettingsDirty(false);
       setScheduleDirty(false);
       setSelectedRemoteId(nextRemoteId);
-      try {
-        if (nextRemoteId) {
-          window.sessionStorage.setItem(SELECTED_REMOTE_KEY, nextRemoteId);
-        } else {
-          window.sessionStorage.removeItem(SELECTED_REMOTE_KEY);
-        }
-      } catch {
-        // ignore storage errors
-      }
       notify.success(`已移除连接「${deletedName}」及关联同步任务`);
       refreshAll();
     } catch (err) {
@@ -839,12 +942,16 @@ export default function App() {
     if (remotes.length === 0) return;
     setBulkActionLoading(true);
     try {
-      await Promise.all(remotes.map((r) => api.pauseRemote(r.id)));
-      notify.success(`已暂停全部 ${remotes.length} 个云端连接`);
-      refreshAll();
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '批量暂停失败');
+      const results = await Promise.allSettled(remotes.map((r) => api.pauseRemote(r.id)));
+      const failed = results.filter((r) => r.status === 'rejected').length;
+      const succeeded = results.length - failed;
+      if (failed === 0) {
+        notify.success(`已暂停全部 ${succeeded} 个云端连接`);
+      } else {
+        notify.warning(`已暂停 ${succeeded} 个连接，${failed} 个暂停失败`);
+      }
     } finally {
+      refreshAll();
       setBulkActionLoading(false);
     }
   };
@@ -853,15 +960,112 @@ export default function App() {
     if (remotes.length === 0) return;
     setBulkActionLoading(true);
     try {
-      await Promise.all(remotes.map((r) => api.resumeRemote(r.id)));
-      notify.success(`已恢复全部 ${remotes.length} 个云端连接`);
-      refreshAll();
-    } catch (err) {
-      notify.error(err instanceof Error ? err.message : '批量恢复失败');
+      const results = await Promise.allSettled(remotes.map((r) => api.resumeRemote(r.id)));
+      const failed = results.filter((r) => r.status === 'rejected').length;
+      const succeeded = results.length - failed;
+      if (failed === 0) {
+        notify.success(`已恢复全部 ${succeeded} 个云端连接`);
+      } else {
+        notify.warning(`已恢复 ${succeeded} 个连接，${failed} 个恢复失败`);
+      }
     } finally {
+      refreshAll();
       setBulkActionLoading(false);
     }
   };
+
+  const renderVersionButton = (tooltipPosition: 'top' | 'topLeft', inDrawer = false) => (
+    <Tooltip
+      content={
+        hasVisibleUpdate && updateInfo?.latest_version
+          ? `发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`
+          : '查看版本与更新'
+      }
+      position={tooltipPosition}
+    >
+      <Button
+        size="small"
+        theme="borderless"
+        type="tertiary"
+        className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
+        onClick={() => {
+          if (inDrawer) setMobileDrawerOpen(false);
+          setUpdateModalOpen(true);
+        }}
+        aria-label={versionButtonLabel}
+      >
+        <span>{versionLabel}</span>
+        {hasVisibleUpdate && <Badge dot type="primary" />}
+      </Button>
+    </Tooltip>
+  );
+
+  const renderThemeToggleButton = (tooltipPosition: 'top' | 'topRight') => (
+    <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position={tooltipPosition}>
+      <Button
+        size="small"
+        theme="borderless"
+        type="tertiary"
+        icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
+        onClick={toggleTheme}
+        aria-label="切换主题"
+      />
+    </Tooltip>
+  );
+
+  const renderRemoteActionButtons = (remote: RemoteItem, health: RemoteHealthSummary) => (
+    <>
+      <Button
+        size="small"
+        theme="solid"
+        type="primary"
+        icon={<IconSync />}
+        loading={bulkActionLoading}
+        disabled={selectedTasks.length === 0 || remote.status === 'auth_expired'}
+        onClick={() => void handleRunRemote(remote)}
+      >
+        启动
+      </Button>
+      {health.allPaused ? (
+        <Button
+          size="small"
+          theme="light"
+          type="tertiary"
+          icon={<IconPlay />}
+          loading={bulkActionLoading}
+          onClick={() => void handleResumeRemote(remote)}
+        >
+          恢复
+        </Button>
+      ) : (
+        <Button
+          size="small"
+          theme="light"
+          type="tertiary"
+          icon={<IconPause />}
+          loading={bulkActionLoading}
+          disabled={selectedTasks.length === 0}
+          onClick={() => void handlePauseRemote(remote)}
+        >
+          暂停
+        </Button>
+      )}
+    </>
+  );
+
+  const handleOpenCreateTask = useCallback(() => {
+    setEditingTask(null);
+    setTaskModalOpen(true);
+  }, []);
+
+  const handleOpenEditTask = useCallback((task: SyncTaskItem) => {
+    setEditingTask(task);
+    setTaskModalOpen(true);
+  }, []);
+
+  const handleOpenReauth = useCallback((remote: RemoteItem) => {
+    setReauthRemote(remote);
+  }, []);
 
   const renderSidebarContent = (inDrawer: boolean) => (
     <>
@@ -1065,29 +1269,7 @@ export default function App() {
         <Divider margin="6px" />
 
         <div className="cs-sidebar-footer-util">
-          <Tooltip
-            content={
-              hasVisibleUpdate && updateInfo?.latest_version
-                ? `发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`
-                : '查看版本与更新'
-            }
-            position="topLeft"
-          >
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
-              onClick={() => {
-                if (inDrawer) setMobileDrawerOpen(false);
-                setUpdateModalOpen(true);
-              }}
-              aria-label={versionButtonLabel}
-            >
-              <span>{versionLabel}</span>
-              {hasVisibleUpdate && <Badge dot type="primary" />}
-            </Button>
-          </Tooltip>
+          {renderVersionButton('topLeft', inDrawer)}
 
           <Space spacing={2} style={{ flexShrink: 0 }}>
             <Dropdown
@@ -1143,16 +1325,7 @@ export default function App() {
               </span>
             </Dropdown>
 
-            <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="topRight">
-              <Button
-                size="small"
-                theme="borderless"
-                type="tertiary"
-                icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
-                onClick={toggleTheme}
-                aria-label="切换主题"
-              />
-            </Tooltip>
+            {renderThemeToggleButton('topRight')}
           </Space>
         </div>
       </div>
@@ -1216,36 +1389,8 @@ export default function App() {
 
             <div className="cs-cold-start-footer">
               <Space spacing={8} align="center" wrap>
-                <Tooltip
-                  content={
-                    hasVisibleUpdate && updateInfo?.latest_version
-                      ? `发现新版本 v${updateInfo.latest_version}，点击查看更新日志并下载`
-                      : '查看版本与更新'
-                  }
-                  position="top"
-                >
-                  <Button
-                    size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    className={`cs-sidebar-version cs-mono${hasVisibleUpdate ? ' has-update' : ''}`}
-                    onClick={() => setUpdateModalOpen(true)}
-                    aria-label={versionButtonLabel}
-                  >
-                    <span>{versionLabel}</span>
-                    {hasVisibleUpdate && <Badge dot type="primary" />}
-                  </Button>
-                </Tooltip>
-                <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position="top">
-                  <Button
-                    size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
-                    onClick={toggleTheme}
-                    aria-label="切换主题"
-                  />
-                </Tooltip>
+                {renderVersionButton('top')}
+                {renderThemeToggleButton('top')}
               </Space>
               <Space spacing={8} wrap>
                 <Button size="small" theme="light" type="tertiary" icon={<IconAlertTriangle />} onClick={() => setOperationsOpen(true)}>
@@ -1341,54 +1486,12 @@ export default function App() {
                     </Button>
 
                     <div className="cs-mobile-topbar-right">
-                      <ActivityPopover
+                      <ActivityPopoverSlot
                         stats={stats}
-                        speedHistory={speedHistory}
-                        activeTransfers={transferSnapshot.transfers}
                         remotes={remotes}
                         tasks={tasks}
                       />
-                      {!isCompact && (
-                        <>
-                          <Button
-                            size="small"
-                            theme="solid"
-                            type="primary"
-                            icon={<IconSync />}
-                            loading={bulkActionLoading}
-                            disabled={
-                              selectedTasks.length === 0 || selectedRemote.status === 'auth_expired'
-                            }
-                            onClick={() => void handleRunRemote(selectedRemote)}
-                          >
-                            启动
-                          </Button>
-                          {selectedHealth.allPaused ? (
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="tertiary"
-                              icon={<IconPlay />}
-                              loading={bulkActionLoading}
-                              onClick={() => void handleResumeRemote(selectedRemote)}
-                            >
-                              恢复
-                            </Button>
-                          ) : (
-                            <Button
-                              size="small"
-                              theme="light"
-                              type="tertiary"
-                              icon={<IconPause />}
-                              loading={bulkActionLoading}
-                              disabled={selectedTasks.length === 0}
-                              onClick={() => void handlePauseRemote(selectedRemote)}
-                            >
-                              暂停
-                            </Button>
-                          )}
-                        </>
-                      )}
+                      {!isCompact && renderRemoteActionButtons(selectedRemote, selectedHealth)}
                       <Tooltip content="刷新连接与任务状态" position="bottomRight">
                         <Button
                           size="small"
@@ -1405,43 +1508,7 @@ export default function App() {
 
                   {isCompact && (
                     <div className="cs-mobile-quickbar">
-                      <Button
-                        size="small"
-                        theme="solid"
-                        type="primary"
-                        icon={<IconSync />}
-                        loading={bulkActionLoading}
-                        disabled={
-                          selectedTasks.length === 0 || selectedRemote.status === 'auth_expired'
-                        }
-                        onClick={() => void handleRunRemote(selectedRemote)}
-                      >
-                        启动
-                      </Button>
-                      {selectedHealth.allPaused ? (
-                        <Button
-                          size="small"
-                          theme="light"
-                          type="tertiary"
-                          icon={<IconPlay />}
-                          loading={bulkActionLoading}
-                          onClick={() => void handleResumeRemote(selectedRemote)}
-                        >
-                          恢复
-                        </Button>
-                      ) : (
-                        <Button
-                          size="small"
-                          theme="light"
-                          type="tertiary"
-                          icon={<IconPause />}
-                          loading={bulkActionLoading}
-                          disabled={selectedTasks.length === 0}
-                          onClick={() => void handlePauseRemote(selectedRemote)}
-                        >
-                          暂停
-                        </Button>
-                      )}
+                      {renderRemoteActionButtons(selectedRemote, selectedHealth)}
                     </div>
                   )}
                 </div>
@@ -1494,50 +1561,12 @@ export default function App() {
                   tabBarExtraContent={
                     isMobile ? undefined : (
                       <div className="cs-tab-bar-actions">
-                        <ActivityPopover
+                        <ActivityPopoverSlot
                           stats={stats}
-                          speedHistory={speedHistory}
-                          activeTransfers={transferSnapshot.transfers}
                           remotes={remotes}
                           tasks={tasks}
                         />
-                        <Button
-                          size="small"
-                          theme="solid"
-                          type="primary"
-                          icon={<IconSync />}
-                          loading={bulkActionLoading}
-                          disabled={
-                            selectedTasks.length === 0 || selectedRemote.status === 'auth_expired'
-                          }
-                          onClick={() => void handleRunRemote(selectedRemote)}
-                        >
-                          启动
-                        </Button>
-                        {selectedHealth.allPaused ? (
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconPlay />}
-                            loading={bulkActionLoading}
-                            onClick={() => void handleResumeRemote(selectedRemote)}
-                          >
-                            恢复
-                          </Button>
-                        ) : (
-                          <Button
-                            size="small"
-                            theme="light"
-                            type="tertiary"
-                            icon={<IconPause />}
-                            loading={bulkActionLoading}
-                            disabled={selectedTasks.length === 0}
-                            onClick={() => void handlePauseRemote(selectedRemote)}
-                          >
-                            暂停
-                          </Button>
-                        )}
+                        {renderRemoteActionButtons(selectedRemote, selectedHealth)}
                         <Tooltip content="刷新连接与任务状态" position="bottomRight">
                           <Button
                             size="small"
@@ -1556,28 +1585,20 @@ export default function App() {
                   <TabPane tab="总览" itemKey="overview">
                     <div className="cs-tab-pane">
                       <Suspense fallback={<TabLoading />}>
-                        <OverviewTab
+                        <OverviewTabSlot
                           remote={selectedRemote}
                           tasks={selectedTasks}
                           tasksLoading={tasksLoading}
                           stats={stats}
                           statsLoading={statsLoading}
-                          activeTransfers={transferSnapshot.transfers}
-                          taskProgress={transferSnapshot.task_progress ?? []}
                           conflictCount={selectedConflictCount}
                           pendingItems={pendingByRemote.get(selectedRemote.id)}
                           pendingLoading={pendingLoading}
                           onRefreshAll={refreshAll}
-                          onOpenReauth={(r) => setReauthRemote(r)}
+                          onOpenReauth={handleOpenReauth}
                           onSwitchTab={handleSwitchTab}
-                          onCreateTask={() => {
-                            setEditingTask(null);
-                            setTaskModalOpen(true);
-                          }}
-                          onEditTask={(task) => {
-                            setEditingTask(task);
-                            setTaskModalOpen(true);
-                          }}
+                          onCreateTask={handleOpenCreateTask}
+                          onEditTask={handleOpenEditTask}
                         />
                       </Suspense>
                     </div>
@@ -1596,25 +1617,17 @@ export default function App() {
                   >
                     <div className="cs-tab-pane">
                       <Suspense fallback={<TabLoading />}>
-                        <TaskListTab
+                        <TaskListTabSlot
                           remote={selectedRemote}
                           tasks={selectedTasks}
                           approvalTask={approvalTask}
                           setApprovalTaskId={setApprovalTaskId}
                           loading={tasksLoading}
-                          activeTransfers={transferSnapshot.transfers}
                           allTasks={tasks}
                           remotes={remotes}
-                          taskProgress={transferSnapshot.task_progress ?? []}
                           onRefresh={refreshAll}
-                          onCreateTask={() => {
-                            setEditingTask(null);
-                            setTaskModalOpen(true);
-                          }}
-                          onEditTask={(task) => {
-                            setEditingTask(task);
-                            setTaskModalOpen(true);
-                          }}
+                          onCreateTask={handleOpenCreateTask}
+                          onEditTask={handleOpenEditTask}
                         />
                       </Suspense>
                     </div>
@@ -1622,12 +1635,14 @@ export default function App() {
 
                   <TabPane tab="计划" itemKey="schedule">
                     <div className="cs-tab-pane">
-                      <ScheduleGrid7x24
-                        key={selectedRemote.id}
-                        remote={selectedRemote}
-                        onSaved={refreshAll}
-                        onDirtyChange={setScheduleDirty}
-                      />
+                      <Suspense fallback={<TabLoading />}>
+                        <ScheduleGrid7x24
+                          key={selectedRemote.id}
+                          remote={selectedRemote}
+                          onSaved={refreshAll}
+                          onDirtyChange={setScheduleDirty}
+                        />
+                      </Suspense>
                     </div>
                   </TabPane>
 
@@ -1682,8 +1697,8 @@ export default function App() {
               setWizardOpen(false);
               setWizardDriver(null);
             }}
-            onCreated={({ remote }) => {
-              void queryClient.cancelQueries({ queryKey: ['remotes'], exact: true });
+            onCreated={async ({ remote }) => {
+              await queryClient.cancelQueries({ queryKey: ['remotes'], exact: true });
               queryClient.setQueryData<RemoteItem[]>(['remotes'], (prev = []) =>
                 [...prev.filter((item) => item.id !== remote.id), remote],
               );

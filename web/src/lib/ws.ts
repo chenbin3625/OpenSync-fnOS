@@ -26,7 +26,6 @@ interface WSState {
   status: 'connecting' | 'connected' | 'disconnected';
   socket: WebSocket | null;
   transferSnapshot: TransferSnapshot;
-  transferUpdatedAt: number | null;
   speedHistory: SpeedSample[];
   lastAlert: WSAlert | null;
   alertQueue: WSAlert[];
@@ -34,7 +33,7 @@ interface WSState {
   conflictRevision: number;
   auditRevision: number;
   connect: () => void;
-  setTransferSnapshot: (snapshot: TransferSnapshot) => void;
+  disconnect: () => void;
   clearAlert: () => void;
 }
 
@@ -48,9 +47,36 @@ const EMPTY_SNAPSHOT: TransferSnapshot = {
 const MAX_SPEED_SAMPLES = 60;
 const MAX_ALERT_QUEUE = 100;
 const INITIAL_SEED_SAMPLES = 20;
+const RECONNECT_BASE_MS = 3000;
+const RECONNECT_MAX_MS = 30_000;
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempts = 0;
+let shouldReconnect = false;
+let lifecycleBound = false;
 let alertSeq = 0;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.hidden);
+}
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function nextReconnectDelayMs(): number {
+  const attempt = reconnectAttempts;
+  reconnectAttempts += 1;
+  if (attempt === 0) {
+    return RECONNECT_BASE_MS;
+  }
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, attempt));
+  const jitter = Math.floor(Math.random() * 500);
+  return Math.min(RECONNECT_MAX_MS, base + jitter);
+}
 
 function normalizeTimestampMs(raw: number | undefined, fallback: number): number {
   if (!raw || !Number.isFinite(raw) || raw <= 0) {
@@ -68,6 +94,12 @@ function createInitialSpeedHistory(): SpeedSample[] {
   }));
 }
 
+function isLastSampleZero(history: SpeedSample[]): boolean {
+  if (history.length === 0) return false;
+  const last = history[history.length - 1];
+  return last.upBps === 0 && last.downBps === 0;
+}
+
 function appendSpeedSample(history: SpeedSample[], sample: SpeedSample): SpeedSample[] {
   const normalized: SpeedSample = {
     ts: normalizeTimestampMs(sample.ts, Date.now()),
@@ -79,6 +111,32 @@ function appendSpeedSample(history: SpeedSample[], sample: SpeedSample): SpeedSa
     return next.slice(next.length - MAX_SPEED_SAMPLES);
   }
   return next;
+}
+
+function isValidEventFrame(value: unknown): value is WSEventFrame {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.type !== 'string' || !candidate.type) {
+    return false;
+  }
+  if (
+    candidate.payload !== undefined &&
+    (candidate.payload === null || typeof candidate.payload !== 'object' || Array.isArray(candidate.payload))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isSnapshotIdle(snapshot: TransferSnapshot): boolean {
+  return (
+    snapshot.upload_bps === 0 &&
+    snapshot.download_bps === 0 &&
+    snapshot.transfers.length === 0 &&
+    (snapshot.task_progress?.length ?? 0) === 0
+  );
 }
 
 function parseTransferSnapshot(payload: Record<string, unknown> | undefined): TransferSnapshot {
@@ -132,10 +190,6 @@ function buildAlertMessage(type: string, payload: Record<string, unknown> | unde
             : '';
     return `${prefix}${direct.trim()}`;
   }
-  if (type === 'conflict.new') {
-    const relPath = typeof p.rel_path === 'string' ? p.rel_path : '';
-    return relPath ? `检测到新文件冲突：${relPath}` : '检测到新的文件同步冲突';
-  }
   if (type === 'remote.alert') {
     const remoteId = typeof p.remote_id === 'string' ? p.remote_id : '';
     return remoteId ? `网盘 ${remoteId} 凭据或连接异常，请检查状态` : '网盘连接异常，请检查凭据或网络状态';
@@ -154,11 +208,67 @@ function buildAlertKey(type: string, payload: Record<string, unknown> | undefine
   return `ws-system-alert:${code || type}:${taskId || 'global'}`;
 }
 
+function scheduleReconnect(connectFn: () => void): void {
+  if (!shouldReconnect || isDocumentHidden()) {
+    return;
+  }
+  clearReconnectTimer();
+  const delay = nextReconnectDelayMs();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (shouldReconnect && !isDocumentHidden()) {
+      connectFn();
+    }
+  }, delay);
+}
+
+const handleVisibilityChange = () => {
+  if (!shouldReconnect) return;
+  if (isDocumentHidden()) {
+    clearReconnectTimer();
+    const existing = useWSStore.getState().socket;
+    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+      useWSStore.setState({ socket: null, status: 'disconnected' });
+      existing.close();
+    }
+    return;
+  }
+  reconnectAttempts = 0;
+  useWSStore.getState().connect();
+};
+
+const handleOnline = () => {
+  if (!shouldReconnect || isDocumentHidden()) return;
+  reconnectAttempts = 0;
+  useWSStore.getState().connect();
+};
+
+function bindLifecycleListeners(): void {
+  if (lifecycleBound) return;
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', handleOnline);
+  }
+  lifecycleBound = true;
+}
+
+function unbindLifecycleListeners(): void {
+  if (!lifecycleBound) return;
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('online', handleOnline);
+  }
+  lifecycleBound = false;
+}
+
 export const useWSStore = create<WSState>((set, get) => ({
   status: 'disconnected',
   socket: null,
   transferSnapshot: EMPTY_SNAPSHOT,
-  transferUpdatedAt: null,
   speedHistory: createInitialSpeedHistory(),
   lastAlert: null,
   alertQueue: [],
@@ -167,9 +277,12 @@ export const useWSStore = create<WSState>((set, get) => ({
   auditRevision: 0,
 
   connect: () => {
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
+    shouldReconnect = true;
+    bindLifecycleListeners();
+    clearReconnectTimer();
+
+    if (isDocumentHidden()) {
+      return;
     }
 
     const existing = get().socket;
@@ -183,48 +296,59 @@ export const useWSStore = create<WSState>((set, get) => ({
       ws = new WebSocket(wsUrl('api/v1/ws'));
     } catch {
       set({ status: 'disconnected', socket: null });
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        get().connect();
-      }, 3000);
+      scheduleReconnect(() => get().connect());
       return;
     }
     set({ socket: ws });
 
     ws.onopen = () => {
       if (get().socket !== ws) return;
+      reconnectAttempts = 0;
       set({ status: 'connected' });
     };
 
     ws.onmessage = (evt) => {
       if (get().socket !== ws) return;
       try {
-        const frame = JSON.parse(evt.data) as WSEventFrame;
+        const parsed: unknown = JSON.parse(evt.data);
+        if (!isValidEventFrame(parsed)) return;
+        const frame = parsed;
         const now = Date.now();
         const frameTs = normalizeTimestampMs(frame.timestamp, now);
 
         if (frame.type === 'transfer.snapshot') {
           const snapshot = parseTransferSnapshot(frame.payload);
-          set((state) => ({
-            transferSnapshot: snapshot,
-            transferUpdatedAt: frameTs,
-            speedHistory: appendSpeedSample(state.speedHistory, {
-              ts: frameTs,
-              upBps: snapshot.upload_bps,
-              downBps: snapshot.download_bps,
-            }),
-          }));
+          set((state) => {
+            const idle = isSnapshotIdle(snapshot);
+            const prevIdle = isSnapshotIdle(state.transferSnapshot);
+            if (idle && prevIdle && isLastSampleZero(state.speedHistory)) {
+              return state;
+            }
+            return {
+              transferSnapshot: snapshot,
+              speedHistory: appendSpeedSample(state.speedHistory, {
+                ts: frameTs,
+                upBps: snapshot.upload_bps,
+                downBps: snapshot.download_bps,
+              }),
+            };
+          });
           return;
         }
 
         if (frame.type === 'system.heartbeat') {
           set((state) => {
             const hasActive = state.transferSnapshot.transfers.length > 0;
+            const upBps = hasActive ? state.transferSnapshot.upload_bps : 0;
+            const downBps = hasActive ? state.transferSnapshot.download_bps : 0;
+            if (upBps === 0 && downBps === 0 && isLastSampleZero(state.speedHistory)) {
+              return state;
+            }
             return {
               speedHistory: appendSpeedSample(state.speedHistory, {
                 ts: frameTs,
-                upBps: hasActive ? state.transferSnapshot.upload_bps : 0,
-                downBps: hasActive ? state.transferSnapshot.download_bps : 0,
+                upBps,
+                downBps,
               }),
             };
           });
@@ -254,13 +378,13 @@ export const useWSStore = create<WSState>((set, get) => ({
 
         if (frame.type === 'remote.alert' || frame.type === 'system.alert') {
           alertSeq += 1;
-          const alert = {
-              id: alertSeq,
-              key: buildAlertKey(frame.type, frame.payload),
-              type: frame.type,
-              code: typeof frame.payload?.code === 'string' ? frame.payload.code : undefined,
-              message: buildAlertMessage(frame.type, frame.payload),
-              timestamp: frameTs,
+          const alert: WSAlert = {
+            id: alertSeq,
+            key: buildAlertKey(frame.type, frame.payload),
+            type: frame.type,
+            code: typeof frame.payload?.code === 'string' ? frame.payload.code : undefined,
+            message: buildAlertMessage(frame.type, frame.payload),
+            timestamp: frameTs,
           };
           set((state) => {
             const queue = [...state.alertQueue, alert].slice(-MAX_ALERT_QUEUE);
@@ -281,13 +405,7 @@ export const useWSStore = create<WSState>((set, get) => ({
         status: 'disconnected',
         socket: null,
       });
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-      }
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        get().connect();
-      }, 3000);
+      scheduleReconnect(() => get().connect());
     };
 
     ws.onerror = () => {
@@ -296,17 +414,16 @@ export const useWSStore = create<WSState>((set, get) => ({
     };
   },
 
-  setTransferSnapshot: (snapshot) => {
-    const now = Date.now();
-    set((state) => ({
-      transferSnapshot: snapshot,
-      transferUpdatedAt: now,
-      speedHistory: appendSpeedSample(state.speedHistory, {
-        ts: now,
-        upBps: snapshot.upload_bps,
-        downBps: snapshot.download_bps,
-      }),
-    }));
+  disconnect: () => {
+    shouldReconnect = false;
+    reconnectAttempts = 0;
+    clearReconnectTimer();
+    unbindLifecycleListeners();
+    const existing = get().socket;
+    set({ socket: null, status: 'disconnected' });
+    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+      existing.close();
+    }
   },
 
   clearAlert: () => {

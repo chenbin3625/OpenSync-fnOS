@@ -19,9 +19,9 @@ import {
   type ConfigImportPlan,
   type ConfigImportTaskPlan,
 } from '../../lib/api';
-import { notify } from '../../lib/notify';
 import { getSyncDirectionArrow, SYNOLOGY_MODE_LABELS } from '../../lib/cloudsync';
-import { useViewport } from '../../lib/useViewport';
+import { downloadBlob, parseContentDispositionFilename } from '../../lib/download';
+import { notify } from '../../lib/notify';
 import AutomaticBackupPanel, { BackupStatus } from './AutomaticBackupPanel';
 
 const { Text } = Typography;
@@ -44,16 +44,6 @@ const TASK_STATUS_META: Record<ConfigImportTaskPlan['status'], { label: string; 
   skipped: { label: '未选择', color: 'grey' },
 };
 
-function parseFilename(contentDisposition: string, fallback: string): string {
-  const match = /filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i.exec(contentDisposition);
-  if (!match?.[1]) return fallback;
-  try {
-    return decodeURIComponent(match[1].trim());
-  } catch {
-    return match[1].trim();
-  }
-}
-
 function ExportPanel({
   onDone,
   onBusyChange,
@@ -68,6 +58,7 @@ function ExportPanel({
   const [includeSettings, setIncludeSettings] = useState(true);
   const [exporting, setExporting] = useState(false);
   const mountedRef = useRef(true);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
 
@@ -75,6 +66,7 @@ function ExportPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      exportAbortRef.current?.abort();
       onBusyChangeRef.current?.(false);
     };
   }, []);
@@ -89,6 +81,9 @@ function ExportPanel({
 
   const handleExport = async () => {
     if (exporting) return;
+    const controller = new AbortController();
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = controller;
     setExporting(true);
     onBusyChangeRef.current?.(true);
     try {
@@ -96,25 +91,26 @@ function ExportPanel({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ admin_password: adminPassword, passphrase, include_settings: includeSettings }),
+        signal: controller.signal,
       });
       const blob = await readDownloadResponse(resp, ['application/json']);
+      if (controller.signal.aborted || !mountedRef.current) return;
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const filename = parseFilename(resp.headers.get('Content-Disposition') || '', `opensync-config-${stamp}.osbak`);
-      const objectUrl = window.URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+      const filename = parseContentDispositionFilename(
+        resp.headers.get('Content-Disposition') || '',
+        `opensync-config-${stamp}.osbak`,
+      );
+      downloadBlob(blob, filename);
       notify.success(`配置备份已导出：${filename}`);
       void queryClient.invalidateQueries({ queryKey: ['automatic-backup'] });
-      if (mountedRef.current) onDone();
+      onDone();
     } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return;
       notify.error(err instanceof Error ? `导出配置备份失败：${err.message}` : '导出配置备份失败');
     } finally {
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
       if (mountedRef.current) setExporting(false);
     }
   };
@@ -206,7 +202,8 @@ function ImportPanel({
   const mountedRef = useRef(true);
   const planRef = useRef<ConfigImportPlan | null>(null);
   const fileRead = useRef(0);
-  const previewRequest = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
   const [checkedPayload, setCheckedPayload] = useState<ConfigImportPayload | null>(null);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
@@ -216,7 +213,8 @@ function ImportPanel({
     return () => {
       mountedRef.current = false;
       fileRead.current += 1;
-      previewRequest.current += 1;
+      previewAbortRef.current?.abort();
+      importAbortRef.current?.abort();
       onBusyChangeRef.current?.(false);
     };
   }, []);
@@ -233,7 +231,8 @@ function ImportPanel({
   };
 
   const invalidatePreview = () => {
-    previewRequest.current++;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setCheckedPayload(null);
     setChecking(false);
     setError('');
@@ -272,23 +271,28 @@ function ImportPanel({
 
   const runPreview = async (keepSelection = false) => {
     if (!backup || !passphrase || importing) return;
-    const request = ++previewRequest.current;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     const payload = buildPayload();
     setCheckedPayload(null);
     if (!keepSelection) clearPlan();
     setChecking(true);
     setError('');
     try {
-      const next = await api.previewConfigImport(payload);
-      if (!mountedRef.current || request !== previewRequest.current) return;
+      const next = await api.previewConfigImport(payload, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
       applyPlan(next, keepSelection);
       setCheckedPayload(payload);
     } catch (err) {
-      if (!mountedRef.current || request !== previewRequest.current) return;
+      if (!mountedRef.current || controller.signal.aborted) return;
       clearPlan();
       setError(err instanceof Error ? err.message : '解析配置备份失败');
     } finally {
-      if (mountedRef.current && request === previewRequest.current) setChecking(false);
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+      if (mountedRef.current && !controller.signal.aborted) setChecking(false);
     }
   };
 
@@ -320,15 +324,22 @@ function ImportPanel({
 
   const handleImport = async () => {
     if (!plan || !checkedPayload || checking || importing) return;
+    importAbortRef.current?.abort();
+    const controller = new AbortController();
+    importAbortRef.current = controller;
     setImporting(true);
     onBusyChangeRef.current?.(true);
     setError('');
     try {
-      const result = await api.importConfig({
-        ...checkedPayload,
-        task_ids: selectedReadyTaskIds,
-        import_settings: effectiveImportSettings,
-      });
+      const result = await api.importConfig(
+        {
+          ...checkedPayload,
+          task_ids: selectedReadyTaskIds,
+          import_settings: effectiveImportSettings,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted || !mountedRef.current) return;
       const imported = result.tasks.filter((t) => t.status === 'ready').length;
       notify.success(
         `已导入 ${result.remotes.length} 个连接、${imported} 个同步任务${result.settings_imported ? '和全局设置' : ''}。任务处于暂停状态，确认本地目录无误后手动启动。`,
@@ -337,12 +348,15 @@ function ImportPanel({
       void queryClient.invalidateQueries({ queryKey: ['remotes'] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       if (result.settings_imported) void queryClient.invalidateQueries({ queryKey: ['settings'] });
-      if (mountedRef.current) onDone();
+      onDone();
     } catch (err) {
-      if (mountedRef.current) {
+      if (!controller.signal.aborted && mountedRef.current) {
         setError(err instanceof Error ? err.message : '导入配置失败');
       }
     } finally {
+      if (importAbortRef.current === controller) {
+        importAbortRef.current = null;
+      }
       if (mountedRef.current) setImporting(false);
     }
   };
@@ -559,77 +573,48 @@ function ImportPanel({
 }
 
 export default function ConfigBackupModal({ visible, mode, onCancel }: ConfigBackupModalProps) {
-  const { isMobile } = useViewport();
-  // Remount panels on every open so passphrases and decrypted previews never linger in state.
-  const [session, setSession] = useState(() => (visible ? 1 : 0));
+  // Remount panels on every open/mode switch so passphrases and previews never linger in state.
+  const [session, setSession] = useState(0);
   const [busy, setBusy] = useState(false);
-  const sessionRef = useRef(session);
-  const visibleRef = useRef(visible);
-  visibleRef.current = visible;
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
-  const prevVisibleRef = useRef(visible);
-  const prevModeRef = useRef(mode);
 
   useEffect(() => {
-    const opened = visible && !prevVisibleRef.current;
-    const modeChanged = visible && prevModeRef.current !== mode;
-    const closed = !visible && prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-    prevModeRef.current = mode;
-
-    if (opened || modeChanged) {
-      const next = sessionRef.current + 1;
-      sessionRef.current = next;
-      setSession(next);
-      setBusy(false);
-    } else if (closed) {
-      sessionRef.current += 1;
-      setBusy(false);
+    setBusy(false);
+    if (visible) {
+      setSession((prev) => prev + 1);
     }
   }, [visible, mode]);
 
-  const handleBusyChange = useCallback((panelSession: number, nextBusy: boolean) => {
-    if (visibleRef.current && sessionRef.current === panelSession) {
-      setBusy(nextBusy);
-    }
-  }, []);
+  const handleDone = useCallback(() => {
+    setBusy(false);
+    onCancel();
+  }, [onCancel]);
 
-  const handleDone = useCallback((panelSession: number) => {
-    if (visibleRef.current && sessionRef.current === panelSession) {
-      setBusy(false);
-      onCancelRef.current();
-    }
-  }, []);
-
-  const title = useMemo(() => ({ export: '导出配置备份', import: '从备份导入配置', automatic: '自动加密备份' })[mode], [mode]);
+  const title = useMemo(
+    () => ({ export: '导出配置备份', import: '从备份导入配置', automatic: '自动加密备份' })[mode],
+    [mode],
+  );
+  const panelKey = `${mode}-${session}`;
 
   return (
     <SideSheet
       title={title}
       visible={visible}
+      placement="right"
+      className="cs-app-drawer"
       closable={!busy}
       maskClosable={!busy}
       closeOnEsc={!busy}
       onCancel={busy ? undefined : onCancel}
-      width={isMobile ? '100%' : 560}
+      width="min(620px, 100vw)"
       bodyStyle={{ padding: 20 }}
     >
       {visible &&
         (mode === 'export' ? (
-          <ExportPanel
-            key={session}
-            onDone={() => handleDone(session)}
-            onBusyChange={(next) => handleBusyChange(session, next)}
-          />
+          <ExportPanel key={panelKey} onDone={handleDone} onBusyChange={setBusy} />
         ) : mode === 'import' ? (
-          <ImportPanel
-            key={session}
-            onDone={() => handleDone(session)}
-            onBusyChange={(next) => handleBusyChange(session, next)}
-          />
+          <ImportPanel key={panelKey} onDone={handleDone} onBusyChange={setBusy} />
         ) : (
-          <AutomaticBackupPanel key={session} />
+          <AutomaticBackupPanel key={panelKey} onBusyChange={setBusy} />
         ))}
     </SideSheet>
   );

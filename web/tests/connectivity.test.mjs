@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { api } from '../src/lib/api.ts';
+import { mockWindow } from './test-env.mjs';
 
 test('connectivity requests forward cancellation to fetch', async (t) => {
-  globalThis.window = { location: { pathname: '/' } };
-  t.after(() => { delete globalThis.window; });
+  mockWindow(t);
   const fetch = t.mock.method(globalThis, 'fetch', async (_url, options) => {
     options.signal?.throwIfAborted();
     return Response.json({ data: { ok: true, results: [] } });

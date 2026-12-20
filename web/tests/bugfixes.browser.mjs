@@ -1,102 +1,8 @@
 import assert from 'node:assert/strict';
-import { before, after, test } from 'node:test';
-import { build } from 'vite';
-import { chromium } from 'playwright-core';
+import { test } from 'node:test';
+import { createBrowserHarness, makeTask, waitForRender } from './browser-harness.mjs';
 
-let browser, script;
-before(async () => {
-  const bundle = await build({
-    configFile: false,
-    logLevel: 'error',
-    plugins: [{
-      name: 'omit-help-content',
-      enforce: 'pre',
-      load(id) {
-        if (id.endsWith('.md?raw')) return 'export default ""';
-      },
-    }],
-    define: { 'process.env.NODE_ENV': '"production"' },
-    build: {
-      write: false,
-      minify: false,
-      lib: { entry: 'tests/bugfixes-fixture.tsx', formats: ['iife'], name: 'bugfixesFixture' },
-      rollupOptions: { output: { inlineDynamicImports: true } },
-    },
-  });
-  script = bundle[0].output.find((item) => item.type === 'chunk').code;
-  browser = await chromium.launch();
-});
-after(async () => browser?.close());
-
-async function setup(t, respond = () => undefined) {
-  const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = [];
-  page.on('pageerror', (err) => errors.push(err.stack ?? err.message));
-  t.after(async () => {
-    await page.close();
-    assert.deepEqual(errors, []);
-  });
-  await page.route('**/*', async (route) => {
-    const req = route.request();
-    const url = new URL(req.url());
-    const path = url.pathname;
-    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' });
-    const response = await respond(req, path, url);
-    if (response !== undefined) return route.fulfill(response);
-    if (path.endsWith('/system/health')) return route.fulfill({ json: { data: { tasks: [] } } });
-    if (path.endsWith('/system/pending')) return route.fulfill({ json: { data: { items: [], count: 0 } } });
-    if (path.endsWith('/system/info')) {
-      return route.fulfill({
-        json: {
-          data: {
-            version: '1.0.0',
-            uptime_sec: 100,
-            os: 'linux',
-            arch: 'amd64',
-            go_version: 'go1.24',
-            db: { file_size_bytes: 1024, journal_mode: 'wal', open_conflicts: 0 },
-            fnos: { authorized_roots: ['/vol1'] },
-          },
-        },
-      });
-    }
-    if (path.endsWith('/system/stats')) return route.fulfill({ json: { data: {} } });
-    if (path.endsWith('/system/update')) return route.fulfill({ json: { data: { current_version: '1.0.0', has_update: false } } });
-    if (path.endsWith('/file-categories')) return route.fulfill({ json: { data: [] } });
-    if (path.endsWith('/capabilities')) return route.fulfill({ json: { data: { driver: 'webdav', features: {} } } });
-    if (path.endsWith('/folders')) {
-      return route.fulfill({ json: { data: { path: '/vol1', entries: [{ name: 'photos', path: '/vol1/photos', is_dir: true }] } } });
-    }
-    if (path.endsWith('/config/auto-backup')) {
-      return route.fulfill({
-        json: { data: { enabled: false, path: '', interval_hours: 24, retain: 5, last_success_at: 0, last_export_at: 0, passphrase_configured: false, backups: [] } },
-      });
-    }
-    await route.fulfill({ json: { data: [] } });
-  });
-  await page.goto('http://opensync.test/');
-  await page.addScriptTag({ content: script });
-  return page;
-}
-
-const makeTask = (id, remoteId, overrides = {}) => ({
-  id,
-  remote_id: remoteId,
-  local_path: `/vol1/${id}`,
-  remote_path: `/${id}`,
-  mode: 'bidirectional',
-  delete_policy: 'trash_local',
-  conflict_policy: 'keep_both_rename_local',
-  ignore_rules: [],
-  watch_enabled: true,
-  concurrency: 2,
-  enabled: true,
-  status: 'idle',
-  created_at: 100,
-  updated_at: 100,
-  ...overrides,
-});
+const { setup } = createBrowserHarness('tests/bugfixes-fixture.tsx', 'bugfixesFixture');
 
 const makeAuditRun = (id, taskId, overrides = {}) => ({
   id,
@@ -250,8 +156,10 @@ test('2. Hash Audit modal: live task derivation, remote reset, items refetch, WS
   // Clicking "刷新" must refetch BOTH runsQuery and itemsQuery
   const beforeRuns = runsFetches;
   const beforeItems = itemsFetches;
+  const runsRefetch = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/tasks/t1/audits'));
+  const itemsRefetch = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/audits/run-1/items'));
   await page.getByRole('button', { name: '刷新' }).click();
-  await page.waitForTimeout(150);
+  await Promise.all([runsRefetch, itemsRefetch]);
   assert.ok(runsFetches > beforeRuns, 'Refresh should refetch runsQuery');
   assert.ok(itemsFetches > beforeItems, 'Refresh should refetch itemsQuery');
 
@@ -275,12 +183,13 @@ test('2. Hash Audit modal: live task derivation, remote reset, items refetch, WS
   await page.evaluate(() => {
     window.show('taskList', { id: 'r2', tasks: [] });
   });
-  await page.waitForFunction(() => document.querySelectorAll('.semi-sidesheet-animation-mask_hide').length > 0);
+  await page.getByText('file-2.txt').waitFor({ state: 'detached' });
   await page.evaluate((task) => {
     window.show('taskList', { id: 'r1', tasks: [task] });
   }, taskIdle);
-  await page.waitForTimeout(100);
-  assert.ok((await page.locator('.semi-sidesheet-animation-mask_hide').count()) > 0, 'Audit modal must remain closed after switching back to r1');
+  await page.getByText('/vol1/t1').waitFor();
+  await waitForRender(page);
+  assert.equal(await page.getByRole('button', { name: '开始哈希校验' }).count(), 0, 'Audit modal must remain closed after switching back to r1');
   assert.equal(await page.getByText('file-2.txt').count(), 0);
 
   // Part B: startMutation variables & currentTaskIdRef guard when switching tasks mid-flight
@@ -298,7 +207,7 @@ test('2. Hash Audit modal: live task derivation, remote reset, items refetch, WS
 
   // Resolve t1 start mutation after switching to t2
   startT1Gate.resolve();
-  await page.waitForTimeout(150);
+  await page.waitForFunction(() => window.client.getQueryState(['audits', 't1'])?.isInvalidated === true);
   // t2's view must remain on task2-file.txt (selectedRunId not clobbered by run-t1-new)
   assert.equal(await page.getByText('task2-file.txt').isVisible(), true);
   // And ['audits', 't1'] was invalidated (variables.taskId)
@@ -310,7 +219,7 @@ test('2. Hash Audit modal: live task derivation, remote reset, items refetch, WS
     window.client.setQueryData(['audit-items', 'run-1', 'all', '', 0], { items: [], total: 0 });
     window.show('app');
   });
-  await page.waitForTimeout(100);
+  await page.locator('.cs-conn-item-active').filter({ hasText: 'r1' }).first().waitFor();
   await page.evaluate(() => window.triggerAuditWSRevision());
   await page.waitForFunction(() => window.client.getQueryState(['audit-items', 'run-1', 'all', '', 0])?.isInvalidated === true);
 });
@@ -435,11 +344,11 @@ test('4. CreateConnectionWizard ignores stale OneDrive OAuth/Device responses an
   const sftpGate = Promise.withResolvers();
 
   const page = await setup(t, async (_req, path) => {
-    if (path.endsWith('/onedrive/auth/start')) {
+    if (path.endsWith('/onedrive/auth-url')) {
       await odAuthGate.promise;
       return { status: 500, json: { error: { message: 'STALE_OD_AUTH_ERROR' } } };
     }
-    if (path.endsWith('/onedrive/device/start')) {
+    if (path.endsWith('/onedrive/device')) {
       await odDeviceGate.promise;
       return {
         json: {
@@ -461,15 +370,18 @@ test('4. CreateConnectionWizard ignores stale OneDrive OAuth/Device responses an
 
   await page.evaluate(() => window.show('wizard', { visible: true, initialDriver: 'onedrive' }));
   await page.getByPlaceholder('应用程序(客户端) ID，如 xxxxxxxx-xxxx-...').fill('client-id-1');
+  const odAuthRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/onedrive/auth-url'));
   await page.getByRole('button', { name: '生成微软授权链接' }).click();
 
   // Switch to Device Code tab while OAuth start is in-flight
   await page.getByRole('tab', { name: '在线设备码（无需密钥）' }).click();
   odAuthGate.resolve();
-  await page.waitForTimeout(150);
+  await (await odAuthRes).finished();
+  await waitForRender(page);
   assert.equal(await page.getByText('STALE_OD_AUTH_ERROR').count(), 0);
 
   // Start device code, then switch region to cn while in-flight
+  const odDeviceRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/onedrive/device'));
   await page.getByRole('button', { name: '获取设备码' }).click();
   await page.getByText('中国版 (21Vianet 世纪互联)').click();
   // Loading must reset immediately on region change
@@ -477,19 +389,22 @@ test('4. CreateConnectionWizard ignores stale OneDrive OAuth/Device responses an
   assert.equal(await devBtn.isDisabled(), false);
 
   odDeviceGate.resolve();
-  await page.waitForTimeout(150);
+  await (await odDeviceRes).finished();
+  await waitForRender(page);
   assert.equal(await page.getByText('STALE-CODE-999').count(), 0);
 
   // SFTP stale error must be ignored after switching driver away
   await page.evaluate(() => window.show('wizard', { visible: true, initialDriver: 'sftp' }));
   await page.getByPlaceholder('例如：192.168.1.50 或 sftp.example.com').fill('10.0.0.1');
+  const sftpRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/sftp/hostkey'));
   await page.getByRole('button', { name: '获取主机公钥' }).click();
 
   // Navigate back to step 0 and switch driver to webdav
   await page.getByRole('button', { name: '上一步' }).click();
   await page.getByText('WebDAV', { exact: false }).first().click();
   sftpGate.resolve();
-  await page.waitForTimeout(150);
+  await (await sftpRes).finished();
+  await waitForRender(page);
   assert.equal(await page.getByText('STALE_SFTP_ERROR').count(), 0);
 });
 
@@ -567,6 +482,7 @@ test('5. PikPak verify shows feedback/loading, preserves in-flight edits, and bl
   await page.evaluate(() => window.show('wizard', { visible: true, initialDriver: 'guangyapan' }));
   await page.getByRole('tab', { name: 'Token 导入' }).click();
   await page.getByPlaceholder('粘贴光鸭云盘 Access Token').fill('gyp-initial-token');
+  const gypRes = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith('/guangyapan/verify'));
   await page.getByRole('button', { name: '验证光鸭云盘凭据' }).click();
 
   await page.getByRole('button', { name: '上一步' }).click();
@@ -574,7 +490,8 @@ test('5. PikPak verify shows feedback/loading, preserves in-flight edits, and bl
   await page.getByRole('button', { name: '下一步' }).click();
 
   guangyapanGate.resolve();
-  await page.waitForTimeout(150);
+  await (await gypRes).finished();
+  await waitForRender(page);
   assert.equal(await page.getByText('光鸭云盘连接验证成功').count(), 0);
 });
 
@@ -618,8 +535,15 @@ test('6. ReauthRemoteModal cancels pre-save connectivity test on Save and preven
 
   await page.evaluate(() => window.show('reauth', { visible: true, id: 'r1' }));
   // Start pre-save connectivity test
+  const preTestReqPromise = page.waitForRequest(
+    (req) => new URL(req.url()).pathname.endsWith('/remotes/r1/test') && req.method() === 'POST',
+  );
   await page.getByRole('button', { name: '测试已保存配置' }).click();
-  await page.waitForTimeout(50);
+  const preTestReq = await preTestReqPromise;
+  const preTestDone = Promise.race([
+    page.waitForResponse((res) => res.request() === preTestReq).then((r) => r.finished()),
+    page.waitForEvent('requestfailed', (req) => req === preTestReq),
+  ]);
 
   // Trigger "保存并测试" while pre-save test is still in-flight
   const saveBtn = page.getByRole('button', { name: '保存更新' });
@@ -643,7 +567,8 @@ test('6. ReauthRemoteModal cancels pre-save connectivity test on Save and preven
 
   // Now resolve the stale pre-save test #1: it must NOT show stale banner or stale toast
   preTestGate.resolve();
-  await page.waitForTimeout(150);
+  await preTestDone;
+  await waitForRender(page);
   assert.equal(await page.getByText('STALE_PRE_SAVE_TEST').count(), 0);
   assert.equal(await page.getByText('已保存凭据连通正常').count(), 0);
   assert.equal(await page.getByText('POST_SAVE_TEST_FAILED').first().isVisible(), true);
