@@ -699,6 +699,13 @@ type OAuthToken struct {
 	Expiry       time.Time `json:"expiry,omitempty"`
 }
 
+// DeltaCursorInitializer optionally obtains a starting delta cursor positioned
+// at the current remote state without enumerating existing items. Callers that
+// immediately run a full BFS use this to avoid walking the remote tree twice.
+type DeltaCursorInitializer interface {
+	InitDeltaCursor(ctx context.Context) (cursor string, err error)
+}
+
 // Backend defines the unified storage abstraction over all cloud providers.
 type Backend interface {
 	Capabilities() Capabilities

@@ -1187,6 +1187,25 @@ func (b *RcloneBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaCh
 	return b.delta.DeltaList(ctx, cursor)
 }
 
+// InitDeltaCursor obtains a starting delta cursor without enumerating existing
+// items when supported by the underlying DeltaProvider.
+func (b *RcloneBackend) InitDeltaCursor(ctx context.Context) (string, error) {
+	if b.delta == nil {
+		return "", ErrUnsupported
+	}
+	if initer, ok := b.delta.(DeltaCursorInitializer); ok {
+		return initer.InitDeltaCursor(ctx)
+	}
+	_, cursor, reset, err := b.delta.DeltaList(ctx, "")
+	if err != nil {
+		return "", err
+	}
+	if reset {
+		return "", nil
+	}
+	return cursor, nil
+}
+
 // TestConnection verifies connectivity and credentials by listing the backend root.
 func (b *RcloneBackend) TestConnection(ctx context.Context) error {
 	if err := b.waitPacer(ctx); err != nil {

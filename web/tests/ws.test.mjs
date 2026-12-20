@@ -125,4 +125,85 @@ test('useWSStore ignores stale events from CLOSING socket, clears pending timers
   ws4.onopen?.();
   assert.equal(useWSStore.getState().status, 'connected');
   assert.equal(useWSStore.getState().socket, ws4);
+
+  // 4. transfer.snapshot parses scan_progress from an initially idle state (without pushing zero speed samples),
+  // updates on subsequent pages, ignores empty task_id, and clears when omitted or empty.
+  const speedLenBeforeScan = useWSStore.getState().speedHistory.length;
+  ws4.onmessage?.({
+    data: JSON.stringify({
+      type: 'transfer.snapshot',
+      timestamp: Date.now(),
+      payload: {
+        upload_bps: 0,
+        download_bps: 0,
+        transfers: [],
+        task_progress: [],
+        scan_progress: [
+          {
+            task_id: 'task-od',
+            phase: 'delta_sync',
+            message: '正在拉取云端增量变更（第 3 页，已扫描 600 项）',
+            pages: 3,
+            items: 600,
+            updated_at: 1700000000000,
+          },
+          {
+            task_id: '',
+            phase: 'ignored',
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(useWSStore.getState().speedHistory.length, speedLenBeforeScan);
+  assert.deepEqual(useWSStore.getState().transferSnapshot.scan_progress, [
+    {
+      task_id: 'task-od',
+      phase: 'delta_sync',
+      message: '正在拉取云端增量变更（第 3 页，已扫描 600 项）',
+      pages: 3,
+      dirs: undefined,
+      items: 600,
+      updated_at: 1700000000000,
+    },
+  ]);
+
+  ws4.onmessage?.({
+    data: JSON.stringify({
+      type: 'transfer.snapshot',
+      timestamp: Date.now(),
+      payload: {
+        upload_bps: 0,
+        download_bps: 0,
+        transfers: [],
+        task_progress: [],
+        scan_progress: [
+          {
+            task_id: 'task-od',
+            phase: 'delta_sync',
+            message: '正在拉取云端增量变更（第 4 页，已扫描 800 项）',
+            pages: 4,
+            items: 800,
+            updated_at: 1700000001000,
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(useWSStore.getState().transferSnapshot.scan_progress[0].pages, 4);
+  assert.equal(useWSStore.getState().transferSnapshot.scan_progress[0].items, 800);
+
+  ws4.onmessage?.({
+    data: JSON.stringify({
+      type: 'transfer.snapshot',
+      timestamp: Date.now(),
+      payload: {
+        upload_bps: 0,
+        download_bps: 0,
+        transfers: [],
+        task_progress: [],
+      },
+    }),
+  });
+  assert.deepEqual(useWSStore.getState().transferSnapshot.scan_progress, []);
 });

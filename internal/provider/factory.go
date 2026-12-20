@@ -1724,13 +1724,15 @@ func (f *Factory) buildDeltaClient(
 			return nil, fmt.Errorf("configure onedrive delta http client: %w", err)
 		}
 		httpClient.Transport = pacedRcloneTransport{base: httpClient.Transport, driver: DriverOneDrive, pacer: pacer}
+		getToken, forceRefresh := f.oauthTokenFuncs(spec, baseSection, httpClient)
 		return NewOneDriveDeltaClient(OneDriveDeltaConfig{
-			BaseURL:    strings.TrimSpace(spec.Config["graph_base_url"]),
-			Region:     strings.TrimSpace(spec.Config["region"]),
-			DriveID:    strings.TrimSpace(spec.Config["drive_id"]),
-			RemoteRoot: remoteRoot,
-			HTTPClient: httpClient,
-			TokenFunc:  f.oauthTokenFunc(spec, baseSection, httpClient),
+			BaseURL:               strings.TrimSpace(spec.Config["graph_base_url"]),
+			Region:                strings.TrimSpace(spec.Config["region"]),
+			DriveID:               strings.TrimSpace(spec.Config["drive_id"]),
+			RemoteRoot:            remoteRoot,
+			HTTPClient:            httpClient,
+			TokenFunc:             getToken,
+			ForceRefreshTokenFunc: forceRefresh,
 		}), nil
 
 	case DriverGDrive:
@@ -1744,7 +1746,8 @@ func (f *Factory) buildDeltaClient(
 			HTTPClient:  httpClient,
 			Pacer:       pacer,
 		})
-		client.tokenFunc = f.oauthTokenFunc(spec, baseSection, client.httpClient)
+		getToken, _ := f.oauthTokenFuncs(spec, baseSection, client.httpClient)
+		client.tokenFunc = getToken
 		client.rootFS, _ = rfs.(*drive.Fs)
 		return client, nil
 
@@ -1755,7 +1758,7 @@ func (f *Factory) buildDeltaClient(
 
 const oauthRefreshLeeway = 2 * time.Minute
 
-func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *http.Client) func(context.Context) (string, error) {
+func (f *Factory) oauthTokenFuncs(spec RemoteSpec, section string, httpClient *http.Client) (func(context.Context) (string, error), func(context.Context, string) (string, error)) {
 	var refreshMu sync.Mutex
 	driver := spec.Driver
 	region := strings.TrimSpace(spec.Config["region"])
@@ -1786,7 +1789,39 @@ func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *ht
 		return &tok, nil
 	}
 
-	return func(ctx context.Context) (string, error) {
+	refreshLocked := func(ctx context.Context, tok *OAuthToken, refresh string) (string, error) {
+		var (
+			refreshed *OAuthToken
+			err       error
+		)
+		switch driver {
+		case DriverOneDrive:
+			refreshed, err = RefreshOneDriveToken(ctx, httpClient, region, tenant, clientID, clientSecret, refresh)
+		case DriverGDrive:
+			refreshed, err = refreshGDriveToken(ctx, httpClient, gdriveTokenURL, clientID, clientSecret, refresh)
+		default:
+			return "", fmt.Errorf("%w: unsupported oauth refresh driver %q in section %q", ErrAuthExpired, driver, section)
+		}
+		if err != nil {
+			return "", err
+		}
+
+		if strings.TrimSpace(refreshed.TokenType) == "" && strings.TrimSpace(tok.TokenType) != "" {
+			refreshed.TokenType = tok.TokenType
+		}
+		if strings.TrimSpace(refreshed.Scope) == "" && strings.TrimSpace(tok.Scope) != "" {
+			refreshed.Scope = tok.Scope
+		}
+
+		raw, err := json.Marshal(refreshed)
+		if err != nil {
+			return "", fmt.Errorf("marshal refreshed oauth token in section %q: %w", section, err)
+		}
+		f.storage.SetValue(section, "token", string(raw))
+		return strings.TrimSpace(refreshed.AccessToken), nil
+	}
+
+	getToken := func(ctx context.Context) (string, error) {
 		tok, err := readToken()
 		if err != nil {
 			return "", err
@@ -1832,33 +1867,38 @@ func (f *Factory) oauthTokenFunc(spec RemoteSpec, section string, httpClient *ht
 			return "", fmt.Errorf("%w: oauth token expired and missing refresh_token in section %q", ErrAuthExpired, section)
 		}
 
-		var refreshed *OAuthToken
-		switch driver {
-		case DriverOneDrive:
-			refreshed, err = RefreshOneDriveToken(ctx, httpClient, region, tenant, clientID, clientSecret, refresh)
-		case DriverGDrive:
-			refreshed, err = refreshGDriveToken(ctx, httpClient, gdriveTokenURL, clientID, clientSecret, refresh)
-		default:
-			return "", fmt.Errorf("%w: unsupported oauth refresh driver %q in section %q", ErrAuthExpired, driver, section)
+		return refreshLocked(ctx, tok, refresh)
+	}
+
+	forceRefresh := func(ctx context.Context, failedToken string) (string, error) {
+		failedToken = strings.TrimSpace(failedToken)
+		if spec.SkipCredentialRefresh {
+			return "", fmt.Errorf("%w: oauth credential refresh disabled in section %q", ErrAuthExpired, section)
 		}
+
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
+		tok, err := readToken()
 		if err != nil {
 			return "", err
 		}
+		access := strings.TrimSpace(tok.AccessToken)
+		refresh := strings.TrimSpace(tok.RefreshToken)
 
-		if strings.TrimSpace(refreshed.TokenType) == "" && strings.TrimSpace(tok.TokenType) != "" {
-			refreshed.TokenType = tok.TokenType
+		// Compare-and-refresh: if another goroutine (or rclone) already rotated
+		// the token away from failedToken, reuse the newer valid token.
+		if failedToken != "" && access != "" && access != failedToken && (tok.Expiry.IsZero() || time.Until(tok.Expiry) > oauthRefreshLeeway) {
+			return access, nil
 		}
-		if strings.TrimSpace(refreshed.Scope) == "" && strings.TrimSpace(tok.Scope) != "" {
-			refreshed.Scope = tok.Scope
+		if refresh == "" {
+			return "", fmt.Errorf("%w: oauth token expired and missing refresh_token in section %q", ErrAuthExpired, section)
 		}
 
-		raw, err := json.Marshal(refreshed)
-		if err != nil {
-			return "", fmt.Errorf("marshal refreshed oauth token in section %q: %w", section, err)
-		}
-		f.storage.SetValue(section, "token", string(raw))
-		return strings.TrimSpace(refreshed.AccessToken), nil
+		return refreshLocked(ctx, tok, refresh)
 	}
+
+	return getToken, forceRefresh
 }
 
 func (f *Factory) ensureOneDriveDriveMeta(
@@ -2666,6 +2706,20 @@ func (b *rootScopedBackend) Copy(ctx context.Context, srcPath, dstDir string) er
 
 func (b *rootScopedBackend) DeltaList(ctx context.Context, cursor string) ([]DeltaChange, string, bool, error) {
 	return b.inner.DeltaList(ctx, cursor)
+}
+
+func (b *rootScopedBackend) InitDeltaCursor(ctx context.Context) (string, error) {
+	if initer, ok := b.inner.(DeltaCursorInitializer); ok {
+		return initer.InitDeltaCursor(ctx)
+	}
+	_, cursor, reset, err := b.inner.DeltaList(ctx, "")
+	if err != nil {
+		return "", err
+	}
+	if reset {
+		return "", nil
+	}
+	return cursor, nil
 }
 
 func (b *rootScopedBackend) TestConnection(ctx context.Context) error {

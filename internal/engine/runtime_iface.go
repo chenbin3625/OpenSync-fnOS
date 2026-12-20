@@ -360,6 +360,17 @@ type TaskTransferProgress struct {
 	BytesTotal int64  `json:"bytes_total"`
 }
 
+// TaskScanProgress describes live remote scan or diff stage progress for a task.
+type TaskScanProgress struct {
+	TaskID    string `json:"task_id"`
+	Phase     string `json:"phase"`
+	Message   string `json:"message,omitempty"`
+	Pages     int    `json:"pages,omitempty"`
+	Dirs      int    `json:"dirs,omitempty"`
+	Items     int    `json:"items,omitempty"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+}
+
 // TransferSnapshot is the aggregate live bandwidth and active transfers payload
 // served by GET /api/v1/transfers/active and pushed on WebSocket transfer.snapshot.
 type TransferSnapshot struct {
@@ -367,6 +378,7 @@ type TransferSnapshot struct {
 	DownloadBPS  int64                  `json:"download_bps"`
 	Transfers    []ActiveTransfer       `json:"transfers"`
 	TaskProgress []TaskTransferProgress `json:"task_progress"`
+	ScanProgress []TaskScanProgress     `json:"scan_progress,omitempty"`
 }
 
 // ProviderCapsFromBackend maps provider.Capabilities + crypt state into diff engine ProviderCaps.

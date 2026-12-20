@@ -204,6 +204,11 @@ func scanRemoteWithNFCAndIssues(
 		)
 		deltaErr := scanRemoteRetry(ctx, backend, func() error {
 			var derr error
+			if initer, ok := backend.(provider.DeltaCursorInitializer); ok {
+				initCursor, derr = initer.InitDeltaCursor(ctx)
+				resetRequired = false
+				return derr
+			}
 			_, initCursor, resetRequired, derr = backend.DeltaList(ctx, "")
 			return derr
 		})
@@ -950,13 +955,17 @@ func scanRemoteFullBFS(
 	defer cancel()
 
 	var (
-		mu          sync.Mutex
-		cond        = sync.NewCond(&mu)
-		queue       = []bfsRemoteDir{{}}
-		pending     = 1
-		firstErr    error
-		missingRoot bool
-		wg          sync.WaitGroup
+		mu             sync.Mutex
+		cond           = sync.NewCond(&mu)
+		queue          = []bfsRemoteDir{{}}
+		pending        = 1
+		scannedDirs    int
+		lastLoggedDirs int
+		bfsStartedAt   = time.Now()
+		lastBFSLogAt   = bfsStartedAt
+		firstErr       error
+		missingRoot    bool
+		wg             sync.WaitGroup
 	)
 	failLocked := func(err error) {
 		if firstErr == nil {
@@ -1111,13 +1120,37 @@ func scanRemoteFullBFS(
 				added++
 			}
 			pending += added - 1
+			scannedDirs++
+			dirsDone := scannedDirs
+			itemsDone := len(out)
+			queuedDirs := len(queue)
+			shouldLog := dirsDone-lastLoggedDirs >= 50 || time.Since(lastBFSLogAt) >= 5*time.Second
+			if shouldLog {
+				lastLoggedDirs = dirsDone
+				lastBFSLogAt = time.Now()
+			}
 			if added > 0 || pending == 0 {
 				cond.Broadcast()
 			}
 			mu.Unlock()
+
+			provider.ReportScanProgress(ctx, provider.ScanProgress{
+				Stage: "remote_bfs",
+				Dirs:  dirsDone,
+				Items: itemsDone,
+			})
+			if shouldLog {
+				slog.Info("remote bfs scan progress",
+					"dirs", dirsDone,
+					"items", itemsDone,
+					"queued_dirs", queuedDirs,
+					"elapsed_ms", time.Since(bfsStartedAt).Milliseconds(),
+				)
+			}
 		}
 	}
 
+	provider.ReportScanProgress(ctx, provider.ScanProgress{Stage: "remote_bfs", Dirs: 0, Items: 0})
 	wg.Add(maxWorkers)
 	for i := 0; i < maxWorkers; i++ {
 		go runWorker(i)

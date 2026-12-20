@@ -60,6 +60,7 @@ import {
   type ActiveTransfer,
   type RemoteItem,
   type SyncTaskItem,
+  type TaskScanProgress,
   type TaskTransferProgress,
 } from '../../lib/api';
 import { groupTargetsByLocalPath, normalizeLocalPath } from '../../lib/localFolders';
@@ -105,6 +106,7 @@ export interface TaskListTabProps {
   allTasks?: SyncTaskItem[];
   remotes?: RemoteItem[];
   taskProgress?: TaskTransferProgress[];
+  scanProgress?: TaskScanProgress[];
   onRefresh: () => void;
   onCreateTask: () => void;
   onEditTask: (task: SyncTaskItem) => void;
@@ -203,6 +205,7 @@ export default function TaskListTab({
   allTasks = [],
   remotes = [],
   taskProgress = [],
+  scanProgress = [],
   onRefresh,
   onCreateTask,
   onEditTask,
@@ -339,17 +342,27 @@ export default function TaskListTab({
     return map;
   }, [activeTransfers]);
 
+  const scanProgressByTask = useMemo(() => {
+    const map = new Map<string, TaskScanProgress>();
+    for (const item of scanProgress) {
+      if (item.task_id) map.set(item.task_id, item);
+    }
+    return map;
+  }, [scanProgress]);
+
   const renderTaskActivity = useCallback((task: SyncTaskItem) => {
     const isRunning = ['running', 'scanning', 'diffing'].includes(task.status);
     if (!isRunning) return null;
     const transfer = activeTransferByTask.get(task.id);
     if (!transfer) {
+      const scanMsg = scanProgressByTask.get(task.id)?.message;
       const label =
-        task.status === 'scanning'
+        scanMsg ||
+        (task.status === 'scanning'
           ? '正在扫描本地与云端目录…'
           : task.status === 'diffing'
             ? '正在比对变更…'
-            : '正在准备同步…';
+            : '正在准备同步…');
       return (
         <Text size="small" type="tertiary">
           {label}
@@ -371,7 +384,7 @@ export default function TaskListTab({
         </Text>
       </div>
     );
-  }, [activeTransferByTask]);
+  }, [activeTransferByTask, scanProgressByTask]);
 
   const renderLocalScan = (task: SyncTaskItem) =>
     task.last_local_scan ? (

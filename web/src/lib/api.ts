@@ -1242,11 +1242,22 @@ export interface TaskTransferProgress {
   bytes_total: number;
 }
 
+export interface TaskScanProgress {
+  task_id: string;
+  phase: string;
+  message?: string;
+  pages?: number;
+  dirs?: number;
+  items?: number;
+  updated_at?: number;
+}
+
 export interface TransferSnapshot {
   upload_bps: number;
   download_bps: number;
   transfers: ActiveTransfer[];
   task_progress: TaskTransferProgress[];
+  scan_progress?: TaskScanProgress[];
 }
 
 export type AbortSignalArg = AbortSignal | { signal?: AbortSignal };
