@@ -146,7 +146,7 @@ func StartDeviceAuth(ctx context.Context, cfg DeviceAuthConfig) (*DeviceAuthSess
 			Operation:  "POST /v1/auth/device/code",
 		}
 		if apiErr.Msg == "" {
-			apiErr.Msg = strings.TrimSpace(string(rawBody))
+			apiErr.Msg = truncateString(string(rawBody))
 		}
 		return nil, apiErr
 	}
@@ -235,31 +235,39 @@ func (s *DeviceAuthSession) Poll(ctx context.Context) (DeviceAuthResult, error) 
 		ctx = context.Background()
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return DeviceAuthResult{}, errors.New("光鸭云盘设备码会话已关闭")
 	}
-	if s.httpClient == nil || strings.TrimSpace(s.accountBaseURL) == "" || strings.TrimSpace(s.deviceCode) == "" {
+	clientID := s.clientID
+	accountBaseURL := s.accountBaseURL
+	userAgent := s.userAgent
+	httpClient := s.httpClient
+	deviceCode := s.deviceCode
+	expiresAt := s.expiresAt
+	s.mu.Unlock()
+
+	if httpClient == nil || strings.TrimSpace(accountBaseURL) == "" || strings.TrimSpace(deviceCode) == "" {
 		return DeviceAuthResult{}, errors.New("光鸭云盘设备码会话未初始化")
 	}
-	if !s.expiresAt.IsZero() && time.Now().After(s.expiresAt) {
+	if !expiresAt.IsZero() && time.Now().After(expiresAt) {
 		return DeviceAuthResult{State: DeviceAuthExpired, Message: "设备码已过期"}, nil
 	}
 	body, err := json.Marshal(map[string]string{
-		"client_id":   s.clientID,
+		"client_id":   clientID,
 		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
-		"device_code": s.deviceCode,
+		"device_code": deviceCode,
 	})
 	if err != nil {
 		return DeviceAuthResult{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.accountBaseURL+"/v1/auth/token", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, accountBaseURL+"/v1/auth/token", bytes.NewReader(body))
 	if err != nil {
 		return DeviceAuthResult{}, errors.New("光鸭云盘设备码轮询地址无效")
 	}
-	req.Header = deviceHeaders(s.userAgent)
+	req.Header = deviceHeaders(userAgent)
 	req.ContentLength = int64(len(body))
-	resp, err := s.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return DeviceAuthResult{}, fmt.Errorf("光鸭云盘设备码轮询失败: %w", unwrapURLError(err))
 	}
@@ -297,7 +305,9 @@ func (s *DeviceAuthSession) Poll(ctx context.Context) (DeviceAuthResult, error) 
 	case "authorization_pending":
 		return DeviceAuthResult{State: DeviceAuthWaiting, Message: message}, nil
 	case "slow_down":
+		s.mu.Lock()
 		s.interval += 5 * time.Second
+		s.mu.Unlock()
 		if message == "" {
 			message = "轮询过快，请降低频率"
 		}
@@ -333,7 +343,7 @@ func (s *DeviceAuthSession) Poll(ctx context.Context) (DeviceAuthResult, error) 
 		Operation:  "POST /v1/auth/token",
 	}
 	if apiErr.Msg == "" {
-		apiErr.Msg = strings.TrimSpace(string(rawBody))
+		apiErr.Msg = truncateString(string(rawBody))
 	}
 	return DeviceAuthResult{}, apiErr
 }

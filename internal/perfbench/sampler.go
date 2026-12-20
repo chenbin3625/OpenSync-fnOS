@@ -44,7 +44,7 @@ func startSampler() *sampler {
 			case <-s.stopCh:
 				return
 			case <-ticker.C:
-				if rss := readProcSample().rssBytes; rss > s.peakRSS.Load() {
+				if rss := readRSSBytes(); rss > s.peakRSS.Load() {
 					s.peakRSS.Store(rss)
 				}
 			}

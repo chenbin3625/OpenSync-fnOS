@@ -25,7 +25,21 @@ type cookieUploadAccount struct {
 	UploadAllowed *flexBool `json:"upload_allowed"`
 }
 
+const cookieUploadAccountCacheTTL = 5 * time.Minute
+
 func (c *Client) cookieUploadInfo(ctx context.Context, size int64) (*cookieUploadAccount, error) {
+	c.cookieUploadMu.Lock()
+	cached := c.cachedCookieAccount
+	valid := cached != nil && time.Now().Before(c.cookieAccountExp)
+	c.cookieUploadMu.Unlock()
+	if valid {
+		if cached.SizeLimit > 0 && size > int64(cached.SizeLimit) {
+			return nil, fmt.Errorf("115 文件大小超过当前账号的上传上限（%d 字节）", cached.SizeLimit)
+		}
+		cp := *cached
+		return &cp, nil
+	}
+
 	var info cookieUploadAccount
 	if _, err := c.cookieJSON(ctx, http.MethodPost, DefaultAPIBaseURL+"/app/uploadinfo", nil, nil, false, &info); err != nil {
 		return nil, err
@@ -36,6 +50,12 @@ func (c *Client) cookieUploadInfo(ctx context.Context, size int64) (*cookieUploa
 	if info.UserID <= 0 || info.UserKey == "" {
 		return nil, errors.New("115 Cookie API 返回的上传授权信息不完整")
 	}
+	cp := info
+	c.cookieUploadMu.Lock()
+	c.cachedCookieAccount = &cp
+	c.cookieAccountExp = time.Now().Add(cookieUploadAccountCacheTTL)
+	c.cookieUploadMu.Unlock()
+
 	if info.SizeLimit > 0 && size > int64(info.SizeLimit) {
 		return nil, fmt.Errorf("115 文件大小超过当前账号的上传上限（%d 字节）", info.SizeLimit)
 	}
@@ -126,30 +146,32 @@ func (c *Client) decodeCookieUploadInit(raw []byte, headers http.Header, cipher 
 	}, nil
 }
 
-func (c *Client) cookieOSSCredentials(ctx context.Context) (ossCredentials, error) {
+func (c *Client) cookieOSSCredentials(ctx context.Context) (ossCredentials, time.Time, error) {
 	raw, headers, err := c.cookieRequest(ctx, http.MethodGet, cookieUploadAPI+"/3.0/gettoken.php", nil, nil)
 	if err != nil {
-		return ossCredentials{}, err
+		return ossCredentials{}, time.Time{}, err
 	}
 	var out struct {
 		uploadTokenData
-		Status flexInt64 `json:"StatusCode"`
-		Errno  flexInt64 `json:"errno"`
+		ExpirationUpper string    `json:"Expiration"`
+		Status          flexInt64 `json:"StatusCode"`
+		Errno           flexInt64 `json:"errno"`
 	}
 	if json.Unmarshal(raw, &out) != nil {
-		return ossCredentials{}, errors.New("115 Cookie API 返回了无效的 OSS 凭据")
+		return ossCredentials{}, time.Time{}, errors.New("115 Cookie API 返回了无效的 OSS 凭据")
 	}
 	if out.Errno != 0 {
-		return ossCredentials{}, c.cookieAPIError(int64(out.Errno), "", headers)
+		return ossCredentials{}, time.Time{}, c.cookieAPIError(int64(out.Errno), "", headers)
 	}
 	if out.Status != http.StatusOK || out.AccessKeyID == "" || out.AccessKeySecret == "" || out.SecurityToken == "" {
-		return ossCredentials{}, errors.New("115 Cookie API 返回的 OSS 凭据不完整")
+		return ossCredentials{}, time.Time{}, errors.New("115 Cookie API 返回的 OSS 凭据不完整")
 	}
 	c.onSuccess()
+	exp := parseOSSExpiration(firstNonEmpty(out.Expiration, out.ExpirationUpper))
 	return ossCredentials{
 		Endpoint:        "cn-shenzhen.oss.aliyuncs.com",
 		AccessKeyID:     out.AccessKeyID,
 		AccessKeySecret: out.AccessKeySecret,
 		SecurityToken:   out.SecurityToken,
-	}, nil
+	}, exp, nil
 }

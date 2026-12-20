@@ -77,6 +77,8 @@ type githubReleaseResponse struct {
 type UpdateChecker struct {
 	mu           sync.Mutex
 	cached       *UpdateCheckResult
+	cachedETag   string
+	cachedURL    string
 	cachedAt     time.Time
 	cachedHasErr bool
 	inFlight     chan struct{}
@@ -310,10 +312,7 @@ func (s *Server) updateTargetArch() string {
 // unless force is true.
 func (s *Server) CheckForUpdate(ctx context.Context, force bool) UpdateCheckResult {
 	uc := s.updateChecker
-	if uc == nil {
-		uc = newUpdateChecker()
-		s.updateChecker = uc
-	}
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", s.updateGitHubAPIBaseURL(), strings.TrimSpace(config.GitHubRepo))
 
 	for {
 		uc.mu.Lock()
@@ -322,7 +321,7 @@ func (s *Server) CheckForUpdate(ctx context.Context, force bool) UpdateCheckResu
 			if uc.cachedHasErr {
 				ttl = updateCheckErrorCacheTTL
 			}
-			if time.Since(uc.cachedAt) < ttl {
+			if uc.cachedURL == endpoint && time.Since(uc.cachedAt) < ttl {
 				res := cloneUpdateResult(*uc.cached)
 				uc.mu.Unlock()
 				return res
@@ -354,13 +353,20 @@ func (s *Server) CheckForUpdate(ctx context.Context, force bool) UpdateCheckResu
 		}
 		doneCh := make(chan struct{})
 		uc.inFlight = doneCh
-		prevCached := uc.cached
+		var prevCached *UpdateCheckResult
+		var prevETag string
+		if uc.cachedURL == endpoint {
+			prevCached = uc.cached
+			prevETag = uc.cachedETag
+		}
 		uc.mu.Unlock()
 
-		res, hasErr := s.fetchLatestRelease(ctx, prevCached)
+		res, etag, hasErr := s.fetchLatestRelease(ctx, endpoint, prevCached, prevETag)
 
 		uc.mu.Lock()
 		uc.cached = &res
+		uc.cachedETag = etag
+		uc.cachedURL = endpoint
 		uc.cachedAt = time.Now()
 		uc.cachedHasErr = hasErr
 		uc.inFlight = nil
@@ -384,7 +390,7 @@ func cloneUpdateResult(r UpdateCheckResult) UpdateCheckResult {
 	return out
 }
 
-func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult) (UpdateCheckResult, bool) {
+func (s *Server) fetchLatestRelease(ctx context.Context, endpoint string, prev *UpdateCheckResult, prevETag string) (UpdateCheckResult, string, bool) {
 	currentVer := s.updateCurrentVersion()
 	arch := s.updateTargetArch()
 	repo := strings.TrimSpace(config.GitHubRepo)
@@ -398,16 +404,16 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 		Repo:           repo,
 	}
 	// Preserve previously fetched release metadata if the refresh fails.
-	mergePrevOnErr := func(errMsg string) (UpdateCheckResult, bool) {
+	mergePrevOnErr := func(errMsg string) (UpdateCheckResult, string, bool) {
 		if prev != nil && prev.LatestVersion != "" {
 			merged := cloneUpdateResult(*prev)
 			merged.CurrentVersion = currentVer
 			merged.CheckedAt = now
 			merged.Error = errMsg
-			return merged, true
+			return merged, prevETag, true
 		}
 		baseRes.Error = errMsg
-		return baseRes, true
+		return baseRes, prevETag, true
 	}
 
 	if repo == "" || !strings.Contains(repo, "/") {
@@ -415,25 +421,48 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 	}
 
 	// 更新检测固定走 DoH 直连，不继承全局/环境代理，避免共享代理出口耗尽 GitHub API 配额。
-	httpClient := newUpdateCheckHTTPClient(15 * time.Second)
+	httpClient := s.updateHTTP
+	if httpClient == nil {
+		httpClient = newUpdateCheckHTTPClient(15 * time.Second)
+		defer httpClient.CloseIdleConnections()
+	}
 
-	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", s.updateGitHubAPIBaseURL(), repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return mergePrevOnErr(fmt.Sprintf("构造更新请求失败：%v", err))
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", fmt.Sprintf("opensync/%s", currentVer))
+	if prev != nil && prevETag != "" {
+		req.Header.Set("If-None-Match", prevETag)
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return mergePrevOnErr(fmt.Sprintf("无法直连 GitHub（更新检测使用 DoH 直连，不经过全局代理）：%v", err))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+		_ = resp.Body.Close()
+	}()
 
+	if resp.StatusCode == http.StatusNotModified && prev != nil {
+		merged := cloneUpdateResult(*prev)
+		merged.CurrentVersion = currentVer
+		merged.CheckedAt = now
+		merged.Error = ""
+		if merged.LatestVersion != "" {
+			merged.HasUpdate = CompareVersions(currentVer, merged.LatestVersion) < 0
+		}
+		etag := strings.TrimSpace(resp.Header.Get("ETag"))
+		if etag == "" {
+			etag = prevETag
+		}
+		return merged, etag, false
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		// Repository has no published releases yet.
-		return baseRes, false
+		return baseRes, "", false
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		if resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.StatusCode == http.StatusTooManyRequests {
@@ -455,8 +484,9 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 		return mergePrevOnErr(fmt.Sprintf("解析 GitHub Release 数据失败：%v", err))
 	}
 
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
 	if gh.Draft || gh.Prerelease || strings.TrimSpace(gh.TagName) == "" {
-		return baseRes, false
+		return baseRes, etag, false
 	}
 
 	latestVer := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(gh.TagName), "v"), "V")
@@ -493,31 +523,35 @@ func (s *Server) fetchLatestRelease(ctx context.Context, prev *UpdateCheckResult
 		RecommendedAsset: recommended,
 		Assets:           assets,
 	}
-	return res, false
+	return res, etag, false
 }
 
 // StartUpdateCheckLoop runs a background goroutine that periodically checks GitHub Releases
 // when auto_check_updates is enabled in global settings.
 func (s *Server) StartUpdateCheckLoop(ctx context.Context) {
+	loopCtx, cancel := s.loopContext(ctx)
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
+		defer cancel()
 		// Short startup delay so network/gateway is ready and startup stays fast.
 		initialTimer := time.NewTimer(updateCheckInitialDelay)
 		defer initialTimer.Stop()
 		select {
-		case <-ctx.Done():
+		case <-loopCtx.Done():
 			return
 		case <-initialTimer.C:
-			s.runScheduledUpdateCheck(ctx)
+			s.runScheduledUpdateCheck(loopCtx)
 		}
 
 		ticker := time.NewTicker(updateCheckLoopInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				s.runScheduledUpdateCheck(ctx)
+				s.runScheduledUpdateCheck(loopCtx)
 			}
 		}
 	}()
@@ -533,7 +567,9 @@ func (s *Server) runScheduledUpdateCheck(ctx context.Context) {
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	res := s.CheckForUpdate(checkCtx, false)
+	// Bypass cache TTL on scheduled ticks to avoid drifting to 30m when a tick fires
+	// just before the 15m TTL elapses; ETag revalidation still saves quota.
+	res := s.CheckForUpdate(checkCtx, true)
 	if res.Error != "" {
 		slog.Debug("background github release check failed", "err", res.Error)
 		return
@@ -572,9 +608,7 @@ func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// WebUI update checks must reflect the latest release. The force parameter
-	// only controls whether an explicit check bypasses the auto-check setting.
-	res := s.CheckForUpdate(r.Context(), true)
+	res := s.CheckForUpdate(r.Context(), force)
 	writeData(w, http.StatusOK, res)
 }
 
@@ -612,6 +646,10 @@ func (s *Server) handleDownloadUpdateAsset(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", fmt.Sprintf("代理配置无效：%v", err))
 		return
 	}
+	if tr, ok := httpClient.Transport.(*http.Transport); ok && tr.ResponseHeaderTimeout == 0 {
+		tr.ResponseHeaderTimeout = 30 * time.Second
+	}
+	defer httpClient.CloseIdleConnections()
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("too many redirects")

@@ -80,17 +80,6 @@ type uploadHashes struct {
 }
 
 func computeUploadHashes(ctx context.Context, ra io.ReaderAt, fileSize, sliceSize int64) (uploadHashes, error) {
-	if fileSize == 0 {
-		emptyMD5 := md5.Sum(nil)
-		hexEmpty := hex.EncodeToString(emptyMD5[:])
-		return uploadHashes{
-			contentMD5: hexEmpty,
-			sliceMD5:   hexEmpty,
-			blockList:  []string{hexEmpty},
-			partCount:  1,
-		}, nil
-	}
-
 	partCount := int((fileSize + sliceSize - 1) / sliceSize)
 	blockList := make([]string, 0, partCount)
 
@@ -268,16 +257,26 @@ func (c *Client) putFile(
 		reportProgress(alreadyBytes)
 	}
 
-	persistResume := func(mu *sync.Mutex) {
+	var (
+		stateMu   sync.Mutex
+		persistMu sync.Mutex
+	)
+
+	persistResume := func() {
 		if resumePath == "" || uploadID == "" {
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
+		persistMu.Lock()
+		defer persistMu.Unlock()
+
+		stateMu.Lock()
 		completed := make([]int, 0, len(completedSet))
 		for seq := range completedSet {
 			completed = append(completed, seq)
 		}
+		curUploadID := uploadID
+		curUploadURL := uploadURL
+		stateMu.Unlock()
 		sort.Ints(completed)
 		state := uploadResumeState{
 			Path:          absPath,
@@ -285,13 +284,20 @@ func (c *Client) putFile(
 			ContentMD5:    hashes.contentMD5,
 			SliceSize:     sliceSize,
 			BlockList:     hashes.blockList,
-			UploadID:      uploadID,
-			UploadURL:     uploadURL,
+			UploadID:      curUploadID,
+			UploadURL:     curUploadURL,
 			Completed:     completed,
 			UpdatedAtUnix: time.Now().Unix(),
 		}
 		saveResumeJSON(resumePath, state)
 	}
+
+	invalidateOnExit := false
+	defer func() {
+		if invalidateOnExit {
+			c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
+		}
+	}()
 
 	runPrecreate := func(includeRapidHashes bool) (*precreateResp, error) {
 		form := map[string]string{
@@ -324,7 +330,6 @@ func (c *Client) putFile(
 			}
 		}
 		removeResumeJSON(resumePath)
-		c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
 
 		entry := fileToRemoteEntry(f, relPath)
 		if entry.Name == "" {
@@ -341,12 +346,10 @@ func (c *Client) putFile(
 		return entry
 	}
 
-	var stateMu sync.Mutex
-
 	if !resumed {
 		// Precreate with rtype=3 can commit rapid uploads immediately even if
-		// the response is lost; invalidate target and auto-created ancestors.
-		defer c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
+		// the response is lost; invalidate target and auto-created ancestors once on exit.
+		invalidateOnExit = true
 		preResp, err := runPrecreate(true)
 		if err != nil {
 			return provider.RemoteEntry{}, err
@@ -355,7 +358,7 @@ func (c *Client) putFile(
 			return rapidEntry(preResp.Info), nil
 		}
 		uploadID = preResp.UploadID
-		pendingParts = resolvePendingParts(preResp.BlockList, hashes.partCount, actualSize)
+		pendingParts = resolvePendingParts(preResp.BlockList, hashes.partCount)
 		pendingMap := make(map[int]struct{}, len(pendingParts))
 		for _, seq := range pendingParts {
 			pendingMap[seq] = struct{}{}
@@ -365,7 +368,7 @@ func (c *Client) putFile(
 				completedSet[i] = struct{}{}
 			}
 		}
-		persistResume(&stateMu)
+		persistResume()
 	}
 
 	// Stage 2: upload pending slices (retrying from scratch once if uploadid expired).
@@ -376,7 +379,7 @@ func (c *Client) putFile(
 
 		if uploadURL == "" {
 			uploadURL = c.resolveUploadURL(ctx, absPath, uploadID)
-			persistResume(&stateMu)
+			persistResume()
 		}
 
 		err := c.uploadSlicesConcurrently(
@@ -395,7 +398,7 @@ func (c *Client) putFile(
 				stateMu.Lock()
 				completedSet[partSeq] = struct{}{}
 				stateMu.Unlock()
-				persistResume(&stateMu)
+				persistResume()
 			},
 		)
 		if err == nil {
@@ -404,6 +407,7 @@ func (c *Client) putFile(
 
 		if errors.Is(err, errUploadIDExpired) && uploadAttempt == 0 {
 			removeResumeJSON(resumePath)
+			invalidateOnExit = true
 			preResp, preErr := runPrecreate(false)
 			if preErr != nil {
 				return provider.RemoteEntry{}, preErr
@@ -411,20 +415,20 @@ func (c *Client) putFile(
 			if preResp.ReturnType == 2 {
 				return rapidEntry(preResp.Info), nil
 			}
+			stateMu.Lock()
 			uploadID = preResp.UploadID
 			uploadURL = ""
-			stateMu.Lock()
 			completedSet = make(map[int]struct{})
 			stateMu.Unlock()
-			pendingParts = resolvePendingParts(preResp.BlockList, hashes.partCount, actualSize)
-			persistResume(&stateMu)
+			pendingParts = resolvePendingParts(preResp.BlockList, hashes.partCount)
+			persistResume()
 			continue
 		}
 		return provider.RemoteEntry{}, err
 	}
 
 	// Stage 3: merge / create final file.
-	defer c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
+	invalidateOnExit = true
 	createForm := map[string]string{
 		"path":        absPath,
 		"size":        strconv.FormatInt(actualSize, 10),
@@ -443,7 +447,6 @@ func (c *Client) putFile(
 	}
 
 	removeResumeJSON(resumePath)
-	c.cache.invalidatePathWithAncestors(absPath, c.rootPath)
 
 	remoteID := ""
 	if cResp.FsID > 0 {
@@ -466,11 +469,8 @@ func (c *Client) putFile(
 	}, nil
 }
 
-func resolvePendingParts(serverList *[]int, partCount int, fileSize int64) []int {
+func resolvePendingParts(serverList *[]int, partCount int) []int {
 	if serverList == nil {
-		if fileSize == 0 {
-			return nil
-		}
 		out := make([]int, partCount)
 		for i := 0; i < partCount; i++ {
 			out[i] = i
@@ -493,9 +493,6 @@ func resolvePendingParts(serverList *[]int, partCount int, fileSize int64) []int
 }
 
 func partByteLength(partSeq int, sliceSize, totalSize int64) int64 {
-	if totalSize == 0 {
-		return 0
-	}
 	offset := int64(partSeq) * sliceSize
 	if offset >= totalSize {
 		return 0
@@ -552,6 +549,13 @@ func (c *Client) uploadSlicesConcurrently(
 	reportProgress func(int64),
 	onPartComplete func(int),
 ) error {
+	if c.pacer != nil {
+		if err := c.pacer.AcquireTransferSlot(ctx); err != nil {
+			return err
+		}
+		defer c.pacer.ReleaseTransferSlot()
+	}
+
 	workers := c.uploadConcurrency
 	if c.pacer != nil {
 		workers = c.pacer.EffectiveConcurrency(workers)
@@ -636,7 +640,11 @@ func (c *Client) uploadSingleSlice(
 	throttleBytes func(context.Context, int) error,
 	reportProgress func(int64),
 ) error {
-	for attempt := 0; attempt < 2; attempt++ {
+	const maxTransientAttempts = 3
+	authRefreshed := false
+	transientRetries := 0
+
+	for {
 		if err := c.waitPacer(ctx); err != nil {
 			return err
 		}
@@ -700,6 +708,18 @@ func (c *Client) uploadSingleSlice(
 			if paced != nil {
 				paced.rollback()
 			}
+			if ctx.Err() == nil && transientRetries < maxTransientAttempts-1 {
+				delay := provider.JitterDuration(time.Duration(250<<transientRetries) * time.Millisecond)
+				transientRetries++
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+					continue
+				}
+			}
 			return wrapHTTPClientError(err)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
@@ -708,12 +728,24 @@ func (c *Client) uploadSingleSlice(
 			if paced != nil {
 				paced.rollback()
 			}
+			if ctx.Err() == nil && transientRetries < maxTransientAttempts-1 {
+				delay := provider.JitterDuration(time.Duration(250<<transientRetries) * time.Millisecond)
+				transientRetries++
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+					continue
+				}
+			}
 			return readErr
 		}
 
 		var parsed uploadSliceResp
 		_ = json.Unmarshal(body, &parsed)
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		msg := parsed.ErrorMsg
 		if msg == "" {
 			msg = parsed.Errmsg
@@ -730,7 +762,8 @@ func (c *Client) uploadSingleSlice(
 			if paced != nil {
 				paced.rollback()
 			}
-			if attempt == 0 && c.canRefresh() {
+			if !authRefreshed && c.canRefresh() {
+				authRefreshed = true
 				if _, rerr := c.refreshAccessToken(ctx, tok); rerr != nil {
 					return rerr
 				}
@@ -748,19 +781,32 @@ func (c *Client) uploadSingleSlice(
 			if paced != nil {
 				paced.rollback()
 			}
-			c.onPacerRateLimit(retryAfter)
-			return mapAPIError(&apiError{
+			return c.recordRateLimit(mapAPIError(&apiError{
 				HTTPStatus: resp.StatusCode,
 				Errno:      parsed.Errno,
 				ErrorCode:  parsed.ErrorCode,
 				Message:    msg,
 				RetryAfter: retryAfter,
-			})
+			}))
 		}
 
 		if parsed.Errno != 0 || parsed.ErrorCode != 0 || resp.StatusCode >= 400 {
 			if paced != nil {
 				paced.rollback()
+			}
+			if (resp.StatusCode == http.StatusRequestTimeout || (resp.StatusCode >= 500 && resp.StatusCode <= 511)) &&
+				parsed.Errno == 0 && parsed.ErrorCode == 0 &&
+				ctx.Err() == nil && transientRetries < maxTransientAttempts-1 {
+				delay := provider.JitterDuration(time.Duration(250<<transientRetries) * time.Millisecond)
+				transientRetries++
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+					continue
+				}
 			}
 			if msg == "" && len(body) > 0 && len(body) <= 256 {
 				msg = strings.TrimSpace(string(body))
@@ -776,8 +822,6 @@ func (c *Client) uploadSingleSlice(
 		c.onPacerSuccess()
 		return nil
 	}
-
-	return fmt.Errorf("%w: slice upload retry exhausted", provider.ErrAuthExpired)
 }
 
 type pacedSliceReader struct {

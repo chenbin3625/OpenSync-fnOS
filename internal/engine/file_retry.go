@@ -17,9 +17,19 @@ func (s *Scheduler) RetryFailedPaths(ctx context.Context, taskID string, paths m
 		return ErrFileRetryBlocked
 	}
 	interval := s.effectiveFullRescanInterval(ctx)
+	spec, fullAudit, hashlessAudit, hasResumable, hasResumableKnown, err := s.prepareTaskSpec(ctx, taskID)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	queue, err := s.enqueueRunLocked(ctx, taskID, TriggerFileRetry, "", true, interval, selection)
+	queue, err := s.enqueueRunPreloadedLocked(preparedTask{
+		spec:              spec,
+		fullAudit:         fullAudit,
+		hashlessAudit:     hashlessAudit,
+		hasResumable:      hasResumable,
+		hasResumableKnown: hasResumableKnown,
+	}, TriggerFileRetry, "", true, interval, selection)
 	if err == nil && queue != nil {
 		s.dispatchRemoteRunsLocked(queue)
 	}
@@ -29,22 +39,23 @@ func (s *Scheduler) RetryFailedPaths(ctx context.Context, taskID string, paths m
 // selectFileRetries uses the current diff. It can create necessary parent
 // directories, but it cannot move, delete or resolve a conflicting entry.
 func selectFileRetries(diff DiffResult, paths map[string]ActionType, caseInsensitive bool) DiffResult {
+	norm := func(rel string) string {
+		if caseInsensitive {
+			return strings.ToLower(rel)
+		}
+		return rel
+	}
 	blocked := make(map[string]bool)
 	for _, conflict := range diff.Conflicts {
-		blocked[conflict.RelPath] = true
+		blocked[norm(conflict.RelPath)] = true
 	}
 	for _, action := range diff.Actions {
 		switch action.Type {
 		case ActionDeleteLocal, ActionDeleteRemote, ActionTrashLocal, ActionMoveLocal, ActionMoveRemote, ActionConflictKeepBoth:
-			blocked[action.RelPath] = true
+			blocked[norm(action.RelPath)] = true
 			if action.TargetPath != "" {
-				blocked[action.TargetPath] = true
+				blocked[norm(action.TargetPath)] = true
 			}
-		}
-	}
-	if caseInsensitive {
-		for rel := range blocked {
-			blocked[strings.ToLower(rel)] = true
 		}
 	}
 	parents := make(map[string]ActionType)
@@ -53,10 +64,7 @@ func selectFileRetries(diff DiffResult, paths map[string]ActionType, caseInsensi
 		if paths[action.RelPath] != action.Type || action.EntryType != EntryFile {
 			continue
 		}
-		rel := action.RelPath
-		if caseInsensitive {
-			rel = strings.ToLower(rel)
-		}
+		rel := norm(action.RelPath)
 		conflict := false
 		for ancestor := rel; ancestor != ""; ancestor = ParentPath(ancestor) {
 			if blocked[ancestor] {

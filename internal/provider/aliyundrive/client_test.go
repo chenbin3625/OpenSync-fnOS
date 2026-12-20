@@ -2183,3 +2183,164 @@ func TestResumableOverwriteRetriesAfterPublishAndTrashFailure(t *testing.T) {
 		t.Fatalf("final doc.bin = %+v, want %q", got, string(payload))
 	}
 }
+
+func TestBatchMoveRejectsNonBatchableMoves(t *testing.T) {
+	mock := newMockAliyunServer(t)
+	src := mock.addDir("root", "src")
+	f1 := mock.addFile(src.FileID, "a.txt", []byte("1"))
+	f2 := mock.addFile(src.FileID, "b.txt", []byte("2"))
+	client, err := NewClient(provider.AliyunDriveOptions{
+		AccessToken: mock.validAccessToken,
+		DriveID:     "drive-resource",
+		APIBaseURL:  mock.url(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	e1 := provider.RemoteEntry{RemoteID: f1.FileID, ParentID: f1.ParentFileID, Name: f1.Name, RelPath: "src/a.txt", Size: int64(len(f1.Data))}
+	e2 := provider.RemoteEntry{RemoteID: f2.FileID, ParentID: f2.ParentFileID, Name: f2.Name, RelPath: "src/b.txt", Size: int64(len(f2.Data))}
+	results := client.BatchMoveIfUnchanged(context.Background(), []provider.BatchMoveRequest{
+		{Src: "src/a.txt", Dst: "src/renamed.txt", Expected: e1}, // same dir rename
+		{Src: "src/b.txt", Dst: "dst/renamed.txt", Expected: e2}, // cross dir + rename
+		{Src: "src/a.txt", Dst: "src/a.txt", Expected: e1},       // same path
+	})
+	for i, res := range results {
+		if !errors.Is(res.Err, provider.ErrUnsupported) {
+			t.Fatalf("result[%d].Err = %v, want ErrUnsupported", i, res.Err)
+		}
+	}
+	if mock.batchCalls.Load() != 0 {
+		t.Fatalf("expected 0 batch calls for non-batchable moves, got %d", mock.batchCalls.Load())
+	}
+}
+
+func TestDirCachePreservesSubdirsOnRootInvalidationAndSingleflightDetaches(t *testing.T) {
+	dc := newDirCache("root", 50*time.Millisecond)
+	dc.setDirLocked("root", "", []fileEntry{
+		{FileID: "dir-1", ParentFileID: "root", Name: "sub", IsDir: true},
+		{FileID: "file-1", ParentFileID: "root", Name: "top.txt", IsDir: false},
+	})
+	dc.setDirLocked("dir-1", "sub", []fileEntry{
+		{FileID: "file-2", ParentFileID: "dir-1", Name: "nested.txt", IsDir: false},
+	})
+
+	if _, ok := dc.getPathID("top.txt"); ok {
+		t.Fatal("pathID should only cache directory IDs, not files")
+	}
+	if id, ok := dc.getPathID("sub"); !ok || id != "dir-1" {
+		t.Fatalf("sub pathID = %q (ok=%v), want dir-1", id, ok)
+	}
+
+	// Invalidating root directory or a root-level file must not wipe unrelated subdirs.
+	dc.invalidateDir("root", "")
+	dc.invalidateSubtree("root", "top.txt")
+	if id, ok := dc.getPathID("sub"); !ok || id != "dir-1" {
+		t.Fatalf("sub pathID wiped after root invalidation: %q (ok=%v)", id, ok)
+	}
+	if _, ok := dc.getDir("dir-1"); !ok {
+		t.Fatal("unrelated subdir listing wiped after root invalidation")
+	}
+
+	// TTL expiry for pathID.
+	time.Sleep(60 * time.Millisecond)
+	if _, ok := dc.getPathID("sub"); ok {
+		t.Fatal("expired pathID should not be returned")
+	}
+
+	// Size bound enforcement.
+	bounded := newDirCache("root", time.Minute)
+	for i := 0; i < maxCacheDirs+50; i++ {
+		bounded.setDirLocked(fmt.Sprintf("d-%d", i), fmt.Sprintf("p-%d", i), nil)
+	}
+	if len(bounded.dirs) > maxCacheDirs {
+		t.Fatalf("dirs size %d exceeded maxCacheDirs %d", len(bounded.dirs), maxCacheDirs)
+	}
+	for i := 0; i < maxCachePathIDs+50; i++ {
+		bounded.setPathID(fmt.Sprintf("extra-%d", i), fmt.Sprintf("id-%d", i))
+	}
+	if len(bounded.pathID) > maxCachePathIDs {
+		t.Fatalf("pathID size %d exceeded maxCachePathIDs %d", len(bounded.pathID), maxCachePathIDs)
+	}
+
+	// Singleflight fetch context detachment.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/adrive/v1.0/openFile/list" {
+			listCalls.Add(1)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			_ = json.NewEncoder(w).Encode(listFilesResp{
+				Items: []fileItem{{FileID: "f1", ParentFileID: "root", Name: "ok.txt", Type: "file", Size: 1}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	customHTTP := srv.Client()
+	client, err := NewClient(provider.AliyunDriveOptions{
+		AccessToken: "tok",
+		DriveID:     "drive-1",
+		APIBaseURL:  srv.URL,
+		HTTPClient:  customHTTP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.ownsHTTP {
+		t.Fatal("ownsHTTP should be false when custom HTTPClient provided")
+	}
+	if client.streamClient.Transport != client.httpClient.Transport {
+		t.Fatal("streamClient should share transport with httpClient")
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := client.List(ctx1, "")
+		err1Ch <- err
+	}()
+	<-started
+
+	var (
+		got2 []provider.RemoteEntry
+		err2 error
+		wg   sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got2, err2 = client.List(context.Background(), "")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+	close(release)
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled caller got %v, want context.Canceled", err)
+	}
+	wg.Wait()
+	if err2 != nil || len(got2) != 1 || got2[0].Name != "ok.txt" {
+		t.Fatalf("peer waiter failed: err=%v entries=%+v", err2, got2)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 singleflight list call, got %d", listCalls.Load())
+	}
+
+	// normalizeSHA1 rejects malformed non-40-char strings.
+	if got := normalizeSHA1("not-a-sha1"); got != "" {
+		t.Fatalf("normalizeSHA1 invalid = %q, want empty", got)
+	}
+	validSHA1 := strings.Repeat("a", 40)
+	if got := normalizeSHA1(strings.ToUpper(validSHA1)); got != validSHA1 {
+		t.Fatalf("normalizeSHA1 valid = %q, want %q", got, validSHA1)
+	}
+}

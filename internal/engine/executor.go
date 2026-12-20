@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -67,6 +67,13 @@ type trashRetryState struct {
 	trashRel string
 }
 
+var downloadCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 256*1024)
+		return &b
+	},
+}
+
 // Executor executes DiffResult actions strictly in 5-phase topological order
 // with atomic local writes, per-file baseline commits, bandwidth throttling,
 // echo suppression, and auth-expiry short-circuiting.
@@ -78,8 +85,12 @@ type Executor struct {
 	globalUpLimiter   *BandwidthLimiter
 	globalDownLimiter *BandwidthLimiter
 	uploadResumeDir   string
+	uploadResumeOnce  sync.Once
+	uploadResumeErr   error
 	capacity          *transferCapacityGuard
 	retryBaseBackoff  time.Duration
+	echoSuppressTTL   time.Duration
+	activeRuns        atomic.Int64
 }
 
 // NewExecutor creates a runtime Executor. watcher, progress, and limiters may be nil.
@@ -108,22 +119,33 @@ func NewExecutor(
 	}
 }
 
-// SetUploadResumeDir configures the directory used to persist cross-restart
-// multipart upload resume state files for non-crypt tasks.
-func (e *Executor) SetUploadResumeDir(dir string) {
-	e.uploadResumeDir = strings.TrimSpace(dir)
+func (e *Executor) effectiveEchoSuppressTTL() time.Duration {
+	if e != nil && e.echoSuppressTTL > 0 {
+		return e.echoSuppressTTL
+	}
+	return echoSuppressTTL
+}
+
+func (e *Executor) ensureUploadResumeDir() error {
+	e.uploadResumeOnce.Do(func() {
+		if e.uploadResumeDir != "" {
+			e.uploadResumeErr = os.MkdirAll(e.uploadResumeDir, 0o700)
+		}
+	})
+	return e.uploadResumeErr
 }
 
 type execState struct {
-	exec        *Executor
-	actionStore ActionQueueStore
-	task        TaskSpec
-	run         *RunRecord
-	backend     provider.Backend
-	localRoot   *os.Root
-	caps        provider.Capabilities
-	taskUp      *BandwidthLimiter
-	taskDown    *BandwidthLimiter
+	exec              *Executor
+	actionStore       ActionQueueStore
+	actionCommitStore ActionCommitStore
+	task              TaskSpec
+	run               *RunRecord
+	backend           provider.Backend
+	localRoot         *os.Root
+	caps              provider.Capabilities
+	taskUp            *BandwidthLimiter
+	taskDown          *BandwidthLimiter
 
 	localSnapMu      sync.RWMutex
 	localSnap        map[string]LocalEntry
@@ -138,6 +160,8 @@ type execState struct {
 
 	baseMu   sync.RWMutex
 	baseline map[string]BaselineEntry
+
+	deferOnce sync.Once
 
 	runMu               sync.Mutex
 	preparedDownloads   map[string]stagedDownload
@@ -208,6 +232,8 @@ func (e *Executor) executeWithOutcome(
 		return executeOutcome{err: err}
 	}
 
+	e.activeRuns.Add(1)
+	defer e.activeRuns.Add(-1)
 	e.refreshBandwidth(ctx)
 
 	execCtx, execCancel := context.WithCancel(ctx)
@@ -229,31 +255,36 @@ func (e *Executor) executeWithOutcome(
 	if aqs, ok := e.store.(ActionQueueStore); ok {
 		actionStore = aqs
 	}
+	var actionCommitStore ActionCommitStore
+	if acs, ok := e.store.(ActionCommitStore); ok {
+		actionCommitStore = acs
+	}
 	var pacer *provider.AdaptivePacer
 	if pp, ok := backend.(provider.PacerProvider); ok {
 		pacer = pp.Pacer()
 	}
 
 	st := &execState{
-		exec:             e,
-		actionStore:      actionStore,
-		task:             task,
-		run:              run,
-		backend:          backend,
-		localRoot:        root,
-		caps:             backend.Capabilities(),
-		taskUp:           NewBandwidthLimiter(task.BandwidthUpKBps),
-		taskDown:         NewBandwidthLimiter(task.BandwidthDownKBps),
-		localSnap:        localSnap,
-		localDirtyPaths:  make(map[string]struct{}),
-		remoteSnap:       remoteSnap,
-		remoteDirtyPaths: make(map[string]struct{}),
-		pacer:            pacer,
-		baseline:         baseCopy,
-		failedPaths:      make(map[string]bool),
-		execCtx:          execCtx,
-		execCancel:       execCancel,
-		commitCtx:        context.WithoutCancel(ctx),
+		exec:              e,
+		actionStore:       actionStore,
+		actionCommitStore: actionCommitStore,
+		task:              task,
+		run:               run,
+		backend:           backend,
+		localRoot:         root,
+		caps:              backend.Capabilities(),
+		taskUp:            NewBandwidthLimiter(task.BandwidthUpKBps),
+		taskDown:          NewBandwidthLimiter(task.BandwidthDownKBps),
+		localSnap:         localSnap,
+		localDirtyPaths:   make(map[string]struct{}),
+		remoteSnap:        remoteSnap,
+		remoteDirtyPaths:  make(map[string]struct{}),
+		pacer:             pacer,
+		baseline:          baseCopy,
+		failedPaths:       make(map[string]bool),
+		execCtx:           execCtx,
+		execCancel:        execCancel,
+		commitCtx:         context.WithoutCancel(ctx),
 	}
 
 	// Step 0: Persist planned sync actions into sync_actions queue when store supports it.
@@ -392,8 +423,9 @@ func (e *Executor) executeWithOutcome(
 
 	// Phase 10: Mkdir (sequential, shallowest-first).
 	runMkdirs := func(actions []queuedAction) {
-		for _, qa := range actions {
+		for i, qa := range actions {
 			if st.aborted() {
+				st.deferPending(actions[i:])
 				break
 			}
 			st.runAction(qa, nil)
@@ -403,18 +435,7 @@ func (e *Executor) executeWithOutcome(
 
 	// Phase 20: Move (preserving cycle-breaking / chain order; plain remote
 	// reparents may be batched, and any related action flushes the batch first).
-	localSnapCloned := false
-	remoteSnapCloned := false
-	if len(moves) != 0 {
-		if st.localSnap != nil {
-			st.localSnap = maps.Clone(st.localSnap)
-			localSnapCloned = true
-		}
-		if st.remoteSnap != nil {
-			st.remoteSnap = maps.Clone(st.remoteSnap)
-			remoteSnapCloned = true
-		}
-	}
+	// Mutations go directly into st.localSnap/st.remoteSnap under their RWMutexes.
 	writtenLocalTargets := make(map[string]bool)
 	writtenRemoteTargets := make(map[string]bool)
 	failedMovePaths := make(map[string]bool)
@@ -423,25 +444,27 @@ func (e *Executor) executeWithOutcome(
 			return false
 		}
 		for failed := range failedMovePaths {
-			if rel == failed || strings.HasPrefix(rel, failed+"/") || strings.HasPrefix(failed, rel+"/") {
+			if batchPathsRelated(rel, failed, st.caps.CaseInsensitive) {
 				return true
 			}
 		}
 		return false
 	}
 	deleteBatchLimit, moveBatchLimit := e.remoteBatchLimits(execCtx, backend)
-	var moveQueue remoteBatchQueue
+	moveQueue := remoteBatchQueue{caseInsensitive: st.caps.CaseInsensitive}
 	flushMoves := func() {
 		for _, qa := range st.runRemoteMoveBatch(moveQueue.take(), writtenRemoteTargets) {
 			failedMovePaths[qa.action.RelPath] = true
 			failedMovePaths[qa.action.TargetPath] = true
 		}
 	}
-	for _, qa := range moves {
+	for i, qa := range moves {
 		if moveQueue.relatedTo(qa.action) {
 			flushMoves()
 		}
 		if st.aborted() {
+			st.deferPending(moveQueue.take())
+			st.deferPending(moves[i:])
 			break
 		}
 		a := qa.action
@@ -473,49 +496,64 @@ func (e *Executor) executeWithOutcome(
 
 	// Phase 30: Transfers & conflict_keep_both (bounded concurrency worker pool).
 	runTransfers := func(xfers []queuedAction) {
-		if len(xfers) == 0 || st.aborted() {
+		if len(xfers) == 0 {
 			return
 		}
-		concurrency := task.Concurrency
-		if concurrency <= 0 {
-			concurrency = st.caps.DefaultConcurrency
+		if st.aborted() {
+			st.deferPending(xfers)
+			return
 		}
-		if concurrency <= 0 {
-			concurrency = 3
+		baseConcurrency := task.Concurrency
+		if baseConcurrency <= 0 {
+			baseConcurrency = st.caps.DefaultConcurrency
 		}
+		if baseConcurrency <= 0 {
+			baseConcurrency = 3
+		}
+		concurrency := baseConcurrency
 		if st.pacer != nil {
-			concurrency = st.pacer.EffectiveConcurrency(concurrency)
+			concurrency = st.pacer.EffectiveConcurrency(baseConcurrency)
+		}
+		if concurrency < 1 {
+			concurrency = 1
 		}
 		if concurrency > len(xfers) {
 			concurrency = len(xfers)
 		}
 
-		jobs := make(chan queuedAction, len(xfers))
-		for _, qa := range xfers {
-			if blockedByMove(qa.action.RelPath) || blockedByMove(qa.action.TargetPath) ||
-				(task.Mode.IsMirror() && st.hasRelatedFailure(qa.action.RelPath)) {
-				st.setActionState(qa.id, "skipped", "a related action failed")
-				continue
-			}
-			jobs <- qa
-		}
-		close(jobs)
-
+		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
-		for i := 0; i < concurrency; i++ {
+		for workerID := 0; workerID < concurrency; workerID++ {
 			wg.Add(1)
-			go func() {
+			go func(id int) {
 				defer wg.Done()
-				for qa := range jobs {
+				for {
+					if id > 0 && st.pacer != nil && id >= st.pacer.EffectiveConcurrency(baseConcurrency) {
+						return
+					}
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(xfers) {
+						return
+					}
+					qa := xfers[i]
+					if blockedByMove(qa.action.RelPath) || blockedByMove(qa.action.TargetPath) ||
+						(task.Mode.IsMirror() && st.hasRelatedFailure(qa.action.RelPath)) {
+						st.setActionState(qa.id, "skipped", "a related action failed")
+						continue
+					}
 					if st.aborted() {
 						if st.isRateLimitTripped() {
+							if st.deferAllPending("remote rate limited; deferred to next sync") {
+								return
+							}
 							st.setActionState(qa.id, "skipped", "remote rate limited; deferred to next sync")
+							continue
 						}
-						continue
+						return
 					}
 					st.runAction(qa, nil)
 				}
-			}()
+			}(workerID)
 		}
 		wg.Wait()
 	}
@@ -528,7 +566,7 @@ func (e *Executor) executeWithOutcome(
 	// batches; an action related to a queued path flushes the queue first so
 	// failure guards (and Phase 50's deepest-first order) still apply.
 	runDeletePhase := func(actions []queuedAction) {
-		var queue remoteBatchQueue
+		queue := remoteBatchQueue{caseInsensitive: st.caps.CaseInsensitive}
 		flush := func() { st.runRemoteDeleteBatch(queue.take()) }
 		for i, qa := range actions {
 			if queue.relatedTo(qa.action) {
@@ -536,7 +574,7 @@ func (e *Executor) executeWithOutcome(
 			}
 			if st.aborted() {
 				st.deferPending(queue.take())
-				st.deferPending(actions[i : i+1])
+				st.deferPending(actions[i:])
 				break
 			}
 			if blockedByMove(qa.action.RelPath) || st.shouldSkipDeletion(qa.action) {
@@ -568,6 +606,7 @@ func (e *Executor) executeWithOutcome(
 				}
 			}()
 		}
+		var releaseReplacement func()
 		if task.Mode == ModeMirrorUpload && len(replaceXfers) > 0 && !st.aborted() && !st.hasFailure() {
 			started := time.Now()
 			release, err := st.reserveMirrorUploads(replaceXfers)
@@ -576,7 +615,14 @@ func (e *Executor) executeWithOutcome(
 				failedPreparation = replaceXfers[0].action.RelPath
 			} else {
 				st.replacementQuota = true
-				defer release(0) // Refresh the quota after the replacement batch.
+				var relOnce sync.Once
+				releaseReplacement = func() {
+					relOnce.Do(func() {
+						st.replacementQuota = false
+						release(0) // Refresh the quota after the replacement batch.
+					})
+				}
+				defer releaseReplacement()
 			}
 		}
 		if len(replaceDeletes) > 0 && !st.aborted() && !st.hasFailure() {
@@ -594,6 +640,9 @@ func (e *Executor) executeWithOutcome(
 		} else {
 			runMkdirs(replaceMkdirs)
 			runTransfers(replaceXfers)
+		}
+		if releaseReplacement != nil {
+			releaseReplacement()
 		}
 		if !st.aborted() && !st.hasFailure() {
 			if err := st.verifyMirrorCleanup(delFiles, rmdirs); err != nil && !st.handleAuthError(err) {
@@ -641,10 +690,6 @@ func (e *Executor) executeWithOutcome(
 			locDirty = append(locDirty, p)
 		}
 	}
-	if locMutated && localSnapCloned && localSnap != nil && st.localSnap != nil {
-		clear(localSnap)
-		maps.Copy(localSnap, st.localSnap)
-	}
 	st.localSnapMu.RUnlock()
 
 	st.remoteSnapMu.RLock()
@@ -655,11 +700,6 @@ func (e *Executor) executeWithOutcome(
 		for p := range st.remoteDirtyPaths {
 			remDirty = append(remDirty, p)
 		}
-	}
-	// Copy mutations back into caller's remoteSnap only when we cloned it during Phase 20.
-	if mutated && remoteSnapCloned && remoteSnap != nil && st.remoteSnap != nil {
-		clear(remoteSnap)
-		maps.Copy(remoteSnap, st.remoteSnap)
 	}
 	st.remoteSnapMu.RUnlock()
 
@@ -985,6 +1025,12 @@ func (s *execState) deleteLocalSnapEntry(rel string) {
 }
 
 func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool, srcActual, dstActual string) {
+	var newInfo os.FileInfo
+	if !isDir && s.localRoot != nil && dstActual != "" {
+		if info, err := s.localRoot.Lstat(filepath.FromSlash(dstActual)); err == nil {
+			newInfo = info
+		}
+	}
 	s.localSnapMu.Lock()
 	defer s.localSnapMu.Unlock()
 	s.localMutated = true
@@ -999,6 +1045,14 @@ func (s *execState) moveLocalSnapEntry(src, dst string, isDir bool, srcActual, d
 		delete(s.localSnap, src)
 		entry.RelPath = dst
 		entry.RawRelPath = rawPathIfDiff(dstActual, dst)
+		if newInfo != nil && entry.EntryType == EntryFile && newInfo.Mode().IsRegular() {
+			dev, ino := extractDevIno(newInfo)
+			if (entry.Ino == 0 || (dev == entry.Dev && ino == entry.Ino)) &&
+				newInfo.Size() == entry.Size &&
+				newInfo.ModTime().UnixNano() == entry.ModTimeNs {
+				entry.ChangeTimeNs = localChangeTimeNs(newInfo)
+			}
+		}
 		s.localSnap[dst] = entry
 	}
 	if isDir {
@@ -1116,7 +1170,7 @@ func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool, srcActual, 
 
 func (s *execState) suppress(absPath string) {
 	if s.exec.watcher != nil && absPath != "" {
-		s.exec.watcher.Suppress(absPath, echoSuppressTTL)
+		s.exec.watcher.Suppress(absPath, s.exec.effectiveEchoSuppressTTL())
 	}
 }
 
@@ -1132,11 +1186,24 @@ func (s *execState) confirmSuppressed(absPaths ...string) {
 }
 
 func (s *execState) commitBaseline(upsert *BaselineEntry, deletePath string, log TransferLogEntry) error {
+	return s.commitActionBaseline(0, nil, upsert, deletePath, log)
+}
+
+func (s *execState) commitActionBaseline(actionID int64, actionDone *bool, upsert *BaselineEntry, deletePath string, log TransferLogEntry) error {
 	cctx, cancel := context.WithTimeout(s.commitCtx, baselineCommitTimeout)
 	defer cancel()
 
-	if err := s.exec.store.CommitFileBaseline(cctx, s.task.ID, upsert, deletePath, log); err != nil {
-		return err
+	if s.actionCommitStore != nil && actionID > 0 {
+		if err := s.actionCommitStore.CommitActionResult(cctx, s.task.ID, actionID, upsert, deletePath, log); err != nil {
+			return err
+		}
+		if actionDone != nil {
+			*actionDone = true
+		}
+	} else {
+		if err := s.exec.store.CommitFileBaseline(cctx, s.task.ID, upsert, deletePath, log); err != nil {
+			return err
+		}
 	}
 
 	s.baseMu.Lock()
@@ -1289,6 +1356,36 @@ func (s *execState) execWithRetry(fn func() error) error {
 	return lastErr
 }
 
+// commitWithRetry retries transient local bookkeeping commits (SQLite) on
+// s.commitCtx without consulting s.aborted(), so an already-applied remote
+// mutation is never left uncommitted because of a rate limit or abort.
+func (s *execState) commitWithRetry(fn func() error) error {
+	var lastErr error
+	for attempt := 0; attempt < defaultActionMaxAttempts; attempt++ {
+		if attempt > 0 {
+			wait := s.retryBackoff(attempt, lastErr)
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-s.commitCtx.Done():
+					timer.Stop()
+					return s.commitCtx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if isNonRetryableError(lastErr) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
 func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) bool {
 	a := qa.action
 	started := time.Now()
@@ -1299,32 +1396,27 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 	var transfer transferResult
 	var localMoveApplied, remoteMoveApplied, remoteMkdirApplied bool
 	var remoteDeleteApplied bool
+	var actionDone bool
 	err := s.execWithRetry(func() error {
 		switch a.Type {
 		case ActionMkdirLocal:
-			return s.execMkdirLocal(a, started)
+			return s.execMkdirLocal(qa.id, &actionDone, a, started)
 		case ActionMkdirRemote:
-			return s.execMkdirRemote(a, started, &remoteMkdirApplied)
+			return s.execMkdirRemote(qa.id, &actionDone, a, started, &remoteMkdirApplied)
 		case ActionMoveLocal:
-			return s.execMoveLocal(a, started, writtenTargets, &localMoveApplied, qa.id)
+			return s.execMoveLocalWithDone(a, started, writtenTargets, &localMoveApplied, qa.id, &actionDone)
 		case ActionMoveRemote:
-			return s.execMoveRemote(a, started, writtenTargets, &remoteMoveApplied, qa.id)
+			return s.execMoveRemoteWithDone(a, started, writtenTargets, &remoteMoveApplied, qa.id, &actionDone)
 		case ActionUpload:
-			return s.execUpload(a, started, &transfer)
+			return s.execUpload(qa.id, &actionDone, a, started, &transfer)
 		case ActionDownload:
-			return s.execDownload(a, started, &transfer)
+			return s.execDownload(qa.id, &actionDone, a, started, &transfer)
 		case ActionDeleteLocal:
-			if err := s.verifyLocalDeletion(a.RelPath); err != nil {
-				return err
-			}
-			return s.execDeleteLocal(a, started)
+			return s.execDeleteLocal(qa.id, &actionDone, a, started)
 		case ActionTrashLocal:
-			if err := s.verifyLocalDeletion(a.RelPath); err != nil {
-				return err
-			}
-			return s.execTrashLocal(a, started, &trashState)
+			return s.execTrashLocal(qa.id, &actionDone, a, started, &trashState)
 		case ActionDeleteRemote:
-			return s.execDeleteRemote(a, started, &remoteDeleteApplied)
+			return s.execDeleteRemote(qa.id, &actionDone, a, started, &remoteDeleteApplied)
 		case ActionConflictKeepBoth:
 			return s.execConflictKeepBoth(a, started, &conflictState, qa.id)
 		default:
@@ -1334,7 +1426,9 @@ func (s *execState) runAction(qa queuedAction, writtenTargets map[string]bool) b
 
 	if err == nil {
 		s.recordActionSuccess()
-		s.setActionState(qa.id, "done", "")
+		if !actionDone {
+			s.setActionState(qa.id, "done", "")
+		}
 		return true
 	}
 
@@ -1447,7 +1541,7 @@ func (s *execState) verifyRemoteVersion(rel string) error {
 	return provider.CheckRemoteVersion(s.execCtx, s.backend, actualRel, nil)
 }
 
-func (s *execState) execMkdirLocal(a Action, started time.Time) error {
+func (s *execState) execMkdirLocal(actionID int64, actionDone *bool, a Action, started time.Time) error {
 	if s.task.Mode == ModeMirrorDownload {
 		if err := s.verifyRemoteVersion(a.RelPath); err != nil {
 			return err
@@ -1493,7 +1587,7 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 		Dev:        dev,
 		Ino:        ino,
 	})
-	return s.commitBaseline(&be, "", TransferLogEntry{
+	return s.commitActionBaseline(actionID, actionDone, &be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -1504,7 +1598,7 @@ func (s *execState) execMkdirLocal(a Action, started time.Time) error {
 	})
 }
 
-func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) error {
+func (s *execState) execMkdirRemote(actionID int64, actionDone *bool, a Action, started time.Time, applied *bool) error {
 	if err := s.validateOneDrivePath(a.RelPath); err != nil {
 		return err
 	}
@@ -1556,7 +1650,7 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 		RemoteETag:      remEntry.ETag,
 		SyncedAt:        time.Now().Unix(),
 	}
-	if err := s.commitBaseline(&be, "", TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, &be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -1580,27 +1674,16 @@ func (s *execState) execMkdirRemote(a Action, started time.Time, applied *bool) 
 }
 
 func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets map[string]bool, applied *bool, actionID int64) error {
+	return s.execMoveLocalWithDone(a, started, writtenTargets, applied, actionID, nil)
+}
+
+func (s *execState) execMoveLocalWithDone(a Action, started time.Time, writtenTargets map[string]bool, applied *bool, actionID int64, actionDone *bool) error {
 	srcActual := s.actualLocalPath(a.RelPath)
 	dstActual := s.actualLocalTargetPath(a.TargetPath)
 	srcAbs := localAbsPath(s.task.LocalPath, srcActual)
 	dstAbs := localAbsPath(s.task.LocalPath, dstActual)
 	srcName := filepath.FromSlash(srcActual)
 	dstName := filepath.FromSlash(dstActual)
-
-	moved := applied != nil && *applied
-	checkpoint := func(baselineDone bool) {
-		if actionID <= 0 {
-			return
-		}
-		steps := make(map[string]bool, 2)
-		if moved {
-			steps[stepMoveApplied] = true
-		}
-		if baselineDone {
-			steps[stepMoveBaseline] = true
-		}
-		s.checkpointAction(actionID, a, steps)
-	}
 
 	if err := mkdirAllInheritOwner(s.localRoot, filepath.Dir(dstName), 0o755); err != nil {
 		return wrapPermissionHint("prepare move local parent", a.TargetPath, err)
@@ -1630,13 +1713,14 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			return fmt.Errorf("move local %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
 		s.confirmSuppressed(srcAbs, dstAbs)
-		moved = true
 		if applied != nil {
 			*applied = true
 		}
 		s.ensureLocalSnapAncestors(a.TargetPath)
 		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
-		checkpoint(false)
+		if actionID > 0 {
+			s.checkpointAction(actionID, a, map[string]bool{stepMoveApplied: true})
+		}
 	}
 
 	// Never commit temporary swap legs to tree_baseline.
@@ -1647,17 +1731,11 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		writtenTargets[a.TargetPath] = true
 	}
 
-	if performed {
-		s.runMu.Lock()
-		s.run.MovedCnt++
-		s.runMu.Unlock()
-	}
-
 	if a.EntryType == EntryDir {
 		if err := s.deleteBaselineSubtree(a.RelPath); err != nil {
 			return err
 		}
-		if rem, hasRem := s.remoteSnap[a.TargetPath]; hasRem {
+		if rem, hasRem := s.lookupRemoteSnap(a.TargetPath); hasRem {
 			fi, _ := s.localRoot.Stat(dstName)
 			dev, ino := extractDevIno(fi)
 			var mtimeNs int64
@@ -1675,7 +1753,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 				RemoteETag:      rem.ETag,
 				SyncedAt:        time.Now().Unix(),
 			}
-			if err := s.commitBaseline(&be, "", TransferLogEntry{
+			if err := s.commitActionBaseline(actionID, actionDone, &be, "", TransferLogEntry{
 				TaskID:     s.task.ID,
 				RunID:      s.run.ID,
 				ActionType: string(a.Type),
@@ -1687,7 +1765,11 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 			}); err != nil {
 				return err
 			}
-			checkpoint(true)
+		}
+		if performed {
+			s.runMu.Lock()
+			s.run.MovedCnt++
+			s.runMu.Unlock()
 		}
 		return nil
 	}
@@ -1704,11 +1786,11 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		}
 	}
 
-	rem, hasRem := s.remoteSnap[a.TargetPath]
+	rem, hasRem := s.lookupRemoteSnap(a.TargetPath)
 	if !hasRem {
 		// Local-only rename (e.g. case-collision rename before Phase 30 upload):
 		// drop old baseline entry and let Phase 30 upload commit the new target.
-		if err := s.commitBaseline(nil, deletePath, TransferLogEntry{
+		if err := s.commitActionBaseline(actionID, actionDone, nil, deletePath, TransferLogEntry{
 			TaskID:     s.task.ID,
 			RunID:      s.run.ID,
 			ActionType: string(a.Type),
@@ -1721,7 +1803,11 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		}); err != nil {
 			return err
 		}
-		checkpoint(true)
+		if performed {
+			s.runMu.Lock()
+			s.run.MovedCnt++
+			s.runMu.Unlock()
+		}
 		return nil
 	}
 
@@ -1753,7 +1839,7 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 		SyncedAt:        time.Now().Unix(),
 	}
 
-	if err := s.commitBaseline(&be, deletePath, TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, &be, deletePath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -1766,66 +1852,69 @@ func (s *execState) execMoveLocal(a Action, started time.Time, writtenTargets ma
 	}); err != nil {
 		return err
 	}
-	checkpoint(true)
+	if performed {
+		s.runMu.Lock()
+		s.run.MovedCnt++
+		s.runMu.Unlock()
+	}
 	return nil
 }
 
+func hasRemoteVersionFields(e provider.RemoteEntry) bool {
+	return e.RemoteID != "" || !e.ModTime.IsZero() || e.Hash != "" || e.ETag != ""
+}
+
 func (s *execState) execMoveRemote(a Action, started time.Time, writtenTargets map[string]bool, applied *bool, actionID int64) error {
+	return s.execMoveRemoteWithDone(a, started, writtenTargets, applied, actionID, nil)
+}
+
+func (s *execState) execMoveRemoteWithDone(a Action, started time.Time, writtenTargets map[string]bool, applied *bool, actionID int64, actionDone *bool) error {
 	if err := s.validateOneDrivePath(a.TargetPath); err != nil {
 		return err
 	}
 	srcActual := s.actualRemotePath(a.RelPath)
 	dstActual := s.actualRemoteTargetPath(a.TargetPath)
-	moved := applied != nil && *applied
-	checkpoint := func(baselineDone bool) {
-		if actionID <= 0 {
-			return
-		}
-		steps := make(map[string]bool, 2)
-		if moved {
-			steps[stepMoveApplied] = true
-		}
-		if baselineDone {
-			steps[stepMoveBaseline] = true
-		}
-		s.checkpointAction(actionID, a, steps)
-	}
 	performed := applied == nil || !*applied
 	if performed {
-		if err := s.verifyRemoteVersion(a.RelPath); err != nil {
-			return err
-		}
-		if err := s.verifyRemoteVersion(a.TargetPath); err != nil {
-			return err
-		}
-		var expected provider.RemoteEntry
 		s.remoteSnapMu.RLock()
-		if entry, ok := s.remoteSnap[a.RelPath]; ok {
-			expected = observedRemoteVersion(entry)
-		}
+		hasSnap := s.remoteSnap != nil
+		srcEntry, hasSrc := s.remoteSnap[a.RelPath]
+		_, hasDst := s.remoteSnap[a.TargetPath]
 		s.remoteSnapMu.RUnlock()
+
+		var expected provider.RemoteEntry
+		if hasSrc {
+			expected = observedRemoteVersion(srcEntry)
+		}
+		// Let MoveIfUnchanged perform the single fresh src/dst version check on
+		// the normal case (known src with version fields, free dst).
+		if hasSnap && (!hasSrc || srcEntry.Skipped || (s.task.Mode == ModeMirrorUpload && srcEntry.LogicalSHA256 != "") || !hasRemoteVersionFields(expected)) {
+			if err := s.verifyRemoteVersion(a.RelPath); err != nil {
+				return err
+			}
+		}
+		if hasSnap && hasDst {
+			if err := s.verifyRemoteVersion(a.TargetPath); err != nil {
+				return err
+			}
+		}
 		if err := provider.MoveIfUnchanged(provider.WithFreshMetadata(s.execCtx), s.backend, srcActual, dstActual, expected); err != nil {
 			return fmt.Errorf("move remote %q -> %q: %w", a.RelPath, a.TargetPath, err)
 		}
-		moved = true
 		if applied != nil {
 			*applied = true
 		}
 		s.moveRemoteSnapEntry(a.RelPath, a.TargetPath, a.EntryType == EntryDir, srcActual, dstActual)
-		checkpoint(false)
+		if actionID > 0 {
+			s.checkpointAction(actionID, a, map[string]bool{stepMoveApplied: true})
+		}
 	}
-	if err := s.finishRemoteMove(a, started, writtenTargets, dstActual, performed, nil); err != nil {
-		return err
-	}
-	if !a.IsTempMove {
-		checkpoint(true)
-	}
-	return nil
+	return s.finishRemoteMove(actionID, actionDone, a, started, writtenTargets, dstActual, performed, nil)
 }
 
 // finishRemoteMove commits an applied remote move. moved carries destination
 // metadata already observed by the caller (batch moves); nil means Stat it.
-func (s *execState) finishRemoteMove(a Action, started time.Time, writtenTargets map[string]bool, dstActual string, performed bool, moved *provider.RemoteEntry) error {
+func (s *execState) finishRemoteMove(actionID int64, actionDone *bool, a Action, started time.Time, writtenTargets map[string]bool, dstActual string, performed bool, moved *provider.RemoteEntry) error {
 	// Never commit temporary swap legs to tree_baseline.
 	if a.IsTempMove {
 		if entry, ok := s.lookupRemoteSnap(a.TargetPath); ok {
@@ -1843,12 +1932,6 @@ func (s *execState) finishRemoteMove(a Action, started time.Time, writtenTargets
 	}
 	if writtenTargets != nil {
 		writtenTargets[a.TargetPath] = true
-	}
-
-	if performed {
-		s.runMu.Lock()
-		s.run.MovedCnt++
-		s.runMu.Unlock()
 	}
 
 	logicalSrc := a.RelPath
@@ -1939,7 +2022,7 @@ func (s *execState) finishRemoteMove(a Action, started time.Time, writtenTargets
 		SyncedAt:        time.Now().Unix(),
 	}
 
-	if err := s.commitBaseline(&be, deletePath, TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, &be, deletePath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -1951,6 +2034,11 @@ func (s *execState) finishRemoteMove(a Action, started time.Time, writtenTargets
 		CreatedAt:  time.Now().Unix(),
 	}); err != nil {
 		return err
+	}
+	if performed {
+		s.runMu.Lock()
+		s.run.MovedCnt++
+		s.runMu.Unlock()
 	}
 	s.setRemoteSnapEntry(RemoteEntry{
 		RelPath:        a.TargetPath,
@@ -1967,23 +2055,36 @@ func (s *execState) finishRemoteMove(a Action, started time.Time, writtenTargets
 	return nil
 }
 
-func (s *execState) execUpload(a Action, started time.Time, result *transferResult) error {
+func (s *execState) execUpload(actionID int64, actionDone *bool, a Action, started time.Time, result *transferResult) error {
 	if err := s.validateOneDrivePath(a.RelPath); err != nil {
 		return err
 	}
+	var txID string
 	if !result.applied {
 		if err := s.verifyLocalVersion(a.RelPath, false, false); err != nil {
 			return err
 		}
-		be, size, err := s.uploadFile(a.RelPath, a.RelPath)
+		var (
+			be   BaselineEntry
+			size int64
+			err  error
+		)
+		be, size, txID, err = s.uploadFileWithProgress(a.RelPath, a.RelPath, true)
 		if err != nil {
 			return err
 		}
 		*result = transferResult{baseline: be, bytes: size, applied: true}
 	}
 	be, size := result.baseline, result.bytes
+	if txID != "" {
+		defer func() {
+			if txID != "" && s.exec.progress != nil {
+				s.exec.progress.FinishTransfer(txID)
+			}
+		}()
+	}
 
-	if err := s.commitBaseline(&be, "", TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, &be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -2000,35 +2101,48 @@ func (s *execState) execUpload(a Action, started time.Time, result *transferResu
 	s.run.UploadedCnt++
 	s.run.BytesUp += size
 	s.runMu.Unlock()
-	s.recordBatchCompletion("upload", size)
+	if s.exec.progress != nil {
+		s.exec.progress.CompleteTransfer(txID, s.task.ID, "upload", size)
+		txID = ""
+	}
 	return nil
 }
 
 func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry, int64, error) {
+	be, size, _, err := s.uploadFileWithProgress(relPath, observedLocalPath, false)
+	return be, size, err
+}
+
+func (s *execState) uploadFileWithProgress(relPath, observedLocalPath string, deferFinish bool) (BaselineEntry, int64, string, error) {
 	localActual := s.actualLocalPath(relPath)
 	remoteActual := s.actualRemotePath(relPath)
 	f, err := s.localRoot.Open(filepath.FromSlash(localActual))
 	if err != nil {
-		return BaselineEntry{}, 0, wrapPermissionHint("open local file for upload", relPath, err)
+		return BaselineEntry{}, 0, "", wrapPermissionHint("open local file for upload", relPath, err)
 	}
 	defer f.Close()
 
 	fi, err := f.Stat()
 	if err != nil {
-		return BaselineEntry{}, 0, wrapPermissionHint("stat local file for upload", relPath, err)
+		return BaselineEntry{}, 0, "", wrapPermissionHint("stat local file for upload", relPath, err)
 	}
 	if !fi.Mode().IsRegular() {
-		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q is not a regular file", relPath)}
+		return BaselineEntry{}, 0, "", &nonRetryableError{err: fmt.Errorf("local source %q is not a regular file", relPath)}
 	}
 	if expected, ok, _ := s.lookupLocalSnap(observedLocalPath); ok && !MatchesLocalVersion(expected, fi) {
-		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q changed after scanning", relPath)}
+		return BaselineEntry{}, 0, "", &nonRetryableError{err: fmt.Errorf("local source %q changed after scanning", relPath)}
 	}
 	size := fi.Size()
 	modTime := fi.ModTime()
 	dev, ino := extractDevIno(fi)
 
 	txID := s.exec.progress.StartTransfer(s.task.ID, relPath, "upload", size)
-	defer s.exec.progress.FinishTransfer(txID)
+	keepTx := false
+	defer func() {
+		if !keepTx {
+			s.exec.progress.FinishTransfer(txID)
+		}
+	}()
 
 	rl := NewRateLimitedReader(
 		s.execCtx,
@@ -2062,11 +2176,11 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	// Skip redundant pre-upload remote Stat in upload_only + local_wins where
 	// local is authoritative (still honoring Skipped/oversize exclusions).
 	if entry, ok := s.lookupRemoteSnap(relPath); ok && entry.Skipped {
-		return BaselineEntry{}, 0, fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, relPath)
+		return BaselineEntry{}, 0, "", fmt.Errorf("%w: %q is excluded from syncing", provider.ErrRemoteChanged, relPath)
 	}
-	if s.run.TriggerType == TriggerFileRetry || s.task.Mode != ModeMirrorUpload && !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
+	if s.run.TriggerType == TriggerFileRetry || s.task.Mode == ModeMirrorUpload || !(s.task.Mode == ModeUploadOnly && s.task.ConflictPolicy == ConflictLocalWins) {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
-			return BaselineEntry{}, 0, err
+			return BaselineEntry{}, 0, "", err
 		}
 	}
 	// Do NOT force WithFreshMetadata on Put: parent directory FIDs should reuse
@@ -2083,7 +2197,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 			// Stream destructive replacements so a ciphertext spool cannot
 			// exhaust local storage after the previous target was removed.
 			if cru, ok := s.backend.(provider.CryptResumableUploader); ok && !s.replacementQuota && hashPlan.hasher == nil && cru.CryptUploadResumeSupported() {
-				if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
+				if mkErr := s.exec.ensureUploadResumeDir(); mkErr == nil {
 					sum := sha256.Sum256([]byte(relPath))
 					resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
 					cryptSpoolPath = resumePath + ".cipher"
@@ -2091,7 +2205,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 					putCtx = provider.WithUploadResumePath(putCtx, resumePath)
 				}
 			}
-		} else if mkErr := os.MkdirAll(s.exec.uploadResumeDir, 0o700); mkErr == nil {
+		} else if mkErr := s.exec.ensureUploadResumeDir(); mkErr == nil {
 			sum := sha256.Sum256([]byte(relPath))
 			resumePath = filepath.Join(s.exec.uploadResumeDir, fmt.Sprintf("%s_%x.json", s.task.ID, sum[:8]))
 			putCtx = provider.WithUploadResumePath(putCtx, resumePath)
@@ -2106,11 +2220,6 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	}
 
 	var remEntry provider.RemoteEntry
-	if s.task.Mode == ModeMirrorUpload {
-		if err := s.verifyRemoteVersion(relPath); err != nil {
-			return BaselineEntry{}, 0, err
-		}
-	}
 	localReserve, cloudReserve := s.exec.spaceReserves(putCtx)
 	storedSize := size
 	if sizing, ok := s.backend.(interface{ UploadStoredSize(int64) int64 }); ok {
@@ -2122,7 +2231,7 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 	if !s.replacementQuota {
 		_, releaseQuota, err := s.exec.capacity.cloudReading(putCtx, s.task.RemoteID, s.backend, cloudReserve, max(0, storedSize), reserveUpload)
 		if err != nil {
-			return BaselineEntry{}, 0, err
+			return BaselineEntry{}, 0, "", err
 		}
 		defer func() { releaseQuota(uploadedBytes) }()
 	}
@@ -2137,8 +2246,10 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 				_ = opened.Close()
 				return nil, nil, err
 			}
-			return spaceCheckedWriter{reservation: reservation, w: dst}, func() {
-				reservation.consume(reservation.remaining)
+			cw := &spaceCheckedWriter{reservation: reservation, w: dst}
+			return cw, func() {
+				cw.flush()
+				reservation.release()
 				_ = opened.Close()
 			}, nil
 		})
@@ -2154,12 +2265,12 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 			s.execCtx.Err() == nil {
 			cleanupResume()
 		}
-		return BaselineEntry{}, 0, fmt.Errorf("upload %q: %w", relPath, err)
+		return BaselineEntry{}, 0, "", fmt.Errorf("upload %q: %w", relPath, err)
 	}
-	uploadedBytes = max(max(0, storedSize), remEntry.Size)
 	cleanupResume()
 	if later, err := f.Stat(); err != nil || later.Size() != size || !later.ModTime().Equal(modTime) {
-		return BaselineEntry{}, 0, &nonRetryableError{err: fmt.Errorf("local source %q changed during upload", relPath)}
+		uploadedBytes = max(max(0, storedSize), remEntry.Size)
+		return BaselineEntry{}, 0, "", &nonRetryableError{err: fmt.Errorf("local source %q changed during upload", relPath)}
 	}
 
 	// Capture authoritative remote metadata (especially real remote mtime/ETag/ciphertext size)
@@ -2168,9 +2279,11 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		if stEntry, stErr := s.backend.Stat(s.execCtx, remoteActual); stErr == nil {
 			remEntry = stEntry
 		} else if errors.Is(stErr, provider.ErrAuthExpired) {
-			return BaselineEntry{}, 0, stErr
+			uploadedBytes = max(max(0, storedSize), remEntry.Size)
+			return BaselineEntry{}, 0, "", stErr
 		}
 	}
+	uploadedBytes = max(max(0, storedSize), remEntry.Size)
 
 	var localHashAlgo, localHash string
 	streamSum := []byte{}
@@ -2185,6 +2298,11 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {
 		localHashAlgo = normalizeHashAlgo(remEntry.HashAlgo)
 		localHash = strings.ToLower(strings.TrimSpace(remEntry.Hash))
+		if cache := localHashCacheFrom(s.execCtx); cache != nil {
+			if key, ok := localHashKeyFromInfo(fi, provider.HashAlgo(localHashAlgo)); ok {
+				cache.store(key, localHash)
+			}
+		}
 	}
 	if localHash == "" {
 		if loc, ok, _ := s.lookupLocalSnap(relPath); ok && loc.Hash != "" {
@@ -2231,20 +2349,33 @@ func (s *execState) uploadFile(relPath, observedLocalPath string) (BaselineEntry
 		Hash:           remEntry.Hash,
 		ETag:           remEntry.ETag,
 	})
-	return be, size, nil
+	if deferFinish {
+		keepTx = true
+		return be, size, txID, nil
+	}
+	return be, size, "", nil
 }
 
-func (s *execState) execDownload(a Action, started time.Time, result *transferResult) error {
+func (s *execState) execDownload(actionID int64, actionDone *bool, a Action, started time.Time, result *transferResult) error {
+	var txID string
 	if !result.applied {
-		be, written, err := s.downloadFileAtomic(a.RelPath, false)
+		be, written, tid, err := s.downloadFileAtomicWithProgress(a.RelPath, false, true)
 		if err != nil {
 			return err
 		}
 		*result = transferResult{baseline: be, bytes: written, applied: true}
+		txID = tid
 	}
 	be, written := result.baseline, result.bytes
+	if txID != "" {
+		defer func() {
+			if txID != "" && s.exec.progress != nil {
+				s.exec.progress.FinishTransfer(txID)
+			}
+		}()
+	}
 
-	if err := s.commitBaseline(&be, "", TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, &be, "", TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -2261,7 +2392,10 @@ func (s *execState) execDownload(a Action, started time.Time, result *transferRe
 	s.run.DownloadedCnt++
 	s.run.BytesDown += written
 	s.runMu.Unlock()
-	s.recordBatchCompletion("download", written)
+	if s.exec.progress != nil {
+		s.exec.progress.CompleteTransfer(txID, s.task.ID, "download", written)
+		txID = ""
+	}
 	return nil
 }
 
@@ -2323,30 +2457,48 @@ func (s *Scheduler) DownloadConflictWinner(ctx context.Context, taskID string, r
 var ErrConflictLocalChanged = errors.New("local conflict file changed")
 
 func (s *execState) downloadFileAtomic(relPath string, expectEmpty bool) (BaselineEntry, int64, error) {
+	be, written, _, err := s.downloadFileAtomicWithProgress(relPath, expectEmpty, false)
+	return be, written, err
+}
+
+func (s *execState) downloadFileAtomicWithProgress(relPath string, expectEmpty bool, deferFinish bool) (BaselineEntry, int64, string, error) {
 	localActual := s.actualLocalPath(relPath)
 	dirName := filepath.Dir(filepath.FromSlash(localActual))
 	s.suppress(localAbsPath(s.task.LocalPath, dirName))
 	if err := mkdirAllInheritOwner(s.localRoot, dirName, 0o755); err != nil {
-		return BaselineEntry{}, 0, wrapPermissionHint("prepare download dir", relPath, err)
+		return BaselineEntry{}, 0, "", wrapPermissionHint("prepare download dir", relPath, err)
 	}
 	staged, prepared := s.preparedDownloads[relPath]
+	var txID string
 	if !prepared {
 		var err error
-		staged, err = s.stageDownload(relPath, dirName)
+		staged, txID, err = s.stageDownloadWithProgress(relPath, dirName, deferFinish)
 		if err != nil {
-			return BaselineEntry{}, 0, err
+			return BaselineEntry{}, 0, "", err
 		}
 	}
-	return s.publishDownload(relPath, expectEmpty, staged, prepared)
+	be, written, err := s.publishDownload(relPath, expectEmpty, staged, prepared)
+	if err != nil {
+		if txID != "" && s.exec.progress != nil {
+			s.exec.progress.FinishTransfer(txID)
+		}
+		return BaselineEntry{}, 0, "", err
+	}
+	return be, written, txID, nil
 }
 
 func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, error) {
+	staged, _, err := s.stageDownloadWithProgress(relPath, dirName, false)
+	return staged, err
+}
+
+func (s *execState) stageDownloadWithProgress(relPath, dirName string, deferFinish bool) (stagedDownload, string, error) {
 	if dirName == "" {
 		dirName = "."
 	}
 	if s.task.Mode == ModeMirrorDownload || s.run.TriggerType == TriggerFileRetry {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
-			return stagedDownload{}, err
+			return stagedDownload{}, "", err
 		}
 	}
 	remoteActual := s.actualRemotePath(relPath)
@@ -2366,7 +2518,7 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 			}
 			hasRem = true
 		} else if errors.Is(stErr, provider.ErrAuthExpired) {
-			return stagedDownload{}, stErr
+			return stagedDownload{}, "", stErr
 		}
 	}
 
@@ -2413,18 +2565,27 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	var partialInfo os.FileInfo
 	partialInfo, statErr := s.localRoot.Lstat(tmpName)
 	if statErr == nil {
+		if verifyHash && sizeKnown && sizeLimit >= 0 && partialInfo.Mode().IsRegular() && partialInfo.Size() == sizeLimit {
+			// Reuse a fully staged file preserved from a transient publish failure.
+			if sumHex, hashErr := computeFileHash(s.execCtx, s.localRoot, tmpName, remoteHashAlgo); hashErr == nil && strings.EqualFold(sumHex, remoteHash) {
+				if !hasRem {
+					remMeta.Size = sizeLimit
+				}
+				return stagedDownload{name: tmpName, hashAlgo: normalizeHashAlgo(remoteHashAlgo), hash: sumHex, remote: remMeta, bytes: sizeLimit}, "", nil
+			}
+		}
 		if canResume && sizeKnown && sizeLimit > 0 &&
 			partialInfo.Mode().IsRegular() && partialInfo.Size() > 0 && partialInfo.Size() < sizeLimit {
 			offset = partialInfo.Size()
 		} else if err := s.localRoot.Remove(tmpName); err != nil {
-			return stagedDownload{}, wrapPermissionHint("remove unusable download staging file", relPath, err)
+			return stagedDownload{}, "", wrapPermissionHint("remove unusable download staging file", relPath, err)
 		}
 	} else if !os.IsNotExist(statErr) {
-		return stagedDownload{}, wrapPermissionHint("inspect download staging file", relPath, statErr)
+		return stagedDownload{}, "", wrapPermissionHint("inspect download staging file", relPath, statErr)
 	}
 	volumeDir, err := s.localRoot.Open(dirName)
 	if err != nil {
-		return stagedDownload{}, err
+		return stagedDownload{}, "", err
 	}
 	defer volumeDir.Close()
 	localReserve, _ := s.exec.spaceReserves(s.execCtx)
@@ -2434,27 +2595,32 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	}
 	reservation, err := s.exec.capacity.reserveLocal(volumeDir, "NAS 下载卷", localReserve, remaining)
 	if err != nil {
-		return stagedDownload{}, err
+		return stagedDownload{}, "", err
 	}
-	defer func() { reservation.consume(reservation.remaining) }()
+	defer reservation.release()
 
 	progressTotal := remMeta.Size
 	if sizeKnown {
 		progressTotal = sizeLimit
 	}
 	txID := s.exec.progress.StartTransfer(s.task.ID, relPath, "download", progressTotal)
-	defer s.exec.progress.FinishTransfer(txID)
+	keepTx := false
+	defer func() {
+		if !keepTx {
+			s.exec.progress.FinishTransfer(txID)
+		}
+	}()
 
 	rc, err := s.backend.Open(s.execCtx, remoteActual, offset)
 	if err != nil {
 		if offset > 0 && errors.Is(err, provider.ErrUnsupported) {
 			// Fallback cleanly to full re-download from offset 0.
 			if err := s.localRoot.Remove(tmpName); err != nil {
-				return stagedDownload{}, err
+				return stagedDownload{}, "", err
 			}
 			offset = 0
-			if err := reservation.grow(sizeLimit - reservation.remaining); err != nil {
-				return stagedDownload{}, err
+			if err := reservation.growTo(sizeLimit); err != nil {
+				return stagedDownload{}, "", err
 			}
 			rc, err = s.backend.Open(s.execCtx, remoteActual, 0)
 		}
@@ -2462,7 +2628,7 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 			if isNonRetryableError(err) {
 				_ = s.localRoot.Remove(tmpName)
 			}
-			return stagedDownload{}, fmt.Errorf("open remote %q: %w", relPath, err)
+			return stagedDownload{}, "", fmt.Errorf("open remote %q: %w", relPath, err)
 		}
 	}
 	defer rc.Close()
@@ -2473,14 +2639,14 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 	}
 	tmpFile, err := s.localRoot.OpenFile(tmpName, openFlags, 0o644)
 	if err != nil {
-		return stagedDownload{}, wrapPermissionHint("create temp file for", relPath, err)
+		return stagedDownload{}, "", wrapPermissionHint("create temp file for", relPath, err)
 	}
 
 	if offset > 0 {
 		opened, err := tmpFile.Stat()
 		if err != nil || !os.SameFile(partialInfo, opened) || opened.Size() != offset {
 			_ = tmpFile.Close()
-			return stagedDownload{}, fmt.Errorf("download staging file %q changed before resuming", relPath)
+			return stagedDownload{}, "", fmt.Errorf("download staging file %q changed before resuming", relPath)
 		}
 		s.exec.progress.AddBytes(txID, offset)
 	}
@@ -2500,13 +2666,17 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 		hashAlgo = remoteHashAlgo
 	}
 	contentHasher := newContentHasher(hashAlgo)
-	var dst io.Writer = spaceCheckedWriter{reservation: reservation, w: tmpFile}
+	cw := &spaceCheckedWriter{reservation: reservation, w: tmpFile}
+	var dst io.Writer = cw
 	// Only compute hash inline on fresh offset=0 downloads; resumed downloads hash the full file once assembled.
 	if contentHasher != nil && offset == 0 {
 		dst = io.MultiWriter(dst, contentHasher)
 	}
 
-	written, copyErr := io.Copy(dst, limited)
+	bufPtr := downloadCopyBufPool.Get().(*[]byte)
+	written, copyErr := io.CopyBuffer(dst, limited, *bufPtr)
+	downloadCopyBufPool.Put(bufPtr)
+	cw.flush()
 	closeErr := tmpFile.Close()
 	totalWritten := offset + written
 
@@ -2514,18 +2684,18 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 		if !canResume || (isNonRetryableError(copyErr) && !IsInsufficientSpace(copyErr)) || totalWritten == 0 {
 			_ = s.localRoot.Remove(tmpName)
 		}
-		return stagedDownload{}, fmt.Errorf("download %q: %w", relPath, copyErr)
+		return stagedDownload{}, "", fmt.Errorf("download %q: %w", relPath, copyErr)
 	}
 	if closeErr != nil {
 		_ = s.localRoot.Remove(tmpName)
-		return stagedDownload{}, fmt.Errorf("close temp file %q: %w", relPath, closeErr)
+		return stagedDownload{}, "", fmt.Errorf("close temp file %q: %w", relPath, closeErr)
 	}
 
 	// Verify the plaintext byte length when known. This is the logical size for
 	// crypt/compression and the stored size for plaintext remotes.
 	if sizeKnown && sizeLimit >= 0 && totalWritten != sizeLimit {
 		_ = s.localRoot.Remove(tmpName)
-		return stagedDownload{}, fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, sizeLimit)
+		return stagedDownload{}, "", fmt.Errorf("download %q size mismatch: got %d bytes, want %d", relPath, totalWritten, sizeLimit)
 	}
 
 	var localHashAlgo, localHash string
@@ -2536,7 +2706,7 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 		} else {
 			sumHex, hashErr := computeFileHash(s.execCtx, s.localRoot, tmpName, hashAlgo)
 			if hashErr != nil {
-				return stagedDownload{}, fmt.Errorf("hash resumed download %q: %w", relPath, hashErr)
+				return stagedDownload{}, "", fmt.Errorf("hash resumed download %q: %w", relPath, hashErr)
 			}
 			localHash = sumHex
 		}
@@ -2553,21 +2723,25 @@ func (s *execState) stageDownload(relPath, dirName string) (stagedDownload, erro
 			if dl, ok := rc.(*provider.BaiduPanDownload); ok &&
 				(remMeta.RemoteID == "" || dl.RemoteID != remMeta.RemoteID) {
 				_ = s.localRoot.Remove(tmpName)
-				return stagedDownload{}, &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘返回的文件信息不一致", relPath)}
+				return stagedDownload{}, "", &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘返回的文件信息不一致", relPath)}
 			}
 			if !sizeKnown {
 				_ = s.localRoot.Remove(tmpName)
-				return stagedDownload{}, &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘 MD5 校验失败，已停止本轮重试", relPath)}
+				return stagedDownload{}, "", &nonRetryableError{err: fmt.Errorf("download %q content hash mismatch: 百度网盘 MD5 校验失败，已停止本轮重试", relPath)}
 			}
 		} else {
 			_ = s.localRoot.Remove(tmpName)
-			return stagedDownload{}, fmt.Errorf("download %q content hash mismatch", relPath)
+			return stagedDownload{}, "", fmt.Errorf("download %q content hash mismatch", relPath)
 		}
 	}
 	if !hasRem {
 		remMeta.Size = totalWritten
 	}
-	return stagedDownload{name: tmpName, hashAlgo: localHashAlgo, hash: localHash, remote: remMeta, bytes: totalWritten}, nil
+	if deferFinish {
+		keepTx = true
+		return stagedDownload{name: tmpName, hashAlgo: localHashAlgo, hash: localHash, remote: remMeta, bytes: totalWritten}, txID, nil
+	}
+	return stagedDownload{name: tmpName, hashAlgo: localHashAlgo, hash: localHash, remote: remMeta, bytes: totalWritten}, "", nil
 }
 
 func (s *execState) publishDownload(relPath string, expectEmpty bool, staged stagedDownload, prepared bool) (BaselineEntry, int64, error) {
@@ -2598,7 +2772,9 @@ func (s *execState) publishDownload(relPath string, expectEmpty bool, staged sta
 	}
 	if s.run.TriggerType == TriggerFileRetry || s.task.Mode == ModeMirrorDownload && !prepared {
 		if err := s.verifyRemoteVersion(relPath); err != nil {
-			_ = s.localRoot.Remove(tmpName)
+			if isNonRetryableError(err) {
+				_ = s.localRoot.Remove(tmpName)
+			}
 			return BaselineEntry{}, 0, err
 		}
 		if err := s.verifyLocalVersion(relPath, false, expectEmpty); err != nil {
@@ -2607,7 +2783,9 @@ func (s *execState) publishDownload(relPath string, expectEmpty bool, staged sta
 		}
 	}
 	if err := s.localRoot.Rename(tmpName, name); err != nil {
-		_ = s.localRoot.Remove(tmpName)
+		if isNonRetryableError(err) {
+			_ = s.localRoot.Remove(tmpName)
+		}
 		return BaselineEntry{}, 0, wrapPermissionHint("atomic rename download", relPath, err)
 	}
 	s.confirmSuppressed(absPath)
@@ -2650,7 +2828,7 @@ func (s *execState) publishDownload(relPath string, expectEmpty bool, staged sta
 	return be, staged.bytes, nil
 }
 
-func (s *execState) execDeleteLocal(a Action, started time.Time) error {
+func (s *execState) execDeleteLocal(actionID int64, actionDone *bool, a Action, started time.Time) error {
 	if a.EntryType == EntryDir && s.hasFailedDescendant(a.RelPath) {
 		return &nonRetryableError{err: fmt.Errorf("skip rmdir local %q: descendant action failed", a.RelPath)}
 	}
@@ -2669,7 +2847,7 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	s.confirmSuppressed(absPath)
 	s.deleteLocalSnapEntry(a.RelPath)
 
-	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, nil, a.RelPath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -2688,7 +2866,7 @@ func (s *execState) execDeleteLocal(a Action, started time.Time) error {
 	return nil
 }
 
-func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetryState) error {
+func (s *execState) execTrashLocal(actionID int64, actionDone *bool, a Action, started time.Time, state *trashRetryState) error {
 	localActual := s.actualLocalPath(a.RelPath)
 	absPath := localAbsPath(s.task.LocalPath, localActual)
 	trashRel := state.trashRel
@@ -2731,7 +2909,7 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 		s.deleteLocalSnapEntry(a.RelPath)
 	}
 
-	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, nil, a.RelPath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -2751,9 +2929,9 @@ func (s *execState) execTrashLocal(a Action, started time.Time, state *trashRetr
 	return nil
 }
 
-func (s *execState) execDeleteRemote(a Action, started time.Time, applied *bool) error {
+func (s *execState) execDeleteRemote(actionID int64, actionDone *bool, a Action, started time.Time, applied *bool) error {
 	if *applied {
-		return s.commitRemoteDelete(a, started)
+		return s.commitRemoteDelete(actionID, actionDone, a, started)
 	}
 	if err := verifyOpenedLocalRoot(s.localRoot); err != nil {
 		return &nonRetryableError{err: err}
@@ -2796,15 +2974,15 @@ func (s *execState) execDeleteRemote(a Action, started time.Time, applied *bool)
 		return fmt.Errorf("delete remote %q: %w", a.RelPath, deleteErr)
 	}
 	*applied = true
-	return s.commitRemoteDelete(a, started)
+	return s.commitRemoteDelete(actionID, actionDone, a, started)
 }
 
 // commitRemoteDelete records a confirmed remote deletion in the snapshot,
 // baseline, transfer log and run counters.
-func (s *execState) commitRemoteDelete(a Action, started time.Time) error {
+func (s *execState) commitRemoteDelete(actionID int64, actionDone *bool, a Action, started time.Time) error {
 	s.deleteRemoteSnapEntry(a.RelPath)
 
-	if err := s.commitBaseline(nil, a.RelPath, TransferLogEntry{
+	if err := s.commitActionBaseline(actionID, actionDone, nil, a.RelPath, TransferLogEntry{
 		TaskID:     s.task.ID,
 		RunID:      s.run.ID,
 		ActionType: string(a.Type),
@@ -2888,121 +3066,41 @@ func (s *execState) execConflictKeepBoth(a Action, started time.Time, state *con
 	// Step 2: Upload local conflict copy (when local side is a regular file) and commit its baseline.
 	if a.LocalSideEntryType != EntryDir && !state.copyUploaded {
 		if !state.upload.applied {
-			copyBase, size, err := s.uploadFile(a.TargetPath, a.TargetPath)
-			if err != nil {
+			if err := s.conflictUploadCopyStep(a, state, started); err != nil {
 				return err
 			}
-			state.upload = transferResult{baseline: copyBase, bytes: size, applied: true}
-		}
-		copyBase, size := state.upload.baseline, state.upload.bytes
-		if err := s.commitBaseline(&copyBase, "", TransferLogEntry{
-			TaskID:     s.task.ID,
-			RunID:      s.run.ID,
-			ActionType: string(ActionUpload),
-			RelPath:    a.TargetPath,
-			TargetPath: a.RelPath,
-			Bytes:      size,
-			DurationMs: time.Since(started).Milliseconds(),
-			Status:     "ok",
-			CreatedAt:  time.Now().Unix(),
-		}); err != nil {
-			return err
+		} else {
+			copyBase, size := state.upload.baseline, state.upload.bytes
+			if err := s.commitBaseline(&copyBase, "", TransferLogEntry{
+				TaskID:     s.task.ID,
+				RunID:      s.run.ID,
+				ActionType: string(ActionUpload),
+				RelPath:    a.TargetPath,
+				TargetPath: a.RelPath,
+				Bytes:      size,
+				DurationMs: time.Since(started).Milliseconds(),
+				Status:     "ok",
+				CreatedAt:  time.Now().Unix(),
+			}); err != nil {
+				return err
+			}
+			s.runMu.Lock()
+			s.run.UploadedCnt++
+			s.run.BytesUp += size
+			s.runMu.Unlock()
+			s.recordBatchCompletion("upload", size)
 		}
 		state.copyUploaded = true
 		steps[stepConflictCopyUploaded] = true
 		checkpoint()
-		s.runMu.Lock()
-		s.run.UploadedCnt++
-		s.run.BytesUp += size
-		s.runMu.Unlock()
-		s.recordBatchCompletion("upload", size)
 	}
 
 	// Step 3: Materialize remote's original at RelPath and commit its baseline.
-	if a.RemoteSideEntryType == EntryDir {
-		targetDirActual := s.actualLocalTargetPath(a.RelPath)
-		targetDirAbs := localAbsPath(s.task.LocalPath, targetDirActual)
-		targetDirName := filepath.FromSlash(targetDirActual)
-		s.suppress(targetDirAbs)
-		if err := mkdirAllInheritOwner(s.localRoot, targetDirName, 0o755); err != nil {
-			return wrapPermissionHint("conflict mkdir local", a.RelPath, err)
-		}
-		if s.exec.watcher != nil {
-			s.exec.watcher.WatchDir(s.task.ID, targetDirAbs)
-		}
-		fi, _ := s.localRoot.Stat(targetDirName)
-		dev, ino := extractDevIno(fi)
-		var mtimeNs int64
-		if fi != nil {
-			mtimeNs = fi.ModTime().UnixNano()
-		}
-		rem, _ := s.lookupRemoteSnap(a.RelPath)
-		be := BaselineEntry{
-			RelPath:         a.RelPath,
-			EntryType:       EntryDir,
-			LocalModTimeNs:  mtimeNs,
-			LocalDev:        dev,
-			LocalIno:        ino,
-			RemoteID:        rem.RemoteID,
-			RemoteModTimeNs: rem.ModTimeNs,
-			RemoteETag:      rem.ETag,
-			SyncedAt:        time.Now().Unix(),
-		}
-		s.ensureLocalSnapAncestors(a.RelPath)
-		s.setLocalSnapEntry(LocalEntry{
-			RelPath:    a.RelPath,
-			RawRelPath: rawPathIfDiff(targetDirActual, a.RelPath),
-			EntryType:  EntryDir,
-			ModTimeNs:  mtimeNs,
-			Dev:        dev,
-			Ino:        ino,
-		})
-		if err := s.commitBaseline(&be, "", TransferLogEntry{
-			TaskID:     s.task.ID,
-			RunID:      s.run.ID,
-			ActionType: string(a.Type),
-			RelPath:    a.RelPath,
-			TargetPath: a.TargetPath,
-			DurationMs: time.Since(started).Milliseconds(),
-			Status:     "ok",
-			CreatedAt:  time.Now().Unix(),
-		}); err != nil {
-			return err
-		}
-		steps[stepConflictOriginal] = true
-		checkpoint()
-		return nil
-	}
-
-	if !state.download.applied {
-		origBase, downloadedBytes, err := s.downloadFileAtomic(a.RelPath, true)
-		if err != nil {
-			return err
-		}
-		state.download = transferResult{baseline: origBase, bytes: downloadedBytes, applied: true}
-	}
-	origBase, downloadedBytes := state.download.baseline, state.download.bytes
-	if err := s.commitBaseline(&origBase, "", TransferLogEntry{
-		TaskID:     s.task.ID,
-		RunID:      s.run.ID,
-		ActionType: string(a.Type),
-		RelPath:    a.RelPath,
-		TargetPath: a.TargetPath,
-		Bytes:      downloadedBytes,
-		DurationMs: time.Since(started).Milliseconds(),
-		Status:     "ok",
-		CreatedAt:  time.Now().Unix(),
-	}); err != nil {
+	if err := s.conflictMaterializeStep(a, state, started); err != nil {
 		return err
 	}
 	steps[stepConflictOriginal] = true
 	checkpoint()
-
-	s.runMu.Lock()
-	s.run.DownloadedCnt++
-	s.run.BytesDown += downloadedBytes
-	s.runMu.Unlock()
-	s.recordBatchCompletion("download", downloadedBytes)
 	return nil
 }
 

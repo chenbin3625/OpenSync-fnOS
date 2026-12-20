@@ -3,6 +3,7 @@ package perfbench
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,7 +86,7 @@ func TestParseByteSize(t *testing.T) {
 			t.Fatalf("ParseByteSize(%q) = %d, want %d", c.in, got, c.want)
 		}
 	}
-	for _, bad := range []string{"", "abc", "-1", "1XiB"} {
+	for _, bad := range []string{"", "abc", "-1", "1XiB", "NaN", "Inf", "+Inf", "9223372036854775808", "9999999999GiB"} {
 		if _, err := ParseByteSize(bad); err == nil {
 			t.Fatalf("ParseByteSize(%q) should fail", bad)
 		}
@@ -214,8 +215,12 @@ func TestRenderTextFlagsUnstableScenario(t *testing.T) {
 	if err := RenderText(&buf, report, nil, TextOptions{Color: true, MaxSpreadPct: 10}); err != nil {
 		t.Fatalf("RenderText: %v", err)
 	}
-	if !strings.Contains(buf.String(), "波动超过") {
-		t.Fatalf("expected instability warning:\n%s", buf.String())
+	out := buf.String()
+	if !strings.Contains(out, "波动超过") {
+		t.Fatalf("expected instability warning:\n%s", out)
+	}
+	if !strings.Contains(out, "\x1b[31m   40.0%\x1b[0m") {
+		t.Fatalf("expected spread padded before ANSI wrapping:\n%q", out)
 	}
 }
 
@@ -281,13 +286,14 @@ func TestWriteComparisonReport(t *testing.T) {
 
 func TestFormatBytes(t *testing.T) {
 	cases := map[int64]string{
-		512:      "512 B",
-		2048:     "2.0 KiB",
-		3 * mib:  "3.00 MiB",
-		2 * gib:  "2.00 GiB",
-		0:        "0 B",
-		-1 * mib: "-1.00 MiB",
-		1536:     "1.5 KiB",
+		512:           "512 B",
+		2048:          "2.0 KiB",
+		3 * mib:       "3.00 MiB",
+		2 * gib:       "2.00 GiB",
+		0:             "0 B",
+		-1 * mib:      "-1.00 MiB",
+		1536:          "1.5 KiB",
+		math.MinInt64: "-8589934592.00 GiB",
 	}
 	for in, want := range cases {
 		if got := FormatBytes(in); got != want {

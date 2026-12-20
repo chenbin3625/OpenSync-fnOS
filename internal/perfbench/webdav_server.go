@@ -18,6 +18,15 @@ import (
 	"time"
 )
 
+const webDAVCopyBufSize = 256 << 10
+
+var webDAVCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, webDAVCopyBufSize)
+		return &buf
+	},
+}
+
 // webDAVServer is a disk-backed RFC 4918 WebDAV server used as the in-process
 // cloud endpoint. It streams request and response bodies instead of buffering
 // them, so the 5 GiB large-file scenario does not need 5 GiB of RAM.
@@ -77,11 +86,11 @@ func (s *webDAVServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodHead:
 		s.handleGet(w, r, rel)
 	case "MKCOL":
-		s.handleMkcol(w, rel)
+		s.handleMkcol(w, r, rel)
 	case "MOVE":
 		s.handleMove(w, r, rel)
 	case http.MethodDelete:
-		s.handleDelete(w, rel)
+		s.handleDelete(w, r, rel)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -217,23 +226,28 @@ func (s *webDAVServer) handlePut(w http.ResponseWriter, r *http.Request, rel str
 		http.NotFound(w, r)
 		return
 	}
+	s.fsMu.Lock()
 	if info, err := os.Stat(disk); err == nil && info.IsDir() {
+		s.fsMu.Unlock()
 		http.Error(w, "destination is a directory", http.StatusConflict)
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(disk), 0o755); err != nil {
+		s.fsMu.Unlock()
 		http.Error(w, "create parent: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
 	tmp, err := os.CreateTemp(filepath.Dir(disk), ".perf-put-*")
+	s.fsMu.Unlock()
 	if err != nil {
 		http.Error(w, "create temp: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	tmpName := tmp.Name()
 	reader := &countingReader{r: r.Body}
-	_, copyErr := io.Copy(tmp, reader)
+	bufPtr := webDAVCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(tmp, reader, *bufPtr)
+	webDAVCopyBufPool.Put(bufPtr)
 	closeErr := tmp.Close()
 	s.bytesUp.Add(reader.n)
 
@@ -245,7 +259,22 @@ func (s *webDAVServer) handlePut(w http.ResponseWriter, r *http.Request, rel str
 		http.Error(w, "write upload: "+copyErr.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := os.Rename(tmpName, disk); err != nil {
+	s.fsMu.Lock()
+	if info, err := os.Stat(disk); err == nil && info.IsDir() {
+		s.fsMu.Unlock()
+		_ = os.Remove(tmpName)
+		http.Error(w, "destination is a directory", http.StatusConflict)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(disk), 0o755); err != nil {
+		s.fsMu.Unlock()
+		_ = os.Remove(tmpName)
+		http.Error(w, "create parent: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	err = os.Rename(tmpName, disk)
+	s.fsMu.Unlock()
+	if err != nil {
 		_ = os.Remove(tmpName)
 		http.Error(w, "publish upload: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -276,14 +305,14 @@ func (s *webDAVServer) handleGet(w http.ResponseWriter, r *http.Request, rel str
 	defer f.Close()
 
 	cw := &countingResponseWriter{ResponseWriter: w}
-	http.ServeContent(cw, r, path.Base(disk), info.ModTime(), f)
+	http.ServeContent(cw, r, filepath.Base(disk), info.ModTime(), f)
 	s.bytesDown.Add(cw.n)
 }
 
-func (s *webDAVServer) handleMkcol(w http.ResponseWriter, rel string) {
+func (s *webDAVServer) handleMkcol(w http.ResponseWriter, r *http.Request, rel string) {
 	disk, ok := s.diskPath(rel)
 	if !ok {
-		http.NotFound(w, nil)
+		http.NotFound(w, r)
 		return
 	}
 	s.fsMu.Lock()
@@ -375,10 +404,10 @@ func (s *webDAVServer) destinationRel(r *http.Request) (string, bool) {
 	return s.relPath(u.Path)
 }
 
-func (s *webDAVServer) handleDelete(w http.ResponseWriter, rel string) {
+func (s *webDAVServer) handleDelete(w http.ResponseWriter, r *http.Request, rel string) {
 	disk, ok := s.diskPath(rel)
 	if !ok {
-		http.NotFound(w, nil)
+		http.NotFound(w, r)
 		return
 	}
 	if rel == "" {
@@ -388,7 +417,7 @@ func (s *webDAVServer) handleDelete(w http.ResponseWriter, rel string) {
 	s.fsMu.Lock()
 	defer s.fsMu.Unlock()
 	if _, err := os.Stat(disk); err != nil {
-		http.NotFound(w, nil)
+		http.NotFound(w, r)
 		return
 	}
 	if err := os.RemoveAll(disk); err != nil {

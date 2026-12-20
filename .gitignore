@@ -25,9 +25,12 @@ app.sock
 !/internal/webui/dist/.gitkeep
 
 # Frontend
-/web/node_modules/
 /web/node_modules
 /web/dist/
 /web/.vite/
 /web/*.log
 *.tsbuildinfo
+
+# Python
+__pycache__/
+*.pyc

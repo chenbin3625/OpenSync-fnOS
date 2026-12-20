@@ -1,16 +1,23 @@
 package pan115
 
 import (
+	"container/list"
 	"path"
 	"strings"
 	"sync"
 	"time"
 )
 
+const (
+	defaultDirCacheMax  = 1024
+	defaultPathCacheMax = 8192
+)
+
 type dirListing struct {
 	entries  []Entry
 	byName   map[string]Entry
 	expireAt time.Time
+	orderEl  *list.Element
 }
 
 type dirFlight struct {
@@ -25,7 +32,10 @@ type dirCache struct {
 	mu       sync.RWMutex
 	rootFID  string
 	ttl      time.Duration
+	maxDirs  int
+	maxPaths int
 	dirs     map[string]*dirListing
+	dirOrder *list.List
 	pathFID  map[string]string
 	inFlight map[string]*dirFlight
 }
@@ -37,7 +47,10 @@ func newDirCache(rootFID string, ttl time.Duration) *dirCache {
 	return &dirCache{
 		rootFID:  rootFID,
 		ttl:      ttl,
+		maxDirs:  defaultDirCacheMax,
+		maxPaths: defaultPathCacheMax,
 		dirs:     make(map[string]*dirListing),
+		dirOrder: list.New(),
 		pathFID:  map[string]string{"": rootFID},
 		inFlight: make(map[string]*dirFlight),
 	}
@@ -57,6 +70,52 @@ func parentRelPath(clean string) string {
 		return ""
 	}
 	return clean[:idx]
+}
+
+func (dc *dirCache) removeDirLocked(parentFID string) {
+	if listing, ok := dc.dirs[parentFID]; ok {
+		if listing.orderEl != nil {
+			dc.dirOrder.Remove(listing.orderEl)
+			listing.orderEl = nil
+		}
+		delete(dc.dirs, parentFID)
+	}
+}
+
+func (dc *dirCache) evictDirsLocked(now time.Time) {
+	limit := dc.maxDirs
+	if limit <= 0 {
+		limit = defaultDirCacheMax
+	}
+	if len(dc.dirs) < limit {
+		return
+	}
+	for el := dc.dirOrder.Back(); el != nil && len(dc.dirs) >= limit; {
+		prev := el.Prev()
+		fid := el.Value.(string)
+		if listing, ok := dc.dirs[fid]; ok && now.After(listing.expireAt) {
+			dc.removeDirLocked(fid)
+		}
+		el = prev
+	}
+	for len(dc.dirs) >= limit {
+		tail := dc.dirOrder.Back()
+		if tail == nil {
+			break
+		}
+		dc.removeDirLocked(tail.Value.(string))
+	}
+}
+
+func (dc *dirCache) capPathFIDLocked() {
+	limit := dc.maxPaths
+	if limit <= 0 {
+		limit = defaultPathCacheMax
+	}
+	if len(dc.pathFID) <= limit {
+		return
+	}
+	dc.pathFID = map[string]string{"": dc.rootFID}
 }
 
 func (dc *dirCache) getDir(parentFID string) ([]Entry, bool) {
@@ -84,17 +143,24 @@ func (dc *dirCache) getChild(parentFID, name string) (Entry, bool, bool) {
 }
 
 func (dc *dirCache) setDirLocked(parentFID, dirRel string, entries []Entry) {
+	now := time.Now()
 	copied := make([]Entry, len(entries))
 	copy(copied, entries)
 	byName := make(map[string]Entry, len(entries))
 	for _, e := range entries {
 		byName[e.Name] = e
 	}
+	if _, exists := dc.dirs[parentFID]; exists {
+		dc.removeDirLocked(parentFID)
+	} else {
+		dc.evictDirsLocked(now)
+	}
 	listing := &dirListing{
 		entries:  copied,
 		byName:   byName,
-		expireAt: time.Now().Add(dc.ttl),
+		expireAt: now.Add(dc.ttl),
 	}
+	listing.orderEl = dc.dirOrder.PushFront(parentFID)
 	dc.dirs[parentFID] = listing
 
 	if dirRel != "\x00" {
@@ -107,6 +173,7 @@ func (dc *dirCache) setDirLocked(parentFID, dirRel string, entries []Entry) {
 			}
 			dc.pathFID[childRel] = e.FID
 		}
+		dc.capPathFIDLocked()
 	}
 }
 
@@ -128,13 +195,14 @@ func (dc *dirCache) setPathFID(rel, fid string) {
 	}
 	dc.mu.Lock()
 	dc.pathFID[clean] = fid
+	dc.capPathFIDLocked()
 	dc.mu.Unlock()
 }
 
 func (dc *dirCache) invalidateDir(parentFID, relPrefix string) {
 	cleanPrefix := cleanRelPath(relPrefix)
 	dc.mu.Lock()
-	delete(dc.dirs, parentFID)
+	dc.removeDirLocked(parentFID)
 	delete(dc.inFlight, parentFID)
 	if cleanPrefix == "" {
 		dc.pathFID = map[string]string{"": dc.rootFID}
@@ -143,7 +211,7 @@ func (dc *dirCache) invalidateDir(parentFID, relPrefix string) {
 		for p, fid := range dc.pathFID {
 			if strings.HasPrefix(p, prefixSlash) {
 				delete(dc.pathFID, p)
-				delete(dc.dirs, fid)
+				dc.removeDirLocked(fid)
 				delete(dc.inFlight, fid)
 			}
 		}
@@ -152,23 +220,30 @@ func (dc *dirCache) invalidateDir(parentFID, relPrefix string) {
 }
 
 func (dc *dirCache) invalidateSubtree(parentFID, targetRel string) {
-	cleanTarget := cleanRelPath(targetRel)
+	dc.invalidateSubtrees(parentFID, []string{targetRel})
+}
+
+func (dc *dirCache) invalidateSubtrees(parentFID string, targets []string) {
 	dc.mu.Lock()
-	delete(dc.dirs, parentFID)
+	dc.removeDirLocked(parentFID)
 	delete(dc.inFlight, parentFID)
-	if cleanTarget == "" {
-		dc.dirs = make(map[string]*dirListing)
-		clear(dc.inFlight)
-		dc.pathFID = map[string]string{"": dc.rootFID}
-		dc.mu.Unlock()
-		return
-	}
-	prefixSlash := cleanTarget + "/"
-	for p, fid := range dc.pathFID {
-		if p == cleanTarget || strings.HasPrefix(p, prefixSlash) {
-			delete(dc.pathFID, p)
-			delete(dc.dirs, fid)
-			delete(dc.inFlight, fid)
+	for _, targetRel := range targets {
+		cleanTarget := cleanRelPath(targetRel)
+		if cleanTarget == "" {
+			clear(dc.dirs)
+			dc.dirOrder.Init()
+			clear(dc.inFlight)
+			dc.pathFID = map[string]string{"": dc.rootFID}
+			dc.mu.Unlock()
+			return
+		}
+		prefixSlash := cleanTarget + "/"
+		for p, fid := range dc.pathFID {
+			if p == cleanTarget || strings.HasPrefix(p, prefixSlash) {
+				delete(dc.pathFID, p)
+				dc.removeDirLocked(fid)
+				delete(dc.inFlight, fid)
+			}
 		}
 	}
 	dc.mu.Unlock()

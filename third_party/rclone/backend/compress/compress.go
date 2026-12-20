@@ -775,14 +775,43 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 			return mo, nil
 		}
 	}
+	var (
+		backup  fs.Object
+		oldData fs.Object
+	)
+	if found && !compressible {
+		oldData = oldObj.(*Object).Object
+		if makeDataName(src.Remote(), src.Size(), Uncompressed) == oldData.Remote() {
+			backup, err = operations.Move(ctx, f.Fs, nil, makeBackupName(oldData.Remote()), oldData)
+			if err != nil {
+				return nil, fmt.Errorf("couldn't move previous data aside: %w", err)
+			}
+			if backup == nil {
+				return nil, errors.New("couldn't move previous data aside")
+			}
+		}
+	}
 	newObj, err := f.putWithCustomFunctions(ctx, in, src, options, f.Fs.Features().PutStream, putMeta, compressible, mimeType)
 	if err != nil {
+		if backup != nil {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			restored, restoreErr := operations.Move(restoreCtx, f.Fs, nil, oldData.Remote(), backup)
+			if restoreErr != nil {
+				return nil, fmt.Errorf("%w; restore previous data from %q: %w", err, backup.Remote(), restoreErr)
+			}
+			oldObj.(*Object).Object = restored
+		}
 		return nil, err
 	}
 
-	// Our transfer is now complete. We have to make sure to remove the old object because our new object will
-	// have a different name except when both the old and the new object where uncompressed.
-	if found && (oldObj.(*Object).meta.Mode != Uncompressed || compressible) {
+	// Our transfer is now complete. Remove backup data if moved aside, or the
+	// old object when its remote name differs from the newly uploaded one.
+	if backup != nil {
+		if removeErr := backup.Remove(ctx); removeErr != nil {
+			fs.Errorf(backup, "Failed to remove previous data: %v", removeErr)
+		}
+	} else if found && (oldObj.(*Object).meta.Mode != Uncompressed || compressible) {
 		err = oldObj.(*Object).Object.Remove(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("couldn't remove original object: %w", err)
@@ -1251,6 +1280,11 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 		return err
 	}
+	// Update object metadata before removing previous data so callers observe
+	// the committed object even if deleting oldData returns an error.
+	o.Object = newObject.Object
+	o.meta = newObject.meta
+	o.size = newObject.size
 	// The new version is committed; drop the previous data object.
 	if backup != nil {
 		if removeErr := backup.Remove(ctx); removeErr != nil {
@@ -1261,10 +1295,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return removeErr
 		}
 	}
-	// Update object metadata and return
-	o.Object = newObject.Object
-	o.meta = newObject.meta
-	o.size = newObject.size
 	return nil
 }
 

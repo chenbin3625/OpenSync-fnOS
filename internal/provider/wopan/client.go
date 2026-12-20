@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,16 @@ const (
 	clientSecret      = "XFmi9GS2hzk98jGX" // WoPan web protocol constant, not an account secret.
 	protocolIV        = "wNSOYIB1k1DjY5lA"
 	pageSize          = 100
+	defaultCacheTTL   = 10 * time.Second
+	maxCachedDirs     = 256
+	uploadFallbackTTL = 5 * time.Minute
+	maxErrorBodyBytes = 64 << 10
 )
+
+type cachedDir struct {
+	entries  []item
+	expireAt time.Time
+}
 
 type Client struct {
 	apiClient    *http.Client
@@ -49,9 +59,17 @@ type Client struct {
 	pacer        *provider.AdaptivePacer
 	session      *provider.WopanSession
 
-	metadataMu      sync.Mutex
-	defaultFamilyID string
-	fileTypes       map[string]fileType
+	metadataMu          sync.Mutex
+	defaultFamilyID     string
+	fileTypes           map[string]fileType
+	uploadFallbackUntil time.Time
+
+	cacheMu      sync.Mutex
+	cacheGen     uint64
+	cacheTTL     time.Duration
+	cacheMaxDirs int
+	now          func() time.Time
+	dirCache     map[string]cachedDir
 }
 
 var (
@@ -190,6 +208,7 @@ func NewClient(opts provider.WopanOptions) (*Client, error) {
 		apiClient: &apiClient, uploadClient: &uploadClient, download: &download, ownsHTTP: ownsHTTP,
 		apiBaseURL: apiBase, uploadURL: uploadBase, userAgent: userAgent,
 		rootID: root, familyID: family, spaceType: space, qps: qps, pacer: pacer, session: session,
+		cacheTTL: defaultCacheTTL, cacheMaxDirs: maxCachedDirs, dirCache: make(map[string]cachedDir),
 	}, nil
 }
 
@@ -234,6 +253,96 @@ type dispatcherResponse struct {
 	} `json:"RSP"`
 }
 
+func (c *Client) cacheNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) effectiveCacheTTL() time.Duration {
+	if c.cacheTTL > 0 {
+		return c.cacheTTL
+	}
+	return defaultCacheTTL
+}
+
+func (c *Client) currentCacheGen() uint64 {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	return c.cacheGen
+}
+
+func (c *Client) invalidateDirCache(ids ...string) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.cacheGen++
+	for _, id := range ids {
+		if id != "" {
+			delete(c.dirCache, id)
+		}
+	}
+}
+
+func (c *Client) cachedDirItems(id string, fresh bool) ([]item, bool) {
+	if fresh || id == "" {
+		return nil, false
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	cached, ok := c.dirCache[id]
+	if !ok {
+		return nil, false
+	}
+	if !c.cacheNow().Before(cached.expireAt) {
+		delete(c.dirCache, id)
+		return nil, false
+	}
+	return slices.Clone(cached.entries), true
+}
+
+func (c *Client) cacheDirItemsIfUnchanged(gen uint64, id string, entries []item) {
+	if id == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.cacheGen != gen {
+		return
+	}
+	if c.dirCache == nil {
+		c.dirCache = make(map[string]cachedDir)
+	}
+	now := c.cacheNow()
+	maxDirs := c.cacheMaxDirs
+	if maxDirs <= 0 {
+		maxDirs = maxCachedDirs
+	}
+	if _, exists := c.dirCache[id]; !exists && len(c.dirCache) >= maxDirs {
+		var oldestID string
+		var oldestExp time.Time
+		hasOldest := false
+		for k, v := range c.dirCache {
+			if !now.Before(v.expireAt) {
+				delete(c.dirCache, k)
+				continue
+			}
+			if !hasOldest || v.expireAt.Before(oldestExp) {
+				oldestID = k
+				oldestExp = v.expireAt
+				hasOldest = true
+			}
+		}
+		if len(c.dirCache) >= maxDirs && hasOldest {
+			delete(c.dirCache, oldestID)
+		}
+	}
+	c.dirCache[id] = cachedDir{
+		entries:  slices.Clone(entries),
+		expireAt: now.Add(c.effectiveCacheTTL()),
+	}
+}
+
 func encryptParam(param map[string]any, key string) (string, error) {
 	plain, err := json.Marshal(param)
 	if err != nil {
@@ -244,7 +353,10 @@ func encryptParam(param map[string]any, key string) (string, error) {
 		return "", err
 	}
 	padding := aes.BlockSize - len(plain)%aes.BlockSize
-	plain = append(plain, bytes.Repeat([]byte{byte(padding)}, padding)...)
+	padByte := byte(padding)
+	for range padding {
+		plain = append(plain, padByte)
+	}
 	cipher.NewCBCEncrypter(block, []byte(protocolIV)).CryptBlocks(plain, plain)
 	return base64.StdEncoding.EncodeToString(plain), nil
 }
@@ -268,8 +380,14 @@ func decodeData(data json.RawMessage, key string, out any) error {
 		}
 		cipher.NewCBCDecrypter(block, []byte(protocolIV)).CryptBlocks(plain, plain)
 		padding := int(plain[len(plain)-1])
-		if padding < 1 || padding > aes.BlockSize || !bytes.Equal(plain[len(plain)-padding:], bytes.Repeat([]byte{byte(padding)}, padding)) {
+		if padding < 1 || padding > aes.BlockSize || padding > len(plain) {
 			return errors.New("响应密文填充无效")
+		}
+		padByte := byte(padding)
+		for _, b := range plain[len(plain)-padding:] {
+			if b != padByte {
+				return errors.New("响应密文填充无效")
+			}
 		}
 		data = plain[:len(plain)-padding]
 	}
@@ -392,6 +510,7 @@ func (c *Client) doJSON(req *http.Request, client *http.Client, op string, out a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return "", responseError(op, resp.StatusCode)
 	}
 	const maxJSON = 8 << 20
@@ -421,6 +540,7 @@ func (c *Client) do(req *http.Request, client *http.Client, op string) (*http.Re
 		return nil, &requestFailure{message: "沃盘 " + op + " 网络请求失败", transient: true}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		resp.Body.Close()
 		return nil, c.rateLimited(op, resp.Header.Get("Retry-After"))
 	}

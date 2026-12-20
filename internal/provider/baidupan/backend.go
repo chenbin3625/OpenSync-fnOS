@@ -250,7 +250,7 @@ func (c *Client) openOfficial(ctx context.Context, absPath string, offset int64)
 	if meta.FsID != f.FsID || (meta.Size != 0 && meta.Size != f.Size) {
 		return nil, fmt.Errorf("%w: filemetas metadata does not match %q", provider.ErrRemoteChanged, absPath)
 	}
-	rc, err := c.downloadWithAuthRetry(ctx, strings.TrimSpace(meta.Dlink), DefaultOfficialDownloadUA, offset, true)
+	rc, err := c.downloadWithAuthRetry(ctx, strings.TrimSpace(meta.Dlink), DefaultOfficialDownloadUA, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +270,7 @@ func (c *Client) openCrack(ctx context.Context, absPath string, offset int64) (i
 	q.Set("path", absPath)
 	u.RawQuery = q.Encode()
 
-	return c.downloadWithAuthRetry(ctx, u.String(), c.customCrackUA, offset, true)
+	return c.downloadWithAuthRetry(ctx, u.String(), c.customCrackUA, offset)
 }
 
 func (c *Client) downloadWithAuthRetry(
@@ -278,7 +278,6 @@ func (c *Client) downloadWithAuthRetry(
 	rawURL string,
 	downloadUA string,
 	offset int64,
-	appendAccessToken bool,
 ) (io.ReadCloser, error) {
 	dlClient := *c.streamClient
 	dlClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -306,17 +305,14 @@ func (c *Client) downloadWithAuthRetry(
 			return nil, err
 		}
 
-		targetURL := rawURL
-		if appendAccessToken {
-			u, uErr := url.Parse(rawURL)
-			if uErr != nil {
-				return nil, fmt.Errorf("baidupan: invalid download url: %w", uErr)
-			}
-			q := u.Query()
-			q.Set("access_token", tok)
-			u.RawQuery = q.Encode()
-			targetURL = u.String()
+		u, uErr := url.Parse(rawURL)
+		if uErr != nil {
+			return nil, fmt.Errorf("baidupan: invalid download url: %w", uErr)
 		}
+		q := u.Query()
+		q.Set("access_token", tok)
+		u.RawQuery = q.Encode()
+		targetURL := u.String()
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
@@ -353,7 +349,7 @@ func (c *Client) downloadWithAuthRetry(
 
 		var env baiduErrorEnvelope
 		_ = json.Unmarshal(body, &env)
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		msg := env.Errmsg
 		if msg == "" {
 			msg = env.ErrorMsg
@@ -378,14 +374,13 @@ func (c *Client) downloadWithAuthRetry(
 		}
 
 		if isRateLimitErrno(resp.StatusCode, env.Errno, env.ErrorCode) {
-			c.onPacerRateLimit(retryAfter)
-			return nil, mapAPIError(&apiError{
+			return nil, c.recordRateLimit(mapAPIError(&apiError{
 				HTTPStatus: resp.StatusCode,
 				Errno:      env.Errno,
 				ErrorCode:  env.ErrorCode,
 				Message:    msg,
 				RetryAfter: retryAfter,
-			})
+			}))
 		}
 
 		return nil, mapAPIError(&apiError{
@@ -551,8 +546,11 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return err
 }
 
-// Close implements provider.Backend by releasing idle HTTP connections.
+// Close implements provider.Backend by releasing idle HTTP connections when owned.
 func (c *Client) Close() error {
+	if !c.ownsHTTP {
+		return nil
+	}
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}

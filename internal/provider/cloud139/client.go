@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +40,6 @@ type Client struct {
 	auth              AuthorizationInfo
 	personalHost      string
 	userDomainID      string
-	lastRefresh       time.Time
 	lastForced        time.Time
 	forcedOK          bool
 	forcedErr         string
@@ -288,26 +287,24 @@ func (c *Client) clientInfoHeader() string {
 	return "||" + typeCode + "|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||dW5kZWZpbmVk||"
 }
 
-func (c *Client) signedHeaders(auth, bodyJSON string, personal bool) http.Header {
-	ts := time.Now().In(chinaLocation).Format("2006-01-02 15:04:05")
-	nonce := randomAlphaNum(16)
+func buildMcloudHeaders(origin, referer, ua, version, deviceInfo, clientInfo, ts, nonce, bodyJSON string) http.Header {
 	sign := calcSign(bodyJSON, ts, nonce)
 
 	h := http.Header{}
 	h.Set("Accept", "application/json, text/plain, */*")
-	h.Set("Authorization", "Basic "+auth)
 	h.Set("Content-Type", "application/json;charset=UTF-8")
-	h.Set("User-Agent", c.userAgent)
-	h.Set("Origin", c.webOrigin)
+	h.Set("User-Agent", ua)
+	h.Set("Origin", origin)
+	h.Set("Referer", referer)
 	h.Set("Caller", "web")
 	h.Set("CMS-DEVICE", "default")
 	h.Set("Inner-Hcy-Router-Https", "1")
 	h.Set("mcloud-channel", "1000101")
 	h.Set("mcloud-client", "10701")
 	h.Set("mcloud-route", "001")
-	h.Set("mcloud-version", "7.14.0")
+	h.Set("mcloud-version", version)
 	h.Set("mcloud-sign", ts+","+nonce+","+sign)
-	h.Set("x-DeviceInfo", "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||")
+	h.Set("x-DeviceInfo", deviceInfo)
 	h.Set("x-huawei-channelSrc", "10000034")
 	h.Set("x-inner-ntwk", "2")
 	h.Set("x-m4c-caller", "PC")
@@ -316,14 +313,31 @@ func (c *Client) signedHeaders(auth, bodyJSON string, personal bool) http.Header
 	h.Set("x-yun-api-version", "v1")
 	h.Set("x-yun-app-channel", "10000034")
 	h.Set("x-yun-channel-source", "10000034")
-	h.Set("x-yun-client-info", c.clientInfoHeader())
+	h.Set("x-yun-client-info", clientInfo)
 	h.Set("x-yun-module-type", "100")
 	h.Set("x-yun-svc-type", "1")
+	return h
+}
+
+func (c *Client) signedHeaders(auth, bodyJSON string, personal bool) http.Header {
+	referer := c.webOrigin + "/w/"
 	if personal {
-		h.Set("Referer", c.webOrigin+"/")
-	} else {
-		h.Set("Referer", c.webOrigin+"/w/")
+		referer = c.webOrigin + "/"
 	}
+	ts := time.Now().In(chinaLocation).Format("2006-01-02 15:04:05")
+	nonce := randomAlphaNum(16)
+	h := buildMcloudHeaders(
+		c.webOrigin,
+		referer,
+		c.userAgent,
+		"7.14.0",
+		"||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||",
+		c.clientInfoHeader(),
+		ts,
+		nonce,
+		bodyJSON,
+	)
+	h.Set("Authorization", "Basic "+auth)
 	return h
 }
 
@@ -440,8 +454,19 @@ func (c *Client) signedPostWithRecovery(ctx context.Context, rawURL string, body
 	return c.signedPostOnce(ctx, rawURL, c.Authorization(), body, out, personal)
 }
 
+func isNonIdempotentPost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(u.Path, pathCreate) || strings.HasSuffix(u.Path, pathMove)
+}
+
 func (c *Client) signedPostOnce(ctx context.Context, rawURL, auth string, body, out any, personal bool) error {
-	const maxTransientRetries = 3
+	maxTransientRetries := 3
+	if isNonIdempotentPost(rawURL) {
+		maxTransientRetries = 1
+	}
 
 	rawBody, err := json.Marshal(body)
 	if err != nil {
@@ -488,7 +513,7 @@ func (c *Client) signedPostOnce(ctx context.Context, rawURL, auth string, body, 
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			return c.rateLimitError(retryAfter, fmt.Sprintf("cloud139 HTTP 429: %s", c.scrubSecrets(truncateSnippet(respData, 200))))
 		}
 
@@ -604,22 +629,6 @@ func mapError(err error) error {
 		}
 	}
 	return err
-}
-
-func parseRetryAfter(val string) time.Duration {
-	val = strings.TrimSpace(val)
-	if val == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(val); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 func truncateSnippet(data []byte, limit int) string {

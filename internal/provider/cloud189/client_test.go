@@ -3,6 +3,8 @@ package cloud189
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
@@ -1587,8 +1589,8 @@ func TestPutEmptyMultipartRapidOverwriteAndStream(t *testing.T) {
 	if entry.Size != 180 || entry.Hash != wantMD5 || entry.HashAlgo != provider.HashMD5 {
 		t.Fatalf("unexpected multipart entry: %+v (want md5=%s)", entry, wantMD5)
 	}
-	if m.partPutCalls.Load() != 3 || m.getUploadURLCalls.Load() != 3 {
-		t.Fatalf("expected 3 part uploads, got put=%d url=%d", m.partPutCalls.Load(), m.getUploadURLCalls.Load())
+	if m.partPutCalls.Load() != 3 || m.getUploadURLCalls.Load() != 1 {
+		t.Fatalf("expected 3 part uploads and 1 batched URL fetch, got put=%d url=%d", m.partPutCalls.Load(), m.getUploadURLCalls.Load())
 	}
 	m.mu.Lock()
 	if m.lastCommitOperType != "3" {
@@ -2149,5 +2151,343 @@ func TestPartAndDownloadRateLimitFeedSharedPacer(t *testing.T) {
 	}
 	if downloadPacer.ConsecutiveRateLimits() < 1 {
 		t.Fatalf("download did not record 429 on shared pacer")
+	}
+}
+
+// Test-only crypto helpers moved from crypto.go.
+func aesECBDecrypt(hexCipher, key string) (string, error) {
+	raw, err := hex.DecodeString(strings.TrimSpace(hexCipher))
+	if err != nil {
+		return "", fmt.Errorf("cloud189: decode AES-ECB hex: %w", err)
+	}
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		return "", fmt.Errorf("cloud189: init AES-ECB cipher: %w", err)
+	}
+	bs := block.BlockSize()
+	if len(raw) == 0 || len(raw)%bs != 0 {
+		return "", errors.New("cloud189: invalid AES-ECB ciphertext length")
+	}
+	out := make([]byte, len(raw))
+	for off := 0; off < len(raw); off += bs {
+		block.Decrypt(out[off:off+bs], raw[off:off+bs])
+	}
+	unpadded, err := pkcs7Unpad(out, bs)
+	if err != nil {
+		return "", err
+	}
+	return string(unpadded), nil
+}
+
+func aesCBCEncrypt(plaintext, key, iv string) (string, error) {
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		return "", fmt.Errorf("cloud189: init AES-CBC cipher: %w", err)
+	}
+	bs := block.BlockSize()
+	if len(iv) != bs {
+		return "", fmt.Errorf("cloud189: invalid AES-CBC IV length %d (want %d)", len(iv), bs)
+	}
+	padded := pkcs7Pad([]byte(plaintext), bs)
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, []byte(iv)).CryptBlocks(out, padded)
+	return strings.ToUpper(hex.EncodeToString(out)), nil
+}
+
+func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
+	if len(data) == 0 || len(data)%blockSize != 0 {
+		return nil, errors.New("cloud189: invalid PKCS#7 padded length")
+	}
+	padLen := int(data[len(data)-1])
+	if padLen == 0 || padLen > blockSize || padLen > len(data) {
+		return nil, errors.New("cloud189: invalid PKCS#7 padding byte")
+	}
+	for i := len(data) - padLen; i < len(data); i++ {
+		if int(data[i]) != padLen {
+			return nil, errors.New("cloud189: corrupted PKCS#7 padding")
+		}
+	}
+	return data[:len(data)-padLen], nil
+}
+
+func TestFamilyVerifyRefreshesExpiredPersonalSession(t *testing.T) {
+	m := newMock189Server(t)
+	m.mu.Lock()
+	m.validSessionKey = "sk-personal-002"
+	m.mu.Unlock()
+
+	c := newTestClient(t, m, func(o *provider.Cloud189Options) {
+		o.Type = TypeFamily
+		o.FamilyID = m.familyID
+		o.AccessToken = m.validAccessToken
+		o.RefreshToken = m.validRefreshToken
+	})
+	c.authMu.Lock()
+	c.sessionKey = "sk-personal-expired"
+	c.sessionSecret = m.validSessionSecret
+	c.familySessionKey = m.validFamilySessionKey
+	c.familySessionSecret = m.validFamilySessionSecret
+	c.authMu.Unlock()
+
+	res, err := c.Verify(context.Background())
+	if err != nil {
+		t.Fatalf("family Verify failed to refresh expired personal session: %v", err)
+	}
+	if res.FamilyID != m.familyID {
+		t.Fatalf("FamilyID = %q, want %q", res.FamilyID, m.familyID)
+	}
+	c.authMu.RLock()
+	gotSK := c.sessionKey
+	c.authMu.RUnlock()
+	if gotSK != "sk-personal-refreshed-1" {
+		t.Fatalf("personal sessionKey = %q, want sk-personal-refreshed-1", gotSK)
+	}
+}
+
+func TestListFolderSingleflightDetachedAndCopiesSlice(t *testing.T) {
+	var listCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/listFiles.action" {
+			listCalls.Add(1)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			writeJSON(w, map[string]any{
+				"fileListAO": map[string]any{
+					"count": 1,
+					"fileList": []map[string]any{
+						{"id": "f1", "name": "a.txt", "size": 3, "parentId": DefaultPersonalRootID},
+					},
+					"folderList": []any{},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(provider.Cloud189Options{
+		SessionKey:    "sk",
+		SessionSecret: "0123456789abcdef0123456789abcdef",
+		APIBaseURL:    srv.URL,
+		AuthBaseURL:   srv.URL,
+		UploadBaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := c.List(ctx1, "")
+		err1Ch <- err
+	}()
+	<-started
+
+	var (
+		entries2 []provider.RemoteEntry
+		err2     error
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		entries2, err2 = c.List(context.Background(), "")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+	close(release)
+
+	if err1 := <-err1Ch; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("cancelled caller got %v, want context.Canceled", err1)
+	}
+	wg.Wait()
+	if err2 != nil || len(entries2) != 1 || entries2[0].Name != "a.txt" {
+		t.Fatalf("peer waiter failed: err=%v entries=%+v", err2, entries2)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 singleflight list call, got %d", listCalls.Load())
+	}
+	// Mutating returned slice must not corrupt cache.
+	entries2[0].Name = "mutated"
+	entries3, err := c.List(context.Background(), "")
+	if err != nil || entries3[0].Name != "a.txt" {
+		t.Fatalf("cache mutated by caller: err=%v entries=%+v", err, entries3)
+	}
+}
+
+func TestReadResponseBodySizeLimit(t *testing.T) {
+	oversized := bytes.NewReader(make([]byte, maxAPIResponseBytes+1))
+	if _, err := readResponseBody(oversized); err == nil {
+		t.Fatal("expected error for oversized response body")
+	}
+}
+
+func TestUploadPartsBatchingSlotAndMonotonicProgress(t *testing.T) {
+	var urlBatchSizes []int
+	var mu sync.Mutex
+	var putAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/person/getMultiUploadUrls":
+			plain, err := aesECBDecrypt(r.URL.Query().Get("params"), "0123456789abcdef")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			kv := decodeQueryKV(plain)
+			pis := strings.Split(kv["partInfo"], ",")
+			mu.Lock()
+			urlBatchSizes = append(urlBatchSizes, len(pis))
+			mu.Unlock()
+			urlsMap := make(map[string]any, len(pis))
+			for _, pi := range pis {
+				numStr, _, _ := strings.Cut(pi, "-")
+				urlsMap["partNumber_"+numStr] = map[string]any{
+					"requestURL": fmt.Sprintf("http://%s/part/%s", r.Host, numStr),
+				}
+			}
+			writeJSON(w, map[string]any{"code": "SUCCESS", "uploadUrls": urlsMap})
+		default:
+			if strings.HasPrefix(r.URL.Path, "/part/") {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/part/1" && putAttempts.Add(1) == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pacer := provider.NewAdaptivePacer(1000, 1)
+	c, err := NewClient(provider.Cloud189Options{
+		SessionKey:        "sk",
+		SessionSecret:     "0123456789abcdef0123456789abcdef",
+		APIBaseURL:        srv.URL,
+		AuthBaseURL:       srv.URL,
+		UploadBaseURL:     srv.URL,
+		UploadConcurrency: 1,
+		Pacer:             pacer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	const numParts = 105
+	data := bytes.Repeat([]byte("a"), numParts*4)
+	parts := make([]partHashInfo, numParts)
+	for i := 0; i < numParts; i++ {
+		parts[i] = partHashInfo{
+			PartNumber: i + 1,
+			Offset:     int64(i * 4),
+			Length:     4,
+			PartInfo:   fmt.Sprintf("%d-AAAA", i+1),
+		}
+	}
+
+	var progMu sync.Mutex
+	var deltas []int64
+	var total int64
+	prog := &uploadProgress{
+		reportProg: func(d int64) {
+			progMu.Lock()
+			deltas = append(deltas, d)
+			total += d
+			progMu.Unlock()
+		},
+	}
+
+	if err := c.uploadParts(context.Background(), false, "up-1", bytes.NewReader(data), parts, nil, prog); err != nil {
+		t.Fatalf("uploadParts: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(urlBatchSizes) < 3 || urlBatchSizes[0] != 100 || urlBatchSizes[1] != 5 {
+		t.Fatalf("unexpected getMultiUploadUrls batch sizes: %v", urlBatchSizes)
+	}
+	for _, d := range deltas {
+		if d <= 0 {
+			t.Fatalf("progress emitted non-positive delta %d in %v", d, deltas)
+		}
+	}
+	if total != int64(len(data)) {
+		t.Fatalf("total reported progress = %d, want %d", total, len(data))
+	}
+}
+
+func TestOpenRetriesExpiredCDNLinkAndPutRejectsDir(t *testing.T) {
+	var dlURLCalls, cdnCalls atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/listFiles.action":
+			writeJSON(w, map[string]any{
+				"fileListAO": map[string]any{
+					"count": 2,
+					"fileList": []map[string]any{
+						{"id": "f1", "name": "file.txt", "size": 5, "parentId": DefaultPersonalRootID},
+					},
+					"folderList": []map[string]any{
+						{"id": "d1", "name": "subdir", "parentId": DefaultPersonalRootID},
+					},
+				},
+			})
+		case "/getFileDownloadUrl.action":
+			n := dlURLCalls.Add(1)
+			writeJSON(w, map[string]any{"fileDownloadUrl": fmt.Sprintf("%s/cdn/%d", srv.URL, n)})
+		case "/cdn/1":
+			cdnCalls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("expired"))
+		case "/cdn/2":
+			cdnCalls.Add(1)
+			_, _ = w.Write([]byte("hello"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(provider.Cloud189Options{
+		SessionKey:    "sk",
+		SessionSecret: "0123456789abcdef0123456789abcdef",
+		APIBaseURL:    srv.URL,
+		AuthBaseURL:   srv.URL,
+		UploadBaseURL: srv.URL,
+		HTTPClient:    srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ownsHTTP {
+		t.Fatal("ownsHTTP should be false when custom HTTPClient is provided")
+	}
+
+	rc, err := c.Open(context.Background(), "file.txt", 0)
+	if err != nil {
+		t.Fatalf("Open failed on expired CDN retry: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "hello" || dlURLCalls.Load() != 2 || cdnCalls.Load() != 2 {
+		t.Fatalf("unexpected retry result: got=%q dlURLCalls=%d cdnCalls=%d", got, dlURLCalls.Load(), cdnCalls.Load())
+	}
+
+	if _, err := c.Put(context.Background(), "subdir", bytes.NewReader([]byte("x")), 1, time.Now()); err == nil {
+		t.Fatal("expected Put to reject overwriting existing directory")
 	}
 }

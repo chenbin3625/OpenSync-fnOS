@@ -97,7 +97,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		NormalizeNFC        *bool     `json:"normalize_nfc"`
 		Enabled             *bool     `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -346,13 +346,11 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
-	if s.wsHub != nil {
-		s.wsHub.Broadcast("task.state", map[string]any{
-			"task_id": updated.ID,
-			"status":  updated.Status,
-			"enabled": updated.Enabled,
-		})
-	}
+	s.Broadcast("task.state", map[string]any{
+		"task_id": updated.ID,
+		"status":  updated.Status,
+		"enabled": updated.Enabled,
+	})
 	writeData(w, http.StatusOK, updated)
 }
 
@@ -650,20 +648,16 @@ func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request
 // RunMaintenanceCleanup executes SQLite log/run retention pruning and local .opensync_trash
 // cleanup across all configured sync task roots.
 func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, runsDeleted int64, trashDeleted int, err error) {
-	s.trashMu.Lock()
-	defer s.trashMu.Unlock()
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("load settings for cleanup: %w", err)
 	}
-	if settings.LogRetentionDays < 1 {
-		settings.LogRetentionDays = 30
+	if settings.LogRetentionDays < config.MinLogRetentionDays {
+		settings.LogRetentionDays = config.DefaultLogRetentionDays
 	}
 	settings.TrashRetentionDays = trashRetentionDays(settings.TrashRetentionDays)
-	if settings.LogRetentionMaxEntries < 5 {
-		settings.LogRetentionMaxEntries = 100000
-	} else if settings.LogRetentionMaxEntries > 100000 {
-		settings.LogRetentionMaxEntries = 100000
+	if settings.LogRetentionMaxEntries < config.MinLogRetentionMaxEntries || settings.LogRetentionMaxEntries > config.MaxLogRetentionMaxEntries {
+		settings.LogRetentionMaxEntries = config.DefaultLogRetentionMaxEntries
 	}
 
 	logsDeleted, runsDeleted, err = s.store.CleanupOldRecords(ctx, settings.LogRetentionDays, settings.LogRetentionMaxEntries)
@@ -687,7 +681,9 @@ func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, 
 		}
 	}
 
+	s.trashMu.Lock()
 	trashDeleted, err = fnos.CleanupTrashDirs(roots, settings.TrashRetentionDays)
+	s.trashMu.Unlock()
 	if err != nil {
 		return logsDeleted, runsDeleted, trashDeleted, err
 	}
@@ -697,20 +693,21 @@ func (s *Server) RunMaintenanceCleanup(ctx context.Context) (logsDeleted int64, 
 // StartMaintenanceLoop launches a background goroutine that invokes RunMaintenanceCleanup
 // every 12 hours until ctx is canceled.
 func (s *Server) StartMaintenanceLoop(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	loopCtx, cancel := s.loopContext(ctx)
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
+		defer cancel()
 		ticker := time.NewTicker(maintenanceLoopInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				runCtx, runCancel := context.WithTimeout(loopCtx, 2*time.Minute)
 				logsDel, runsDel, trashDel, err := s.RunMaintenanceCleanup(runCtx)
-				cancel()
+				runCancel()
 				if err != nil {
 					slog.Warn("scheduled maintenance cleanup failed", "err", err)
 					continue
@@ -778,22 +775,13 @@ func redactURLCredentials(raw string) string {
 	if trimmed == "" {
 		return raw
 	}
-	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.User != nil {
-		var b strings.Builder
-		b.WriteString(u.Scheme)
-		b.WriteString("://***:***@")
-		b.WriteString(u.Host)
-		b.WriteString(u.EscapedPath())
-		appendRedactedURLParts(&b, u)
-		return b.String()
-	}
 	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
-		if u.User != nil {
-			u.User = url.UserPassword("***", "***")
-		}
 		var b strings.Builder
 		b.WriteString(u.Scheme)
 		b.WriteString("://")
+		if u.User != nil {
+			b.WriteString("***:***@")
+		}
 		b.WriteString(u.Host)
 		b.WriteString(u.EscapedPath())
 		appendRedactedURLParts(&b, u)

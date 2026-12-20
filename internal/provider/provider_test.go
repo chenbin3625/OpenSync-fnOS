@@ -287,7 +287,8 @@ func TestBuildRcloneSectionValuesSFTPSMBAndS3(t *testing.T) {
 			}
 		}
 
-		// Already-obscured passwords must not be double-obscured.
+		// EnsureObscured no longer guesses whether an input is already obscured;
+		// secrets passed to buildRcloneSectionValues are always obscured as plaintext.
 		vals2, err := buildRcloneSectionValues(RemoteSpec{
 			ID:     "sftp-1b",
 			Driver: DriverSFTP,
@@ -299,10 +300,16 @@ func TestBuildRcloneSectionValuesSFTPSMBAndS3(t *testing.T) {
 			},
 		}, "direct", false)
 		if err != nil {
-			t.Fatalf("buildRcloneSectionValues already obscured failed: %v", err)
+			t.Fatalf("buildRcloneSectionValues failed: %v", err)
 		}
-		if vals2["pass"] != vals["pass"] || vals2["key_file_pass"] != vals["key_file_pass"] {
-			t.Fatalf("already-obscured SFTP secrets were double-obscured")
+		if vals2["pass"] == vals["pass"] || vals2["key_file_pass"] == vals["key_file_pass"] {
+			t.Fatalf("expected SFTP secrets to be obscured unconditionally")
+		}
+		if revealed, err := obscure.Reveal(vals2["pass"]); err != nil || revealed != vals["pass"] {
+			t.Fatalf("revealed SFTP pass = (%q, %v), want %q", revealed, err, vals["pass"])
+		}
+		if revealed, err := obscure.Reveal(vals2["key_file_pass"]); err != nil || revealed != vals["key_file_pass"] {
+			t.Fatalf("revealed SFTP key_file_pass = (%q, %v), want %q", revealed, err, vals["key_file_pass"])
 		}
 		if vals2["known_hosts_file"] != "none" {
 			t.Fatalf("expected unpinned SFTP known_hosts_file=none, got %q", vals2["known_hosts_file"])

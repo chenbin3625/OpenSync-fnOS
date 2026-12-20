@@ -47,6 +47,44 @@ const (
 	DriverSeafile     DriverType = "seafile"
 )
 
+var supportedDrivers = [...]DriverType{
+	DriverWebDAV,
+	DriverQuark,
+	DriverUC,
+	DriverPan123,
+	DriverCloud189,
+	DriverCloud139,
+	DriverWopan,
+	DriverPan115,
+	DriverAliyunDrive,
+	DriverBaiduPan,
+	DriverCtFile,
+	DriverHuaweiDrive,
+	DriverWPS,
+	DriverXunlei,
+	DriverGuangYaPan,
+	DriverPikPak,
+	DriverOneDrive,
+	DriverGDrive,
+	DriverDropbox,
+	DriverMega,
+	DriverPCloud,
+	DriverICloudDrive,
+	DriverSFTP,
+	DriverSMB,
+	DriverS3,
+	DriverBox,
+	DriverAzureBlob,
+	DriverSeafile,
+}
+
+// SupportedDrivers returns a fresh slice containing every supported driver type.
+func SupportedDrivers() []DriverType {
+	out := make([]DriverType, len(supportedDrivers))
+	copy(out, supportedDrivers[:])
+	return out
+}
+
 // Valid reports whether d is a recognized driver type.
 func (d DriverType) Valid() bool {
 	switch d {
@@ -153,6 +191,9 @@ type Capabilities struct {
 	SupportsMultipartUpload bool `json:"supports_multipart_upload"`
 	// SupportsUploadResume indicates whether uploads can use persisted part state.
 	SupportsUploadResume bool `json:"supports_upload_resume"`
+	// SupportsRapidUpload indicates whether the backend can skip uploading bytes
+	// when the server already has matching content hashes.
+	SupportsRapidUpload bool `json:"supports_rapid_upload"`
 
 	// DirChangeToken declares which directory metadata token is reliable for
 	// change detection. Providers must only set this when the token changes for
@@ -282,6 +323,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverPan123:
 		return Capabilities{
@@ -297,6 +339,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverCloud189:
 		return Capabilities{
@@ -311,6 +354,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultQPS:          3.0,
 
 			SupportsMultipartUpload: true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverCloud139:
 		return Capabilities{
@@ -326,6 +370,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverPan115:
 		return Capabilities{
@@ -340,6 +385,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultQPS:          1.5,
 
 			SupportsMultipartUpload: true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverWopan:
 		return Capabilities{
@@ -365,6 +411,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverBaiduPan:
 		return Capabilities{
@@ -380,6 +427,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverCtFile:
 		return Capabilities{
@@ -392,6 +440,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			AllowsDuplicateName: false,
 			DefaultConcurrency:  3,
 			DefaultQPS:          3.0,
+			SupportsRapidUpload: true,
 		}
 	case DriverHuaweiDrive:
 		return Capabilities{
@@ -430,6 +479,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultQPS:          3.0,
 
 			SupportsMultipartUpload: true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverGuangYaPan:
 		return Capabilities{
@@ -444,6 +494,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			DefaultQPS:          2.0,
 
 			SupportsMultipartUpload: true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverPikPak:
 		return Capabilities{
@@ -459,6 +510,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
+			SupportsRapidUpload:     true,
 		}
 	case DriverSFTP:
 		return Capabilities{
@@ -759,51 +811,11 @@ func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Durati
 	})
 }
 
-// oneDriveForbiddenChars contains characters disallowed in OneDrive/SharePoint file names.
-const oneDriveForbiddenChars = `"*:<>?\/|`
-
-var windowsReservedNames = map[string]struct{}{
-	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
-	"COM0": {}, "COM1": {}, "COM2": {}, "COM3": {}, "COM4": {},
-	"COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
-	"LPT0": {}, "LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {},
-	"LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
-}
-
 // ValidateOneDriveFilename checks whether a single path component (file or folder name)
 // satisfies Microsoft OneDrive naming restrictions.
 func ValidateOneDriveFilename(name string) error {
-	if name == "" {
-		return errors.New("onedrive filename must not be empty")
-	}
-	if name == "." || name == ".." {
-		return fmt.Errorf("onedrive filename %q is reserved", name)
-	}
-	if strings.HasPrefix(name, " ") {
-		return fmt.Errorf("onedrive filename %q must not start with a space", name)
-	}
-	if strings.HasSuffix(name, " ") {
-		return fmt.Errorf("onedrive filename %q must not end with a space", name)
-	}
-	if strings.HasSuffix(name, ".") {
-		return fmt.Errorf("onedrive filename %q must not end with a period", name)
-	}
-	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("onedrive filename %q contains control character 0x%02x", name, r)
-		}
-		if strings.ContainsRune(oneDriveForbiddenChars, r) {
-			return fmt.Errorf("onedrive filename %q contains forbidden character %q", name, r)
-		}
-	}
-
-	// Windows / OneDrive reserve device names both bare ("CON") and with any extension ("CON.txt").
-	base := name
-	if dotIdx := strings.IndexByte(base, '.'); dotIdx >= 0 {
-		base = base[:dotIdx]
-	}
-	if _, reserved := windowsReservedNames[strings.ToUpper(base)]; reserved {
-		return fmt.Errorf("onedrive filename %q uses reserved Windows device name %q", name, strings.ToUpper(base))
+	if v := NamingRulesFor(DriverOneDrive).ValidateComponent(name); v != nil {
+		return errors.New(v.Reason)
 	}
 	return nil
 }

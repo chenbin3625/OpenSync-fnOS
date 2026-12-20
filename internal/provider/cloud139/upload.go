@@ -1,6 +1,7 @@
 package cloud139
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding"
@@ -174,9 +175,31 @@ func (c *Client) uploadFile(
 	partSize := c.resolvePartSize(size)
 	wantParallel := c.uploadConcurrency > 1 && size > partSize && partSize%64 == 0
 
+	// Peek saved resume state before hashing so a resumed upload with a different
+	// Parallel mode does not hash the entire file twice.
+	var (
+		saved      uploadResumeState
+		hasSaved   bool
+		hashMode   = wantParallel
+	)
+	if resumePath != "" && size > 0 {
+		if loadResumeJSON(resumePath, &saved) &&
+			saved.ParentFileID == parentID &&
+			saved.RequestedName == fileName &&
+			saved.Size == size &&
+			saved.ModTimeNs == modTime.UnixNano() &&
+			saved.PartSize == partSize &&
+			saved.FileID != "" &&
+			saved.UploadID != "" &&
+			saved.UploadName != "" {
+			hasSaved = true
+			hashMode = saved.Parallel
+		}
+	}
+
 	// Single pass over the source computes whole-file SHA-256 and, when parallel
 	// upload is active, captures the 8 SHA-256 midstate registers at each part offset.
-	contentHash, parts, err := planUploadParts(ctx, ra, size, partSize, wantParallel)
+	contentHash, parts, err := planUploadParts(ctx, ra, size, partSize, hashMode)
 	if err != nil {
 		return provider.RemoteEntry{}, fmt.Errorf("cloud139: hash upload source: %w", err)
 	}
@@ -198,51 +221,39 @@ func (c *Client) uploadFile(
 		TotalParts:    len(parts),
 		Parallel:      wantParallel,
 	}
-	if resumePath != "" && size > 0 {
-		var saved uploadResumeState
-		if loadResumeJSON(resumePath, &saved) &&
-			saved.ParentFileID == parentID &&
-			saved.RequestedName == fileName &&
-			saved.Size == size &&
-			saved.ModTimeNs == modTime.UnixNano() &&
-			strings.EqualFold(saved.ContentHash, contentHash) &&
-			saved.PartSize == partSize &&
-			saved.TotalParts == len(parts) &&
-			saved.FileID != "" &&
-			saved.UploadID != "" &&
-			saved.UploadName != "" {
-			for _, pno := range saved.DoneParts {
-				if pno >= 1 && pno <= len(parts) {
-					doneSet[pno] = true
-				}
+	if hasSaved &&
+		strings.EqualFold(saved.ContentHash, contentHash) &&
+		saved.TotalParts == len(parts) {
+		for _, pno := range saved.DoneParts {
+			if pno >= 1 && pno <= len(parts) {
+				doneSet[pno] = true
 			}
-			resumeParts := parts
-			var resumeErr error
-			if len(doneSet) == len(parts) {
-				resumeErr = c.completeUpload(ctx, saved)
-				published = resumeErr == nil
-			} else {
-				if saved.Parallel != wantParallel {
-					_, resumeParts, err = planUploadParts(ctx, ra, size, partSize, saved.Parallel)
-					if err != nil {
-						return provider.RemoteEntry{}, err
-					}
-				}
-				pending := pendingParts(resumeParts, doneSet)
-				batch := pending[:min(len(pending), MaxPartsPerRequest)]
-				resumeErr = c.refreshUploadURLs(ctx, saved.FileID, saved.UploadID, batch, partURLs)
+		}
+		var resumeErr error
+		if len(doneSet) == len(parts) {
+			resumeErr = c.completeUpload(ctx, saved)
+			published = resumeErr == nil
+		} else {
+			pending := pendingParts(parts, doneSet)
+			batch := pending[:min(len(pending), MaxPartsPerRequest)]
+			resumeErr = c.refreshUploadURLs(ctx, saved.FileID, saved.UploadID, batch, partURLs)
+		}
+		if resumeErr == nil {
+			session = saved
+		} else {
+			var apiErr *APIError
+			if !errors.As(resumeErr, &apiErr) || !apiErr.isUploadSessionExpired() {
+				return provider.RemoteEntry{}, resumeErr
 			}
-			if resumeErr == nil {
-				session = saved
-				parts = resumeParts
-			} else {
-				var apiErr *APIError
-				if !errors.As(resumeErr, &apiErr) || !apiErr.isUploadSessionExpired() {
-					return provider.RemoteEntry{}, resumeErr
-				}
-				removeResumeJSON(resumePath)
-				clear(doneSet)
-			}
+			removeResumeJSON(resumePath)
+			clear(doneSet)
+		}
+	}
+
+	if session.FileID == "" && hashMode != wantParallel {
+		_, parts, err = planUploadParts(ctx, ra, size, partSize, wantParallel)
+		if err != nil {
+			return provider.RemoteEntry{}, fmt.Errorf("cloud139: hash upload source: %w", err)
 		}
 	}
 
@@ -437,18 +448,42 @@ func (c *Client) uploadPendingParts(
 		return nil
 	}
 
+	if c.pacer != nil {
+		if err := c.pacer.AcquireTransferSlot(ctx); err != nil {
+			return err
+		}
+		defer c.pacer.ReleaseTransferSlot()
+	}
+
 	var uploadedBytes atomic.Int64
+	var highWater atomic.Int64
+	emitProgress := func(total int64) {
+		if reportProg == nil {
+			return
+		}
+		for {
+			prev := highWater.Load()
+			if total <= prev {
+				return
+			}
+			if highWater.CompareAndSwap(prev, total) {
+				reportProg(total)
+				return
+			}
+		}
+	}
 	for _, p := range parts {
 		if doneSet[p.PartNumber] {
 			uploadedBytes.Add(p.PartSize)
 		}
 	}
-	if reportProg != nil && uploadedBytes.Load() > 0 {
-		reportProg(uploadedBytes.Load())
+	if uploadedBytes.Load() > 0 {
+		emitProgress(uploadedBytes.Load())
 	}
 
 	var (
 		mu             sync.Mutex
+		persistMu      sync.Mutex
 		refreshURLsFor = func(batch []uploadPartSpec) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -477,14 +512,21 @@ func (c *Client) uploadPendingParts(
 			return u, nil
 		}
 		markPartDone = func(part uploadPartSpec) {
+			if resumePath == "" {
+				mu.Lock()
+				doneSet[part.PartNumber] = true
+				mu.Unlock()
+				return
+			}
+			persistMu.Lock()
+			defer persistMu.Unlock()
+
 			mu.Lock()
 			doneSet[part.PartNumber] = true
-			if resumePath != "" {
-				state := resumeTemplate
-				state.DoneParts = sortedDoneParts(doneSet)
-				saveResumeState(resumePath, state)
-			}
+			state := resumeTemplate
+			state.DoneParts = sortedDoneParts(doneSet)
 			mu.Unlock()
+			saveResumeState(resumePath, state)
 		}
 		uploadOne = func(uploadCtx context.Context, part uploadPartSpec) error {
 			mu.Lock()
@@ -500,14 +542,21 @@ func (c *Client) uploadPendingParts(
 
 			var partReported int64
 			partProgress := func(delta int64) {
-				if delta <= 0 {
+				if delta == 0 {
+					return
+				}
+				if delta < 0 {
+					rewind := min(-delta, partReported)
+					if rewind > 0 {
+						partReported -= rewind
+						if cur := uploadedBytes.Add(-rewind); cur < 0 {
+							uploadedBytes.Store(0)
+						}
+					}
 					return
 				}
 				partReported += delta
-				total := uploadedBytes.Add(delta)
-				if reportProg != nil {
-					reportProg(total)
-				}
+				emitProgress(uploadedBytes.Add(delta))
 			}
 
 			err := c.putUploadPart(uploadCtx, ra, part, u, throttleBytes, partProgress)
@@ -530,10 +579,7 @@ func (c *Client) uploadPendingParts(
 				return err
 			}
 			if rem := part.PartSize - partReported; rem > 0 {
-				total := uploadedBytes.Add(rem)
-				if reportProg != nil {
-					reportProg(total)
-				}
+				emitProgress(uploadedBytes.Add(rem))
 			}
 			markPartDone(part)
 			return nil
@@ -542,7 +588,11 @@ func (c *Client) uploadPendingParts(
 
 	workers := 1
 	if resumeTemplate.Parallel && c.uploadConcurrency > 1 {
-		workers = min(c.uploadConcurrency, len(pending))
+		conc := c.uploadConcurrency
+		if c.pacer != nil {
+			conc = c.pacer.EffectiveConcurrency(conc)
+		}
+		workers = max(1, min(conc, len(pending)))
 	}
 
 	for start := 0; start < len(pending); start += MaxPartsPerRequest {
@@ -679,7 +729,7 @@ func (c *Client) putUploadPart(
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			return c.rateLimitError(retryAfter, fmt.Sprintf("cloud139: upload part %d rate limited (HTTP 429)", part.PartNumber))
 		}
 
@@ -960,10 +1010,139 @@ func (tr *throttledPartReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func prepareUploadSource(ctx context.Context, r io.Reader, size int64) (io.ReaderAt, int64, func(), error) {
-	if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
-		return ra, size, nil, nil
+const maxMemorySpoolBytes int64 = 4 << 20
+
+type seekReaderAt struct {
+	mu       sync.Mutex
+	rs       io.ReadSeeker
+	startPos int64
+	limit    int64
+}
+
+func (s *seekReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("cloud139: negative offset")
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	target := p
+	capped := false
+	if s.limit >= 0 {
+		if off >= s.limit {
+			return 0, io.EOF
+		}
+		rem := s.limit - off
+		if int64(len(target)) > rem {
+			target = p[:rem]
+			capped = true
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.rs.Seek(s.startPos+off, io.SeekStart); err != nil {
+		return 0, err
+	}
+	var total int
+	for total < len(target) {
+		n, err := s.rs.Read(target[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	if capped {
+		return total, io.EOF
+	}
+	return total, nil
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func prepareUploadSource(ctx context.Context, r io.Reader, size int64) (io.ReaderAt, int64, func(), error) {
+	if ra, ok := r.(io.ReaderAt); ok {
+		if seeker, okS := r.(io.Seeker); okS {
+			if startPos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+				if size >= 0 {
+					if startPos == 0 {
+						return ra, size, nil, nil
+					}
+					return io.NewSectionReader(ra, startPos, size), size, nil, nil
+				}
+				if endPos, eErr := seeker.Seek(0, io.SeekEnd); eErr == nil {
+					if _, sErr := seeker.Seek(startPos, io.SeekStart); sErr != nil {
+						return nil, 0, nil, sErr
+					}
+					actualSize := max(endPos-startPos, 0)
+					if startPos == 0 {
+						return ra, actualSize, nil, nil
+					}
+					return io.NewSectionReader(ra, startPos, actualSize), actualSize, nil, nil
+				}
+			}
+		} else if size >= 0 {
+			return ra, size, nil, nil
+		}
+	}
+
+	if rs, ok := r.(io.ReadSeeker); ok {
+		if startPos, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			actualSize := size
+			canUse := actualSize >= 0
+			if !canUse {
+				if endPos, eErr := rs.Seek(0, io.SeekEnd); eErr == nil {
+					if _, sErr := rs.Seek(startPos, io.SeekStart); sErr != nil {
+						return nil, 0, nil, sErr
+					}
+					actualSize = max(endPos-startPos, 0)
+					canUse = true
+				}
+			}
+			if canUse {
+				return &seekReaderAt{
+					rs:       rs,
+					startPos: startPos,
+					limit:    actualSize,
+				}, actualSize, nil, nil
+			}
+		}
+	}
+
+	src := ctxReader{ctx: ctx, r: r}
+	if size <= maxMemorySpoolBytes {
+		var mem bytes.Buffer
+		if size > 0 {
+			mem.Grow(int(size))
+		}
+		n, err := io.CopyN(&mem, src, maxMemorySpoolBytes+1)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, 0, nil, err
+		}
+		if n <= maxMemorySpoolBytes {
+			return bytes.NewReader(mem.Bytes()), n, nil, nil
+		}
+		return spoolReaderToTempFile(src, mem.Bytes())
+	}
+
+	return spoolReaderToTempFile(src, nil)
+}
+
+func spoolReaderToTempFile(r io.Reader, prefix []byte) (io.ReaderAt, int64, func(), error) {
 	tmp, err := os.CreateTemp("", "opensync-cloud139-*")
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("create upload spool file: %w", err)
@@ -974,33 +1153,20 @@ func prepareUploadSource(ctx context.Context, r io.Reader, size int64) (io.Reade
 		_ = os.Remove(tmpPath)
 	}
 
-	buf := make([]byte, 256*1024)
 	var written int64
-	for {
-		if err := ctx.Err(); err != nil {
+	if len(prefix) > 0 {
+		nw, wErr := tmp.Write(prefix)
+		written += int64(nw)
+		if wErr != nil {
 			cleanup()
-			return nil, 0, nil, err
-		}
-		n, rerr := r.Read(buf)
-		if n > 0 {
-			wn, werr := tmp.Write(buf[:n])
-			written += int64(wn)
-			if werr != nil {
-				cleanup()
-				return nil, 0, nil, werr
-			}
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			cleanup()
-			return nil, 0, nil, rerr
+			return nil, 0, nil, wErr
 		}
 	}
-	if size >= 0 && written != size {
-		// Honor actual spooled length.
-		size = written
+	copied, cErr := io.Copy(tmp, r)
+	written += copied
+	if cErr != nil {
+		cleanup()
+		return nil, 0, nil, cErr
 	}
 	return tmp, written, cleanup, nil
 }
@@ -1028,11 +1194,20 @@ func saveResumeState(resumePath string, state uploadResumeState) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	tmp := resumePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(resumePath)+".*")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, resumePath)
+	tmpName := tmp.Name()
+	_, wErr := tmp.Write(raw)
+	cErr := tmp.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, resumePath); err != nil {
+		_ = os.Remove(tmpName)
+	}
 }
 
 func removeResumeJSON(resumePath string) {

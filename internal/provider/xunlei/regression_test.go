@@ -415,18 +415,19 @@ func TestMoveInvalidatesCacheOnPartialFailure(t *testing.T) {
 	if _, err := client.Stat(ctx, "archive"); err != nil {
 		t.Fatalf("Stat archive: %v", err)
 	}
-	// batchMove succeeds, the follow-up rename fails.
+	// batchMove succeeds, the follow-up rename fails, and Move rolls back to docs/a.txt.
 	if err := client.Move(ctx, "docs/a.txt", "archive/b.txt"); err == nil {
 		t.Fatal("Move succeeded despite rename failure")
 	}
-	if mock.find("archive/a.txt") == nil {
-		t.Fatal("mock did not apply the cross-directory move")
+	if mock.find("archive/a.txt") != nil || mock.find("docs/a.txt") == nil {
+		t.Fatalf("expected rollback to restore docs/a.txt; archive/a.txt=%+v docs/a.txt=%+v",
+			mock.find("archive/a.txt"), mock.find("docs/a.txt"))
 	}
 	if entry, ok := client.cachedEntry("docs/a.txt", false); ok {
 		t.Fatalf("moved source still cached after partial failure: %+v", entry)
 	}
-	if _, err := client.Stat(ctx, "docs/a.txt"); !errors.Is(err, provider.ErrNotFound) {
-		t.Fatalf("Stat moved source = %v, want ErrNotFound", err)
+	if entry, err := client.Stat(ctx, "docs/a.txt"); err != nil || entry.Name != "a.txt" {
+		t.Fatalf("Stat restored source = %+v, %v", entry, err)
 	}
 }
 

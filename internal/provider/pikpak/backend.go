@@ -92,6 +92,12 @@ func (c *Client) entryFromFile(file *File, parentRel, parentID string) (provider
 		modTime = file.CreatedTime.Time()
 	}
 	hash := strings.ToLower(strings.TrimSpace(file.Md5Checksum))
+	hashAlgo := provider.HashNone
+	if isDir || hash == "" {
+		hash = ""
+	} else {
+		hashAlgo = provider.HashMD5
+	}
 	entry := provider.RemoteEntry{
 		RemoteID: file.ID,
 		ParentID: normalizeParentID(file.ParentID, normalizeParentID(parentID, c.rootEntry().RemoteID)),
@@ -100,7 +106,7 @@ func (c *Client) entryFromFile(file *File, parentRel, parentID string) (provider
 		IsDir:    isDir,
 		Size:     size,
 		ModTime:  modTime,
-		HashAlgo: provider.HashMD5,
+		HashAlgo: hashAlgo,
 		Hash:     hash,
 		MimeType: file.MimeType,
 	}
@@ -162,6 +168,13 @@ func (c *Client) listAll(ctx context.Context, parentID, kind string) ([]*File, e
 }
 
 func (c *Client) listDir(ctx context.Context, parentID, parentRel, kind string) ([]provider.RemoteEntry, error) {
+	fresh := provider.FreshMetadataRequired(ctx)
+	if !fresh {
+		if cached, ok := c.getCachedDir(parentID, kind); ok {
+			return cached, nil
+		}
+	}
+	gen := c.dirCacheSnapshotGen()
 	files, err := c.listAll(ctx, parentID, kind)
 	if err != nil {
 		return nil, err
@@ -182,6 +195,9 @@ func (c *Client) listDir(ctx context.Context, parentID, parentRel, kind string) 
 			seenIDs[entry.RemoteID] = true
 		}
 		entries = append(entries, entry)
+	}
+	if kind == "" && !fresh {
+		c.setCachedDir(parentID, gen, entries)
 	}
 	return entries, nil
 }
@@ -378,41 +394,49 @@ func (c *Client) openDownloadURL(ctx context.Context, link string, offset, size 
 	switch resp.StatusCode {
 	case http.StatusOK:
 		if offset > 0 {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			return nil, fmt.Errorf("%w: PikPak 下载服务忽略了 Range，需要从 0 重新下载", provider.ErrUnsupported)
 		}
 		return resp.Body, nil
 	case http.StatusPartialContent:
 		start, err := contentRangeStart(resp.Header.Get("Content-Range"))
 		if err != nil || start != offset {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			return nil, fmt.Errorf("%w: PikPak 返回了错误的 Content-Range", provider.ErrRemoteChanged)
 		}
 		return resp.Body, nil
 	case http.StatusRequestedRangeNotSatisfiable:
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		if offset == size {
 			return io.NopCloser(strings.NewReader("")), nil
 		}
 		return nil, fmt.Errorf("%w: PikPak 下载范围无效", provider.ErrRemoteChanged)
 	case http.StatusUnauthorized, http.StatusForbidden:
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		return nil, &linkExpiredError{err: fmt.Errorf("PikPak 下载链接已过期 (HTTP %d)", resp.StatusCode)}
 	case http.StatusTooManyRequests:
-		resp.Body.Close()
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		drainAndClose(resp.Body)
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if retryAfter <= 0 {
 			retryAfter = 5 * time.Second
 		}
 		c.pacer.OnRateLimit(retryAfter)
 		return nil, &provider.RateLimitError{RetryAfter: retryAfter, Message: "PikPak 下载被限频"}
 	case http.StatusNotFound:
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		return nil, fmt.Errorf("%w: PikPak 下载文件不存在", provider.ErrNotFound)
 	default:
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		return nil, fmt.Errorf("PikPak 下载失败: HTTP %d", resp.StatusCode)
 	}
+}
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
 }
 
 func contentRangeStart(raw string) (int64, error) {
@@ -438,8 +462,8 @@ func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteE
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
+	unlock := c.lockParents(parentPath(rel))
+	defer unlock()
 	return c.mkdir(ctx, rel)
 }
 
@@ -475,6 +499,7 @@ func (c *Client) createFolder(ctx context.Context, parent provider.RemoteEntry, 
 	}
 	var created NewFile
 	err := c.doAPI(ctx, "创建目录", http.MethodPost, "/drive/v1/files", nil, payload, &created, false)
+	c.invalidateDirCache(parent.RemoteID)
 	if err == nil && created.File != nil && created.File.ID != "" {
 		if created.File.Name == "" {
 			created.File.Name = name
@@ -509,11 +534,16 @@ func (c *Client) batchAction(ctx context.Context, op, action string, ids []strin
 		payload.To = map[string]string{"parent_id": apiParentID(toParentID)}
 	}
 	var result batchResponse
-	if err := c.doAPI(ctx, op, http.MethodPost, "/drive/v1/files:"+action, nil, payload, &result, false); err != nil {
+	err := c.doAPI(ctx, op, http.MethodPost, "/drive/v1/files:"+action, nil, payload, &result, false)
+	c.invalidateAllDirCache()
+	if err != nil {
 		return err
 	}
 	if result.TaskID != "" {
-		return c.waitTask(ctx, result.TaskID)
+		if err := c.waitTask(ctx, result.TaskID); err != nil {
+			return err
+		}
+		c.invalidateAllDirCache()
 	}
 	return nil
 }
@@ -549,16 +579,17 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 	if rel == "" {
 		return fmt.Errorf("%w: 无法删除 PikPak 连接根目录", provider.ErrUnsupported)
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
-	entry, err := c.resolve(ctx, rel)
+	unlock := c.lockParents(parentPath(rel))
+	defer unlock()
+	freshCtx := provider.WithFreshMetadata(ctx)
+	entry, err := c.resolve(freshCtx, rel)
 	if err != nil {
 		return err
 	}
-	if err := c.batchAction(ctx, "删除", "batchTrash", []string{entry.RemoteID}, ""); err != nil {
+	if err := c.batchAction(freshCtx, "删除", "batchTrash", []string{entry.RemoteID}, ""); err != nil {
 		return err
 	}
-	if _, err := c.resolve(ctx, rel); err == nil {
+	if _, err := c.resolve(freshCtx, rel); err == nil {
 		return fmt.Errorf("%w: PikPak 未确认删除 %q", provider.ErrRecoveryRequired, rel)
 	} else if !errors.Is(err, provider.ErrNotFound) {
 		return fmt.Errorf("%w: 无法确认 PikPak 已删除 %q: %v", provider.ErrRecoveryRequired, rel, err)
@@ -569,7 +600,9 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 func (c *Client) renameFile(ctx context.Context, fileID, name string) error {
 	payload := map[string]string{"name": name}
 	var file File
-	if err := c.doAPI(ctx, "重命名", http.MethodPatch, "/drive/v1/files/"+url.PathEscape(fileID), nil, payload, &file, false); err != nil {
+	err := c.doAPI(ctx, "重命名", http.MethodPatch, "/drive/v1/files/"+url.PathEscape(fileID), nil, payload, &file, false)
+	c.invalidateAllDirCache()
+	if err != nil {
 		return err
 	}
 	if file.ID == "" {
@@ -811,8 +844,9 @@ func (c *Client) move(ctx context.Context, srcPath, dstPath string, expected *pr
 	if strings.HasPrefix(dst, src+"/") {
 		return fmt.Errorf("%w: 不能将 PikPak 目录移动到自身子目录", provider.ErrUnsupported)
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
+	unlock := c.lockParents(parentPath(src), parentPath(dst))
+	defer unlock()
+	ctx = provider.WithFreshMetadata(ctx)
 	entry, err := c.resolve(ctx, src)
 	if expected != nil && hasVersionExpectation(*expected) {
 		if errors.Is(err, provider.ErrNotFound) || (err == nil && !provider.MatchesRemoteVersion(*expected, entry)) {
@@ -910,8 +944,9 @@ func (c *Client) Copy(ctx context.Context, srcPath, dstDir string) error {
 	if src == "" {
 		return fmt.Errorf("%w: 无法复制 PikPak 连接根目录", provider.ErrUnsupported)
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
+	unlock := c.lockParents(dst)
+	defer unlock()
+	ctx = provider.WithFreshMetadata(ctx)
 	entry, err := c.resolve(ctx, src)
 	if err != nil {
 		return err

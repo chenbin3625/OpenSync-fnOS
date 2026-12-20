@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -77,7 +76,7 @@ func writeNoStoreData(w http.ResponseWriter, status int, data any) {
 
 func (s *Server) handleBoxVerify(w http.ResponseWriter, r *http.Request) {
 	var req rcloneStorageVerifyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -111,7 +110,7 @@ func (s *Server) handleBoxVerify(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAzureBlobVerify(w http.ResponseWriter, r *http.Request) {
 	var req rcloneStorageVerifyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -141,7 +140,7 @@ func (s *Server) handleAzureBlobVerify(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSeafileVerify(w http.ResponseWriter, r *http.Request) {
 	var req rcloneStorageVerifyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -178,7 +177,7 @@ func (s *Server) handleSeafileAuthToken(w http.ResponseWriter, r *http.Request) 
 		ProxyURL           string `json:"proxy_url"`
 		InsecureSkipVerify bool   `json:"insecure_skip_verify"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}

@@ -2,6 +2,7 @@ package quark
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -120,22 +121,77 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	}
 	ctx = provider.WithFreshMetadata(ctx)
 
-	type groupKey struct{ srcParent, dstParent string }
-	groups := make(map[groupKey][]int)
-	var order []groupKey
+	type validatedMove struct {
+		idx int
+		fid string
+	}
+	dstGroups := make(map[string][]validatedMove)
+	var dstOrder []string
 	dstFIDs := make(map[string]string)
 	srcFIDs := make(map[string]string)
+	srcListings := make(map[string]map[string]FileItem)
+	srcListErr := make(map[string]error)
+	dstNamesByFID := make(map[string]map[string]struct{})
+	dstListErr := make(map[string]error)
+
+	loadSrcByName := func(parentFID string) (map[string]FileItem, error) {
+		if err, failed := srcListErr[parentFID]; failed {
+			return nil, err
+		}
+		if byName, ok := srcListings[parentFID]; ok {
+			return byName, nil
+		}
+		items, err := c.ListDir(ctx, parentFID)
+		if err != nil {
+			srcListErr[parentFID] = err
+			return nil, err
+		}
+		byName := make(map[string]FileItem, len(items))
+		for _, item := range items {
+			if _, duplicate := byName[item.FileName]; duplicate {
+				byName[item.FileName] = FileItem{}
+				continue
+			}
+			byName[item.FileName] = item
+		}
+		srcListings[parentFID] = byName
+		return byName, nil
+	}
+
+	loadDstNames := func(dstParentFID string) (map[string]struct{}, error) {
+		if err, failed := dstListErr[dstParentFID]; failed {
+			return nil, err
+		}
+		if names, ok := dstNamesByFID[dstParentFID]; ok {
+			return names, nil
+		}
+		if byName, ok := srcListings[dstParentFID]; ok {
+			names := make(map[string]struct{}, len(byName))
+			for name := range byName {
+				names[name] = struct{}{}
+			}
+			dstNamesByFID[dstParentFID] = names
+			return names, nil
+		}
+		items, err := c.ListDir(ctx, dstParentFID)
+		if err != nil {
+			dstListErr[dstParentFID] = err
+			return nil, err
+		}
+		names := quarkNameSet(items)
+		dstNamesByFID[dstParentFID] = names
+		return names, nil
+	}
 
 	for i, req := range reqs {
 		src := normalizePath(req.Src)
 		dst := normalizePath(req.Dst)
-		if strings.TrimSpace(req.Expected.RemoteID) == "" || src == "" || dst == "" {
+		if !provider.IsBatchableMove(src, dst) {
 			out[i].Err = provider.ErrUnsupported
 			continue
 		}
-		dstParent, _ := splitParentBase(dst)
 		srcParentFID := strings.TrimSpace(req.Expected.ParentID)
-		if srcParentFID == "" {
+		if strings.TrimSpace(req.Expected.RemoteID) == "" || srcParentFID == "" {
 			out[i].Err = provider.ErrUnsupported
 			continue
 		}
@@ -143,9 +199,19 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			out[i].Err = err
 			continue
 		}
+		dstParent, dstName := splitParentBase(dst)
 		dstParentFID, cached := dstFIDs[dstParent]
 		if !cached {
 			fid, err := c.ResolvePath(ctx, dstParent)
+			if errors.Is(err, provider.ErrNotFound) {
+				created, mkErr := c.Mkdir(ctx, dstParent)
+				if mkErr != nil {
+					out[i].Err = mkErr
+					continue
+				}
+				fid = created.RemoteID
+				err = nil
+			}
 			if err != nil {
 				out[i].Err = err
 				continue
@@ -153,80 +219,56 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			dstParentFID = fid
 			dstFIDs[dstParent] = fid
 		}
-		k := groupKey{srcParent: srcParentFID, dstParent: dstParentFID}
-		if _, seen := groups[k]; !seen {
-			order = append(order, k)
-		}
-		groups[k] = append(groups[k], i)
-	}
 
-	for _, k := range order {
-		indexes := groups[k]
-		srcItems, err := c.ListDir(ctx, k.srcParent)
+		srcByName, err := loadSrcByName(srcParentFID)
 		if err != nil {
-			mapped := err
-			for _, idx := range indexes {
-				out[idx].Err = mapped
-			}
+			out[i].Err = err
 			continue
 		}
-		srcByName := make(map[string]FileItem, len(srcItems))
-		for _, item := range srcItems {
-			if _, duplicate := srcByName[item.FileName]; duplicate {
-				srcByName[item.FileName] = FileItem{}
-				continue
-			}
-			srcByName[item.FileName] = item
+		current, ok := srcByName[path.Base(src)]
+		if !ok {
+			out[i].Err = provider.ErrNotFound
+			continue
 		}
-		var dstNames map[string]struct{}
-		if k.dstParent == k.srcParent {
-			dstNames = quarkNameSet(srcItems)
-		} else {
-			dstItems, listErr := c.ListDir(ctx, k.dstParent)
-			if listErr != nil {
-				mapped := listErr
-				for _, idx := range indexes {
-					out[idx].Err = mapped
-				}
-				continue
-			}
-			dstNames = quarkNameSet(dstItems)
+		if !provider.MatchesRemoteVersion(req.Expected, itemToRemoteEntry(current, srcParentFID, req.Src)) {
+			out[i].Err = fmt.Errorf("%w: %q", provider.ErrRemoteChanged, req.Src)
+			continue
 		}
+		dstNames, err := loadDstNames(dstParentFID)
+		if err != nil {
+			out[i].Err = err
+			continue
+		}
+		if _, occupied := dstNames[dstName]; occupied {
+			out[i].Err = fmt.Errorf("%w: destination %q is no longer free", provider.ErrRemoteChanged, req.Dst)
+			continue
+		}
+		dstNames[dstName] = struct{}{}
+		if _, seen := dstGroups[dstParentFID]; !seen {
+			dstOrder = append(dstOrder, dstParentFID)
+		}
+		dstGroups[dstParentFID] = append(dstGroups[dstParentFID], validatedMove{idx: i, fid: current.FID})
+	}
 
-		var submit []string
-		submitIdx := make(map[string]int)
-		for _, idx := range indexes {
-			req := reqs[idx]
-			current, ok := srcByName[path.Base(normalizePath(req.Src))]
-			if !ok {
-				out[idx].Err = provider.ErrNotFound
-				continue
-			}
-			if !provider.MatchesRemoteVersion(req.Expected, itemToRemoteEntry(current, k.srcParent, req.Src)) {
-				out[idx].Err = fmt.Errorf("%w: %q", provider.ErrRemoteChanged, req.Src)
-				continue
-			}
-			name := path.Base(normalizePath(req.Dst))
-			if _, occupied := dstNames[name]; occupied {
-				out[idx].Err = fmt.Errorf("%w: destination %q is no longer free", provider.ErrRemoteChanged, req.Dst)
-				continue
-			}
-			submit = append(submit, current.FID)
-			submitIdx[current.FID] = idx
-			dstNames[name] = struct{}{}
+	for _, dstParentFID := range dstOrder {
+		items := dstGroups[dstParentFID]
+		fids := make([]string, len(items))
+		submitIdx := make(map[string]int, len(items))
+		for i, it := range items {
+			fids[i] = it.fid
+			submitIdx[it.fid] = it.idx
 		}
-		for _, chunk := range chunkQuarkFIDs(submit) {
-			if moveErr := c.MoveFIDs(ctx, chunk, k.dstParent); moveErr != nil {
-				mapped := moveErr
+		for _, chunk := range chunkQuarkFIDs(fids) {
+			if moveErr := c.MoveFIDs(ctx, chunk, dstParentFID); moveErr != nil {
 				for _, fid := range chunk {
-					out[submitIdx[fid]].Err = mapped
+					out[submitIdx[fid]].Err = moveErr
 				}
 				continue
 			}
 			for _, fid := range chunk {
 				idx := submitIdx[fid]
 				entry := reqs[idx].Expected
-				entry.ParentID = k.dstParent
+				entry.ParentID = dstParentFID
 				entry.Name = path.Base(normalizePath(reqs[idx].Dst))
 				entry.RelPath = reqs[idx].Dst
 				out[idx].Entry = entry

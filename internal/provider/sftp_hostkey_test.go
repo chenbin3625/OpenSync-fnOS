@@ -121,8 +121,8 @@ func TestSFTPFetchHostKeyTOFU(t *testing.T) {
 	}
 
 	// Ensure KnownHostLine normalizes cleanly back to HostKey for rclone host_keys.
-	if norm := NormalizeSFTPHostKeys(res.KnownHostLine); norm != res.HostKey {
-		t.Fatalf("NormalizeSFTPHostKeys(KnownHostLine) = %q, want %q", norm, res.HostKey)
+	if norm, err := NormalizeSFTPHostKeysStrict(res.KnownHostLine); err != nil || norm != res.HostKey {
+		t.Fatalf("NormalizeSFTPHostKeysStrict(KnownHostLine) = %q, %v, want %q", norm, err, res.HostKey)
 	}
 }
 
@@ -168,7 +168,7 @@ func TestSFTPFetchHostKeyValidationErrors(t *testing.T) {
 	}
 }
 
-func TestSFTPNormalizeHostKeys(t *testing.T) {
+func TestSFTPNormalizeHostKeysStrict(t *testing.T) {
 	pub1 := generateTestEd25519PubKey(t)
 	pub2 := generateTestEd25519PubKey(t)
 
@@ -182,28 +182,30 @@ func TestSFTPNormalizeHostKeys(t *testing.T) {
 		"",
 		"   # OpenSSH known_hosts comment, ssh-ed25519 ignored",
 		knownLine1,
-		"@revoked 192.168.1.10 " + bare2,
 		bare1 + " duplicate-bare-with-comment",
 		knownLineMultiHost,
 		"   ",
 		bare2 + "," + bare1,
 	}, "\r\n")
 
-	got := NormalizeSFTPHostKeys(input)
+	got, err := NormalizeSFTPHostKeysStrict(input)
+	if err != nil {
+		t.Fatalf("NormalizeSFTPHostKeysStrict failed: %v", err)
+	}
 	want := bare1 + "," + bare2
 	if got != want {
-		t.Fatalf("NormalizeSFTPHostKeys mismatch:\n got: %q\nwant: %q", got, want)
+		t.Fatalf("NormalizeSFTPHostKeysStrict mismatch:\n got: %q\nwant: %q", got, want)
 	}
 
 	// Comma-separated bare keys pass through cleanly and deduplicate.
 	commaInput := " " + bare2 + " , " + bare1 + " , " + bare2 + " "
-	if gotComma := NormalizeSFTPHostKeys(commaInput); gotComma != bare2+","+bare1 {
-		t.Fatalf("comma bare keys mismatch: got %q, want %q", gotComma, bare2+","+bare1)
+	if gotComma, err := NormalizeSFTPHostKeysStrict(commaInput); err != nil || gotComma != bare2+","+bare1 {
+		t.Fatalf("comma bare keys mismatch: got %q, %v, want %q", gotComma, err, bare2+","+bare1)
 	}
 
-	// Blank / comments only returns empty string.
-	if gotEmpty := NormalizeSFTPHostKeys("  \n# comment only\n\n"); gotEmpty != "" {
-		t.Fatalf("expected empty string, got %q", gotEmpty)
+	// Empty input returns empty string with no error.
+	if gotEmpty, err := NormalizeSFTPHostKeysStrict("   "); err != nil || gotEmpty != "" {
+		t.Fatalf("expected empty string, got %q, %v", gotEmpty, err)
 	}
 }
 

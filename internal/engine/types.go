@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 )
 
 // EntryType distinguishes regular files from directories.
@@ -366,7 +368,7 @@ const (
 	downloadTempPrefix = TempPrefix + "dl."
 	swapTempPrefix     = TempPrefix + "swap."
 	// TrashDir is the reserved local recycle directory for DeleteTrashLocal.
-	TrashDir = ".opensync_trash"
+	TrashDir = fnos.TrashDirName
 )
 
 // NormalizeRelPath converts a relative path into canonical POSIX form with no
@@ -428,13 +430,25 @@ func isQuarantinedRelPath(relPath string, quarantine map[string]string) bool {
 	if _, ok := quarantine[relPath]; ok {
 		return true
 	}
-	for _, anc := range AncestorDirs(relPath) {
-		if _, ok := quarantine[anc]; ok {
-			return true
-		}
+	if hasMatchingAncestor(relPath, func(anc string) bool {
+		_, ok := quarantine[anc]
+		return ok
+	}) {
+		return true
 	}
 	_, ok := quarantine[""]
 	return ok
+}
+
+// hasMatchingAncestor walks ancestors of a normalized POSIX relative path
+// from deepest to shallowest without allocating a slice.
+func hasMatchingAncestor(cleanRelPath string, match func(string) bool) bool {
+	for i := strings.LastIndexByte(cleanRelPath, '/'); i >= 0; i = strings.LastIndexByte(cleanRelPath[:i], '/') {
+		if match(cleanRelPath[:i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func rawPathIfDiff(rawRelPath, logicalRelPath string) string {

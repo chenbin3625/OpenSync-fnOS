@@ -12,6 +12,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -49,12 +50,16 @@ const (
 )
 
 const (
-	auditItemBatchSize     = 200
-	auditProgressInterval  = 750 * time.Millisecond
-	auditMaxItemPageSize   = 200
-	auditDefaultItemPage   = 50
-	auditDefaultRunListMax = 30
+	auditItemBatchSize    = 200
+	auditProgressInterval = 750 * time.Millisecond
 )
+
+var auditHashBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 128*1024)
+		return &b
+	},
+}
 
 // AuditRun is the persisted summary of an on-demand full content-hash audit.
 type AuditRun struct {
@@ -113,8 +118,6 @@ type AuditStore interface {
 	UpdateAuditRunProgress(ctx context.Context, runID string, total, processed, matched, mismatch, unverifiable, skipped, failed int) error
 	FinalizeAuditRun(ctx context.Context, run AuditRun) error
 	AppendAuditItems(ctx context.Context, items []AuditItem) error
-	ListAuditRuns(ctx context.Context, taskID string, limit int) ([]AuditRun, error)
-	LatestAuditRun(ctx context.Context, taskID string) (AuditRun, bool, error)
 	LatestAuditRunByMode(ctx context.Context, taskID, mode string) (AuditRun, bool, error)
 	GlobalAuditInterval(ctx context.Context) (time.Duration, error)
 	// GlobalHashlessAuditConfig returns the sampling cadence and percentage for
@@ -304,16 +307,18 @@ func (s *Scheduler) startAudit(ctx context.Context, taskID, triggerType, mode st
 		samplePercent = 0
 	}
 
+	spec, fullAudit, hashlessAudit, hasResumable, hasResumableKnown, err := s.prepareTaskSpec(ctx, taskID)
+	if err != nil {
+		return AuditRun{}, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped || s.ctx == nil || s.ctx.Err() != nil {
 		return AuditRun{}, context.Canceled
 	}
-	tr, err := s.loadTaskLocked(ctx, taskID)
-	if err != nil {
-		return AuditRun{}, err
-	}
-	if tr.running || tr.finalization != nil || tr.resolvingConflict || tr.auditRunning {
+	tr, _ := s.upsertTaskRuntimeLocked(spec, time.Now(), fullAudit, hashlessAudit, hasResumable, hasResumableKnown)
+	if tr.busy() {
 		return AuditRun{}, ErrTaskAlreadyRunning
 	}
 
@@ -335,27 +340,30 @@ func (s *Scheduler) startAudit(ctx context.Context, taskID, triggerType, mode st
 	tr.auditRunning = true
 	tr.auditCancel = cancel
 	tr.auditIdleCh = make(chan struct{})
-	spec := tr.spec
+	spec = tr.spec
 	s.wg.Add(1)
 	s.broadcastAuditState(run, "queued")
 
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
-		defer s.finishAudit(tr, run.AuditMode)
-		s.executeAudit(runCtx, spec, run, auditStore)
+		completed := false
+		defer func() { s.finishAudit(tr, run.AuditMode, completed) }()
+		completed = s.executeAudit(runCtx, tr, spec, run, auditStore)
 	}()
 	return run, nil
 }
 
-func (s *Scheduler) finishAudit(tr *taskRuntime, mode string) {
+func (s *Scheduler) finishAudit(tr *taskRuntime, mode string, completed bool) {
 	s.mu.Lock()
 	tr.auditRunning = false
 	tr.auditCancel = nil
-	if mode == AuditModeHashlessSample {
-		tr.lastHashlessAuditAt = time.Now()
-	} else {
-		tr.lastAuditAt = time.Now()
+	if completed {
+		if mode == AuditModeHashlessSample {
+			tr.lastHashlessAuditAt = time.Now()
+		} else {
+			tr.lastAuditAt = time.Now()
+		}
 	}
 	if tr.auditIdleCh != nil {
 		close(tr.auditIdleCh)
@@ -436,8 +444,9 @@ func (s *Scheduler) effectiveHashlessAudit(ctx context.Context) (time.Duration, 
 	return d, config.NormalizeHashlessAuditSamplePercent(percent)
 }
 
-func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run AuditRun, auditStore AuditStore) {
+func (s *Scheduler) executeAudit(runCtx context.Context, tr *taskRuntime, spec TaskSpec, run AuditRun, auditStore AuditStore) bool {
 	progress := &auditProgress{store: auditStore, events: s.events, run: &run}
+	completed := false
 	finish := func(status, summary string) {
 		if run.Incomplete {
 			if status == RunStatusSuccess {
@@ -457,29 +466,39 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 			slog.Warn("could not finalize audit run", "audit_id", run.ID, "task_id", spec.ID, "error", err)
 			return
 		}
+		if status != RunStatusFailed && status != RunStatusCancelled {
+			completed = true
+		}
 		s.broadcastAuditState(run, "finished")
 	}
 
 	progress.flush(true)
+	releaseSlot, err := s.acquireGlobalRunSlot(runCtx)
+	if err != nil {
+		finish(RunStatusCancelled, "校验已取消")
+		return false
+	}
+	defer releaseSlot()
+
 	if err := s.checkLocalPath(spec.LocalPath); err != nil {
 		finish(RunStatusFailed, fmt.Sprintf("validate local path: %v", err))
-		return
+		return false
 	}
 	localRoot, err := openLocalRoot(spec.LocalPath)
 	if err != nil {
 		finish(RunStatusFailed, fmt.Sprintf("open local root: %v", err))
-		return
+		return false
 	}
 	defer localRoot.Close()
 	if err := s.checkLocalPath(spec.LocalPath); err != nil {
 		finish(RunStatusFailed, fmt.Sprintf("validate local path after open: %v", err))
-		return
+		return false
 	}
 	// Reconcile before loading the baseline so a renumbered device does not
 	// show up as every file having been replaced.
 	if _, err := ReconcileLocalRoot(runCtx, s.store, spec.ID, spec.localRootBinding(), localRoot); err != nil {
 		finish(RunStatusFailed, err.Error())
-		return
+		return false
 	}
 
 	var (
@@ -496,33 +515,33 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 	}
 	if err != nil {
 		if errors.Is(err, provider.ErrAuthExpired) {
-			if markOK := s.markRemoteAuthExpiredForAudit(runCtx, spec, err); markOK {
+			if markOK := s.markAuthExpired(runCtx, tr, spec, err); markOK {
 				finish(RunStatusFailed, err.Error())
-				return
+				return false
 			}
 		}
 		finish(RunStatusFailed, fmt.Sprintf("open remote backend: %v", err))
-		return
+		return false
 	}
 	defer backend.Close()
+	runCtx = provider.WithFreshMetadata(provider.WithDirectorySnapshot(runCtx))
 
 	caps := backend.Capabilities()
 	transformed := spec.CryptEnabled || cryptEnabled || spec.CompressionEnabled || caps.CompressionEnabled
 	algo := auditHashAlgo(caps)
 	run.LocalHashAlgo = string(algo)
-	progress.run.LocalHashAlgo = string(algo)
 
 	ignore := buildTaskIgnoreMatcher(spec.IgnoreRules)
 	sizeFilter := FileSizeFilter{MinBytes: spec.MinFileSizeBytes, MaxBytes: spec.MaxFileSizeBytes}
 	baseline, err := s.store.LoadBaseline(runCtx, spec.ID)
 	if err != nil {
 		finish(RunStatusFailed, fmt.Sprintf("load baseline: %v", err))
-		return
+		return false
 	}
 
 	if run.AuditMode == AuditModeHashlessSample {
-		s.executeHashlessSampleAudit(runCtx, spec, localRoot, backend, caps, transformed, ignore, sizeFilter, baseline, progress, finish)
-		return
+		s.executeHashlessSampleAudit(runCtx, tr, spec, localRoot, backend, caps, transformed, ignore, sizeFilter, baseline, progress, finish)
+		return completed
 	}
 
 	scanCtx, cancelScan := context.WithCancel(runCtx)
@@ -559,18 +578,18 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 
 	if runCtx.Err() != nil {
 		finish(RunStatusCancelled, "校验已取消")
-		return
+		return false
 	}
 	if localErr != nil {
 		finish(RunStatusFailed, fmt.Sprintf("local audit scan: %v", localErr))
-		return
+		return false
 	}
 	if remoteErr != nil {
 		if errors.Is(remoteErr, provider.ErrAuthExpired) {
-			s.markRemoteAuthExpiredForAudit(runCtx, spec, remoteErr)
+			s.markAuthExpired(runCtx, tr, spec, remoteErr)
 		}
 		finish(RunStatusFailed, fmt.Sprintf("remote audit scan: %v", remoteErr))
-		return
+		return false
 	}
 
 	paths := collectAuditPaths(localSnap, remoteSnap, baseline)
@@ -592,7 +611,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		if runCtx.Err() != nil {
 			flushItems(true)
 			finish(RunStatusCancelled, "校验已取消")
-			return
+			return false
 		}
 		item := buildAuditItem(run.ID, spec.ID, relPath, localSnap[relPath], remoteSnap[relPath], baseline[relPath], hasBaseline(baseline, relPath), transformed, sizeFilter)
 		pending = append(pending, item)
@@ -614,6 +633,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 		summary = fmt.Sprintf("%d 个文件缺少可用的远端哈希证据，无法完成校验", run.UnverifiableFiles)
 	}
 	finish(status, summary)
+	return completed
 }
 
 // executeHashlessSampleAudit re-reads a deterministic sample of baseline files
@@ -624,6 +644,7 @@ func (s *Scheduler) executeAudit(runCtx context.Context, spec TaskSpec, run Audi
 // and both sides keep their data.
 func (s *Scheduler) executeHashlessSampleAudit(
 	runCtx context.Context,
+	tr *taskRuntime,
 	spec TaskSpec,
 	localRoot *os.Root,
 	backend provider.Backend,
@@ -641,6 +662,19 @@ func (s *Scheduler) executeHashlessSampleAudit(
 	algo := provider.HashSHA256
 	run.AuditMode = AuditModeHashlessSample
 	run.LocalHashAlgo = string(algo)
+	hasBaselineFile := false
+	for _, base := range baseline {
+		if base.EntryType == EntryFile {
+			hasBaselineFile = true
+			break
+		}
+	}
+	if !hasBaselineFile {
+		run.CandidateFiles = 0
+		progress.beginCompare(0)
+		finish(RunStatusSuccess, "抽样审计完成：候选 0 个，抽样 0 个")
+		return
+	}
 	run.ReadBudgetBytes = int64(config.DefaultAuditReadBudgetMiB) << 20
 	if store, ok := s.store.(interface{ GlobalAuditReadBudget(context.Context) int64 }); ok {
 		run.ReadBudgetBytes = max(0, store.GlobalAuditReadBudget(runCtx))
@@ -696,7 +730,7 @@ func (s *Scheduler) executeHashlessSampleAudit(
 	}
 	if remoteErr != nil {
 		if errors.Is(remoteErr, provider.ErrAuthExpired) {
-			s.markRemoteAuthExpiredForAudit(runCtx, spec, remoteErr)
+			s.markAuthExpired(runCtx, tr, spec, remoteErr)
 		}
 		finish(RunStatusFailed, fmt.Sprintf("远端抽样扫描: %v", remoteErr))
 		return
@@ -760,6 +794,11 @@ func (s *Scheduler) executeHashlessSampleAudit(
 			runCtx, localRoot, filepath.FromSlash(loc.localPath()), algo, loc.Size, loc.ModTimeNs,
 		)
 		if hashErr != nil || !matches {
+			if runCtx.Err() != nil {
+				flushItems(true)
+				finish(RunStatusCancelled, "抽样审计已取消")
+				return
+			}
 			item.Status = AuditItemError
 			item.Reason = "本地文件在校验过程中发生变化"
 			if hashErr != nil {
@@ -775,13 +814,18 @@ func (s *Scheduler) executeHashlessSampleAudit(
 		remoteSum, remoteSize, readErr := hashRemoteContent(runCtx, backend, rem.ActualPath(), algo, taskDown, s.globalDownLimiter, remaining)
 		run.ReadBytes += remoteSize
 		if readErr != nil {
+			if runCtx.Err() != nil {
+				flushItems(true)
+				finish(RunStatusCancelled, "抽样审计已取消")
+				return
+			}
 			item.Status = AuditItemError
 			item.Reason = fmt.Sprintf("下载远端文件失败: %v", readErr)
 			if errors.Is(readErr, errAuditReadBudget) {
 				item.Status = AuditItemSkipped
 				item.Reason = errAuditReadBudget.Error()
 			} else if errors.Is(readErr, provider.ErrAuthExpired) {
-				s.markRemoteAuthExpiredForAudit(runCtx, spec, readErr)
+				s.markAuthExpired(runCtx, tr, spec, readErr)
 				pending = append(pending, item)
 				flushItems(true)
 				finish(RunStatusFailed, "远端授权已过期，抽样审计未完成")
@@ -888,7 +932,7 @@ func hashlessSampleCandidate(
 	if rem.ETag != "" && base.RemoteETag != "" && rem.ETag != base.RemoteETag {
 		return false
 	}
-	if expMod != 0 && !mtimeEqual(rem.ModTimeNs, expMod, 1) {
+	if expMod != 0 && !mtimeEqual(rem.ModTimeNs, expMod, ProviderCapsFromBackend(caps, crypt).ModTimeWindowSec) {
 		return false
 	}
 	return true
@@ -961,7 +1005,9 @@ func hashRemoteContent(ctx context.Context, backend provider.Backend, relPath st
 	if taskLimit != nil || globalLimit != nil {
 		reader = NewRateLimitedReader(ctx, rc, taskLimit, globalLimit, nil)
 	}
-	buf := make([]byte, 128*1024)
+	bufPtr := auditHashBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer auditHashBufPool.Put(bufPtr)
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -997,13 +1043,12 @@ func (s *Scheduler) recordHashlessAuditConflict(
 	rem RemoteEntry,
 	localHash string,
 ) error {
-	state, ok := s.store.(StateStore)
-	if !ok {
+	if s.store == nil {
 		return fmt.Errorf("conflict store is not available")
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), baselineCommitTimeout)
 	defer cancel()
-	return state.RecordConflict(writeCtx, taskID, runID, Conflict{
+	return s.store.RecordConflict(writeCtx, taskID, runID, Conflict{
 		RelPath:           relPath,
 		ConflictType:      ConflictTypeModifyModify,
 		ResolutionApplied: "skipped",
@@ -1019,27 +1064,6 @@ func (s *Scheduler) recordHashlessAuditConflict(
 			RemoteID: rem.RemoteID, ETag: rem.ETag,
 		},
 	})
-}
-
-func (s *Scheduler) markRemoteAuthExpiredForAudit(ctx context.Context, spec TaskSpec, err error) bool {
-	if s.store == nil {
-		return false
-	}
-	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), baselineCommitTimeout)
-	defer cancel()
-	if writeErr := s.store.MarkRemoteAuthExpired(statusCtx, spec.RemoteID, err.Error()); writeErr != nil {
-		slog.Warn("could not save remote auth status from audit", "remote_id", spec.RemoteID, "error", writeErr)
-		return false
-	}
-	if s.events != nil {
-		s.events.Broadcast("remote.alert", map[string]any{
-			"remote_id": spec.RemoteID,
-			"task_id":   spec.ID,
-			"status":    StatusAuthExpired,
-			"error":     err.Error(),
-		})
-	}
-	return true
 }
 
 func auditHashAlgo(caps provider.Capabilities) provider.HashAlgo {
@@ -1077,8 +1101,28 @@ func scanLocalForAudit(
 			if rawRelPath == "." {
 				return wrapPermissionHint("audit local root", root.Name(), walkErr)
 			}
-			if isPermissionError(walkErr) || os.IsNotExist(walkErr) {
-				out[relPath] = &auditLocalEntry{RelPath: relPath, IsDir: d == nil || d.IsDir(), ErrMsg: walkErr.Error()}
+			if os.IsNotExist(walkErr) {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			base := path.Base(rawRelPath)
+			isDir := d == nil || d.IsDir()
+			if isReservedLocalName(base) && !strings.HasPrefix(base, swapTempPrefix) {
+				if isDir {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if ignore != nil && ignore.skipScan(relPath, isDir) {
+				if isDir {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if isPermissionError(walkErr) {
+				out[relPath] = &auditLocalEntry{RelPath: relPath, IsDir: isDir, ErrMsg: walkErr.Error()}
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -1091,14 +1135,14 @@ func scanLocalForAudit(
 		}
 		base := d.Name()
 		isDir := d.IsDir()
+		if strings.HasPrefix(base, swapTempPrefix) {
+			return fmt.Errorf("unresolved local swap at %q; recover it before auditing", relPath)
+		}
 		if isReservedLocalName(base) {
 			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
-		}
-		if strings.HasPrefix(base, swapTempPrefix) {
-			return fmt.Errorf("unresolved local swap at %q; recover it before auditing", relPath)
 		}
 		modeType := d.Type()
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
@@ -1184,59 +1228,50 @@ func scanRemoteForAudit(
 	out := make(map[string]RemoteEntry)
 	queue := []bfsRemoteDir{{rawDir: "", logicalDir: ""}}
 	visited := map[string]bool{"": true}
+	workers := remoteListConcurrency(backend, caps)
+	lowerSwapPrefix := strings.ToLower(swapTempPrefix)
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cur := queue[0]
-		queue = queue[1:]
-
-		var rawItems []provider.RemoteEntry
-		err := scanRemoteRetry(ctx, backend, func() error {
-			var lerr error
-			rawItems, lerr = backend.List(ctx, cur.rawDir)
-			return lerr
-		})
+		frontier := queue
+		queue = nil
+		listed, err := listRemoteDirBatch(ctx, backend, frontier, workers)
 		if err != nil {
-			if cur.rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
+			if len(frontier) == 1 && frontier[0].rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
 				return out, nil
 			}
-			return nil, fmt.Errorf("list remote %q: %w", cur.rawDir, err)
-		}
-		filtered, err := normalizeListedItems(cur.rawDir, rawItems, caps, false)
-		if err != nil {
 			return nil, err
 		}
-		for _, it := range filtered {
-			rawRel := it.RelPath
-			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
-			if isReservedRemotePath(rel) || strings.HasPrefix(strings.ToLower(pathBase(rawRel)), strings.ToLower(swapTempPrefix)) {
-				continue
+		for i, cur := range frontier {
+			filtered, err := normalizeListedItems(cur.rawDir, listed[i], caps, false)
+			if err != nil {
+				return nil, err
 			}
-			if prev, exists := out[rel]; exists {
-				if prev.ActualPath() != rawRel {
-					return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
+			for _, it := range filtered {
+				rawRel := it.RelPath
+				rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
+				if isReservedRemotePath(rel) || strings.HasPrefix(strings.ToLower(path.Base(rawRel)), lowerSwapPrefix) {
+					continue
 				}
-				return nil, fmt.Errorf("duplicate remote path %q", rel)
-			}
-			if ignore != nil && ignore.skipScan(rel, it.IsDir) {
-				continue
-			}
-			out[rel] = remoteEntryFromListed(rel, rawRel, it, FileSizeFilter{})
-			if it.IsDir && !visited[rel] {
-				visited[rel] = true
-				queue = append(queue, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
+				if prev, exists := out[rel]; exists {
+					if prev.ActualPath() != rawRel {
+						return nil, fmt.Errorf("NFC 文件名冲突: 云端存在 %q 与 %q（规范化后均为 %q）", prev.ActualPath(), rawRel, rel)
+					}
+					return nil, fmt.Errorf("duplicate remote path %q", rel)
+				}
+				if ignore != nil && ignore.skipScan(rel, it.IsDir) {
+					continue
+				}
+				out[rel] = remoteEntryFromListed(rel, rawRel, it, FileSizeFilter{})
+				if it.IsDir && !visited[rel] {
+					visited[rel] = true
+					queue = append(queue, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
+				}
 			}
 		}
 	}
 	return out, nil
-}
-
-func pathBase(relPath string) string {
-	if i := strings.LastIndex(relPath, "/"); i >= 0 {
-		return relPath[i+1:]
-	}
-	return relPath
 }
 
 func collectAuditPaths(local map[string]*auditLocalEntry, remote map[string]RemoteEntry, baseline map[string]BaselineEntry) []string {

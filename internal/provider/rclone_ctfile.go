@@ -96,7 +96,14 @@ func init() {
 				values[key], _ = m.Get(key)
 			}
 			proxy, _ := m.Get("proxy_url")
-			insecure, _ := m.Get("insecure_skip_verify")
+			insecureStr, _ := m.Get("insecure_skip_verify")
+			insecure := parseBoolFlag(insecureStr)
+			if ci := fs.GetConfig(ctx); ci != nil {
+				if proxy == "" {
+					proxy = ci.HTTPProxy
+				}
+				insecure = insecure || ci.InsecureSkipVerify
+			}
 			qps, _ := m.Get("rate_limit_qps")
 			baseQPS := parsePositiveFloat(qps)
 			if baseQPS <= 0 {
@@ -106,23 +113,11 @@ func init() {
 			if pacer == nil {
 				pacer = NewAdaptivePacer(baseQPS, 6)
 			}
-			backend, err := openCtFile(ctx, values, proxy, parseBoolFlag(insecure), pacer)
+			backend, err := openCtFile(ctx, values, proxy, insecure, pacer)
 			if err != nil {
 				return nil, err
 			}
 			return wrapBackendAsFs(ctx, DriverCtFile, name, root, backend, hash.NewHashSet(hash.MD5))
 		},
 	})
-}
-
-type rootScopedCtFileBackend struct {
-	*rootScopedBackend
-}
-
-func (b *rootScopedCtFileBackend) Copy(ctx context.Context, srcPath, dstDir string) error {
-	copier, ok := b.inner.(DirectoryCopier)
-	if !ok {
-		return ErrUnsupported
-	}
-	return copier.Copy(ctx, b.prefix(srcPath), b.prefix(dstDir))
 }

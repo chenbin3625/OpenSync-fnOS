@@ -27,13 +27,20 @@ func ComputeGCID(r io.ReaderAt, size int64) (string, error) {
 		blockSize <<= 1
 	}
 	outer := sha1.New()
+	inner := sha1.New()
+	buf := make([]byte, 32<<10)
+	sumBuf := make([]byte, 0, sha1.Size)
 	for offset := int64(0); offset < size; {
 		n := min(blockSize, size-offset)
-		inner := sha1.New()
-		if _, err := io.CopyN(inner, io.NewSectionReader(r, offset, n), n); err != nil {
+		inner.Reset()
+		copied, err := io.CopyBuffer(inner, io.NewSectionReader(r, offset, n), buf)
+		if err != nil || copied != n {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
 			return "", fmt.Errorf("计算迅雷云盘 GCID: %w", err)
 		}
-		if _, err := outer.Write(inner.Sum(nil)); err != nil {
+		if _, err := outer.Write(inner.Sum(sumBuf[:0])); err != nil {
 			return "", fmt.Errorf("计算迅雷云盘 GCID: %w", err)
 		}
 		offset += n
@@ -185,7 +192,6 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	defer func() {
 		if !invalidated {
 			c.invalidateCache(parentPath)
-			c.invalidateCache(clean)
 		}
 	}()
 	var response uploadTaskResponse
@@ -305,10 +311,12 @@ func (c *Client) confirmUpload(ctx context.Context, fileID, parentPath string) (
 		if attempt == attempts-1 {
 			break
 		}
+		timer := time.NewTimer(time.Second)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return provider.RemoteEntry{}, ctx.Err()
-		case <-time.After(time.Second):
+		case <-timer.C:
 		}
 	}
 	return provider.RemoteEntry{}, fmt.Errorf("%w: 迅雷云盘上传后未能确认文件处理完成", provider.ErrRecoveryRequired)

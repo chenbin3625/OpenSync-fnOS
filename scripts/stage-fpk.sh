@@ -52,14 +52,44 @@ if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
     exit 1
 fi
 
-if [ -z "${OUT_DIR}" ] || [ "${OUT_DIR}" = "/" ]; then
-    echo "Error: refusing unsafe output directory: '${OUT_DIR}'" >&2
-    exit 1
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMPLATE_DIR="${REPO_ROOT}/fpk"
+
+if [ -z "${OUT_DIR}" ]; then
+    echo "Error: refusing empty output directory" >&2
+    exit 1
+fi
+case "${OUT_DIR}" in
+    "/"|"."|".."|"./"|"../")
+        echo "Error: refusing unsafe output directory: '${OUT_DIR}'" >&2
+        exit 1
+        ;;
+esac
+OUT_DIR_PARENT="$(dirname -- "${OUT_DIR}")"
+OUT_DIR_BASE="$(basename -- "${OUT_DIR}")"
+case "${OUT_DIR_BASE}" in
+    "."|".."|"")
+        echo "Error: refusing unsafe output directory: '${OUT_DIR}'" >&2
+        exit 1
+        ;;
+esac
+if [ -d "${OUT_DIR}" ]; then
+    OUT_DIR_ABS="$(cd "${OUT_DIR}" && pwd)"
+elif [ -d "${OUT_DIR_PARENT}" ]; then
+    OUT_DIR_ABS="$(cd "${OUT_DIR_PARENT}" && pwd)/${OUT_DIR_BASE}"
+else
+    OUT_DIR_ABS="${OUT_DIR}"
+fi
+OUT_DIR_ABS="${OUT_DIR_ABS%/}"
+[ -n "${OUT_DIR_ABS}" ] || OUT_DIR_ABS="/"
+REPO_ROOT_ABS="${REPO_ROOT%/}"
+HOME_ABS="${HOME:-}"
+HOME_ABS="${HOME_ABS%/}"
+if [ "${OUT_DIR_ABS}" = "/" ] || [ "${OUT_DIR_ABS}" = "${REPO_ROOT_ABS}" ] || { [ -n "${HOME_ABS}" ] && [ "${OUT_DIR_ABS}" = "${HOME_ABS}" ]; }; then
+    echo "Error: refusing unsafe output directory: '${OUT_DIR}' (resolved: '${OUT_DIR_ABS}')" >&2
+    exit 1
+fi
 
 if [ ! -d "${TEMPLATE_DIR}" ]; then
     echo "Error: fpk template directory not found: ${TEMPLATE_DIR}" >&2
@@ -145,21 +175,19 @@ JSON_FILES=(
     "${OUT_DIR}/app/ui/config"
 )
 
-validate_json() {
-    local file="$1"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -m json.tool "${file}" >/dev/null
-    elif command -v jq >/dev/null 2>&1; then
-        jq empty "${file}" >/dev/null
-    else
-        echo "Error: neither python3 nor jq is available to validate JSON files" >&2
-        exit 1
-    fi
-}
-
-for jf in "${JSON_FILES[@]}"; do
-    validate_json "${jf}"
-done
+if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+for p in sys.argv[1:]:
+    with open(p, "r", encoding="utf-8") as f:
+        json.load(f)
+' "${JSON_FILES[@]}"
+elif command -v jq >/dev/null 2>&1; then
+    jq empty "${JSON_FILES[@]}" >/dev/null
+else
+    echo "Error: neither python3 nor jq is available to validate JSON files" >&2
+    exit 1
+fi
 
 echo "==> Staged and validated fpk directory: ${OUT_DIR}"
 
@@ -177,12 +205,36 @@ if [ -n "${FNPACK_CMD}" ]; then
     if [ -n "${FNPACK_BUILD_FLAGS:-}" ]; then
         # shellcheck disable=SC2206
         FNPACK_FLAGS=(${FNPACK_BUILD_FLAGS})
-    elif ! "${FNPACK_CMD}" cert status 2>&1 | grep -qi "valid"; then
-        echo "==> No developer certificate imported; using --nosign for local debug build."
-        FNPACK_FLAGS=("--nosign")
+        if [ "${FNPACK_REQUIRE_SIGN:-0}" = "1" ]; then
+            for flag in "${FNPACK_FLAGS[@]}"; do
+                if [ "${flag}" = "--nosign" ]; then
+                    echo "Error: FNPACK_REQUIRE_SIGN=1 forbids --nosign in FNPACK_BUILD_FLAGS" >&2
+                    exit 1
+                fi
+            done
+        fi
+    else
+        CERT_OK=0
+        CERT_STATUS=""
+        if CERT_STATUS="$("${FNPACK_CMD}" cert status 2>&1)"; then
+            if (printf '%s\n' "${CERT_STATUS}" | grep -qi "certificate is ready" || printf '%s\n' "${CERT_STATUS}" | grep -qiw "valid") && \
+               ! printf '%s\n' "${CERT_STATUS}" | grep -qiE "not configured|invalid|not valid|not yet valid|expired"; then
+                CERT_OK=1
+            fi
+        fi
+        if [ "${CERT_OK}" = "1" ]; then
+            :
+        elif [ "${FNPACK_REQUIRE_SIGN:-0}" = "1" ]; then
+            echo "Error: FNPACK_REQUIRE_SIGN=1 but no valid developer certificate is imported." >&2
+            printf '%s\n' "${CERT_STATUS}" >&2
+            exit 1
+        else
+            echo "==> No valid developer certificate imported; using --nosign for local debug build."
+            FNPACK_FLAGS=("--nosign")
+        fi
     fi
     echo "==> Building .fpk with ${FNPACK_CMD} ${FNPACK_FLAGS[*]:-}..."
-    (cd "${OUT_DIR}" && "${FNPACK_CMD}" build "${FNPACK_FLAGS[@]}")
+    (cd "${OUT_DIR}" && "${FNPACK_CMD}" build ${FNPACK_FLAGS[@]+"${FNPACK_FLAGS[@]}"})
     BUILT_FPK="$(find "${OUT_DIR}" -maxdepth 1 -name '*.fpk' | head -n 1 || true)"
     if [ -z "${BUILT_FPK}" ] || [ ! -s "${BUILT_FPK}" ]; then
         echo "Error: ${FNPACK_CMD} did not produce a package in ${OUT_DIR}" >&2

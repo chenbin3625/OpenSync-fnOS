@@ -134,6 +134,11 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	resumePath := provider.UploadResumePathFromContext(ctx)
 	uploadName := fileName
 	overwriteKey := ""
+	var (
+		preHash     string
+		tailHash    string
+		hashesReady bool
+	)
 	defer c.cache.invalidateDir(parentID, parentRel)
 
 	if overwrite {
@@ -143,10 +148,12 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		overwriteKey = fmt.Sprintf("%q:%q:%d:%d:%s", clean, existing.FileID, existing.Size, existing.ModTime.UnixNano(), existing.SHA1)
 		uploadName = ".opensync.tmp.upload." + randomHex(16)
 		if resumePath != "" {
-			preHash, tailHash, hashErr := computeResumePreTailHashes(ctx, ra, actualSize, true, true)
+			var hashErr error
+			preHash, tailHash, hashErr = computeResumePreTailHashes(ctx, ra, actualSize, true, true)
 			if hashErr != nil {
 				return provider.RemoteEntry{}, mapError(hashErr)
 			}
+			hashesReady = true
 			var saved uploadResumeState
 			if loadResumeJSON(resumePath, &saved) &&
 				saved.DriveID == driveID &&
@@ -181,7 +188,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		}
 	}
 
-	entry, err := c.uploadFile(ctx, driveID, parentID, clean, uploadName, overwrite, overwriteKey, ra, actualSize, modTime, throttleBytes, reportProg)
+	entry, err := c.uploadFile(ctx, driveID, parentID, clean, uploadName, overwrite, overwriteKey, ra, actualSize, modTime, throttleBytes, reportProg, preHash, tailHash, hashesReady)
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
@@ -225,12 +232,18 @@ func (c *Client) uploadFile(
 	modTime time.Time,
 	throttleBytes func(context.Context, int) error,
 	reportProg func(doneBytes int64),
+	preHash string,
+	tailHash string,
+	hashesReady bool,
 ) (provider.RemoteEntry, error) {
 	resumePath := provider.UploadResumePathFromContext(ctx)
 
-	preHash, tailHash, err := computeResumePreTailHashes(ctx, ra, size, c.rapidUpload || resumePath != "", resumePath != "")
-	if err != nil {
-		return provider.RemoteEntry{}, err
+	if !hashesReady {
+		var err error
+		preHash, tailHash, err = computeResumePreTailHashes(ctx, ra, size, c.rapidUpload || resumePath != "", resumePath != "")
+		if err != nil {
+			return provider.RemoteEntry{}, err
+		}
 	}
 
 	finishResume := func(completedFileID, completedSHA1 string) {
@@ -434,22 +447,26 @@ func (c *Client) uploadFile(
 		}
 
 		var (
-			stateMu  sync.Mutex
-			urlMu    sync.Mutex
-			errMu    sync.Mutex
-			firstErr error
+			stateMu   sync.Mutex
+			persistMu sync.Mutex
+			urlMu     sync.Mutex
+			errMu     sync.Mutex
+			firstErr  error
 		)
 
 		persistState := func() {
 			if resumePath == "" {
 				return
 			}
+			persistMu.Lock()
+			defer persistMu.Unlock()
+
 			stateMu.Lock()
-			defer stateMu.Unlock()
 			doneList := make([]int, 0, len(doneSet))
 			for pno := range doneSet {
 				doneList = append(doneList, pno)
 			}
+			stateMu.Unlock()
 			sort.Ints(doneList)
 
 			saveResumeJSON(resumePath, uploadResumeState{
@@ -469,6 +486,9 @@ func (c *Client) uploadFile(
 			})
 		}
 		persistState()
+
+		uploadCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 
 		getPartInfo := func(partNo int, forceRefresh bool, staleURL string) (partInfo, error) {
 			urlMu.Lock()
@@ -495,7 +515,7 @@ func (c *Client) uploadFile(
 				if len(rem) == 0 {
 					rem = []int{partNo}
 				}
-				refreshed, err := c.getUploadURLs(ctx, driveID, fileID, uploadID, rem)
+				refreshed, err := c.getUploadURLs(uploadCtx, driveID, fileID, uploadID, rem)
 				if err != nil {
 					return partInfo{}, err
 				}
@@ -522,9 +542,6 @@ func (c *Client) uploadFile(
 		if conc < 1 {
 			conc = 1
 		}
-
-		uploadCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
 
 		sem := make(chan struct{}, conc)
 		var wg sync.WaitGroup
@@ -881,15 +898,10 @@ func (c *Client) uploadPartWithRetry(
 		// Rate limited on OSS upload endpoint.
 		var rateLimitErr *provider.RateLimitError
 		if errors.As(putErr, &rateLimitErr) || isRateLimitStatus(statusCode) {
-			retryAfter := time.Duration(0)
-			if rateLimitErr != nil {
-				retryAfter = rateLimitErr.RetryAfter
+			if rateLimitErr == nil {
+				rateLimitErr = &provider.RateLimitError{Message: putErr.Error()}
 			}
-			c.recordRateLimit(retryAfter)
-			if rateLimitErr != nil {
-				return rateLimitErr
-			}
-			return &provider.RateLimitError{Message: putErr.Error()}
+			return c.recordRateLimit(rateLimitErr)
 		}
 
 		// Retry on transient 5xx or network error.
@@ -959,7 +971,7 @@ func (c *Client) uploadSinglePart(
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if isRateLimitStatus(resp.StatusCode) {
 		return resp.StatusCode, &provider.RateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			RetryAfter: provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    fmt.Sprintf("upload part %d rate limited (http %d): %s", pi.PartNumber, resp.StatusCode, scrubSecrets(strings.TrimSpace(string(snippet)))),
 		}
 	}

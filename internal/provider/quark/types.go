@@ -26,10 +26,12 @@ const (
 
 	defaultPageSize         = 100
 	defaultCacheCapacity    = 4096
+	defaultDirCacheCapacity = 1024
+	defaultDLCacheCapacity  = 2048
 	defaultTaskPollInterval = 500 * time.Millisecond
 	defaultTaskMaxPolls     = 120
 
-	defaultStreamInMemoryRapidLimit int64 = 32 << 20 // 32 MiB
+	defaultStreamInMemoryRapidLimit int64 = 4 << 20 // 4 MiB
 	ossUserAgent                          = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit"
 )
 

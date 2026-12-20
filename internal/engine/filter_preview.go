@@ -17,10 +17,10 @@ type FilterPreview struct {
 
 // PreviewTaskFilter applies the same reserved names, matcher and byte bounds as a local scan.
 func PreviewTaskFilter(rel string, isDir bool, size int64, sizes FileSizeFilter, nfc bool, categoryRules, userRules []string) FilterPreview {
-	rel = NormalizeRelPathNFC(rel, nfc)
+	rel = NormalizeRelPathNFC(NormalizeRelPath(strings.ReplaceAll(rel, "\\", "/")), nfc)
 	result := FilterPreview{Path: rel, Reason: "符合当前过滤条件"}
 	for _, name := range strings.Split(rel, "/") {
-		if isReservedLocalName(name) || strings.HasPrefix(name, swapTempPrefix) {
+		if isReservedLocalName(name) {
 			result.Excluded, result.Reason = true, "OpenSync 保留路径，不能作为普通同步文件"
 			return result
 		}

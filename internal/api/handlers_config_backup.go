@@ -120,7 +120,9 @@ func (s *Server) handleConfigExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", err.Error())
 		return
 	}
+	s.backupCryptoMu.Lock()
 	sealed, err := config.SealBackup(req.Passphrase, plain)
+	s.backupCryptoMu.Unlock()
 	clear(plain)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", err.Error())
@@ -259,7 +261,9 @@ func (s *Server) decodeConfigImportRequest(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "BACKUP_PASSPHRASE_REQUIRED", "请输入导出备份时设置的口令")
 		return req, configBackupPayload{}, false
 	}
+	s.backupCryptoMu.Lock()
 	plain, err := config.OpenBackup(req.Passphrase, []byte(req.Backup))
+	s.backupCryptoMu.Unlock()
 	if errors.Is(err, config.ErrBackupPassphrase) {
 		writeError(w, http.StatusBadRequest, "BACKUP_PASSPHRASE_INVALID", "备份口令错误，或备份文件已损坏、被修改，无法解密")
 		return req, configBackupPayload{}, false
@@ -354,7 +358,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
 	for _, t := range plan.tasks {
-		s.wsHub.Broadcast("task.state", map[string]any{"task_id": t.ID, "status": engine.StatusPaused})
+		s.Broadcast("task.state", map[string]any{"task_id": t.ID, "status": engine.StatusPaused})
 	}
 	writeData(w, http.StatusOK, plan)
 }

@@ -116,7 +116,7 @@ func PollDeviceAuth(ctx context.Context, session *DeviceAuthSession, httpClient 
 		return nil, &provider.RateLimitError{RetryAfter: retryAfter, Message: "115 QR status rate limited"}
 	}
 	if statusCode < 200 || statusCode >= 300 {
-		return nil, &apiError{HTTPStatus: statusCode, Message: strings.TrimSpace(string(rawResp))}
+		return nil, &apiError{HTTPStatus: statusCode, Message: truncateSnippet(rawResp, 512)}
 	}
 
 	var env passportResp
@@ -232,7 +232,7 @@ func doRawPassportRequest(ctx context.Context, httpClient *http.Client, method, 
 	if readErr != nil {
 		return nil, resp.StatusCode, 0, readErr
 	}
-	return raw, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
+	return raw, resp.StatusCode, provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), nil
 }
 
 func doPassportFormRequest(ctx context.Context, httpClient *http.Client, method, endpoint string, form url.Values, out any) error {
@@ -244,7 +244,7 @@ func doPassportFormRequest(ctx context.Context, httpClient *http.Client, method,
 		return &apiError{HTTPStatus: statusCode, Message: "rate limited", RetryAfter: retryAfter}
 	}
 	if statusCode < 200 || statusCode >= 300 {
-		return &apiError{HTTPStatus: statusCode, Message: strings.TrimSpace(string(raw)), RetryAfter: retryAfter}
+		return &apiError{HTTPStatus: statusCode, Message: truncateSnippet(raw, 512), RetryAfter: retryAfter}
 	}
 
 	var env passportResp

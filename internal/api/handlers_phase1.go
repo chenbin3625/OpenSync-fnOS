@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"path"
@@ -39,6 +38,7 @@ import (
 const (
 	quarkQRSessionTTL  = 5 * time.Minute
 	maxQuarkQRSessions = 16
+	maxOAuthSessions   = 32
 )
 
 type oneDriveDeviceSession struct {
@@ -135,7 +135,54 @@ func newOAuthSessionStore() *oauthSessionStore {
 	}
 }
 
-func (o *oauthSessionStore) pruneLocked(now time.Time) {
+type closedOAuthSessions struct {
+	quark      []quarkQRSessionEntry
+	pan115     []pan115QRSessionEntry
+	cloud139   []cloud139QRSessionEntry
+	guangyapan []guangYaPanQRSessionEntry
+}
+
+func (c closedOAuthSessions) close() {
+	for _, entry := range c.quark {
+		closeQuarkQRSession(entry)
+	}
+	for _, entry := range c.pan115 {
+		closePan115QRSession(entry)
+	}
+	for _, entry := range c.cloud139 {
+		closeCloud139QRSession(entry)
+	}
+	for _, entry := range c.guangyapan {
+		closeGuangYaPanQRSession(entry)
+	}
+}
+
+func evictOldestSessions[T any](m map[string]T, limit int, expiresAt func(T) time.Time) []T {
+	if limit <= 0 || len(m) < limit {
+		return nil
+	}
+	var evicted []T
+	for len(m) >= limit {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range m {
+			exp := expiresAt(v)
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		evicted = append(evicted, m[oldestKey])
+		delete(m, oldestKey)
+	}
+	return evicted
+}
+
+func (o *oauthSessionStore) pruneLocked(now time.Time) closedOAuthSessions {
+	var closed closedOAuthSessions
 	for k, v := range o.onedrive {
 		if now.After(v.ExpiresAt) {
 			delete(o.onedrive, k)
@@ -163,55 +210,48 @@ func (o *oauthSessionStore) pruneLocked(now time.Time) {
 	}
 	for k, v := range o.quarkQR {
 		if now.After(v.ExpiresAt) {
-			closeQuarkQRSession(v)
+			closed.quark = append(closed.quark, v)
 			delete(o.quarkQR, k)
 		}
 	}
 	for k, v := range o.pan115QR {
 		if now.After(v.ExpiresAt) {
-			closePan115QRSession(v)
+			closed.pan115 = append(closed.pan115, v)
 			delete(o.pan115QR, k)
 		}
 	}
 	for k, v := range o.cloud139QR {
 		if now.After(v.ExpiresAt) {
-			closeCloud139QRSession(v)
+			closed.cloud139 = append(closed.cloud139, v)
 			delete(o.cloud139QR, k)
 		}
 	}
 	for k, v := range o.guangyapan {
 		if now.After(v.ExpiresAt) {
-			closeGuangYaPanQRSession(v)
+			closed.guangyapan = append(closed.guangyapan, v)
 			delete(o.guangyapan, k)
 		}
 	}
+	return closed
 }
 
 func (o *oauthSessionStore) putQuarkQR(sid string, sess *quark.QRAuthSession, ttl time.Duration) {
 	now := time.Now()
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.pruneLocked(now)
-	for len(o.quarkQR) >= maxQuarkQRSessions {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, v := range o.quarkQR {
-			if oldestKey == "" || v.ExpiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.ExpiresAt
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		closeQuarkQRSession(o.quarkQR[oldestKey])
-		delete(o.quarkQR, oldestKey)
+	closed := o.pruneLocked(now)
+	closed.quark = append(closed.quark, evictOldestSessions(o.quarkQR, maxQuarkQRSessions, func(e quarkQRSessionEntry) time.Time {
+		return e.ExpiresAt
+	})...)
+	if prev, ok := o.quarkQR[sid]; ok {
+		closed.quark = append(closed.quark, prev)
 	}
 	o.quarkQR[sid] = quarkQRSessionEntry{
 		mu:        &sync.Mutex{},
 		Session:   sess,
 		ExpiresAt: now.Add(ttl),
 	}
+	o.mu.Unlock()
+	closed.close()
 }
 
 func (o *oauthSessionStore) deleteQuarkQR(sid string) {
@@ -380,14 +420,7 @@ func withoutCrypt(rem store.Remote) store.Remote {
 
 // validateTaskSMBRoot rejects task roots that do not name an existing SMB
 // share. Non-SMB remotes and missing remotes are left to the normal task path.
-func (s *Server) validateTaskSMBRoot(ctx context.Context, remoteID, remotePath string) error {
-	rem, err := s.store.GetRemote(ctx, s.cipher, strings.TrimSpace(remoteID))
-	if isNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取网盘配置失败: %w", err)
-	}
+func (s *Server) validateTaskSMBRootForRemote(ctx context.Context, rem store.Remote, remotePath string) error {
 	if rem.Driver != string(provider.DriverSMB) {
 		return nil
 	}
@@ -397,6 +430,17 @@ func (s *Server) validateTaskSMBRoot(ctx context.Context, remoteID, remotePath s
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	return s.validateSMBTaskRoot(probeCtx, rem, remotePath)
+}
+
+func (s *Server) validateTaskSMBRoot(ctx context.Context, remoteID, remotePath string) error {
+	rem, err := s.store.GetRemote(ctx, s.cipher, strings.TrimSpace(remoteID))
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("读取网盘配置失败: %w", err)
+	}
+	return s.validateTaskSMBRootForRemote(ctx, rem, remotePath)
 }
 
 func (s *Server) openSMBBrowseBackend(
@@ -448,7 +492,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		ScheduleEnabled     *bool             `json:"schedule_enabled"`
 		ScheduleGrid        json.RawMessage   `json:"schedule_grid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -480,6 +524,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		scheduleGrid = &grid
 	}
 
+	pan123ProtocolChanged := false
 	edit := func(existing *store.Remote) error {
 		if req.RateLimitQPS != nil && *req.RateLimitQPS != existing.RateLimitQPS {
 			if err := provider.ValidateConfiguredQPS(*req.RateLimitQPS); err != nil {
@@ -519,7 +564,6 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			existing.ScheduleGrid = *scheduleGrid
 		}
 
-		oldProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		oldAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		oldAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		oldClientID, oldClientSecret := existing.Config["client_id"], existing.Config["client_secret"]
@@ -592,7 +636,6 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				delete(existing.Config, "rate_limit_qps")
 			}
 		}
-		newProtocol := pan123.NormalizeProtocol(existing.Config["protocol"])
 		newAuthFlow := strings.ToLower(strings.TrimSpace(existing.Config["auth_flow"]))
 		newAuthMode := strings.ToLower(strings.TrimSpace(existing.Config["auth_mode"]))
 		newPCloudHostname := strings.ToLower(strings.TrimSpace(existing.Config["hostname"]))
@@ -618,6 +661,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			if err := wopan.ValidateConfig(existing.Config, req.Config["access_token"]); err != nil {
 				return err
 			}
+			wopan.NormalizeConfig(existing.Config)
 		}
 		if existing.Driver == string(provider.DriverICloudDrive) && req.Config != nil {
 			accountChanged := !strings.EqualFold(strings.TrimSpace(oldAppleID), strings.TrimSpace(existing.Config["apple_id"]))
@@ -672,7 +716,7 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 			next := pan123RemoteOptions(existing.Config)
 			protocolChanged := oldPan123.Protocol != next.Protocol
 			if protocolChanged {
-				s.factory.ResetPacer(existing.ID)
+				pan123ProtocolChanged = true
 				credentialKeys := []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "username", "web_password", "password"}
 				for _, key := range credentialKeys {
 					if value := strings.TrimSpace(req.Config[key]); value == "" || value == "********" {
@@ -730,11 +774,6 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 				if cloud139.NormalizeRootFolderID(existing.Config["root_folder_id"]) != oldRootFolderID {
 					return fmt.Errorf("%w: 保留同步历史时不能更换根目录", cloud139.ErrInvalidConfig)
 				}
-			}
-		}
-		if existing.Driver != string(provider.DriverPan123) && oldProtocol != "" && newProtocol != "" && oldProtocol != newProtocol {
-			for _, key := range []string{"access_token", "token", "refresh_token", "client_id", "client_secret", "web_user", "web_username", "web_password", "password"} {
-				clearCredential(key)
 			}
 		}
 		if (existing.Driver == string(provider.DriverOneDrive) && oldAuthFlow != newAuthFlow) ||
@@ -843,6 +882,11 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Config != nil && existing.Driver == string(provider.DriverGuangYaPan) {
 			if err := guangyapan.ValidateConfig(existing.Config); err != nil {
+				return err
+			}
+		}
+		if req.Config != nil && existing.Driver == string(provider.DriverPikPak) {
+			if err := provider.ValidatePikPakConfig(existing.Config); err != nil {
 				return err
 			}
 		}
@@ -1083,6 +1127,9 @@ func (s *Server) handleUpdateRemote(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "REMOTE_UPDATE_FAILED", err.Error())
 		return
+	}
+	if pan123ProtocolChanged && s.factory != nil {
+		s.factory.ResetPacer(id)
 	}
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
@@ -1557,7 +1604,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		DriveID  string `json:"drive_id"`
 		ProxyURL string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1576,6 +1623,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	dc, err := provider.StartDeviceCodeWithTenant(r.Context(), httpClient, req.Region, req.TenantID, req.ClientID)
 	if err != nil {
@@ -1589,7 +1637,8 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		expSec = 900
 	}
 	s.oauthSessions.mu.Lock()
-	s.oauthSessions.pruneLocked(time.Now())
+	closed := s.oauthSessions.pruneLocked(time.Now())
+	evictOldestSessions(s.oauthSessions.onedrive, maxOAuthSessions, func(e oneDriveDeviceSession) time.Time { return e.ExpiresAt })
 	s.oauthSessions.onedrive[sid] = oneDriveDeviceSession{
 		Region:     req.Region,
 		TenantID:   req.TenantID,
@@ -1600,6 +1649,7 @@ func (s *Server) handleOneDriveStartDevice(w http.ResponseWriter, r *http.Reques
 		ExpiresAt:  time.Now().Add(time.Duration(expSec) * time.Second),
 	}
 	s.oauthSessions.mu.Unlock()
+	closed.close()
 
 	writeData(w, http.StatusOK, map[string]any{
 		"session_id":       sid,
@@ -1633,6 +1683,7 @@ func (s *Server) handleOneDrivePollDevice(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 	res, err := provider.PollDeviceTokenWithTenant(r.Context(), httpClient, sess.Region, sess.TenantID, sess.ClientID, sess.DeviceCode)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "ONEDRIVE_DEVICE_POLL_FAILED", err.Error())
@@ -1669,7 +1720,7 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		RedirectURI  string `json:"redirect_uri"`
 		ProxyURL     string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1703,7 +1754,8 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	s.oauthSessions.mu.Lock()
-	s.oauthSessions.pruneLocked(time.Now())
+	closed := s.oauthSessions.pruneLocked(time.Now())
+	evictOldestSessions(s.oauthSessions.onedrivePKCE, maxOAuthSessions, func(e oneDrivePKCESession) time.Time { return e.ExpiresAt })
 	s.oauthSessions.onedrivePKCE[sid] = oneDrivePKCESession{
 		Region:       req.Region,
 		TenantID:     req.TenantID,
@@ -1717,6 +1769,7 @@ func (s *Server) handleOneDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:    time.Now().Add(15 * time.Minute),
 	}
 	s.oauthSessions.mu.Unlock()
+	closed.close()
 
 	writeData(w, http.StatusOK, map[string]any{
 		"session_id":   sid,
@@ -1732,7 +1785,7 @@ func (s *Server) handleOneDriveExchange(w http.ResponseWriter, r *http.Request) 
 		CallbackInput string `json:"callback_input"`
 		ProxyURL      string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1761,6 +1814,7 @@ func (s *Server) handleOneDriveExchange(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	tok, err := provider.ExchangeOneDriveAuthCode(
 		r.Context(),
@@ -1820,7 +1874,7 @@ func (s *Server) handleGDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		ClientSecret string `json:"client_secret"`
 		RedirectURI  string `json:"redirect_uri"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1849,7 +1903,8 @@ func (s *Server) handleGDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.oauthSessions.mu.Lock()
-	s.oauthSessions.pruneLocked(time.Now())
+	closed := s.oauthSessions.pruneLocked(time.Now())
+	evictOldestSessions(s.oauthSessions.gdrive, maxOAuthSessions, func(e gdrivePKCESession) time.Time { return e.ExpiresAt })
 	s.oauthSessions.gdrive[sid] = gdrivePKCESession{
 		ClientID:     req.ClientID,
 		ClientSecret: req.ClientSecret,
@@ -1859,6 +1914,7 @@ func (s *Server) handleGDriveAuthURL(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:    time.Now().Add(15 * time.Minute),
 	}
 	s.oauthSessions.mu.Unlock()
+	closed.close()
 
 	writeData(w, http.StatusOK, map[string]any{
 		"session_id":   sid,
@@ -1874,7 +1930,7 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 		CallbackInput string `json:"callback_input"`
 		ProxyURL      string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1899,6 +1955,7 @@ func (s *Server) handleGDriveExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	tok, err := provider.ExchangeAuthCode(r.Context(), httpClient, sess.ClientID, sess.ClientSecret, code, sess.Verifier, sess.RedirectURI)
 	if err != nil {
@@ -1942,7 +1999,7 @@ func (s *Server) startProviderOAuth(
 		RedirectURI  string `json:"redirect_uri"`
 		ProxyURL     string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1983,7 +2040,8 @@ func (s *Server) startProviderOAuth(
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	s.oauthSessions.mu.Lock()
-	s.oauthSessions.pruneLocked(time.Now())
+	closed := s.oauthSessions.pruneLocked(time.Now())
+	evictOldestSessions(s.oauthSessions.providerOAuth, maxOAuthSessions, func(e providerOAuthSession) time.Time { return e.ExpiresAt })
 	s.oauthSessions.providerOAuth[sid] = providerOAuthSession{
 		Driver:       driver,
 		ClientID:     req.ClientID,
@@ -1995,6 +2053,7 @@ func (s *Server) startProviderOAuth(
 		ExpiresAt:    time.Now().Add(15 * time.Minute),
 	}
 	s.oauthSessions.mu.Unlock()
+	closed.close()
 
 	writeData(w, http.StatusOK, map[string]any{
 		"session_id":   sid,
@@ -2015,7 +2074,7 @@ func (s *Server) exchangeProviderOAuth(
 		CallbackInput string `json:"callback_input"`
 		ProxyURL      string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2144,7 +2203,7 @@ func (s *Server) handleBaiduPanExchange(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleICloudDriveAuthStart(w http.ResponseWriter, r *http.Request) {
 	var req provider.ICloudDriveAuthOptions
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2162,12 +2221,14 @@ func (s *Server) handleICloudDriveAuthStart(w http.ResponseWriter, r *http.Reque
 	sid := ulid.Make().String()
 	if !step.Done {
 		s.oauthSessions.mu.Lock()
-		s.oauthSessions.pruneLocked(time.Now())
+		closed := s.oauthSessions.pruneLocked(time.Now())
+		evictOldestSessions(s.oauthSessions.icloudAuth, maxOAuthSessions, func(e icloudAuthSessionEntry) time.Time { return e.ExpiresAt })
 		s.oauthSessions.icloudAuth[sid] = icloudAuthSessionEntry{
 			Session:   session,
 			ExpiresAt: time.Now().Add(15 * time.Minute),
 		}
 		s.oauthSessions.mu.Unlock()
+		closed.close()
 	}
 	writeData(w, http.StatusOK, map[string]any{
 		"session_id": sid,
@@ -2180,7 +2241,7 @@ func (s *Server) handleICloudDriveAuthStep(w http.ResponseWriter, r *http.Reques
 		SessionID string `json:"session_id"`
 		Result    string `json:"result"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2241,7 +2302,7 @@ func (s *Server) handleQuarkVerify(w http.ResponseWriter, r *http.Request) {
 		UserAgent          string  `json:"user_agent"`
 		InsecureSkipVerify bool    `json:"insecure_skip_verify"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2349,11 +2410,9 @@ func (s *Server) handleQuarkQRStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProxyURL string `json:"proxy_url"`
 	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-			return
-		}
+	if err := decodeOptionalJSON(w, r, 64<<10, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
 	}
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 15*time.Second)
@@ -2368,6 +2427,7 @@ func (s *Server) handleQuarkQRStart(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := startFn(r.Context(), quark.Config{HTTPClient: httpClient})
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		writeError(w, http.StatusBadGateway, "QUARK_QR_START_FAILED", err.Error())
 		return
 	}
@@ -2501,7 +2561,7 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 		DirectLinkTTL  int    `json:"direct_link_ttl"`
 		ProxyURL       string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2512,6 +2572,7 @@ func (s *Server) handlePan123Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	protocol := pan123.NormalizeProtocol(req.Protocol)
 	parsedExp := time.Time{}
@@ -2606,7 +2667,7 @@ func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) 
 		Port     json.RawMessage `json:"port"`
 		ProxyURL string          `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2644,12 +2705,7 @@ func (s *Server) handleSFTPFetchHostKey(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	fetchFn := func(ctx context.Context, host, port, proxyURL string) (provider.SFTPHostKeyResult, error) {
-		return provider.FetchSFTPHostKeyWithProxy(ctx, host, port, proxyURL)
-	}
-	if s.sftpHostKeyFn != nil {
-		fetchFn = s.sftpHostKeyFn
-	}
+	fetchFn := provider.FetchSFTPHostKeyWithProxy
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
@@ -2688,7 +2744,7 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		InsecureSkipVerify json.RawMessage `json:"insecure_skip_verify"`
 		ProxyURL           string          `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -2755,6 +2811,7 @@ func (s *Server) handleS3Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "S3_CONFIG_INVALID", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	opts := s3.Options{
 		Provider:           normalized["provider"],
@@ -3016,7 +3073,7 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"` // acknowledge | delete_copy | keep_local | keep_remote
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -3127,11 +3184,9 @@ func (s *Server) handleAcknowledgeAllConflicts(w http.ResponseWriter, r *http.Re
 		RemoteID string `json:"remote_id"`
 		TaskID   string `json:"task_id"`
 	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-			return
-		}
+	if err := decodeOptionalJSON(w, r, 64<<10, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
 	}
 	acknowledged, err := s.store.AcknowledgeAllConflicts(r.Context(), req.RemoteID, req.TaskID)
 	if err != nil {

@@ -197,9 +197,10 @@ func TestSQLiteConfigStoragePersistenceAndCrypt(t *testing.T) {
 		t.Fatalf("obscure.Reveal(password2) mismatch: got %q err=%v", revealed2, err)
 	}
 
-	// Registering with an already-obscured password should NOT double-obscure it.
+	// Registering with an explicit password_obscured=true flag must NOT double-obscure.
 	if err := storage.RegisterCryptSection("crypt_2", "od_remote_1:Backup", map[string]string{
-		"password": gotPass,
+		"password":          gotPass,
+		"password_obscured": "true",
 	}); err != nil {
 		t.Fatalf("RegisterCryptSection already obscured failed: %v", err)
 	}

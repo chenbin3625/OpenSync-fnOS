@@ -315,11 +315,13 @@ func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string,
 	}
 	defer resp.Body.Close()
 
-	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁", RetryAfter: retryAfter}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 401, Message: "access_token 无效或已过期"}
 	}
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -329,7 +331,7 @@ func (b *openAPIBackend) doJSONOnce(ctx context.Context, method, apiPath string,
 	var env openAPIEnvelope
 	if err := json.Unmarshal(rawResp, &env); err != nil {
 		if resp.StatusCode >= 300 {
-			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(rawResp), RetryAfter: retryAfter}
+			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: truncateRaw(rawResp), RetryAfter: retryAfter}
 		}
 		return fmt.Errorf("解析 123云盘开放平台响应失败: %w", err)
 	}
@@ -385,6 +387,24 @@ func (b *openAPIBackend) About(ctx context.Context) (Quota, AccountInfo, error) 
 			UID:      data.UID,
 			Nickname: strings.TrimSpace(data.Nickname),
 		}, nil
+}
+
+func (b *openAPIBackend) ProbeDir(ctx context.Context, parentID int64) error {
+	q := url.Values{
+		"parentFileId": {strconv.FormatInt(parentID, 10)},
+		"limit":        {"1"},
+	}
+	var data struct {
+		LastFileID *int64          `json:"lastFileId"`
+		FileList   json.RawMessage `json:"fileList"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, "/api/v2/file/list", q, nil, &data, true); err != nil {
+		return err
+	}
+	if data.LastFileID == nil || len(data.FileList) == 0 {
+		return fmt.Errorf("%w: OpenAPI 响应缺少分页游标或文件列表", ErrInconsistentListing)
+	}
+	return nil
 }
 
 func (b *openAPIBackend) listDirPage(ctx context.Context, parentID, lastFileID int64) ([]Entry, int64, error) {
@@ -709,7 +729,7 @@ type openAPIResumeState struct {
 	DoneSlices  []int64  `json:"done_slices"`
 }
 
-func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions, _ *Entry) (*UploadResult, error) {
+func (b *openAPIBackend) UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions) (*UploadResult, error) {
 	src := opt.readerAt()
 	if src == nil {
 		return nil, errors.New("上传源文件为空")
@@ -1184,11 +1204,13 @@ func (b *openAPIBackend) postMultipart(ctx context.Context, server, endpoint, to
 	}
 	defer resp.Body.Close()
 
-	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 401, Message: "access_token 无效或已过期"}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return &openAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "上传接口触发限流", RetryAfter: retryAfter}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -1198,7 +1220,7 @@ func (b *openAPIBackend) postMultipart(ctx context.Context, server, endpoint, to
 	var env openAPIEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		if resp.StatusCode >= 300 {
-			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(raw), RetryAfter: retryAfter}
+			return &openAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: truncateRaw(raw), RetryAfter: retryAfter}
 		}
 		return fmt.Errorf("解析上传响应失败: %w", err)
 	}

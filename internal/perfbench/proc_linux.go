@@ -3,11 +3,12 @@
 package perfbench
 
 import (
+	"io"
 	"os"
-	"strconv"
-	"strings"
 	"syscall"
 )
+
+var osPageSize = uint64(os.Getpagesize())
 
 type procSample struct {
 	cpuSeconds float64
@@ -26,17 +27,43 @@ func readProcSample() procSample {
 }
 
 func readRSSBytes() uint64 {
-	data, err := os.ReadFile("/proc/self/statm")
+	f, err := os.Open("/proc/self/statm")
 	if err != nil {
 		return 0
 	}
-	fields := strings.Fields(string(data))
-	if len(fields) < 2 {
+	var buf [128]byte
+	n, err := f.Read(buf[:])
+	_ = f.Close()
+	if n <= 0 || (err != nil && err != io.EOF) {
 		return 0
 	}
-	pages, err := strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
+	pages, ok := parseSecondUint(buf[:n])
+	if !ok {
 		return 0
 	}
-	return pages * uint64(os.Getpagesize())
+	return pages * osPageSize
+}
+
+func parseSecondUint(data []byte) (uint64, bool) {
+	isSpace := func(b byte) bool {
+		return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+	}
+	i := 0
+	for i < len(data) && isSpace(data[i]) {
+		i++
+	}
+	for i < len(data) && !isSpace(data[i]) {
+		i++
+	}
+	for i < len(data) && isSpace(data[i]) {
+		i++
+	}
+	var val uint64
+	digits := 0
+	for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+		val = val*10 + uint64(data[i]-'0')
+		i++
+		digits++
+	}
+	return val, digits > 0
 }

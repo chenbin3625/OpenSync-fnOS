@@ -7,13 +7,14 @@
 // Deadlock rules:
 //   - A single request larger than the limit is admitted once nothing else is
 //     held, so oversized parts slow down but never hang.
-//   - A context marked with WithHeld already owns budget; further requests on
-//     it are charged without waiting so hold-and-wait cycles cannot form.
+//   - ChargeBytes charges without waiting for hold-and-wait paths where
+//     waiting could deadlock.
 package membudget
 
 import (
 	"container/list"
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -27,6 +28,11 @@ const (
 	cacheIdleFlush = 30 * time.Second
 )
 
+type cachedBuf struct {
+	buf      []byte
+	storedAt time.Time
+}
+
 // Budget is a resizable byte semaphore with a reuse cache for large buffers.
 // The zero value is not usable; call New.
 type Budget struct {
@@ -35,7 +41,7 @@ type Budget struct {
 	used       int64
 	peak       int64
 	cached     int64
-	free       [][]byte // reusable buffers, oldest first
+	free       []cachedBuf // reusable buffers, oldest first
 	waiters    list.List
 	waitBytes  int64
 	totalWaits int64
@@ -106,6 +112,7 @@ func (b *Budget) grantLocked(n int64) {
 	if b.used > b.peak {
 		b.peak = b.used
 	}
+	b.trimCacheLocked()
 }
 
 func (b *Budget) notifyLocked() {
@@ -126,6 +133,41 @@ func (b *Budget) notifyLocked() {
 	}
 }
 
+func (b *Budget) enqueueWaiterLocked(n int64) (*waiter, *list.Element) {
+	w := &waiter{n: n, ready: make(chan struct{})}
+	elem := b.waiters.PushBack(w)
+	b.waitBytes += n
+	b.totalWaits++
+	return w, elem
+}
+
+func (b *Budget) awaitWaiter(ctx context.Context, w *waiter, elem *list.Element) error {
+	select {
+	case <-w.ready:
+		return nil
+	case <-ctx.Done():
+		b.mu.Lock()
+		select {
+		case <-w.ready:
+			// Granted while we were cancelled: give it back.
+			b.used -= w.n
+			if b.used < 0 {
+				b.used = 0
+			}
+			b.notifyLocked()
+		default:
+			isFront := b.waiters.Front() == elem
+			b.waiters.Remove(elem)
+			b.waitBytes -= w.n
+			if isFront {
+				b.notifyLocked()
+			}
+		}
+		b.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
 // AcquireBytes charges n bytes, waiting while the budget is exhausted.
 // It returns ctx.Err() if ctx ends first; nothing is charged in that case.
 func (b *Budget) AcquireBytes(ctx context.Context, n int64) error {
@@ -142,33 +184,9 @@ func (b *Budget) AcquireBytes(ctx context.Context, n int64) error {
 		b.mu.Unlock()
 		return err
 	}
-	w := &waiter{n: n, ready: make(chan struct{})}
-	elem := b.waiters.PushBack(w)
-	b.waitBytes += n
-	b.totalWaits++
+	w, elem := b.enqueueWaiterLocked(n)
 	b.mu.Unlock()
-
-	select {
-	case <-w.ready:
-		return nil
-	case <-ctx.Done():
-		b.mu.Lock()
-		select {
-		case <-w.ready:
-			// Granted while we were cancelled: give it back.
-			b.used -= n
-			b.notifyLocked()
-		default:
-			isFront := b.waiters.Front() == elem
-			b.waiters.Remove(elem)
-			b.waitBytes -= n
-			if isFront {
-				b.notifyLocked()
-			}
-		}
-		b.mu.Unlock()
-		return ctx.Err()
-	}
+	return b.awaitWaiter(ctx, w, elem)
 }
 
 // ChargeBytes charges n bytes without waiting. Usage may exceed the limit;
@@ -196,29 +214,6 @@ func (b *Budget) ReleaseBytes(n int64) {
 	b.mu.Unlock()
 }
 
-// Lease is a byte reservation without a buffer. Release is idempotent.
-type Lease struct {
-	b    *Budget
-	n    int64
-	once sync.Once
-}
-
-// Reserve charges n bytes and returns a Lease that must be released.
-func (b *Budget) Reserve(ctx context.Context, n int64) (*Lease, error) {
-	if err := b.AcquireBytes(ctx, n); err != nil {
-		return nil, err
-	}
-	return &Lease{b: b, n: n}, nil
-}
-
-// Release returns the reserved bytes.
-func (l *Lease) Release() {
-	if l == nil {
-		return
-	}
-	l.once.Do(func() { l.b.ReleaseBytes(l.n) })
-}
-
 // Buffer is a budgeted byte slice. B has the requested length. Callers must
 // not use B after Release. Release is idempotent.
 type Buffer struct {
@@ -244,10 +239,32 @@ func (b *Budget) GetBuffer(ctx context.Context, n int) (*Buffer, error) {
 		return &Buffer{B: []byte{}}, nil
 	}
 	size := roundSize(n)
-	if err := b.AcquireBytes(ctx, int64(size)); err != nil {
-		return nil, err
+	var buf []byte
+	b.mu.Lock()
+	if b.waiters.Len() == 0 && b.fitsLocked(int64(size)) {
+		b.used += int64(size)
+		if b.used > b.peak {
+			b.peak = b.used
+		}
+		buf = b.takeCachedLocked(size)
+		if buf == nil {
+			b.trimCacheLocked()
+		}
+		b.mu.Unlock()
+	} else {
+		if err := ctx.Err(); err != nil {
+			b.mu.Unlock()
+			return nil, err
+		}
+		w, elem := b.enqueueWaiterLocked(int64(size))
+		b.mu.Unlock()
+		if err := b.awaitWaiter(ctx, w, elem); err != nil {
+			return nil, err
+		}
+		b.mu.Lock()
+		buf = b.takeCachedLocked(size)
+		b.mu.Unlock()
 	}
-	buf := b.takeCached(size)
 	if buf == nil {
 		buf = make([]byte, size)
 	}
@@ -262,15 +279,17 @@ func (buf *Buffer) Release() {
 	}
 	buf.once.Do(func() {
 		b := buf.b
+		now := time.Now()
 		b.mu.Lock()
 		b.used -= buf.charge
 		if b.used < 0 {
 			b.used = 0
 		}
-		if len(buf.buf) >= cacheMinBytes && (b.limit <= 0 || b.used+b.cached+int64(len(buf.buf)) <= b.limit) {
-			b.free = append(b.free, buf.buf)
+		b.evictExpiredLocked(now)
+		if b.limit > 0 && len(buf.buf) >= cacheMinBytes && b.used+b.cached+int64(len(buf.buf)) <= b.limit {
+			b.free = append(b.free, cachedBuf{buf: buf.buf, storedAt: now})
 			b.cached += int64(len(buf.buf))
-			b.scheduleFlushLocked()
+			b.scheduleFlushLocked(now)
 		}
 		b.notifyLocked()
 		b.mu.Unlock()
@@ -278,54 +297,118 @@ func (buf *Buffer) Release() {
 	})
 }
 
-// takeCached returns the smallest cached buffer that holds size bytes and is
-// at most twice as large, or nil. Reusing buffers keeps the Go heap from
-// filling with garbage part buffers between GC cycles. A reused buffer that
-// is larger than size is charged in full; that memory already exists in the
-// cache, so the extra charge does not wait. When a fresh allocation is
-// needed, cached buffers are dropped so used+cached stays within the limit.
-// The caller has already been charged size bytes.
-func (b *Budget) takeCached(size int) []byte {
-	if size < cacheMinBytes {
+// takeCachedLocked returns the smallest unexpired cached buffer that holds size
+// bytes and is at most twice as large, or nil. The caller must hold b.mu and
+// must already have charged size bytes.
+func (b *Budget) takeCachedLocked(size int) []byte {
+	if size < cacheMinBytes || len(b.free) == 0 {
 		return nil
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.evictExpiredLocked(time.Now())
 	best := -1
-	for i, buf := range b.free {
-		if len(buf) >= size && len(buf) <= 2*size && (best < 0 || len(buf) < len(b.free[best])) {
+	for i, entry := range b.free {
+		if len(entry.buf) >= size && len(entry.buf) <= 2*size && (best < 0 || len(entry.buf) < len(b.free[best].buf)) {
 			best = i
 		}
 	}
 	if best >= 0 {
-		buf := b.free[best]
-		b.free = append(b.free[:best], b.free[best+1:]...)
+		buf := b.free[best].buf
+		b.free = slices.Delete(b.free, best, best+1)
+		if len(b.free) == 0 {
+			b.free = nil
+			if b.flushTimer != nil {
+				b.flushTimer.Stop()
+			}
+		}
 		b.cached -= int64(len(buf))
-		b.grantLocked(int64(len(buf) - size))
+		if extra := int64(len(buf) - size); extra > 0 {
+			b.grantLocked(extra)
+		}
 		return buf
 	}
 	b.trimCacheLocked()
 	return nil
 }
 
-// trimCacheLocked drops the oldest cached buffers until used+cached fits the limit.
-func (b *Budget) trimCacheLocked() {
-	if b.limit <= 0 {
-		return
+// evictExpiredLocked drops cached buffers that have been idle for at least cacheIdleFlush.
+func (b *Budget) evictExpiredLocked(now time.Time) {
+	drop := 0
+	for drop < len(b.free) && now.Sub(b.free[drop].storedAt) >= cacheIdleFlush {
+		b.cached -= int64(len(b.free[drop].buf))
+		drop++
 	}
-	for len(b.free) > 0 && b.used+b.cached > b.limit {
-		b.cached -= int64(len(b.free[0]))
-		b.free[0] = nil
-		b.free = b.free[1:]
+	if drop > 0 {
+		b.free = slices.Delete(b.free, 0, drop)
+		if len(b.free) == 0 {
+			b.free = nil
+			if b.flushTimer != nil {
+				b.flushTimer.Stop()
+			}
+		}
 	}
 }
 
-func (b *Budget) scheduleFlushLocked() {
-	if b.flushTimer == nil {
-		b.flushTimer = time.AfterFunc(cacheIdleFlush, b.FlushCache)
+// trimCacheLocked drops the oldest cached buffers until used+cached fits the limit,
+// or drops all cached buffers when the budget is unlimited.
+func (b *Budget) trimCacheLocked() {
+	if len(b.free) == 0 {
 		return
 	}
-	b.flushTimer.Reset(cacheIdleFlush)
+	if b.limit <= 0 {
+		clear(b.free)
+		b.free = nil
+		b.cached = 0
+		if b.flushTimer != nil {
+			b.flushTimer.Stop()
+		}
+		return
+	}
+	drop := 0
+	for drop < len(b.free) && b.used+b.cached > b.limit {
+		b.cached -= int64(len(b.free[drop].buf))
+		drop++
+	}
+	if drop > 0 {
+		b.free = slices.Delete(b.free, 0, drop)
+		if len(b.free) == 0 {
+			b.free = nil
+			if b.flushTimer != nil {
+				b.flushTimer.Stop()
+			}
+		}
+	}
+}
+
+func (b *Budget) scheduleFlushLocked(now time.Time) {
+	if len(b.free) == 0 {
+		return
+	}
+	wait := cacheIdleFlush - now.Sub(b.free[0].storedAt)
+	if wait < 0 {
+		wait = 0
+	}
+	if b.flushTimer == nil {
+		b.flushTimer = time.AfterFunc(wait, b.flushExpired)
+		return
+	}
+	b.flushTimer.Reset(wait)
+}
+
+func (b *Budget) flushExpired() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.free) == 0 {
+		return
+	}
+	now := time.Now()
+	b.evictExpiredLocked(now)
+	if len(b.free) > 0 && b.flushTimer != nil {
+		wait := cacheIdleFlush - now.Sub(b.free[0].storedAt)
+		if wait <= 0 {
+			wait = time.Millisecond
+		}
+		b.flushTimer.Reset(wait)
+	}
 }
 
 // FlushCache drops all cached buffers.
@@ -334,5 +417,8 @@ func (b *Budget) FlushCache() {
 	clear(b.free)
 	b.free = nil
 	b.cached = 0
+	if b.flushTimer != nil {
+		b.flushTimer.Stop()
+	}
 	b.mu.Unlock()
 }

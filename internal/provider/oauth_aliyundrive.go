@@ -138,7 +138,7 @@ func ExchangeAliyunDriveAuthCode(
 	errMessage := firstNonEmptyOAuth(parsed.Message, parsed.Text, strings.TrimSpace(string(body)))
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, &RateLimitError{
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    "aliyundrive token exchange rate limited",
 		}
 	}

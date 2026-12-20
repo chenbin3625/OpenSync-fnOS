@@ -44,6 +44,7 @@ type Client struct {
 
 	httpClient   *http.Client
 	streamClient *http.Client
+	ownsHTTP     bool
 	pacer        *provider.AdaptivePacer
 
 	tokenMu        sync.RWMutex
@@ -118,21 +119,17 @@ func NewClient(opts provider.AliyunDriveOptions) (*Client, error) {
 	}
 
 	httpClient := opts.HTTPClient
-	var streamClient *http.Client
+	ownsHTTP := false
 	if httpClient == nil {
 		httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
 		if err != nil {
 			return nil, fmt.Errorf("configure aliyundrive http client: %w", err)
 		}
-		streamClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
-		if err != nil {
-			return nil, fmt.Errorf("configure aliyundrive stream client: %w", err)
-		}
-	} else {
-		cloned := *httpClient
-		cloned.Timeout = 0
-		streamClient = &cloned
+		ownsHTTP = true
 	}
+	cloned := *httpClient
+	cloned.Timeout = 0
+	streamClient := &cloned
 
 	pacer := opts.Pacer
 	if pacer == nil && opts.RateLimitQPS > 0 {
@@ -162,6 +159,7 @@ func NewClient(opts provider.AliyunDriveOptions) (*Client, error) {
 		uploadURLExpiry:    DefaultUploadURLExpiry,
 		httpClient:         httpClient,
 		streamClient:       streamClient,
+		ownsHTTP:           ownsHTTP,
 		pacer:              pacer,
 		cache:              newDirCache(rootFolderID, DefaultCacheTTL),
 	}, nil
@@ -179,10 +177,11 @@ func (c *Client) waitPacer(ctx context.Context) error {
 	return c.pacer.Wait(ctx)
 }
 
-func (c *Client) recordRateLimit(retryAfter time.Duration) {
-	if c.pacer != nil {
-		c.pacer.OnRateLimit(retryAfter)
+func (c *Client) recordRateLimit(err error) error {
+	if c.pacer == nil {
+		return err
 	}
+	return c.pacer.RecordRateLimit(err)
 }
 
 func (c *Client) recordSuccess() {
@@ -205,8 +204,11 @@ func (c *Client) DeltaList(ctx context.Context, cursor string) ([]provider.Delta
 	return nil, "", false, provider.ErrUnsupported
 }
 
-// Close implements provider.Backend by releasing idle HTTP connections.
+// Close implements provider.Backend by releasing idle HTTP connections when owned.
 func (c *Client) Close() error {
+	if !c.ownsHTTP {
+		return nil
+	}
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
@@ -311,11 +313,10 @@ func (c *Client) doAPI(ctx context.Context, method, apiPath string, body any, ou
 				return fmt.Errorf("%w: %w", provider.ErrAuthExpired, apiErr)
 			}
 			if apiErr.isRateLimitError() {
-				c.recordRateLimit(apiErr.RetryAfter)
-				return &provider.RateLimitError{
+				return c.recordRateLimit(&provider.RateLimitError{
 					RetryAfter: apiErr.RetryAfter,
 					Message:    apiErr.Error(),
-				}
+				})
 			}
 		}
 		return err
@@ -354,7 +355,7 @@ func (c *Client) doAPIOnce(ctx context.Context, method, apiPath string, body any
 	}
 	defer resp.Body.Close()
 
-	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return err

@@ -53,8 +53,9 @@ type nutstoreAccountPacer struct {
 }
 
 var (
-	_ Backend       = (*nutstoreBackend)(nil)
-	_ PacerProvider = (*nutstoreBackend)(nil)
+	_ Backend        = (*nutstoreBackend)(nil)
+	_ PacerProvider  = (*nutstoreBackend)(nil)
+	_ VersionedMover = (*nutstoreBackend)(nil)
 )
 
 func init() {
@@ -83,6 +84,15 @@ func ValidateNutstoreConfig(cfg map[string]string) error {
 	return err
 }
 
+func containsEncodedSlash(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] == '%' && s[i+1] == '2' && (s[i+2] == 'f' || s[i+2] == 'F') {
+			return true
+		}
+	}
+	return false
+}
+
 func parseNutstoreConfig(cfg map[string]string) (string, string, *url.URL, error) {
 	user, pass := strings.TrimSpace(cfg["user"]), strings.TrimSpace(cfg["pass"])
 	if user == "" || user == "********" || strings.ContainsAny(user, ":\x00\r\n") || pass == "" || pass == "********" {
@@ -95,7 +105,7 @@ func parseNutstoreConfig(cfg map[string]string) (string, string, *url.URL, error
 	endpoint, err := url.Parse(rawURL)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||
 		endpoint.ForceQuery || endpoint.RawQuery != "" || strings.Contains(rawURL, "#") ||
-		!ValidTaskRoot(endpoint.Path) || strings.Contains(strings.ToLower(endpoint.EscapedPath()), "%2f") {
+		!ValidTaskRoot(endpoint.Path) || containsEncodedSlash(endpoint.EscapedPath()) {
 		return "", "", nil, errors.New("坚果云 WebDAV 地址必须是 HTTPS 目录地址")
 	}
 	if port := endpoint.Port(); port != "" {
@@ -129,7 +139,7 @@ func (f *Factory) acquireNutstorePacer(spec RemoteSpec, endpoint *url.URL, user 
 		port: port,
 		user: strings.ToLower(user),
 	}
-	qps := resolveEffectiveQPS(spec)
+	qps := EffectiveQPS(spec)
 	f.pacerMu.Lock()
 	defer f.pacerMu.Unlock()
 	if f.nutstorePacers == nil {
@@ -259,12 +269,12 @@ func (b *nutstoreBackend) request(ctx context.Context, method string, target *ur
 			b.pacer.OnSuccess()
 			return resp, nil
 		}
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
 			return nil, &nutstoreHTTPError{method: method, status: resp.StatusCode}
 		}
 
-		retryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+		retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if retryAfter <= 0 {
 			retryAfter = nutstoreRetryFallback
 		}
@@ -426,6 +436,14 @@ func (b *nutstoreBackend) delete(ctx context.Context, rel string, expected *Remo
 }
 
 func (b *nutstoreBackend) Move(ctx context.Context, src, dst string) error {
+	return b.move(ctx, src, dst, nil)
+}
+
+func (b *nutstoreBackend) MoveIfUnchanged(ctx context.Context, src, dst string, expected RemoteEntry) error {
+	return b.move(ctx, src, dst, &expected)
+}
+
+func (b *nutstoreBackend) move(ctx context.Context, src, dst string, expected *RemoteEntry) error {
 	if !ValidRelativePath(src) || !ValidRelativePath(dst) {
 		return errors.New("nutstore MOVE requires source and destination paths")
 	}
@@ -435,6 +453,9 @@ func (b *nutstoreBackend) Move(ctx context.Context, src, dst string) error {
 	entry, err := b.Stat(ctx, src)
 	if err != nil {
 		return err
+	}
+	if expected != nil && hasRemoteVersionExpectation(*expected) && !MatchesRemoteVersion(*expected, entry) {
+		return fmt.Errorf("%w: %q", ErrRemoteChanged, src)
 	}
 	headers := http.Header{"Destination": {b.target(dst, entry.IsDir).String()}, "Overwrite": {"F"}}
 	if strings.HasPrefix(entry.ETag, `"`) {
@@ -453,7 +474,7 @@ func (b *nutstoreBackend) mutate(ctx context.Context, method string, target *url
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}

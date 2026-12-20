@@ -1,14 +1,17 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
@@ -24,7 +27,17 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 	blocked := make(map[string]bool)
 	protectedDirs := make(map[string]bool)
 	traversalDirs := make(map[string]bool)
-	collisions := make(map[string]bool)
+	collisions := make(map[string][]string)
+	addCollision := func(key, a, b string) {
+		existing := collisions[key]
+		if a != "" && !slices.Contains(existing, a) {
+			existing = append(existing, a)
+		}
+		if b != "" && !slices.Contains(existing, b) {
+			existing = append(existing, b)
+		}
+		collisions[key] = existing
+	}
 	protectAncestors := func(key string) {
 		for parent := ParentPath(key); parent != ""; parent = ParentPath(parent) {
 			protectedDirs[parent] = true
@@ -49,7 +62,7 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		key := pathKey(rel, fold)
 		pair := paths[key]
 		if pair.local != "" {
-			collisions[key] = true
+			addCollision(key, pair.local, rel)
 			protect(key)
 		}
 		pair.local = rel
@@ -60,7 +73,7 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		key := pathKey(rel, fold)
 		pair := paths[key]
 		if pair.remote != "" {
-			collisions[key] = true
+			addCollision(key, pair.remote, rel)
 			protect(key)
 		}
 		pair.remote = rel
@@ -82,11 +95,14 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 	for _, key := range keys {
 		pair := paths[key]
 		loc, rem := local[pair.local], remote[pair.remote]
-		if collisions[key] {
-			result.Conflicts = append(result.Conflicts, Conflict{
-				RelPath: key, ConflictType: ConflictTypePathQuarantine, ResolutionApplied: "skipped",
-				Reason: "存在仅大小写不同的同名路径，目标端无法区分",
-			})
+		if colliding := collisions[key]; len(colliding) > 0 {
+			sort.Strings(colliding)
+			for _, rel := range colliding {
+				result.Conflicts = append(result.Conflicts, Conflict{
+					RelPath: rel, ConflictType: ConflictTypePathQuarantine, ResolutionApplied: "skipped",
+					Reason: "存在仅大小写不同的同名路径，目标端无法区分",
+				})
+			}
 		}
 		if blocked[""] || blocked[key] {
 			continue
@@ -211,26 +227,28 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		result.Actions = append(result.Actions, action)
 	}
 	for rel := range baseline {
-		if _, present := paths[pathKey(rel, fold)]; !present && !isQuarantinedRelPath(rel, opts.Quarantine) {
+		key := pathKey(rel, fold)
+		pair, present := paths[key]
+		missing := !present || (fold && pair.local != rel && pair.remote != rel && len(collisions[key]) == 0)
+		if missing && !isQuarantinedRelPath(rel, opts.Quarantine) {
 			result.BaselineDeletes = append(result.BaselineDeletes, rel)
 		}
 	}
 	sort.Strings(result.BaselineDeletes)
-	sort.Slice(result.Actions, func(i, j int) bool {
-		left, right := result.Actions[i], result.Actions[j]
+	slices.SortFunc(result.Actions, func(left, right Action) int {
 		if left.Phase != right.Phase {
-			return left.Phase < right.Phase
+			return cmp.Compare(left.Phase, right.Phase)
 		}
 		leftDepth, rightDepth := PathDepth(left.RelPath), PathDepth(right.RelPath)
 		if leftDepth != rightDepth {
 			switch left.Phase {
 			case PhaseMirrorRemove, PhaseRmdir:
-				return leftDepth > rightDepth
+				return cmp.Compare(rightDepth, leftDepth)
 			case PhaseMkdir, PhaseMirrorMkdir:
-				return leftDepth < rightDepth
+				return cmp.Compare(leftDepth, rightDepth)
 			}
 		}
-		return left.RelPath < right.RelPath
+		return cmp.Compare(left.RelPath, right.RelPath)
 	})
 	checkDeleteGuards(&result, targetFiles, deletes, opts)
 	if !opts.DisableDeleteGuards && !result.CircuitOpen {
@@ -253,44 +271,150 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Backend, local map[string]LocalEntry, remote map[string]RemoteEntry, caps ProviderCaps, taskLimit, globalLimit *BandwidthLimiter) (map[string]bool, error) {
 	verified := make(map[string]bool)
 	transformed := caps.CryptEnabled || caps.CompressionEnabled
+	type verifyJob struct {
+		rel  string
+		loc  LocalEntry
+		rem  RemoteEntry
+		algo provider.HashAlgo
+		sum  string
+	}
+	var jobs []verifyJob
 	for rel, loc := range local {
 		rem, ok := remote[rel]
 		if !ok || loc.Skipped || rem.Skipped || loc.EntryType != EntryFile || rem.EntryType != EntryFile {
 			continue
 		}
-		if !transformed && loc.Size != rem.Size {
-			continue
+		if !transformed {
+			if loc.Size != rem.Size {
+				continue
+			}
+			if loc.Size == 0 {
+				verified[rel] = true
+				continue
+			}
 		}
 		algo := provider.HashAlgo(rem.HashAlgo)
 		sum := rem.Hash
 		if transformed || sum == "" || !isSupportedHashAlgo(algo) {
 			algo = provider.HashSHA256
-			fingerprint, size, err := readMirrorRemoteFingerprint(ctx, backend, rem, taskLimit, globalLimit)
+			sum = ""
+		}
+		jobs = append(jobs, verifyJob{rel: rel, loc: loc, rem: rem, algo: algo, sum: sum})
+	}
+	if len(jobs) == 0 {
+		return verified, nil
+	}
+	type verifyOutcome struct {
+		done          bool
+		match         bool
+		logicalSHA256 string
+		algo          provider.HashAlgo
+		localSum      string
+	}
+	outcomes := make([]verifyOutcome, len(jobs))
+	workers := remoteListConcurrency(backend, backend.Capabilities())
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobCh := make(chan int)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	fail := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	runJob := func(idx int) error {
+		job := jobs[idx]
+		sum := job.sum
+		out := verifyOutcome{algo: job.algo}
+		if sum == "" {
+			fingerprint, size, err := readMirrorRemoteFingerprint(workerCtx, backend, job.rem, taskLimit, globalLimit)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			sum = fingerprint
-			rem.LogicalSHA256 = sum
-			remote[rel] = rem
-			if size != loc.Size {
-				continue
+			out.logicalSHA256 = sum
+			if size != job.loc.Size {
+				outcomes[idx] = out
+				return nil
 			}
 		}
-		localPath := filepath.FromSlash(loc.ActualPath())
-		localSum, stable, err := computeVerifiedFileHash(ctx, root, localPath, algo, loc.Size, loc.ModTimeNs)
+		localPath := filepath.FromSlash(job.loc.ActualPath())
+		localSum, stable, err := computeVerifiedFileHash(workerCtx, root, localPath, job.algo, job.loc.Size, job.loc.ModTimeNs)
 		if err != nil {
-			return nil, fmt.Errorf("读取本地镜像文件 %q 内容: %w", rel, err)
+			return fmt.Errorf("读取本地镜像文件 %q 内容: %w", job.rel, err)
 		}
 		info, err := root.Lstat(localPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if !stable || !MatchesLocalVersion(loc, info) {
-			return nil, fmt.Errorf("本地镜像文件 %q 在扫描后发生变更", rel)
+		if !stable || !MatchesLocalVersion(job.loc, info) {
+			return fmt.Errorf("本地镜像文件 %q 在扫描后发生变更", job.rel)
 		}
-		verified[rel] = strings.EqualFold(localSum, sum)
-		loc.HashAlgo, loc.Hash = string(algo), localSum
-		local[rel] = loc
+		out.done = true
+		out.match = strings.EqualFold(localSum, sum)
+		out.localSum = localSum
+		outcomes[idx] = out
+		return nil
+	}
+	if workers <= 1 {
+		for idx := range jobs {
+			if err := runJob(idx); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobCh {
+					if workerCtx.Err() != nil {
+						return
+					}
+					if err := runJob(idx); err != nil {
+						fail(err)
+						return
+					}
+				}
+			}()
+		}
+	sendLoop:
+		for idx := range jobs {
+			select {
+			case <-workerCtx.Done():
+				break sendLoop
+			case jobCh <- idx:
+			}
+		}
+		close(jobCh)
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+	for idx, job := range jobs {
+		out := outcomes[idx]
+		if out.logicalSHA256 != "" {
+			rem := remote[job.rel]
+			rem.LogicalSHA256 = out.logicalSHA256
+			remote[job.rel] = rem
+		}
+		if out.done {
+			verified[job.rel] = out.match
+			loc := local[job.rel]
+			loc.HashAlgo, loc.Hash = string(out.algo), out.localSum
+			local[job.rel] = loc
+		}
 	}
 	return verified, nil
 }
@@ -316,6 +440,7 @@ func readMirrorRemoteFingerprint(ctx context.Context, backend provider.Backend, 
 }
 
 func fingerprintMirrorPlan(ctx context.Context, backend provider.Backend, actions []Action, remote map[string]RemoteEntry, taskLimit, globalLimit *BandwidthLimiter) error {
+	var jobs []RemoteEntry
 	for _, action := range actions {
 		switch action.Type {
 		case ActionDeleteRemote:
@@ -331,16 +456,81 @@ func fingerprintMirrorPlan(ctx context.Context, backend provider.Backend, action
 			continue
 		}
 		etag := strings.TrimSpace(entry.ETag)
-		if etag != "" && !strings.HasPrefix(etag, "W/") ||
-			etag == "" && entry.Hash != "" && isSupportedHashAlgo(provider.HashAlgo(entry.HashAlgo)) {
+		hasStrongETag := etag != "" && !strings.HasPrefix(etag, "W/")
+		hasValidHash := entry.Hash != "" && isSupportedHashAlgo(provider.HashAlgo(entry.HashAlgo))
+		if hasStrongETag || hasValidHash {
 			continue
 		}
-		sum, _, err := readMirrorRemoteFingerprint(ctx, backend, entry, taskLimit, globalLimit)
-		if err != nil {
-			return err
+		jobs = append(jobs, entry)
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	sums := make([]string, len(jobs))
+	workers := remoteListConcurrency(backend, backend.Capabilities())
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	if workers <= 1 {
+		for idx, entry := range jobs {
+			sum, _, err := readMirrorRemoteFingerprint(ctx, backend, entry, taskLimit, globalLimit)
+			if err != nil {
+				return err
+			}
+			sums[idx] = sum
 		}
-		entry.LogicalSHA256 = sum
-		remote[action.RelPath] = entry
+	} else {
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobCh := make(chan int)
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		fail := func(err error) {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+				cancel()
+			}
+			errMu.Unlock()
+		}
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobCh {
+					if workerCtx.Err() != nil {
+						return
+					}
+					sum, _, err := readMirrorRemoteFingerprint(workerCtx, backend, jobs[idx], taskLimit, globalLimit)
+					if err != nil {
+						fail(err)
+						return
+					}
+					sums[idx] = sum
+				}
+			}()
+		}
+	sendLoop:
+		for idx := range jobs {
+			select {
+			case <-workerCtx.Done():
+				break sendLoop
+			case jobCh <- idx:
+			}
+		}
+		close(jobCh)
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+	for idx, entry := range jobs {
+		cur := remote[entry.RelPath]
+		cur.LogicalSHA256 = sums[idx]
+		remote[entry.RelPath] = cur
 	}
 	return nil
 }
@@ -365,8 +555,8 @@ func (s *execState) verifyMirrorCleanup(files, dirs []queuedAction) error {
 			parents[parent][pathKey(missing, fold)] = true
 		}
 	}
-	for parent, missing := range parents {
-		if upload {
+	if upload {
+		for parent, missing := range parents {
 			actual := s.actualLocalPath(parent)
 			if actual == "" {
 				actual = "."
@@ -381,22 +571,27 @@ func (s *execState) verifyMirrorCleanup(files, dirs []queuedAction) error {
 					return fmt.Errorf("清理前发现镜像源路径 %q 已出现，请重新同步", rel)
 				}
 			}
-			continue
 		}
-		actual := s.actualRemotePath(parent)
-		var entries []provider.RemoteEntry
-		if err := scanRemoteRetry(s.execCtx, s.backend, func() error {
-			var err error
-			entries, err = s.backend.List(provider.WithFreshMetadata(s.execCtx), actual)
-			return err
-		}); err != nil {
-			return fmt.Errorf("清理前无法核对镜像源目录 %q: %w", parent, err)
-		}
-		entries, err := normalizeListedItems(actual, entries, s.caps, true)
+		return nil
+	}
+	dirKeys := make([]string, 0, len(parents))
+	batch := make([]bfsRemoteDir, 0, len(parents))
+	for parent := range parents {
+		dirKeys = append(dirKeys, parent)
+		batch = append(batch, bfsRemoteDir{rawDir: s.actualRemotePath(parent), logicalDir: parent})
+	}
+	listed, err := listRemoteDirBatch(provider.WithFreshMetadata(s.execCtx), s.backend, batch, remoteListConcurrency(s.backend, s.caps))
+	if err != nil {
+		return fmt.Errorf("清理前无法核对镜像源目录: %w", err)
+	}
+	for i, entries := range listed {
+		parent := dirKeys[i]
+		missing := parents[parent]
+		normalized, err := normalizeListedItems(batch[i].rawDir, entries, s.caps, true)
 		if err != nil {
 			return err
 		}
-		for _, entry := range entries {
+		for _, entry := range normalized {
 			rel := NormalizeRelPathNFC(path.Join(parent, entry.Name), s.task.NormalizeNFC)
 			if missing[rel] {
 				return fmt.Errorf("清理前发现镜像源路径 %q 已出现，请重新同步", rel)

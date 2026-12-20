@@ -64,13 +64,21 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		parentID = parentEntry.RemoteID
 	}
 
+	if existing, statErr := c.findChild(ctx, parentID, parentRel, fileName, false); statErr == nil {
+		if existing.IsDir {
+			return provider.RemoteEntry{}, fmt.Errorf("cloud189: cannot overwrite directory %q with a file", clean)
+		}
+	} else if !errors.Is(statErr, provider.ErrNotFound) {
+		return provider.RemoteEntry{}, mapError(statErr)
+	}
+
 	var (
 		ra            io.ReaderAt
 		actualSize    int64
 		cleanup       func()
 		err           error
 		throttleBytes func(context.Context, int) error
-		reportProg    func(int64)
+		prog          *uploadProgress
 	)
 
 	// Fast path: use provider.UploadSource to hash at disk speed without consuming network throttle tokens.
@@ -79,7 +87,9 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 			ra = rawRA
 			actualSize = size
 			throttleBytes = upSrc.ThrottleBytes
-			reportProg = upSrc.ReportProgress
+			if fn := upSrc.ReportProgress; fn != nil {
+				prog = &uploadProgress{reportProg: fn}
+			}
 		}
 	}
 	if ra == nil {
@@ -134,11 +144,11 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 
 	// Upload parts unless cloud confirmed rapid-upload hit (fileDataExists == 1).
 	if initResp.Data.FileDataExists != 1 {
-		if err := c.uploadParts(ctx, isFamily, uploadFileID, ra, summary.Parts, throttleBytes, reportProg); err != nil {
+		if err := c.uploadParts(ctx, isFamily, uploadFileID, ra, summary.Parts, throttleBytes, prog); err != nil {
 			return provider.RemoteEntry{}, mapError(err)
 		}
-	} else if reportProg != nil && actualSize > 0 {
-		reportProg(actualSize)
+	} else if prog != nil && actualSize > 0 {
+		prog.add(actualSize)
 	}
 
 	commitParams := params{
@@ -283,6 +293,8 @@ func computeUploadHashes(ctx context.Context, ra io.ReaderAt, size, sliceSize in
 	}, nil
 }
 
+const uploadURLBatchSize = 100
+
 func (c *Client) uploadParts(
 	ctx context.Context,
 	isFamily bool,
@@ -290,8 +302,13 @@ func (c *Client) uploadParts(
 	ra io.ReaderAt,
 	parts []partHashInfo,
 	throttleBytes func(context.Context, int) error,
-	reportProg func(int64),
+	prog *uploadProgress,
 ) error {
+	if err := c.pacer.AcquireTransferSlot(ctx); err != nil {
+		return err
+	}
+	defer c.pacer.ReleaseTransferSlot()
+
 	workers := c.pacer.EffectiveConcurrency(c.uploadConcurrency)
 	if workers < 1 {
 		workers = 1
@@ -302,6 +319,26 @@ func (c *Client) uploadParts(
 
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Pre-fetch upload URLs in batches of up to 100 parts to reduce API round trips.
+	urlMap := make(map[int]uploadURLInfo, len(parts))
+	for start := 0; start < len(parts); start += uploadURLBatchSize {
+		end := start + uploadURLBatchSize
+		if end > len(parts) {
+			end = len(parts)
+		}
+		batchInfos := make([]string, 0, end-start)
+		for _, p := range parts[start:end] {
+			batchInfos = append(batchInfos, p.PartInfo)
+		}
+		urls, err := c.getMultiUploadURLsWithRetry(uploadCtx, isFamily, uploadFileID, batchInfos)
+		if err != nil {
+			return err
+		}
+		for _, u := range urls {
+			urlMap[u.PartNumber] = u
+		}
+	}
 
 	partCh := make(chan partHashInfo, len(parts))
 	for _, p := range parts {
@@ -323,7 +360,15 @@ func (c *Client) uploadParts(
 				if uploadCtx.Err() != nil {
 					return
 				}
-				if err := c.uploadSinglePartWithRetry(uploadCtx, isFamily, uploadFileID, ra, part, throttleBytes, reportProg); err != nil {
+				initialURL, ok := urlMap[part.PartNumber]
+				if !ok {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("cloud189: getMultiUploadUrls missing URL for part %d", part.PartNumber)
+						cancel()
+					})
+					return
+				}
+				if err := c.uploadSinglePartWithRetry(uploadCtx, isFamily, uploadFileID, ra, part, initialURL, throttleBytes, prog); err != nil {
 					errOnce.Do(func() {
 						firstErr = err
 						cancel()
@@ -338,17 +383,48 @@ func (c *Client) uploadParts(
 	return firstErr
 }
 
+func (c *Client) getMultiUploadURLsWithRetry(ctx context.Context, isFamily bool, uploadFileID string, partInfos []string) ([]uploadURLInfo, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if attempt > 0 {
+			backoff := provider.JitterDuration(time.Duration(attempt) * 500 * time.Millisecond)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		urls, err := c.getMultiUploadURLs(ctx, isFamily, uploadFileID, partInfos...)
+		if err == nil {
+			return urls, nil
+		}
+		lastErr = err
+		if !isRetryableUploadErr(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
 func (c *Client) uploadSinglePartWithRetry(
 	ctx context.Context,
 	isFamily bool,
 	uploadFileID string,
 	ra io.ReaderAt,
 	part partHashInfo,
+	initialURL uploadURLInfo,
 	throttleBytes func(context.Context, int) error,
-	reportProg func(int64),
+	prog *uploadProgress,
 ) error {
 	const maxAttempts = 3
 	var lastErr error
+	curURL := initialURL
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -363,21 +439,21 @@ func (c *Client) uploadSinglePartWithRetry(
 				return ctx.Err()
 			case <-timer.C:
 			}
-		}
-
-		urls, err := c.getMultiUploadURLs(ctx, isFamily, uploadFileID, part.PartInfo)
-		if err != nil {
-			lastErr = err
-			if !isRetryableUploadErr(err) {
-				return err
+			urls, err := c.getMultiUploadURLs(ctx, isFamily, uploadFileID, part.PartInfo)
+			if err != nil {
+				lastErr = err
+				if !isRetryableUploadErr(err) {
+					return err
+				}
+				continue
 			}
-			continue
-		}
-		if len(urls) == 0 {
-			return fmt.Errorf("cloud189: getMultiUploadUrls returned no URL for part %d", part.PartNumber)
+			if len(urls) == 0 {
+				return fmt.Errorf("cloud189: getMultiUploadUrls returned no URL for part %d", part.PartNumber)
+			}
+			curURL = urls[0]
 		}
 
-		err = c.putPartData(ctx, urls[0].RequestURL, urls[0].Headers, ra, part.Offset, part.Length, throttleBytes, reportProg)
+		err := c.putPartData(ctx, curURL.RequestURL, curURL.Headers, ra, part.Offset, part.Length, throttleBytes, prog)
 		if err == nil {
 			return nil
 		}
@@ -434,7 +510,7 @@ func (c *Client) putPartData(
 	offset int64,
 	length int64,
 	throttleBytes func(context.Context, int) error,
-	reportProg func(int64),
+	prog *uploadProgress,
 ) error {
 	if err := c.pacer.Wait(ctx); err != nil {
 		return err
@@ -450,7 +526,7 @@ func (c *Client) putPartData(
 			ctx:           ctx,
 			r:             sr,
 			throttleBytes: throttleBytes,
-			reportProg:    reportProg,
+			prog:          prog,
 		}
 		body = tracked
 	}
@@ -480,11 +556,10 @@ func (c *Client) putPartData(
 			tracked.rollback()
 		}
 		if isRateLimitError(apiErr) {
-			c.pacer.OnRateLimit(apiErr.RetryAfter)
-			return &provider.RateLimitError{
+			return c.pacer.RecordRateLimit(&provider.RateLimitError{
 				RetryAfter: apiErr.RetryAfter,
 				Message:    apiErr.Error(),
-			}
+			})
 		}
 		return mapError(apiErr)
 	}
@@ -511,11 +586,41 @@ func isRetryableUploadErr(err error) bool {
 	return true
 }
 
+// uploadProgress tracks cumulative in-flight upload bytes and emits only
+// strictly monotonic positive deltas on high-water progress so retries never
+// cause progress callbacks to move backwards or double-count.
+type uploadProgress struct {
+	mu         sync.Mutex
+	current    int64
+	highWater  int64
+	reportProg func(int64)
+}
+
+func (u *uploadProgress) add(n int64) {
+	if u == nil || n == 0 || u.reportProg == nil {
+		return
+	}
+	u.mu.Lock()
+	u.current += n
+	if u.current < 0 {
+		u.current = 0
+	}
+	var delta int64
+	if u.current > u.highWater {
+		delta = u.current - u.highWater
+		u.highWater = u.current
+	}
+	u.mu.Unlock()
+	if delta > 0 {
+		u.reportProg(delta)
+	}
+}
+
 type throttledPartReader struct {
 	ctx           context.Context
 	r             io.Reader
 	throttleBytes func(context.Context, int) error
-	reportProg    func(int64)
+	prog          *uploadProgress
 	sent          atomic.Int64
 }
 
@@ -534,16 +639,16 @@ func (p *throttledPartReader) Read(buf []byte) (int, error) {
 			}
 		}
 		p.sent.Add(int64(n))
-		if p.reportProg != nil {
-			p.reportProg(int64(n))
+		if p.prog != nil {
+			p.prog.add(int64(n))
 		}
 	}
 	return n, err
 }
 
 func (p *throttledPartReader) rollback() {
-	if sent := p.sent.Swap(0); sent > 0 && p.reportProg != nil {
-		p.reportProg(-sent)
+	if sent := p.sent.Swap(0); sent > 0 && p.prog != nil {
+		p.prog.add(-sent)
 	}
 }
 

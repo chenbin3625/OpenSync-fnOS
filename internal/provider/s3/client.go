@@ -27,7 +27,6 @@ import (
 
 // Client is a pure-Go S3-compatible object storage client implementing provider.Backend.
 type Client struct {
-	providerName         string
 	endpoint             string
 	baseURL              *url.URL
 	region               string
@@ -47,13 +46,13 @@ type Client struct {
 	rateLimitQPS         float64
 	listVersion          string
 	etagMD5Mode          string
-	disableHTTP2         bool
 	singleCopyLimit      int64
 
 	listVersionMu       sync.Mutex
 	resolvedListVersion string
 
 	httpClient *http.Client
+	ownsHTTP   bool
 	limiter    *tokenBucket
 	pacer      *provider.AdaptivePacer
 	now        func() time.Time
@@ -145,7 +144,8 @@ func NewClient(opts Options) (*Client, error) {
 	}
 
 	httpClient := opts.HTTPClient
-	if httpClient == nil {
+	ownsHTTP := httpClient == nil
+	if ownsHTTP {
 		httpClient, err = provider.NewHTTPClientWithOptions(provider.HTTPClientOptions{
 			ProxyURL:           opts.ProxyURL,
 			InsecureSkipVerify: opts.InsecureSkipVerify,
@@ -157,7 +157,6 @@ func NewClient(opts Options) (*Client, error) {
 	}
 
 	return &Client{
-		providerName:         providerName,
 		endpoint:             endpoint,
 		baseURL:              baseURL,
 		region:               region,
@@ -177,9 +176,9 @@ func NewClient(opts Options) (*Client, error) {
 		rateLimitQPS:         opts.RateLimitQPS,
 		listVersion:          listVersion,
 		etagMD5Mode:          etagMD5Mode,
-		disableHTTP2:         opts.DisableHTTP2,
 		singleCopyLimit:      defaultSingleCopyLimit,
 		httpClient:           httpClient,
+		ownsHTTP:             ownsHTTP,
 		limiter:              newTokenBucket(opts.RateLimitQPS),
 		pacer:                opts.Pacer,
 		now:                  time.Now,
@@ -281,12 +280,28 @@ func resolveForcePathStyle(explicit *bool, providerName string, baseURL *url.URL
 
 	switch prov {
 	case "aws", "amazon", "alibaba", "aliyun", "oss", "tencent", "tencentcos", "cos",
-		"huawei", "obs", "backblaze", "b2", "wasabi", "digitalocean":
+		"huawei", "huaweiobs", "obs", "backblaze", "b2", "wasabi", "digitalocean":
 		return false
 	}
 
 	// Custom self-hosted / non-AWS domains default safely to path-style.
 	return true
+}
+
+func (c *Client) parseObjectETag(rawETag, objectSSE string) (string, provider.HashAlgo, string) {
+	sse := strings.TrimSpace(objectSSE)
+	if sse == "" {
+		sse = c.serverSideEncryption
+	}
+	return parseETagWithMode(rawETag, c.etagMD5Mode, sse)
+}
+
+func readResponseBody(resp *http.Response, limit int64) ([]byte, error) {
+	if resp == nil || resp.Body == nil || resp.StatusCode == http.StatusNoContent ||
+		(resp.ContentLength == 0 && resp.Header.Get("Content-Length") == "0") {
+		return nil, nil
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
 
 func (c *Client) doRequest(
@@ -295,6 +310,18 @@ func (c *Client) doRequest(
 	key string,
 	query url.Values,
 	payload []byte,
+	extraHeaders map[string]string,
+) (*http.Response, error) {
+	return c.doRequestWithHash(ctx, method, key, query, payload, "", extraHeaders)
+}
+
+func (c *Client) doRequestWithHash(
+	ctx context.Context,
+	method string,
+	key string,
+	query url.Values,
+	payload []byte,
+	payloadHash string,
 	extraHeaders map[string]string,
 ) (*http.Response, error) {
 	if c.pacer != nil {
@@ -329,8 +356,9 @@ func (c *Client) doRequest(
 	}
 	req.Header.Set("User-Agent", c.userAgent)
 
-	payloadHash := emptyPayloadSHA256
-	if len(payload) > 0 {
+	if len(payload) == 0 {
+		payloadHash = emptyPayloadSHA256
+	} else if payloadHash == "" {
 		payloadHash = sha256Hex(payload)
 	}
 
@@ -352,7 +380,7 @@ func (c *Client) doRequest(
 	}
 	if c.pacer != nil {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), c.now())
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), c.now())
 			c.pacer.OnRateLimit(retryAfter)
 		} else if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			c.pacer.OnSuccess()
@@ -396,7 +424,7 @@ func (c *Client) parseErrorResponse(op string, resp *http.Response, body []byte)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		return &provider.RateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
+			RetryAfter: provider.ParseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
 			Message:    apiErr.Error(),
 		}
 	}
@@ -410,7 +438,7 @@ func (c *Client) parseErrorResponse(op string, resp *http.Response, body []byte)
 	case "SlowDown", "RequestLimitExceeded", "Throttling", "ThrottlingException",
 		"TooManyRequests", "ServiceUnavailable":
 		return &provider.RateLimitError{
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
+			RetryAfter: provider.ParseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
 			Message:    apiErr.Error(),
 		}
 	case "NoSuchKey", "NoSuchBucket", "NotFound":
@@ -565,7 +593,7 @@ func (c *Client) listPageV1(
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, readErr := readResponseBody(resp, 16<<20)
 	if readErr != nil {
 		return nil, fmt.Errorf("s3: read ListObjectsV1 response: %w", readErr)
 	}
@@ -617,7 +645,7 @@ func (c *Client) fetchListObjectsV2(
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, readErr := readResponseBody(resp, 16<<20)
 	if readErr != nil {
 		return nil, fmt.Errorf("s3: read ListObjectsV2 response: %w", readErr)
 	}
@@ -657,7 +685,7 @@ func (c *Client) listAllObjects(ctx context.Context, prefix string) ([]provider.
 			if obj.Key == "" {
 				continue
 			}
-			etag, hashAlgo, hashVal := parseETagWithMode(obj.ETag, c.etagMD5Mode, obj.ServerSideEncryption)
+			etag, hashAlgo, hashVal := c.parseObjectETag(obj.ETag, obj.ServerSideEncryption)
 			objects = append(objects, provider.RemoteEntry{
 				Name:     path.Base(obj.Key),
 				RelPath:  obj.Key,
@@ -710,10 +738,7 @@ func (c *Client) headObject(ctx context.Context, key string) (provider.RemoteEnt
 	if strings.TrimSpace(resp.Header.Get("X-Amz-Server-Side-Encryption-Customer-Algorithm")) != "" {
 		serverSideEncryption += " sse-c"
 	}
-	if serverSideEncryption == "" {
-		serverSideEncryption = c.serverSideEncryption
-	}
-	etag, hashAlgo, hashVal := parseETagWithMode(resp.Header.Get("ETag"), c.etagMD5Mode, serverSideEncryption)
+	etag, hashAlgo, hashVal := c.parseObjectETag(resp.Header.Get("ETag"), serverSideEncryption)
 	modTime := parseS3Time(resp.Header.Get("Last-Modified"))
 
 	return provider.RemoteEntry{
@@ -739,7 +764,7 @@ func (c *Client) putObject(ctx context.Context, key string, data []byte, content
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, _ := readResponseBody(resp, 256<<10)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", c.parseErrorResponse("PutObject", resp, body)
 	}
@@ -758,7 +783,7 @@ func (c *Client) getObject(ctx context.Context, key string, offset int64) (io.Re
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		body, _ := readResponseBody(resp, 256<<10)
 		_ = resp.Body.Close()
 		return nil, c.parseErrorResponse("GetObject", resp, body)
 	}
@@ -781,11 +806,79 @@ func (c *Client) deleteObject(ctx context.Context, key string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, _ := readResponseBody(resp, 256<<10)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
 	return c.parseErrorResponse("DeleteObject", resp, body)
+}
+
+func (c *Client) deleteObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	reqBody := deleteObjectsRequest{
+		Quiet:   true,
+		Objects: make([]deleteObjectsObject, len(keys)),
+	}
+	for i, k := range keys {
+		reqBody.Objects[i] = deleteObjectsObject{Key: k}
+	}
+	payload, err := xml.Marshal(reqBody)
+	if err != nil {
+		return fmt.Errorf("s3: marshal DeleteObjects XML: %w", err)
+	}
+	sum := md5.Sum(payload)
+	headers := map[string]string{
+		"Content-Type": "application/xml",
+		"Content-MD5":  base64.StdEncoding.EncodeToString(sum[:]),
+	}
+	resp, err := c.doRequest(ctx, http.MethodPost, "", url.Values{"delete": {""}}, payload, headers)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, readErr := readResponseBody(resp, 2<<20)
+	if readErr != nil {
+		return fmt.Errorf("s3: read DeleteObjects response: %w", readErr)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return c.parseErrorResponse("DeleteObjects", resp, body)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var envelope struct {
+		XMLName xml.Name
+	}
+	if err := xml.Unmarshal(body, &envelope); err != nil {
+		return fmt.Errorf("s3: decode DeleteObjects XML: %w", err)
+	}
+	if strings.EqualFold(envelope.XMLName.Local, "Error") {
+		return c.parseErrorResponse("DeleteObjects", resp, body)
+	}
+	var result deleteObjectsResult
+	if err := xml.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("s3: decode DeleteObjects XML: %w", err)
+	}
+	for _, item := range result.Errors {
+		code := strings.TrimSpace(item.Code)
+		if code == "NoSuchKey" {
+			continue
+		}
+		return c.parseErrorResponse("DeleteObjects", resp, []byte(fmt.Sprintf(
+			"<Error><Code>%s</Code><Message>%s</Message></Error>",
+			xmlEscape(code),
+			xmlEscape(strings.TrimSpace(item.Key+": "+item.Message)),
+		)))
+	}
+	return nil
+}
+
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
 }
 
 func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey, sourceETag string) error {
@@ -799,7 +892,7 @@ func (c *Client) copyObjectSingle(ctx context.Context, srcKey, dstKey, sourceETa
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, err := readResponseBody(resp, 256<<10)
 	if err != nil {
 		return fmt.Errorf("s3: read CopyObject response: %w", err)
 	}
@@ -833,7 +926,7 @@ func (c *Client) deleteObjectIfMatch(ctx context.Context, key, etag string) erro
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, _ := readResponseBody(resp, 256<<10)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}

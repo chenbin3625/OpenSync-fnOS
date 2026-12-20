@@ -27,6 +27,35 @@ import (
 )
 
 func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+	if err := run(); err != nil {
+		slog.Error("opensync failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func parseGatewayIDs(uidRaw, gidRaw string) (uint32, int64, error) {
+	uidStr := strings.TrimSpace(uidRaw)
+	gidStr := strings.TrimSpace(gidRaw)
+	uid, uidErr := strconv.ParseUint(uidStr, 10, 32)
+	if uidErr != nil {
+		return 0, -1, fmt.Errorf("parse gateway UID %q: %w", uidRaw, uidErr)
+	}
+	var gid int64
+	if gidStr == "-1" {
+		gid = -1
+	} else {
+		parsedGID, gidErr := strconv.ParseUint(gidStr, 10, 32)
+		if gidErr != nil {
+			return 0, -1, fmt.Errorf("parse gateway GID %q: %w", gidRaw, gidErr)
+		}
+		gid = int64(parsedGID)
+	}
+	return uint32(uid), gid, nil
+}
+
+func run() (err error) {
 	var (
 		socketPath    string
 		gatewayUID    string
@@ -61,44 +90,63 @@ func main() {
 
 	if showVersion {
 		fmt.Printf("opensync %s (commit=%s built=%s)\n", config.Version, config.Commit, config.BuildTime)
-		return
+		return nil
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	slog.SetDefault(logger)
-	if !devMode && strings.TrimSpace(socketPath) == "" {
-		slog.Error("production mode requires the fnOS gateway Unix socket")
-		os.Exit(1)
+	var uid uint32
+	var gid int64 = -1
+	if !devMode {
+		if strings.TrimSpace(socketPath) == "" {
+			return errors.New("production mode requires the fnOS gateway Unix socket")
+		}
+		var parseErr error
+		uid, gid, parseErr = parseGatewayIDs(gatewayUID, gatewayGID)
+		if parseErr != nil {
+			slog.Error("invalid gateway socket identities", "gateway_uid", gatewayUID, "gateway_gid", gatewayGID, "err", parseErr)
+			return fmt.Errorf("invalid gateway socket identities: %w", parseErr)
+		}
+		if uid != 0 && uid != uint32(os.Geteuid()) && gid < 0 {
+			return errors.New("invalid gateway socket identities; a separate non-root gateway UID needs a shared GID")
+		}
 	}
-	uid, uidErr := strconv.ParseUint(gatewayUID, 10, 32)
-	gid, gidErr := strconv.ParseInt(gatewayGID, 10, 32)
-	if !devMode && (uidErr != nil || gidErr != nil || gid < -1 || (uid != 0 && uid != uint64(os.Geteuid()) && gid < 0)) {
-		slog.Error("invalid gateway socket identities; a separate non-root gateway UID needs a shared GID")
-		os.Exit(1)
-	}
+
+	started := false
+	defer func() {
+		if err == nil && started {
+			slog.Info("opensync stopped")
+		}
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// LIFO defer order guarantees shutdown sequence:
+	// 1. httpServer.Shutdown (with timeout + forced Close)
+	// 2. cancel schedCtx + wait for scheduler.Start goroutine
+	// 3. scheduler.Stop()
+	// 4. apiServer.Close()
+	// 5. st.Close()
+	// 6. stateLock.Close()
 	stateLock, err := lockStateDirectory(dataDir)
 	if err != nil {
-		slog.Error("failed to lock data directory", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("lock data directory: %w", err)
 	}
 	if stateLock != nil {
-		defer stateLock.Close()
+		defer func() {
+			if cerr := stateLock.Close(); cerr != nil {
+				slog.Error("failed to close state lock", "err", cerr)
+			}
+		}()
 	}
 
 	cipher, err := config.LoadOrCreateCipher(filepath.Join(etcDir, "master.key"))
 	if err != nil {
-		slog.Error("failed to initialize master key", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize master key: %w", err)
 	}
 
 	st, err := store.Open(ctx, filepath.Join(dataDir, "state.db"))
 	if err != nil {
-		slog.Error("failed to open sqlite store", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("open sqlite store: %w", err)
 	}
 	defer func() {
 		if cerr := st.Close(); cerr != nil {
@@ -112,8 +160,7 @@ func main() {
 	if stateLock != nil {
 		recovered, err := st.RecoverInterruptedRuns(ctx)
 		if err != nil {
-			slog.Error("failed to recover interrupted runs", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("recover interrupted runs: %w", err)
 		}
 		if recovered != 0 {
 			slog.Info("recovered interrupted sync runs", "count", recovered)
@@ -159,9 +206,9 @@ func main() {
 			return settings.ProxyURL
 		},
 		func(remoteID string, revision int64, expected, changes map[string]string) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			uctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			return st.UpdateRemoteConfig(ctx, cipher, remoteID, revision, expected, changes)
+			return st.UpdateRemoteConfig(uctx, cipher, remoteID, revision, expected, changes)
 		},
 	)
 
@@ -182,17 +229,7 @@ func main() {
 		engine.WithUploadResumeDir(filepath.Join(dataDir, "upload_resume")),
 	)
 	apiServer.SetRuntime(factory, scheduler)
-
-	if err := scheduler.Start(ctx); err != nil {
-		slog.Error("failed to start sync scheduler", "err", err)
-		os.Exit(1)
-	}
 	defer scheduler.Stop()
-
-	apiServer.StartMaintenanceLoop(ctx)
-	apiServer.StartAutomaticBackupLoop(ctx)
-	apiServer.StartNotificationLoop(ctx)
-	apiServer.StartUpdateCheckLoop(ctx)
 
 	httpServer := &http.Server{
 		Handler:           apiServer.Handler(),
@@ -202,47 +239,135 @@ func main() {
 
 	var ln net.Listener
 	if !devMode {
-		ln, err = listenGateway(socketPath, uint32(uid), int(gid))
+		ln, err = listenGateway(socketPath, uid, gid)
 		if err != nil {
-			slog.Error("failed to listen unix socket", "path", socketPath, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("listen unix socket %q: %w", socketPath, err)
 		}
-		slog.Info("opensync listening on unix socket", "socket", socketPath, "gateway_uid", uid, "version", config.Version)
+		slog.Info("opensync listening on unix socket", "socket", socketPath, "gateway_uid", uid, "gateway_gid", gid, "version", config.Version)
 	} else {
 		ln, err = net.Listen("tcp", listenAddr)
 		if err != nil {
-			slog.Error("failed to listen tcp", "addr", listenAddr, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("listen tcp %q: %w", listenAddr, err)
 		}
 		slog.Info("opensync listening on tcp", "addr", listenAddr, "dev", devMode, "version", config.Version)
 	}
 
+	started = true
+	return runLifecycle(ctx, lifecycleHooks{
+		serve:          func() error { return httpServer.Serve(ln) },
+		shutdownHTTP: func(shutdownCtx context.Context) error {
+			apiServer.CloseWS()
+			return httpServer.Shutdown(shutdownCtx)
+		},
+		forceCloseHTTP: httpServer.Close,
+		startScheduler: scheduler.Start,
+		startLoops: func(loopCtx context.Context) {
+			apiServer.StartMaintenanceLoop(loopCtx)
+			apiServer.StartAutomaticBackupLoop(loopCtx)
+			apiServer.StartNotificationLoop(loopCtx)
+			apiServer.StartUpdateCheckLoop(loopCtx)
+		},
+	})
+}
+
+type lifecycleHooks struct {
+	serve          func() error
+	shutdownHTTP   func(context.Context) error
+	forceCloseHTTP func() error
+	startScheduler func(context.Context) error
+	startLoops     func(context.Context)
+	stopScheduler  func()
+	closeAPI       func()
+	closeStore     func() error
+	closeLock      func() error
+}
+
+func runLifecycle(ctx context.Context, hooks lifecycleHooks) error {
+	// LIFO defer order guarantees:
+	// 1. shutdownHTTP (with timeout + forceCloseHTTP)
+	// 2. cancel schedCtx + wait for startScheduler goroutine
+	// 3. stopScheduler
+	// 4. closeAPI
+	// 5. closeStore
+	// 6. closeLock
+	if hooks.closeLock != nil {
+		defer func() {
+			if cerr := hooks.closeLock(); cerr != nil {
+				slog.Error("failed to close state lock", "err", cerr)
+			}
+		}()
+	}
+	if hooks.closeStore != nil {
+		defer func() {
+			if cerr := hooks.closeStore(); cerr != nil {
+				slog.Error("failed to close sqlite store", "err", cerr)
+			}
+		}()
+	}
+	if hooks.closeAPI != nil {
+		defer hooks.closeAPI()
+	}
+	if hooks.stopScheduler != nil {
+		defer hooks.stopScheduler()
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
-		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		defer close(errCh)
+		if serveErr := hooks.serve(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
-		close(errCh)
 	}()
 
-	select {
-	case <-ctx.Done():
-		slog.Info("shutting down gracefully...")
-	case err := <-errCh:
-		if err != nil {
-			slog.Error("http server terminated unexpectedly", "err", err)
-			os.Exit(1)
+	schedCtx, cancelSched := context.WithCancel(context.WithoutCancel(ctx))
+	schedDone := make(chan error, 1)
+	schedWaited := false
+	defer func() {
+		cancelSched()
+		if !schedWaited {
+			<-schedDone
+		}
+	}()
+	defer func() {
+		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer httpCancel()
+		if serr := hooks.shutdownHTTP(httpShutdownCtx); serr != nil {
+			slog.Error("graceful http shutdown error; forcing close", "err", serr)
+			if hooks.forceCloseHTTP != nil {
+				_ = hooks.forceCloseHTTP()
+			}
+		}
+		<-errCh
+	}()
+
+	// Start the scheduler after binding and serving the socket so /healthz and
+	// app.sock readiness are never blocked by startup filesystem sweeps.
+	go func() {
+		schedDone <- hooks.startScheduler(schedCtx)
+	}()
+
+	var activeSchedDone <-chan error = schedDone
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Info("shutting down gracefully...")
+			return nil
+		case serveErr := <-errCh:
+			if serveErr != nil {
+				return fmt.Errorf("http server terminated unexpectedly: %w", serveErr)
+			}
+			return nil
+		case startErr := <-activeSchedDone:
+			schedWaited = true
+			activeSchedDone = nil
+			if startErr != nil {
+				return fmt.Errorf("start sync scheduler: %w", startErr)
+			}
+			if ctx.Err() == nil && hooks.startLoops != nil {
+				hooks.startLoops(schedCtx)
+			}
 		}
 	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	scheduler.Stop()
-	apiServer.Close()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		slog.Error("graceful shutdown error", "err", err)
-	}
-	slog.Info("opensync stopped")
 }
 
 func envOr(key, fallback string) string {

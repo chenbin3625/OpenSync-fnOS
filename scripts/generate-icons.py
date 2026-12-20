@@ -100,16 +100,15 @@ def sd_cloud(x: float, y: float) -> float:
 
 
 def blend_over(
-    dst_r: float, dst_g: float, dst_b: float, dst_a: float,
+    dst_r: float, dst_g: float, dst_b: float,
     src_r: float, src_g: float, src_b: float, src_a: float,
-) -> tuple[float, float, float, float]:
-    out_a = src_a + dst_a * (1.0 - src_a)
-    if out_a <= 1e-6:
-        return 0.0, 0.0, 0.0, 0.0
-    out_r = (src_r * src_a + dst_r * dst_a * (1.0 - src_a)) / out_a
-    out_g = (src_g * src_a + dst_g * dst_a * (1.0 - src_a)) / out_a
-    out_b = (src_b * src_a + dst_b * dst_a * (1.0 - src_a)) / out_a
-    return out_r, out_g, out_b, out_a
+) -> tuple[float, float, float]:
+    inv_a = 1.0 - src_a
+    return (
+        src_r * src_a + dst_r * inv_a,
+        src_g * src_a + dst_g * inv_a,
+        src_b * src_a + dst_b * inv_a,
+    )
 
 
 def render_icon(size: int) -> bytes:
@@ -163,7 +162,7 @@ def render_icon(size: int) -> bytes:
             d_shadow = sd_cloud(x, y - 0.045)
             shadow_alpha = (1.0 - smoothstep(-0.02, 0.09, d_shadow)) * 0.22
             if shadow_alpha > 0.0:
-                r, gr, b, _ = blend_over(r, gr, b, 1.0, 8.0, 32.0, 96.0, shadow_alpha)
+                r, gr, b = blend_over(r, gr, b, 8.0, 32.0, 96.0, shadow_alpha)
 
             # 3. Crisp white cloud emblem.
             d_cloud = sd_cloud(x, y)
@@ -174,7 +173,7 @@ def render_icon(size: int) -> bytes:
                 cr = 255.0 - 8.0 * cy_t
                 cg = 255.0 - 5.0 * cy_t
                 cb = 255.0
-                r, gr, b, _ = blend_over(r, gr, b, 1.0, cr, cg, cb, cloud_alpha)
+                r, gr, b = blend_over(r, gr, b, cr, cg, cb, cloud_alpha)
 
             # 4. Bidirectional circular sync emblem centered inside the cloud.
             d_sync = min(
@@ -185,7 +184,7 @@ def render_icon(size: int) -> bytes:
             )
             sync_alpha = 1.0 - smoothstep(-edge, edge, d_sync)
             if sync_alpha > 0.0:
-                r, gr, b, _ = blend_over(r, gr, b, 1.0, 27.0, 102.0, 226.0, sync_alpha)
+                r, gr, b = blend_over(r, gr, b, 27.0, 102.0, 226.0, sync_alpha)
 
             raw.extend((
                 int(clamp(round(r), 0, 255)),

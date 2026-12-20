@@ -62,7 +62,6 @@ type healthTask struct {
 	ConsecutiveFailures int    `json:"consecutive_failures"`
 	PendingCount        *int   `json:"pending_count"`
 	LongTimeWithoutSync bool   `json:"long_time_without_sync"`
-	LastError           string `json:"last_error,omitempty"`
 }
 
 type healthReport struct {
@@ -298,10 +297,14 @@ func newAlert(eventType, key, title, message string) store.NotificationEvent {
 }
 
 func (s *Server) refreshPersistentAlerts(ctx context.Context) error {
-	settings, settingsErr := s.loadNotificationSettings(ctx)
-	if settingsErr != nil {
-		return settingsErr
+	settings, err := s.loadNotificationSettings(ctx)
+	if err != nil {
+		return err
 	}
+	return s.refreshPersistentAlertsWithSettings(ctx, settings)
+}
+
+func (s *Server) refreshPersistentAlertsWithSettings(ctx context.Context, settings notificationSettings) error {
 	remotes, err := s.store.ListRemotes(ctx, s.cipher)
 	if err != nil {
 		return err
@@ -442,7 +445,7 @@ func (s *Server) handleHealthReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "HEALTH_REPORT_FAILED", err.Error())
 		return
 	}
-	remotes, err := s.store.ListRemotes(ctx, s.cipher)
+	remotes, err := s.store.ListRemoteMetadata(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "HEALTH_REPORT_FAILED", err.Error())
 		return
@@ -538,7 +541,7 @@ func getCredentialExpiry(remote store.Remote, now time.Time) credentialExpiry {
 			expiry = token.Expiry
 			result.AutoRefresh = token.Refresh != ""
 		}
-	case "aliyundrive", "baidupan", "cloud189", "pan115", "pan123", "pikpak", "wopan", "xunlei", "guangyapan":
+	case "aliyundrive", "baidupan", "cloud139", "cloud189", "pan115", "pan123", "pikpak", "wopan", "xunlei", "guangyapan":
 		expiry, _ = time.Parse(time.RFC3339, remote.Config["token_expires_at"])
 		result.AutoRefresh = remote.Config["refresh_token"] != "" || remote.Driver == "pan123" && remote.Config["client_id"] != "" && remote.Config["client_secret"] != ""
 	}
@@ -689,7 +692,7 @@ func (s *Server) handlePutAutomaticBackup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	select {
-	case s.notificationWake <- struct{}{}:
+	case s.autoBackupWake <- struct{}{}:
 	default:
 	}
 	writeData(w, http.StatusOK, map[string]bool{"saved": true})
@@ -782,7 +785,9 @@ func (s *Server) runAutomaticBackup(ctx context.Context, scheduled bool) (backup
 		return backup, err
 	}
 	defer clear(plain)
+	s.backupCryptoMu.Lock()
 	sealed, err := config.SealBackup(passphrase, plain)
+	s.backupCryptoMu.Unlock()
 	if err != nil {
 		return backup, err
 	}
@@ -797,6 +802,7 @@ func (s *Server) runAutomaticBackup(ctx context.Context, scheduled bool) (backup
 		return backup, err
 	}
 	defer root.Remove(tempName)
+	expectedHash := sha256.Sum256(sealed)
 	_, writeErr := file.Write(sealed)
 	if writeErr == nil {
 		writeErr = file.Sync()
@@ -804,13 +810,19 @@ func (s *Server) runAutomaticBackup(ctx context.Context, scheduled bool) (backup
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return backup, err
 	}
-	written, err := root.ReadFile(tempName)
+	// Stream-verify the written ciphertext matches what was sealed, avoiding a
+	// second 64 MiB Argon2id key derivation and full read-back allocation.
+	readBack, err := root.Open(tempName)
 	if err != nil {
 		return backup, err
 	}
-	verified, err := config.OpenBackup(passphrase, written)
-	defer clear(verified)
-	if err != nil || sha256.Sum256(verified) != sha256.Sum256(plain) {
+	verifyHasher := sha256.New()
+	writtenSize, copyErr := io.Copy(verifyHasher, readBack)
+	closeErr := readBack.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return backup, err
+	}
+	if writtenSize != int64(len(sealed)) || !strings.EqualFold(hex.EncodeToString(verifyHasher.Sum(nil)), hex.EncodeToString(expectedHash[:])) {
 		return backup, errors.New("备份写入校验失败")
 	}
 	if err := ctx.Err(); err != nil {
@@ -832,8 +844,7 @@ func (s *Server) runAutomaticBackup(ctx context.Context, scheduled bool) (backup
 	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
 		return backup, err
 	}
-	hash := sha256.Sum256(written)
-	backup = store.AutomaticBackup{ID: id, Path: filepath.Join(path, name), SizeBytes: int64(len(written)), Checksum: hex.EncodeToString(hash[:]), CreatedAt: time.Now().Unix()}
+	backup = store.AutomaticBackup{ID: id, Path: filepath.Join(path, name), SizeBytes: writtenSize, Checksum: hex.EncodeToString(expectedHash[:]), CreatedAt: time.Now().Unix()}
 	success := settings
 	success.LastSuccessAt, success.LastError, success.ConfigFingerprint = backup.CreatedAt, "", encryptedFingerprint
 	if err := s.store.RecordAutomaticBackup(ctx, backup, success); err != nil {
@@ -856,16 +867,20 @@ func (s *Server) runAutomaticBackup(ctx context.Context, scheduled bool) (backup
 		name := filepath.Base(entry.Path)
 		info, err := root.Lstat(name)
 		if err == nil && info.Mode().IsRegular() && info.Size() == entry.SizeBytes {
-			data, err := root.ReadFile(name)
-			sum := sha256.Sum256(data)
-			if err != nil {
+			oldFile, openErr := root.Open(name)
+			if openErr != nil {
+				return backup, openErr
+			}
+			hasher := sha256.New()
+			_, hashErr := io.Copy(hasher, oldFile)
+			closeErr := oldFile.Close()
+			if err := errors.Join(hashErr, closeErr); err != nil {
 				return backup, err
 			}
-			if hex.EncodeToString(sum[:]) == entry.Checksum {
-				err = root.Remove(name)
-			}
-			if err != nil {
-				return backup, err
+			if hex.EncodeToString(hasher.Sum(nil)) == entry.Checksum {
+				if err := root.Remove(name); err != nil {
+					return backup, err
+				}
 			}
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return backup, err
@@ -906,15 +921,22 @@ func backupFingerprint(payload configBackupPayload) (string, error) {
 }
 
 func (s *Server) StartAutomaticBackupLoop(ctx context.Context) {
+	loopCtx, cancel := s.loopContext(ctx)
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
+		defer cancel()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		for ctx.Err() == nil {
-			_, _ = s.runAutomaticBackup(ctx, true)
+		for loopCtx.Err() == nil {
+			runCtx, runCancel := context.WithTimeout(loopCtx, 2*time.Minute)
+			_, _ = s.runAutomaticBackup(runCtx, true)
+			runCancel()
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
+			case <-s.autoBackupWake:
 			}
 		}
 	}()

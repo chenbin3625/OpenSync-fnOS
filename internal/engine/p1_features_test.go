@@ -812,7 +812,7 @@ func TestStartupAndScanPreserveInterruptedSwap(t *testing.T) {
 	writeLocalFile(t, root, name, "only copy")
 	sched := NewScheduler(newMockStateStore(), newMockBackend(provider.Capabilities{}), nil)
 	sched.tasks["task"] = &taskRuntime{spec: TaskSpec{LocalPath: root}}
-	sched.sweepStartupTempFiles()
+	sched.sweepStartupTempFiles(context.Background())
 	if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != "only copy" {
 		t.Errorf("swap data = %q, %v", got, err)
 	}

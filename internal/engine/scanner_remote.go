@@ -73,7 +73,8 @@ func scanRemoteRetry(ctx context.Context, backend provider.Backend, fn func() er
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < scanRemoteMaxAttempts; attempt++ {
+	maxAttempts := scanRemoteMaxAttempts
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			delay := provider.JitterDuration(scanRemoteBaseBackoff * time.Duration(1<<(attempt-1)))
 			if errors.Is(lastErr, provider.ErrRateLimited) {
@@ -98,6 +99,16 @@ func scanRemoteRetry(ctx context.Context, backend provider.Backend, fn func() er
 			return nil
 		}
 		lastErr = pacer.RecordRateLimit(err)
+		if errors.Is(lastErr, provider.ErrRateLimited) {
+			if rateLimitDelay(pacer, lastErr) > provider.MaxInlineRetryAfter {
+				return lastErr
+			}
+			// Providers with a shared pacer already performed inner HTTP retries;
+			// cap scanner-level retries on 429 to avoid multiplicative retry storms.
+			if pacer != nil && maxAttempts > 2 {
+				maxAttempts = 2
+			}
+		}
 		if !isScanRetryableError(err) {
 			return err
 		}
@@ -266,6 +277,7 @@ func scanRemotePartialDirsWithIssues(
 	var issues []PathIssue
 
 	checked := make(map[string]bool, len(dirtyDirs))
+	targets := make([]bfsRemoteDir, 0, len(dirtyDirs))
 	for _, rawDirArg := range dirtyDirs {
 		dir := NormalizeRelPathNFC(NormalizeRelPath(rawDirArg), normalizeNFC)
 		if checked[dir] {
@@ -281,14 +293,59 @@ func scanRemotePartialDirsWithIssues(
 			}
 			rawDir = dirEntry.ActualPath()
 		}
+		targets = append(targets, bfsRemoteDir{rawDir: rawDir, logicalDir: dir})
+	}
+	if len(targets) == 0 {
+		return out, issues, nil
+	}
 
-		var rawItems []provider.RemoteEntry
-		err := scanRemoteRetry(ctx, backend, func() error {
-			var lerr error
-			rawItems, lerr = backend.List(ctx, rawDir)
-			return lerr
-		})
-		if err != nil {
+	// Sort shallowest-first so a missing parent prunes descendants without redundant updates.
+	slices.SortFunc(targets, func(a, b bfsRemoteDir) int {
+		da := 0
+		if a.logicalDir != "" {
+			da = strings.Count(a.logicalDir, "/") + 1
+		}
+		db := 0
+		if b.logicalDir != "" {
+			db = strings.Count(b.logicalDir, "/") + 1
+		}
+		if da != db {
+			return da - db
+		}
+		return strings.Compare(a.logicalDir, b.logicalDir)
+	})
+
+	// Pre-index direct children for all target directories in one pass.
+	targetSet := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		targetSet[t.logicalDir] = struct{}{}
+	}
+	prevDirectByDir := make(map[string]map[string]RemoteEntry, len(targets))
+	for p, e := range out {
+		parent := ParentPath(p)
+		if _, want := targetSet[parent]; !want {
+			continue
+		}
+		if prevDirectByDir[parent] == nil {
+			prevDirectByDir[parent] = make(map[string]RemoteEntry)
+		}
+		prevDirectByDir[parent][p] = e
+	}
+
+	workers := remoteListConcurrency(backend, caps)
+	listed, listErrs, fatalErr := listRemoteDirBatchAllowNotFound(ctx, backend, targets, workers)
+	if fatalErr != nil {
+		return nil, issues, fatalErr
+	}
+
+	prunedDirs := make(map[string]struct{})
+	for i, target := range targets {
+		dir := target.logicalDir
+		rawDir := target.rawDir
+		if dir != "" && len(prunedDirs) > 0 && hasDirInSet(dir, prunedDirs) {
+			continue
+		}
+		if err := listErrs[i]; err != nil {
 			if errors.Is(err, provider.ErrNotFound) && dir != "" {
 				delete(out, dir)
 				prefix := dir + "/"
@@ -297,67 +354,37 @@ func scanRemotePartialDirsWithIssues(
 						delete(out, p)
 					}
 				}
+				prunedDirs[dir] = struct{}{}
 				continue
 			}
 			return nil, issues, fmt.Errorf("list remote %q: %w", rawDir, err)
 		}
 
-		filtered, err := normalizeListedItems(rawDir, rawItems, caps, false)
+		filtered, resolved, conflictRels, dirIssues, err := processRemoteDirListing(
+			ctx, backend, caps, ignore, baseline, out, sizeFilter, normalizeNFC, false, recoverSwaps,
+			rawDir, dir, listed[i],
+		)
 		if err != nil {
 			return nil, issues, err
 		}
-		var resolved map[string]string
-		if !recoverSwaps {
-			for _, item := range filtered {
-				if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
-					return nil, issues, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行同步", item.RelPath)
-				}
-			}
-		} else {
-			var swapIssues []PathIssue
-			resolved, swapIssues, err = recoverRemoteSwaps(ctx, backend, rawDir, dir, filtered, baseline, out, sizeFilter, normalizeNFC)
-			if err != nil {
-				return nil, issues, err
-			}
-			if len(swapIssues) > 0 {
+		if len(dirIssues) > 0 {
+			issues = append(issues, dirIssues...)
+			if hasUnresolvedSwapIssue(dirIssues) {
 				// The target of an unresolved swap is unknown, so keep the whole
 				// directory's cached state and let the next pass reconcile it.
-				issues = append(issues, swapIssues...)
 				continue
 			}
 		}
 
-		conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
-		if len(conflicts) > 0 {
-			issues = append(issues, conflicts...)
-		}
-		conflictRels := make(map[string]bool, len(conflicts))
-		for _, issue := range conflicts {
-			conflictRels[issue.RelPath] = true
-		}
-
-		// Record previous direct children of dir so removed files/subdirs can be pruned.
-		prevDirect := make(map[string]RemoteEntry)
-		for p, e := range out {
-			if ParentPath(p) == dir {
-				prevDirect[p] = e
-			}
-		}
+		prevDirect := prevDirectByDir[dir]
 		seenNow := make(map[string]bool, len(filtered))
 		for _, it := range filtered {
 			rawRel := it.RelPath
 			rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
 			if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
-				if _, ok := resolved[rawRel]; ok {
-					continue
-				}
-				// recoverRemoteSwaps reports every unresolvable swap above.
 				continue
 			}
-			if isReservedRemotePath(rel) {
-				continue
-			}
-			if ignore != nil && ignore.skipScan(rel, it.IsDir) {
+			if isReservedRemotePath(rel) || (ignore != nil && ignore.skipScan(rel, it.IsDir)) {
 				continue
 			}
 			if conflictRels[rel] {
@@ -368,9 +395,9 @@ func scanRemotePartialDirsWithIssues(
 			seenNow[rel] = true
 			out[rel] = remoteEntryFromListed(rel, rawRel, it, sizeFilter)
 		}
-		for _, target := range resolved {
-			if target != "" {
-				seenNow[target] = true
+		for _, resolvedTarget := range resolved {
+			if resolvedTarget != "" {
+				seenNow[resolvedTarget] = true
 			}
 		}
 		for p, prev := range prevDirect {
@@ -389,6 +416,72 @@ func scanRemotePartialDirsWithIssues(
 		}
 	}
 	return out, issues, nil
+}
+
+func hasUnresolvedSwapIssue(issues []PathIssue) bool {
+	for _, issue := range issues {
+		if issue.Kind == PathIssueUnresolvedSwap {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSwapTempEntries(items []provider.RemoteEntry) bool {
+	for _, item := range items {
+		if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// processRemoteDirListing runs the shared normalization, swap-recovery, and
+// listing conflict detection steps used by both partial and full remote scans.
+func processRemoteDirListing(
+	ctx context.Context,
+	backend provider.Backend,
+	caps provider.Capabilities,
+	ignore *IgnoreMatcher,
+	baseline map[string]BaselineEntry,
+	out map[string]RemoteEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC, keepExcluded, recoverSwaps bool,
+	rawDir, logicalDir string,
+	rawItems []provider.RemoteEntry,
+) (filtered []provider.RemoteEntry, resolved map[string]string, conflictRels map[string]bool, issues []PathIssue, err error) {
+	filtered, err = normalizeListedItems(rawDir, rawItems, caps, keepExcluded)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if !recoverSwaps {
+		if hasSwapTempEntries(filtered) {
+			for _, item := range filtered {
+				if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
+					return nil, nil, nil, nil, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行同步", item.RelPath)
+				}
+			}
+		}
+	} else if hasSwapTempEntries(filtered) {
+		var swapIssues []PathIssue
+		resolved, swapIssues, err = recoverRemoteSwaps(ctx, backend, rawDir, logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if len(swapIssues) > 0 {
+			return filtered, resolved, nil, swapIssues, nil
+		}
+	}
+
+	conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
+	if len(conflicts) > 0 {
+		issues = append(issues, conflicts...)
+		conflictRels = make(map[string]bool, len(conflicts))
+		for _, issue := range conflicts {
+			conflictRels[issue.RelPath] = true
+		}
+	}
+	return filtered, resolved, conflictRels, issues, nil
 }
 
 func normalizeListedItems(dir string, rawItems []provider.RemoteEntry, caps provider.Capabilities, keepExcluded bool) ([]provider.RemoteEntry, error) {
@@ -545,7 +638,25 @@ func applyDeltaChanges(
 		return "", ""
 	}
 
+	pruneSubtree := func(rel string) {
+		prefix := rel + "/"
+		for p, e := range out {
+			if strings.HasPrefix(p, prefix) {
+				delete(out, p)
+				if e.RemoteID != "" {
+					delete(idToPath, e.RemoteID)
+				}
+			}
+		}
+		for id, p := range ignoredIDToPath {
+			if p == rel || strings.HasPrefix(p, prefix) {
+				delete(ignoredIDToPath, id)
+			}
+		}
+	}
+
 	applied := make([]bool, len(changes))
+	newNonEmptyDirs := make(map[string]struct{})
 	for {
 		progress := false
 		blockedID := make(map[string]bool)
@@ -591,20 +702,7 @@ func applyDeltaChanges(
 					delete(ignoredIDToPath, ch.RemoteID)
 				}
 				if isDir {
-					prefix := rel + "/"
-					for p, e := range out {
-						if strings.HasPrefix(p, prefix) {
-							delete(out, p)
-							if e.RemoteID != "" {
-								delete(idToPath, e.RemoteID)
-							}
-						}
-					}
-					for id, p := range ignoredIDToPath {
-						if p == rel || strings.HasPrefix(p, prefix) {
-							delete(ignoredIDToPath, id)
-						}
-					}
+					pruneSubtree(rel)
 				}
 				continue
 			}
@@ -615,7 +713,8 @@ func applyDeltaChanges(
 			}
 
 			var prevParentID string
-			if existingAtRel, ok := out[rel]; ok {
+			existingAtRel, hadExistingAtRel := out[rel]
+			if hadExistingAtRel {
 				if existingAtRel.RemoteID != "" && ch.RemoteID != "" && existingAtRel.RemoteID != ch.RemoteID {
 					return nil, true
 				}
@@ -623,15 +722,35 @@ func applyDeltaChanges(
 					return nil, true
 				}
 				prevParentID = existingAtRel.RemoteParentID
+				// Dir -> File replacement must drop any orphaned descendants.
+				if existingAtRel.EntryType == EntryDir && etype != EntryDir {
+					pruneSubtree(rel)
+				}
 			}
 
 			// Handle remote rename/move identified by stable RemoteID.
+			existedByID := false
 			if ch.RemoteID != "" {
+				if _, wasIgnored := ignoredIDToPath[ch.RemoteID]; wasIgnored && etype == EntryDir {
+					// A previously ignored folder moved or unignored into the tracked
+					// tree may contain untracked descendants.
+					return nil, true
+				}
 				if oldPath, existed := idToPath[ch.RemoteID]; existed && oldPath != rel {
+					existedByID = true
 					oldEntry, hasOld := out[oldPath]
 					oldRaw := oldPath
 					if hasOld {
 						oldRaw = oldEntry.ActualPath()
+					}
+					if hasOld && oldEntry.EntryType == EntryDir {
+						oldPrefix := oldPath + "/"
+						for _, ip := range ignoredIDToPath {
+							if ip == oldPath || strings.HasPrefix(ip, oldPrefix) {
+								// Ignored descendants under oldPath may no longer be ignored under rel.
+								return nil, true
+							}
+						}
 					}
 					if hasOld && ParentPath(oldPath) == ParentPath(rel) && prevParentID == "" {
 						prevParentID = oldEntry.RemoteParentID
@@ -663,6 +782,8 @@ func applyDeltaChanges(
 							}
 						}
 					}
+				} else if existed {
+					existedByID = true
 				}
 			}
 
@@ -673,6 +794,10 @@ func applyDeltaChanges(
 					ignoredIDToPath[ch.RemoteID] = rel
 				}
 				continue
+			}
+
+			if etype == EntryDir && !hadExistingAtRel && !existedByID && ch.Size > 0 {
+				newNonEmptyDirs[rel] = struct{}{}
 			}
 
 			// Ensure ancestor directory records exist for newly introduced nested paths.
@@ -721,6 +846,19 @@ func applyDeltaChanges(
 
 		if !progress {
 			break
+		}
+	}
+
+	// A newly observed folder reporting non-zero size without any children in the
+	// same delta batch likely moved in from outside the sync root; fall back to BFS.
+	if len(newNonEmptyDirs) > 0 {
+		for p := range out {
+			for anc := ParentPath(p); anc != ""; anc = ParentPath(anc) {
+				delete(newNonEmptyDirs, anc)
+			}
+		}
+		if len(newNonEmptyDirs) > 0 {
+			return nil, true
 		}
 	}
 
@@ -797,9 +935,8 @@ func scanRemoteFullBFS(
 ) (map[string]RemoteEntry, []PathIssue, error) {
 	out := make(map[string]RemoteEntry)
 	var issues []PathIssue
-	frontier := []bfsRemoteDir{{}}
 	visited := map[string]bool{"": true}
-	workers := remoteListConcurrency(backend, caps)
+	maxWorkers := remoteListConcurrency(backend, caps)
 	var cachedChildren map[string][]string
 	if reuseDirCache && caps.DirChangeToken != provider.DirChangeTokenNone && len(existing) > 0 {
 		cachedChildren = make(map[string][]string)
@@ -809,34 +946,119 @@ func scanRemoteFullBFS(
 		}
 	}
 
-	for len(frontier) > 0 {
-		listed, err := listRemoteDirBatch(ctx, backend, frontier, workers)
-		if err != nil {
-			if len(frontier) == 1 && frontier[0].rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
-				return out, issues, nil
-			}
-			return nil, issues, err
-		}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-		var next []bfsRemoteDir
-		for i, cur := range frontier {
-			filtered, err := normalizeListedItems(cur.rawDir, listed[i], caps, keepExcluded)
-			if err != nil {
-				return nil, issues, err
+	var (
+		mu          sync.Mutex
+		cond        = sync.NewCond(&mu)
+		queue       = []bfsRemoteDir{{}}
+		pending     = 1
+		firstErr    error
+		missingRoot bool
+		wg          sync.WaitGroup
+	)
+	failLocked := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+			cond.Broadcast()
+		}
+	}
+
+	runWorker := func(id int) {
+		defer wg.Done()
+		for {
+			mu.Lock()
+			for firstErr == nil && workerCtx.Err() == nil && len(queue) == 0 && pending > 0 {
+				cond.Wait()
 			}
-			if !recoverSwaps {
+			if firstErr != nil || workerCtx.Err() != nil || (len(queue) == 0 && pending == 0) {
+				mu.Unlock()
+				return
+			}
+			if id > 0 && id >= remoteListConcurrency(backend, caps) {
+				// Shed excess concurrency dynamically when pacer throttles after 429s;
+				// worker 0 stays active until pending reaches 0.
+				mu.Unlock()
+				return
+			}
+			cur := queue[0]
+			queue = queue[1:]
+			mu.Unlock()
+
+			var rawItems []provider.RemoteEntry
+			err := scanRemoteRetry(workerCtx, backend, func() error {
+				var lerr error
+				rawItems, lerr = backend.List(workerCtx, cur.rawDir)
+				return lerr
+			})
+			if err != nil {
+				mu.Lock()
+				if cur.rawDir == "" && allowMissingRoot && errors.Is(err, provider.ErrNotFound) {
+					missingRoot = true
+					pending--
+					cond.Broadcast()
+					mu.Unlock()
+					return
+				}
+				failLocked(fmt.Errorf("list remote %q: %w", cur.rawDir, err))
+				mu.Unlock()
+				return
+			}
+
+			// Normalize and check conflicts in parallel without holding mu.
+			filtered, normErr := normalizeListedItems(cur.rawDir, rawItems, caps, keepExcluded)
+			if normErr != nil {
+				mu.Lock()
+				failLocked(normErr)
+				mu.Unlock()
+				return
+			}
+
+			var (
+				resolved  map[string]string
+				dirIssues []PathIssue
+				swapErr   error
+			)
+			needSwap := hasSwapTempEntries(filtered)
+			if !recoverSwaps && needSwap {
 				for _, item := range filtered {
 					if strings.HasPrefix(path.Base(item.RelPath), swapTempPrefix) {
-						return nil, issues, fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行同步", item.RelPath)
+						mu.Lock()
+						failLocked(fmt.Errorf("远端存在未完成的覆盖暂存文件 %q，请恢复后再执行同步", item.RelPath))
+						mu.Unlock()
+						return
 					}
 				}
-			} else {
-				resolved, swapIssues, err := recoverRemoteSwaps(ctx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
-				if err != nil {
-					return nil, issues, err
+			}
+
+			var conflicts []PathIssue
+			if !needSwap {
+				conflicts = detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
+			}
+
+			mu.Lock()
+			if firstErr != nil {
+				pending--
+				cond.Broadcast()
+				mu.Unlock()
+				return
+			}
+			if recoverSwaps && needSwap {
+				resolved, dirIssues, swapErr = recoverRemoteSwaps(workerCtx, backend, cur.rawDir, cur.logicalDir, filtered, baseline, out, sizeFilter, normalizeNFC)
+				if swapErr != nil {
+					failLocked(swapErr)
+					pending--
+					cond.Broadcast()
+					mu.Unlock()
+					return
 				}
-				if len(swapIssues) > 0 {
-					issues = append(issues, swapIssues...)
+				if len(dirIssues) > 0 {
+					issues = append(issues, dirIssues...)
+					pending--
+					cond.Broadcast()
+					mu.Unlock()
 					continue
 				}
 				if keepExcluded && len(resolved) > 0 {
@@ -845,15 +1067,15 @@ func scanRemoteFullBFS(
 						return recovered
 					})
 				}
+				conflicts = detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
 			}
-
-			conflicts := detectRemoteListingConflicts(filtered, ignore, normalizeNFC)
 			conflictRels := make(map[string]bool, len(conflicts))
 			for _, issue := range conflicts {
 				issues = append(issues, issue)
 				conflictRels[issue.RelPath] = true
 			}
 
+			added := 0
 			for _, it := range filtered {
 				rawRel := it.RelPath
 				rel := NormalizeRelPathNFC(rawRel, normalizeNFC)
@@ -877,16 +1099,40 @@ func scanRemoteFullBFS(
 				visited[rel] = true
 				if prev, ok := existing[rel]; cachedChildren != nil && ok && prev.ActualPath() == rawRel && sameDirChangeToken(caps, prev, it) {
 					if err := restoreCachedSubtree(rel, out, existing, cachedChildren, sizeFilter); err != nil {
-						return nil, issues, err
+						failLocked(err)
+						pending--
+						cond.Broadcast()
+						mu.Unlock()
+						return
 					}
 					continue
 				}
-				next = append(next, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
+				queue = append(queue, bfsRemoteDir{rawDir: rawRel, logicalDir: rel})
+				added++
 			}
+			pending += added - 1
+			if added > 0 || pending == 0 {
+				cond.Broadcast()
+			}
+			mu.Unlock()
 		}
-		frontier = next
 	}
 
+	wg.Add(maxWorkers)
+	for i := 0; i < maxWorkers; i++ {
+		go runWorker(i)
+	}
+	wg.Wait()
+
+	if missingRoot {
+		return out, issues, nil
+	}
+	if firstErr != nil {
+		return nil, issues, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, issues, err
+	}
 	retainQuarantinedRemoteEntries(out, existing, issues)
 	return out, issues, nil
 }
@@ -937,6 +1183,100 @@ func restoreCachedSubtree(root string, out map[string]RemoteEntry, existing map[
 		}
 	}
 	return nil
+}
+
+// listRemoteDirBatchAllowNotFound lists dirs concurrently while preserving per-dir
+// ErrNotFound results so partial scans can prune missing directories without aborting.
+func listRemoteDirBatchAllowNotFound(ctx context.Context, backend provider.Backend, dirs []bfsRemoteDir, workers int) ([][]provider.RemoteEntry, []error, error) {
+	results := make([][]provider.RemoteEntry, len(dirs))
+	errs := make([]error, len(dirs))
+	if len(dirs) == 0 {
+		return results, errs, nil
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(dirs) {
+		workers = len(dirs)
+	}
+	if workers == 1 {
+		for i, dir := range dirs {
+			var rawItems []provider.RemoteEntry
+			err := scanRemoteRetry(ctx, backend, func() error {
+				var lerr error
+				rawItems, lerr = backend.List(ctx, dir.rawDir)
+				return lerr
+			})
+			if err != nil {
+				if errors.Is(err, provider.ErrNotFound) && dir.logicalDir != "" {
+					errs[i] = err
+					continue
+				}
+				return nil, nil, fmt.Errorf("list remote %q: %w", dir.rawDir, err)
+			}
+			results[i] = rawItems
+		}
+		return results, errs, nil
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	fail := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				dir := dirs[i]
+				var rawItems []provider.RemoteEntry
+				err := scanRemoteRetry(workerCtx, backend, func() error {
+					var lerr error
+					rawItems, lerr = backend.List(workerCtx, dir.rawDir)
+					return lerr
+				})
+				if err != nil {
+					if errors.Is(err, provider.ErrNotFound) && dir.logicalDir != "" {
+						errs[i] = err
+						continue
+					}
+					fail(fmt.Errorf("list remote %q: %w", dir.rawDir, err))
+					return
+				}
+				results[i] = rawItems
+			}
+		}()
+	}
+	for i := range dirs {
+		select {
+		case jobs <- i:
+		case <-workerCtx.Done():
+		}
+		if workerCtx.Err() != nil {
+			break
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return results, errs, nil
 }
 
 // listRemoteDirBatch lists all directories in dirs with at most workers

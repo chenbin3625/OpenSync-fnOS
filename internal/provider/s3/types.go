@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net/http"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
@@ -207,6 +206,27 @@ type s3ResumePart struct {
 	SHA256 string `json:"sha256"`
 }
 
+type deleteObjectsRequest struct {
+	XMLName xml.Name              `xml:"Delete"`
+	Quiet   bool                  `xml:"Quiet"`
+	Objects []deleteObjectsObject `xml:"Object"`
+}
+
+type deleteObjectsObject struct {
+	Key string `xml:"Key"`
+}
+
+type deleteObjectsResult struct {
+	XMLName xml.Name             `xml:"DeleteResult"`
+	Errors  []deleteObjectsError `xml:"Error"`
+}
+
+type deleteObjectsError struct {
+	Key     string `xml:"Key"`
+	Code    string `xml:"Code"`
+	Message string `xml:"Message"`
+}
+
 func cleanRemotePath(p string) string {
 	p = strings.ReplaceAll(p, "\\", "/")
 	if p == "" || p == "/" || p == "." {
@@ -296,20 +316,4 @@ func parseS3Time(raw string) time.Time {
 		return t.UTC()
 	}
 	return time.Time{}
-}
-
-func parseRetryAfter(raw string, now time.Time) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(s); err == nil {
-		if d := t.Sub(now); d > 0 {
-			return d
-		}
-	}
-	return 0
 }

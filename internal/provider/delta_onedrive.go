@@ -35,8 +35,11 @@ type OneDriveDeltaConfig struct {
 // OneDriveDeltaClient fetches incremental OneDrive changes via Microsoft Graph Delta API.
 type OneDriveDeltaClient struct {
 	baseURL     string
+	baseOrigin  *url.URL
 	driveID     string
+	endpoint    string
 	remoteRoot  string
+	rootParts   []string
 	httpClient  *http.Client
 	accessToken string
 	tokenFunc   func(ctx context.Context) (string, error)
@@ -48,12 +51,22 @@ var _ DeltaProvider = (*OneDriveDeltaClient)(nil)
 func NewOneDriveDeltaClient(cfg OneDriveDeltaConfig) *OneDriveDeltaClient {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {
-		switch strings.ToLower(strings.TrimSpace(cfg.Region)) {
-		case OneDriveRegionCN, "21vianet", "china":
+		if norm, err := NormalizeOneDriveRegion(cfg.Region); err == nil && norm == OneDriveRegionCN {
 			baseURL = oneDriveGraphCNBase
-		default:
+		} else {
 			baseURL = oneDriveGraphGlobalBase
 		}
+	}
+	baseOrigin, _ := url.Parse(baseURL)
+	driveID := strings.TrimSpace(cfg.DriveID)
+	endpoint := baseURL + "/me/drive/root/delta"
+	if driveID != "" {
+		endpoint = baseURL + "/drives/" + url.PathEscape(driveID) + "/root/delta"
+	}
+	remoteRoot := normalizeRemotePath(cfg.RemoteRoot)
+	var rootParts []string
+	if remoteRoot != "" {
+		rootParts = strings.Split(remoteRoot, "/")
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -70,12 +83,23 @@ func NewOneDriveDeltaClient(cfg OneDriveDeltaConfig) *OneDriveDeltaClient {
 	}
 	return &OneDriveDeltaClient{
 		baseURL:     baseURL,
-		driveID:     strings.TrimSpace(cfg.DriveID),
-		remoteRoot:  normalizeRemotePath(cfg.RemoteRoot),
+		baseOrigin:  baseOrigin,
+		driveID:     driveID,
+		endpoint:    endpoint,
+		remoteRoot:  remoteRoot,
+		rootParts:   rootParts,
 		httpClient:  client,
 		accessToken: strings.TrimSpace(cfg.AccessToken),
 		tokenFunc:   cfg.TokenFunc,
 	}
+}
+
+// Close releases idle HTTP connections held by the delta client.
+func (c *OneDriveDeltaClient) Close() error {
+	if c != nil && c.httpClient != nil && c.httpClient != http.DefaultClient {
+		c.httpClient.CloseIdleConnections()
+	}
+	return nil
 }
 
 type graphDeltaResponse struct {
@@ -138,20 +162,12 @@ func (c *OneDriveDeltaClient) getToken(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("%w: missing OneDrive access token", ErrAuthExpired)
 }
 
-func (c *OneDriveDeltaClient) deltaEndpoint() string {
-	if c.driveID != "" {
-		return c.baseURL + "/drives/" + url.PathEscape(c.driveID) + "/root/delta"
-	}
-	return c.baseURL + "/me/drive/root/delta"
-}
-
 func (c *OneDriveDeltaClient) validateGraphURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
 		return "", fmt.Errorf("invalid OneDrive delta URL")
 	}
-	base, err := url.Parse(c.baseURL)
-	if err != nil || !strings.EqualFold(u.Host, base.Host) || !strings.EqualFold(u.Scheme, base.Scheme) {
+	if c.baseOrigin == nil || !strings.EqualFold(u.Host, c.baseOrigin.Host) || !strings.EqualFold(u.Scheme, c.baseOrigin.Scheme) {
 		return "", fmt.Errorf("OneDrive delta URL host is outside configured Graph endpoint")
 	}
 	return u.String(), nil
@@ -162,15 +178,11 @@ func (c *OneDriveDeltaClient) validateGraphURL(raw string) (string, error) {
 // Returns resetRequired=true on HTTP 410 Gone (or Graph resyncRequired), ErrAuthExpired on 401,
 // and ErrRateLimited on 429.
 func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]DeltaChange, string, bool, error) {
-	token, err := c.getToken(ctx)
-	if err != nil {
-		return nil, "", false, err
-	}
-
 	reqURL := strings.TrimSpace(cursor)
+	incremental := reqURL != ""
 	switch {
-	case reqURL == "":
-		reqURL = c.deltaEndpoint()
+	case !incremental:
+		reqURL = c.endpoint
 	case strings.HasPrefix(reqURL, "http://") || strings.HasPrefix(reqURL, "https://"):
 		validated, validationErr := c.validateGraphURL(reqURL)
 		if validationErr != nil {
@@ -178,12 +190,16 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		}
 		reqURL = validated
 	default:
-		reqURL = c.deltaEndpoint() + "?token=" + url.QueryEscape(reqURL)
+		reqURL = c.endpoint + "?token=" + url.QueryEscape(reqURL)
 	}
 
 	var changes []DeltaChange
 	for page := 0; page < maxDeltaPages; page++ {
 		if err := ctx.Err(); err != nil {
+			return nil, "", false, err
+		}
+		token, err := c.getToken(ctx)
+		if err != nil {
 			return nil, "", false, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
@@ -197,16 +213,17 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		if err != nil {
 			return nil, "", false, fmt.Errorf("execute onedrive delta request: %w", err)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, "", false, fmt.Errorf("read onedrive delta response: %w", readErr)
-		}
 
 		if resp.StatusCode == http.StatusGone {
+			drainAndClose(resp.Body)
 			return nil, "", true, nil
 		}
 		if resp.StatusCode != http.StatusOK {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return nil, "", false, fmt.Errorf("read onedrive delta response: %w", readErr)
+			}
 			var errResp graphDeltaResponse
 			_ = json.Unmarshal(body, &errResp)
 			if errResp.Error != nil {
@@ -222,12 +239,14 @@ func (c *OneDriveDeltaClient) DeltaList(ctx context.Context, cursor string) ([]D
 		}
 
 		var payload graphDeltaResponse
-		if err := json.Unmarshal(body, &payload); err != nil {
-			return nil, "", false, fmt.Errorf("decode onedrive delta response: %w", err)
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&payload)
+		drainAndClose(resp.Body)
+		if decodeErr != nil {
+			return nil, "", false, fmt.Errorf("decode onedrive delta response: %w", decodeErr)
 		}
 
 		for _, item := range payload.Value {
-			ch, include, reset := c.mapItem(item, cursor != "")
+			ch, include, reset := c.mapItem(item, incremental)
 			if reset {
 				return nil, "", true, nil
 			}
@@ -269,22 +288,21 @@ func (c *OneDriveDeltaClient) mapItem(item graphDriveItem, incremental bool) (De
 	}
 	id := oneDriveSnapshotID(driveID, item.ID)
 
-	if c.remoteRoot != "" && relPath != "" {
-		rootParts := strings.Split(c.remoteRoot, "/")
+	if len(c.rootParts) > 0 && relPath != "" {
 		parts := strings.Split(relPath, "/")
-		inScope := len(parts) >= len(rootParts)
-		for i := 0; inScope && i < len(rootParts); i++ {
-			inScope = strings.EqualFold(parts[i], rootParts[i])
+		inScope := len(parts) >= len(c.rootParts)
+		for i := 0; inScope && i < len(c.rootParts); i++ {
+			inScope = strings.EqualFold(parts[i], c.rootParts[i])
 		}
 		if !inScope {
 			// A known ID might have moved out of the task. Unknown IDs are ignored
 			// by the merger because the event carries no in-scope path.
 			return DeltaChange{RemoteID: id, Deleted: true}, incremental, false
 		}
-		if len(parts) == len(rootParts) {
+		if len(parts) == len(c.rootParts) {
 			return DeltaChange{}, false, incremental && (deleted || item.Folder == nil)
 		}
-		relPath = strings.Join(parts[len(rootParts):], "/")
+		relPath = strings.Join(parts[len(c.rootParts):], "/")
 	}
 	if relPath == "" && !deleted && (item.Name == "" || item.ParentReference.ID == "") {
 		return DeltaChange{}, false, incremental

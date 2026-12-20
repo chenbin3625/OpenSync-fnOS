@@ -70,8 +70,9 @@ type Client struct {
 	Session             *Session
 	sessionSaveCallback sessionSave
 
-	drive *DriveService
-	mu    sync.RWMutex // protects authentication state while requests are in flight
+	drive   *DriveService
+	mu      sync.RWMutex // protects authentication state while requests are in flight
+	authGen uint64
 }
 
 // New creates a new iCloud API client and initializes its HTTP session
@@ -124,22 +125,28 @@ func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, respo
 		seekable = err == nil
 	}
 	c.mu.RLock()
-	// Re-read cookies after acquiring the lock in case another request refreshed them.
+	// Snapshot headers/cookies and auth generation before releasing the lock.
 	opts.ExtraHeaders = c.Session.GetHeaders(opts.ExtraHeaders)
 	opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
-	resp, err = c.Session.Request(ctx, opts, request, response)
+	failedGen := c.authGen
 	c.mu.RUnlock()
+	resp, err = c.Session.Request(ctx, opts, request, response)
 	if err != nil && resp != nil {
 		// 401/421 = session expired, 423 = missing PCS cookies (ADP)
 		if resp.StatusCode == 401 || resp.StatusCode == 421 || resp.StatusCode == 423 {
-			err = c.authenticate(ctx, true)
+			err = c.authenticate(ctx, true, failedGen)
 			if err != nil {
 				return nil, err
 			}
 
 			c.mu.RLock()
-			defer c.mu.RUnlock()
-			if c.Session.Requires2FA() {
+			requires2FA := c.Session.Requires2FA()
+			var headers map[string]string
+			if !requires2FA {
+				headers = c.Session.GetHeaders(nil)
+			}
+			c.mu.RUnlock()
+			if requires2FA {
 				return nil, fmt.Errorf("%w: trust token expired, please reauthorize", ErrAuthExpired)
 			}
 			if opts.Body != nil {
@@ -150,7 +157,6 @@ func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, respo
 					return nil, fmt.Errorf("rewind iCloud request after authentication: %w", err)
 				}
 			}
-			headers := c.Session.GetHeaders(nil)
 			for _, key := range []string{"Cookie", "Origin", "Referer"} {
 				opts.ExtraHeaders[key] = headers[key]
 			}
@@ -165,13 +171,16 @@ func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, respo
 
 // Authenticate authenticates the client, reusing existing session if valid
 func (c *Client) Authenticate(ctx context.Context) error {
-	return c.authenticate(ctx, false)
+	return c.authenticate(ctx, false, 0)
 }
 
-func (c *Client) authenticate(ctx context.Context, refresh bool) error {
+func (c *Client) authenticate(ctx context.Context, refresh bool, failedGen uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if refresh && failedGen < c.authGen {
+		return nil
+	}
 	if err := c.authenticateSession(ctx, refresh); err != nil {
 		return err
 	}
@@ -184,6 +193,7 @@ func (c *Client) authenticate(ctx context.Context, refresh bool) error {
 	if err != nil {
 		return err
 	}
+	c.authGen++
 	if c.sessionSaveCallback != nil {
 		c.sessionSaveCallback(c.Session)
 	}

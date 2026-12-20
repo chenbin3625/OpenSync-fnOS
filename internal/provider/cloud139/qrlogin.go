@@ -211,43 +211,11 @@ func queryQRThirdLogin(ctx context.Context, session *QRSession, httpClient *http
 
 	ts := now.In(chinaLocation).Format("2006-01-02 15:04:05")
 	nonce := randomAlphaNum(16)
-	sign := calcSign(string(plain), ts, nonce)
 
 	origin := strings.TrimRight(firstNonEmpty(opts.WebOrigin, DefaultWebOrigin), "/")
 	ua := firstNonEmpty(opts.UserAgent, DefaultUserAgent)
-	devInfo := qrDeviceInfo(session.DeviceID)
-	clientInfo := qrClientInfo(session.DeviceID)
-
-	for k, v := range map[string]string{
-		"Accept":                 "application/json, text/plain, */*",
-		"Content-Type":           "application/json;charset=UTF-8",
-		"User-Agent":             ua,
-		"Origin":                 origin,
-		"Referer":                origin + "/w/",
-		"Caller":                 "web",
-		"CMS-DEVICE":             "default",
-		"Inner-Hcy-Router-Https": "1",
-		"hcy-cool-flag":          "1",
-		"mcloud-channel":         "1000101",
-		"mcloud-client":          "10701",
-		"mcloud-route":           "001",
-		"mcloud-version":         qrWebClientVersion,
-		"mcloud-sign":            ts + "," + nonce + "," + sign,
-		"x-DeviceInfo":           devInfo,
-		"x-huawei-channelSrc":    "10000034",
-		"x-inner-ntwk":           "2",
-		"x-m4c-caller":           "PC",
-		"x-m4c-src":              "10002",
-		"x-SvcType":              "1",
-		"x-yun-api-version":      "v1",
-		"x-yun-app-channel":      "10000034",
-		"x-yun-channel-source":   "10000034",
-		"x-yun-client-info":      clientInfo,
-		"x-yun-module-type":      "100",
-		"x-yun-svc-type":         "1",
-	} {
-		req.Header.Set(k, v)
-	}
+	req.Header = buildMcloudHeaders(origin, origin+"/w/", ua, qrWebClientVersion, qrDeviceInfo(session.DeviceID), qrClientInfo(session.DeviceID), ts, nonce, string(plain))
+	req.Header.Set("hcy-cool-flag", "1")
 	if session.Skey != "" {
 		req.Header.Set("mcloud-skey", session.Skey)
 	}
@@ -365,27 +333,7 @@ func fetchQRPublicKey(ctx context.Context, httpClient *http.Client, pubURL strin
 	nonce := randomAlphaNum(16)
 	origin := strings.TrimRight(firstNonEmpty(opts.WebOrigin, DefaultWebOrigin), "/")
 	ua := firstNonEmpty(opts.UserAgent, DefaultUserAgent)
-
-	for k, v := range map[string]string{
-		"Accept":                 "application/json;charset=UTF-8",
-		"Content-Type":           "application/json;charset=UTF-8",
-		"User-Agent":             ua,
-		"Origin":                 origin,
-		"Referer":                origin + "/w/",
-		"mcloud-channel":         "1000101",
-		"mcloud-client":          "10701",
-		"mcloud-version":         "7.14.0",
-		"mcloud-sign":            ts + "," + nonce + "," + calcSign(string(body), ts, nonce),
-		"x-DeviceInfo":           "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||",
-		"x-huawei-channelSrc":    "10000034",
-		"x-inner-ntwk":           "2",
-		"x-m4c-caller":           "PC",
-		"x-m4c-src":              "10002",
-		"x-SvcType":              "1",
-		"Inner-Hcy-Router-Https": "1",
-	} {
-		req.Header.Set(k, v)
-	}
+	req.Header = buildMcloudHeaders(origin, origin+"/w/", ua, "7.14.0", "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||", "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||dW5kZWZpbmVk||", ts, nonce, string(body))
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

@@ -44,6 +44,28 @@ func ValidateAzureBlobContainer(container string) error {
 	return nil
 }
 
+var azureAuthKeys = []string{
+	"account", "key", "sas_url", "connection_string",
+	"tenant", "client_id", "client_secret",
+	"use_msi", "msi_object_id", "msi_client_id", "msi_mi_res_id",
+	"env_auth",
+}
+
+func clearAzureAuthKeys(out map[string]string, keep ...string) {
+	for _, k := range azureAuthKeys {
+		kept := false
+		for _, kk := range keep {
+			if k == kk {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			delete(out, k)
+		}
+	}
+}
+
 // NormalizeAzureBlobConfig validates and canonicalizes a saved Azure Blob
 // connection. The container is kept in config for the UI and removed before
 // the rclone section is built; the actual rclone root is container + task path.
@@ -85,16 +107,7 @@ func NormalizeAzureBlobConfig(cfg map[string]string) (map[string]string, error) 
 		if out["account"] == "" || out["key"] == "" {
 			return nil, fmt.Errorf("%w: 账号密钥模式需要 account 和 key", ErrInvalidAzureBlobConfig)
 		}
-		delete(out, "sas_url")
-		delete(out, "connection_string")
-		delete(out, "tenant")
-		delete(out, "client_id")
-		delete(out, "client_secret")
-		delete(out, "use_msi")
-		delete(out, "msi_object_id")
-		delete(out, "msi_client_id")
-		delete(out, "msi_mi_res_id")
-		delete(out, "env_auth")
+		clearAzureAuthKeys(out, "account", "key")
 	case AzureBlobAuthSAS:
 		if out["sas_url"] == "" {
 			return nil, fmt.Errorf("%w: SAS 模式需要 sas_url", ErrInvalidAzureBlobConfig)
@@ -102,56 +115,23 @@ func NormalizeAzureBlobConfig(cfg map[string]string) (map[string]string, error) 
 		if err := validateAzureSASURL(out["sas_url"], container); err != nil {
 			return nil, err
 		}
-		delete(out, "account")
-		delete(out, "key")
-		delete(out, "connection_string")
-		delete(out, "tenant")
-		delete(out, "client_id")
-		delete(out, "client_secret")
-		delete(out, "use_msi")
-		delete(out, "msi_object_id")
-		delete(out, "msi_client_id")
-		delete(out, "msi_mi_res_id")
-		delete(out, "env_auth")
+		clearAzureAuthKeys(out, "sas_url")
 	case AzureBlobAuthConnectionString:
 		if out["connection_string"] == "" {
 			return nil, fmt.Errorf("%w: 连接串模式需要 connection_string", ErrInvalidAzureBlobConfig)
 		}
-		delete(out, "account")
-		delete(out, "key")
-		delete(out, "sas_url")
-		delete(out, "tenant")
-		delete(out, "client_id")
-		delete(out, "client_secret")
-		delete(out, "use_msi")
-		delete(out, "msi_object_id")
-		delete(out, "msi_client_id")
-		delete(out, "msi_mi_res_id")
-		delete(out, "env_auth")
+		clearAzureAuthKeys(out, "connection_string")
 	case AzureBlobAuthEntra:
 		if out["account"] == "" || out["tenant"] == "" || out["client_id"] == "" || out["client_secret"] == "" {
 			return nil, fmt.Errorf("%w: Entra 模式需要 account、tenant、client_id 和 client_secret", ErrInvalidAzureBlobConfig)
 		}
-		delete(out, "key")
-		delete(out, "sas_url")
-		delete(out, "connection_string")
-		delete(out, "use_msi")
-		delete(out, "msi_object_id")
-		delete(out, "msi_client_id")
-		delete(out, "msi_mi_res_id")
-		delete(out, "env_auth")
+		clearAzureAuthKeys(out, "account", "tenant", "client_id", "client_secret")
 	case AzureBlobAuthMSI:
 		if out["account"] == "" {
 			return nil, fmt.Errorf("%w: MSI 模式需要 account", ErrInvalidAzureBlobConfig)
 		}
 		out["use_msi"] = "true"
-		delete(out, "key")
-		delete(out, "sas_url")
-		delete(out, "connection_string")
-		delete(out, "tenant")
-		delete(out, "client_id")
-		delete(out, "client_secret")
-		delete(out, "env_auth")
+		clearAzureAuthKeys(out, "account", "use_msi", "msi_object_id", "msi_client_id", "msi_mi_res_id")
 		if out["msi_object_id"] != "" {
 			return nil, fmt.Errorf("%w: rclone 当前不支持 MSI object ID，请使用 msi_client_id 或 msi_mi_res_id", ErrInvalidAzureBlobConfig)
 		}
@@ -169,16 +149,7 @@ func NormalizeAzureBlobConfig(cfg map[string]string) (map[string]string, error) 
 			return nil, fmt.Errorf("%w: env 模式仍建议填写 account，便于确定 Blob Endpoint", ErrInvalidAzureBlobConfig)
 		}
 		out["env_auth"] = "true"
-		delete(out, "key")
-		delete(out, "sas_url")
-		delete(out, "connection_string")
-		delete(out, "tenant")
-		delete(out, "client_id")
-		delete(out, "client_secret")
-		delete(out, "use_msi")
-		delete(out, "msi_object_id")
-		delete(out, "msi_client_id")
-		delete(out, "msi_mi_res_id")
+		clearAzureAuthKeys(out, "account", "env_auth")
 	default:
 		return nil, fmt.Errorf("%w: 需要选择有效的 Azure 认证方式", ErrInvalidAzureBlobConfig)
 	}

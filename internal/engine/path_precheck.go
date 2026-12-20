@@ -3,9 +3,10 @@ package engine
 import (
 	"context"
 	"fmt"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
@@ -35,24 +36,42 @@ type PathPrecheckReport struct {
 
 func precheckDriverName(driver provider.DriverType) string {
 	switch driver {
-	case provider.DriverOneDrive:
-		return "OneDrive"
-	case provider.DriverGDrive:
-		return "Google Drive"
 	case provider.DriverWebDAV:
 		return "WebDAV"
-	case provider.DriverS3:
-		return "S3"
-	case provider.DriverPan123:
-		return "123云盘"
 	case provider.DriverQuark:
 		return "夸克网盘"
 	case provider.DriverUC:
 		return "UC网盘"
-	case provider.DriverSMB:
-		return "SMB"
-	case provider.DriverSFTP:
-		return "SFTP"
+	case provider.DriverPan123:
+		return "123云盘"
+	case provider.DriverCloud189:
+		return "天翼云盘"
+	case provider.DriverCloud139:
+		return "中国移动云盘"
+	case provider.DriverWopan:
+		return "联通云盘"
+	case provider.DriverPan115:
+		return "115网盘"
+	case provider.DriverAliyunDrive:
+		return "阿里云盘"
+	case provider.DriverBaiduPan:
+		return "百度网盘"
+	case provider.DriverCtFile:
+		return "城通网盘"
+	case provider.DriverHuaweiDrive:
+		return "华为云空间"
+	case provider.DriverWPS:
+		return "WPS云盘"
+	case provider.DriverXunlei:
+		return "迅雷云盘"
+	case provider.DriverGuangYaPan:
+		return "光鸭云盘"
+	case provider.DriverPikPak:
+		return "PikPak"
+	case provider.DriverOneDrive:
+		return "OneDrive"
+	case provider.DriverGDrive:
+		return "Google Drive"
 	case provider.DriverDropbox:
 		return "Dropbox"
 	case provider.DriverMega:
@@ -61,6 +80,18 @@ func precheckDriverName(driver provider.DriverType) string {
 		return "pCloud"
 	case provider.DriverICloudDrive:
 		return "iCloud Drive"
+	case provider.DriverSFTP:
+		return "SFTP"
+	case provider.DriverSMB:
+		return "SMB"
+	case provider.DriverS3:
+		return "S3"
+	case provider.DriverBox:
+		return "Box"
+	case provider.DriverAzureBlob:
+		return "Azure Blob"
+	case provider.DriverSeafile:
+		return "Seafile"
 	default:
 		return string(driver)
 	}
@@ -107,8 +138,58 @@ func PrecheckPaths(driver provider.DriverType, remoteRoot string, relPaths []str
 	// ruleIssues maps a path to its combined reasons. Duplicate paths are
 	// collapsed into one report item so IncompatibleCount is a path count.
 	ruleIssues := make(map[string]PathPrecheckIssue)
+	compCache := make(map[string]*provider.NamingViolation)
+	rootPrefix := strings.Trim(remoteRoot, "/")
 	for _, p := range unique {
-		violations := rules.ValidatePath(remoteRoot, p)
+		var violations []provider.NamingViolation
+		cleanRel := strings.Trim(p, "/")
+		if cleanRel != "" {
+			start := 0
+			for i := 0; i <= len(cleanRel); i++ {
+				if i < len(cleanRel) && cleanRel[i] != '/' {
+					continue
+				}
+				segment := cleanRel[start:i]
+				start = i + 1
+				if rules.ForbidPeriodOnlySegments && (segment == "." || segment == "..") {
+					violations = append(violations, provider.NamingViolation{
+						Kind:      "period_segment",
+						Component: segment,
+						Reason:    "路径包含 . 或 .. 目录段",
+					})
+					continue
+				}
+				v, cached := compCache[segment]
+				if !cached {
+					v = rules.ValidateComponent(segment)
+					compCache[segment] = v
+				}
+				if v != nil {
+					violations = append(violations, *v)
+				}
+			}
+		}
+		if rules.MaxPathRunes > 0 || rules.MaxPathBytes > 0 {
+			full := strings.Trim(rootPrefix+"/"+cleanRel, "/")
+			if rules.MaxPathRunes > 0 {
+				if count := utf8.RuneCountInString(full); count > rules.MaxPathRunes {
+					violations = append(violations, provider.NamingViolation{
+						Kind:      "path_too_long",
+						Component: full,
+						Reason:    fmt.Sprintf("路径长度 %d 个字符，超过云盘上限 %d", count, rules.MaxPathRunes),
+					})
+				}
+			}
+			if rules.MaxPathBytes > 0 {
+				if count := len(full); count > rules.MaxPathBytes {
+					violations = append(violations, provider.NamingViolation{
+						Kind:      "path_too_long",
+						Component: full,
+						Reason:    fmt.Sprintf("路径长度 %d 字节，超过云盘上限 %d 字节", count, rules.MaxPathBytes),
+					})
+				}
+			}
+		}
 		if len(violations) == 0 {
 			continue
 		}
@@ -132,21 +213,30 @@ func PrecheckPaths(driver provider.DriverType, remoteRoot string, relPaths []str
 	// Case-insensitive collision detection: two distinct local paths whose
 	// case-folded forms are equal cannot coexist on OneDrive/SMB/etc. Keep the
 	// lexicographically first path and skip the rest (and their subtrees).
-	skippedPrefixes := make([]string, 0)
 	if rules.CaseInsensitive {
+		skippedSet := make(map[string]struct{})
 		folded := make(map[string]string, len(unique))
 		for _, p := range unique {
 			fold := strings.ToLower(p)
 			if winner, ok := folded[fold]; ok && winner != p {
-				if hasSkippedPrefix(p, skippedPrefixes) {
+				if _, blocked := skippedSet[p]; blocked || hasMatchingAncestor(p, func(anc string) bool {
+					_, exists := skippedSet[anc]
+					return exists
+				}) {
 					continue
 				}
-				skippedPrefixes = append(skippedPrefixes, p)
-				ruleIssues[p] = PathPrecheckIssue{
-					RelPath:   p,
-					Component: filepath.Base(p),
-					Kind:      "case_collision",
-					Reason:    fmt.Sprintf("路径 %q 与 %q 在大小写不敏感的云盘上冲突", p, winner),
+				skippedSet[p] = struct{}{}
+				collisionReason := fmt.Sprintf("路径 %q 与 %q 在大小写不敏感的云盘上冲突", p, winner)
+				if existing, hasExisting := ruleIssues[p]; hasExisting {
+					existing.Reason = existing.Reason + "；" + collisionReason
+					ruleIssues[p] = existing
+				} else {
+					ruleIssues[p] = PathPrecheckIssue{
+						RelPath:   p,
+						Component: path.Base(p),
+						Kind:      "case_collision",
+						Reason:    collisionReason,
+					}
 				}
 				continue
 			}
@@ -161,15 +251,6 @@ func PrecheckPaths(driver provider.DriverType, remoteRoot string, relPaths []str
 	}
 	report.IncompatibleCount = len(report.Items)
 	return report
-}
-
-func hasSkippedPrefix(p string, prefixes []string) bool {
-	for _, prefix := range prefixes {
-		if p == prefix || strings.HasPrefix(p, prefix+"/") {
-			return true
-		}
-	}
-	return false
 }
 
 // applyPathPrecheck validates the local snapshot before ComputeDiff and marks
@@ -189,18 +270,25 @@ func applyPathPrecheck(driver provider.DriverType, remoteRoot string, localSnap 
 	if report.IncompatibleCount == 0 {
 		return report
 	}
+	issueSet := make(map[string]struct{}, len(report.Items))
 	for _, issue := range report.Items {
-		prefix := issue.RelPath + "/"
-		for p, entry := range localSnap {
-			if p != issue.RelPath && !strings.HasPrefix(p, prefix) {
-				continue
-			}
-			if entry.Skipped {
-				continue
-			}
-			entry.Skipped = true
-			localSnap[p] = entry
+		issueSet[issue.RelPath] = struct{}{}
+	}
+	isBlocked := func(p string) bool {
+		if _, ok := issueSet[p]; ok {
+			return true
 		}
+		return hasMatchingAncestor(p, func(anc string) bool {
+			_, ok := issueSet[anc]
+			return ok
+		})
+	}
+	for p, entry := range localSnap {
+		if entry.Skipped || !isBlocked(p) {
+			continue
+		}
+		entry.Skipped = true
+		localSnap[p] = entry
 	}
 	return report
 }
@@ -231,7 +319,14 @@ func PrecheckLocalDirectory(
 	if err != nil {
 		return PathPrecheckReport{}, err
 	}
-	report := applyPathPrecheck(driver, remoteRoot, entries)
+	paths := make([]string, 0, len(entries))
+	for p, entry := range entries {
+		if entry.Skipped {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	report := PrecheckPaths(driver, remoteRoot, paths)
 	report.UnreadableCount = scan.PermissionDeniedCount
 	return report, nil
 }

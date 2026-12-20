@@ -120,4 +120,11 @@ func TestSelectScenariosRejectsUnknown(t *testing.T) {
 	if len(defs) != 2 || defs[0].Name != "first_sync" || defs[1].Name != "batch_add" {
 		t.Fatalf("unexpected selection order: %+v", defs)
 	}
+	all, err := selectScenarios([]string{"", "   "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != len(scenarioDefs) {
+		t.Fatalf("whitespace-only filter returned %d scenarios, want %d", len(all), len(scenarioDefs))
+	}
 }

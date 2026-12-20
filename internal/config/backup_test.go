@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -77,5 +78,46 @@ func TestBackupWrongPassphraseAndTampering(t *testing.T) {
 func TestBackupRejectsShortPassphrase(t *testing.T) {
 	if _, err := SealBackup("short", []byte("x")); !errors.Is(err, ErrBackupPassphraseTooShort) {
 		t.Fatalf("got %v, want ErrBackupPassphraseTooShort", err)
+	}
+}
+
+func TestBackupRejectsMalformedLengthsBeforeKDF(t *testing.T) {
+	validSalt := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, backupSaltSize))
+	validNonce := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, backupNonceSize))
+	validSealed := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, backupTagSize))
+
+	cases := []struct {
+		name   string
+		salt   string
+		nonce  string
+		sealed string
+	}{
+		{"oversized salt", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, backupMaxSaltSize+1)), validNonce, validSealed},
+		{"short nonce", validSalt, base64.StdEncoding.EncodeToString([]byte{1, 2, 3}), validSealed},
+		{"truncated ciphertext", validSalt, validNonce, base64.StdEncoding.EncodeToString([]byte{1, 2, 3})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(BackupEnvelope{
+				Format:  BackupFormat,
+				Version: BackupEnvelopeVersion,
+				KDF: BackupKDFParams{
+					Name:      backupKDFName,
+					Time:      backupMaxTime,
+					MemoryKiB: backupMaxMemory,
+					Threads:   backupMaxThreads,
+					Salt:      tc.salt,
+				},
+				Cipher:     backupCipherName,
+				Nonce:      tc.nonce,
+				Ciphertext: tc.sealed,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenBackup("correct horse battery", raw); !errors.Is(err, ErrBackupFormat) {
+				t.Fatalf("got %v, want ErrBackupFormat", err)
+			}
+		})
 	}
 }

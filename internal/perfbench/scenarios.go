@@ -109,8 +109,12 @@ func smallRel(prefix string, i int) string {
 }
 
 func writeSmallFiles(root, prefix string, count int, size int64) error {
+	var buf []byte
+	if size > 0 {
+		buf = make([]byte, int(min(size, corpusChunk)))
+	}
 	for i := 0; i < count; i++ {
-		if err := writePatternFile(filepath.Join(root, filepath.FromSlash(smallRel(prefix, i))), size, byte(i)); err != nil {
+		if err := writePatternFileWithBuf(filepath.Join(root, filepath.FromSlash(smallRel(prefix, i))), size, byte(i), buf); err != nil {
 			return err
 		}
 	}
@@ -118,6 +122,10 @@ func writeSmallFiles(root, prefix string, count int, size int64) error {
 }
 
 func writePatternFile(dst string, size int64, seed byte) error {
+	return writePatternFileWithBuf(dst, size, seed, nil)
+}
+
+func writePatternFileWithBuf(dst string, size int64, seed byte, buf []byte) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("create parent of %s: %w", dst, err)
 	}
@@ -125,7 +133,15 @@ func writePatternFile(dst string, size int64, seed byte) error {
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, corpusChunk)
+	if size <= 0 {
+		return f.Close()
+	}
+	bufLen := int(min(size, corpusChunk))
+	if cap(buf) < bufLen {
+		buf = make([]byte, bufLen)
+	} else {
+		buf = buf[:bufLen]
+	}
 	for i := range buf {
 		buf[i] = byte(i*131+int(seed)) ^ seed
 	}
@@ -148,7 +164,10 @@ func appendPatternFile(dst string, size int64, seed byte) error {
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, corpusChunk)
+	if size <= 0 {
+		return f.Close()
+	}
+	buf := make([]byte, int(min(size, corpusChunk)))
 	for i := range buf {
 		buf[i] = byte(i*61+int(seed)) ^ (seed << 1)
 	}
@@ -302,7 +321,7 @@ func preparePartialModify(ctx context.Context, e *benchEnv, ds Dataset) error {
 	}
 	for i := 0; i < remoteCount; i++ {
 		rel := smallRel("", localCount+i)
-		if err := e.putRemote(rel, makePatternBytes(ds.SmallBytes+123, byte(i+61))); err != nil {
+		if err := e.putRemote(ctx, rel, makePatternBytes(ds.SmallBytes+123, byte(i+61))); err != nil {
 			return fmt.Errorf("修改远端小文件: %w", err)
 		}
 	}
@@ -393,7 +412,10 @@ func prepareBatchDelete(ctx context.Context, e *benchEnv, ds Dataset) error {
 }
 
 func measureBatchDelete(ctx context.Context, e *benchEnv, ds Dataset) error {
-	deleted := int64(len(rangeSteps(ds.SmallCount, deleteStride)))
+	var deleted int64
+	if ds.SmallCount > 0 {
+		deleted = int64((ds.SmallCount-1)/deleteStride + 1)
+	}
 	run, err := e.runOnce(ctx)
 	if err != nil {
 		return err
@@ -405,14 +427,6 @@ func measureBatchDelete(ctx context.Context, e *benchEnv, ds Dataset) error {
 		return fmt.Errorf("批量删除不应传输数据: up=%d down=%d", run.BytesUp, run.BytesDown)
 	}
 	return nil
-}
-
-func rangeSteps(n, step int) []int {
-	var out []int
-	for i := 0; i < n; i += step {
-		out = append(out, i)
-	}
-	return out
 }
 
 // --- 5. Directory rename ---
@@ -471,7 +485,7 @@ func prepareConflictBoth(ctx context.Context, e *benchEnv, ds Dataset) error {
 		if err := writePatternFile(e.localPath(conflictRel(i)), ds.SmallBytes+17, byte(i+31)); err != nil {
 			return err
 		}
-		if err := e.putRemote(conflictRel(i), makePatternBytes(ds.SmallBytes+31, byte(i+61))); err != nil {
+		if err := e.putRemote(ctx, conflictRel(i), makePatternBytes(ds.SmallBytes+31, byte(i+61))); err != nil {
 			return err
 		}
 	}

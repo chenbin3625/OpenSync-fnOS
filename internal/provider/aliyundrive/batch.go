@@ -137,7 +137,7 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 			it.entry = current
 			submit = append(submit, it)
 		}
-		for _, chunk := range chunkAliyunDeletes(submit) {
+		for _, chunk := range chunkSlice(submit) {
 			subReqs := make([]aliyunBatchSubRequest, 0, len(chunk))
 			for n, it := range chunk {
 				subReqs = append(subReqs, aliyunBatchSubRequest{
@@ -164,7 +164,7 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 					errs[it.idx] = mapError(subErr)
 					continue
 				}
-				c.cache.invalidateSubtree(parentID, parentRelPath(it.req.Path))
+				c.cache.invalidateSubtree(parentID, cleanRelPath(it.req.Path))
 			}
 		}
 	}
@@ -176,7 +176,6 @@ type aliyunMoveItem struct {
 	req    provider.BatchMoveRequest
 	entry  fileEntry
 	dstFID string
-	dstRel string
 }
 
 // BatchMoveIfUnchanged verifies source versions and absent destinations from
@@ -201,16 +200,22 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	srcFIDs := make(map[string]string)
 	items := make([]aliyunMoveItem, 0, len(reqs))
 	for i, req := range reqs {
+		srcClean := cleanRelPath(req.Src)
+		dstClean := cleanRelPath(req.Dst)
+		if !provider.IsBatchableMove(srcClean, dstClean) {
+			out[i].Err = provider.ErrUnsupported
+			continue
+		}
 		srcParent := strings.TrimSpace(req.Expected.ParentID)
 		if strings.TrimSpace(req.Expected.RemoteID) == "" || srcParent == "" {
 			out[i].Err = provider.ErrUnsupported
 			continue
 		}
-		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, cleanRelPath(req.Src), srcParent, c.resolveBatchParent); err != nil {
+		if err := provider.CheckBatchSourceParent(ctx, srcFIDs, srcClean, srcParent, c.resolveBatchParent); err != nil {
 			out[i].Err = err
 			continue
 		}
-		dstParentRel := parentRelPath(cleanRelPath(req.Dst))
+		dstParentRel := parentRelPath(dstClean)
 		dstFID, cached := dstFIDs[dstParentRel]
 		if !cached {
 			parentEntry, mkErr := c.mkdirAll(ctx, dstParentRel)
@@ -221,7 +226,7 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			dstFID = parentEntry.FileID
 			dstFIDs[dstParentRel] = dstFID
 		}
-		items = append(items, aliyunMoveItem{idx: i, req: req, dstFID: dstFID, dstRel: dstParentRel})
+		items = append(items, aliyunMoveItem{idx: i, req: req, dstFID: dstFID})
 	}
 
 	// Verify every distinct source parent once.
@@ -300,7 +305,7 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			submit = append(submit, j)
 			occupied[name] = struct{}{}
 		}
-		for _, chunk := range chunkAliyunMoves(submit) {
+		for _, chunk := range chunkSlice(submit) {
 			subReqs := make([]aliyunBatchSubRequest, 0, len(chunk))
 			for n, j := range chunk {
 				subReqs = append(subReqs, aliyunBatchSubRequest{
@@ -336,8 +341,8 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 				entry.Name = path.Base(cleanRelPath(it.req.Dst))
 				entry.RelPath = it.req.Dst
 				out[it.idx].Entry = entry
-				c.cache.invalidateSubtree(strings.TrimSpace(it.req.Expected.ParentID), parentRelPath(it.req.Src))
-				c.cache.invalidateSubtree(dstFID, it.dstRel)
+				c.cache.invalidateSubtree(strings.TrimSpace(it.req.Expected.ParentID), cleanRelPath(it.req.Src))
+				c.cache.invalidateSubtree(dstFID, cleanRelPath(it.req.Dst))
 			}
 		}
 	}
@@ -415,18 +420,8 @@ func parseBatchErrorBody(raw json.RawMessage) (string, string) {
 	return "", trimmed
 }
 
-func chunkAliyunDeletes(items []aliyunDeleteItem) [][]aliyunDeleteItem {
-	var out [][]aliyunDeleteItem
-	for len(items) > 0 {
-		n := min(aliyunDriveBatchLimit, len(items))
-		out = append(out, items[:n])
-		items = items[n:]
-	}
-	return out
-}
-
-func chunkAliyunMoves(items []int) [][]int {
-	var out [][]int
+func chunkSlice[T any](items []T) [][]T {
+	var out [][]T
 	for len(items) > 0 {
 		n := min(aliyunDriveBatchLimit, len(items))
 		out = append(out, items[:n])

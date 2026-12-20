@@ -1,11 +1,15 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 )
 
 type sideStatus int
@@ -68,7 +72,7 @@ func ComputeDiff(
 
 	reuseSnapshots := opts.SnapshotsPreFiltered && len(opts.Quarantine) == 0
 	baseMap := baseline
-	if !(opts.BaselinePreFiltered && opts.Ignore.Empty() && len(opts.Quarantine) == 0 && baselinePathsNormalized(baseline)) {
+	if !((opts.BaselinePreFiltered && len(opts.Quarantine) == 0) || mirror) || !baselinePathsNormalized(baseline) {
 		baseMap = make(map[string]BaselineEntry, len(baseline))
 		for k, e := range baseline {
 			p := NormalizeRelPath(e.RelPath)
@@ -138,30 +142,47 @@ func ComputeDiff(
 	}
 	sort.Strings(allPaths)
 
-	// Track occupied paths across both trees for collision-free conflict/temp naming.
-	occupied := make(map[string]bool, max(len(localMap), len(remoteMap)))
-	markOccupied := func(p string) {
-		occupied[pathKey(p, opts.Caps.CaseInsensitive)] = true
-	}
-	for p := range localMap {
-		markOccupied(p)
-	}
-	for p := range remoteMap {
-		markOccupied(p)
+	// Lazily track occupied paths across both trees only when allocating conflict/temp names.
+	var occupied map[string]bool
+	ensureOccupied := func() map[string]bool {
+		if occupied != nil {
+			return occupied
+		}
+		occupied = make(map[string]bool, len(localMap)+len(remoteMap))
+		for p := range localMap {
+			occupied[pathKey(p, opts.Caps.CaseInsensitive)] = true
+		}
+		for p := range remoteMap {
+			occupied[pathKey(p, opts.Caps.CaseInsensitive)] = true
+		}
+		return occupied
 	}
 
 	// Stage 1: Independent per-side change classification.
 	localStat := make(map[string]sideStatus, len(allPaths))
 	remoteStat := make(map[string]sideStatus, len(allPaths))
 	var localDrifted, remoteDrifted map[string]bool
+	var hasTypeMismatch, hasLocalMoveSrc, hasLocalMoveDst, hasRemoteMoveSrc, hasRemoteMoveDst bool
 
 	for _, p := range allPaths {
 		base, hasBase := baseMap[p]
 		loc, hasLoc := localMap[p]
 		rem, hasRem := remoteMap[p]
+		if hasLoc && hasRem && loc.EntryType != rem.EntryType {
+			hasTypeMismatch = true
+		}
 
 		localStatus, localWasDrifted := classifyLocal(base, hasBase, loc, hasLoc, opts.Caps)
 		localStat[p] = localStatus
+		switch localStatus {
+		case sideDeleted:
+			hasLocalMoveSrc = true
+		case sideCreated:
+			hasLocalMoveDst = true
+		case sideModified, sideTypeChanged:
+			hasLocalMoveSrc = true
+			hasLocalMoveDst = true
+		}
 		if localWasDrifted {
 			if localDrifted == nil {
 				localDrifted = make(map[string]bool)
@@ -171,6 +192,15 @@ func ComputeDiff(
 
 		remoteStatus, remoteWasDrifted := classifyRemote(base, hasBase, rem, hasRem, opts.Caps)
 		remoteStat[p] = remoteStatus
+		switch remoteStatus {
+		case sideDeleted:
+			hasRemoteMoveSrc = true
+		case sideCreated:
+			hasRemoteMoveDst = true
+		case sideModified, sideTypeChanged:
+			hasRemoteMoveSrc = true
+			hasRemoteMoveDst = true
+		}
 		if remoteWasDrifted {
 			if remoteDrifted == nil {
 				remoteDrifted = make(map[string]bool)
@@ -198,120 +228,141 @@ func ComputeDiff(
 	var replaceActions []Action
 
 	isDeferred := func(p string) bool {
+		if len(deferredRoots) == 0 {
+			return false
+		}
 		if deferredRoots[p] {
 			return true
 		}
-		for _, anc := range AncestorDirs(p) {
-			if deferredRoots[anc] {
-				return true
-			}
-		}
-		return false
+		return hasMatchingAncestor(p, func(anc string) bool {
+			return deferredRoots[anc]
+		})
 	}
-	protectedDirs := make(map[string]bool)
+	var protectedDirs map[string]bool
 	for _, p := range allPaths {
 		if localMap[p].Skipped || remoteMap[p].Skipped {
 			deferredRoots[p] = true
-			for _, parent := range AncestorDirs(p) {
+			if protectedDirs == nil {
+				protectedDirs = make(map[string]bool)
+			}
+			for parent := ParentPath(p); parent != ""; parent = ParentPath(parent) {
 				protectedDirs[parent] = true
 			}
 		}
 	}
 
 	// Stage 2: File <-> Dir type mismatch handling (shallowest-first).
-	depthPaths := make([]string, len(allPaths))
-	copy(depthPaths, allPaths)
-	sort.Slice(depthPaths, func(i, j int) bool {
-		di, dj := PathDepth(depthPaths[i]), PathDepth(depthPaths[j])
-		if di != dj {
-			return di < dj
-		}
-		return depthPaths[i] < depthPaths[j]
-	})
-
-	for _, p := range depthPaths {
-		if isDeferred(p) {
-			continue
-		}
-		loc, hasLoc := localMap[p]
-		rem, hasRem := remoteMap[p]
-		if !hasLoc || !hasRem || loc.EntryType == rem.EntryType {
-			continue
-		}
-		keepBoth := opts.Mode == ModeBidirectional && opts.ConflictPolicy == ConflictKeepBothRenameLocal
-		if protectedDirs[p] || (opts.DeletePolicy == DeleteIgnore && !keepBoth) {
-			conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
-			deferredRoots[p] = true
-			continue
-		}
-		base, hasBase := baseMap[p]
-
-		// Determine whether one side changed type unilaterally while the other
-		// side (including all descendants if it is a dir) remained untouched.
-		localUntouched := hasBase && localStat[p] == sideUnchanged &&
-			(loc.EntryType != EntryDir || !hasActiveDescendants(p, allPaths, localStat))
-		remoteUntouched := hasBase && remoteStat[p] == sideUnchanged &&
-			(rem.EntryType != EntryDir || !hasActiveDescendants(p, allPaths, remoteStat))
-
-		canReplaceRemote := remoteUntouched && opts.DeletePolicy != DeleteIgnore
-		canReplaceLocal := localUntouched && opts.DeletePolicy != DeleteIgnore
-
-		// A type replacement vacates p on the losing side and then recreates the
-		// winner's entry (and its whole subtree) there in the same run. The
-		// subtree stays deferred so later stages do not plan it a second time.
-		replaceRemote := func() {
-			var removes []Action
-			if rem.EntryType == EntryFile {
-				removes = append(removes, Action{
-					Type:      ActionDeleteRemote,
-					RelPath:   p,
-					EntryType: EntryFile,
-					Size:      rem.Size,
-				})
-			} else {
-				deleteRemoteSubtree(p, allPaths, remoteMap, &removes, &removes)
+	var depthPaths []string
+	if hasTypeMismatch || (opts.Caps.CaseInsensitive && opts.Mode == ModeBidirectional) {
+		depthPaths = make([]string, len(allPaths))
+		copy(depthPaths, allPaths)
+		slices.SortFunc(depthPaths, func(a, b string) int {
+			if d := cmp.Compare(PathDepth(a), PathDepth(b)); d != 0 {
+				return d
 			}
-			replaceActions = appendReplacement(replaceActions, removes, p, allPaths, localMap, nil)
-			deferredRoots[p] = true
-			handled[p] = true
-		}
-		replaceLocal := func() {
-			var removes []Action
-			if loc.EntryType == EntryFile {
-				removes = append(removes, localFileDeleteAction(p, loc.Size, opts.DeletePolicy))
-			} else {
-				deleteLocalSubtree(p, allPaths, localMap, opts.DeletePolicy, &removes, &removes)
-			}
-			replaceActions = appendReplacement(replaceActions, removes, p, allPaths, nil, remoteMap)
-			deferredRoots[p] = true
-			handled[p] = true
-		}
+			return cmp.Compare(a, b)
+		})
+	}
 
-		// Case 2a: Unilateral local type change.
-		if canReplaceRemote && !localUntouched {
-			switch opts.Mode {
-			case ModeBidirectional, ModeUploadOnly:
-				replaceRemote()
+	if hasTypeMismatch {
+		for _, p := range depthPaths {
+			if isDeferred(p) {
 				continue
-			case ModeDownloadOnly:
-				if opts.ConflictPolicy == ConflictRemoteWins {
-					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "remote_wins", "", loc, true, rem, true))
-					replaceLocal()
+			}
+			loc, hasLoc := localMap[p]
+			rem, hasRem := remoteMap[p]
+			if !hasLoc || !hasRem || loc.EntryType == rem.EntryType {
+				continue
+			}
+			keepBoth := opts.Mode == ModeBidirectional && opts.ConflictPolicy == ConflictKeepBothRenameLocal
+			if protectedDirs[p] || (opts.DeletePolicy == DeleteIgnore && !keepBoth) {
+				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
+				deferredRoots[p] = true
+				continue
+			}
+			_, hasBase := baseMap[p]
+
+			// Determine whether one side changed type unilaterally while the other
+			// side (including all descendants if it is a dir) remained untouched.
+			localUntouched := hasBase && localStat[p] == sideUnchanged &&
+				(loc.EntryType != EntryDir || !hasActiveDescendants(p, allPaths, localStat))
+			remoteUntouched := hasBase && remoteStat[p] == sideUnchanged &&
+				(rem.EntryType != EntryDir || !hasActiveDescendants(p, allPaths, remoteStat))
+
+			canReplaceRemote := remoteUntouched && opts.DeletePolicy != DeleteIgnore
+			canReplaceLocal := localUntouched && opts.DeletePolicy != DeleteIgnore
+
+			// A type replacement vacates p on the losing side and then recreates the
+			// winner's entry (and its whole subtree) there in the same run. The
+			// subtree stays deferred so later stages do not plan it a second time.
+			replaceRemote := func() {
+				var removes []Action
+				if rem.EntryType == EntryFile {
+					removes = append(removes, Action{
+						Type:      ActionDeleteRemote,
+						RelPath:   p,
+						EntryType: EntryFile,
+						Size:      rem.Size,
+					})
 				} else {
-					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
-					deferredRoots[p] = true
-					handled[p] = true
+					deleteRemoteSubtree(p, allPaths, remoteMap, &removes, &removes)
 				}
-				continue
+				replaceActions = appendReplacement(replaceActions, removes, p, allPaths, localMap, nil)
+				deferredRoots[p] = true
+				handled[p] = true
 			}
-		}
+			replaceLocal := func() {
+				var removes []Action
+				if loc.EntryType == EntryFile {
+					removes = append(removes, localFileDeleteAction(p, loc.Size, opts.DeletePolicy))
+				} else {
+					deleteLocalSubtree(p, allPaths, localMap, opts.DeletePolicy, &removes, &removes)
+				}
+				replaceActions = appendReplacement(replaceActions, removes, p, allPaths, nil, remoteMap)
+				deferredRoots[p] = true
+				handled[p] = true
+			}
 
-		// Case 2b: Unilateral remote type change.
-		if canReplaceLocal && !remoteUntouched {
+			// Case 2a: Unilateral local type change.
+			if canReplaceRemote && !localUntouched {
+				switch opts.Mode {
+				case ModeBidirectional, ModeUploadOnly:
+					replaceRemote()
+					continue
+				case ModeDownloadOnly:
+					if opts.ConflictPolicy == ConflictRemoteWins {
+						conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "remote_wins", "", loc, true, rem, true))
+						replaceLocal()
+					} else {
+						conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
+						deferredRoots[p] = true
+						handled[p] = true
+					}
+					continue
+				}
+			}
+
+			// Case 2b: Unilateral remote type change.
+			if canReplaceLocal && !remoteUntouched {
+				switch opts.Mode {
+				case ModeBidirectional, ModeDownloadOnly:
+					replaceLocal()
+					continue
+				case ModeUploadOnly:
+					if opts.ConflictPolicy == ConflictLocalWins {
+						conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "local_wins", "", loc, true, rem, true))
+						replaceRemote()
+					} else {
+						conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
+						deferredRoots[p] = true
+						handled[p] = true
+					}
+					continue
+				}
+			}
+
+			// Case 2c: True type mismatch conflict.
 			switch opts.Mode {
-			case ModeBidirectional, ModeDownloadOnly:
-				replaceLocal()
-				continue
 			case ModeUploadOnly:
 				if opts.ConflictPolicy == ConflictLocalWins {
 					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "local_wins", "", loc, true, rem, true))
@@ -321,80 +372,80 @@ func ComputeDiff(
 					deferredRoots[p] = true
 					handled[p] = true
 				}
-				continue
+			case ModeDownloadOnly:
+				if opts.ConflictPolicy == ConflictRemoteWins {
+					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "remote_wins", "", loc, true, rem, true))
+					replaceLocal()
+				} else {
+					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
+					deferredRoots[p] = true
+					handled[p] = true
+				}
+			default: // ModeBidirectional
+				switch opts.ConflictPolicy {
+				case ConflictLocalWins:
+					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "local_wins", "", loc, true, rem, true))
+					replaceRemote()
+				case ConflictRemoteWins:
+					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "remote_wins", "", loc, true, rem, true))
+					replaceLocal()
+				case ConflictSkip:
+					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
+					deferredRoots[p] = true
+					handled[p] = true
+				default: // ConflictKeepBothRenameLocal
+					copyPath := allocateConflictCopyPath(p, loc.EntryType == EntryDir, opts.Now, ensureOccupied(), opts.Caps.CaseInsensitive)
+					conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "keep_both_rename_local", copyPath, loc, true, rem, true))
+					xferActions = append(xferActions, Action{
+						Phase:               PhaseTransfer,
+						Type:                ActionConflictKeepBoth,
+						RelPath:             p,
+						TargetPath:          copyPath,
+						EntryType:           loc.EntryType,
+						Size:                loc.Size,
+						LocalSideEntryType:  loc.EntryType,
+						RemoteSideEntryType: rem.EntryType,
+						RemoteSize:          rem.Size,
+					})
+					deferredRoots[p] = true
+					handled[p] = true
+				}
 			}
 		}
-
-		// Case 2c: True type mismatch conflict.
-		switch opts.Mode {
-		case ModeUploadOnly:
-			if opts.ConflictPolicy == ConflictLocalWins {
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "local_wins", "", loc, true, rem, true))
-				replaceRemote()
-			} else {
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
-				deferredRoots[p] = true
-				handled[p] = true
-			}
-		case ModeDownloadOnly:
-			if opts.ConflictPolicy == ConflictRemoteWins {
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "remote_wins", "", loc, true, rem, true))
-				replaceLocal()
-			} else {
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
-				deferredRoots[p] = true
-				handled[p] = true
-			}
-		default: // ModeBidirectional
-			switch opts.ConflictPolicy {
-			case ConflictLocalWins:
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "local_wins", "", loc, true, rem, true))
-				replaceRemote()
-			case ConflictRemoteWins:
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "remote_wins", "", loc, true, rem, true))
-				replaceLocal()
-			case ConflictSkip:
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "skipped", "", loc, true, rem, true))
-				deferredRoots[p] = true
-				handled[p] = true
-			default: // ConflictKeepBothRenameLocal
-				copyPath := allocateConflictCopyPath(p, loc.EntryType == EntryDir, opts.Now, occupied, opts.Caps.CaseInsensitive)
-				conflicts = append(conflicts, makeConflict(p, ConflictTypeTypeMismatch, "keep_both_rename_local", copyPath, loc, true, rem, true))
-				xferActions = append(xferActions, Action{
-					Phase:               PhaseTransfer,
-					Type:                ActionConflictKeepBoth,
-					RelPath:             p,
-					TargetPath:          copyPath,
-					EntryType:           loc.EntryType,
-					Size:                loc.Size,
-					LocalSideEntryType:  loc.EntryType,
-					RemoteSideEntryType: rem.EntryType,
-					RemoteSize:          rem.Size,
-				})
-				deferredRoots[p] = true
-				handled[p] = true
-			}
-		}
-		_ = base
 	}
 
 	// Stage 3: Two-phase Move/Rename coalescing (files).
-	candLocalMove := detectLocalFileMoves(allPaths, baseMap, localMap, handled, isDeferred, opts.Caps)
-	candRemoteMove := detectRemoteFileMoves(allPaths, baseMap, remoteMap, handled, isDeferred, opts.Caps)
 	keepUploadPaths := opts.Mode == ModeUploadOnly && opts.DeletePolicy == DeleteIgnore
-	if keepUploadPaths {
-		clear(candLocalMove)
-		clear(candRemoteMove)
+	var candLocalMove, candRemoteMove map[string]string
+	if !keepUploadPaths {
+		if hasLocalMoveSrc && hasLocalMoveDst {
+			candLocalMove = detectLocalFileMoves(allPaths, baseMap, localMap, handled, isDeferred, opts.Caps)
+		}
+		if hasRemoteMoveSrc && hasRemoteMoveDst {
+			candRemoteMove = detectRemoteFileMoves(allPaths, baseMap, remoteMap, handled, isDeferred, opts.Caps)
+		}
 	}
 
 	// 3a: Handle paths moved on BOTH sides simultaneously (R(A->B) vs R(A->C)).
-	bothMovedSrcs := make([]string, 0)
-	for src := range candLocalMove {
-		if _, ok := candRemoteMove[src]; ok {
-			bothMovedSrcs = append(bothMovedSrcs, src)
+	var bothMovedSrcs []string
+	if len(candLocalMove) > 0 && len(candRemoteMove) > 0 {
+		for src := range candLocalMove {
+			if _, ok := candRemoteMove[src]; ok {
+				bothMovedSrcs = append(bothMovedSrcs, src)
+			}
 		}
+		sort.Strings(bothMovedSrcs)
 	}
-	sort.Strings(bothMovedSrcs)
+	var remByKey map[string]string
+	getRemByKey := func() map[string]string {
+		if remByKey == nil {
+			remByKey = make(map[string]string, len(remoteMap))
+			for p := range remoteMap {
+				remByKey[pathKey(p, opts.Caps.CaseInsensitive)] = p
+			}
+		}
+		return remByKey
+	}
 	for _, src := range bothMovedSrcs {
 		dstL := candLocalMove[src]
 		dstR := candRemoteMove[src]
@@ -425,7 +476,8 @@ func ComputeDiff(
 			case ConflictLocalWins:
 				conflicts = append(conflicts, makeConflict(src, ConflictTypeMoveMove, "local_wins", dstL, locDst, true, remDst, true))
 				// Remote should follow local (dstR -> dstL); delete old src baseline.
-				if opts.Caps.SupportsServerMove && !pathExistsOnRemote(dstL, remoteMap, opts.Caps.CaseInsensitive) {
+				_, existsOnRemote := getRemByKey()[pathKey(dstL, opts.Caps.CaseInsensitive)]
+				if opts.Caps.SupportsServerMove && !existsOnRemote {
 					moveActions = append(moveActions, Action{
 						Phase:      PhaseMove,
 						Type:       ActionMoveRemote,
@@ -499,18 +551,22 @@ func ComputeDiff(
 		clear(candRemoteMove)
 	}
 
-	// 3c: Fixed-point pruning of local & remote move candidates so every move
+	// 3c: Worklist pruning of local & remote move candidates so every move
 	// only targets a free slot (or a slot vacated by another move in the batch)
 	// and never clobbers a concurrently modified source or destination.
-	pruneLocalMoves(candLocalMove, remoteMap, remoteStat, opts.Caps.CaseInsensitive)
-	pruneRemoteMoves(candRemoteMove, localMap, localStat)
+	if len(candLocalMove) > 0 {
+		pruneLocalMoves(candLocalMove, remoteMap, remoteStat, opts.Caps.CaseInsensitive, getRemByKey())
+	}
+	if len(candRemoteMove) > 0 {
+		pruneRemoteMoves(candRemoteMove, localMap, localStat)
+	}
 
 	// Ensure no path is simultaneously involved in both a local move and a remote move.
-	pruneCrossSideMoveCollisions(candLocalMove, candRemoteMove, remoteMap, remoteStat, localMap, localStat, opts.Caps.CaseInsensitive)
+	pruneCrossSideMoveCollisions(candLocalMove, candRemoteMove, remoteMap, remoteStat, localMap, localStat, opts.Caps.CaseInsensitive, remByKey)
 
 	// 3d: Emit topologically ordered Phase 20 moves (reverse chains + swap cycle breaking + case-only 2-step).
 	if len(candRemoteMove) > 0 {
-		acts := emitOrderedMoves(candRemoteMove, ActionMoveLocal, false, opts.Now, occupied, &swapSeq, func(src string) int64 {
+		acts := emitOrderedMoves(candRemoteMove, ActionMoveLocal, false, opts.Now, ensureOccupied, &swapSeq, func(src string) int64 {
 			if e, ok := localMap[src]; ok {
 				return e.Size
 			}
@@ -523,7 +579,7 @@ func ComputeDiff(
 		}
 	}
 	if len(candLocalMove) > 0 {
-		acts := emitOrderedMoves(candLocalMove, ActionMoveRemote, opts.Caps.CaseInsensitive, opts.Now, occupied, &swapSeq, func(src string) int64 {
+		acts := emitOrderedMoves(candLocalMove, ActionMoveRemote, opts.Caps.CaseInsensitive, opts.Now, ensureOccupied, &swapSeq, func(src string) int64 {
 			if e, ok := localMap[src]; ok {
 				return e.Size
 			}
@@ -537,13 +593,13 @@ func ComputeDiff(
 	}
 
 	// 3e: Case-only empty directory rename on CaseInsensitive remote (DirA -> dira).
-	if opts.Caps.CaseInsensitive && opts.Caps.SupportsServerMove && opts.Mode != ModeDownloadOnly && !keepUploadPaths {
-		emitCaseOnlyEmptyDirMoves(allPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, opts.Now, occupied, &swapSeq, &moveActions)
+	if opts.Caps.CaseInsensitive && opts.Caps.SupportsServerMove && opts.Mode != ModeDownloadOnly && !keepUploadPaths && hasLocalMoveSrc && hasLocalMoveDst {
+		emitCaseOnlyEmptyDirMoves(allPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, opts.Now, ensureOccupied, &swapSeq, &moveActions)
 	}
 
 	// Stage 4: Cross-side case-insensitive collision guard (e.g. local "archive" vs live remote "Archive").
 	if opts.Caps.CaseInsensitive && opts.Mode == ModeBidirectional {
-		resolveCaseCollisions(allPaths, depthPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, occupied, opts, &swapSeq, &moveActions, &xferActions, &delFileActs, &conflicts, baseDeletes, deferredRoots)
+		resolveCaseCollisions(allPaths, depthPaths, baseMap, localMap, remoteMap, localStat, remoteStat, handled, isDeferred, ensureOccupied, opts, &swapSeq, &moveActions, &xferActions, &delFileActs, &conflicts, baseDeletes, deferredRoots)
 	}
 
 	// Stage 5: Full 3x3 Decision Matrix for all remaining paths.
@@ -590,7 +646,7 @@ func ComputeDiff(
 		case ModeDownloadOnly:
 			applyDownloadOnly(p, base, hasBase, loc, hasLoc, rem, hasRem, ls, rs, opts, &mkdirActions, &xferActions, &delFileActs, &rmdirActions, &conflicts, baseUpdates)
 		default: // ModeBidirectional
-			applyBidirectional(p, base, hasBase, loc, hasLoc, rem, hasRem, ls, rs, opts, occupied, &mkdirActions, &xferActions, &delFileActs, &rmdirActions, &conflicts, baseUpdates)
+			applyBidirectional(p, base, hasBase, loc, hasLoc, rem, hasRem, ls, rs, opts, ensureOccupied, &mkdirActions, &xferActions, &delFileActs, &rmdirActions, &conflicts, baseUpdates)
 		}
 	}
 
@@ -608,39 +664,29 @@ func ComputeDiff(
 	mkdirActions, xferActions = deferBlockedCreates(mkdirActions, moveActions, xferActions, delFileActs, rmdirActions, opts.Caps.CaseInsensitive)
 
 	// Stage 7: Strict 5-phase topological sort (deterministic).
-	sort.Slice(mkdirActions, func(i, j int) bool {
-		di, dj := PathDepth(mkdirActions[i].RelPath), PathDepth(mkdirActions[j].RelPath)
-		if di != dj {
-			return di < dj // shallowest-first
+	slices.SortFunc(mkdirActions, func(a, b Action) int {
+		if d := cmp.Compare(PathDepth(a.RelPath), PathDepth(b.RelPath)); d != 0 {
+			return d // shallowest-first
 		}
-		if mkdirActions[i].RelPath != mkdirActions[j].RelPath {
-			return mkdirActions[i].RelPath < mkdirActions[j].RelPath
+		if d := cmp.Compare(a.RelPath, b.RelPath); d != 0 {
+			return d
 		}
-		return mkdirActions[i].Type < mkdirActions[j].Type
+		return cmp.Compare(a.Type, b.Type)
 	})
 	// Phase 20 (moveActions) preserves exact dependency order from emitOrderedMoves!
-	sort.Slice(xferActions, func(i, j int) bool {
-		if xferActions[i].RelPath != xferActions[j].RelPath {
-			return xferActions[i].RelPath < xferActions[j].RelPath
+	slices.SortFunc(xferActions, func(a, b Action) int {
+		if d := cmp.Compare(a.RelPath, b.RelPath); d != 0 {
+			return d
 		}
-		return xferActions[i].Type < xferActions[j].Type
+		return cmp.Compare(a.Type, b.Type)
 	})
-	sort.Slice(delFileActs, func(i, j int) bool {
-		if delFileActs[i].RelPath != delFileActs[j].RelPath {
-			return delFileActs[i].RelPath < delFileActs[j].RelPath
+	slices.SortFunc(delFileActs, func(a, b Action) int {
+		if d := cmp.Compare(a.RelPath, b.RelPath); d != 0 {
+			return d
 		}
-		return delFileActs[i].Type < delFileActs[j].Type
+		return cmp.Compare(a.Type, b.Type)
 	})
-	sort.Slice(rmdirActions, func(i, j int) bool {
-		di, dj := PathDepth(rmdirActions[i].RelPath), PathDepth(rmdirActions[j].RelPath)
-		if di != dj {
-			return di > dj // deepest-first
-		}
-		if rmdirActions[i].RelPath != rmdirActions[j].RelPath {
-			return rmdirActions[i].RelPath < rmdirActions[j].RelPath
-		}
-		return rmdirActions[i].Type < rmdirActions[j].Type
-	})
+	// Phase 50 (rmdirActions) is already sorted deepest-first by reconcileDirectories.
 
 	sortReplacementActions(replaceActions)
 
@@ -652,11 +698,11 @@ func ComputeDiff(
 	actions = append(actions, delFileActs...)
 	actions = append(actions, rmdirActions...)
 
-	sort.Slice(conflicts, func(i, j int) bool {
-		if conflicts[i].RelPath != conflicts[j].RelPath {
-			return conflicts[i].RelPath < conflicts[j].RelPath
+	slices.SortFunc(conflicts, func(a, b Conflict) int {
+		if d := cmp.Compare(a.RelPath, b.RelPath); d != 0 {
+			return d
 		}
-		return conflicts[i].ConflictType < conflicts[j].ConflictType
+		return cmp.Compare(a.ConflictType, b.ConflictType)
 	})
 
 	var baseUpdateList []BaselineEntry
@@ -665,8 +711,8 @@ func ComputeDiff(
 		for _, u := range baseUpdates {
 			baseUpdateList = append(baseUpdateList, u)
 		}
-		sort.Slice(baseUpdateList, func(i, j int) bool {
-			return baseUpdateList[i].RelPath < baseUpdateList[j].RelPath
+		slices.SortFunc(baseUpdateList, func(a, b BaselineEntry) int {
+			return cmp.Compare(a.RelPath, b.RelPath)
 		})
 	}
 	var baseDeleteList []string
@@ -686,13 +732,16 @@ func ComputeDiff(
 		BaselineDeletes: baseDeleteList,
 	}
 	guardDeletes := delFileActs
+	copiedGuard := false
 	for _, a := range replaceActions {
 		if a.Phase == PhaseMirrorRemove && a.EntryType == EntryFile {
+			if !copiedGuard {
+				guardDeletes = make([]Action, len(delFileActs), len(delFileActs)+len(replaceActions))
+				copy(guardDeletes, delFileActs)
+				copiedGuard = true
+			}
 			guardDeletes = append(guardDeletes, a)
 		}
-	}
-	if opts.DisableDeleteGuards {
-		opts.BypassMassDeleteGuard = true
 	}
 	checkDeleteGuards(&res, baseMap, guardDeletes, opts)
 	if res.BaselineFileCount == 0 && !opts.BypassMassDeleteGuard {
@@ -797,7 +846,7 @@ func checkDeleteGuards(res *DiffResult, baseMap map[string]BaselineEntry, delFil
 		}
 	}
 
-	if !opts.BypassMassDeleteGuard && res.BaselineFileCount > 0 {
+	if !opts.DisableDeleteGuards && !opts.BypassMassDeleteGuard && res.BaselineFileCount > 0 {
 		localRatio := float64(res.LocalDeleteCount) / float64(res.BaselineFileCount)
 		remoteRatio := float64(res.RemoteDeleteCount) / float64(res.BaselineFileCount)
 		localTrip := res.LocalDeleteCount >= opts.MassDeleteMinCount && localRatio >= opts.MassDeleteThreshold
@@ -970,6 +1019,9 @@ func normalizeDiffOptions(opts DiffOptions) DiffOptions {
 	}
 	if opts.Ignore == nil {
 		opts.Ignore = NewIgnoreMatcher(DefaultIgnoreRules())
+	}
+	if opts.DisableDeleteGuards {
+		opts.BypassMassDeleteGuard = true
 	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now().UTC()
@@ -1173,14 +1225,10 @@ func hasActiveDescendants(dir string, sortedPaths []string, stat map[string]side
 }
 
 func deleteRemoteSubtree(dir string, allPaths []string, remoteMap map[string]RemoteEntry, delFileActs, rmdirActions *[]Action) {
-	prefix := dir + "/"
-	for _, p := range allPaths {
-		if p != dir && !strings.HasPrefix(p, prefix) {
-			continue
-		}
+	add := func(p string) {
 		rem, ok := remoteMap[p]
 		if !ok {
-			continue
+			return
 		}
 		if rem.EntryType == EntryFile {
 			*delFileActs = append(*delFileActs, Action{
@@ -1199,17 +1247,18 @@ func deleteRemoteSubtree(dir string, allPaths []string, remoteMap map[string]Rem
 			})
 		}
 	}
+	add(dir)
+	prefix := dir + "/"
+	for i := sort.SearchStrings(allPaths, prefix); i < len(allPaths) && strings.HasPrefix(allPaths[i], prefix); i++ {
+		add(allPaths[i])
+	}
 }
 
 func deleteLocalSubtree(dir string, allPaths []string, localMap map[string]LocalEntry, delPolicy DeletePolicy, delFileActs, rmdirActions *[]Action) {
-	prefix := dir + "/"
-	for _, p := range allPaths {
-		if p != dir && !strings.HasPrefix(p, prefix) {
-			continue
-		}
+	add := func(p string) {
 		loc, ok := localMap[p]
 		if !ok {
-			continue
+			return
 		}
 		if loc.EntryType == EntryFile {
 			*delFileActs = append(*delFileActs, localFileDeleteAction(p, loc.Size, delPolicy))
@@ -1221,6 +1270,11 @@ func deleteLocalSubtree(dir string, allPaths []string, localMap map[string]Local
 				EntryType: EntryDir,
 			})
 		}
+	}
+	add(dir)
+	prefix := dir + "/"
+	for i := sort.SearchStrings(allPaths, prefix); i < len(allPaths) && strings.HasPrefix(allPaths[i], prefix); i++ {
+		add(allPaths[i])
 	}
 }
 
@@ -1337,14 +1391,16 @@ func pruneLocalMoves(
 	remoteMap map[string]RemoteEntry,
 	remoteStat map[string]sideStatus,
 	caseInsensitive bool,
+	remByKey map[string]string,
 ) {
 	if len(moves) == 0 {
 		return
 	}
-	// Map normalized key -> actual remote path for case-insensitive lookup.
-	remByKey := make(map[string]string, len(remoteMap))
-	for p := range remoteMap {
-		remByKey[pathKey(p, caseInsensitive)] = p
+	if remByKey == nil {
+		remByKey = make(map[string]string, len(remoteMap))
+		for p := range remoteMap {
+			remByKey[pathKey(p, caseInsensitive)] = p
+		}
 	}
 
 	// If two moves target the same case-folded destination on a case-insensitive remote, prune both.
@@ -1360,52 +1416,53 @@ func pruneLocalMoves(
 		}
 	}
 
-	for {
-		changed := false
-		// Build lookup of current move sources by normalized key.
-		srcByKey := make(map[string]string, len(moves))
-		for src := range moves {
-			srcByKey[pathKey(src, caseInsensitive)] = src
+	srcByKey := make(map[string]string, len(moves))
+	for src := range moves {
+		srcByKey[pathKey(src, caseInsensitive)] = src
+	}
+	waiters := make(map[string][]string)
+	var queue []string
+	drop := func(src string) {
+		if _, alive := moves[src]; !alive {
+			return
 		}
-		for src, dst := range moves {
-			// Remote source must be untouched so we never move away remote edits.
-			if remoteStat[src] != sideUnchanged {
-				delete(moves, src)
-				changed = true
-				continue
-			}
-			// Every ancestor directory of dst must either not exist on remote yet
-			// (so Phase 10 mkdir_remote can create it) or already exist as a directory
-			// with matching case. If an ancestor is occupied by a file or a different-case
-			// entry on remote, Phase 10 mkdir_remote is blocked until Phase 20/40/50.
-			ancestorBlocked := false
-			for _, anc := range AncestorDirs(dst) {
-				if existingAnc, ok := remByKey[pathKey(anc, caseInsensitive)]; ok {
-					if existingAnc != anc || remoteMap[existingAnc].EntryType != EntryDir {
-						ancestorBlocked = true
-						break
-					}
-				}
-			}
-			if ancestorBlocked {
-				delete(moves, src)
-				changed = true
-				continue
-			}
-			// Destination must be free on remote, OR vacated by another move in this batch,
-			// OR be a case-only rename of src itself.
-			dstKey := pathKey(dst, caseInsensitive)
-			if existingRem, occupied := remByKey[dstKey]; occupied {
-				if existingRem != src {
-					if _, vacated := srcByKey[dstKey]; !vacated {
-						delete(moves, src)
-						changed = true
-					}
-				}
+		delete(moves, src)
+		sk := pathKey(src, caseInsensitive)
+		delete(srcByKey, sk)
+		queue = append(queue, sk)
+	}
+
+	for src, dst := range moves {
+		// Remote source must be untouched so we never move away remote edits.
+		if remoteStat[src] != sideUnchanged {
+			drop(src)
+			continue
+		}
+		// Every ancestor directory of dst must either not exist on remote yet
+		// (so Phase 10 mkdir_remote can create it) or already exist as a directory
+		// with matching case. If an ancestor is occupied by a file or a different-case
+		// entry on remote, Phase 10 mkdir_remote is blocked until Phase 20/40/50.
+		if hasMatchingAncestor(dst, func(anc string) bool {
+			existingAnc, ok := remByKey[pathKey(anc, caseInsensitive)]
+			return ok && (existingAnc != anc || remoteMap[existingAnc].EntryType != EntryDir)
+		}) {
+			drop(src)
+			continue
+		}
+		// Destination must be free on remote, OR vacated by another move in this batch,
+		// OR be a case-only rename of src itself.
+		dstKey := pathKey(dst, caseInsensitive)
+		if existingRem, occupied := remByKey[dstKey]; occupied && existingRem != src {
+			if _, vacated := srcByKey[dstKey]; !vacated {
+				drop(src)
+			} else {
+				waiters[dstKey] = append(waiters[dstKey], src)
 			}
 		}
-		if !changed {
-			break
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, wSrc := range waiters[queue[i]] {
+			drop(wSrc)
 		}
 	}
 }
@@ -1418,37 +1475,40 @@ func pruneRemoteMoves(
 	if len(moves) == 0 {
 		return
 	}
-	for {
-		changed := false
-		for src, dst := range moves {
-			if localStat[src] != sideUnchanged {
-				delete(moves, src)
-				changed = true
-				continue
-			}
-			// Every ancestor directory of dst must either not exist on local yet
-			// (so Phase 10 mkdir_local can create it) or already exist as a directory.
-			ancestorBlocked := false
-			for _, anc := range AncestorDirs(dst) {
-				if locAnc, ok := localMap[anc]; ok && locAnc.EntryType != EntryDir {
-					ancestorBlocked = true
-					break
-				}
-			}
-			if ancestorBlocked {
-				delete(moves, src)
-				changed = true
-				continue
-			}
-			if _, existsLocal := localMap[dst]; existsLocal {
-				if _, vacated := moves[dst]; !vacated {
-					delete(moves, src)
-					changed = true
-				}
+	waiters := make(map[string][]string)
+	var queue []string
+	drop := func(src string) {
+		if _, alive := moves[src]; !alive {
+			return
+		}
+		delete(moves, src)
+		queue = append(queue, src)
+	}
+	for src, dst := range moves {
+		if localStat[src] != sideUnchanged {
+			drop(src)
+			continue
+		}
+		// Every ancestor directory of dst must either not exist on local yet
+		// (so Phase 10 mkdir_local can create it) or already exist as a directory.
+		if hasMatchingAncestor(dst, func(anc string) bool {
+			locAnc, ok := localMap[anc]
+			return ok && locAnc.EntryType != EntryDir
+		}) {
+			drop(src)
+			continue
+		}
+		if _, existsLocal := localMap[dst]; existsLocal {
+			if _, vacated := moves[dst]; !vacated {
+				drop(src)
+			} else {
+				waiters[dst] = append(waiters[dst], src)
 			}
 		}
-		if !changed {
-			break
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, wSrc := range waiters[queue[i]] {
+			drop(wSrc)
 		}
 	}
 }
@@ -1460,6 +1520,7 @@ func pruneCrossSideMoveCollisions(
 	localMap map[string]LocalEntry,
 	localStat map[string]sideStatus,
 	caseInsensitive bool,
+	remByKey map[string]string,
 ) {
 	if len(localMoves) == 0 || len(remoteMoves) == 0 {
 		return
@@ -1489,7 +1550,7 @@ func pruneCrossSideMoveCollisions(
 		}
 	}
 	if pruned {
-		pruneLocalMoves(localMoves, remoteMap, remoteStat, caseInsensitive)
+		pruneLocalMoves(localMoves, remoteMap, remoteStat, caseInsensitive, remByKey)
 		pruneRemoteMoves(remoteMoves, localMap, localStat)
 	}
 }
@@ -1504,7 +1565,7 @@ func emitOrderedMoves(
 	actType ActionType,
 	caseInsensitive bool,
 	now time.Time,
-	occupied map[string]bool,
+	ensureOccupied func() map[string]bool,
 	swapSeq *int,
 	sizeOf func(string) int64,
 ) []Action {
@@ -1584,7 +1645,7 @@ func emitOrderedMoves(
 		firstSrc := keyToSrc[cycle[0]]
 		firstDst := keyToDst[cycle[0]]
 		firstSize := sizeOf(firstSrc)
-		tmpPath := allocateTempSwapPath(ParentPath(firstSrc), now, swapSeq, occupied, caseInsensitive)
+		tmpPath := allocateTempSwapPath(ParentPath(firstSrc), now, swapSeq, ensureOccupied(), caseInsensitive)
 
 		// Leg 1: move cycle[0] out to temporary swap path, freeing cycle[0].
 		out = append(out, Action{
@@ -1635,7 +1696,7 @@ func emitCaseOnlyEmptyDirMoves(
 	handled map[string]bool,
 	isDeferred func(string) bool,
 	now time.Time,
-	occupied map[string]bool,
+	ensureOccupied func() map[string]bool,
 	swapSeq *int,
 	moveActions *[]Action,
 ) {
@@ -1675,7 +1736,7 @@ func emitCaseOnlyEmptyDirMoves(
 		if hasChildren(p) || hasChildren(dst) {
 			continue
 		}
-		tmpPath := allocateTempSwapPath(ParentPath(p), now, swapSeq, occupied, true)
+		tmpPath := allocateTempSwapPath(ParentPath(p), now, swapSeq, ensureOccupied(), true)
 		*moveActions = append(*moveActions,
 			Action{
 				Phase:      PhaseMove,
@@ -1710,7 +1771,7 @@ func resolveCaseCollisions(
 	localStat, remoteStat map[string]sideStatus,
 	handled map[string]bool,
 	isDeferred func(string) bool,
-	occupied map[string]bool,
+	ensureOccupied func() map[string]bool,
 	opts DiffOptions,
 	swapSeq *int,
 	moveActions, xferActions, delFileActs *[]Action,
@@ -1847,7 +1908,7 @@ func resolveCaseCollisions(
 				}
 				if !nonEmptyDirs[pL] && !nonEmptyDirs[pR] {
 					*conflicts = append(*conflicts, makeConflict(pL, ctype, "local_wins", "", loc, true, rem, true))
-					tmpPath := allocateTempSwapPath(ParentPath(pR), opts.Now, swapSeq, occupied, true)
+					tmpPath := allocateTempSwapPath(ParentPath(pR), opts.Now, swapSeq, ensureOccupied(), true)
 					*moveActions = append(*moveActions,
 						Action{
 							Phase:      PhaseMove,
@@ -1900,7 +1961,11 @@ func resolveCaseCollisions(
 				}
 			}
 		case ConflictRemoteWins:
-			*conflicts = append(*conflicts, makeConflict(pL, ctype, "remote_wins", "", loc, true, rem, hasRem))
+			resolution := "remote_wins"
+			if loc.EntryType != EntryFile {
+				resolution = "skipped"
+			}
+			*conflicts = append(*conflicts, makeConflict(pL, ctype, resolution, "", loc, true, rem, hasRem))
 			if loc.EntryType == EntryFile {
 				*delFileActs = append(*delFileActs, localFileDeleteAction(pL, loc.Size, opts.DeletePolicy))
 			} else {
@@ -1908,7 +1973,7 @@ func resolveCaseCollisions(
 			}
 			handled[pL] = true
 		default: // ConflictKeepBothRenameLocal
-			copyPath := allocateConflictCopyPath(pL, loc.EntryType == EntryDir, opts.Now, occupied, true)
+			copyPath := allocateConflictCopyPath(pL, loc.EntryType == EntryDir, opts.Now, ensureOccupied(), true)
 			claimedRemoteFold[strings.ToLower(copyPath)] = copyPath
 			*conflicts = append(*conflicts, makeConflict(pL, ctype, "keep_both_rename_local", copyPath, loc, true, rem, hasRem))
 			*moveActions = append(*moveActions, Action{
@@ -1943,6 +2008,9 @@ func deferBlockedCreates(
 	mkdirActions, moveActions, xferActions, delFileActs, rmdirActions []Action,
 	remoteCaseInsensitive bool,
 ) ([]Action, []Action) {
+	if (len(mkdirActions) == 0 && len(xferActions) == 0) || (len(moveActions) == 0 && len(delFileActs) == 0 && len(rmdirActions) == 0) {
+		return mkdirActions, xferActions
+	}
 	// Paths vacated only in Phase 20 (after Phase 10 mkdir!) cannot have a
 	// Phase 10 mkdir created at the same path (or case-folded twin on remote).
 	localMoveSrc := make(map[string]bool)
@@ -1988,12 +2056,9 @@ func deferBlockedCreates(
 		if localMoveSrc[p] || localDel[p] {
 			return true
 		}
-		for _, anc := range AncestorDirs(p) {
-			if localMoveSrc[anc] || localDel[anc] || deferredLocalDirs[anc] {
-				return true
-			}
-		}
-		return false
+		return hasMatchingAncestor(p, func(anc string) bool {
+			return localMoveSrc[anc] || localDel[anc] || deferredLocalDirs[anc]
+		})
 	}
 
 	isRemoteBlockedForMkdir := func(p string) bool {
@@ -2004,21 +2069,19 @@ func deferBlockedCreates(
 		if _, ok := remoteDel[k]; ok {
 			return true
 		}
-		for _, anc := range AncestorDirs(p) {
+		return hasMatchingAncestor(p, func(anc string) bool {
 			ak := pathKey(anc, remoteCaseInsensitive)
 			if remoteMoveSrc[ak] || deferredRemoteDirs[ak] {
 				return true
 			}
-			if _, ok := remoteDel[ak]; ok {
-				return true
-			}
-		}
-		return false
+			_, ok := remoteDel[ak]
+			return ok
+		})
 	}
 
 	// Sort shallowest-first temporarily so deferred parent dirs cascade to child mkdirs.
-	sort.Slice(mkdirActions, func(i, j int) bool {
-		return PathDepth(mkdirActions[i].RelPath) < PathDepth(mkdirActions[j].RelPath)
+	slices.SortFunc(mkdirActions, func(a, b Action) int {
+		return cmp.Compare(PathDepth(a.RelPath), PathDepth(b.RelPath))
 	})
 
 	filteredMkdir := make([]Action, 0, len(mkdirActions))
@@ -2038,18 +2101,21 @@ func deferBlockedCreates(
 	}
 
 	underDeferredLocal := func(p string) bool {
+		if len(deferredLocalDirs) == 0 {
+			return false
+		}
 		if deferredLocalDirs[p] {
 			return true
 		}
-		for _, anc := range AncestorDirs(p) {
-			if deferredLocalDirs[anc] {
-				return true
-			}
-		}
-		return false
+		return hasMatchingAncestor(p, func(anc string) bool {
+			return deferredLocalDirs[anc]
+		})
 	}
 
 	underDeferredOrDeletedRemote := func(p string) bool {
+		if len(deferredRemoteDirs) == 0 && (!remoteCaseInsensitive || len(remoteDel) == 0) {
+			return false
+		}
 		k := pathKey(p, remoteCaseInsensitive)
 		if deferredRemoteDirs[k] {
 			return true
@@ -2059,7 +2125,7 @@ func deferBlockedCreates(
 				return true
 			}
 		}
-		for _, anc := range AncestorDirs(p) {
+		return hasMatchingAncestor(p, func(anc string) bool {
 			ak := pathKey(anc, remoteCaseInsensitive)
 			if deferredRemoteDirs[ak] {
 				return true
@@ -2069,8 +2135,8 @@ func deferBlockedCreates(
 					return true
 				}
 			}
-		}
-		return false
+			return false
+		})
 	}
 
 	filteredXfer := make([]Action, 0, len(xferActions))
@@ -2104,7 +2170,7 @@ func applyBidirectional(
 	rem RemoteEntry, hasRem bool,
 	ls, rs sideStatus,
 	opts DiffOptions,
-	occupied map[string]bool,
+	ensureOccupied func() map[string]bool,
 	mkdirActions, xferActions, delFileActs, rmdirActions *[]Action,
 	conflicts *[]Conflict,
 	baseUpdates map[string]BaselineEntry,
@@ -2241,7 +2307,7 @@ func applyBidirectional(
 		case ConflictSkip:
 			*conflicts = append(*conflicts, makeConflict(p, ctype, "skipped", "", loc, true, rem, true))
 		default: // ConflictKeepBothRenameLocal
-			copyPath := allocateConflictCopyPath(p, false, opts.Now, occupied, opts.Caps.CaseInsensitive)
+			copyPath := allocateConflictCopyPath(p, false, opts.Now, ensureOccupied(), opts.Caps.CaseInsensitive)
 			*conflicts = append(*conflicts, makeConflict(p, ctype, "keep_both_rename_local", copyPath, loc, true, rem, true))
 			*xferActions = append(*xferActions, Action{
 				Phase:               PhaseTransfer,
@@ -2640,6 +2706,9 @@ func reconcileDirectories(
 	mkdirActions, moveActions, xferActions, delFileActs, rmdirActions []Action,
 	isDeferred func(string) bool,
 ) ([]Action, []Action) {
+	if len(mkdirActions) == 0 && len(moveActions) == 0 && len(xferActions) == 0 && len(rmdirActions) == 0 {
+		return mkdirActions, rmdirActions
+	}
 	willExistLocal := make(map[string]bool, len(localMap))
 	for p := range localMap {
 		willExistLocal[p] = true
@@ -2865,7 +2934,7 @@ func localFileDeleteAction(relPath string, size int64, policy DeletePolicy) Acti
 func FormatConflictCopyPath(relPath string, ts time.Time, isDir bool) string {
 	dir := ParentPath(relPath)
 	base := path.Base(relPath)
-	stamp := ts.UTC().Format("20060102-150405")
+	stamp := ts.UTC().Format(fnos.TrashStampLayout)
 
 	var stem, ext string
 	if isDir {
@@ -2897,7 +2966,7 @@ func allocateConflictCopyPath(relPath string, isDir bool, ts time.Time, occupied
 
 	dir := ParentPath(relPath)
 	base := path.Base(relPath)
-	stamp := ts.UTC().Format("20060102-150405")
+	stamp := ts.UTC().Format(fnos.TrashStampLayout)
 	var stem, ext string
 	if isDir {
 		stem = base
@@ -2924,7 +2993,7 @@ func allocateConflictCopyPath(relPath string, isDir bool, ts time.Time, occupied
 }
 
 func allocateTempSwapPath(parentDir string, now time.Time, seq *int, occupied map[string]bool, caseInsensitive bool) string {
-	stamp := now.UTC().Format("20060102-150405")
+	stamp := now.UTC().Format(fnos.TrashStampLayout)
 	for {
 		*seq++
 		name := fmt.Sprintf("%s%s.%d", swapTempPrefix, stamp, *seq)
@@ -2944,19 +3013,6 @@ func pathKey(p string, caseInsensitive bool) string {
 		return strings.ToLower(p)
 	}
 	return p
-}
-
-func pathExistsOnRemote(target string, remoteMap map[string]RemoteEntry, caseInsensitive bool) bool {
-	if !caseInsensitive {
-		_, ok := remoteMap[target]
-		return ok
-	}
-	for p := range remoteMap {
-		if strings.EqualFold(p, target) {
-			return true
-		}
-	}
-	return false
 }
 
 func mergeBaseline(p string, prev BaselineEntry, hasPrev bool, loc LocalEntry, rem RemoteEntry, now time.Time) BaselineEntry {

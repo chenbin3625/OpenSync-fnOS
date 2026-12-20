@@ -384,7 +384,7 @@ func TestConnectionRedesignPauseResumeRunCascadeAndFilters(t *testing.T) {
 	var statsResp struct {
 		Data struct {
 			Today                 store.DailyStats            `json:"today"`
-			TodayByRemote         map[string]store.TodayStats `json:"today_by_remote"`
+			TodayByRemote         map[string]store.DailyStats `json:"today_by_remote"`
 			OpenConflictsByRemote map[string]int              `json:"open_conflicts_by_remote"`
 		} `json:"data"`
 	}

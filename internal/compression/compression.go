@@ -57,8 +57,9 @@ func EffectiveLevel(mode string, level int) int {
 
 // DisplayName returns a short human-readable description for task details.
 func DisplayName(mode string, level int) string {
-	if mode == "" {
+	normalized := strings.ToLower(strings.TrimSpace(mode))
+	if normalized == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s (level %d)", mode, EffectiveLevel(mode, level))
+	return fmt.Sprintf("%s (level %d)", normalized, EffectiveLevel(normalized, level))
 }

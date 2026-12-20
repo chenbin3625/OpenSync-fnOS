@@ -95,20 +95,7 @@ func (b *RcloneBackend) CryptUploadResumeSupported() bool {
 		!b.compressionEnabled &&
 		b.cryptCipher != nil &&
 		b.rawFS != nil &&
-		driverSupportsCrossRestartUploadResume(b.driver)
-}
-
-// driverSupportsCrossRestartUploadResume lists drivers whose native backends
-// persist multipart upload sessions (and therefore can resume a seekable
-// ciphertext stream across process restarts).
-func driverSupportsCrossRestartUploadResume(d DriverType) bool {
-	switch d {
-	case DriverS3, DriverQuark, DriverUC, DriverPan123, DriverPikPak, DriverHuaweiDrive,
-		DriverCloud139, DriverAliyunDrive, DriverBaiduPan:
-		return true
-	default:
-		return false
-	}
+		DefaultCapabilities(b.driver).SupportsUploadResume
 }
 
 // PutCryptResumable uploads plaintext to a crypt-enabled remote by first
@@ -169,20 +156,20 @@ func (b *RcloneBackend) PutCryptResumable(
 
 	obj, err := b.rawFS.Put(uploadCtx, wrapped, srcInfo)
 	if err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return RemoteEntry{}, classified
+		return RemoteEntry{}, b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 
 	rel := normalizeRemotePath(remotePath)
 	if obj == nil {
 		return RemoteEntry{
-			Name:    path.Base(rel),
-			RelPath: rel,
-			IsDir:   false,
-			Size:    cipherSize,
-			ModTime: modTime,
+			Name:           path.Base(rel),
+			RelPath:        rel,
+			IsDir:          false,
+			Size:           cipherSize,
+			LogicalSize:    size,
+			HasLogicalSize: size >= 0,
+			ModTime:        modTime,
 		}, nil
 	}
 	entry := b.objectToRemoteEntry(rctx, obj)
@@ -190,6 +177,8 @@ func (b *RcloneBackend) PutCryptResumable(
 	// plaintext path in the crypt namespace.
 	entry.Name = path.Base(rel)
 	entry.RelPath = rel
+	entry.LogicalSize = size
+	entry.HasLogicalSize = size >= 0
 	return entry, nil
 }
 
@@ -261,7 +250,13 @@ func (b *RcloneBackend) ensureCryptSpool(ctx context.Context, spoolPath, statePa
 		defer release()
 		dst = writer
 	}
-	written, err := io.Copy(dst, encrypted)
+	buf, releaseBuf, err := AcquireTransferBuffer(ctx, 256<<10)
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("acquire crypt spool buffer: %w", err)
+	}
+	defer releaseBuf()
+	written, err := io.CopyBuffer(dst, encrypted, buf)
 	if err != nil {
 		cleanup()
 		return fmt.Errorf("write crypt upload spool: %w", err)
@@ -456,6 +451,7 @@ type cryptSpoolReader struct {
 	cipherSize int64
 
 	mu       sync.Mutex
+	pos      int64
 	reported int64
 }
 
@@ -475,12 +471,17 @@ func newCryptSpoolReader(ctx context.Context, f *os.File, src io.Reader, plainSi
 
 func (r *cryptSpoolReader) Read(p []byte) (int, error) {
 	n, err := r.f.Read(p)
-	if n > 0 && r.source != nil {
-		if terr := r.source.ThrottleBytes(r.ctx, n); terr != nil {
-			return n, terr
+	if n > 0 {
+		r.mu.Lock()
+		r.pos += int64(n)
+		pos := r.pos
+		r.mu.Unlock()
+		if r.source != nil {
+			if terr := r.source.ThrottleBytes(r.ctx, n); terr != nil {
+				return n, terr
+			}
+			r.reportUpTo(r.progressAt(pos))
 		}
-		pos, _ := r.f.Seek(0, io.SeekCurrent)
-		r.reportUpTo(r.progressAt(pos))
 	}
 	return n, err
 }
@@ -523,7 +524,13 @@ func (r *cryptSpoolReader) reportUpTo(plainPos int64) {
 }
 
 func (r *cryptSpoolReader) Seek(offset int64, whence int) (int64, error) {
-	return r.f.Seek(offset, whence)
+	next, err := r.f.Seek(offset, whence)
+	if err == nil {
+		r.mu.Lock()
+		r.pos = next
+		r.mu.Unlock()
+	}
+	return next, err
 }
 
 // ReadAt is used by uploaders that transfer multipart chunks concurrently. It
@@ -583,9 +590,7 @@ func (b *RcloneBackend) LogicalInfo(ctx context.Context, remotePath string, rawS
 		return objErr
 	})
 	if err != nil {
-		classified := ClassifyError(err)
-		b.recordPacerOutcome(classified)
-		return LogicalFileInfo{}, classified
+		return LogicalFileInfo{}, b.recordPacerOutcome(ClassifyError(err))
 	}
 	b.recordPacerOutcome(nil)
 

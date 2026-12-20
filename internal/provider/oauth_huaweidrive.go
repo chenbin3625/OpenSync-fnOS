@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -95,37 +94,15 @@ func ExchangeHuaweiDriveAuthCode(
 }
 
 func postHuaweiDriveToken(ctx context.Context, client *http.Client, endpoint string, form url.Values, refreshToken string) (*OAuthToken, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
 	operation := "token exchange"
 	if refreshToken != "" {
 		operation = "token refresh"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, endpoint, form, "huaweidrive", operation)
 	if err != nil {
-		return nil, fmt.Errorf("build huaweidrive %s request: %w", operation, err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("execute huaweidrive %s: %w", operation, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, &RateLimitError{
-			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-			Message:    "huaweidrive " + operation + " HTTP 429",
-		}
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read huaweidrive token response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		return nil, classifyOAuthTokenEndpointError(resp, body, "huaweidrive", operation)
 	}
 

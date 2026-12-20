@@ -25,7 +25,6 @@ type Client struct {
 	rootPath             string
 	downloadAPI          string
 	customCrackUA        string
-	uploadAPI            string
 	useDynamicUploadAPI  bool
 	customUploadPartSize int64
 	uploadConcurrency    int
@@ -43,6 +42,7 @@ type Client struct {
 
 	httpClient   *http.Client
 	streamClient *http.Client
+	ownsHTTP     bool
 
 	vipMu   sync.RWMutex
 	vipType int
@@ -144,9 +144,6 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 			uploadBaseURL = DefaultUploadBaseURL
 		}
 	}
-	if uploadAPI == "" {
-		uploadAPI = uploadBaseURL
-	}
 
 	pcsDownloadBaseURL := DefaultPCSBaseURL
 	if strings.TrimSpace(opts.UploadBaseURL) != "" {
@@ -156,24 +153,18 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 	}
 
 	httpClient := opts.HTTPClient
+	ownsHTTP := false
 	if httpClient == nil {
 		httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
 		if err != nil {
 			return nil, fmt.Errorf("baidupan: configure http client: %w", err)
 		}
+		ownsHTTP = true
 	}
 
-	var streamClient *http.Client
-	if opts.HTTPClient != nil {
-		cloned := *opts.HTTPClient
-		cloned.Timeout = 0
-		streamClient = &cloned
-	} else {
-		streamClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
-		if err != nil {
-			return nil, fmt.Errorf("baidupan: configure stream client: %w", err)
-		}
-	}
+	cloned := *httpClient
+	cloned.Timeout = 0
+	streamClient := &cloned
 
 	return &Client{
 		clientID:             clientID,
@@ -182,7 +173,6 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 		rootPath:             rootPath,
 		downloadAPI:          downloadAPI,
 		customCrackUA:        crackUA,
-		uploadAPI:            uploadAPI,
 		useDynamicUploadAPI:  opts.UseDynamicUploadAPI,
 		customUploadPartSize: opts.CustomUploadPartSize,
 		uploadConcurrency:    conc,
@@ -198,6 +188,7 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 		pcsDownloadBaseURL:   pcsDownloadBaseURL,
 		httpClient:           httpClient,
 		streamClient:         streamClient,
+		ownsHTTP:             ownsHTTP,
 		cache:                newDirCache(DefaultCacheTTL),
 	}, nil
 }
@@ -220,10 +211,11 @@ func (c *Client) onPacerSuccess() {
 	}
 }
 
-func (c *Client) onPacerRateLimit(retryAfter time.Duration) {
-	if c.pacer != nil {
-		c.pacer.OnRateLimit(retryAfter)
+func (c *Client) recordRateLimit(err error) error {
+	if c.pacer == nil {
+		return err
 	}
+	return c.pacer.RecordRateLimit(err)
 }
 
 func (c *Client) setVIPType(vipType int) {
@@ -346,7 +338,7 @@ func (c *Client) doAPIRequest(
 		var env baiduErrorEnvelope
 		_ = json.Unmarshal(body, &env)
 
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		msg := env.Errmsg
 		if msg == "" {
 			msg = env.ErrorMsg
@@ -368,14 +360,13 @@ func (c *Client) doAPIRequest(
 		}
 
 		if isRateLimitErrno(resp.StatusCode, env.Errno, env.ErrorCode) {
-			c.onPacerRateLimit(retryAfter)
-			return nil, mapAPIError(&apiError{
+			return nil, c.recordRateLimit(mapAPIError(&apiError{
 				HTTPStatus: resp.StatusCode,
 				Errno:      env.Errno,
 				ErrorCode:  env.ErrorCode,
 				Message:    msg,
 				RetryAfter: retryAfter,
-			})
+			}))
 		}
 
 		if isNotFoundErrno(resp.StatusCode, env.Errno, env.ErrorCode) {
@@ -437,27 +428,40 @@ func (c *Client) listDirAbs(ctx context.Context, absDir string) ([]baiduFile, er
 	c.cache.inFlight[absDir] = flight
 	c.cache.mu.Unlock()
 
-	flight.entries, flight.err = c.fetchDirAbs(ctx, absDir)
-	c.cache.mu.Lock()
-	if c.cache.inFlight[absDir] == flight {
-		delete(c.cache.inFlight, absDir)
-		if flight.err == nil {
-			c.cache.setDirLocked(absDir, flight.entries)
-		} else if errors.Is(flight.err, provider.ErrNotFound) {
-			c.cache.invalidateSubtreeLocked(absDir)
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		entries, err := c.fetchDirAbs(fetchCtx, absDir)
+		c.cache.mu.Lock()
+		if c.cache.inFlight[absDir] == flight {
+			delete(c.cache.inFlight, absDir)
+			if err == nil {
+				c.cache.setDirLocked(absDir, entries)
+			} else if errors.Is(err, provider.ErrNotFound) {
+				c.cache.invalidateSubtreeLocked(absDir)
+			}
 		}
+		c.cache.mu.Unlock()
+		flight.entries = entries
+		flight.err = err
+		close(flight.done)
+	}()
+
+	select {
+	case <-flight.done:
+		return append([]baiduFile(nil), flight.entries...), flight.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	c.cache.mu.Unlock()
-	close(flight.done)
-	return append([]baiduFile(nil), flight.entries...), flight.err
 }
 
 func (c *Client) fetchDirAbs(ctx context.Context, absDir string) ([]baiduFile, error) {
+	const maxListPages = 10000
 	start := 0
 	limit := DefaultListLimit
 	var all []baiduFile
 
-	for {
+	for page := 0; page < maxListPages; page++ {
 		var resp listResp
 		_, err := c.doXpanGet(ctx, "/rest/2.0/xpan/file", map[string]string{
 			"method": "list",
@@ -470,15 +474,15 @@ func (c *Client) fetchDirAbs(ctx context.Context, absDir string) ([]baiduFile, e
 			return nil, err
 		}
 		if len(resp.List) == 0 {
-			break
+			return all, nil
 		}
 		all = append(all, resp.List...)
 		if len(resp.List) < limit {
-			break
+			return all, nil
 		}
 		start += len(resp.List)
 	}
-	return all, nil
+	return nil, fmt.Errorf("baidupan: directory %q exceeded maximum page limit (%d)", absDir, maxListPages)
 }
 
 func (c *Client) statAbs(ctx context.Context, absPath string) (baiduFile, error) {

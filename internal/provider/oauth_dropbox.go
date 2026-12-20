@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -97,25 +96,11 @@ func ExchangeDropboxAuthCode(
 		form.Set("code_verifier", strings.TrimSpace(verifier))
 	}
 
-	endpoint := resolveDropboxTokenEndpoint()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, resolveDropboxTokenEndpoint(), form, "dropbox", "token exchange")
 	if err != nil {
-		return nil, fmt.Errorf("build dropbox token exchange request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("exchange dropbox authorization code: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read dropbox token response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		return nil, classifyOAuthTokenEndpointError(resp, body, "dropbox", "token exchange")
 	}
 

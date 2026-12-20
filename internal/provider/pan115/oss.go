@@ -132,7 +132,7 @@ func (o *ossClient) waitPacer(ctx context.Context) error {
 }
 
 func (o *ossClient) recordResponse(resp *http.Response) time.Duration {
-	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	if o.pacer == nil {
 		return retryAfter
 	}
@@ -289,7 +289,7 @@ func buildCanonicalizedOSSResource(bucket, object string, subresources map[strin
 func parseOSSError(statusCode int, body []byte) *ossServiceError {
 	e := &ossServiceError{
 		HTTPStatus: statusCode,
-		RawBody:    strings.TrimSpace(string(body)),
+		RawBody:    truncateSnippet(body, 512),
 	}
 	_ = xml.Unmarshal(body, e)
 	return e

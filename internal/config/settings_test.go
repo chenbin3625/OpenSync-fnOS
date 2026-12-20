@@ -41,3 +41,61 @@ func TestNormalizeHashlessAuditSamplePercent(t *testing.T) {
 		}
 	}
 }
+
+func TestAppSettingsNormalize(t *testing.T) {
+	s := AppSettings{
+		FullRescanIntervalDays:     999,
+		LogRetentionDays:           0,
+		LogRetentionMaxEntries:     2,
+		TrashRetentionDays:         -1,
+		SyncFoldersPerRemote:       99,
+		RemoteBatchSize:            0,
+		AuditIntervalDays:          999,
+		HashlessAuditIntervalDays:  -5,
+		HashlessAuditSamplePercent: 150,
+		WatchDirtyPathLimit:        1,
+		WatchDirtyDirLimit:         999999,
+		WatchQuotaPercent:          200,
+		EnableBetaBidiSync:         false,
+	}
+	s.Normalize()
+	if s.FullRescanIntervalDays != MaxFullRescanIntervalDays ||
+		s.LogRetentionDays != DefaultLogRetentionDays ||
+		s.LogRetentionMaxEntries != DefaultLogRetentionMaxEntries ||
+		s.TrashRetentionDays != DefaultTrashRetentionDays ||
+		s.SyncFoldersPerRemote != MaxSyncFoldersPerRemote ||
+		s.RemoteBatchSize != DefaultRemoteBatchSize ||
+		s.AuditIntervalDays != MaxAuditIntervalDays ||
+		s.HashlessAuditIntervalDays != MinHashlessAuditIntervalDays ||
+		s.HashlessAuditSamplePercent != MaxHashlessAuditSamplePercent ||
+		s.WatchDirtyPathLimit != MinWatchDirtyPathLimit ||
+		s.WatchDirtyDirLimit != MaxWatchDirtyDirLimit ||
+		s.WatchQuotaPercent != MaxWatchQuotaPercent ||
+		!s.EnableBetaBidiSync {
+		t.Fatalf("unexpected normalized settings: %+v", s)
+	}
+}
+
+func TestEffectiveBandwidthLimitsCachesLocation(t *testing.T) {
+	s := AppSettings{
+		BandwidthUpKBps:   100,
+		BandwidthDownKBps: 200,
+		BandwidthSchedule: &BandwidthSchedule{
+			Enabled:   true,
+			StartHour: 9,
+			EndHour:   10,
+			UpKBps:    10,
+			DownKBps:  20,
+			TimeZone:  "Asia/Shanghai",
+		},
+	}
+	// 01:30 UTC is 09:30 Asia/Shanghai.
+	now := time.Date(2026, 1, 1, 1, 30, 0, 0, time.UTC)
+	up, down := s.EffectiveBandwidthLimits(now)
+	if up != 10 || down != 20 {
+		t.Fatalf("EffectiveBandwidthLimits = %d/%d, want 10/20", up, down)
+	}
+	if _, ok := locationCache.Load("Asia/Shanghai"); !ok {
+		t.Fatal("expected Asia/Shanghai to be cached in locationCache")
+	}
+}

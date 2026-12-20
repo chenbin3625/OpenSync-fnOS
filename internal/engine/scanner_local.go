@@ -5,7 +5,6 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,10 +17,19 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/rclone/rclone/backend/dropbox/dbhash"
+	"github.com/rclone/rclone/backend/onedrive/quickxorhash"
 )
+
+var hashBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 128*1024)
+		return &b
+	},
+}
 
 const (
 	maxPermissionDeniedSamples        = 20
@@ -48,7 +56,6 @@ type LocalScanReport struct {
 	seenDenied            map[string]struct{}
 	denied                []permissionDeniedPath
 	unsupported           []unsupportedPath
-	unsupportedCount      int
 	deniedOverflow        bool
 	unsupportedOverflow   bool
 }
@@ -79,7 +86,6 @@ func (r *LocalScanReport) recordUnsupported(rawRelPath, relPath string) {
 	if r == nil {
 		return
 	}
-	r.unsupportedCount++
 	if len(r.unsupported) < maxPersistedUnsupportedPaths {
 		r.unsupported = append(r.unsupported, unsupportedPath{RawRelPath: rawRelPath, RelPath: relPath})
 	} else {
@@ -137,51 +143,89 @@ func formatPermissionDeniedSummary(report LocalScanReport) string {
 	return fmt.Sprintf("跳过 %d 个无访问权限的本地路径：%s", report.PermissionDeniedCount, trimACLRemediationHint)
 }
 
-func preserveSkippedBaselineEntries(entries map[string]LocalEntry, baseline map[string]BaselineEntry, relPath string, isDir bool) {
-	if baseEntry, ok := baseline[relPath]; ok {
-		entries[relPath] = LocalEntry{
-			RelPath:   relPath,
-			EntryType: baseEntry.EntryType,
-			Size:      baseEntry.Size,
-			ModTimeNs: baseEntry.LocalModTimeNs,
-			Dev:       baseEntry.LocalDev,
-			Ino:       baseEntry.LocalIno,
-			HashAlgo:  baseEntry.LocalHashAlgo,
-			Hash:      baseEntry.LocalHash,
-			Skipped:   true,
+type skippedBaselineItem struct {
+	rawRelPath string
+	relPath    string
+	isDir      bool
+}
+
+func preserveSkippedBaselineBatch(entries map[string]LocalEntry, baseline map[string]BaselineEntry, items []skippedBaselineItem) {
+	if len(items) == 0 {
+		return
+	}
+	var dirSet map[string]struct{}
+	for _, it := range items {
+		if baseEntry, ok := baseline[it.relPath]; ok {
+			entries[it.relPath] = LocalEntry{
+				RelPath:    it.relPath,
+				RawRelPath: rawPathIfDiff(it.rawRelPath, it.relPath),
+				EntryType:  baseEntry.EntryType,
+				Size:       baseEntry.Size,
+				ModTimeNs:  baseEntry.LocalModTimeNs,
+				Dev:        baseEntry.LocalDev,
+				Ino:        baseEntry.LocalIno,
+				HashAlgo:   baseEntry.LocalHashAlgo,
+				Hash:       baseEntry.LocalHash,
+				Skipped:    true,
+			}
+		} else if existing, ok := entries[it.relPath]; ok {
+			existing.Skipped = true
+			if raw := rawPathIfDiff(it.rawRelPath, it.relPath); raw != "" {
+				existing.RawRelPath = raw
+			}
+			entries[it.relPath] = existing
+		} else {
+			et := EntryFile
+			if it.isDir {
+				et = EntryDir
+			}
+			entries[it.relPath] = LocalEntry{
+				RelPath:    it.relPath,
+				RawRelPath: rawPathIfDiff(it.rawRelPath, it.relPath),
+				EntryType:  et,
+				Skipped:    true,
+			}
 		}
-	} else if existing, ok := entries[relPath]; ok {
-		existing.Skipped = true
-		entries[relPath] = existing
-	} else {
-		et := EntryFile
-		if isDir {
-			et = EntryDir
-		}
-		entries[relPath] = LocalEntry{
-			RelPath:   relPath,
-			EntryType: et,
-			Skipped:   true,
+		if it.isDir {
+			if dirSet == nil {
+				dirSet = make(map[string]struct{})
+			}
+			dirSet[it.relPath] = struct{}{}
 		}
 	}
-	if isDir && len(baseline) > 0 {
-		prefix := relPath + "/"
-		for k, baseEntry := range baseline {
-			if strings.HasPrefix(k, prefix) {
-				entries[k] = LocalEntry{
-					RelPath:   k,
-					EntryType: baseEntry.EntryType,
-					Size:      baseEntry.Size,
-					ModTimeNs: baseEntry.LocalModTimeNs,
-					Dev:       baseEntry.LocalDev,
-					Ino:       baseEntry.LocalIno,
-					HashAlgo:  baseEntry.LocalHashAlgo,
-					Hash:      baseEntry.LocalHash,
-					Skipped:   true,
-				}
+	if len(dirSet) == 0 || len(baseline) == 0 {
+		return
+	}
+	for k, baseEntry := range baseline {
+		if hasDirInSet(k, dirSet) {
+			entries[k] = LocalEntry{
+				RelPath:   k,
+				EntryType: baseEntry.EntryType,
+				Size:      baseEntry.Size,
+				ModTimeNs: baseEntry.LocalModTimeNs,
+				Dev:       baseEntry.LocalDev,
+				Ino:       baseEntry.LocalIno,
+				HashAlgo:  baseEntry.LocalHashAlgo,
+				Hash:      baseEntry.LocalHash,
+				Skipped:   true,
 			}
 		}
 	}
+}
+
+func hasDirInSet(relPath string, dirs map[string]struct{}) bool {
+	for i := len(relPath) - 1; i >= 0; i-- {
+		if relPath[i] == '/' {
+			if _, ok := dirs[relPath[:i]]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func preserveSkippedBaselineEntries(entries map[string]LocalEntry, baseline map[string]BaselineEntry, relPath string, isDir bool) {
+	preserveSkippedBaselineBatch(entries, baseline, []skippedBaselineItem{{relPath: relPath, isDir: isDir}})
 }
 
 // ScanLocal walks rootDir and builds the current local tree snapshot.
@@ -359,13 +403,9 @@ func walkLocalSubtree(
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
 			report.recordUnsupported(rawRelPath, relPath)
 			if baseEntry, ok := baseline[relPath]; ok {
-				entries[relPath] = LocalEntry{
-					RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath),
-					EntryType: baseEntry.EntryType, Size: baseEntry.Size,
-					ModTimeNs: baseEntry.LocalModTimeNs, Dev: baseEntry.LocalDev, Ino: baseEntry.LocalIno,
-					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
-					Skipped: true,
-				}
+				preserveSkippedBaselineBatch(entries, baseline, []skippedBaselineItem{{
+					rawRelPath: rawRelPath, relPath: relPath, isDir: baseEntry.EntryType == EntryDir,
+				}})
 			} else if keepExcluded {
 				entries[relPath] = LocalEntry{RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath), EntryType: EntryFile, Skipped: true}
 			}
@@ -412,9 +452,6 @@ func walkLocalSubtree(
 			return buildErr
 		}
 		if !skip {
-			if keepExcluded && entry.EntryType == EntryFile {
-				entry.ChangeTimeNs = localChangeTimeNs(info)
-			}
 			entries[relPath] = entry
 		}
 		return nil
@@ -449,6 +486,7 @@ func buildLocalEntryFromInfo(
 
 	entry.EntryType = EntryFile
 	entry.Size = info.Size()
+	entry.ChangeTimeNs = localChangeTimeNs(info)
 	if sizeFilter.Excludes(entry.Size) {
 		entry.Skipped = true
 		return entry, false, nil
@@ -475,14 +513,13 @@ func buildLocalEntryFromInfo(
 			if entry.ModTimeNs != baseEntry.LocalModTimeNs || (baseEntry.LocalIno != 0 && ino != 0 && (dev != baseEntry.LocalDev || ino != baseEntry.LocalIno)) {
 				algo := selectLocalHashAlgo(preferredHash, baseEntry.LocalHashAlgo)
 				if algo != provider.HashNone && (entry.Hash == "" || !strings.EqualFold(entry.HashAlgo, string(algo))) {
-					sum, matches, hashErr := computeVerifiedFileHash(ctx, root, filepath.FromSlash(rawRelPath), algo, entry.Size, entry.ModTimeNs)
+					sum, matches, hashErr := computeVerifiedFileHashWithMeta(ctx, root, filepath.FromSlash(rawRelPath), algo, entry.Size, entry.ModTimeNs, entry.Dev, entry.Ino, entry.ChangeTimeNs)
 					if hashErr != nil {
 						if os.IsNotExist(hashErr) {
 							return LocalEntry{}, true, nil
 						}
 						if isPermissionError(hashErr) {
 							report.recordPermissionDenied(rawRelPath, relPath, false)
-							preserveSkippedBaselineEntries(map[string]LocalEntry{}, baseline, relPath, false)
 							if base, hasBase := baseline[relPath]; hasBase {
 								return LocalEntry{
 									RelPath:    relPath,
@@ -534,33 +571,22 @@ func materializeLocalSnapshot(
 	}
 	report := rawReport.clone()
 
+	skippedItems := make([]skippedBaselineItem, 0, len(rawReport.denied)+len(rawReport.unsupported))
 	for _, denied := range rawReport.denied {
-		preserveSkippedBaselineEntries(entries, baseline, denied.RelPath, denied.IsDir)
-		if entry, ok := entries[denied.RelPath]; ok {
-			if raw := rawPathIfDiff(denied.RawRelPath, denied.RelPath); raw != "" {
-				entry.RawRelPath = raw
-			}
-			entries[denied.RelPath] = entry
-		}
+		skippedItems = append(skippedItems, skippedBaselineItem{
+			rawRelPath: denied.RawRelPath, relPath: denied.RelPath, isDir: denied.IsDir,
+		})
 	}
 	for _, unsupported := range rawReport.unsupported {
 		baseEntry, ok := baseline[unsupported.RelPath]
 		if !ok {
 			continue
 		}
-		entries[unsupported.RelPath] = LocalEntry{
-			RelPath:    unsupported.RelPath,
-			RawRelPath: rawPathIfDiff(unsupported.RawRelPath, unsupported.RelPath),
-			EntryType:  baseEntry.EntryType,
-			Size:       baseEntry.Size,
-			ModTimeNs:  baseEntry.LocalModTimeNs,
-			Dev:        baseEntry.LocalDev,
-			Ino:        baseEntry.LocalIno,
-			HashAlgo:   baseEntry.LocalHashAlgo,
-			Hash:       baseEntry.LocalHash,
-			Skipped:    true,
-		}
+		skippedItems = append(skippedItems, skippedBaselineItem{
+			rawRelPath: unsupported.RawRelPath, relPath: unsupported.RelPath, isDir: baseEntry.EntryType == EntryDir,
+		})
 	}
+	preserveSkippedBaselineBatch(entries, baseline, skippedItems)
 
 	// Reuse hashes persisted by this task when the file identity and metadata
 	// are unchanged. The shared raw snapshot deliberately carries no hashes.
@@ -614,8 +640,8 @@ func materializeLocalSnapshot(
 		if algo == provider.HashNone {
 			continue
 		}
-		sum, matches, err := computeVerifiedFileHash(
-			ctx, root, filepath.FromSlash(entry.ActualPath()), algo, entry.Size, entry.ModTimeNs,
+		sum, matches, err := computeVerifiedFileHashWithMeta(
+			ctx, root, filepath.FromSlash(entry.ActualPath()), algo, entry.Size, entry.ModTimeNs, entry.Dev, entry.Ino, entry.ChangeTimeNs,
 		)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -698,15 +724,7 @@ func hasReservedAncestor(relPath string) bool {
 }
 
 func hasIgnoredAncestor(relPath string, ignore *IgnoreMatcher) bool {
-	if ignore == nil {
-		return false
-	}
-	for _, anc := range AncestorDirs(relPath) {
-		if ignore.skipScan(anc, true) {
-			return true
-		}
-	}
-	return false
+	return ignore != nil && ignore.hasSkippedAncestor(relPath)
 }
 
 // scanLocalPartialPaths incrementally refreshes only the specified dirty relative
@@ -783,9 +801,17 @@ func scanLocalPartialPathsWithNFC(
 		if statErr != nil {
 			if os.IsNotExist(statErr) {
 				if prev, ok := out[relPath]; !ok || prev.ActualPath() == rawRelPath {
-					pruneLocalEntrySubtree(out, relPath)
+					if ok && prev.EntryType == EntryDir {
+						pruneLocalEntrySubtree(out, relPath)
+					} else {
+						delete(out, relPath)
+					}
 				} else if _, prevErr := root.Lstat(filepath.FromSlash(prev.ActualPath())); os.IsNotExist(prevErr) {
-					pruneLocalEntrySubtree(out, relPath)
+					if prev.EntryType == EntryDir {
+						pruneLocalEntrySubtree(out, relPath)
+					} else {
+						delete(out, relPath)
+					}
 				}
 				continue
 			}
@@ -794,7 +820,11 @@ func scanLocalPartialPathsWithNFC(
 				baseEntry, hasBase := baseline[relPath]
 				isDir := (hasPrev && prev.EntryType == EntryDir) || (hasBase && baseEntry.EntryType == EntryDir)
 				if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.skipScan(relPath, isDir)) {
-					pruneLocalEntrySubtree(out, relPath)
+					if hasPrev && prev.EntryType == EntryDir {
+						pruneLocalEntrySubtree(out, relPath)
+					} else {
+						delete(out, relPath)
+					}
 					continue
 				}
 				report.recordPermissionDenied(rawRelPath, relPath, isDir)
@@ -813,7 +843,11 @@ func scanLocalPartialPathsWithNFC(
 		}
 		isDir := info.IsDir()
 		if hasReservedAncestor(relPath) || hasIgnoredAncestor(relPath, ignore) || (ignore != nil && ignore.skipScan(relPath, isDir)) {
-			pruneLocalEntrySubtree(out, relPath)
+			if prev, ok := out[relPath]; ok && prev.EntryType == EntryDir {
+				pruneLocalEntrySubtree(out, relPath)
+			} else {
+				delete(out, relPath)
+			}
 			continue
 		}
 		if !provider.ValidRelativePath(rawRelPath) || !provider.ValidRelativePath(relPath) {
@@ -827,15 +861,16 @@ func scanLocalPartialPathsWithNFC(
 
 		modeType := info.Mode().Type()
 		if modeType&os.ModeSymlink != 0 || (!isDir && !modeType.IsRegular()) {
-			pruneLocalEntrySubtree(out, relPath)
+			report.recordUnsupported(rawRelPath, relPath)
+			if prev, ok := out[relPath]; ok && prev.EntryType == EntryDir {
+				pruneLocalEntrySubtree(out, relPath)
+			} else {
+				delete(out, relPath)
+			}
 			if baseEntry, ok := baseline[relPath]; ok {
-				out[relPath] = LocalEntry{
-					RelPath: relPath, RawRelPath: rawPathIfDiff(rawRelPath, relPath),
-					EntryType: baseEntry.EntryType, Size: baseEntry.Size,
-					ModTimeNs: baseEntry.LocalModTimeNs, Dev: baseEntry.LocalDev, Ino: baseEntry.LocalIno,
-					HashAlgo: baseEntry.LocalHashAlgo, Hash: baseEntry.LocalHash,
-					Skipped: true,
-				}
+				preserveSkippedBaselineBatch(out, baseline, []skippedBaselineItem{{
+					rawRelPath: rawRelPath, relPath: relPath, isDir: baseEntry.EntryType == EntryDir,
+				}})
 			}
 			continue
 		}
@@ -935,13 +970,27 @@ func scanLocalDirtyDirsWithNFC(
 	// Direct children of non-recursive dirs that only need their own entry refreshed.
 	type dirRefresh struct{ raw, rel string }
 	var refreshDirs []dirRefresh
-	children := make(map[string]map[string]LocalEntry)
-	for rel, e := range existing {
-		parent := ParentPath(rel)
-		if children[parent] == nil {
-			children[parent] = make(map[string]LocalEntry)
+	targetDirs := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		rawDir := NormalizeRelPath(d.RelPath)
+		if d.Recursive || (rawDir != "" && coveredByRecursive(rawDir)) {
+			continue
 		}
-		children[parent][rel] = e
+		dir := NormalizeRelPathNFC(rawDir, normalizeNFC)
+		targetDirs[dir] = struct{}{}
+	}
+	children := make(map[string]map[string]LocalEntry, len(targetDirs))
+	if len(targetDirs) > 0 {
+		for rel, e := range existing {
+			parent := ParentPath(rel)
+			if _, want := targetDirs[parent]; !want {
+				continue
+			}
+			if children[parent] == nil {
+				children[parent] = make(map[string]LocalEntry)
+			}
+			children[parent][rel] = e
+		}
 	}
 	seenDir := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
@@ -973,7 +1022,7 @@ func scanLocalDirtyDirsWithNFC(
 			continue
 		}
 		if rawDir != "" {
-			if prev, ok := existing[dir]; ok && prev.EntryType == EntryDir {
+			if prev, ok := existing[dir]; ok && prev.EntryType == EntryDir && prev.ActualPath() == rawDir {
 				refreshDirs = append(refreshDirs, dirRefresh{raw: rawDir, rel: dir})
 			} else {
 				paths = append(paths, rawDir)
@@ -1142,15 +1191,18 @@ func populateCrossSideLocalHashes(
 			}
 		}
 
-		sum, okMatch, err := computeVerifiedFileHash(ctx, root, filepath.FromSlash(loc.ActualPath()), remAlgo, loc.Size, loc.ModTimeNs)
+		sum, okMatch, err := computeVerifiedFileHashWithMeta(ctx, root, filepath.FromSlash(loc.ActualPath()), remAlgo, loc.Size, loc.ModTimeNs, loc.Dev, loc.Ino, loc.ChangeTimeNs)
 		if err != nil {
 			if os.IsNotExist(err) {
 				delete(localSnap, p)
 				continue
 			}
 			if isPermissionError(err) {
-				report.recordPermissionDenied(loc.ActualPath(), p, false)
-				preserveSkippedBaselineEntries(localSnap, baseline, p, false)
+				raw := loc.ActualPath()
+				report.recordPermissionDenied(raw, p, false)
+				preserveSkippedBaselineBatch(localSnap, baseline, []skippedBaselineItem{{
+					rawRelPath: raw, relPath: p, isDir: false,
+				}})
 				continue
 			}
 			return err
@@ -1175,9 +1227,30 @@ func computeVerifiedFileHash(
 	expectedSize int64,
 	expectedModTimeNs int64,
 ) (string, bool, error) {
+	return computeVerifiedFileHashWithMeta(ctx, root, name, algo, expectedSize, expectedModTimeNs, 0, 0, 0)
+}
+
+func computeVerifiedFileHashWithMeta(
+	ctx context.Context,
+	root *os.Root,
+	name string,
+	algo provider.HashAlgo,
+	expectedSize int64,
+	expectedModTimeNs int64,
+	dev, ino uint64,
+	ctimeNs int64,
+) (string, bool, error) {
 	h := newContentHasher(algo)
 	if h == nil {
 		return "", false, nil
+	}
+	if cache := localHashCacheFrom(ctx); cache != nil && ino != 0 && ctimeNs != 0 {
+		key := localHashKey{
+			dev: dev, ino: ino, size: expectedSize, mtimeNs: expectedModTimeNs, ctimeNs: ctimeNs, algo: algo,
+		}
+		if sum, ok := cache.lookup(key); ok {
+			return sum, true, nil
+		}
 	}
 	f, err := root.Open(name)
 	if err != nil {
@@ -1233,7 +1306,9 @@ func computeVerifiedFileHash(
 // hashOpenedFile streams f into h, verifies the file did not change while hashing, and
 // returns the raw digest.
 func hashOpenedFile(ctx context.Context, f *os.File, h hash.Hash, expectedSize, expectedModTimeNs int64) ([]byte, bool, error) {
-	buf := make([]byte, 128*1024)
+	bufPtr := hashBufPool.Get().(*[]byte)
+	defer hashBufPool.Put(bufPtr)
+	buf := *bufPtr
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1274,7 +1349,9 @@ func isSupportedHashAlgo(algo provider.HashAlgo) bool {
 	}
 }
 
-func newContentHasher(algo provider.HashAlgo) hash.Hash {
+// NewContentHasher returns a streaming hash.Hash for the given provider hash algorithm,
+// or nil when the algorithm is unsupported.
+func NewContentHasher(algo provider.HashAlgo) hash.Hash {
 	switch algo {
 	case provider.HashMD5:
 		return md5.New()
@@ -1283,7 +1360,7 @@ func newContentHasher(algo provider.HashAlgo) hash.Hash {
 	case provider.HashSHA256:
 		return sha256.New()
 	case provider.HashQuickXor:
-		return newQuickXorHash()
+		return quickxorhash.New()
 	case provider.HashDropbox:
 		return dbhash.New()
 	default:
@@ -1291,8 +1368,16 @@ func newContentHasher(algo provider.HashAlgo) hash.Hash {
 	}
 }
 
+func newContentHasher(algo provider.HashAlgo) hash.Hash {
+	return NewContentHasher(algo)
+}
+
+func newQuickXorHash() hash.Hash {
+	return quickxorhash.New()
+}
+
 func computeFileHash(ctx context.Context, root *os.Root, name string, algo provider.HashAlgo) (string, error) {
-	h := newContentHasher(algo)
+	h := NewContentHasher(algo)
 	if h == nil {
 		return "", nil
 	}
@@ -1302,7 +1387,9 @@ func computeFileHash(ctx context.Context, root *os.Root, name string, algo provi
 	}
 	defer f.Close()
 
-	buf := make([]byte, 32*1024)
+	bufPtr := hashBufPool.Get().(*[]byte)
+	defer hashBufPool.Put(bufPtr)
+	buf := *bufPtr
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -1319,64 +1406,4 @@ func computeFileHash(ctx context.Context, root *os.Root, name string, algo provi
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// quickXorHash implements Microsoft's 160-bit QuickXorHash (shift = 11 bits)
-// in pure Go without external dependencies, matching OneDrive and rclone output.
-type quickXorHash struct {
-	data       [20]byte
-	size       uint64
-	shiftSoFar int
-}
-
-const (
-	quickXorWidthInBits = 160
-	quickXorShift       = 11
-	quickXorSize        = 20
-)
-
-func newQuickXorHash() hash.Hash {
-	return &quickXorHash{}
-}
-
-func (q *quickXorHash) Reset() {
-	q.data = [20]byte{}
-	q.size = 0
-	q.shiftSoFar = 0
-}
-
-func (q *quickXorHash) Size() int      { return quickXorSize }
-func (q *quickXorHash) BlockSize() int { return 64 }
-
-func (q *quickXorHash) Write(p []byte) (int, error) {
-	shift := q.shiftSoFar
-	for _, b := range p {
-		byteIdx := shift / 8
-		bitShift := uint(shift % 8)
-		q.data[byteIdx] ^= b << bitShift
-		if bitShift > 0 {
-			nextIdx := byteIdx + 1
-			if nextIdx == quickXorSize {
-				nextIdx = 0
-			}
-			q.data[nextIdx] ^= b >> (8 - bitShift)
-		}
-		shift += quickXorShift
-		if shift >= quickXorWidthInBits {
-			shift -= quickXorWidthInBits
-		}
-	}
-	q.shiftSoFar = shift
-	q.size += uint64(len(p))
-	return len(p), nil
-}
-
-func (q *quickXorHash) Sum(b []byte) []byte {
-	out := q.data
-	var lenBuf [8]byte
-	binary.LittleEndian.PutUint64(lenBuf[:], q.size)
-	for i := 0; i < 8; i++ {
-		out[quickXorSize-8+i] ^= lenBuf[i]
-	}
-	return append(b, out[:]...)
 }

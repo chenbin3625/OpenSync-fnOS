@@ -69,10 +69,11 @@ func TestRegressionFileReplacedByDirectoryUploadsSubtree(t *testing.T) {
 // 下载后立即编辑：引擎写入产生的回声事件被抑制，但用户在抑制窗口内的真实修改必须上传。
 func TestRegressionEditRightAfterDownloadIsUploaded(t *testing.T) {
 	root, store, b, s := reviewRegressionSetup(t, ModeBidirectional)
+	s.executor.echoSuppressTTL = 50 * time.Millisecond
 	b.seedFile("readme.txt", []byte("old"), time.Now().Add(-time.Minute))
 	reviewRegressionSeed(t, s, store)
 	writeLocalFile(t, root, "readme.txt", "new text saved locally")
-	time.Sleep(echoSuppressTTL + 200*time.Millisecond)
+	time.Sleep(s.executor.effectiveEchoSuppressTTL() + 20*time.Millisecond)
 	if err := s.runNow(t.Context(), "id", TriggerSchedule, "", false); err != nil {
 		t.Fatal(err)
 	}

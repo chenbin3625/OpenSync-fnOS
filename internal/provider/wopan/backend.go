@@ -68,7 +68,26 @@ func (c *Client) listPage(ctx context.Context, id string, page int) ([]listedFil
 	return files, nil
 }
 
+func itemFromListedFile(id, rel string, file listedFile) (item, error) {
+	if file.ID == "" || !provider.ValidRelativePath(file.Name) || strings.Contains(file.Name, "/") || file.Size < 0 {
+		return item{}, fmt.Errorf("沃盘目录 %q 返回了无效条目 %q", rel, file.Name)
+	}
+	entry := provider.RemoteEntry{
+		RemoteID: file.ID, ParentID: id, Name: file.Name, RelPath: path.Join(rel, file.Name),
+		IsDir: file.Type == 0, Size: file.Size,
+	}
+	if file.CreateTime != "" {
+		var err error
+		entry.ModTime, err = time.ParseInLocation("20060102150405", file.CreateTime, wopanTimeZone)
+		if err != nil {
+			return item{}, fmt.Errorf("解析沃盘条目 %q 的时间: %w", entry.RelPath, err)
+		}
+	}
+	return item{RemoteEntry: entry, fid: file.FID}, nil
+}
+
 func (c *Client) listByID(ctx context.Context, id, rel string) ([]item, error) {
+	gen := c.currentCacheGen()
 	var entries []item
 	seenIDs := make(map[string]bool)
 	seenNames := make(map[string]bool)
@@ -78,42 +97,60 @@ func (c *Client) listByID(ctx context.Context, id, rel string) ([]item, error) {
 			return nil, err
 		}
 		for _, file := range files {
-			if file.ID == "" || !provider.ValidRelativePath(file.Name) || strings.Contains(file.Name, "/") || file.Size < 0 {
-				return nil, fmt.Errorf("沃盘目录 %q 返回了无效条目 %q", rel, file.Name)
+			it, err := itemFromListedFile(id, rel, file)
+			if err != nil {
+				return nil, err
 			}
-			if seenIDs[file.ID] || seenNames[file.Name] {
-				return nil, fmt.Errorf("%w: 沃盘目录 %q 返回重复条目 %q", provider.ErrRemoteChanged, rel, file.Name)
+			if seenIDs[it.RemoteID] || seenNames[it.Name] {
+				return nil, fmt.Errorf("%w: 沃盘目录 %q 返回重复条目 %q", provider.ErrRemoteChanged, rel, it.Name)
 			}
-			seenIDs[file.ID], seenNames[file.Name] = true, true
-			entry := provider.RemoteEntry{
-				RemoteID: file.ID, ParentID: id, Name: file.Name, RelPath: path.Join(rel, file.Name),
-				IsDir: file.Type == 0, Size: file.Size,
-			}
-			if file.CreateTime != "" {
-				entry.ModTime, err = time.ParseInLocation("20060102150405", file.CreateTime, wopanTimeZone)
-				if err != nil {
-					return nil, fmt.Errorf("解析沃盘条目 %q 的时间: %w", entry.RelPath, err)
-				}
-			}
-			entries = append(entries, item{RemoteEntry: entry, fid: file.FID})
+			seenIDs[it.RemoteID], seenNames[it.Name] = true, true
+			entries = append(entries, it)
 		}
 		if len(files) < pageSize {
+			c.cacheDirItemsIfUnchanged(gen, id, entries)
 			return entries, nil
 		}
 	}
 }
 
 func (c *Client) findChild(ctx context.Context, parentID, parentPath, name string) (item, error) {
-	entries, err := c.listByID(ctx, parentID, parentPath)
-	if err != nil {
-		return item{}, err
+	if cached, ok := c.cachedDirItems(parentID, provider.FreshMetadataRequired(ctx)); ok {
+		for _, entry := range cached {
+			if entry.Name == name {
+				return entry, nil
+			}
+		}
+		return item{}, fmt.Errorf("%w: %s", provider.ErrNotFound, path.Join(parentPath, name))
 	}
-	for _, entry := range entries {
-		if entry.Name == name {
-			return entry, nil
+	gen := c.currentCacheGen()
+	var entries []item
+	seenIDs := make(map[string]bool)
+	seenNames := make(map[string]bool)
+	for page := 0; ; page++ {
+		files, err := c.listPage(ctx, parentID, page)
+		if err != nil {
+			return item{}, err
+		}
+		for _, file := range files {
+			it, err := itemFromListedFile(parentID, parentPath, file)
+			if err != nil {
+				return item{}, err
+			}
+			if seenIDs[it.RemoteID] || seenNames[it.Name] {
+				return item{}, fmt.Errorf("%w: 沃盘目录 %q 返回重复条目 %q", provider.ErrRemoteChanged, parentPath, it.Name)
+			}
+			seenIDs[it.RemoteID], seenNames[it.Name] = true, true
+			if it.Name == name {
+				return it, nil
+			}
+			entries = append(entries, it)
+		}
+		if len(files) < pageSize {
+			c.cacheDirItemsIfUnchanged(gen, parentID, entries)
+			return item{}, fmt.Errorf("%w: %s", provider.ErrNotFound, path.Join(parentPath, name))
 		}
 	}
-	return item{}, fmt.Errorf("%w: %s", provider.ErrNotFound, path.Join(parentPath, name))
 }
 
 func (c *Client) resolve(ctx context.Context, rel string) (item, error) {
@@ -244,6 +281,7 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 		if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent {
 			return nil
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxErrorBodyBytes))
 		response.Body.Close()
 		// A CDN rejection concerns the signed link and does not expire the account.
 		if response.StatusCode == http.StatusUnauthorized {

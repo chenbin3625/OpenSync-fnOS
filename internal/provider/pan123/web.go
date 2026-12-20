@@ -297,8 +297,9 @@ func (b *webBackend) ensureToken(ctx context.Context, forceRefresh bool, badToke
 	}
 	defer resp.Body.Close()
 
-	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", handleRateLimit(ctx, b.pacer, 0, false, retryAfter, "123云盘 Web 登录触发限流")
 	}
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -453,7 +454,8 @@ func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, qu
 
 	retryAfter := resp.Header.Get("Retry-After")
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁", RetryAfter: parseRetryAfter(retryAfter)}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: 429, Message: "请求过于频繁", RetryAfter: provider.ParseRetryAfter(retryAfter, time.Now())}
 	}
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
@@ -462,7 +464,7 @@ func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, qu
 	var env webEnvelope
 	if err := json.Unmarshal(rawResp, &env); err != nil {
 		if resp.StatusCode >= 300 {
-			return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: string(rawResp)}
+			return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: resp.StatusCode, Message: truncateRaw(rawResp)}
 		}
 		return retryAfter, fmt.Errorf("解析 123云盘 Web 响应失败: %w", err)
 	}
@@ -470,7 +472,7 @@ func (b *webBackend) doJSONOnce(ctx context.Context, method, endpoint string, qu
 		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: -1, Message: "响应缺少 code 字段", RequestID: env.RequestID}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || *env.Code != 0 {
-		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: *env.Code, Message: env.Message, RequestID: env.RequestID, RetryAfter: parseRetryAfter(retryAfter)}
+		return retryAfter, &webAPIError{HTTPStatus: resp.StatusCode, Code: *env.Code, Message: env.Message, RequestID: env.RequestID, RetryAfter: provider.ParseRetryAfter(retryAfter, time.Now())}
 	}
 	if b.pacer != nil {
 		b.pacer.OnSuccess()
@@ -553,6 +555,34 @@ func (b *webBackend) About(ctx context.Context) (Quota, AccountInfo, error) {
 // ListDir implements strict fail-closed pagination:
 // Total drift, premature empty pages, duplicate IDs, or a stalled cursor
 // retry up to 3 full scans and fail closed instead of returning truncated data.
+func (b *webBackend) ProbeDir(ctx context.Context, parentID int64) error {
+	q := url.Values{
+		"driveId":              {"0"},
+		"limit":                {"1"},
+		"next":                 {"0"},
+		"orderBy":              {"file_id"},
+		"orderDirection":       {"desc"},
+		"parentFileId":         {strconv.FormatInt(parentID, 10)},
+		"trashed":              {"false"},
+		"SearchData":           {""},
+		"Page":                 {"1"},
+		"OnlyLookAbnormalFile": {"0"},
+		"event":                {"homeListFile"},
+		"operateType":          {"4"},
+		"inDirectSpace":        {"false"},
+	}
+	var data struct {
+		Total int64 `json:"Total"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, webFileListPath, q, nil, &data, true, false); err != nil {
+		return err
+	}
+	if data.Total < 0 {
+		return fmt.Errorf("%w: 服务端返回负数 Total", ErrInconsistentListing)
+	}
+	return nil
+}
+
 func (b *webBackend) ListDir(ctx context.Context, parentID int64) ([]Entry, error) {
 	var lastErr error
 	for attempt := 0; attempt < webListConsistencyTrials; attempt++ {
@@ -811,11 +841,13 @@ func (b *webBackend) resolveWebFinalDownloadURL(ctx context.Context, first *url.
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, "", handleRateLimit(ctx, b.pacer, 0, false, parseRetryAfter(resp.Header.Get("Retry-After")), "123云盘 Web 下载跳转触发限流")
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, "", handleRateLimit(ctx, b.pacer, 0, false, provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), "123云盘 Web 下载跳转触发限流")
 	}
 
 	referer := first.Scheme + "://" + first.Host + "/"
 	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusTemporaryRedirect {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		loc := strings.TrimSpace(resp.Header.Get("Location"))
 		if loc == "" {
 			return nil, "", errors.New("123云盘下载重定向缺少 Location")
@@ -832,6 +864,7 @@ func (b *webBackend) resolveWebFinalDownloadURL(ctx context.Context, first *url.
 		return final, referer, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, "", fmt.Errorf("解析 123云盘下载跳转失败: HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -917,7 +950,7 @@ func (pb *webPresignedBatch) refresh(ctx context.Context, partNo int64, failedUR
 	return nil
 }
 
-func (b *webBackend) UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions, _ *Entry) (*UploadResult, error) {
+func (b *webBackend) UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions) (*UploadResult, error) {
 	src := opt.readerAt()
 	if src == nil {
 		return nil, errors.New("上传源文件为空")
@@ -1360,8 +1393,8 @@ func (b *webBackend) putPresignedPart(
 			}
 			lastErr = fmt.Errorf("预签上传返回 HTTP %d", resp.StatusCode)
 			if resp.StatusCode == http.StatusTooManyRequests {
-				_ = resp.Body.Close()
-				if err := handleRateLimit(ctx, b.pacer, attempt, attempt < webMaxRetries-1, parseRetryAfter(resp.Header.Get("Retry-After")), lastErr.Error()); err != nil {
+				drainAndClose(resp.Body)
+				if err := handleRateLimit(ctx, b.pacer, attempt, attempt < webMaxRetries-1, provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), lastErr.Error()); err != nil {
 					return err
 				}
 				continue
@@ -1429,14 +1462,6 @@ func (b *webBackend) completeWebUpload(ctx context.Context, parentID int64, name
 	// Fallback verification if complete returned empty data.
 	if upload.FileID > 0 {
 		return upload.FileID, nil
-	}
-	entries, listErr := b.ListDir(ctx, parentID)
-	if listErr == nil {
-		for _, e := range entries {
-			if e.Name == name && !e.IsDir && e.Size == size && (e.MD5 == "" || e.MD5 == md5Hex) && e.FID > 0 {
-				return e.FID, nil
-			}
-		}
 	}
 	return 0, errors.New("123云盘 Web 完成上传后未确认到目标文件")
 }

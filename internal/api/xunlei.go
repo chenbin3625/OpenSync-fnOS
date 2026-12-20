@@ -74,7 +74,7 @@ func (s *Server) handleXunleiVerify(w http.ResponseWriter, r *http.Request) {
 		ProxyURL           string `json:"proxy_url"`
 		InsecureSkipVerify bool   `json:"insecure_skip_verify"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -162,5 +162,5 @@ func (s *Server) handleXunleiVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result["valid"] = true
-	writeData(w, http.StatusOK, result)
+	writeNoStoreData(w, http.StatusOK, result)
 }

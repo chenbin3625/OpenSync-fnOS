@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,8 +25,25 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
-const trashTimestamp = "20060102-150405"
-const trashPageSize = 50
+const (
+	trashPageSize       = 50
+	trashListTimeout    = 30 * time.Second
+	trashRestoreTimeout = 60 * time.Second
+)
+
+func (s *Server) taskTrashLock(taskID string) *sync.RWMutex {
+	s.trashLocksMu.Lock()
+	defer s.trashLocksMu.Unlock()
+	if s.trashLocks == nil {
+		s.trashLocks = make(map[string]*sync.RWMutex)
+	}
+	mu := s.trashLocks[taskID]
+	if mu == nil {
+		mu = &sync.RWMutex{}
+		s.trashLocks[taskID] = mu
+	}
+	return mu
+}
 
 type trashItem struct {
 	Path         string `json:"path"`
@@ -100,7 +118,7 @@ func trashPathParts(trashPath string) (time.Time, string, bool) {
 		return time.Time{}, "", false
 	}
 	stamp, relative, found := strings.Cut(trashPath, "/")
-	deleted, err := time.Parse(trashTimestamp, stamp)
+	deleted, err := time.Parse(fnos.TrashStampLayout, stamp)
 	return deleted, relative, found && err == nil
 }
 
@@ -109,7 +127,7 @@ func safeTrashTarget(rel string) bool {
 		return false
 	}
 	for _, component := range strings.Split(rel, "/") {
-		if component == engine.TrashDir || strings.HasPrefix(component, engine.TempPrefix) {
+		if component == fnos.TrashDirName || strings.HasPrefix(component, engine.TempPrefix) {
 			return false
 		}
 	}
@@ -137,7 +155,10 @@ func trashOriginalPath(rel string, log store.TransferLog, mode engine.SyncMode) 
 }
 
 func trashVersion(info fs.FileInfo) string {
-	stat := info.Sys().(*syscall.Stat_t)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Sprintf("%d-%d", info.Size(), info.ModTime().UnixNano())
+	}
 	return fmt.Sprintf("%d-%d-%d-%d-%d-%d", stat.Dev, stat.Ino, info.Size(), info.ModTime().UnixNano(), stat.Ctim.Sec, stat.Ctim.Nsec)
 }
 
@@ -178,8 +199,10 @@ func openTrashDirectory(root *os.Root, name string, create bool) (*os.Root, erro
 }
 
 func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	runtime, err := s.store.GetTaskRuntime(ctx, r.PathValue("id"))
+	ctx, cancel := context.WithTimeout(r.Context(), trashListTimeout)
+	defer cancel()
+	taskID := r.PathValue("id")
+	runtime, err := s.store.GetTaskRuntime(ctx, taskID)
 	if err != nil {
 		writeTrashTaskError(w, err)
 		return
@@ -190,8 +213,11 @@ func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_OFFSET", "偏移量须为非负整数")
 		return
 	}
+	taskMu := s.taskTrashLock(taskID)
 	s.trashMu.RLock()
 	defer s.trashMu.RUnlock()
+	taskMu.RLock()
+	defer taskMu.RUnlock()
 	root, _, err := s.openTaskTrashRoot(ctx, runtime)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "TRASH_PATH_UNAVAILABLE", err.Error())
@@ -200,13 +226,15 @@ func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
 	defer root.Close()
 	items := make([]trashItem, 0, trashPageSize)
 	total := 0
-	trash, err := openTrashDirectory(root, engine.TrashDir, false)
+	trash, err := openTrashDirectory(root, fnos.TrashDirName, false)
 	if err == nil {
 		defer trash.Close()
 		settings, settingsErr := s.store.GetSettings(ctx)
 		logs, logsErr := s.store.ListTrashLogs(ctx, runtime.Task.ID)
 		if err = errors.Join(settingsErr, logsErr); err == nil {
 			retention := time.Duration(trashRetentionDays(settings.TrashRetentionDays)) * 24 * time.Hour
+			mode := engine.SyncMode(runtime.Task.Mode)
+			stampModTimes := make(map[string]time.Time)
 			err = fs.WalkDir(trash.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil {
 					return walkErr
@@ -220,8 +248,11 @@ func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
 				stamp, name, valid := trashPathParts(rel)
 				if d.IsDir() {
 					if !strings.Contains(rel, "/") {
-						if _, err := time.Parse(trashTimestamp, rel); err != nil {
+						if _, err := time.Parse(fnos.TrashStampLayout, rel); err != nil {
 							return fs.SkipDir
+						}
+						if info, ierr := d.Info(); ierr == nil {
+							stampModTimes[rel] = info.ModTime()
 						}
 					}
 					return nil
@@ -229,14 +260,20 @@ func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
 				if !valid || !d.Type().IsRegular() {
 					return nil
 				}
-				log := logs[path.Join(engine.TrashDir, rel)]
-				original := trashOriginalPath(name, log, engine.SyncMode(runtime.Task.Mode))
-				if query != "" && !strings.Contains(strings.ToLower(original+"\n"+rel), query) {
-					return nil
+				log := logs[path.Join(fnos.TrashDirName, rel)]
+				var original string
+				if query != "" {
+					original = trashOriginalPath(name, log, mode)
+					if !strings.Contains(strings.ToLower(original+"\n"+rel), query) {
+						return nil
+					}
 				}
 				total++
 				if total <= offset || len(items) >= trashPageSize {
 					return nil
+				}
+				if query == "" {
+					original = trashOriginalPath(name, log, mode)
 				}
 				info, err := d.Info()
 				if err != nil || !info.Mode().IsRegular() {
@@ -247,8 +284,17 @@ func (s *Server) handleListTaskTrash(w http.ResponseWriter, r *http.Request) {
 					deleted = stamp.Unix()
 				}
 				retentionStart := stamp
-				if dir, err := trash.Lstat(stamp.Format(trashTimestamp)); err == nil && dir.ModTime().Before(stamp) {
-					retentionStart = dir.ModTime()
+				stampDir := stamp.Format(fnos.TrashStampLayout)
+				modTime, cached := stampModTimes[stampDir]
+				if !cached {
+					if dir, lerr := trash.Lstat(stampDir); lerr == nil {
+						modTime = dir.ModTime()
+						stampModTimes[stampDir] = modTime
+						cached = true
+					}
+				}
+				if cached && modTime.Before(stamp) {
+					retentionStart = modTime
 				}
 				items = append(items, trashItem{Path: rel, OriginalPath: original, DeletedAt: deleted,
 					ExpiresAt: retentionStart.Add(retention).Unix(), Size: info.Size(), Version: trashVersion(info)})
@@ -296,7 +342,8 @@ func (s *Server) handleRestoreTaskTrash(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), trashRestoreTimeout)
+	defer cancel()
 	taskID := r.PathValue("id")
 	if s.scheduler != nil {
 		operation, release, err := s.scheduler.AcquireTaskForConflict(ctx, taskID, 15*time.Second)
@@ -312,8 +359,11 @@ func (s *Server) handleRestoreTaskTrash(w http.ResponseWriter, r *http.Request) 
 		writeTrashTaskError(w, err)
 		return
 	}
-	s.trashMu.Lock()
-	defer s.trashMu.Unlock()
+	taskMu := s.taskTrashLock(taskID)
+	s.trashMu.RLock()
+	defer s.trashMu.RUnlock()
+	taskMu.Lock()
+	defer taskMu.Unlock()
 	root, sourcePath, err := s.openTaskTrashRoot(ctx, runtime)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "TRASH_PATH_UNAVAILABLE", err.Error())
@@ -352,7 +402,7 @@ func (s *Server) handleRestoreTaskTrash(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	trash, err := openTrashDirectory(root, engine.TrashDir, false)
+	trash, err := openTrashDirectory(root, fnos.TrashDirName, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		writeError(w, http.StatusGone, "TRASH_PURGED", "文件已恢复或已被清理")
 		return
@@ -381,7 +431,7 @@ func (s *Server) handleRestoreTaskTrash(w http.ResponseWriter, r *http.Request) 
 	for _, item := range req.Items {
 		result := trashRestoreResult{Path: item.Path}
 		_, name, _ := trashPathParts(item.Path)
-		original := trashOriginalPath(name, logs[path.Join(engine.TrashDir, item.Path)], mode)
+		original := trashOriginalPath(name, logs[path.Join(fnos.TrashDirName, item.Path)], mode)
 		destination := original
 		if req.Destination != "" {
 			destination = path.Base(original)

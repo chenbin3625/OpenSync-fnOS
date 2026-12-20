@@ -31,6 +31,7 @@ type Client struct {
 	rootFID          string
 	userAgent        string
 	httpClient       *http.Client
+	streamClient     *http.Client
 	cookies          *CookieStore
 	limiter          *RateLimiter
 	pacer            *provider.AdaptivePacer
@@ -121,6 +122,8 @@ func NewClient(cfg Config) (*Client, error) {
 			return nil, err
 		}
 	}
+	streamClient := *httpClient
+	streamClient.Timeout = 0
 	backoff := DefaultBackoffConfig()
 	if cfg.Backoff != nil {
 		backoff = *cfg.Backoff
@@ -154,6 +157,7 @@ func NewClient(cfg Config) (*Client, error) {
 		rootFID:           rootFID,
 		userAgent:         ua,
 		httpClient:        httpClient,
+		streamClient:      &streamClient,
 		cookies:           NewCookieStore(cfg.Cookie, cfg.OnCookieUpdate),
 		limiter:           NewRateLimiter(cfg.RateLimitQPS, cfg.RateLimitBurst),
 		pacer:             cfg.Pacer,
@@ -184,24 +188,9 @@ func isLocalOrIPURL(raw string) bool {
 	return host == "localhost" || net.ParseIP(host) != nil
 }
 
-// Profile returns the active protocol profile ("quark" or "uc").
-func (c *Client) Profile() ProviderProfile {
-	return c.profile
-}
-
-// RootFID returns the configured root folder FID (defaults to "0").
-func (c *Client) RootFID() string {
-	return c.rootFID
-}
-
 // Cookies returns the client's CookieStore.
 func (c *Client) Cookies() *CookieStore {
 	return c.cookies
-}
-
-// FIDCache returns the client's path -> fid LRU cache.
-func (c *Client) FIDCache() *PathFIDCache {
-	return c.fidCache
 }
 
 // Pacer returns the shared account-level AdaptivePacer if configured.
@@ -223,7 +212,11 @@ func (c *Client) Capabilities() provider.Capabilities {
 		driver = provider.DriverUC
 	}
 	caps := provider.DefaultCapabilities(driver)
-	caps.DefaultQPS = c.limiter.QPS()
+	if c.pacer != nil {
+		caps.DefaultQPS = c.pacer.BaseQPS()
+	} else {
+		caps.DefaultQPS = c.limiter.QPS()
+	}
 	return caps
 }
 
@@ -253,7 +246,7 @@ func (c *Client) TestConnection(ctx context.Context) error {
 
 func (c *Client) verifyRootFolder(ctx context.Context) error {
 	if c.rootFID == RootFID {
-		if _, err := c.ListDir(ctx, c.rootFID); err != nil {
+		if err := c.probeDir(ctx, c.rootFID); err != nil {
 			return fmt.Errorf("verify quark root folder %q: %w", c.rootFID, err)
 		}
 		return nil
@@ -264,6 +257,36 @@ func (c *Client) verifyRootFolder(ctx context.Context) error {
 	}
 	if !item.IsDir() {
 		return fmt.Errorf("configured quark root folder %q is a file", c.rootFID)
+	}
+	return nil
+}
+
+func (c *Client) probeDir(ctx context.Context, dirFID string) error {
+	dirFID = strings.TrimSpace(dirFID)
+	if dirFID == "" {
+		dirFID = c.rootFID
+	}
+	q := url.Values{}
+	q.Set("pdir_fid", dirFID)
+	q.Set("_page", "1")
+	q.Set("_size", "1")
+	q.Set("_fetch_total", "1")
+	q.Set("_fetch_sub_dirs", "0")
+	q.Set("_sort", "file_type:asc,updated_at:desc")
+
+	env, err := c.doJSON(ctx, http.MethodGet, "/1/clouddrive/file/sort", q, nil)
+	if err != nil {
+		return err
+	}
+	var data struct {
+		List json.RawMessage `json:"list"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil || len(data.List) == 0 {
+		return fmt.Errorf("quark directory %s missing a valid file list", dirFID)
+	}
+	var items []FileItem
+	if err := json.Unmarshal(data.List, &items); err != nil {
+		return fmt.Errorf("decode quark file list: %w", err)
 	}
 	return nil
 }
@@ -410,33 +433,16 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-			inlineRetry := retryAfter <= provider.MaxInlineRetryAfter
-			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
-			if c.backoff.Max > 0 && delay > c.backoff.Max {
-				delay = c.backoff.Max
-			}
-			if c.pacer != nil {
-				pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay))
-				if pacerDelay > delay {
-					delay = pacerDelay
-				}
-			}
-			if attempt < maxAttempts-1 && inlineRetry {
-				if err := SleepBackoff(ctx, delay); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if c.pacer != nil {
-				if rem := c.pacer.CooldownRemaining(); rem > retryAfter {
-					retryAfter = rem
-				}
-			}
-			return nil, &provider.RateLimitError{
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			rlErr := &provider.RateLimitError{
 				RetryAfter: retryAfter,
 				Message:    fmt.Sprintf("HTTP 429 on %s", endpoint),
 			}
+			retry, err := c.handleRateLimit(ctx, attempt, maxAttempts, retryAfter, rlErr)
+			if retry {
+				continue
+			}
+			return nil, err
 		}
 
 		// Quark's API also uses 403 for WAF/anti-bot and transient
@@ -461,37 +467,24 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		var env apiEnvelope
 		if err := json.Unmarshal(respBytes, &env); err != nil {
 			if resp.StatusCode >= 400 {
-				return nil, fmt.Errorf("quark HTTP %d on %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(respBytes)))
+				return nil, fmt.Errorf("quark HTTP %d on %s: %s", resp.StatusCode, endpoint, truncateSnippet(string(respBytes)))
 			}
 			return nil, fmt.Errorf("decode quark response %s: %w", endpoint, err)
 		}
 
 		if apiErr := classifyAPIError(resp.StatusCode, env, endpoint); apiErr != nil {
 			if errors.Is(apiErr, provider.ErrRateLimited) {
-				retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-				if rlErr, ok := apiErr.(*provider.RateLimitError); ok && retryAfter > rlErr.RetryAfter {
+				retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+				var rlErr *provider.RateLimitError
+				if errors.As(apiErr, &rlErr) && retryAfter > rlErr.RetryAfter {
 					rlErr.RetryAfter = retryAfter
 				}
-				inlineRetry := retryAfter <= provider.MaxInlineRetryAfter
-				delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
-				if c.backoff.Max > 0 && delay > c.backoff.Max {
-					delay = c.backoff.Max
-				}
-				if c.pacer != nil {
-					pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay))
-					if pacerDelay > delay {
-						delay = pacerDelay
-					}
-				}
-				if attempt < maxAttempts-1 && inlineRetry {
-					if err := SleepBackoff(ctx, delay); err != nil {
-						return nil, err
-					}
+				retry, err := c.handleRateLimit(ctx, attempt, maxAttempts, retryAfter, rlErr)
+				if retry {
 					continue
 				}
-				var rlErr *provider.RateLimitError
-				if c.pacer != nil && errors.As(apiErr, &rlErr) && rlErr.RetryAfter <= 0 {
-					rlErr.RetryAfter = c.pacer.CooldownRemaining()
+				if err != nil {
+					return nil, err
 				}
 			}
 			return nil, apiErr
@@ -503,6 +496,46 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 	}
 
 	return nil, &provider.RateLimitError{Message: fmt.Sprintf("exhausted retries on %s", endpoint)}
+}
+
+const maxErrorSnippetBytes = 512
+
+func truncateSnippet(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) <= maxErrorSnippetBytes {
+		return s
+	}
+	return s[:maxErrorSnippetBytes] + "..."
+}
+
+func (c *Client) handleRateLimit(ctx context.Context, attempt, maxAttempts int, retryAfter time.Duration, rlErr *provider.RateLimitError) (bool, error) {
+	delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
+	if c.backoff.Max > 0 && delay > c.backoff.Max {
+		delay = c.backoff.Max
+	}
+	if c.pacer != nil {
+		if pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay)); pacerDelay > delay {
+			delay = pacerDelay
+		}
+	}
+	if attempt < maxAttempts-1 && retryAfter <= provider.MaxInlineRetryAfter && delay <= provider.MaxInlineRetryAfter {
+		if err := SleepBackoff(ctx, delay); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if rlErr != nil {
+		if c.pacer != nil {
+			if rem := c.pacer.CooldownRemaining(); rem > rlErr.RetryAfter {
+				rlErr.RetryAfter = rem
+			}
+		}
+		if retryAfter > rlErr.RetryAfter {
+			rlErr.RetryAfter = retryAfter
+		}
+		return false, rlErr
+	}
+	return false, &provider.RateLimitError{RetryAfter: max(retryAfter, delay)}
 }
 
 func classifyAPIError(httpStatus int, env apiEnvelope, endpoint string) error {
@@ -628,10 +661,10 @@ func (c *Client) VerifyAccount(ctx context.Context) (*AccountInfo, error) {
 			}
 		}
 	}
-	// UC has no path lookup API, so listing the configured root is the only way
+	// UC has no path lookup API, so probing the configured root is the only way
 	// to prove the FID is accessible before saving or running tasks.
 	if c.profile.Name == ProviderUC {
-		if _, err := c.ListDir(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
+		if err := c.probeDir(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
 			return nil, fmt.Errorf("verify UC root folder %q: %w", c.rootFID, err)
 		}
 	}
@@ -1156,6 +1189,9 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if srcNorm == dstNorm {
 		return nil
 	}
+	if strings.HasPrefix(dstNorm, srcNorm+"/") {
+		return fmt.Errorf("cannot move quark directory %q into its own descendant %q", srcNorm, dstNorm)
+	}
 
 	srcFID, err := c.ResolvePath(ctx, srcNorm)
 	if err != nil {
@@ -1168,7 +1204,34 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		return fmt.Errorf("invalid quark destination name %q", dstBase)
 	}
 
-	if srcParent != dstParent {
+	switch {
+	case srcParent != dstParent && srcBase != dstBase:
+		srcParentFID, err := c.ResolvePath(ctx, srcParent)
+		if err != nil {
+			return err
+		}
+		dstParentFID, err := c.ResolvePath(ctx, dstParent)
+		if err != nil {
+			return err
+		}
+		stageName := ".opensync-mv-" + randomHex(6) + "-" + srcBase
+		if err := c.Rename(ctx, srcFID, stageName); err != nil {
+			return err
+		}
+		if err := c.MoveFIDs(ctx, []string{srcFID}, dstParentFID); err != nil {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = c.Rename(rbCtx, srcFID, srcBase)
+			cancel()
+			return err
+		}
+		if err := c.Rename(ctx, srcFID, dstBase); err != nil {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = c.MoveFIDs(rbCtx, []string{srcFID}, srcParentFID)
+			_ = c.Rename(rbCtx, srcFID, srcBase)
+			cancel()
+			return err
+		}
+	case srcParent != dstParent:
 		dstParentFID, err := c.ResolvePath(ctx, dstParent)
 		if err != nil {
 			return err
@@ -1176,8 +1239,7 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 		if err := c.MoveFIDs(ctx, []string{srcFID}, dstParentFID); err != nil {
 			return err
 		}
-	}
-	if srcBase != dstBase {
+	case srcBase != dstBase:
 		if err := c.Rename(ctx, srcFID, dstBase); err != nil {
 			return err
 		}

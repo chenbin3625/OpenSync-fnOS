@@ -3,11 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,5 +66,51 @@ func TestGatewayChecksKernelPeerBeforeHTTP(t *testing.T) {
 				t.Fatalf("untrusted peer reached HTTP: response=%v error=%v requests=%d", resp, err, requests.Load())
 			}
 		})
+	}
+}
+
+func TestListenGatewayRejectsInvalidGID(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fncs-gw-gid-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "app.sock")
+	for _, gid := range []int64{-2, math.MaxUint32 + 1} {
+		ln, err := listenGateway(path, uint32(os.Geteuid()), gid)
+		if err == nil {
+			_ = ln.Close()
+			t.Fatalf("listenGateway with gid=%d succeeded, want error", gid)
+		}
+	}
+}
+
+func TestGatewayLogRejectedPeerRateLimited(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	l := &gatewayListener{uid: 0}
+	l.logRejectedPeer(1000, nil)
+	l.logRejectedPeer(1000, nil)
+	l.logRejectedPeer(1001, nil)
+
+	lines := strings.Count(buf.String(), "rejected gateway unix peer")
+	if lines != 1 {
+		t.Fatalf("got %d log lines, want 1: %s", lines, buf.String())
+	}
+
+	l.logMu.Lock()
+	l.lastRejectLog = time.Now().Add(-gatewayRejectLogInterval - time.Second)
+	l.logMu.Unlock()
+
+	l.logRejectedPeer(1002, nil)
+	out := buf.String()
+	if got := strings.Count(out, "rejected gateway unix peer"); got != 2 {
+		t.Fatalf("got %d log lines after interval, want 2: %s", got, out)
+	}
+	if !strings.Contains(out, "suppressed=2") {
+		t.Fatalf("expected suppressed=2 in log output: %s", out)
 	}
 }

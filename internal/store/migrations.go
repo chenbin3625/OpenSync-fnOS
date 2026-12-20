@@ -599,6 +599,40 @@ END;
 		name:    "task_delete_guard_disabled",
 		sql:     `ALTER TABLE sync_tasks ADD COLUMN delete_guard_disabled INTEGER NOT NULL DEFAULT 0;`,
 	},
+	{
+		version: 34,
+		name:    "optimize_indexes_and_cleanup",
+		sql: `
+DROP INDEX IF EXISTS idx_base_parent;
+DROP INDEX IF EXISTS idx_base_local_ino;
+DROP INDEX IF EXISTS idx_base_remote_id;
+DROP INDEX IF EXISTS idx_local_parent;
+DROP INDEX IF EXISTS idx_local_ino;
+DROP INDEX IF EXISTS idx_local_snapshot;
+DROP INDEX IF EXISTS idx_remote_parent;
+DROP INDEX IF EXISTS idx_remote_id;
+DROP INDEX IF EXISTS idx_conflicts_status;
+
+CREATE INDEX IF NOT EXISTS idx_tlogs_created_id ON transfer_logs(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tlogs_task_id ON transfer_logs(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tlogs_status_id ON transfer_logs(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tlogs_trash_local ON transfer_logs(task_id, created_at DESC, id DESC) WHERE action_type = 'trash_local' AND status = 'ok';
+CREATE INDEX IF NOT EXISTS idx_tlogs_task_rel_id ON transfer_logs(task_id, rel_path, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tlogs_task_target_id ON transfer_logs(task_id, target_path, id DESC) WHERE target_path != '';
+CREATE INDEX IF NOT EXISTS idx_conflicts_task_status_created_id ON conflicts(task_id, status, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_conflicts_open_task_path ON conflicts(task_id, rel_path) WHERE status IN ('open', 'resolving');
+CREATE INDEX IF NOT EXISTS idx_audit_items_task ON audit_items(task_id);
+CREATE INDEX IF NOT EXISTS idx_actions_task_id ON sync_actions(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_actions_active ON sync_actions(task_id, run_id) WHERE state IN ('pending', 'running');
+CREATE INDEX IF NOT EXISTS idx_actions_task_rel_id ON sync_actions(task_id, rel_path, id DESC);
+CREATE INDEX IF NOT EXISTS idx_actions_task_target_id ON sync_actions(task_id, target_path, id DESC) WHERE target_path != '';
+CREATE INDEX IF NOT EXISTS idx_runs_started_at ON sync_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_task_rowid ON sync_runs(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_events_status_updated ON notification_events(status, updated_at DESC, id DESC);
+
+ALTER TABLE sync_tasks DROP COLUMN max_file_size_mb;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {
@@ -751,32 +785,37 @@ func (s *Store) migrate(ctx context.Context) error {
 		if m.version <= current {
 			continue
 		}
-		tx, err := s.writeDB.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		if err := s.applyMigration(ctx, m); err != nil {
+			return err
 		}
-		if strings.TrimSpace(m.sql) != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
-			}
+	}
+	return nil
+}
+
+func (s *Store) applyMigration(ctx context.Context, m migration) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration %d: %w", m.version, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if strings.TrimSpace(m.sql) != "" {
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
 		}
-		if m.fn != nil {
-			if err := m.fn(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("run migration hook %d (%s): %w", m.version, m.name, err)
-			}
+	}
+	if m.fn != nil {
+		if err := m.fn(ctx, tx); err != nil {
+			return fmt.Errorf("run migration hook %d (%s): %w", m.version, m.name, err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?);",
-			m.version, m.name, time.Now().Unix(),
-		); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %d: %w", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %d: %w", m.version, err)
-		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?);",
+		m.version, m.name, time.Now().Unix(),
+	); err != nil {
+		return fmt.Errorf("record migration %d: %w", m.version, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %d: %w", m.version, err)
 	}
 	return nil
 }

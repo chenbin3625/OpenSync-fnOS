@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +35,6 @@ type Client struct {
 	spaceType         string // "personal" or "family"
 	rootFolderID      string
 	rapidUpload       bool
-	familyTransfer    bool
 	uploadConcurrency int
 	userAgent         string
 	rateLimitQPS      float64
@@ -49,10 +47,10 @@ type Client struct {
 	webBaseURL    string
 	uploadBaseURL string
 
-	httpClient       *http.Client
-	streamClient     *http.Client
-	noRedirectClient *http.Client
-	pacer            *provider.AdaptivePacer
+	httpClient   *http.Client
+	streamClient *http.Client
+	ownsHTTP     bool
+	pacer        *provider.AdaptivePacer
 
 	onCredentialUpdate func(changes map[string]string) error
 
@@ -131,12 +129,14 @@ func NewClient(opts provider.Cloud189Options) (*Client, error) {
 	}
 
 	httpClient := opts.HTTPClient
+	ownsHTTP := false
 	if httpClient == nil {
 		var err error
 		httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
 		if err != nil {
 			return nil, fmt.Errorf("cloud189: create http client: %w", err)
 		}
+		ownsHTTP = true
 	}
 
 	// Build a streaming client with no overall request timeout that preserves Range/User-Agent across redirects.
@@ -156,11 +156,6 @@ func NewClient(opts provider.Cloud189Options) (*Client, error) {
 			}
 		}
 		return nil
-	}
-
-	noRedirectCloned := *httpClient
-	noRedirectCloned.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
 	}
 
 	pacer := opts.Pacer
@@ -201,7 +196,6 @@ func NewClient(opts provider.Cloud189Options) (*Client, error) {
 		spaceType:          spaceType,
 		rootFolderID:       rootID,
 		rapidUpload:        opts.RapidUpload,
-		familyTransfer:     opts.FamilyTransfer,
 		uploadConcurrency:  conc,
 		userAgent:          ua,
 		rateLimitQPS:       qps,
@@ -213,7 +207,7 @@ func NewClient(opts provider.Cloud189Options) (*Client, error) {
 		uploadBaseURL:      uploadBase,
 		httpClient:         httpClient,
 		streamClient:       &streamCloned,
-		noRedirectClient:   &noRedirectCloned,
+		ownsHTTP:           ownsHTTP,
 		pacer:              pacer,
 		onCredentialUpdate: opts.OnCredentialUpdate,
 		accessToken:        strings.TrimSpace(opts.AccessToken),
@@ -255,16 +249,16 @@ func (c *Client) Pacer() *provider.AdaptivePacer {
 	return c.pacer
 }
 
-// Close releases idle HTTP connections held by the client.
+// Close releases idle HTTP connections held by the client when owned.
 func (c *Client) Close() error {
+	if !c.ownsHTTP {
+		return nil
+	}
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
 	if c.streamClient != nil {
 		c.streamClient.CloseIdleConnections()
-	}
-	if c.noRedirectClient != nil {
-		c.noRedirectClient.CloseIdleConnections()
 	}
 	return nil
 }
@@ -337,7 +331,7 @@ func (c *Client) doSignedRequest(
 	}
 
 	if isSessionExpiredError(err) {
-		if refreshErr := c.refreshSessionOnAuthError(ctx, usedSessionKey); refreshErr != nil {
+		if refreshErr := c.refreshSessionOnAuthError(ctx, usedSessionKey, isFamily); refreshErr != nil {
 			return mapError(refreshErr)
 		}
 		_, err = c.doSignedRequestOnce(ctx, method, endpointURL, query, formData, encParams, respOut, isFamily)
@@ -424,18 +418,17 @@ func (c *Client) doSignedRequestOnce(
 	}
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(resp.Body)
+	rawBody, err := readResponseBody(resp.Body)
 	if err != nil {
 		return sessionKey, err
 	}
 
 	if apiErr := parseAPIError(resp.StatusCode, resp.Header, rawBody); apiErr != nil {
 		if isRateLimitError(apiErr) {
-			c.pacer.OnRateLimit(apiErr.RetryAfter)
-			return sessionKey, &provider.RateLimitError{
+			return sessionKey, c.pacer.RecordRateLimit(&provider.RateLimitError{
 				RetryAfter: apiErr.RetryAfter,
 				Message:    apiErr.Error(),
-			}
+			})
 		}
 		return sessionKey, apiErr
 	}
@@ -458,13 +451,26 @@ func (c *Client) doSignedRequestOnce(
 	return sessionKey, nil
 }
 
+const maxAPIResponseBytes = 16 << 20
+
+func readResponseBody(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxAPIResponseBytes {
+		return nil, fmt.Errorf("cloud189: response body exceeds %d bytes", maxAPIResponseBytes)
+	}
+	return data, nil
+}
+
 // --- Error parsing and sentinel classification ---
 
 func parseAPIError(statusCode int, headers http.Header, body []byte) *RespErr {
 	trimmed := bytes.TrimSpace(body)
 	var apiErr RespErr
 	apiErr.HTTPStatus = statusCode
-	apiErr.RetryAfter = parseRetryAfterHeader(headers.Get("Retry-After"))
+	apiErr.RetryAfter = provider.ParseRetryAfter(headers.Get("Retry-After"), time.Now())
 
 	if len(trimmed) > 0 {
 		if trimmed[0] == '{' {
@@ -490,22 +496,6 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) *RespErr {
 		return &apiErr
 	}
 	return nil
-}
-
-func parseRetryAfterHeader(raw string) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(s); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 func isSessionExpiredError(err error) bool {

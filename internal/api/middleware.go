@@ -5,6 +5,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -43,18 +44,38 @@ func StripGatewayPrefix(prefix string) func(http.Handler) http.Handler {
 					http.Redirect(w, r, target, http.StatusFound)
 					return
 				}
-				r2 := r.Clone(r.Context())
-				r2.URL.Path = "/"
+				r2 := new(http.Request)
+				*r2 = *r
+				u2 := new(url.URL)
+				*u2 = *r.URL
+				u2.Path = "/"
+				u2.RawPath = ""
+				r2.URL = u2
 				next.ServeHTTP(w, r2)
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, prefix+"/") {
-				r2 := r.Clone(r.Context())
+				r2 := new(http.Request)
+				*r2 = *r
+				u2 := new(url.URL)
+				*u2 = *r.URL
 				trimmed := strings.TrimPrefix(r.URL.Path, prefix)
 				if trimmed == "" {
 					trimmed = "/"
 				}
-				r2.URL.Path = trimmed
+				u2.Path = trimmed
+				if u2.RawPath != "" {
+					if strings.HasPrefix(u2.RawPath, prefix+"/") {
+						trimmedRaw := strings.TrimPrefix(u2.RawPath, prefix)
+						if trimmedRaw == "" {
+							trimmedRaw = "/"
+						}
+						u2.RawPath = trimmedRaw
+					} else {
+						u2.RawPath = ""
+					}
+				}
+				r2.URL = u2
 				next.ServeHTTP(w, r2)
 				return
 			}

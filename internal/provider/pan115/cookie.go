@@ -281,7 +281,7 @@ func (c *Client) cookieJSON(ctx context.Context, method, endpoint string, query,
 }
 
 func (c *Client) cookieAPIError(code int64, message string, headers http.Header) error {
-	retryAfter := parseRetryAfter(headers.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(headers.Get("Retry-After"), time.Now())
 	aErr := &apiError{Code: code, Message: message, RetryAfter: retryAfter}
 	switch {
 	case aErr.isAuthError() || code == 990001 || strings.Contains(message, "请先登录") || strings.Contains(message, "请重新登录"):
@@ -335,7 +335,7 @@ func (c *Client) cookieRequest(ctx context.Context, method, endpoint string, que
 	case http.StatusUnauthorized:
 		return nil, nil, fmt.Errorf("%w: 115 Cookie 已失效，请更新 Cookie", provider.ErrAuthExpired)
 	case http.StatusTooManyRequests:
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		c.onRateLimit(retryAfter)
 		return nil, nil, &provider.RateLimitError{RetryAfter: retryAfter, Message: "115 Cookie API 请求过于频繁"}
 	}

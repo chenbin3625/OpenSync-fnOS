@@ -113,7 +113,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, fmt.Errorf("%w: 上传目标父路径不是目录", provider.ErrNotFound)
 	}
 
-	existing, found, err := c.findChild(ctx, parent.RemoteID, parentPath, fileName, true)
+	existing, found, err := c.findChild(ctx, parent.RemoteID, parentPath, fileName, provider.FreshMetadataRequired(ctx))
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
@@ -170,10 +170,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		if err != nil {
 			return provider.RemoteEntry{}, err
 		}
-		uploader := c.uploader
-		if uploader == nil {
-			uploader = newAliyunOSSUploader(c.http(), c.pacer)
-		}
+		uploader := c.getUploader()
 		var progressMu sync.Mutex
 		progress := func(n int64) {
 			if n <= 0 || payload.reportProgress == nil {
@@ -298,14 +295,18 @@ func (c *Client) requestUploadToken(ctx context.Context, parentID, name string, 
 			Operation:  "get upload token",
 		}
 	}
-	instant := env.Code == 156 || isUploadAlreadyDoneMsg(env.Msg)
-	if !instant && env.Code != 0 && !isSuccessMsg(env.Msg) {
-		return uploadTokenData{}, false, &APIError{
+	instant := env.Code == 156 || (env.Code == 0 && isUploadAlreadyDoneMsg(env.Msg))
+	if !instant && env.Code != 0 {
+		apiErr := &APIError{
 			HTTPStatus: http.StatusOK,
 			Code:       env.Code,
-			Msg:        strings.TrimSpace(env.Msg),
+			Msg:        truncateString(env.Msg),
 			Operation:  "get upload token",
 		}
+		if apiErr.kind() == apiErrorRateLimit && c != nil && c.pacer != nil {
+			return uploadTokenData{}, false, c.pacer.RecordRateLimit(apiErr)
+		}
+		return uploadTokenData{}, false, apiErr
 	}
 
 	var data uploadTokenData

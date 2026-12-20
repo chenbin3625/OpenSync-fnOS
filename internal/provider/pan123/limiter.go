@@ -4,8 +4,6 @@ import (
 	"context"
 	"math"
 	"net/http"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -165,7 +163,7 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func retryBackoff(attempt int, retryAfterHeader string) time.Duration {
-	return retryBackoffDuration(attempt, parseRetryAfter(retryAfterHeader))
+	return retryBackoffDuration(attempt, provider.ParseRetryAfter(retryAfterHeader, time.Now()))
 }
 
 func retryBackoffDuration(attempt int, retryAfter time.Duration) time.Duration {
@@ -200,22 +198,6 @@ func handleRateLimit(ctx context.Context, pacer *provider.AdaptivePacer, attempt
 		retryAfter = delay
 	}
 	return &provider.RateLimitError{RetryAfter: retryAfter, Message: message}
-}
-
-func parseRetryAfter(raw string) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.ParseUint(s, 10, 64); err == nil && secs > 0 {
-		return time.Duration(min(secs, uint64(math.MaxInt64/time.Second))) * time.Second
-	}
-	if t, err := http.ParseTime(s); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 func isRetryableHTTPStatus(status int) bool {

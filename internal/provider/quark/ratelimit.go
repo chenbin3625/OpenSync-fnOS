@@ -3,9 +3,6 @@ package quark
 import (
 	"context"
 	"math"
-	"net/http"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -188,25 +185,4 @@ func SleepBackoff(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-// ParseRetryAfter parses an HTTP Retry-After header value (either delay-seconds or HTTP-date).
-func ParseRetryAfter(headerVal string, now time.Time) time.Duration {
-	val := strings.TrimSpace(headerVal)
-	if val == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(val); err == nil {
-		if secs <= 0 {
-			return 0
-		}
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(val); err == nil {
-		d := t.Sub(now)
-		if d > 0 {
-			return d
-		}
-	}
-	return 0
 }

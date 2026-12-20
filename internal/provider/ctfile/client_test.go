@@ -215,3 +215,78 @@ func TestDefaultPacerAndCapabilities(t *testing.T) {
 		t.Fatalf("shared pacer was replaced or capability QPS is stale: %v %+v", client.Pacer(), client.Capabilities())
 	}
 }
+
+func TestCtFileCacheDrainAndPrepareUploadFastPath(t *testing.T) {
+	var folderLists, fileLists int
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/public/folder/list":
+			folderLists++
+			// Trailing whitespace verifies decodeResponse drains resp.Body for keep-alive.
+			fmt.Fprint(w, `{"code":200,"results":[{"key":"d9","name":"docs"}]}   `+"\n")
+		case "/v1/public/file/list":
+			fileLists++
+			req := controlRequest(t, r)
+			if req["start"] == float64(0) && req["folder_id"] == "d9" {
+				fmt.Fprint(w, `{"code":200,"results":[{"key":"f1","name":"a.txt","size":1}]}`+"\n")
+				return
+			}
+			fmt.Fprint(w, `{"code":200,"results":[]}`+"\n")
+		case "/v1/user/info/profile":
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"code":429}`+strings.Repeat(" ", 1024))
+		default:
+			http.NotFound(w, r)
+		}
+	}, provider.CtFileOptions{})
+	if c.ownsHTTP {
+		t.Fatal("ownsHTTP should be false when custom HTTPClient is provided")
+	}
+
+	ctx := context.Background()
+	if _, err := c.List(ctx, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.List(ctx, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if folderLists != 2 || fileLists != 2 {
+		t.Fatalf("expected cached second List(docs), got folderLists=%d fileLists=%d", folderLists, fileLists)
+	}
+
+	// FreshMetadataRequired must bypass cache.
+	if _, err := c.List(provider.WithFreshMetadata(ctx), "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if folderLists != 4 {
+		t.Fatalf("fresh List(docs) did not bypass cache: folderLists=%d, want 4", folderLists)
+	}
+
+	// 429 feeds RecordRateLimit once without double counting.
+	err := c.TestConnection(ctx)
+	if !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	c.Pacer().RecordRateLimit(err)
+	if n := c.Pacer().ConsecutiveRateLimits(); n != 1 {
+		t.Fatalf("ConsecutiveRateLimits = %d, want 1", n)
+	}
+
+	// Non-seekable stream <= 4 MiB buffers in memory and skips second MD5 verification.
+	src, size, digest, verify, _, cleanup, err := prepareUpload(ctx, io.NopCloser(strings.NewReader("hello")), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if verify {
+		t.Fatal("expected verifyDigest=false for private in-memory buffer")
+	}
+	if size != 5 || digest == "" {
+		t.Fatalf("unexpected prepareUpload result: size=%d digest=%q", size, digest)
+	}
+	data, _ := io.ReadAll(src)
+	if string(data) != "hello" {
+		t.Fatalf("buffered data = %q, want hello", data)
+	}
+}

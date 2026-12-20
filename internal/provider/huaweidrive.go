@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -25,10 +26,17 @@ const (
 	huaweiDriveFolder    = "application/vnd.huawei-apps.folder"
 	huaweiJSONType       = "application/json; charset=UTF-8"
 	huaweiRequestTimeout = 60 * time.Second
+	huaweiDirCacheTTL    = 30 * time.Second
+	huaweiDirCacheCap    = 4096
 )
 
 type huaweiDriveEndpoints struct {
 	api, upload, token string
+}
+
+type huaweiDirCacheEntry struct {
+	file      huaweiDriveFile
+	expiresAt time.Time
 }
 
 type huaweiDriveBackend struct {
@@ -41,6 +49,9 @@ type huaweiDriveBackend struct {
 	accountID   string
 	revision    int64
 	skipRefresh bool
+
+	dirCacheMu sync.RWMutex
+	dirCache   map[string]huaweiDirCacheEntry
 }
 
 var (
@@ -50,6 +61,7 @@ var (
 
 // Share refreshes across the sync tasks and file browser for the same connection revision.
 type huaweiDriveCredentials struct {
+	mu           sync.RWMutex
 	gate         chan struct{}
 	revision     int64
 	pending      string
@@ -144,12 +156,13 @@ func (f *Factory) huaweiDriveAuth(spec RemoteSpec, token OAuthToken, persist fun
 		gate: make(chan struct{}, 1), revision: spec.Revision, token: token, persist: persist,
 		clientID: strings.TrimSpace(spec.Config["client_id"]), clientSecret: strings.TrimSpace(spec.Config["client_secret"]),
 	}
-	if persist == nil || spec.SkipCredentialRefresh {
+	rid := strings.TrimSpace(spec.ID)
+	if persist == nil || spec.SkipCredentialRefresh || rid == "" {
 		return state
 	}
 	f.huaweiMu.Lock()
 	defer f.huaweiMu.Unlock()
-	if old := f.huaweiCredentials[spec.ID]; old != nil {
+	if old := f.huaweiCredentials[rid]; old != nil {
 		if old.revision > state.revision {
 			return state
 		}
@@ -160,12 +173,34 @@ func (f *Factory) huaweiDriveAuth(spec RemoteSpec, token OAuthToken, persist fun
 	if f.huaweiCredentials == nil {
 		f.huaweiCredentials = make(map[string]*huaweiDriveCredentials)
 	}
-	f.huaweiCredentials[spec.ID] = state
+	f.huaweiCredentials[rid] = state
 	return state
 }
 
 func (b *huaweiDriveBackend) accessToken(ctx context.Context, rejected string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	auth := b.auth
+	auth.mu.RLock()
+	tok := auth.token
+	pending := auth.pending
+	hasPersist := auth.persist != nil
+	auth.mu.RUnlock()
+
+	if b.skipRefresh {
+		if tok.AccessToken == "" || tok.AccessToken == rejected ||
+			(!tok.Expiry.IsZero() && time.Until(tok.Expiry) <= 0) {
+			return "", fmt.Errorf("%w: 请在华为云空间连接中刷新凭据后重新测试代理", ErrAuthExpired)
+		}
+		return tok.AccessToken, nil
+	}
+	if tok.AccessToken != "" && tok.AccessToken != rejected &&
+		(tok.Expiry.IsZero() || time.Until(tok.Expiry) >= 30*time.Second) &&
+		(!hasPersist || pending == "") {
+		return tok.AccessToken, nil
+	}
+
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -175,45 +210,55 @@ func (b *huaweiDriveBackend) accessToken(ctx context.Context, rejected string) (
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if b.skipRefresh {
-		if auth.token.AccessToken == "" || auth.token.AccessToken == rejected ||
-			(!auth.token.Expiry.IsZero() && time.Until(auth.token.Expiry) <= 0) {
-			return "", fmt.Errorf("%w: 请在华为云空间连接中刷新凭据后重新测试代理", ErrAuthExpired)
-		}
-		return auth.token.AccessToken, nil
-	}
-	if auth.token.AccessToken == "" || auth.token.AccessToken == rejected ||
-		(!auth.token.Expiry.IsZero() && time.Until(auth.token.Expiry) < 30*time.Second) {
+	auth.mu.RLock()
+	tok = auth.token
+	pending = auth.pending
+	auth.mu.RUnlock()
+
+	if tok.AccessToken == "" || tok.AccessToken == rejected ||
+		(!tok.Expiry.IsZero() && time.Until(tok.Expiry) < 30*time.Second) {
 		if err := b.pacer.Wait(ctx); err != nil {
 			return "", err
 		}
 		refreshCtx, cancel := context.WithTimeout(ctx, huaweiRequestTimeout)
 		form := url.Values{
-			"grant_type": {"refresh_token"}, "refresh_token": {auth.token.RefreshToken},
+			"grant_type": {"refresh_token"}, "refresh_token": {tok.RefreshToken},
 			"client_id": {auth.clientID}, "client_secret": {auth.clientSecret},
 		}
-		updated, err := postHuaweiDriveToken(refreshCtx, b.http, b.endpoints.token, form, auth.token.RefreshToken)
+		updated, err := postHuaweiDriveToken(refreshCtx, b.http, b.endpoints.token, form, tok.RefreshToken)
 		cancel()
 		if err != nil {
 			return "", b.pacer.RecordRateLimit(err)
 		}
 		b.pacer.OnSuccess()
-		auth.token = *updated
+		var nextPending string
 		if auth.persist != nil {
 			raw, err := json.Marshal(updated)
 			if err != nil {
 				return "", err
 			}
-			auth.pending = string(raw)
+			nextPending = string(raw)
 		}
+		auth.mu.Lock()
+		auth.token = *updated
+		tok = auth.token
+		if auth.persist != nil {
+			auth.pending = nextPending
+			pending = nextPending
+		}
+		auth.mu.Unlock()
 	}
-	if auth.persist != nil && auth.pending != "" {
-		if err := auth.persist(map[string]string{"token": auth.pending}); err != nil {
+	if auth.persist != nil && pending != "" {
+		if err := auth.persist(map[string]string{"token": pending}); err != nil {
 			return "", fmt.Errorf("保存华为云空间刷新凭据: %w", err)
 		}
-		auth.pending = ""
+		auth.mu.Lock()
+		if auth.pending == pending {
+			auth.pending = ""
+		}
+		auth.mu.Unlock()
 	}
-	return auth.token.AccessToken, nil
+	return tok.AccessToken, nil
 }
 
 func (b *huaweiDriveBackend) Capabilities() Capabilities {
@@ -257,13 +302,13 @@ func (b *huaweiDriveBackend) request(ctx context.Context, method, endpoint strin
 			return nil, fmt.Errorf("华为云空间 %s 请求: %w", method, err)
 		}
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			rejected = token
 			continue
 		}
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			return nil, b.pacer.RecordRateLimit(&RateLimitError{
 				RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 				Message:    "华为云空间 HTTP 429",
@@ -338,7 +383,7 @@ func (b *huaweiDriveBackend) jsonRequestWithHeaders(ctx context.Context, method,
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return huaweiResponseError(resp)
 	}

@@ -25,9 +25,19 @@ type TaskHealthMetrics struct {
 func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMetrics, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 		WITH recent AS (
-			SELECT task_id,status,error_summary,
-				ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY rowid DESC) AS position
-			FROM sync_runs WHERE trigger_type<>'file_retry' AND status IN ('success','failed','partial','circuit_open') AND finished_at>0
+			SELECT r.task_id, r.status, r.error_summary,
+				ROW_NUMBER() OVER (PARTITION BY r.task_id ORDER BY r.rowid DESC) AS position
+			FROM sync_runs r
+			WHERE r.trigger_type <> 'file_retry'
+			  AND r.status IN ('success', 'failed', 'partial', 'circuit_open')
+			  AND r.finished_at > 0
+			  AND r.rowid >= COALESCE((
+				SELECT MAX(ok.rowid) FROM sync_runs ok
+				WHERE ok.task_id = r.task_id
+				  AND ok.trigger_type <> 'file_retry'
+				  AND ok.status IN ('success', 'circuit_open')
+				  AND ok.finished_at > 0
+			  ), 0)
 		), runs AS (
 			SELECT task_id, MIN(CASE WHEN status NOT IN ('failed','partial') THEN position END) AS failure_end,
 				COUNT(*) AS number, MAX(CASE WHEN position=1 THEN status END) AS latest,
@@ -37,8 +47,9 @@ func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMet
 			SELECT task_id, COUNT(*) AS number FROM conflicts WHERE status IN ('open','resolving') GROUP BY task_id
 		), action_counts AS (
 			SELECT a.task_id, COUNT(*) AS number FROM sync_actions a JOIN sync_runs r ON r.id=a.run_id
-			WHERE (r.status='running' AND a.state IN ('pending','running'))
-				OR (r.status='cancelled' AND a.state='pending' AND a.progress_json<>'') GROUP BY a.task_id
+			WHERE a.state IN ('pending','running')
+			  AND (r.status='running' OR (r.status='cancelled' AND a.state='pending' AND a.progress_json<>''))
+			GROUP BY a.task_id
 		)
 		SELECT t.id, COALESCE(last.finished_at,0), COALESCE(first_run.finished_at,0), COALESCE(r.failure_end-1,r.number,0),
 			COALESCE(c.number,0), COALESCE(a.number,0), COALESCE(r.latest,''), COALESCE(r.latest_error,'')
@@ -94,8 +105,18 @@ func (s *Store) SaveNotificationEvent(ctx context.Context, event NotificationEve
 	} else {
 		if phase == "summary" {
 			// A deterministic daily ID also deduplicates after a restart.
-			_, err = tx.ExecContext(ctx, `INSERT INTO notification_events(id,event_type,event_key,title,message,status,created_at,updated_at)
+			res, execErr := tx.ExecContext(ctx, `INSERT INTO notification_events(id,event_type,event_key,title,message,status,created_at,updated_at)
 				VALUES(?,?,?,?,?,'summary',?,?) ON CONFLICT(id) DO NOTHING`, event.ID, event.EventType, event.EventKey, event.Title, event.Message, now, now)
+			if execErr != nil {
+				return execErr
+			}
+			affected, affErr := res.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			if affected == 0 {
+				return nil
+			}
 			id = event.ID
 		} else {
 			phase = "open"
@@ -103,8 +124,9 @@ func (s *Store) SaveNotificationEvent(ctx context.Context, event NotificationEve
 				VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_type,event_key) WHERE status='open' DO NOTHING RETURNING id`,
 				event.ID, event.EventType, event.EventKey, event.Title, event.Message, event.RemoteID, event.TaskID, now, now).Scan(&id)
 			if err == sql.ErrNoRows {
-				_, err = tx.ExecContext(ctx, `UPDATE notification_events SET message=?, updated_at=?
-					WHERE event_type=? AND event_key=? AND status='open' AND message<>?`, event.Message, now, event.EventType, event.EventKey, event.Message)
+				_, err = tx.ExecContext(ctx, `UPDATE notification_events SET title=?, message=?, updated_at=?
+					WHERE event_type=? AND event_key=? AND status='open' AND (title<>? OR message<>?)`,
+					event.Title, event.Message, now, event.EventType, event.EventKey, event.Title, event.Message)
 				if err != nil {
 					return err
 				}
@@ -186,10 +208,19 @@ func (s *Store) MarkNotificationEventsRead(ctx context.Context, ids []string) er
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE notification_events SET read_at=? WHERE id=? AND read_at=0`, now, id); err != nil {
-			return fmt.Errorf("mark notification event %s read: %w", id, err)
+	defer func() { _ = tx.Rollback() }()
+	for start := 0; start < len(ids); start += batchDeleteChunkSize {
+		end := min(start+batchDeleteChunkSize, len(ids))
+		chunk := ids[start:end]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, now)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE notification_events SET read_at = ? WHERE read_at = 0 AND id IN (`+placeholders(len(chunk))+`);`,
+			args...); err != nil {
+			return fmt.Errorf("mark notification events read: %w", err)
 		}
 	}
 	return tx.Commit()
@@ -383,8 +414,11 @@ func saveAutomaticBackupSettings(ctx context.Context, db sqlExecer, settings Aut
 }
 
 func EncryptAutomaticBackupPassphrase(cipher *config.Cipher, passphrase string) (string, error) {
-	if cipher == nil || passphrase == "" {
+	if passphrase == "" {
 		return "", nil
+	}
+	if cipher == nil {
+		return "", errors.New("cipher is required to encrypt backup passphrase")
 	}
 	enc, err := cipher.Encrypt([]byte(passphrase))
 	if err != nil {
@@ -394,8 +428,11 @@ func EncryptAutomaticBackupPassphrase(cipher *config.Cipher, passphrase string) 
 }
 
 func DecryptAutomaticBackupPassphrase(cipher *config.Cipher, encoded string) (string, error) {
-	if cipher == nil || encoded == "" {
+	if encoded == "" {
 		return "", nil
+	}
+	if cipher == nil {
+		return "", errors.New("cipher is required to decrypt backup passphrase")
 	}
 	enc, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {

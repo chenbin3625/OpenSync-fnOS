@@ -23,9 +23,13 @@ func (c *Client) fileAction(ctx context.Context, action, id, folderID string) er
 }
 
 func (c *Client) Delete(ctx context.Context, remote string) error {
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
-	entry, err := c.Stat(ctx, remote)
+	rel, err := remotePath(remote)
+	if err != nil {
+		return err
+	}
+	unlock := c.lockParents(path.Dir("/" + rel))
+	defer unlock()
+	entry, err := c.Stat(provider.WithFreshMetadata(ctx), rel)
 	if errors.Is(err, provider.ErrNotFound) {
 		return nil
 	}
@@ -35,6 +39,7 @@ func (c *Client) Delete(ctx context.Context, remote string) error {
 	if entry.RelPath == "" {
 		return fmt.Errorf("%w: 不能删除城通网盘连接根目录", fs.ErrInvalid)
 	}
+	defer c.cache.invalidateSubtree(entry.ParentID, entry.RelPath)
 	err = c.fileAction(ctx, "delete", entry.RemoteID, "")
 	if errors.Is(err, provider.ErrNotFound) {
 		return nil
@@ -43,9 +48,13 @@ func (c *Client) Delete(ctx context.Context, remote string) error {
 }
 
 func (c *Client) DeleteIfUnchanged(ctx context.Context, remote string, expected provider.RemoteEntry) error {
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
-	entry, err := c.Stat(ctx, remote)
+	rel, err := remotePath(remote)
+	if err != nil {
+		return err
+	}
+	unlock := c.lockParents(path.Dir("/" + rel))
+	defer unlock()
+	entry, err := c.Stat(provider.WithFreshMetadata(ctx), rel)
 	if err != nil {
 		return err
 	}
@@ -53,7 +62,7 @@ func (c *Client) DeleteIfUnchanged(ctx context.Context, remote string, expected 
 		return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, remote)
 	}
 	if entry.IsDir {
-		children, err := c.list(ctx, entry.RemoteID, entry.RelPath, false)
+		children, err := c.listRaw(ctx, entry.RemoteID, entry.RelPath, false)
 		if err != nil {
 			return err
 		}
@@ -61,6 +70,7 @@ func (c *Client) DeleteIfUnchanged(ctx context.Context, remote string, expected 
 			return fmt.Errorf("%w: 目录 %q 非空", provider.ErrRemoteChanged, remote)
 		}
 	}
+	defer c.cache.invalidateSubtree(entry.ParentID, entry.RelPath)
 	return c.fileAction(ctx, "delete", entry.RemoteID, "")
 }
 
@@ -69,9 +79,9 @@ func (c *Client) Copy(ctx context.Context, srcPath, dstDir string) error {
 	if err != nil {
 		return err
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
-	entry, err := c.Stat(ctx, srcPath)
+	unlock := c.lockParents(dir)
+	defer unlock()
+	entry, err := c.Stat(provider.WithFreshMetadata(ctx), srcPath)
 	if err != nil {
 		return err
 	}
@@ -82,13 +92,14 @@ func (c *Client) Copy(ctx context.Context, srcPath, dstDir string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := c.list(ctx, parent.RemoteID, dir, false)
+	entries, err := c.listRaw(ctx, parent.RemoteID, dir, false)
 	if err != nil {
 		return err
 	}
 	if child(entries, entry.Name).RemoteID != "" {
 		return fmt.Errorf("%w: %q", fs.ErrExist, path.Join(dir, entry.Name))
 	}
+	defer c.cache.invalidateDir(parent.RemoteID, dir)
 	return c.fileAction(ctx, "copy", entry.RemoteID, parent.RemoteID)
 }
 
@@ -107,18 +118,20 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if src == dst {
 		return nil
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
-	entry, err := c.Stat(ctx, src)
-	if err != nil {
-		return err
-	}
+	srcDir := strings.TrimPrefix(path.Dir("/"+src), "/")
 	dstDir := strings.TrimPrefix(path.Dir("/"+dst), "/")
-	parent, err := c.resolveDir(ctx, dstDir, true)
+	lockKeys := append(parentAncestors(dstDir), srcDir, dstDir)
+	unlock := c.lockParents(lockKeys...)
+	defer unlock()
+	entry, err := c.Stat(provider.WithFreshMetadata(ctx), src)
 	if err != nil {
 		return err
 	}
-	entries, err := c.list(ctx, parent.RemoteID, dstDir, false)
+	parent, err := c.resolveDirLocked(ctx, dstDir, true)
+	if err != nil {
+		return err
+	}
+	entries, err := c.listRaw(ctx, parent.RemoteID, dstDir, false)
 	if err != nil {
 		return err
 	}
@@ -126,12 +139,15 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if child(entries, name).RemoteID != "" {
 		return fmt.Errorf("%w: %q", fs.ErrExist, dst)
 	}
+	defer func() {
+		c.cache.invalidateSubtree(entry.ParentID, src)
+		c.cache.invalidateSubtree(parent.RemoteID, dst)
+	}()
 	if parent.RemoteID == entry.ParentID || name == entry.Name {
 		return c.relocate(ctx, entry, parent.RemoteID, dstDir, name)
 	}
 
 	// Stage under a unique name so intermediate placements cannot displace another file.
-	srcDir := strings.TrimPrefix(path.Dir("/"+src), "/")
 	tempName := ".opensync.tmp.swap.ctfile." + rand.Text()
 	if err := c.relocate(ctx, entry, entry.ParentID, srcDir, tempName); err != nil {
 		return err
@@ -185,7 +201,7 @@ func (c *Client) relocate(ctx context.Context, entry provider.RemoteEntry, paren
 	}
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
 	defer cancel()
-	entries, dstErr := c.list(checkCtx, parentID, dir, false)
+	entries, dstErr := c.listRaw(checkCtx, parentID, dir, false)
 	if dstErr == nil && child(entries, name).RemoteID == entry.RemoteID {
 		return nil
 	}
@@ -193,7 +209,7 @@ func (c *Client) relocate(ctx context.Context, entry provider.RemoteEntry, paren
 		return err
 	}
 	if parentID != entry.ParentID && dstErr == nil {
-		from, srcErr := c.list(checkCtx, entry.ParentID, path.Dir(entry.RelPath), false)
+		from, srcErr := c.listRaw(checkCtx, entry.ParentID, path.Dir(entry.RelPath), false)
 		if srcErr == nil && child(from, entry.Name).RemoteID == entry.RemoteID {
 			return err
 		}

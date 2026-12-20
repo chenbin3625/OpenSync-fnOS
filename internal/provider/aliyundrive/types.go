@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,14 +20,8 @@ const (
 	// DefaultOAuthBaseURL is the official AliyunDrive OAuth endpoint.
 	DefaultOAuthBaseURL = "https://openapi.alipan.com"
 
-	// DefaultDriveType selects the resource drive by default.
-	DefaultDriveType = "resource"
-
 	// DefaultRootFolderID is the AliyunDrive root folder identifier.
 	DefaultRootFolderID = "root"
-
-	// DefaultRemoveWay moves deleted items into the recycle bin by default.
-	DefaultRemoveWay = "trash"
 
 	// DefaultUserAgent is sent on API and transfer requests when not overridden.
 	DefaultUserAgent = "OpenSync-fnOS/1.0"
@@ -520,7 +513,7 @@ func normalizeRemoveWay(raw string) (string, error) {
 func normalizeSHA1(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if len(s) != 40 {
-		return s
+		return ""
 	}
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
@@ -529,22 +522,6 @@ func normalizeSHA1(raw string) string {
 		}
 	}
 	return s
-}
-
-func parseRetryAfter(raw string) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(s); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 var (

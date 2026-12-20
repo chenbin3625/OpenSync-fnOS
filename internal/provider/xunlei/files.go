@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,9 +86,9 @@ func (c *Client) entryFromItem(parentPath string, item fileItem) (provider.Remot
 }
 
 func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([]provider.RemoteEntry, error) {
-	// Capture the generation before paginating: a concurrent mutation bumps it,
-	// and this listing must then not write back entries it observed earlier.
-	gen := c.invalidateChildren(parentPath)
+	// Capture the mutation generation before paginating: a concurrent mutation
+	// bumps it, and this listing must then not write back entries it observed earlier.
+	gen := c.currentCacheGen()
 	entries := make([]provider.RemoteEntry, 0, 64)
 	seenTokens := make(map[string]struct{})
 	pageToken := ""
@@ -133,7 +134,7 @@ func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([
 		seenTokens[page.NextPageToken] = struct{}{}
 		pageToken = page.NextPageToken
 	}
-	c.cacheEntriesIfUnchanged(gen, entries)
+	c.cacheDirIfUnchanged(gen, parentPath, entries)
 	return entries, nil
 }
 
@@ -343,7 +344,6 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 	}
 	parentPath, _ := splitParentBase(clean)
 	c.invalidateCache(parentPath)
-	c.invalidateCache(clean)
 	return nil
 }
 
@@ -383,8 +383,16 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if src == dst {
 		return nil
 	}
+	if strings.HasPrefix(dst, src+"/") {
+		return fmt.Errorf("迅雷云盘不能将目录 %q 移动到其自身子目录 %q 下", src, dst)
+	}
 	srcEntry, err := c.resolvePath(ctx, src, true)
 	if err != nil {
+		return err
+	}
+	if _, err := c.resolvePath(ctx, dst, true); err == nil {
+		return fmt.Errorf("%w: 目标路径 %q 已存在", provider.ErrRemoteChanged, dst)
+	} else if !errors.Is(err, provider.ErrNotFound) {
 		return err
 	}
 	srcParent, srcBase := splitParentBase(src)
@@ -392,14 +400,27 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	if !provider.ValidRelativePath(dstBase) {
 		return fmt.Errorf("无效的迅雷云盘目标名称: %q", dstBase)
 	}
+	origParentID := srcEntry.ParentID
+	if srcParent != dstParent && srcBase != dstBase && origParentID == "" {
+		if srcParent == "" {
+			origParentID = c.rootFolderID
+		} else {
+			origParent, err := c.resolvePath(ctx, srcParent, true)
+			if err != nil {
+				return err
+			}
+			origParentID = origParent.RemoteID
+		}
+	}
 	// Once a mutation may have been sent, stale paths must be cleared even if a
 	// later step (for example the rename after a cross-directory move) fails.
 	defer func() {
 		c.invalidateCache(srcParent)
-		c.invalidateCache(dstParent)
-		c.invalidateCache(src)
-		c.invalidateCache(dst)
+		if dstParent != srcParent {
+			c.invalidateCache(dstParent)
+		}
 	}()
+	moved := false
 	if srcParent != dstParent {
 		if dstParent == "" {
 			if err := c.batchMove(ctx, srcEntry.RemoteID, c.rootFolderID); err != nil {
@@ -417,9 +438,17 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 				return err
 			}
 		}
+		moved = true
 	}
 	if srcBase != dstBase {
 		if err := c.rename(ctx, srcEntry.RemoteID, dstBase); err != nil {
+			if moved {
+				rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				if rbErr := c.batchMove(rollbackCtx, srcEntry.RemoteID, origParentID); rbErr != nil {
+					return fmt.Errorf("%w: 迅雷云盘跨目录移动后重命名失败且回滚失败: %v", provider.ErrRecoveryRequired, errors.Join(err, rbErr))
+				}
+			}
 			return err
 		}
 	}
@@ -511,12 +540,22 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	resp, err := c.doPaced(req)
+	resp, err := c.doPacedWithClient(req, c.httpClient)
 	if err != nil {
 		return nil, false, fmt.Errorf("迅雷云盘下载请求失败: %w", err)
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
+		if offset > 0 {
+			if rawRange := strings.TrimSpace(resp.Header.Get("Content-Range")); rawRange != "" {
+				start, ok := parseContentRangeStart(rawRange)
+				if !ok || start != offset {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+					_ = resp.Body.Close()
+					return nil, false, fmt.Errorf("迅雷云盘下载返回了错误的区间 %q（期望起点 %d）", rawRange, offset)
+				}
+			}
+		}
 		c.pacer.OnSuccess()
 		return resp.Body, false, nil
 	case http.StatusOK:
@@ -532,6 +571,7 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 		}
 		return resp.Body, false, nil
 	case http.StatusRequestedRangeNotSatisfiable:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		return io.NopCloser(strings.NewReader("")), false, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -547,6 +587,22 @@ func (c *Client) openDownload(ctx context.Context, link string, offset int64) (i
 			Operation:  "GET download",
 		})
 	}
+}
+
+func parseContentRangeStart(raw string) (int64, bool) {
+	if !strings.HasPrefix(strings.ToLower(raw), "bytes ") {
+		return 0, false
+	}
+	rangePart, _, ok := strings.Cut(raw[len("bytes "):], "/")
+	if !ok {
+		return 0, false
+	}
+	startRaw, _, ok := strings.Cut(rangePart, "-")
+	if !ok {
+		return 0, false
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(startRaw), 10, 64)
+	return start, err == nil
 }
 
 // DeltaList is unsupported by Xunlei Pan; callers should use paginated List.

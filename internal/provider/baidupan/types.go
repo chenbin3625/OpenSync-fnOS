@@ -266,25 +266,6 @@ func isUploadIDExpiredResponse(errno, errorCode int, rawBody string) bool {
 			strings.Contains(lower, "not found"))
 }
 
-func parseRetryAfter(raw string) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(s); err == nil {
-		if secs > 0 {
-			return time.Duration(secs) * time.Second
-		}
-		return 0
-	}
-	if t, err := http.ParseTime(s); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
 func mapAPIError(e *apiError) error {
 	if e == nil {
 		return nil

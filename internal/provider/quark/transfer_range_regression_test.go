@@ -32,6 +32,7 @@ func TestDownloadSegmentsWhenServerIgnoresRange(t *testing.T) {
 	client := srv.newClient()
 	client.downloadSegmentBytes = 2048
 	client.httpClient.Transport = ignoreRangeTransport{base: client.httpClient.Transport}
+	client.streamClient.Transport = ignoreRangeTransport{base: client.streamClient.Transport}
 
 	for _, offset := range []int64{0, 2048, 3000, 5000} {
 		rc, err := client.Download(context.Background(), fid, offset)
@@ -55,6 +56,7 @@ func TestOpenDownloadStreamRangeIgnoredTotalIsFullLength(t *testing.T) {
 	fid := srv.addFile(RootFID, "file.bin", data, time.Now().UnixMilli())
 	client := srv.newClient()
 	client.httpClient.Transport = ignoreRangeTransport{base: client.httpClient.Transport}
+	client.streamClient.Transport = ignoreRangeTransport{base: client.streamClient.Transport}
 
 	body, total, err := client.openDownloadStream(context.Background(), fid, 1000, 2000)
 	if err != nil {

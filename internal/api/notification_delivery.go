@@ -89,7 +89,10 @@ func (s *Server) deliverNotification(ctx context.Context, name string, channel n
 	if err != nil {
 		return errors.New("通知接收端无法连接")
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("通知接收端返回 HTTP %d", resp.StatusCode)
 	}
@@ -152,12 +155,18 @@ func sendNotificationMail(ctx context.Context, channel notificationChannel, subj
 	if _, err := fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", channel.Sender, channel.Recipient, mime.QEncoding.Encode("utf-8", subject), body); err != nil {
 		return err
 	}
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return err
+	}
+	_ = client.Quit()
+	return nil
 }
 
 // Broadcast preserves the live stream and wakes the durable state collector.
 func (s *Server) Broadcast(eventType string, payload any) {
-	s.wsHub.Broadcast(eventType, payload)
+	if s.wsHub != nil {
+		s.wsHub.Broadcast(eventType, payload)
+	}
 	switch eventType {
 	case "task.state", "remote.alert", "system.alert", "conflict.new":
 		select {
@@ -167,22 +176,58 @@ func (s *Server) Broadcast(eventType string, payload any) {
 	}
 }
 
+const notificationDebounceWindow = 1500 * time.Millisecond
+
 func (s *Server) StartNotificationLoop(ctx context.Context) {
+	loopCtx, cancel := s.loopContext(ctx)
+	deliveryWake := make(chan struct{}, 1)
+
+	s.bgWG.Add(2)
 	go func() {
-		tick := time.NewTicker(30 * time.Second)
-		defer tick.Stop()
-		for ctx.Err() == nil {
-			if err := s.refreshPersistentAlerts(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("notification state refresh failed", "err", err)
-			}
-			if err := s.flushNotificationDeliveries(ctx); err != nil && ctx.Err() == nil {
+		defer s.bgWG.Done()
+		for {
+			if err := s.flushNotificationDeliveries(loopCtx); err != nil && loopCtx.Err() == nil {
 				slog.Warn("notification delivery queue update failed", "err", err)
 			}
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
+				return
+			case <-deliveryWake:
+			}
+		}
+	}()
+
+	go func() {
+		defer s.bgWG.Done()
+		defer cancel()
+		tick := time.NewTicker(30 * time.Second)
+		defer tick.Stop()
+		for loopCtx.Err() == nil {
+			settings, err := s.loadNotificationSettings(loopCtx)
+			if err != nil {
+				if loopCtx.Err() == nil {
+					slog.Warn("notification settings load failed", "err", err)
+				}
+			} else if err := s.refreshPersistentAlertsWithSettings(loopCtx, settings); err != nil && loopCtx.Err() == nil {
+				slog.Warn("notification state refresh failed", "err", err)
+			}
+			select {
+			case deliveryWake <- struct{}{}:
+			default:
+			}
+			select {
+			case <-loopCtx.Done():
 				return
 			case <-tick.C:
 			case <-s.notificationWake:
+				// Debounce bursts of task/remote state transitions into a single evaluation pass.
+				debounce := time.NewTimer(notificationDebounceWindow)
+				select {
+				case <-loopCtx.Done():
+					debounce.Stop()
+					return
+				case <-debounce.C:
+				}
 			}
 		}
 	}()

@@ -52,3 +52,35 @@ func TestCipherRoundTripAndPersistence(t *testing.T) {
 		t.Fatalf("expected error on tampered ciphertext")
 	}
 }
+
+func TestLoadOrCreateCipherRejectsSymlinkAndTightensPermissions(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.key")
+	if err := os.WriteFile(target, bytes.Repeat([]byte{0x42}, masterKeySize), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.key")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateCipher(link); err == nil {
+		t.Fatal("expected symlink master key to be rejected")
+	}
+	if _, err := LoadOrCreateCipher(target); err != nil {
+		t.Fatalf("expected regular master key load to succeed: %v", err)
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected permissions tightened to 0600, got %o", fi.Mode().Perm())
+	}
+	badLen := filepath.Join(dir, "oversized.key")
+	if err := os.WriteFile(badLen, bytes.Repeat([]byte{0x11}, masterKeySize+8), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateCipher(badLen); err == nil {
+		t.Fatal("expected oversized master key to be rejected")
+	}
+}

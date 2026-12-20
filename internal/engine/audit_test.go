@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
@@ -55,5 +56,23 @@ func TestStrictHashVerificationRejectsCreateCreateFallback(t *testing.T) {
 	if len(res.Conflicts) != 0 || len(res.Actions) != 0 || len(res.BaselineUpdates) != 1 {
 		t.Fatalf("legacy fallback should converge: actions=%+v conflicts=%+v updates=%+v",
 			res.Actions, res.Conflicts, res.BaselineUpdates)
+	}
+}
+
+func TestScanLocalForAuditDetectsUnresolvedSwapBeforeReservedSkip(t *testing.T) {
+	dir := t.TempDir()
+	swapName := swapTempPrefix + "20260101-000000.1"
+	writeLocalFile(t, dir, swapName, "swap-data")
+	writeLocalFile(t, dir, downloadTempPrefix+"partial", "dl-data")
+
+	root, err := openLocalRoot(dir)
+	if err != nil {
+		t.Fatalf("openLocalRoot: %v", err)
+	}
+	defer root.Close()
+
+	_, err = scanLocalForAudit(t.Context(), root, nil, FileSizeFilter{}, provider.HashSHA256, false, true, func() {})
+	if err == nil || !strings.Contains(err.Error(), "unresolved local swap") {
+		t.Fatalf("expected unresolved local swap error, got: %v", err)
 	}
 }

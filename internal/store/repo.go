@@ -149,20 +149,55 @@ func (s *Store) TaskRemotePathIssues(ctx context.Context, driver string, candida
 // BlockedMirrorUploads describes legacy conflicts without rewriting task status.
 func (s *Store) BlockedMirrorUploads(ctx context.Context, tasks []SyncTask) (map[string]*RemotePathConflictError, error) {
 	blocked := make(map[string]*RemotePathConflictError)
-	drivers := make(map[string]string)
+	neededIDs := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, task := range tasks {
+		if task.Mode != taskModeMirrorUpload {
+			continue
+		}
+		if _, ok := seen[task.RemoteID]; !ok {
+			seen[task.RemoteID] = struct{}{}
+			neededIDs = append(neededIDs, task.RemoteID)
+		}
+	}
+	if len(neededIDs) == 0 {
+		return blocked, nil
+	}
+	drivers := make(map[string]string, len(neededIDs))
+	for start := 0; start < len(neededIDs); start += batchDeleteChunkSize {
+		end := min(start+batchDeleteChunkSize, len(neededIDs))
+		chunk := neededIDs[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.readDB.QueryContext(ctx, `SELECT id, driver FROM remotes WHERE id IN (`+placeholders(len(chunk))+`);`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, driver string
+			if err := rows.Scan(&id, &driver); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			drivers[id] = driver
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
 	for _, task := range tasks {
 		if task.Mode != taskModeMirrorUpload {
 			continue
 		}
 		driver, ok := drivers[task.RemoteID]
 		if !ok {
-			if err := s.readDB.QueryRowContext(ctx, `SELECT driver FROM remotes WHERE id = ?`, task.RemoteID).Scan(&driver); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					continue // A connection and its tasks may have just been deleted.
-				}
-				return nil, err
-			}
-			drivers[task.RemoteID] = driver
+			continue // A connection and its tasks may have just been deleted.
 		}
 		for _, other := range tasks {
 			if issue := ClassifyTaskRemotePath(driver, task, other); issue != nil && issue.Severity == "blocked" {
@@ -523,6 +558,9 @@ func decodeScheduleGrid(raw string) ([][]bool, error) {
 	if len(grid) == 0 {
 		return nil, nil
 	}
+	if err := ValidateScheduleGrid(grid); err != nil {
+		return nil, err
+	}
 	return grid, nil
 }
 
@@ -730,6 +768,9 @@ func insertRemote(ctx context.Context, db sqlExecer, cipher *config.Cipher, r Re
 	if r.BandwidthDownKBps < 0 {
 		r.BandwidthDownKBps = 0
 	}
+	if r.ScheduleEnabled && len(r.ScheduleGrid) == 0 {
+		return errors.New("schedule_enabled requires a valid 7x24 schedule_grid")
+	}
 	schedGridJSON, err := encodeScheduleGrid(r.ScheduleGrid)
 	if err != nil {
 		return err
@@ -807,15 +848,8 @@ func (s *Store) ListRemotes(ctx context.Context, cipher *config.Cipher) ([]Remot
 		); err != nil {
 			return nil, err
 		}
-		r.CryptEnabled = cryptFlag == 1
-		r.ScheduleEnabled = schedFlag == 1
-		if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr != nil {
-			return nil, fmt.Errorf("decode remote %s schedule grid: %w", r.ID, gerr)
-		} else {
-			r.ScheduleGrid = grid
-		}
-		if r.ScheduleEnabled && r.ScheduleGrid == nil {
-			return nil, fmt.Errorf("remote %s has enabled schedule without a valid grid", r.ID)
+		if err := finalizeRemoteMetadata(&r, schedGridJSON, cryptFlag, schedFlag); err != nil {
+			return nil, err
 		}
 		if len(cfgEnc) > 0 {
 			plain, err := cipher.Decrypt(cfgEnc)
@@ -842,22 +876,30 @@ func (s *Store) ListRemotes(ctx context.Context, cipher *config.Cipher) ([]Remot
 
 // DeleteRemote deletes a remote if no sync tasks reference it.
 func (s *Store) DeleteRemote(ctx context.Context, id string) error {
-	var taskCnt int
-	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sync_tasks WHERE remote_id = ?;", id).Scan(&taskCnt); err != nil {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete remote %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists int
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sync_tasks WHERE remote_id = ?);", id).Scan(&exists); err != nil {
 		return err
 	}
-	if taskCnt > 0 {
+	if exists != 0 {
 		return ErrConflict
 	}
-	res, err := s.writeDB.ExecContext(ctx, "DELETE FROM remotes WHERE id = ?;", id)
+	res, err := tx.ExecContext(ctx, "DELETE FROM remotes WHERE id = ?;", id)
 	if err != nil {
 		return err
 	}
-	affected, _ := res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if affected == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // DeleteRemoteCascade deletes all child sync tasks (which cascade-delete trees, runs,
@@ -883,7 +925,10 @@ func (s *Store) DeleteRemoteCascade(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("delete remote %s: %w", id, err)
 	}
-	affected, _ := res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if affected == 0 {
 		return ErrNotFound
 	}
@@ -925,8 +970,24 @@ func (s *Store) CreateTask(ctx context.Context, t SyncTask) error {
 // normalizeTaskCommonDefaults applies validation-independent defaults and
 // clamping shared by task creation and updates.
 func normalizeTaskCommonDefaults(t *SyncTask) {
+	if t.ConflictPolicy == "" {
+		switch t.Mode {
+		case "upload_only":
+			t.ConflictPolicy = "local_wins"
+		case "download_only":
+			t.ConflictPolicy = "remote_wins"
+		default:
+			t.ConflictPolicy = "keep_both_rename_local"
+		}
+	}
 	if t.DeletePolicy == "" {
 		t.DeletePolicy = "propagate"
+	}
+	if t.BandwidthUpKBps < 0 {
+		t.BandwidthUpKBps = 0
+	}
+	if t.BandwidthDownKBps < 0 {
+		t.BandwidthDownKBps = 0
 	}
 	if t.ScanIntervalSec < 0 {
 		t.ScanIntervalSec = 0
@@ -964,6 +1025,10 @@ func normalizeTaskCommonDefaults(t *SyncTask) {
 func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 	t.RemoteID = strings.TrimSpace(t.RemoteID)
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
+	t.RemotePath = NormalizeRemotePath(t.RemotePath)
+	if t.SortOrder < 0 {
+		t.SortOrder = 0
+	}
 	if t.RemoteID == "" {
 		return errors.New("关联网盘不能为空")
 	}
@@ -989,16 +1054,6 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 		t.Status = "idle"
 	}
 	t.MirrorPending = applyMirrorTaskPolicies(&t)
-	if t.ConflictPolicy == "" {
-		switch t.Mode {
-		case "upload_only":
-			t.ConflictPolicy = "local_wins"
-		case "download_only":
-			t.ConflictPolicy = "remote_wins"
-		default:
-			t.ConflictPolicy = "keep_both_rename_local"
-		}
-	}
 	normalizeTaskCommonDefaults(&t)
 	rulesJSON, err := json.Marshal(t.IgnoreRules)
 	if err != nil {
@@ -1091,7 +1146,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		       scan_interval_sec, delta_interval_sec, full_scan_interval_sec, concurrency,
 		       bandwidth_up_kbps, bandwidth_down_kbps, min_file_size_bytes, max_file_size_bytes, mass_delete_threshold,
 		       mass_delete_min_count, dir_delete_min_count, delete_guard_disabled,
-		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending,
+		       compression_enabled, compression_mode, compression_level, normalize_nfc, restore_pending, mirror_pending,
 		       enabled, status, last_error, last_sync_at, next_sync_at, created_at, updated_at
 		FROM sync_tasks ORDER BY created_at DESC;
 	`)
@@ -1104,14 +1159,14 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 	for rows.Next() {
 		var t SyncTask
 		var rulesRaw, categoriesRaw string
-		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, deleteGuardFlag int
+		var watchFlag, enabledFlag, compressionFlag, normalizeNFCFlag, restoreFlag, mirrorFlag, deleteGuardFlag int
 		if err := rows.Scan(
 			&t.ID, &t.RemoteID, &t.LocalPath, &t.RemotePath, &t.Priority, &t.SortOrder, &t.Mode,
 			&t.ConflictPolicy, &t.DeletePolicy, &rulesRaw, &categoriesRaw, &watchFlag,
 			&t.ScanIntervalSec, &t.DeltaIntervalSec, &t.FullScanIntervalSec, &t.Concurrency,
 			&t.BandwidthUpKBps, &t.BandwidthDownKBps, &t.MinFileSizeBytes, &t.MaxFileSizeBytes, &t.MassDeleteThreshold,
 			&t.MassDeleteMinCount, &t.DirDeleteMinCount, &deleteGuardFlag,
-			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag, &restoreFlag,
+			&compressionFlag, &t.CompressionMode, &t.CompressionLevel, &normalizeNFCFlag, &restoreFlag, &mirrorFlag,
 			&enabledFlag, &t.Status, &t.LastError, &t.LastSyncAt, &t.NextSyncAt, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -1121,6 +1176,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]SyncTask, error) {
 		t.CompressionEnabled = compressionFlag == 1
 		t.NormalizeNFC = normalizeNFCFlag == 1
 		t.RestorePending = restoreFlag == 1
+		t.MirrorPending = mirrorFlag == 1
 		t.DeleteGuardDisabled = deleteGuardFlag == 1
 		if err := json.Unmarshal([]byte(rulesRaw), &t.IgnoreRules); err != nil {
 			return nil, fmt.Errorf("decode task %s ignore rules: %w", t.ID, err)
@@ -1167,8 +1223,13 @@ func (s *Store) ReorderTasks(ctx context.Context, remoteID string, taskIDs []str
 		return ErrConflict
 	}
 
+	stmt, err := tx.PrepareContext(ctx, `UPDATE sync_tasks SET sort_order = ? WHERE remote_id = ? AND id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 	for i, id := range taskIDs {
-		res, err := tx.ExecContext(ctx, `UPDATE sync_tasks SET sort_order = ? WHERE remote_id = ? AND id = ?`, i+1, remoteID, id)
+		res, err := stmt.ExecContext(ctx, i+1, remoteID, id)
 		if err != nil {
 			return err
 		}
@@ -1189,7 +1250,10 @@ func (s *Store) DeleteTask(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	affected, _ := res.RowsAffected()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if affected == 0 {
 		return ErrNotFound
 	}
@@ -1310,7 +1374,7 @@ func (s *Store) ListTransferLogs(ctx context.Context, taskID, status string, lim
 	}
 	defer rows.Close()
 
-	res := make([]TransferLog, 0)
+	res := make([]TransferLog, 0, limit)
 	for rows.Next() {
 		var l TransferLog
 		if err := rows.Scan(

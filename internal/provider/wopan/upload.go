@@ -35,7 +35,9 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, err
 	}
 	name := path.Base(rel)
+	c.session.MutationMu.RLock()
 	original, err := c.findChild(ctx, parent.RemoteID, parent.RelPath, name)
+	c.session.MutationMu.RUnlock()
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return provider.RemoteEntry{}, err
 	}
@@ -50,8 +52,9 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 
 	c.session.MutationMu.Lock()
 	defer c.session.MutationMu.Unlock()
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	checkCtx, cancel := context.WithTimeout(provider.WithFreshMetadata(context.WithoutCancel(ctx)), 15*time.Second)
 	defer cancel()
+	c.invalidateDirCache(parent.RemoteID)
 	staged, err := c.waitForUpload(checkCtx, parent.RemoteID, parent.RelPath, uploadName, size)
 	if err != nil {
 		if uploadErr != nil && errors.Is(err, provider.ErrNotFound) {
@@ -63,14 +66,15 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, c.discardUpload(checkCtx, staged, err)
 	}
 	// The file and its parent may have changed while the data was in flight.
-	currentParent, err := c.resolve(ctx, parent.RelPath)
+	freshCtx := provider.WithFreshMetadata(ctx)
+	currentParent, err := c.resolve(freshCtx, parent.RelPath)
 	if err != nil || currentParent.RemoteID != parent.RemoteID {
 		if err == nil || errors.Is(err, provider.ErrNotFound) {
 			err = fmt.Errorf("%w: 沃盘上传目录 %q 已变化", provider.ErrRemoteChanged, parent.RelPath)
 		}
 		return provider.RemoteEntry{}, c.discardUpload(checkCtx, staged, err)
 	}
-	current, err := c.findChild(ctx, parent.RemoteID, parent.RelPath, name)
+	current, err := c.findChild(freshCtx, parent.RemoteID, parent.RelPath, name)
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return provider.RemoteEntry{}, c.discardUpload(checkCtx, staged, err)
 	}
@@ -119,6 +123,9 @@ func (c *Client) uploadEndpoint(ctx context.Context) (string, error) {
 	if c.uploadURL != "" {
 		return c.uploadURL + "/openapi/client/upload2C", nil
 	}
+	if c.cacheNow().Before(c.uploadFallbackUntil) {
+		return defaultUploadURL + "/openapi/client/upload2C", nil
+	}
 	var data struct {
 		URL string `json:"url"`
 	}
@@ -130,6 +137,7 @@ func (c *Client) uploadEndpoint(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if err != nil || data.URL == "" {
+		c.uploadFallbackUntil = c.cacheNow().Add(uploadFallbackTTL)
 		return defaultUploadURL + "/openapi/client/upload2C", nil
 	}
 	u, err := transferURL(data.URL)

@@ -66,28 +66,40 @@ type DevicePollResult struct {
 	Message string           `json:"message,omitempty"`
 }
 
-// OneDriveAuthBaseURL maps a OneDrive cloud region ("global" or "cn") to its Microsoft login origin.
-func OneDriveAuthBaseURL(region string) (string, error) {
+// NormalizeOneDriveRegion canonicalizes OneDrive cloud region aliases to "global" or "cn".
+func NormalizeOneDriveRegion(region string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(region)) {
 	case "", OneDriveRegionGlobal:
-		return oneDriveGlobalAuthBase, nil
+		return OneDriveRegionGlobal, nil
 	case OneDriveRegionCN, "21vianet", "china":
-		return oneDriveCNAuthBase, nil
+		return OneDriveRegionCN, nil
 	default:
 		return "", fmt.Errorf("unsupported OneDrive region %q: expected %q or %q", region, OneDriveRegionGlobal, OneDriveRegionCN)
 	}
 }
 
+// OneDriveAuthBaseURL maps a OneDrive cloud region ("global" or "cn") to its Microsoft login origin.
+func OneDriveAuthBaseURL(region string) (string, error) {
+	norm, err := NormalizeOneDriveRegion(region)
+	if err != nil {
+		return "", err
+	}
+	if norm == OneDriveRegionCN {
+		return oneDriveCNAuthBase, nil
+	}
+	return oneDriveGlobalAuthBase, nil
+}
+
 // OneDriveGraphBaseURL maps a OneDrive cloud region ("global" or "cn") to its Microsoft Graph v1.0 base URL.
 func OneDriveGraphBaseURL(region string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(region)) {
-	case "", OneDriveRegionGlobal:
-		return oneDriveGraphGlobalBase, nil
-	case OneDriveRegionCN, "21vianet", "china":
-		return oneDriveGraphCNBase, nil
-	default:
-		return "", fmt.Errorf("unsupported OneDrive region %q: expected %q or %q", region, OneDriveRegionGlobal, OneDriveRegionCN)
+	norm, err := NormalizeOneDriveRegion(region)
+	if err != nil {
+		return "", err
 	}
+	if norm == OneDriveRegionCN {
+		return oneDriveGraphCNBase, nil
+	}
+	return oneDriveGraphGlobalBase, nil
 }
 
 func normalizeOneDriveTenant(tenant string) string {
@@ -195,16 +207,13 @@ func ExchangeOneDriveAuthCode(
 	if code == "" {
 		return nil, errors.New("onedrive authorization code must not be empty")
 	}
-	baseURL, err := OneDriveAuthBaseURL(region)
+	endpoint, err := resolveOneDriveTokenEndpoint(region, tenant)
 	if err != nil {
 		return nil, err
 	}
 	redirectURI = strings.TrimSpace(redirectURI)
 	if redirectURI == "" {
 		redirectURI = OneDriveLoopbackRedirectURI
-	}
-	if client == nil {
-		client = http.DefaultClient
 	}
 
 	form := url.Values{}
@@ -220,39 +229,21 @@ func ExchangeOneDriveAuthCode(
 		form.Set("code_verifier", strings.TrimSpace(verifier))
 	}
 
-	endpoint := baseURL + "/" + url.PathEscape(normalizeOneDriveTenant(tenant)) + "/oauth2/v2.0/token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, endpoint, form, "onedrive", "token exchange")
 	if err != nil {
-		return nil, fmt.Errorf("build onedrive token exchange request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("exchange onedrive auth code: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read onedrive token response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		var errBody oauthErrorPayload
 		_ = json.Unmarshal(body, &errBody)
 		if errBody.Error != "" {
-			formatted := formatOneDriveOAuthError("token exchange", resp.StatusCode, errBody.Error, errBody.ErrorDescription)
-			if errBody.Error == "invalid_grant" || resp.StatusCode == http.StatusUnauthorized {
+			formatted := formatOneDriveOAuthError("token exchange", status, errBody.Error, errBody.ErrorDescription)
+			if errBody.Error == "invalid_grant" || status == http.StatusUnauthorized {
 				return nil, fmt.Errorf("%w: %s", ErrAuthExpired, formatted.Error())
 			}
 			return nil, formatted
 		}
-		if resp.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("%w: onedrive token exchange failed with HTTP %d: %s", ErrAuthExpired, resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		return nil, fmt.Errorf("onedrive token exchange failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, classifyOAuthTokenEndpointError(resp, body, "onedrive", "token exchange")
 	}
 
 	var tok OAuthToken
@@ -262,12 +253,7 @@ func ExchangeOneDriveAuthCode(
 	if strings.TrimSpace(tok.AccessToken) == "" {
 		return nil, errors.New("onedrive token response missing access_token")
 	}
-	if strings.TrimSpace(tok.TokenType) == "" {
-		tok.TokenType = "Bearer"
-	}
-	if tok.Expiry.IsZero() && tok.ExpiresIn > 0 {
-		tok.Expiry = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
-	}
+	normalizeOAuthToken(&tok, time.Now().UTC())
 	return &tok, nil
 }
 
@@ -384,31 +370,17 @@ func StartDeviceCodeWithTenant(ctx context.Context, client *http.Client, region,
 	form.Set("scope", OneDriveDefaultScope)
 
 	endpoint := baseURL + "/" + url.PathEscape(normalizeOneDriveTenant(tenant)) + "/oauth2/v2.0/devicecode"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, endpoint, form, "onedrive", "devicecode")
 	if err != nil {
-		return nil, fmt.Errorf("build devicecode request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request device code: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read device code response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		var errBody oauthErrorPayload
 		_ = json.Unmarshal(body, &errBody)
 		if errBody.Error != "" {
-			return nil, formatOneDriveOAuthError("devicecode", resp.StatusCode, errBody.Error, errBody.ErrorDescription)
+			return nil, formatOneDriveOAuthError("devicecode", status, errBody.Error, errBody.ErrorDescription)
 		}
-		return nil, fmt.Errorf("onedrive devicecode failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, classifyOAuthTokenEndpointError(resp, body, "onedrive", "devicecode")
 	}
 
 	var out DeviceCodeResponse
@@ -442,12 +414,9 @@ func PollDeviceTokenWithTenant(ctx context.Context, client *http.Client, region,
 	if deviceCode == "" {
 		return nil, errors.New("onedrive device_code must not be empty")
 	}
-	baseURL, err := OneDriveAuthBaseURL(region)
+	endpoint, err := resolveOneDriveTokenEndpoint(region, tenant)
 	if err != nil {
 		return nil, err
-	}
-	if client == nil {
-		client = http.DefaultClient
 	}
 
 	form := url.Values{}
@@ -455,26 +424,12 @@ func PollDeviceTokenWithTenant(ctx context.Context, client *http.Client, region,
 	form.Set("client_id", clientID)
 	form.Set("device_code", deviceCode)
 
-	endpoint := baseURL + "/" + url.PathEscape(normalizeOneDriveTenant(tenant)) + "/oauth2/v2.0/token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, endpoint, form, "onedrive", "token poll")
 	if err != nil {
-		return nil, fmt.Errorf("build token poll request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("poll device token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read token poll response: %w", err)
+		return nil, err
 	}
 
-	if resp.StatusCode == http.StatusOK {
+	if status == http.StatusOK {
 		var tok OAuthToken
 		if err := json.Unmarshal(body, &tok); err != nil {
 			return nil, fmt.Errorf("decode token response: %w", err)
@@ -482,12 +437,7 @@ func PollDeviceTokenWithTenant(ctx context.Context, client *http.Client, region,
 		if tok.AccessToken == "" {
 			return nil, errors.New("onedrive token response missing access_token")
 		}
-		if strings.TrimSpace(tok.TokenType) == "" {
-			tok.TokenType = "Bearer"
-		}
-		if tok.Expiry.IsZero() && tok.ExpiresIn > 0 {
-			tok.Expiry = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
-		}
+		normalizeOAuthToken(&tok, time.Now().UTC())
 		return &DevicePollResult{
 			Status: DevicePollAuthorized,
 			Token:  &tok,
@@ -518,12 +468,9 @@ func PollDeviceTokenWithTenant(ctx context.Context, client *http.Client, region,
 			Message: errBody.ErrorDescription,
 		}, nil
 	default:
-		if resp.StatusCode == http.StatusTooManyRequests {
-			return nil, &RateLimitError{Message: errBody.ErrorDescription}
-		}
 		if errBody.Error != "" {
-			return nil, formatOneDriveOAuthError("token poll", resp.StatusCode, errBody.Error, errBody.ErrorDescription)
+			return nil, formatOneDriveOAuthError("token poll", status, errBody.Error, errBody.ErrorDescription)
 		}
-		return nil, fmt.Errorf("onedrive token poll failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, classifyOAuthTokenEndpointError(resp, body, "onedrive", "token poll")
 	}
 }

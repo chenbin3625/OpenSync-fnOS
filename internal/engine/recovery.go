@@ -19,7 +19,6 @@ const (
 	stepConflictCopyUploaded = "copy_uploaded"
 	stepConflictOriginal     = "original_materialized"
 	stepMoveApplied          = "moved"
-	stepMoveBaseline         = "baseline_committed"
 )
 
 // actionCheckpoint is the resumable payload persisted for multi-step actions.
@@ -85,6 +84,7 @@ type ResumeResult struct {
 	Found            int
 	Resumed          int
 	Fallback         bool
+	Canceled         bool
 	LocalMutated     bool
 	LocalDirtyPaths  []string
 	RemoteMutated    bool
@@ -114,11 +114,15 @@ func (e *Executor) ResumeInterruptedActions(
 	}
 	records, err := store.ListResumableActions(ctx, task.ID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ResumeResult{Canceled: true, Err: ctx.Err()}
+		}
 		return ResumeResult{Fallback: true, Err: err}
 	}
 	if len(records) == 0 {
 		return ResumeResult{}
 	}
+	e.refreshBandwidth(ctx)
 
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -149,11 +153,16 @@ func (e *Executor) ResumeInterruptedActions(
 
 	res := ResumeResult{Found: len(records)}
 	completed := make(map[int64]bool, len(records))
+	checkpoints := make([]actionCheckpoint, len(records))
+	checkpointValid := make([]bool, len(records))
 	writtenLocalTargets := make(map[string]bool)
 	writtenRemoteTargets := make(map[string]bool)
 	seededRuns := make(map[string]bool)
-	for _, rec := range records {
-		if cp, ok := decodeActionCheckpoint(rec.ProgressJSON); ok {
+	for i, rec := range records {
+		cp, ok := decodeActionCheckpoint(rec.ProgressJSON)
+		checkpoints[i] = cp
+		checkpointValid[i] = ok
+		if ok {
 			if err := validateResumableActionForMode(task.Mode, cp.Action.Type); err != nil {
 				res.Fallback = true
 				res.Err = err
@@ -172,8 +181,13 @@ func (e *Executor) ResumeInterruptedActions(
 		seededRuns[rec.RunID] = true
 		doneTargets, err := store.ListCompletedMoveTargets(ctx, rec.RunID)
 		if err != nil {
-			res.Fallback = true
-			res.Err = err
+			if ctx.Err() != nil {
+				res.Canceled = true
+				res.Err = ctx.Err()
+			} else {
+				res.Fallback = true
+				res.Err = err
+			}
 			break
 		}
 		for _, dt := range doneTargets {
@@ -185,19 +199,19 @@ func (e *Executor) ResumeInterruptedActions(
 			}
 		}
 	}
-	if !res.Fallback {
-		for _, rec := range records {
+	if !res.Fallback && !res.Canceled {
+		for i, rec := range records {
 			if err := ctx.Err(); err != nil {
-				res.Fallback = true
+				res.Canceled = true
 				res.Err = err
 				break
 			}
-			cp, ok := decodeActionCheckpoint(rec.ProgressJSON)
-			if !ok {
+			if !checkpointValid[i] {
 				res.Fallback = true
 				res.Err = fmt.Errorf("sync action %d has an invalid checkpoint", rec.ID)
 				break
 			}
+			cp := checkpoints[i]
 			a := cp.Action
 			if a.RelPath == "" {
 				a.RelPath = rec.RelPath
@@ -223,8 +237,13 @@ func (e *Executor) ResumeInterruptedActions(
 				resumeErr = fmt.Errorf("unsupported resumable action type %q", a.Type)
 			}
 			if resumeErr != nil {
-				res.Fallback = true
-				res.Err = resumeErr
+				if ctx.Err() != nil || errors.Is(resumeErr, context.Canceled) || errors.Is(resumeErr, context.DeadlineExceeded) {
+					res.Canceled = true
+					res.Err = resumeErr
+				} else {
+					res.Fallback = true
+					res.Err = resumeErr
+				}
 				break
 			}
 			if !a.IsTempMove && a.TargetPath != "" {
@@ -237,8 +256,13 @@ func (e *Executor) ResumeInterruptedActions(
 			}
 			if actionStore != nil {
 				if err := actionStore.UpdateSyncActionState(ctx, rec.ID, "done", ""); err != nil {
-					res.Fallback = true
-					res.Err = err
+					if ctx.Err() != nil {
+						res.Canceled = true
+						res.Err = err
+					} else {
+						res.Fallback = true
+						res.Err = err
+					}
 					break
 				}
 			}
@@ -246,7 +270,7 @@ func (e *Executor) ResumeInterruptedActions(
 			res.Resumed++
 		}
 	}
-	if res.Fallback && actionStore != nil {
+	if res.Fallback && !res.Canceled && actionStore != nil {
 		skipCtx := context.WithoutCancel(ctx)
 		for _, rec := range records {
 			if completed[rec.ID] {
@@ -255,7 +279,7 @@ func (e *Executor) ResumeInterruptedActions(
 			_ = actionStore.UpdateSyncActionState(skipCtx, rec.ID, "skipped", "断点校验失败，已回退到重新扫描")
 		}
 	}
-	if res.Fallback {
+	if res.Fallback && !res.Canceled {
 		return res
 	}
 
@@ -465,10 +489,8 @@ func (s *execState) reconcileConflictRename(a Action, srcName, copyName, srcActu
 		s.ensureLocalSnapAncestors(a.TargetPath)
 		s.moveLocalSnapEntry(a.RelPath, a.TargetPath, a.LocalSideEntryType == EntryDir, srcActual, copyActual)
 		return true, nil
-	case !srcExists && !dstExists:
+	default: // !srcExists && !dstExists
 		return false, fmt.Errorf("conflict source %q and copy %q are both missing", a.RelPath, a.TargetPath)
-	default:
-		return false, fmt.Errorf("conflict source %q and copy %q both exist", a.RelPath, a.TargetPath)
 	}
 }
 
@@ -514,7 +536,6 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 		}
 		rem = remoteEntryFromProvider(a.RelPath, st)
 		s.setRemoteSnapEntry(rem)
-		hasRem = true
 	}
 
 	if a.RemoteSideEntryType == EntryDir {
@@ -534,14 +555,15 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 		}); err != nil {
 			return false, err
 		}
+		dev, ino := extractDevIno(info)
 		s.ensureLocalSnapAncestors(a.RelPath)
 		s.setLocalSnapEntry(LocalEntry{
 			RelPath:    a.RelPath,
 			RawRelPath: rawPathIfDiff(localActual, a.RelPath),
 			EntryType:  EntryDir,
 			ModTimeNs:  info.ModTime().UnixNano(),
-			Dev:        mustDev(info),
-			Ino:        mustIno(info),
+			Dev:        dev,
+			Ino:        ino,
 		})
 		steps[stepConflictOriginal] = true
 		checkpoint()
@@ -551,7 +573,7 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("conflict original %q is not a regular file", a.RelPath)
 	}
-	matched, err := s.localMatchesRemoteContent(a.RelPath, localActual, info, rem)
+	matched, err := s.localMatchesRemoteContent(localActual, info, rem)
 	if err != nil {
 		return false, err
 	}
@@ -562,7 +584,7 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 		// The local path may still hold a user edit made while the service was
 		// down. Re-running the download would fail its emptiness check, so fall
 		// back to a full validation scan instead.
-		return false, nil
+		return false, fmt.Errorf("conflict original %q does not match the remote version", a.RelPath)
 	}
 	be := s.conflictFileBaseline(a.RelPath, info, rem)
 	if err := s.commitBaseline(&be, "", TransferLogEntry{
@@ -578,6 +600,7 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 	}); err != nil {
 		return false, err
 	}
+	dev, ino := extractDevIno(info)
 	s.ensureLocalSnapAncestors(a.RelPath)
 	s.setLocalSnapEntry(LocalEntry{
 		RelPath:    a.RelPath,
@@ -585,8 +608,8 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 		EntryType:  EntryFile,
 		Size:       info.Size(),
 		ModTimeNs:  info.ModTime().UnixNano(),
-		Dev:        mustDev(info),
-		Ino:        mustIno(info),
+		Dev:        dev,
+		Ino:        ino,
 		HashAlgo:   be.LocalHashAlgo,
 		Hash:       be.LocalHash,
 	})
@@ -595,12 +618,17 @@ func (s *execState) finishConflictMaterializedIfPresent(a Action, steps map[stri
 	return true, nil
 }
 
-func (s *execState) localMatchesRemoteContent(rel, localActual string, info os.FileInfo, rem RemoteEntry) (bool, error) {
-	if !s.task.CryptEnabled && !s.task.CompressionEnabled && rem.Size >= 0 && info.Size() != rem.Size {
+func (s *execState) isTransformed() bool {
+	return s.task.CryptEnabled || s.task.CompressionEnabled || s.caps.CompressionEnabled
+}
+
+func (s *execState) localMatchesRemoteContent(localActual string, info os.FileInfo, rem RemoteEntry) (bool, error) {
+	transformed := s.isTransformed()
+	if !transformed && rem.Size >= 0 && info.Size() != rem.Size {
 		return false, nil
 	}
 	algo := provider.HashAlgo(normalizeHashAlgo(provider.HashAlgo(rem.HashAlgo)))
-	if !s.task.CryptEnabled && !s.task.CompressionEnabled && rem.Hash != "" && isSupportedHashAlgo(algo) {
+	if !transformed && rem.Hash != "" && isSupportedHashAlgo(algo) {
 		sum, err := computeFileHash(s.execCtx, s.localRoot, filepath.FromSlash(localActual), algo)
 		if err != nil {
 			return false, err
@@ -608,23 +636,25 @@ func (s *execState) localMatchesRemoteContent(rel, localActual string, info os.F
 		return strings.EqualFold(sum, rem.Hash), nil
 	}
 	if rem.ModTimeNs != 0 {
-		return info.ModTime().UnixNano() == rem.ModTimeNs, nil
+		modWindow := ProviderCapsFromBackend(s.caps, s.task.CryptEnabled).ModTimeWindowSec
+		return mtimeEqual(info.ModTime().UnixNano(), rem.ModTimeNs, modWindow), nil
 	}
 	return false, nil
 }
 
 func (s *execState) conflictFileBaseline(rel string, info os.FileInfo, rem RemoteEntry) BaselineEntry {
 	algo, hash := "", ""
-	if !s.task.CryptEnabled && !s.task.CompressionEnabled && rem.Hash != "" && isSupportedHashAlgo(provider.HashAlgo(normalizeHashAlgo(provider.HashAlgo(rem.HashAlgo)))) {
+	if !s.isTransformed() && rem.Hash != "" && isSupportedHashAlgo(provider.HashAlgo(normalizeHashAlgo(provider.HashAlgo(rem.HashAlgo)))) {
 		algo, hash = rem.HashAlgo, rem.Hash
 	}
+	dev, ino := extractDevIno(info)
 	return BaselineEntry{
 		RelPath:         rel,
 		EntryType:       EntryFile,
 		Size:            info.Size(),
 		LocalModTimeNs:  info.ModTime().UnixNano(),
-		LocalDev:        mustDev(info),
-		LocalIno:        mustIno(info),
+		LocalDev:        dev,
+		LocalIno:        ino,
 		LocalHashAlgo:   algo,
 		LocalHash:       hash,
 		RemoteID:        rem.RemoteID,
@@ -638,33 +668,18 @@ func (s *execState) conflictFileBaseline(rel string, info os.FileInfo, rem Remot
 }
 
 func (s *execState) conflictDirBaseline(rel string, info os.FileInfo, rem RemoteEntry) BaselineEntry {
+	dev, ino := extractDevIno(info)
 	return BaselineEntry{
 		RelPath:         rel,
 		EntryType:       EntryDir,
 		LocalModTimeNs:  info.ModTime().UnixNano(),
-		LocalDev:        mustDev(info),
-		LocalIno:        mustIno(info),
+		LocalDev:        dev,
+		LocalIno:        ino,
 		RemoteID:        rem.RemoteID,
 		RemoteModTimeNs: rem.ModTimeNs,
 		RemoteETag:      rem.ETag,
 		SyncedAt:        time.Now().Unix(),
 	}
-}
-
-func mustDev(info os.FileInfo) uint64 {
-	if info == nil {
-		return 0
-	}
-	dev, _ := extractDevIno(info)
-	return dev
-}
-
-func mustIno(info os.FileInfo) uint64 {
-	if info == nil {
-		return 0
-	}
-	_, ino := extractDevIno(info)
-	return ino
 }
 
 // conflictCopyUploadedValid proves that the local conflict copy was already
@@ -690,7 +705,7 @@ func (s *execState) conflictCopyUploadedValid(a Action, steps map[string]bool) (
 	if s.caps.HasFileID && base.RemoteID != "" && st.RemoteID != base.RemoteID {
 		return false, nil
 	}
-	if !s.task.CryptEnabled && !s.task.CompressionEnabled && base.RemoteSize > 0 && st.Size != base.RemoteSize {
+	if !s.isTransformed() && base.RemoteSize > 0 && st.Size != base.RemoteSize {
 		return false, nil
 	}
 	s.setRemoteSnapEntry(remoteEntryFromProvider(a.TargetPath, st))
@@ -749,16 +764,18 @@ func (s *execState) conflictMaterializeStep(a Action, state *conflictRetryState,
 		}
 		fi, _ := s.localRoot.Stat(targetDirName)
 		var mtimeNs int64
+		var dev, ino uint64
 		if fi != nil {
 			mtimeNs = fi.ModTime().UnixNano()
+			dev, ino = extractDevIno(fi)
 		}
 		rem, _ := s.lookupRemoteSnap(a.RelPath)
 		be := BaselineEntry{
 			RelPath:         a.RelPath,
 			EntryType:       EntryDir,
 			LocalModTimeNs:  mtimeNs,
-			LocalDev:        mustDev(fi),
-			LocalIno:        mustIno(fi),
+			LocalDev:        dev,
+			LocalIno:        ino,
 			RemoteID:        rem.RemoteID,
 			RemoteModTimeNs: rem.ModTimeNs,
 			RemoteETag:      rem.ETag,
@@ -770,8 +787,8 @@ func (s *execState) conflictMaterializeStep(a Action, state *conflictRetryState,
 			RawRelPath: rawPathIfDiff(targetDirActual, a.RelPath),
 			EntryType:  EntryDir,
 			ModTimeNs:  mtimeNs,
-			Dev:        mustDev(fi),
-			Ino:        mustIno(fi),
+			Dev:        dev,
+			Ino:        ino,
 		})
 		return s.commitBaseline(&be, "", TransferLogEntry{
 			TaskID:     s.task.ID,
@@ -927,6 +944,9 @@ func (s *execState) resumeMoveRemote(a Action, steps map[string]bool, actionID i
 		steps[stepMoveApplied] = true
 		s.checkpointAction(actionID, a, steps)
 	}
+	if a.IsTempMove && applied {
+		return nil
+	}
 	return s.execMoveRemote(a, started, writtenTargets, &applied, actionID)
 }
 
@@ -947,7 +967,7 @@ func (s *execState) validateMovedRemoteTarget(a Action, info provider.RemoteEntr
 	if s.caps.HasFileID && expected.RemoteID != "" && info.RemoteID != expected.RemoteID {
 		return fmt.Errorf("remote move target %q does not match the interrupted move", a.TargetPath)
 	}
-	if !s.task.CryptEnabled && !s.task.CompressionEnabled && a.EntryType == EntryFile &&
+	if !s.isTransformed() && a.EntryType == EntryFile &&
 		expected.Size > 0 && info.Size != expected.Size {
 		return fmt.Errorf("remote move target %q size changed after the interrupted move", a.TargetPath)
 	}

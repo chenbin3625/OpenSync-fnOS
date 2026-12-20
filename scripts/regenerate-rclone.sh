@@ -14,6 +14,13 @@ output_dir=$(cd "$(dirname -- "$output_dir")" && pwd)/$(basename -- "$output_dir
 repo_dir=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_dir"
 
+for tool in go jq patch python3; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf 'Required tool not found: %s\n' "$tool" >&2
+        exit 1
+    fi
+done
+
 module=github.com/rclone/rclone
 version=v1.76.0
 source_sum='h1:Gabl7KmhxyOXyMtFNA/s6wZ3LZ/2x0NP7xZLNEW3Guo='
@@ -39,6 +46,7 @@ list_files() {
 {
     for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
         GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 list_files
+        GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 list_files -tags e2e_bench
         GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=1 list_files -race
     done
 } > "$scratch/files"
@@ -68,18 +76,37 @@ if ! grep -Fq 'func (o *Object) RemoveIfETag' "$generated/backend/azureblob/azur
     exit 1
 fi
 
+# Prune lib/structs once the proxy patch removes its last import.
+if [[ -d "$generated/lib/structs" ]] && ! grep -rq 'github.com/rclone/rclone/lib/structs' "$generated"; then
+    rm -rf "$generated/lib/structs"
+fi
+
+# Prune embedded backend overview YAMLs for backends not present in this subset.
+# Keep huaweidrive.yaml because internal/provider/huaweidrive.go leaves Overview nil.
+if [[ -d "$generated/docs/data/backends" ]]; then
+    for yaml in "$generated/docs/data/backends/"*.yaml; do
+        [[ -e "$yaml" ]] || continue
+        base="$(basename "$yaml" .yaml)"
+        if [[ ! -d "$generated/backend/$base" && "$base" != "huaweidrive" ]]; then
+            rm -f "$yaml"
+        fi
+    done
+fi
+
 # The upstream JWT helper logs the full token endpoint response body at debug
 # level. Keep the log useful for diagnostics without exposing access tokens.
-sed -i 's/fs\.Debugf(nil, "jwtutil: Response Body: %q", bodyString)/fs.Debugf(nil, "jwtutil: Response Body: %d bytes", len(bodyBytes))/' \
-    "$generated/lib/jwtutil/jwtutil.go"
-if grep -Fq 'jwtutil: Response Body: %q' "$generated/lib/jwtutil/jwtutil.go"; then
-    printf 'Failed to redact rclone JWT token response log\n' >&2
-    exit 1
-fi
-if ! grep -Fq 'jwtutil: Response Body: %d bytes' "$generated/lib/jwtutil/jwtutil.go"; then
-    printf 'rclone JWT token log format changed; update the redaction\n' >&2
-    exit 1
-fi
+python3 - "$generated/lib/jwtutil/jwtutil.go" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+old = 'fs.Debugf(nil, "jwtutil: Response Body: %q", bodyString)'
+new = 'fs.Debugf(nil, "jwtutil: Response Body: %d bytes", len(bodyBytes))'
+text = p.read_text(encoding="utf-8")
+if old not in text:
+    sys.exit("rclone JWT token log format changed; update the redaction")
+p.write_text(text.replace(old, new), encoding="utf-8")
+PY
 
 mkdir "$output_dir"
 cp -R "$generated/." "$output_dir/"

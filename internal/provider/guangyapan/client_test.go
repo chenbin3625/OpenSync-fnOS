@@ -1238,8 +1238,11 @@ func TestValidateConfigAndErrorMapping(t *testing.T) {
 	if err := client.checkOK(&apiEnvelope{Code: 156, Msg: "上传已完成"}, "upload"); err == nil {
 		t.Fatal("code 156 must not be treated as generic success")
 	}
-	if err := client.checkOK(&apiEnvelope{Code: 7, Msg: "success"}, "list"); err != nil {
-		t.Fatalf("msg success should pass: %v", err)
+	if err := client.checkOK(&apiEnvelope{Code: 7, Msg: "success"}, "list"); err == nil {
+		t.Fatal("non-zero code must fail even when msg is success")
+	}
+	if err := client.checkOK(&apiEnvelope{Code: 7, Msg: ""}, "list"); err == nil {
+		t.Fatal("non-zero code must fail even when msg is empty")
 	}
 	if err := client.checkOK(&apiEnvelope{Code: 0, Msg: "anything"}, "list"); err != nil {
 		t.Fatalf("code 0 should pass: %v", err)

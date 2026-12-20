@@ -15,8 +15,6 @@ const (
 	kindFile      = "drive#file"
 	phaseComplete = "PHASE_TYPE_COMPLETE"
 	phaseError    = "PHASE_TYPE_ERROR"
-	phasePending  = "PHASE_TYPE_PENDING"
-	phaseRunning  = "PHASE_TYPE_RUNNING"
 
 	listLimit = 500
 )

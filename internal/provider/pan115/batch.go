@@ -114,9 +114,11 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 				}
 				continue
 			}
+			targets := make([]string, 0, len(chunk))
 			for _, it := range chunk {
-				c.cache.invalidateSubtree(parentFID, parentRelPath(it.req.Path))
+				targets = append(targets, cleanRelPath(it.req.Path))
 			}
+			c.cache.invalidateSubtrees(parentFID, targets)
 		}
 	}
 	return errs
@@ -260,6 +262,8 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 				}
 				continue
 			}
+			srcTargetsByParent := make(map[string][]string)
+			dstTargets := make([]string, 0, len(chunk))
 			for _, j := range chunk {
 				it := items[j]
 				entry := it.req.Expected
@@ -267,9 +271,14 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 				entry.Name = path.Base(cleanRelPath(it.req.Dst))
 				entry.RelPath = it.req.Dst
 				out[it.idx].Entry = entry
-				c.cache.invalidateSubtree(strings.TrimSpace(it.req.Expected.ParentID), parentRelPath(it.req.Src))
-				c.cache.invalidateSubtree(dstParentFID, parentRelPath(cleanRelPath(it.req.Dst)))
+				srcParent := strings.TrimSpace(it.req.Expected.ParentID)
+				srcTargetsByParent[srcParent] = append(srcTargetsByParent[srcParent], cleanRelPath(it.req.Src))
+				dstTargets = append(dstTargets, cleanRelPath(it.req.Dst))
 			}
+			for srcParent, targets := range srcTargetsByParent {
+				c.cache.invalidateSubtrees(srcParent, targets)
+			}
+			c.cache.invalidateSubtrees(dstParentFID, dstTargets)
 		}
 	}
 	return out

@@ -158,6 +158,7 @@ type dirListing struct {
 	items    []FileItem
 	byName   map[string]FileItem
 	expireAt time.Time
+	orderEl  *list.Element
 }
 
 type dirFlight struct {
@@ -175,7 +176,10 @@ type dirFlightKey struct {
 type dirListCache struct {
 	mu         sync.RWMutex
 	ttl        time.Duration
+	maxDirs    int
 	dirs       map[string]*dirListing
+	order      *list.List
+	fidParent  map[string]string
 	inFlight   map[dirFlightKey]*dirFlight
 	generation uint64
 }
@@ -185,9 +189,50 @@ func newDirListCache(ttl time.Duration) *dirListCache {
 		ttl = DefaultCacheTTL
 	}
 	return &dirListCache{
-		ttl:      ttl,
-		dirs:     make(map[string]*dirListing),
-		inFlight: make(map[dirFlightKey]*dirFlight),
+		ttl:       ttl,
+		maxDirs:   defaultDirCacheCapacity,
+		dirs:      make(map[string]*dirListing),
+		order:     list.New(),
+		fidParent: make(map[string]string),
+		inFlight:  make(map[dirFlightKey]*dirFlight),
+	}
+}
+
+func (dc *dirListCache) removeDirLocked(pdirFID string) {
+	listing, ok := dc.dirs[pdirFID]
+	if !ok {
+		return
+	}
+	for _, item := range listing.items {
+		if dc.fidParent[item.FID] == pdirFID {
+			delete(dc.fidParent, item.FID)
+		}
+	}
+	if listing.orderEl != nil {
+		dc.order.Remove(listing.orderEl)
+		listing.orderEl = nil
+	}
+	delete(dc.dirs, pdirFID)
+}
+
+func (dc *dirListCache) evictLocked(now time.Time) {
+	if dc.maxDirs <= 0 || len(dc.dirs) < dc.maxDirs {
+		return
+	}
+	for el := dc.order.Back(); el != nil && len(dc.dirs) >= dc.maxDirs; {
+		prev := el.Prev()
+		fid := el.Value.(string)
+		if listing, ok := dc.dirs[fid]; ok && now.After(listing.expireAt) {
+			dc.removeDirLocked(fid)
+		}
+		el = prev
+	}
+	for len(dc.dirs) >= dc.maxDirs {
+		tail := dc.order.Back()
+		if tail == nil {
+			break
+		}
+		dc.removeDirLocked(tail.Value.(string))
 	}
 }
 
@@ -213,34 +258,51 @@ func (dc *dirListCache) upsert(parentFID string, item FileItem) {
 	}
 	for index, previous := range listing.items {
 		if previous.FID == item.FID || previous.FileName == item.FileName {
+			if previous.FID != item.FID && dc.fidParent[previous.FID] == parentFID {
+				delete(dc.fidParent, previous.FID)
+			}
 			delete(listing.byName, previous.FileName)
 			listing.items[index] = item
 			listing.byName[item.FileName] = item
+			if item.FID != "" {
+				dc.fidParent[item.FID] = parentFID
+			}
 			return
 		}
 	}
 	listing.items = append(listing.items, item)
 	listing.byName[item.FileName] = item
+	if item.FID != "" {
+		dc.fidParent[item.FID] = parentFID
+	}
 }
 
 func (dc *dirListCache) rename(fid, name string) {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
 	dc.generation++
-	for parentFID, listing := range dc.dirs {
-		for index, item := range listing.items {
-			if item.FID != fid {
-				continue
-			}
-			if other, exists := listing.byName[name]; exists && other.FID != fid {
-				delete(dc.dirs, parentFID)
-				break
-			}
-			delete(listing.byName, item.FileName)
-			item.FileName = name
-			listing.items[index] = item
-			listing.byName[name] = item
+	parentFID, ok := dc.fidParent[fid]
+	if !ok {
+		return
+	}
+	listing, ok := dc.dirs[parentFID]
+	if !ok {
+		delete(dc.fidParent, fid)
+		return
+	}
+	for index, item := range listing.items {
+		if item.FID != fid {
+			continue
 		}
+		if other, exists := listing.byName[name]; exists && other.FID != fid {
+			dc.removeDirLocked(parentFID)
+			return
+		}
+		delete(listing.byName, item.FileName)
+		item.FileName = name
+		listing.items[index] = item
+		listing.byName[name] = item
+		return
 	}
 }
 
@@ -248,11 +310,23 @@ func (dc *dirListCache) remove(fids []string) {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
 	dc.generation++
-	removed := make(map[string]bool, len(fids))
+	byParent := make(map[string]map[string]bool)
 	for _, fid := range fids {
-		removed[fid] = true
+		if parentFID, ok := dc.fidParent[fid]; ok {
+			set := byParent[parentFID]
+			if set == nil {
+				set = make(map[string]bool)
+				byParent[parentFID] = set
+			}
+			set[fid] = true
+			delete(dc.fidParent, fid)
+		}
 	}
-	for _, listing := range dc.dirs {
+	for parentFID, removed := range byParent {
+		listing, ok := dc.dirs[parentFID]
+		if !ok {
+			continue
+		}
 		kept := listing.items[:0]
 		for _, item := range listing.items {
 			if removed[item.FID] {
@@ -263,8 +337,8 @@ func (dc *dirListCache) remove(fids []string) {
 		}
 		listing.items = kept
 	}
-	for fid := range removed {
-		delete(dc.dirs, fid)
+	for _, fid := range fids {
+		dc.removeDirLocked(fid)
 	}
 }
 
@@ -273,13 +347,27 @@ func (dc *dirListCache) move(fids []string, parentFID string) {
 	defer dc.mu.Unlock()
 	dc.generation++
 	moved := make(map[string]FileItem, len(fids))
+	byParent := make(map[string]map[string]bool)
 	for _, fid := range fids {
 		moved[fid] = FileItem{}
+		if srcParent, ok := dc.fidParent[fid]; ok {
+			set := byParent[srcParent]
+			if set == nil {
+				set = make(map[string]bool)
+				byParent[srcParent] = set
+			}
+			set[fid] = true
+			delete(dc.fidParent, fid)
+		}
 	}
-	for _, listing := range dc.dirs {
+	for srcParent, moving := range byParent {
+		listing, ok := dc.dirs[srcParent]
+		if !ok {
+			continue
+		}
 		kept := listing.items[:0]
 		for _, item := range listing.items {
-			if _, exists := moved[item.FID]; exists {
+			if moving[item.FID] {
 				moved[item.FID] = item
 				delete(listing.byName, item.FileName)
 			} else {
@@ -289,18 +377,20 @@ func (dc *dirListCache) move(fids []string, parentFID string) {
 		listing.items = kept
 	}
 	if destination, exists := dc.dirs[parentFID]; exists {
-		for _, item := range moved {
+		for _, fid := range fids {
+			item := moved[fid]
 			if item.FID == "" {
-				delete(dc.dirs, parentFID)
+				dc.removeDirLocked(parentFID)
 				return
 			}
 			if _, collision := destination.byName[item.FileName]; collision {
-				delete(dc.dirs, parentFID)
+				dc.removeDirLocked(parentFID)
 				return
 			}
 			item.PdirFID = parentFID
 			destination.items = append(destination.items, item)
 			destination.byName[item.FileName] = item
+			dc.fidParent[item.FID] = parentFID
 		}
 	}
 }
@@ -318,6 +408,7 @@ func (dc *dirListCache) getChild(pdirFID, name string, snapshot bool) (FileItem,
 }
 
 func (dc *dirListCache) set(pdirFID string, items []FileItem, generation uint64) {
+	now := time.Now()
 	copied := make([]FileItem, len(items))
 	copy(copied, items)
 	byName := make(map[string]FileItem, len(items))
@@ -327,11 +418,22 @@ func (dc *dirListCache) set(pdirFID string, items []FileItem, generation uint64)
 	listing := &dirListing{
 		items:    copied,
 		byName:   byName,
-		expireAt: time.Now().Add(dc.ttl),
+		expireAt: now.Add(dc.ttl),
 	}
 	dc.mu.Lock()
 	if dc.generation == generation {
+		if _, exists := dc.dirs[pdirFID]; exists {
+			dc.removeDirLocked(pdirFID)
+		} else {
+			dc.evictLocked(now)
+		}
+		listing.orderEl = dc.order.PushFront(pdirFID)
 		dc.dirs[pdirFID] = listing
+		for _, it := range copied {
+			if it.FID != "" {
+				dc.fidParent[it.FID] = pdirFID
+			}
+		}
 	}
 	dc.mu.Unlock()
 }
@@ -342,7 +444,7 @@ func (dc *dirListCache) invalidate(pdirFID string) {
 	}
 	dc.mu.Lock()
 	dc.generation++
-	delete(dc.dirs, pdirFID)
+	dc.removeDirLocked(pdirFID)
 	dc.mu.Unlock()
 }
 
@@ -350,5 +452,7 @@ func (dc *dirListCache) invalidateAll() {
 	dc.mu.Lock()
 	dc.generation++
 	clear(dc.dirs)
+	clear(dc.fidParent)
+	dc.order.Init()
 	dc.mu.Unlock()
 }

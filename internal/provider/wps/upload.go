@@ -17,12 +17,14 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
 type uploadCreateResponse struct {
+	apiResult
 	Method  string `json:"method"`
 	URL     string `json:"url"`
 	Store   string `json:"store"`
@@ -35,6 +37,12 @@ type uploadCreateResponse struct {
 		ArgsETag   string `json:"args_etag"`
 		ArgsKey    string `json:"args_key"`
 	} `json:"response"`
+}
+
+type downloadURLResponse struct {
+	apiResult
+	URL         string `json:"url"`
+	DownloadURL string `json:"download_url"`
 }
 
 type uploadResult struct {
@@ -57,10 +65,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	if parentPath == "." {
 		parentPath = ""
 	}
-	if _, err := c.Mkdir(ctx, parentPath); err != nil {
-		return provider.RemoteEntry{}, err
-	}
-	parentNode, err := c.resolve(ctx, parentPath)
+	parentNode, err := c.mkdirNode(ctx, parentPath)
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
@@ -69,7 +74,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	}
 	requestedName := path.Base(rel)
 	uploadName := safeName(requestedName)
-	existing, findErr := c.destinationChildByName(ctx, parentNode, requestedName)
+	existing, findErr := c.destinationChild(ctx, parentNode, requestedName)
 	if findErr == nil && existing.IsDir {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 路径 %q 已有同名目录", provider.ErrRemoteChanged, rel)
 	}
@@ -113,14 +118,6 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	return entry, nil
 }
 
-func (c *Client) destinationChildByName(ctx context.Context, parent node, name string) (node, error) {
-	parentID := parent.fileID
-	if parent.kind == "group" {
-		parentID = 0
-	}
-	return c.findChild(ctx, parent.groupID, parentID, parent.RelPath, name)
-}
-
 func prepareUploadBody(r io.Reader, size int64) (string, string, io.Reader, func(), error) {
 	sha1Hasher := sha1.New()
 	sha256Hasher := sha256.New()
@@ -129,7 +126,13 @@ func prepareUploadBody(r io.Reader, size int64) (string, string, io.Reader, func
 	}
 	if source, ok := r.(provider.UploadSource); ok {
 		if raw := source.UnthrottledReaderAt(); raw != nil {
-			n, err := io.CopyN(io.MultiWriter(sha1Hasher, sha256Hasher), io.NewSectionReader(raw, 0, size), size)
+			start := int64(0)
+			if seeker, okS := r.(io.Seeker); okS {
+				if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+					start = pos
+				}
+			}
+			n, err := io.CopyN(io.MultiWriter(sha1Hasher, sha256Hasher), io.NewSectionReader(raw, start, size), size)
 			if err != nil {
 				return "", "", nil, func() {}, fmt.Errorf("读取 WPS 本地文件以计算哈希: %w", err)
 			}
@@ -139,6 +142,38 @@ func prepareUploadBody(r io.Reader, size int64) (string, string, io.Reader, func
 			return hex.EncodeToString(sha1Hasher.Sum(nil)), hex.EncodeToString(sha256Hasher.Sum(nil)), r, func() {}, nil
 		}
 	}
+	if ra, ok := r.(io.ReaderAt); ok {
+		start := int64(0)
+		if seeker, okS := r.(io.Seeker); okS {
+			if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+				start = pos
+			}
+		}
+		section := io.NewSectionReader(ra, start, size)
+		n, err := io.CopyN(io.MultiWriter(sha1Hasher, sha256Hasher), section, size)
+		if err != nil {
+			return "", "", nil, func() {}, fmt.Errorf("读取 WPS 本地文件以计算哈希: %w", err)
+		}
+		if n != size {
+			return "", "", nil, func() {}, errors.New("WPS 上传数据长度与声明大小不一致")
+		}
+		return hex.EncodeToString(sha1Hasher.Sum(nil)), hex.EncodeToString(sha256Hasher.Sum(nil)), io.NewSectionReader(ra, start, size), func() {}, nil
+	}
+	if rs, ok := r.(io.ReadSeeker); ok {
+		if start, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			n, copyErr := io.CopyN(io.MultiWriter(sha1Hasher, sha256Hasher), rs, size)
+			if copyErr != nil {
+				return "", "", nil, func() {}, fmt.Errorf("读取 WPS 本地文件以计算哈希: %w", copyErr)
+			}
+			if n != size {
+				return "", "", nil, func() {}, errors.New("WPS 上传数据长度与声明大小不一致")
+			}
+			if _, seekErr := rs.Seek(start, io.SeekStart); seekErr != nil {
+				return "", "", nil, func() {}, fmt.Errorf("重置 WPS 上传读取器: %w", seekErr)
+			}
+			return hex.EncodeToString(sha1Hasher.Sum(nil)), hex.EncodeToString(sha256Hasher.Sum(nil)), rs, func() {}, nil
+		}
+	}
 	tmp, err := os.CreateTemp("", "opensync-wps-upload-*")
 	if err != nil {
 		return "", "", nil, func() {}, fmt.Errorf("创建 WPS 上传临时文件: %w", err)
@@ -146,6 +181,10 @@ func prepareUploadBody(r io.Reader, size int64) (string, string, io.Reader, func
 	cleanup := func() {
 		_ = tmp.Close()
 		_ = os.Remove(tmp.Name())
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return "", "", nil, func() {}, fmt.Errorf("设置 WPS 上传临时文件权限: %w", err)
 	}
 	n, err := io.CopyN(io.MultiWriter(tmp, sha1Hasher, sha256Hasher), r, size)
 	if err != nil {
@@ -163,6 +202,28 @@ func prepareUploadBody(r io.Reader, size int64) (string, string, io.Reader, func
 	return hex.EncodeToString(sha1Hasher.Sum(nil)), hex.EncodeToString(sha256Hasher.Sum(nil)), tmp, cleanup, nil
 }
 
+type guardedReader struct {
+	mu     sync.Mutex
+	r      io.Reader
+	closed bool
+}
+
+func (g *guardedReader) Read(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed || g.r == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return g.r.Read(p)
+}
+
+func (g *guardedReader) close() {
+	g.mu.Lock()
+	g.closed = true
+	g.r = nil
+	g.mu.Unlock()
+}
+
 func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, name string, body io.Reader, size int64, localSHA1 string) (uploadResult, error) {
 	target, err := url.Parse(strings.TrimSpace(ticket.URL))
 	if err != nil || target.Hostname() == "" || (target.Scheme != "https" && target.Scheme != "http") {
@@ -170,6 +231,15 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 	}
 	if err := c.pacer.Wait(ctx); err != nil {
 		return uploadResult{}, err
+	}
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	var guarded *guardedReader
+	if size > 0 && body != nil {
+		guarded = &guardedReader{r: body}
+		// Put closes and deletes the spooled body after uploadData returns, while
+		// net/http's writeLoop can briefly outlive an early non-2xx response.
+		defer guarded.close()
 	}
 	method := strings.ToUpper(strings.TrimSpace(ticket.Method))
 	if method == "" {
@@ -179,68 +249,37 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 	contentType := ""
 	contentLength := int64(-1)
 	if method == http.MethodPost && len(ticket.Request.FormData) > 0 {
+		var envelope bytes.Buffer
+		writer := multipart.NewWriter(&envelope)
+		for key, value := range ticket.Request.FormData {
+			if err := writer.WriteField(key, value); err != nil {
+				return uploadResult{}, fmt.Errorf("构造 WPS 上传表单: %w", err)
+			}
+		}
+		if _, err := writer.CreateFormFile("file", name); err != nil {
+			return uploadResult{}, fmt.Errorf("构造 WPS 上传表单: %w", err)
+		}
+		start := envelope.Len()
+		if err := writer.Close(); err != nil {
+			return uploadResult{}, fmt.Errorf("构造 WPS 上传表单: %w", err)
+		}
+		contentType = writer.FormDataContentType()
 		if size == 0 {
-			var buffer bytes.Buffer
-			writer := multipart.NewWriter(&buffer)
-			for key, value := range ticket.Request.FormData {
-				if err := writer.WriteField(key, value); err != nil {
-					return uploadResult{}, fmt.Errorf("构造 WPS 空文件上传表单: %w", err)
-				}
-			}
-			if _, err := writer.CreateFormFile("file", name); err != nil {
-				return uploadResult{}, fmt.Errorf("构造 WPS 空文件上传表单: %w", err)
-			}
-			if err := writer.Close(); err != nil {
-				return uploadResult{}, fmt.Errorf("构造 WPS 空文件上传表单: %w", err)
-			}
-			requestBody = bytes.NewReader(buffer.Bytes())
-			contentLength = int64(buffer.Len())
-			contentType = writer.FormDataContentType()
+			requestBody = bytes.NewReader(envelope.Bytes())
+			contentLength = int64(envelope.Len())
 		} else {
-			pipeReader, pipeWriter := io.Pipe()
-			pipeDone := make(chan struct{})
-			// Put's cleanup closes and removes the spooled body after we return,
-			// so unblock the copy goroutine and wait until it stops reading.
-			defer func() {
-				_ = pipeReader.Close()
-				<-pipeDone
-			}()
-			writer := multipart.NewWriter(pipeWriter)
-			contentType = writer.FormDataContentType()
-			go func() {
-				defer close(pipeDone)
-				for key, value := range ticket.Request.FormData {
-					if err := writer.WriteField(key, value); err != nil {
-						_ = pipeWriter.CloseWithError(err)
-						return
-					}
-				}
-				part, err := writer.CreateFormFile("file", name)
-				if err != nil {
-					_ = pipeWriter.CloseWithError(err)
-					return
-				}
-				if _, err := io.Copy(part, body); err != nil {
-					_ = pipeWriter.CloseWithError(err)
-					return
-				}
-				if err := writer.Close(); err != nil {
-					_ = pipeWriter.CloseWithError(err)
-					return
-				}
-				_ = pipeWriter.Close()
-			}()
-			requestBody = pipeReader
+			requestBody = io.MultiReader(bytes.NewReader(envelope.Bytes()[:start]), guarded, bytes.NewReader(envelope.Bytes()[start:]))
+			contentLength = int64(envelope.Len()) + size
 		}
 	} else {
 		if size == 0 {
 			requestBody = http.NoBody
 		} else {
-			requestBody = body
+			requestBody = guarded
 		}
 		contentLength = size
 	}
-	req, err := http.NewRequestWithContext(ctx, method, target.String(), requestBody)
+	req, err := http.NewRequestWithContext(reqCtx, method, target.String(), requestBody)
 	if err != nil {
 		return uploadResult{}, errors.New("WPS 上传请求构造失败")
 	}
@@ -266,9 +305,11 @@ func (c *Client) uploadData(ctx context.Context, ticket uploadCreateResponse, na
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return uploadResult{}, c.rateLimitError(resp, "WPS 对象存储限频")
 	}
 	if !uploadStatusOK(resp.StatusCode, ticket.Response.ExpectCode) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return uploadResult{}, fmt.Errorf("WPS 上传数据返回 HTTP %d", resp.StatusCode)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -367,14 +408,17 @@ func (c *Client) commitUpload(ctx context.Context, parent node, name string, siz
 		"storekey": result.CommitKey,
 	}
 	if err := c.doJSON(ctx, http.MethodPost, c.driveURL("/api/v5/files/file"), body, nil); err != nil {
+		c.invalidateDirCache(parent.groupID, parentID)
 		if errors.Is(err, provider.ErrAuthExpired) || errors.Is(err, provider.ErrRateLimited) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return provider.RemoteEntry{}, err
 		}
 		return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 上传数据已写入对象存储但提交失败: %v", provider.ErrRecoveryRequired, err)
 	}
+	c.invalidateDirCache(parent.groupID, parentID)
+	freshCtx := provider.WithFreshMetadata(ctx)
 	lookupName := displayName(name)
 	for attempt := 0; attempt < 10; attempt++ {
-		child, findErr := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, lookupName)
+		child, findErr := c.findChild(freshCtx, parent.groupID, parentID, parent.RelPath, lookupName)
 		if findErr == nil {
 			if child.IsDir || child.Size != size {
 				return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 提交后的条目 %q 大小或类型不符", provider.ErrRecoveryRequired, child.RelPath)
@@ -415,10 +459,7 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 	}
 	endpoint := c.driveURL(fmt.Sprintf("/api/v5/groups/%d/files/%d/download?support_checksums=sha1",
 		item.groupID, item.fileID))
-	var response struct {
-		URL         string `json:"url"`
-		DownloadURL string `json:"download_url"`
-	}
+	var response downloadURLResponse
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &response); err != nil {
 		return nil, err
 	}
@@ -468,20 +509,24 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 			}
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		resp.Body.Close()
 		if item.Size > 0 && offset >= item.Size {
 			return io.NopCloser(strings.NewReader("")), nil
 		}
 		return nil, fmt.Errorf("WPS 下载不支持请求的区间")
 	case http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		resp.Body.Close()
 		return nil, fmt.Errorf("%w: WPS 下载地址已失效: %s", provider.ErrNotFound, rel)
 	case http.StatusTooManyRequests:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		err := c.rateLimitError(resp, "WPS 下载地址限频")
 		resp.Body.Close()
 		return nil, err
 	default:
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 			resp.Body.Close()
 			return nil, fmt.Errorf("WPS 下载返回 HTTP %d", resp.StatusCode)
 		}

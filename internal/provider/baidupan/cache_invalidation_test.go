@@ -203,3 +203,121 @@ func TestNestedPutInvalidatesAncestorDirectories(t *testing.T) {
 		t.Fatalf("List(/) after nested Put = %+v, %v", entries, err)
 	}
 }
+
+func TestBaiduPanAuditFixes(t *testing.T) {
+	// 1. Singleflight fetch context detachment.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	var sliceAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("method") {
+		case "list":
+			listCalls.Add(1)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errno": 0,
+				"list":  []any{map[string]any{"fs_id": 1, "path": "/OpenSync/ok.txt", "server_filename": "ok.txt", "size": 2}},
+			})
+		case "precreate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errno":       0,
+				"return_type": 1,
+				"uploadid":    "up-1",
+				"block_list":  []int{0},
+			})
+		case "upload":
+			if sliceAttempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"md5": "abc"})
+		case "create":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errno":           0,
+				"fs_id":           7,
+				"server_filename": "retry.bin",
+				"path":            "/OpenSync/retry.bin",
+				"size":            5,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pacer := provider.NewAdaptivePacer(1000, 1)
+	c, err := NewClient(provider.BaiduPanOptions{
+		AccessToken:       "tok",
+		RootPath:          "/OpenSync",
+		APIBaseURL:        srv.URL,
+		UploadBaseURL:     srv.URL,
+		HTTPClient:        srv.Client(),
+		Pacer:             pacer,
+		UploadConcurrency: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ownsHTTP {
+		t.Fatal("ownsHTTP should be false for caller-provided HTTPClient")
+	}
+	if c.streamClient.Transport != c.httpClient.Transport {
+		t.Fatal("streamClient should share transport with httpClient")
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := c.List(ctx1, "/")
+		err1Ch <- err
+	}()
+	<-started
+
+	var (
+		got2 []provider.RemoteEntry
+		err2 error
+		wg   sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got2, err2 = c.List(context.Background(), "/")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+	close(release)
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled caller got %v, want context.Canceled", err)
+	}
+	wg.Wait()
+	if err2 != nil || len(got2) != 1 || got2[0].Name != "ok.txt" {
+		t.Fatalf("peer waiter failed: err=%v entries=%+v", err2, got2)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 singleflight list call, got %d", listCalls.Load())
+	}
+
+	// 2. dirCache bound enforcement.
+	for i := 0; i < maxCacheDirs+40; i++ {
+		c.cache.mu.Lock()
+		c.cache.setDirLocked("/OpenSync/d"+string(rune('a'+(i%26)))+time.Now().Format("150405.000000000")+string(rune(i)), nil)
+		c.cache.mu.Unlock()
+	}
+	if len(c.cache.dirs) > maxCacheDirs {
+		t.Fatalf("dirCache grew to %d, want <= %d", len(c.cache.dirs), maxCacheDirs)
+	}
+
+	// 3. uploadSingleSlice retries transient 5xx and uses transfer slot.
+	if _, err := c.Put(context.Background(), "retry.bin", bytes.NewReader([]byte("hello")), 5, time.Now()); err != nil {
+		t.Fatalf("Put with transient 500 slice retry failed: %v", err)
+	}
+	if sliceAttempts.Load() != 2 {
+		t.Fatalf("expected 2 slice upload attempts, got %d", sliceAttempts.Load())
+	}
+}

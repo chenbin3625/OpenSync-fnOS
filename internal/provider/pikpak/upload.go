@@ -1,7 +1,6 @@
 package pikpak
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,31 +22,19 @@ func (c *Client) uploadSinglePut(
 	data *uploadReader,
 	size int64,
 ) error {
-	if size > maxSinglePutMemory {
-		return fmt.Errorf("%w: PikPak 单次上传超过内存上限", provider.ErrUnsupported)
-	}
-	buffer, release, err := provider.AcquireTransferBuffer(ctx, int(size))
-	if err != nil {
-		return fmt.Errorf("PikPak 申请上传内存: %w", err)
-	}
-	defer release()
-	if size > 0 {
-		if _, err := data.at.ReadAt(buffer, 0); err != nil {
-			return fmt.Errorf("读取 PikPak 上传数据: %w", err)
-		}
-	}
 	var lastErr error
 	transientAttempts, rateLimitWaits := 0, 0
 	for {
 		if err := c.pacer.Wait(ctx); err != nil {
 			return err
 		}
-		if data.source != nil {
-			if err := data.source.ThrottleBytes(ctx, len(buffer)); err != nil {
+		if data.source != nil && size > 0 {
+			if err := data.source.ThrottleBytes(ctx, int(size)); err != nil {
 				return err
 			}
 		}
-		resp, err := upload.do(ctx, http.MethodPut, upload.objectURL(), "application/octet-stream", bytes.NewReader(buffer), size)
+		bodyReader := io.NewSectionReader(data.at, 0, size)
+		resp, err := upload.do(ctx, http.MethodPut, upload.objectURL(), "application/octet-stream", bodyReader, size)
 		if err != nil {
 			lastErr = err
 			if transientAttempts < 2 && ctx.Err() == nil {
@@ -64,7 +51,7 @@ func (c *Client) uploadSinglePut(
 			return readErr
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if retryAfter <= 0 {
 				retryAfter = 5 * time.Second
 			}
@@ -74,15 +61,15 @@ func (c *Client) uploadSinglePut(
 				return lastErr
 			}
 			rateLimitWaits++
-			if err := c.pacer.Wait(ctx); err != nil {
-				return err
-			}
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			lastErr = ossHTTPError("PikPak 单次上传失败", resp.StatusCode, body)
-			if resp.StatusCode >= 500 && transientAttempts < 2 {
+			if resp.StatusCode >= 500 && transientAttempts < 2 && ctx.Err() == nil {
 				transientAttempts++
+				if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(transientAttempts)*400*time.Millisecond)); sleepErr != nil {
+					return sleepErr
+				}
 				continue
 			}
 			return lastErr
@@ -131,9 +118,6 @@ func (c *Client) uploadPartWithRetry(
 				break
 			}
 			rateLimitWaits++
-			if waitErr := c.pacer.Wait(ctx); waitErr != nil {
-				return "", waitErr
-			}
 			continue
 		}
 		if transientAttempts < 2 && ctx.Err() == nil {
@@ -261,16 +245,17 @@ func (c *Client) publishUpload(
 	uploaded provider.RemoteEntry,
 	finalName string,
 ) (provider.RemoteEntry, error) {
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
-	currentParent, err := c.resolve(ctx, parent.RelPath)
+	unlock := c.lockParents(parent.RelPath)
+	defer unlock()
+	freshCtx := provider.WithFreshMetadata(ctx)
+	currentParent, err := c.resolve(freshCtx, parent.RelPath)
 	if err != nil || currentParent.RemoteID != parent.RemoteID {
 		if err == nil {
 			err = fmt.Errorf("%w: PikPak 上传目录 %q 已变化", provider.ErrRemoteChanged, parent.RelPath)
 		}
 		return provider.RemoteEntry{}, err
 	}
-	conflict, err := c.findChild(ctx, parent.RemoteID, parent.RelPath, finalName)
+	conflict, err := c.findChild(freshCtx, parent.RemoteID, parent.RelPath, finalName)
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return provider.RemoteEntry{}, err
 	}
@@ -281,16 +266,16 @@ func (c *Client) publishUpload(
 		if conflict.IsDir {
 			return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 目标 %q 已存在同名目录", provider.ErrRemoteChanged, conflict.RelPath)
 		}
-		final, err := c.replaceInDir(ctx, parent, conflict, uploaded, finalName)
+		final, err := c.replaceInDir(freshCtx, parent, conflict, uploaded, finalName)
 		if err != nil {
 			return provider.RemoteEntry{}, fmt.Errorf("PikPak 覆盖 %q: %w", path.Join(parent.RelPath, finalName), err)
 		}
 		return final, nil
 	}
-	if err := c.renameChecked(ctx, parent, uploaded.RemoteID, finalName); err != nil {
+	if err := c.renameChecked(freshCtx, parent, uploaded.RemoteID, finalName); err != nil {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 已上传临时文件但无法重命名为 %q: %v", provider.ErrRecoveryRequired, finalName, err)
 	}
-	final, err := c.findChild(ctx, parent.RemoteID, parent.RelPath, finalName)
+	final, err := c.findChild(freshCtx, parent.RemoteID, parent.RelPath, finalName)
 	if err != nil {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: 无法确认 PikPak 上传目标 %q: %v", provider.ErrRecoveryRequired, finalName, err)
 	}
@@ -349,7 +334,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		return provider.RemoteEntry{}, err
 	}
 	defer data.Close()
-	gcid, err := calcGCID(data.at, size)
+	gcid, err := calcGCID(ctx, data.at, size)
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
@@ -398,6 +383,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		}
 	}
 
+	useSinglePut := size == 0 || (statePath == "" && size <= c.singlePutCutoff && size <= maxSinglePutMemory)
 	if uploaded.RemoteID == "" && !resumable {
 		ticket, err := c.createUploadTicket(ctx, parent.RemoteID, tempName, size, gcid)
 		if err != nil {
@@ -418,39 +404,55 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 				_ = c.deletePendingFile(context.WithoutCancel(ctx), ticket.File.ID)
 				return provider.RemoteEntry{}, err
 			}
-			uploadID, err := ossUpload.initiate(ctx)
-			if err != nil {
-				_ = c.deletePendingFile(context.WithoutCancel(ctx), ticket.File.ID)
-				return provider.RemoteEntry{}, err
-			}
-			partSize, err := c.multipartPartSize(size, 0)
-			if err != nil {
-				_ = ossUpload.abort(context.WithoutCancel(ctx), uploadID)
-				_ = c.deletePendingFile(context.WithoutCancel(ctx), ticket.File.ID)
-				return provider.RemoteEntry{}, err
-			}
-			state = &uploadResumeState{
-				Version:    uploadStateVersion,
-				RemotePath: rel,
-				Size:       size,
-				TempName:   tempName,
-				ParentPath: parentRel,
-				FileID:     ticket.File.ID,
-				UploadID:   uploadID,
-				PartSize:   partSize,
-				GCID:       gcid,
-				Params:     *ticket.Resumable.Params,
-				TaskID:     taskID,
-				Parts:      []completedPart{},
-			}
-			if statePath != "" {
-				if err := saveUploadState(statePath, state); err != nil {
+			if useSinglePut {
+				state = &uploadResumeState{
+					Version:    uploadStateVersion,
+					RemotePath: rel,
+					Size:       size,
+					TempName:   tempName,
+					ParentPath: parentRel,
+					FileID:     ticket.File.ID,
+					GCID:       gcid,
+					Params:     *ticket.Resumable.Params,
+					TaskID:     taskID,
+					Parts:      []completedPart{},
+				}
+				resumable = true
+			} else {
+				uploadID, err := ossUpload.initiate(ctx)
+				if err != nil {
+					_ = c.deletePendingFile(context.WithoutCancel(ctx), ticket.File.ID)
+					return provider.RemoteEntry{}, err
+				}
+				partSize, err := c.multipartPartSize(size, 0)
+				if err != nil {
 					_ = ossUpload.abort(context.WithoutCancel(ctx), uploadID)
 					_ = c.deletePendingFile(context.WithoutCancel(ctx), ticket.File.ID)
-					return provider.RemoteEntry{}, fmt.Errorf("保存 PikPak 断点状态: %w", err)
+					return provider.RemoteEntry{}, err
 				}
+				state = &uploadResumeState{
+					Version:    uploadStateVersion,
+					RemotePath: rel,
+					Size:       size,
+					TempName:   tempName,
+					ParentPath: parentRel,
+					FileID:     ticket.File.ID,
+					UploadID:   uploadID,
+					PartSize:   partSize,
+					GCID:       gcid,
+					Params:     *ticket.Resumable.Params,
+					TaskID:     taskID,
+					Parts:      []completedPart{},
+				}
+				if statePath != "" {
+					if err := saveUploadState(statePath, state); err != nil {
+						_ = ossUpload.abort(context.WithoutCancel(ctx), uploadID)
+						_ = c.deletePendingFile(context.WithoutCancel(ctx), ticket.File.ID)
+						return provider.RemoteEntry{}, fmt.Errorf("保存 PikPak 断点状态: %w", err)
+					}
+				}
+				resumable = true
 			}
-			resumable = true
 		}
 	}
 
@@ -460,7 +462,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 			return provider.RemoteEntry{}, err
 		}
 		var uploadErr error
-		if size == 0 || (statePath == "" && size <= c.singlePutCutoff && size <= maxSinglePutMemory) {
+		if useSinglePut || state.UploadID == "" {
 			uploadErr = c.uploadSinglePut(ctx, ossUpload, data, size)
 		} else {
 			uploadErr = c.uploadMultipart(ctx, ossUpload, state.UploadID, data, size, state, statePath)
@@ -492,7 +494,7 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 			}
 			taskID = ""
 		}
-		uploaded, err = c.waitUploadedEntry(ctx, parent.RemoteID, parent.RelPath, tempName, size)
+		uploaded, err = c.waitUploadedEntry(ctx, parent.RemoteID, parent.RelPath, state.FileID, tempName, size)
 		if err != nil {
 			return provider.RemoteEntry{}, err
 		}
@@ -504,7 +506,11 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 		}
 	}
 	if uploaded.Size != size || uploaded.RemoteID == "" {
-		refreshed, err := c.waitUploadedEntry(ctx, parent.RemoteID, parent.RelPath, tempName, size)
+		fileID := uploaded.RemoteID
+		if fileID == "" && state != nil {
+			fileID = state.FileID
+		}
+		refreshed, err := c.waitUploadedEntry(ctx, parent.RemoteID, parent.RelPath, fileID, tempName, size)
 		if err != nil {
 			return provider.RemoteEntry{}, err
 		}

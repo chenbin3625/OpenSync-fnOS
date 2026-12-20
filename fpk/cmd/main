@@ -10,7 +10,7 @@ fail() {
     exit 1
 }
 
-for var_name in TRIM_APPDEST TRIM_PKGVAR TRIM_PKGETC; do
+for var_name in TRIM_APPDEST TRIM_PKGVAR; do
     if [ -z "${!var_name:-}" ]; then
         fail "缺少应用目录环境变量：${var_name}"
     fi
@@ -19,9 +19,10 @@ done
 BIN="${TRIM_APPDEST}/bin/opensync"
 SOCK="${TRIM_APPDEST}/app.sock"
 VAR_DIR="${TRIM_PKGVAR}"
-ETC_DIR="${TRIM_PKGETC}"
+ETC_DIR="${TRIM_PKGETC:-}"
 PID_FILE="${VAR_DIR}/app.pid"
 LOG_FILE="${VAR_DIR}/logs/app.log"
+MAX_LOG_BYTES=$((10 * 1024 * 1024))
 
 # pid_is_opensync PID: succeeds only when PID is this package's opensync process,
 # so a stale PID file whose number was reused by an unrelated process is never
@@ -73,6 +74,9 @@ is_running() {
 
 case "${1:-}" in
     start)
+        if [ -z "${ETC_DIR}" ]; then
+            fail "缺少应用目录环境变量：TRIM_PKGETC"
+        fi
         if is_running; then
             exit 0
         fi
@@ -88,7 +92,33 @@ case "${1:-}" in
         if [ "${ETC_DIR}" != "${TRIM_APPDEST}" ]; then
             chmod 0700 "${ETC_DIR}" 2>/dev/null || true
         fi
-        rm -f "${PID_FILE}" "${SOCK}" || true
+
+        # Rotate log if it exceeds 10 MiB.
+        if [ -f "${LOG_FILE}" ]; then
+            log_size="$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)"
+            log_size="${log_size//[[:space:]]/}"
+            case "${log_size}" in
+                '' | *[!0-9]*) log_size=0 ;;
+            esac
+            if [ "${log_size}" -gt "${MAX_LOG_BYTES}" ]; then
+                mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+            fi
+        fi
+
+        log_offset=0
+        if [ -f "${LOG_FILE}" ]; then
+            log_offset="$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)"
+            log_offset="${log_offset//[[:space:]]/}"
+            case "${log_offset}" in
+                '' | *[!0-9]*) log_offset=0 ;;
+            esac
+        fi
+
+        old_sock_id=""
+        if [ -S "${SOCK}" ]; then
+            old_sock_id="$(stat -c '%i:%z' "${SOCK}" 2>/dev/null || true)"
+        fi
+        rm -f "${PID_FILE}" || true
 
         RCLONE_CONFIG=/dev/null nohup "${BIN}" \
             --socket="${SOCK}" \
@@ -103,7 +133,13 @@ case "${1:-}" in
         # /proc entry does not look like opensync yet.
         for ((i = 0; i < 50; i++)); do
             if [ -S "${SOCK}" ] && is_running; then
-                exit 0
+                if [ -z "${old_sock_id}" ]; then
+                    exit 0
+                fi
+                cur_sock_id="$(stat -c '%i:%z' "${SOCK}" 2>/dev/null || true)"
+                if [ "${cur_sock_id}" != "${old_sock_id}" ]; then
+                    exit 0
+                fi
             fi
             if ! kill -0 "${child_pid}" 2>/dev/null; then
                 break
@@ -113,10 +149,29 @@ case "${1:-}" in
 
         detail=""
         if [ -f "${LOG_FILE}" ]; then
-            detail="$(tail -n 5 "${LOG_FILE}" 2>/dev/null || true)"
+            detail="$(tail -c "+$((log_offset + 1))" "${LOG_FILE}" 2>/dev/null | tail -n 5 || true)"
         fi
-        if ! kill -0 "${child_pid}" 2>/dev/null; then
-            rm -f "${PID_FILE}" "${SOCK}" || true
+        if kill -0 "${child_pid}" 2>/dev/null; then
+            kill -TERM "${child_pid}" 2>/dev/null || true
+            for ((i = 0; i < 25; i++)); do
+                if ! kill -0 "${child_pid}" 2>/dev/null; then
+                    break
+                fi
+                sleep 0.2
+            done
+            if kill -0 "${child_pid}" 2>/dev/null; then
+                kill -KILL "${child_pid}" 2>/dev/null || true
+                for ((i = 0; i < 10; i++)); do
+                    if ! kill -0 "${child_pid}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.1
+                done
+            fi
+        fi
+        rm -f "${PID_FILE}" || true
+        if ! kill -0 "${child_pid}" 2>/dev/null && [ -z "${old_sock_id}" ]; then
+            rm -f "${SOCK}" || true
         fi
         if [ -n "${detail}" ]; then
             fail "opensync 启动失败（详见 ${LOG_FILE}）：${detail}"
@@ -125,8 +180,9 @@ case "${1:-}" in
         ;;
     stop)
         if ! is_running; then
-            # Missing, stale or reused PID: never signal a process we do not own.
-            rm -f "${PID_FILE}" "${SOCK}" || true
+            # Missing, stale or reused PID: never signal a process we do not own
+            # and never blindly unlink a potentially live socket.
+            rm -f "${PID_FILE}" || true
             exit 0
         fi
 
@@ -142,8 +198,17 @@ case "${1:-}" in
         done
         if pid_is_opensync "${pid}"; then
             kill -KILL "${pid}" 2>/dev/null || true
+            for ((i = 0; i < 10; i++)); do
+                if ! pid_is_opensync "${pid}"; then
+                    break
+                fi
+                sleep 0.1
+            done
         fi
-        rm -f "${PID_FILE}" "${SOCK}" || true
+        rm -f "${PID_FILE}" || true
+        if ! pid_is_opensync "${pid}"; then
+            rm -f "${SOCK}" || true
+        fi
         exit 0
         ;;
     status)

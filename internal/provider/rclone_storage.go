@@ -1,14 +1,11 @@
 package provider
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
@@ -39,11 +36,10 @@ type rcloneConfigSection struct {
 
 type rcloneOpeners struct {
 	pacer           *AdaptivePacer
+	persist         func(map[string]string) error
 	nutstore        *nutstoreBackend
 	quark           QuarkOpener
-	quarkPacer      *AdaptivePacer
 	pan123          Pan123Opener
-	pan123Pacer     *AdaptivePacer
 	cloud189        Cloud189Opener
 	cloud139        Cloud139Opener
 	wopan           WopanOpener
@@ -52,7 +48,6 @@ type rcloneOpeners struct {
 	aliyundrive     AliyunDriveOpener
 	baidupan        BaiduPanOpener
 	baidupanSession *BaiduPanSession
-	baidupanPacer   *AdaptivePacer
 	huaweidrive     func() (Backend, error)
 	wps             WPSOpener
 	xunlei          XunleiOpener
@@ -406,6 +401,51 @@ func (s *SQLiteConfigStorage) SetValue(section string, key string, value string)
 	s.updateValue(section, s.section(section), key, value, false)
 }
 
+// SetValues atomically updates multiple keys in a registered section and
+// invokes the persistence callback once, propagating any error it returns.
+func (s *SQLiteConfigStorage) SetValues(section string, changes map[string]string) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	entry := s.section(section)
+	if entry == nil {
+		return nil
+	}
+	entry.writeMu.Lock()
+	defer entry.writeMu.Unlock()
+	s.mu.Lock()
+	if s.sections[section] != entry {
+		s.mu.Unlock()
+		return nil
+	}
+	changed := false
+	for k, v := range changes {
+		if k == "" {
+			continue
+		}
+		entry.values[k] = v
+		changed = true
+	}
+	if !changed {
+		s.mu.Unlock()
+		return nil
+	}
+	cb := entry.persist
+	if cb == nil {
+		cb = s.defaultPersist
+	}
+	var snapshot map[string]string
+	if cb != nil {
+		snapshot = cloneStringMap(entry.values)
+	}
+	s.mu.Unlock()
+
+	if cb != nil {
+		return cb(section, snapshot)
+	}
+	return nil
+}
+
 // DeleteKey implements config.Storage.
 func (s *SQLiteConfigStorage) DeleteKey(section string, key string) bool {
 	return s.updateValue(section, s.section(section), key, "", true)
@@ -494,8 +534,10 @@ func serializeConfigSections(sections []string, getSection func(string) (map[str
 
 var obscureInitOnce sync.Once
 
-// EnsureObscured obscures val using rclone's obscure.Obscure unless val is already
-// a valid rclone-obscured string. Empty strings are returned unchanged.
+// EnsureObscured obscures plaintext val using rclone's obscure.Obscure.
+// Empty strings are returned unchanged. Callers that already hold an obscured
+// value (for example CryptConfig with password_obscured == "true") must skip
+// calling EnsureObscured.
 func EnsureObscured(val string) (string, error) {
 	if val == "" {
 		return "", nil
@@ -503,36 +545,7 @@ func EnsureObscured(val string) (string, error) {
 	obscureInitOnce.Do(func() {
 		_, _ = obscure.Obscure("opensync-init")
 	})
-	if isLikelyObscured(val) {
-		return val, nil
-	}
 	return obscure.Obscure(val)
-}
-
-func isLikelyObscured(val string) bool {
-	// rclone obscure outputs base64.RawURLEncoding(16-byte IV || AES-CTR(plaintext)).
-	// Minimum non-empty payload is 17 bytes => 23 base64url characters.
-	if len(val) < 23 {
-		return false
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(val)
-	if err != nil || len(decoded) <= 16 {
-		return false
-	}
-	// Require canonical raw-URL base64 representation.
-	if base64.RawURLEncoding.EncodeToString(decoded) != val {
-		return false
-	}
-	revealed, err := obscure.Reveal(val)
-	if err != nil || revealed == "" || !utf8.ValidString(revealed) {
-		return false
-	}
-	for _, r := range revealed {
-		if r == utf8.RuneError || (!unicode.IsPrint(r) && r != '\t') {
-			return false
-		}
-	}
-	return true
 }
 
 func cloneStringMap(src map[string]string) map[string]string {

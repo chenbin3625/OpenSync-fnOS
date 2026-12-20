@@ -50,7 +50,7 @@ func (t *ossRateLimitTransport) RoundTrip(req *http.Request) (*http.Response, er
 		return resp, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		_ = resp.Body.Close()
 		limited := &provider.RateLimitError{RetryAfter: retryAfter, Message: "OSS HTTP 429 请求被限频"}
 		if t.pacer != nil {

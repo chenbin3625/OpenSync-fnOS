@@ -3,9 +3,12 @@ MODULE   := github.com/chenbin3625/OpenSync-fnOS
 GO       ?= go
 NPM      ?= npm
 
-# Fall back GOCACHE / GOMODCACHE to /tmp/opensync-go-cache when the default
+# Skip Go cache probes for targets that do not invoke Go.
+NO_GO_TARGETS := help clean web web-install icons
+ifneq ($(filter-out $(NO_GO_TARGETS),$(MAKECMDGOALS)),)
+# Fall back GOCACHE / GOMODCACHE to a per-user /tmp directory when the default
 # paths (e.g., an unmounted external volume) are not writable.
-GO_FALLBACK_ROOT := /tmp/opensync-go-cache
+GO_FALLBACK_ROOT := /tmp/opensync-go-cache-$(shell id -u)
 DEFAULT_GOCACHE    := $(shell $(GO) env GOCACHE)
 DEFAULT_GOMODCACHE := $(shell $(GO) env GOMODCACHE)
 
@@ -21,22 +24,23 @@ ifeq ($(GOMODCACHE_WRITABLE),no)
 export GOMODCACHE := $(GO_FALLBACK_ROOT)/mod
 _MKDIR_GOMODCACHE := $(shell mkdir -p "$(GO_FALLBACK_ROOT)/mod")
 endif
+endif
 
-VERSION    ?= $(shell v=$$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || true); if [ -n "$$v" ]; then printf '%s\n' "$$v" | sed 's/^v//'; else echo "0.1.0-dev"; fi)
+VERSION    ?= $(shell if [ -f VERSION ]; then tr -d '[:space:]' < VERSION; else v=$$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || true); if [ -n "$$v" ]; then printf '%s\n' "$$v" | sed 's/^v//'; else echo "0.1.0-dev"; fi; fi)
 FPK_VERSION ?= $(patsubst %-dev,%,$(VERSION))
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "local")
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
-LDFLAGS_META    := -X $(MODULE)/internal/config.Version=$(VERSION) \
-                   -X $(MODULE)/internal/config.Commit=$(COMMIT) \
-                   -X $(MODULE)/internal/config.BuildTime=$(BUILD_TIME)
-RELEASE_LDFLAGS := -s -w $(LDFLAGS_META)
+LDFLAGS_META    = -X $(MODULE)/internal/config.Version=$(VERSION) \
+                  -X $(MODULE)/internal/config.Commit=$(COMMIT) \
+                  -X $(MODULE)/internal/config.BuildTime=$(BUILD_TIME)
+RELEASE_LDFLAGS = -s -w $(LDFLAGS_META)
 
 BIN_DIR      := bin
 DIST_DIR     := dist
 STRESS_SEEDS ?= 10000
 
-.PHONY: help web-install web build dev test stress-10k bench-100k bench-e2e bench-e2e-smoke bench-e2e-full build-linux-amd64 build-linux-arm64 fpk-stage icons clean
+.PHONY: help web-install web check-web build dev test stress-10k bench-100k bench-e2e bench-e2e-smoke bench-e2e-full build-linux-amd64 build-linux-arm64 fpk-stage icons clean
 
 help:
 	@echo "opensync build targets:"
@@ -62,11 +66,14 @@ web-install:
 web:
 	cd web && $(NPM) run build
 
-build:
+check-web:
+	@test -f internal/webui/dist/index.html || { echo "Error: internal/webui/dist/index.html is missing; run 'make web' first." >&2; exit 1; }
+
+build: check-web
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -trimpath -ldflags "$(LDFLAGS_META)" -o $(BIN_DIR)/$(APP_NAME) ./cmd/opensync
 
-dev:
+dev: check-web
 	$(GO) run -ldflags "$(LDFLAGS_META)" ./cmd/opensync --dev --listen 127.0.0.1:8080
 
 test:
@@ -89,7 +96,7 @@ bench-e2e-smoke:
 bench-e2e-full:
 	$(GO) run -tags e2e_bench ./cmd/perfbench --scale=full --runs=1 --label=$$(git describe --tags --always 2>/dev/null || echo dev) --out=perf-report-full.json
 
-build-linux-amd64:
+build-linux-amd64: check-web
 	@mkdir -p $(DIST_DIR)/bin/linux-amd64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build \
 		-trimpath \
@@ -97,7 +104,7 @@ build-linux-amd64:
 		-o $(DIST_DIR)/bin/linux-amd64/$(APP_NAME) \
 		./cmd/opensync
 
-build-linux-arm64:
+build-linux-arm64: check-web
 	@mkdir -p $(DIST_DIR)/bin/linux-arm64
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build \
 		-trimpath \
@@ -113,4 +120,4 @@ icons:
 	python3 scripts/generate-icons.py
 
 clean:
-	rm -rf $(BIN_DIR) $(DIST_DIR) build *.fpk coverage.out
+	rm -rf $(BIN_DIR)/$(APP_NAME) $(DIST_DIR) build *.fpk coverage.out perf-report*.json

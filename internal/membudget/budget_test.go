@@ -261,3 +261,95 @@ func TestBackpressureUnderLoad(t *testing.T) {
 		t.Fatal("expected at least one request to wait for budget")
 	}
 }
+
+func TestGrantTrimsCacheAndUnlimitedSkipsCache(t *testing.T) {
+	const mib = int64(1) << 20
+	b := New(8 * mib)
+	ctx := t.Context()
+
+	b1, err := b.GetBuffer(ctx, 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := b.GetBuffer(ctx, 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1.Release()
+	b2.Release()
+
+	if stats := b.Stats(); stats.CachedBytes != 8*mib {
+		t.Fatalf("cached = %d, want %d", stats.CachedBytes, 8*mib)
+	}
+
+	if err := b.AcquireBytes(ctx, 3*mib); err != nil {
+		t.Fatal(err)
+	}
+	if stats := b.Stats(); stats.UsedBytes+stats.CachedBytes > 8*mib {
+		t.Fatalf("used+cached = %d exceeded limit %d after AcquireBytes", stats.UsedBytes+stats.CachedBytes, 8*mib)
+	}
+
+	b.ChargeBytes(2 * mib)
+	if stats := b.Stats(); stats.UsedBytes+stats.CachedBytes > 8*mib {
+		t.Fatalf("used+cached = %d exceeded limit %d after ChargeBytes", stats.UsedBytes+stats.CachedBytes, 8*mib)
+	}
+	b.ReleaseBytes(5 * mib)
+
+	b.mu.Lock()
+	b.free = nil
+	b.cached = 0
+	b.mu.Unlock()
+
+	unlimited := New(0)
+	u, err := unlimited.GetBuffer(ctx, 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Release()
+	if stats := unlimited.Stats(); stats.CachedBytes != 0 {
+		t.Fatalf("unlimited budget cached %d bytes, want 0", stats.CachedBytes)
+	}
+}
+
+func TestCacheEvictsStaleEntryOnlyAndClearsSlice(t *testing.T) {
+	const mib = int64(1) << 20
+	b := New(8 * mib)
+	ctx := t.Context()
+
+	oldBuf, err := b.GetBuffer(ctx, 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newBuf, err := b.GetBuffer(ctx, 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBuf.Release()
+	newBuf.Release()
+
+	b.mu.Lock()
+	b.free[0].storedAt = time.Now().Add(-cacheIdleFlush - time.Second)
+	b.evictExpiredLocked(time.Now())
+	remaining := len(b.free)
+	b.mu.Unlock()
+
+	if remaining != 1 {
+		t.Fatalf("remaining cached entries = %d, want 1", remaining)
+	}
+	if stats := b.Stats(); stats.CachedBytes != 2*mib {
+		t.Fatalf("cached = %d, want %d", stats.CachedBytes, 2*mib)
+	}
+
+	reused, err := b.GetBuffer(ctx, 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	freeNil := b.free == nil
+	b.mu.Unlock()
+	if !freeNil {
+		t.Fatal("expected b.free to be nil when empty")
+	}
+	reused.Release()
+	b.FlushCache()
+}

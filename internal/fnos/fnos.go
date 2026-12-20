@@ -1,10 +1,12 @@
 package fnos
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -65,8 +67,10 @@ type FolderProbeResult struct {
 }
 
 type displayPathCacheEntry struct {
+	key         string
 	displayPath string
 	expiresAt   time.Time
+	elem        *list.Element
 }
 
 // Manager handles fnOS authorized folder discovery and path sandboxing.
@@ -74,8 +78,10 @@ type Manager struct {
 	devMode    bool
 	devFolders []string
 
-	displayPathMu    sync.Mutex
-	displayPathCache map[string]displayPathCacheEntry
+	displayPathMu             sync.Mutex
+	displayPathCache          map[string]displayPathCacheEntry
+	displayPathOrder          list.List
+	displayPathEarliestExpiry time.Time
 }
 
 // NewManager creates a fnOS folder & environment adapter.
@@ -130,21 +136,7 @@ func (m *Manager) AuthorizedRoots() []string {
 		}
 	}
 
-	seen := make(map[string]struct{}, len(roots))
-	dedup := make([]string, 0, len(roots))
-	for _, r := range roots {
-		clean := filepath.Clean(r)
-		if !filepath.IsAbs(clean) {
-			continue
-		}
-		if _, ok := seen[clean]; ok {
-			continue
-		}
-		seen[clean] = struct{}{}
-		dedup = append(dedup, clean)
-	}
-	sort.Strings(dedup)
-	return dedup
+	return normalizeAbsPaths(roots)
 }
 
 // parseAccessiblePaths defensively accepts colon-separated, newline-separated, comma-separated, or JSON array formats.
@@ -165,7 +157,24 @@ func parseAccessiblePaths(raw string) []string {
 	case strings.Contains(raw, ":"):
 		sep = ":"
 	case strings.Contains(raw, ","):
-		sep = ","
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		allAbs := true
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !strings.HasPrefix(p, "/") {
+				allAbs = false
+				break
+			}
+			out = append(out, p)
+		}
+		if allAbs && len(out) > 1 {
+			return out
+		}
+		return []string{raw}
 	default:
 		return []string{raw}
 	}
@@ -240,12 +249,14 @@ func (m *Manager) ConvertDisplayPath(ctx context.Context, realPath string) strin
 		baseCtx = context.Background()
 	}
 	qctx, cancel := context.WithTimeout(baseCtx, displayPathQueryTimeout)
-	token := firstNonEmpty(os.Getenv("TRIM_API_TOKEN"), os.Getenv("FNNAS_API_TOKEN"))
-	dp, err := ConvertPath(qctx, sock, token, cleanPath)
+	dp, err := ConvertPath(qctx, sock, openAPIToken(), cleanPath)
 	cancel()
 
 	ttl := displayPathCacheTTL
 	if err != nil || strings.TrimSpace(dp) == "" {
+		if baseCtx.Err() != nil {
+			return ""
+		}
 		dp = ""
 		ttl = displayPathNegativeCacheTTL
 	}
@@ -262,7 +273,14 @@ func (m *Manager) lookupDisplayPathCache(sock, cleanPath string) (string, bool) 
 		return "", false
 	}
 	entry, ok := m.displayPathCache[key]
-	if !ok || !now.Before(entry.expiresAt) {
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(m.displayPathCache, key)
+		if entry.elem != nil {
+			m.displayPathOrder.Remove(entry.elem)
+		}
 		return "", false
 	}
 	return entry.displayPath, true
@@ -273,19 +291,69 @@ func (m *Manager) storeDisplayPathCache(sock, cleanPath, displayPath string, ttl
 	now := time.Now()
 	m.displayPathMu.Lock()
 	defer m.displayPathMu.Unlock()
+	if ttl <= 0 {
+		if entry, ok := m.displayPathCache[key]; ok {
+			delete(m.displayPathCache, key)
+			if entry.elem != nil {
+				m.displayPathOrder.Remove(entry.elem)
+			}
+		}
+		return
+	}
 	if m.displayPathCache == nil {
 		m.displayPathCache = make(map[string]displayPathCacheEntry)
 	}
+	exp := now.Add(ttl)
+	if entry, ok := m.displayPathCache[key]; ok {
+		entry.displayPath = displayPath
+		entry.expiresAt = exp
+		if entry.elem != nil {
+			m.displayPathOrder.MoveToBack(entry.elem)
+		} else {
+			entry.elem = m.displayPathOrder.PushBack(key)
+		}
+		m.displayPathCache[key] = entry
+		if m.displayPathEarliestExpiry.IsZero() || exp.Before(m.displayPathEarliestExpiry) {
+			m.displayPathEarliestExpiry = exp
+		}
+		return
+	}
 	if len(m.displayPathCache) >= displayPathCacheMaxEntries {
-		for k, v := range m.displayPathCache {
-			if !now.Before(v.expiresAt) {
-				delete(m.displayPathCache, k)
+		if m.displayPathEarliestExpiry.IsZero() || !now.Before(m.displayPathEarliestExpiry) {
+			var earliest time.Time
+			for k, v := range m.displayPathCache {
+				if !now.Before(v.expiresAt) {
+					delete(m.displayPathCache, k)
+					if v.elem != nil {
+						m.displayPathOrder.Remove(v.elem)
+					}
+					continue
+				}
+				if earliest.IsZero() || v.expiresAt.Before(earliest) {
+					earliest = v.expiresAt
+				}
 			}
+			m.displayPathEarliestExpiry = earliest
+		}
+		for len(m.displayPathCache) >= displayPathCacheMaxEntries {
+			front := m.displayPathOrder.Front()
+			if front == nil {
+				break
+			}
+			evictKey := front.Value.(string)
+			m.displayPathOrder.Remove(front)
+			delete(m.displayPathCache, evictKey)
 		}
 	}
+	elem := m.displayPathOrder.PushBack(key)
 	m.displayPathCache[key] = displayPathCacheEntry{
+		key:         key,
 		displayPath: displayPath,
-		expiresAt:   now.Add(ttl),
+		expiresAt:   exp,
+		elem:        elem,
+	}
+	if m.displayPathEarliestExpiry.IsZero() || exp.Before(m.displayPathEarliestExpiry) {
+		m.displayPathEarliestExpiry = exp
 	}
 }
 
@@ -324,23 +392,34 @@ func joinDisplayPath(parentDisplay, name string) string {
 	return stdpath.Join(parentDisplay, name)
 }
 
+// isDirReadable checks directory readability in O(1) without enumerating all entries.
+func isDirReadable(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return err == nil || errors.Is(err, io.EOF)
+}
+
 // ListFolders returns authorized roots if path is empty, or child directories of path.
 func (m *Manager) ListFolders(path string) ([]FolderEntry, error) {
 	if strings.TrimSpace(path) == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		roots := m.DynamicAuthorizedRoots(ctx)
-		dpCtx, dpCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer dpCancel()
 		entries := make([]FolderEntry, 0, len(roots))
 		for _, root := range roots {
-			_, err := os.ReadDir(root)
+			dpCtx, dpCancel := context.WithTimeout(context.Background(), displayPathQueryTimeout)
+			dp := m.ConvertDisplayPath(dpCtx, root)
+			dpCancel()
 			entries = append(entries, FolderEntry{
 				Name:        filepath.Base(root),
 				Path:        root,
-				DisplayPath: m.ConvertDisplayPath(dpCtx, root),
+				DisplayPath: dp,
 				IsRoot:      true,
-				Readable:    err == nil,
+				Readable:    isDirReadable(root),
 			})
 		}
 		return entries, nil
@@ -371,7 +450,6 @@ func (m *Manager) ListFolders(path string) ([]FolderEntry, error) {
 			continue
 		}
 		child := filepath.Join(valid, name)
-		_, rerr := os.ReadDir(child)
 		childDisplay := joinDisplayPath(parentDisplay, name)
 		if childDisplay != "" && sock != "" {
 			m.storeDisplayPathCache(sock, child, childDisplay, displayPathCacheTTL)
@@ -381,7 +459,7 @@ func (m *Manager) ListFolders(path string) ([]FolderEntry, error) {
 			Path:        child,
 			DisplayPath: childDisplay,
 			IsRoot:      false,
-			Readable:    rerr == nil,
+			Readable:    isDirReadable(child),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -458,13 +536,17 @@ func isWithin(target, root string) bool {
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
+		if s := strings.TrimSpace(v); s != "" {
+			return s
 		}
 	}
 	return ""
 }
 
+func openAPIToken() string {
+	return firstNonEmpty(os.Getenv("TRIM_API_TOKEN"), os.Getenv("FNNAS_API_TOKEN"))
+}
+
 func checkOpenAPISocket() bool {
-	return ResolveOpenAPISocket() != "" || os.Getenv("TRIM_API_TOKEN") != ""
+	return ResolveOpenAPISocket() != ""
 }

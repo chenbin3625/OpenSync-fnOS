@@ -53,27 +53,29 @@ type capabilityTaskInterval struct {
 }
 
 type capabilityReport struct {
-	RemoteID              string                     `json:"remote_id"`
-	Driver                string                     `json:"driver"`
-	Source                string                     `json:"source"`
-	ProbeError            string                     `json:"probe_error,omitempty"`
-	Capabilities          provider.Capabilities      `json:"capabilities"`
-	PollingIntervalSec    int                        `json:"polling_interval_sec"`
-	RemoteDetectDelaySec  int                        `json:"remote_detect_delay_sec"`
-	FullRescanIntervalSec int                        `json:"full_rescan_interval_sec"`
-	TaskIntervals         []capabilityTaskInterval   `json:"task_intervals"`
-	Items                 []capabilityItem           `json:"items"`
-	Recommendations       []capabilityRecommendation `json:"recommendations"`
+	RemoteID                string                     `json:"remote_id"`
+	Driver                  string                     `json:"driver"`
+	Source                  string                     `json:"source"`
+	OfficialRcloneSupported bool                       `json:"official_rclone_supported"`
+	ProbeError              string                     `json:"probe_error,omitempty"`
+	Capabilities            provider.Capabilities      `json:"capabilities"`
+	PollingIntervalSec      int                        `json:"polling_interval_sec"`
+	RemoteDetectDelaySec    int                        `json:"remote_detect_delay_sec"`
+	FullRescanIntervalSec   int                        `json:"full_rescan_interval_sec"`
+	TaskIntervals           []capabilityTaskInterval   `json:"task_intervals"`
+	Items                   []capabilityItem           `json:"items"`
+	Recommendations         []capabilityRecommendation `json:"recommendations"`
 }
 
 // driverCapabilityReport describes a driver's default capabilities before a
 // connection exists. It intentionally omits connection-specific task data.
 type driverCapabilityReport struct {
-	Driver                string           `json:"driver"`
-	Source                string           `json:"source"`
-	PollingIntervalSec    int              `json:"polling_interval_sec"`
-	FullRescanIntervalSec int              `json:"full_rescan_interval_sec"`
-	Items                 []capabilityItem `json:"items"`
+	Driver                  string           `json:"driver"`
+	Source                  string           `json:"source"`
+	OfficialRcloneSupported bool             `json:"official_rclone_supported"`
+	PollingIntervalSec      int              `json:"polling_interval_sec"`
+	FullRescanIntervalSec   int              `json:"full_rescan_interval_sec"`
+	Items                   []capabilityItem `json:"items"`
 }
 
 func (s *Server) handleDriverCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -100,11 +102,12 @@ func buildDriverCapabilityReport(driver provider.DriverType, fullRescan time.Dur
 	rem.PollingIntervalSec = polling
 
 	return driverCapabilityReport{
-		Driver:                string(driver),
-		Source:                capabilitySourceStatic,
-		PollingIntervalSec:    polling,
-		FullRescanIntervalSec: int(fullRescan / time.Second),
-		Items:                 capabilityItems(rem, driver, caps, polling, fullRescan),
+		Driver:                  string(driver),
+		Source:                  capabilitySourceStatic,
+		OfficialRcloneSupported: provider.OfficialRcloneSupports(driver),
+		PollingIntervalSec:      polling,
+		FullRescanIntervalSec:   int(fullRescan / time.Second),
+		Items:                   capabilityItems(rem, driver, caps, polling, fullRescan),
 	}
 }
 
@@ -167,9 +170,19 @@ func (s *Server) handleRemoteCapabilities(w http.ResponseWriter, r *http.Request
 	writeData(w, http.StatusOK, report)
 }
 
+func driverHasDynamicCapabilities(driver provider.DriverType) bool {
+	switch driver {
+	case provider.DriverWebDAV, provider.DriverSFTP, provider.DriverS3,
+		provider.DriverPCloud, provider.DriverBox, provider.DriverAzureBlob, provider.DriverSeafile:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) resolveRemoteCapabilities(ctx context.Context, rem store.Remote, driver provider.DriverType, probeQuota bool) (provider.Capabilities, string, *capabilityItem, error) {
 	static := staticRemoteCapabilities(rem, driver)
-	if s.factory == nil {
+	if s.factory == nil || (!probeQuota && !rem.CryptEnabled && !driverHasDynamicCapabilities(driver)) {
 		return static, capabilitySourceStatic, nil, nil
 	}
 	proxyURL, _, err := s.remoteProxySnapshot(ctx, rem)
@@ -203,9 +216,7 @@ func (s *Server) resolveRemoteCapabilities(ctx context.Context, rem store.Remote
 // any network access.
 func staticRemoteCapabilities(rem store.Remote, driver provider.DriverType) provider.Capabilities {
 	caps := provider.StaticCapabilities(driver, rem.CryptEnabled, false, rem.RateLimitQPS)
-	if driver == provider.DriverWebDAV && strings.EqualFold(strings.TrimSpace(rem.Config["vendor"]), "nutstore") {
-		caps.DefaultConcurrency = 1
-	}
+	caps.DefaultConcurrency = provider.DefaultRemoteConcurrency(driver, rem.Config)
 	return caps
 }
 
@@ -215,12 +226,13 @@ func buildCapabilityReport(rem store.Remote, driver provider.DriverType, caps pr
 		polling = config.DefaultPollingIntervalSec
 	}
 	report := capabilityReport{
-		RemoteID:              rem.ID,
-		Driver:                rem.Driver,
-		Capabilities:          caps,
-		PollingIntervalSec:    polling,
-		FullRescanIntervalSec: int(fullRescan / time.Second),
-		TaskIntervals:         []capabilityTaskInterval{},
+		RemoteID:                rem.ID,
+		Driver:                  rem.Driver,
+		OfficialRcloneSupported: provider.OfficialRcloneSupports(driver),
+		Capabilities:            caps,
+		PollingIntervalSec:      polling,
+		FullRescanIntervalSec:   int(fullRescan / time.Second),
+		TaskIntervals:           []capabilityTaskInterval{},
 	}
 
 	// The worst-case remote change detection delay is the slowest cadence among
@@ -358,13 +370,9 @@ func capabilityItems(rem store.Remote, driver provider.DriverType, caps provider
 		rate.Impact = "未设置客户端请求限速，速度取决于带宽和云端自身的限流。"
 	}
 
-	rapid := capabilityItem{Key: "rapid_upload", Label: "秒传", Value: "未知", Impact: "按驱动和账号上传协议决定。"}
-	switch driver {
-	case provider.DriverQuark, provider.DriverUC, provider.DriverPan123, provider.DriverCloud189,
-		provider.DriverCloud139, provider.DriverPan115, provider.DriverAliyunDrive, provider.DriverPikPak:
+	rapid := capabilityItem{Key: "rapid_upload", Label: "秒传", Value: "不支持", Impact: "OpenSync 通过此协议上传文件内容。"}
+	if caps.SupportsRapidUpload {
 		rapid.Value, rapid.Impact, rapid.Supported = "驱动支持", "秒传是否命中取决于账号、文件和服务端。", true
-	case provider.DriverWebDAV, provider.DriverS3, provider.DriverSMB, provider.DriverSFTP:
-		rapid.Value, rapid.Impact = "不支持", "OpenSync 通过此协议上传文件内容。"
 	}
 	if rem.CryptEnabled {
 		rapid.Value, rapid.Impact, rapid.Supported = "不适用", "加密后的内容无法使用明文秒传。", false

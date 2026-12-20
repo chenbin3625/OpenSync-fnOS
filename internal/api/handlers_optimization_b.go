@@ -5,7 +5,6 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"net/http"
 	"strconv"
 	"strings"
@@ -126,15 +125,16 @@ func (s *Server) handleRetryActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("id")
-	selected := make(map[string]engine.ActionType)
+	logsByID, err := s.store.RetryableTransferLogs(r.Context(), taskID, req.LogIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "RETRY_READ_FAILED", err.Error())
+		return
+	}
+	selected := make(map[string]engine.ActionType, len(logsByID))
 	for _, id := range req.LogIDs {
-		log, err := s.store.RetryableTransferLog(r.Context(), taskID, id)
-		if errors.Is(err, store.ErrNotFound) {
+		log, ok := logsByID[id]
+		if !ok {
 			writeError(w, http.StatusConflict, "STALE_FAILED_FILE", "所选记录已过期、已有更新结果或涉及冲突，请刷新历史")
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "RETRY_READ_FAILED", err.Error())
 			return
 		}
 		selected[log.RelPath] = engine.ActionType(log.ActionType)
@@ -165,7 +165,7 @@ type fileStatusResponse struct {
 
 func (s *Server) handleFileStatus(w http.ResponseWriter, r *http.Request) {
 	taskID, rel := r.PathValue("id"), r.URL.Query().Get("path")
-	if !fs.ValidPath(rel) || rel == "." || strings.ContainsRune(rel, 0) {
+	if !provider.ValidRelativePath(rel) {
 		writeError(w, http.StatusBadRequest, "PATH_REQUIRED", "请提供任务内的相对路径")
 		return
 	}

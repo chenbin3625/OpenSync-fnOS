@@ -106,7 +106,7 @@ func TestRcloneFsWrappersScopeBatchPaths(t *testing.T) {
 	ctx := context.Background()
 	native := &fakeBatchBackend{deleteLimit: 100, moveLimit: 100}
 
-	quark := &quarkFs{root: "sub", backend: native}
+	quark := &providerFs{driver: DriverQuark, root: "sub", backend: native}
 	if errs := quark.BatchDeleteIfUnchanged(ctx, []BatchDeleteRequest{{Path: "dir/f.txt"}}); len(errs) != 1 || errs[0] != nil {
 		t.Fatalf("quark delete errs = %v", errs)
 	}
@@ -121,7 +121,7 @@ func TestRcloneFsWrappersScopeBatchPaths(t *testing.T) {
 		t.Fatalf("quark move result = %+v", results[0])
 	}
 
-	pan := &pan123Fs{root: "sub", backend: native}
+	pan := &providerFs{driver: DriverPan123, root: "sub", backend: native}
 	if errs := pan.BatchDeleteIfUnchanged(ctx, []BatchDeleteRequest{{Path: "dir/f.txt"}}); len(errs) != 1 || errs[0] != nil {
 		t.Fatalf("pan123 delete errs = %v", errs)
 	}

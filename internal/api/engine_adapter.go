@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -90,7 +93,11 @@ func NewS3Opener() provider.S3Opener {
 		httpClient := opts.HTTPClient
 		if httpClient == nil {
 			var err error
-			httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
+			httpClient, err = provider.NewHTTPClientWithOptions(provider.HTTPClientOptions{
+				ProxyURL:           opts.ProxyURL,
+				InsecureSkipVerify: opts.InsecureSkipVerify,
+				DisableHTTP2:       opts.DisableHTTP2,
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -105,6 +112,9 @@ func NewS3Opener() provider.S3Opener {
 			SessionToken:         opts.SessionToken,
 			UserAgentSuffix:      opts.UserAgentSuffix,
 			ForcePathStyle:       opts.ForcePathStyle,
+			DisableHTTP2:         opts.DisableHTTP2,
+			ListVersion:          opts.ListVersion,
+			ETagMD5Mode:          opts.ETagMD5Mode,
 			ACL:                  opts.ACL,
 			StorageClass:         opts.StorageClass,
 			ServerSideEncryption: opts.ServerSideEncryption,
@@ -120,6 +130,59 @@ func NewS3Opener() provider.S3Opener {
 	}
 }
 
+type cachedSettingsEntry struct {
+	mu       sync.RWMutex
+	loaded   bool
+	settings config.AppSettings
+}
+
+var storeSettingsCaches sync.Map // map[*store.Store]*cachedSettingsEntry
+
+func settingsCacheFor(st *store.Store) *cachedSettingsEntry {
+	if st == nil {
+		return nil
+	}
+	if v, ok := storeSettingsCaches.Load(st); ok {
+		return v.(*cachedSettingsEntry)
+	}
+	entry := &cachedSettingsEntry{}
+	actual, _ := storeSettingsCaches.LoadOrStore(st, entry)
+	return actual.(*cachedSettingsEntry)
+}
+
+func cloneAppSettings(s config.AppSettings) config.AppSettings {
+	if len(s.CategoryExtensions) > 0 {
+		cloned := make(map[string][]string, len(s.CategoryExtensions))
+		for k, v := range s.CategoryExtensions {
+			cloned[k] = slices.Clone(v)
+		}
+		s.CategoryExtensions = cloned
+	} else if s.CategoryExtensions != nil {
+		s.CategoryExtensions = maps.Clone(s.CategoryExtensions)
+	}
+	return s
+}
+
+func invalidateSettingsCache(st *store.Store) {
+	if st == nil {
+		return
+	}
+	if v, ok := storeSettingsCaches.Load(st); ok {
+		entry := v.(*cachedSettingsEntry)
+		entry.mu.Lock()
+		entry.loaded = false
+		entry.settings = config.AppSettings{}
+		entry.mu.Unlock()
+	}
+}
+
+func evictSettingsCache(st *store.Store) {
+	if st == nil {
+		return
+	}
+	storeSettingsCaches.Delete(st)
+}
+
 // StoreEngineAdapter bridges *store.Store and *provider.Factory to engine.StateStore,
 // engine.ActionQueueStore, and engine.BackendOpener without introducing import cycles.
 type StoreEngineAdapter struct {
@@ -129,20 +192,57 @@ type StoreEngineAdapter struct {
 }
 
 var (
-	_ engine.StateStore           = (*StoreEngineAdapter)(nil)
-	_ engine.ActionQueueStore     = (*StoreEngineAdapter)(nil)
-	_ engine.LocalTreeLoader      = (*StoreEngineAdapter)(nil)
-	_ engine.TreeDeltaStore       = (*StoreEngineAdapter)(nil)
-	_ engine.FullRescanStore      = (*StoreEngineAdapter)(nil)
-	_ engine.SyncFolderLimitStore = (*StoreEngineAdapter)(nil)
-	_ engine.ConflictBatchStore   = (*StoreEngineAdapter)(nil)
-	_ engine.AuditStore           = (*StoreEngineAdapter)(nil)
-	_ engine.BackendOpener        = (*StoreEngineAdapter)(nil)
-	_ engine.TaskBackendOpener    = (*StoreEngineAdapter)(nil)
-	_ engine.PathPrecheckLogStore = (*StoreEngineAdapter)(nil)
-	_ engine.LocalRootStore       = (*StoreEngineAdapter)(nil)
-	_ engine.LocalRootRebindStore = (*StoreEngineAdapter)(nil)
+	_ engine.StateStore              = (*StoreEngineAdapter)(nil)
+	_ engine.ActionQueueStore        = (*StoreEngineAdapter)(nil)
+	_ engine.ActionProgressStore     = (*StoreEngineAdapter)(nil)
+	_ engine.ActionCommitStore       = (*StoreEngineAdapter)(nil)
+	_ engine.LocalTreeLoader         = (*StoreEngineAdapter)(nil)
+	_ engine.LocalSnapshotStore      = (*StoreEngineAdapter)(nil)
+	_ engine.LocalSnapshotMetaStore  = (*StoreEngineAdapter)(nil)
+	_ engine.TreeDeltaStore          = (*StoreEngineAdapter)(nil)
+	_ engine.FullRescanStore         = (*StoreEngineAdapter)(nil)
+	_ engine.SyncFolderLimitStore    = (*StoreEngineAdapter)(nil)
+	_ engine.WatchThresholdStore     = (*StoreEngineAdapter)(nil)
+	_ engine.RestorePendingStore     = (*StoreEngineAdapter)(nil)
+	_ engine.MirrorPendingStore      = (*StoreEngineAdapter)(nil)
+	_ engine.RemoteBatchSizeProvider = (*StoreEngineAdapter)(nil)
+	_ engine.ConflictBatchStore      = (*StoreEngineAdapter)(nil)
+	_ engine.AuditStore              = (*StoreEngineAdapter)(nil)
+	_ engine.BackendOpener           = (*StoreEngineAdapter)(nil)
+	_ engine.TaskBackendOpener       = (*StoreEngineAdapter)(nil)
+	_ engine.PathPrecheckLogStore    = (*StoreEngineAdapter)(nil)
+	_ engine.LocalRootStore          = (*StoreEngineAdapter)(nil)
+	_ engine.LocalRootRebindStore    = (*StoreEngineAdapter)(nil)
 )
+
+// InvalidateSettingsCache clears the cached global AppSettings for this adapter's store.
+func (a *StoreEngineAdapter) InvalidateSettingsCache() {
+	invalidateSettingsCache(a.store)
+}
+
+func (a *StoreEngineAdapter) getSettings(ctx context.Context) (config.AppSettings, error) {
+	entry := settingsCacheFor(a.store)
+	if entry == nil {
+		return config.AppSettings{}, errors.New("store is nil")
+	}
+	entry.mu.RLock()
+	if entry.loaded {
+		s := cloneAppSettings(entry.settings)
+		entry.mu.RUnlock()
+		return s, nil
+	}
+	entry.mu.RUnlock()
+
+	s, err := a.store.GetSettings(ctx)
+	if err != nil {
+		return config.AppSettings{}, err
+	}
+	entry.mu.Lock()
+	entry.settings = cloneAppSettings(s)
+	entry.loaded = true
+	entry.mu.Unlock()
+	return s, nil
+}
 
 // NewStoreEngineAdapter creates a combined StateStore and BackendOpener adapter.
 func NewStoreEngineAdapter(st *store.Store, cipher *config.Cipher, factory *provider.Factory) *StoreEngineAdapter {
@@ -211,12 +311,30 @@ func (a *StoreEngineAdapter) ListEnabledTasks(ctx context.Context) ([]engine.Tas
 	if err != nil {
 		return nil, err
 	}
+	remotes, err := a.store.ListRemoteMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	remotesByID := make(map[string]store.Remote, len(remotes))
+	for _, r := range remotes {
+		remotesByID[r.ID] = r
+	}
+	settings, serr := a.getSettings(ctx)
+
 	out := make([]engine.TaskSpec, 0, len(tasks))
 	for _, t := range tasks {
 		if !t.Enabled {
 			continue
 		}
-		spec, err := a.GetTaskSpec(ctx, t.ID)
+		rt, err := a.store.GetTaskRuntime(ctx, t.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load enabled task %s: %w", t.ID, err)
+		}
+		rem, ok := remotesByID[rt.Task.RemoteID]
+		if !ok {
+			return nil, fmt.Errorf("load remote %s for task %s: %w", rt.Task.RemoteID, t.ID, store.ErrNotFound)
+		}
+		spec, err := a.buildTaskSpec(ctx, rt, rem, settings, serr)
 		if err != nil {
 			var overlap *store.RemotePathConflictError
 			if errors.As(err, &overlap) {
@@ -234,6 +352,15 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 	if err != nil {
 		return engine.TaskSpec{}, err
 	}
+	rem, rerr := a.store.GetRemoteMetadata(ctx, rt.Task.RemoteID)
+	if rerr != nil {
+		return engine.TaskSpec{}, fmt.Errorf("load remote %s for task %s: %w", rt.Task.RemoteID, taskID, rerr)
+	}
+	settings, serr := a.getSettings(ctx)
+	return a.buildTaskSpec(ctx, rt, rem, settings, serr)
+}
+
+func (a *StoreEngineAdapter) buildTaskSpec(ctx context.Context, rt store.TaskRuntimeState, rem store.Remote, settings config.AppSettings, serr error) (engine.TaskSpec, error) {
 	t := rt.Task
 	var (
 		cryptEnabled    bool
@@ -243,10 +370,6 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		bwUp            = t.BandwidthUpKBps
 		bwDown          = t.BandwidthDownKBps
 	)
-	rem, rerr := a.store.GetRemote(ctx, a.cipher, t.RemoteID)
-	if rerr != nil {
-		return engine.TaskSpec{}, fmt.Errorf("load remote %s for task %s: %w", t.RemoteID, taskID, rerr)
-	}
 	if t.Mode == string(engine.ModeMirrorUpload) {
 		issues, err := a.store.TaskRemotePathIssues(ctx, rem.Driver, t)
 		if err != nil {
@@ -258,9 +381,18 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 			}
 		}
 	}
-	var remoteDriver string
+	var (
+		remoteDriver  string
+		preferredHash provider.HashAlgo
+		supportsDelta bool
+		hashAvailable bool
+	)
 	if driver, derr := provider.ParseDriverType(rem.Driver); derr == nil {
+		caps := provider.DefaultCapabilities(driver)
 		remoteDriver = string(driver)
+		preferredHash = caps.PreferredHash
+		supportsDelta = !t.CompressionEnabled && !rem.CryptEnabled && caps.SupportsDelta
+		hashAvailable = caps.HasContentHash()
 	}
 	if rem.ID != "" {
 		cryptEnabled = rem.CryptEnabled
@@ -274,15 +406,9 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 			bwDown = rem.BandwidthDownKBps
 		}
 	}
-	supportsDelta := !t.CompressionEnabled && remoteDeltaCapability(rem)
-	var preferredHash provider.HashAlgo
-	if driver, derr := provider.ParseDriverType(rem.Driver); derr == nil {
-		preferredHash = provider.DefaultCapabilities(driver).PreferredHash
-	}
 	scanInterval, deltaInterval := effectiveTaskIntervals(t.ScanIntervalSec, t.DeltaIntervalSec, rem.PollingIntervalSec)
 	strictHashVerification := false
 	ignoreRules := t.IgnoreRules
-	settings, serr := a.store.GetSettings(ctx)
 	if serr == nil {
 		strictHashVerification = settings.StrictHashVerification
 	}
@@ -290,7 +416,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		// Compiling without the custom extensions would silently re-include files
 		// the cached trees never recorded, so fail the spec instead.
 		if serr != nil {
-			return engine.TaskSpec{}, fmt.Errorf("load settings for task %s categories: %w", taskID, serr)
+			return engine.TaskSpec{}, fmt.Errorf("load settings for task %s categories: %w", t.ID, serr)
 		}
 		ignoreRules = filecategory.MergeIgnoreRules(
 			filecategory.IgnoreRules(t.ExcludedCategories, settings.CategoryExtensions), t.IgnoreRules)
@@ -336,7 +462,7 @@ func (a *StoreEngineAdapter) GetTaskSpec(ctx context.Context, taskID string) (en
 		RestorePending:         t.RestorePending,
 		MirrorPending:          t.MirrorPending,
 		SupportsDelta:          supportsDelta,
-		RemoteHashAvailable:    remoteHashAvailable(rem),
+		RemoteHashAvailable:    hashAvailable,
 		PreferredHash:          preferredHash,
 		RemoteCursor:           rt.RemoteCursor,
 		LastFullScanAt:         rt.LastFullScanAt,
@@ -664,7 +790,7 @@ func (a *StoreEngineAdapter) ApplyRemoteTreeDelta(ctx context.Context, taskID st
 }
 
 func (a *StoreEngineAdapter) GlobalFullRescanInterval(ctx context.Context) time.Duration {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	if err != nil {
 		return config.DefaultAppSettings().EffectiveFullRescanInterval()
 	}
@@ -672,12 +798,12 @@ func (a *StoreEngineAdapter) GlobalFullRescanInterval(ctx context.Context) time.
 }
 
 func (a *StoreEngineAdapter) GlobalSyncFoldersPerRemote(ctx context.Context) (int, error) {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	return settings.SyncFoldersPerRemote, err
 }
 
 func (a *StoreEngineAdapter) GlobalWatchThresholds(ctx context.Context) (engine.WatchThresholds, error) {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	return WatchThresholdsFromSettings(settings), err
 }
 
@@ -755,7 +881,7 @@ func (a *StoreEngineAdapter) LatestAuditRunByMode(ctx context.Context, taskID, m
 }
 
 func (a *StoreEngineAdapter) GlobalAuditInterval(ctx context.Context) (time.Duration, error) {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -763,7 +889,7 @@ func (a *StoreEngineAdapter) GlobalAuditInterval(ctx context.Context) (time.Dura
 }
 
 func (a *StoreEngineAdapter) GlobalHashlessAuditConfig(ctx context.Context) (time.Duration, int, error) {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	if err != nil {
 		return 0, config.DefaultHashlessAuditSamplePercent, err
 	}
@@ -845,30 +971,20 @@ func (a *StoreEngineAdapter) RecordConflicts(ctx context.Context, taskID, runID 
 }
 
 func (a *StoreEngineAdapter) CommitFileBaseline(ctx context.Context, taskID string, upsert *engine.BaselineEntry, deletePath string, log engine.TransferLogEntry) error {
-	var upserts []store.TreeBaselineRow
+	var (
+		row    store.TreeBaselineRow
+		rowPtr *store.TreeBaselineRow
+	)
 	if upsert != nil {
-		upserts = []store.TreeBaselineRow{toStoreBaselineRow(taskID, *upsert)}
-	}
-	var deletes []string
-	if deletePath != "" {
-		deletes = []string{deletePath}
+		row = toStoreBaselineRow(taskID, *upsert)
+		rowPtr = &row
 	}
 	storeLog := store.TransferLog{
 		TaskID: log.TaskID, RunID: log.RunID, ActionType: log.ActionType,
 		RelPath: log.RelPath, TargetPath: log.TargetPath, Bytes: log.Bytes,
 		DurationMs: log.DurationMs, Status: log.Status, ErrorMsg: log.ErrorMsg, CreatedAt: log.CreatedAt,
 	}
-	if err := a.store.CommitFileBaselineAndLog(ctx, taskID, func() *store.TreeBaselineRow {
-		if len(upserts) == 0 {
-			return nil
-		}
-		return &upserts[0]
-	}(), func() string {
-		if len(deletes) == 0 {
-			return ""
-		}
-		return deletes[0]
-	}(), storeLog); err != nil {
+	if err := a.store.CommitFileBaselineAndLog(ctx, taskID, rowPtr, deletePath, storeLog); err != nil {
 		return fmt.Errorf("commit baseline and transfer log: %w", err)
 	}
 	if upsert != nil {
@@ -877,8 +993,31 @@ func (a *StoreEngineAdapter) CommitFileBaseline(ctx context.Context, taskID stri
 	return nil
 }
 
+// CommitActionResult atomically commits action completion, baseline update, and transfer log.
+func (a *StoreEngineAdapter) CommitActionResult(ctx context.Context, taskID string, actionID int64, baselineUpsert *engine.BaselineEntry, baselineDelete string, log engine.TransferLogEntry) error {
+	var (
+		row    store.TreeBaselineRow
+		rowPtr *store.TreeBaselineRow
+	)
+	if baselineUpsert != nil {
+		row = toStoreBaselineRow(taskID, *baselineUpsert)
+		rowPtr = &row
+	}
+	storeLog := store.TransferLog{
+		TaskID: log.TaskID, RunID: log.RunID, ActionType: log.ActionType,
+		RelPath: log.RelPath, TargetPath: log.TargetPath, Bytes: log.Bytes,
+		DurationMs: log.DurationMs, Status: log.Status, ErrorMsg: log.ErrorMsg, CreatedAt: log.CreatedAt,
+	}
+	return a.store.CommitActionResult(ctx, taskID, actionID, rowPtr, baselineDelete, storeLog)
+}
+
+// DeferPendingSyncActions marks remaining pending sync actions for a run as deferred.
+func (a *StoreEngineAdapter) DeferPendingSyncActions(ctx context.Context, runID, reason string) error {
+	return a.store.DeferPendingSyncActions(ctx, runID, reason)
+}
+
 func (a *StoreEngineAdapter) GlobalBandwidthLimits(ctx context.Context) (int, int) {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	if err != nil {
 		return 0, 0
 	}
@@ -886,18 +1025,18 @@ func (a *StoreEngineAdapter) GlobalBandwidthLimits(ctx context.Context) (int, in
 }
 
 func (a *StoreEngineAdapter) GlobalTransferSpace(ctx context.Context) (int64, int64) {
-	settings, _ := a.store.GetSettings(ctx)
+	settings, _ := a.getSettings(ctx)
 	return int64(settings.LocalSpaceReserveMiB) << 20, int64(settings.CloudSpaceReserveMiB) << 20
 }
 
 func (a *StoreEngineAdapter) GlobalAuditReadBudget(ctx context.Context) int64 {
-	settings, _ := a.store.GetSettings(ctx)
+	settings, _ := a.getSettings(ctx)
 	return int64(settings.AuditReadBudgetMiB) << 20
 }
 
 // RemoteBatchSize implements engine.RemoteBatchSizeProvider.
 func (a *StoreEngineAdapter) RemoteBatchSize(ctx context.Context) int {
-	settings, err := a.store.GetSettings(ctx)
+	settings, err := a.getSettings(ctx)
 	if err != nil {
 		return config.DefaultRemoteBatchSize
 	}

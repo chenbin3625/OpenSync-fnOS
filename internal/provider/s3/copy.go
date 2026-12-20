@@ -8,11 +8,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
@@ -57,14 +57,64 @@ func (c *Client) copyObjectMultipart(ctx context.Context, srcKey, dstKey string,
 	}()
 
 	parts := make(map[int]string, numParts)
+	copyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	partCh := make(chan int, numParts)
 	for partNumber := 1; partNumber <= numParts; partNumber++ {
-		offset := int64(partNumber-1) * partSize
-		length := partByteLen(size, partSize, partNumber)
-		etag, copyErr := c.uploadPartCopy(ctx, srcKey, dstKey, uploadID, partNumber, offset, length, sourceETag)
-		if copyErr != nil {
-			return copyErr
+		partCh <- partNumber
+	}
+	close(partCh)
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	setErr := func(copyErr error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = copyErr
 		}
-		parts[partNumber] = etag
+		mu.Unlock()
+		cancel()
+	}
+
+	workers := min(c.uploadConcurrency, numParts)
+	if c.pacer != nil {
+		workers = c.pacer.EffectiveConcurrency(workers)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for partNumber := range partCh {
+				if copyCtx.Err() != nil {
+					return
+				}
+				offset := int64(partNumber-1) * partSize
+				length := partByteLen(size, partSize, partNumber)
+				etag, copyErr := c.uploadPartCopy(copyCtx, srcKey, dstKey, uploadID, partNumber, offset, length, sourceETag)
+				if copyErr != nil {
+					setErr(copyErr)
+					return
+				}
+				mu.Lock()
+				parts[partNumber] = etag
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	if _, err := c.completeMultipartUploadIfAbsent(ctx, dstKey, uploadID, parts); err != nil {
@@ -101,7 +151,7 @@ func (c *Client) uploadPartCopy(
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, readErr := readResponseBody(resp, 256<<10)
 	if readErr != nil {
 		return "", fmt.Errorf("s3: read UploadPartCopy response: %w", readErr)
 	}

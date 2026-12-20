@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,8 +25,11 @@ type Client struct {
 	session, namespace, rootID, apiURL string
 	httpClient                         *http.Client
 	postClient                         *http.Client
+	ownsHTTP                           bool
 	pacer                              *provider.AdaptivePacer
-	mutationMu                         sync.Mutex
+	cache                              *dirCache
+	parentLocksMu                      sync.Mutex
+	parentLocks                        map[string]*refMutex
 }
 
 var (
@@ -77,11 +79,13 @@ func NewClient(opts provider.CtFileOptions) (*Client, error) {
 		return nil, errors.New("无效的城通网盘 API 地址")
 	}
 	client := opts.HTTPClient
+	ownsHTTP := false
 	if client == nil {
 		client, err = provider.NewHTTPClient("", false, 0)
 		if err != nil {
 			return nil, err
 		}
+		ownsHTTP = true
 	}
 	post := *client
 	// Session is sent in the control request body, so never forward that body on redirects.
@@ -97,7 +101,9 @@ func NewClient(opts provider.CtFileOptions) (*Client, error) {
 	}
 	return &Client{
 		session: strings.TrimSpace(opts.Session), namespace: space, rootID: root, apiURL: base,
-		httpClient: client, postClient: &post, pacer: pacer,
+		httpClient: client, postClient: &post, ownsHTTP: ownsHTTP, pacer: pacer,
+		cache:       newDirCache(defaultCacheTTL),
+		parentLocks: make(map[string]*refMutex),
 	}, nil
 }
 
@@ -132,7 +138,9 @@ func (c *Client) Capabilities() provider.Capabilities {
 }
 
 func (c *Client) Close() error {
-	c.httpClient.CloseIdleConnections()
+	if c.ownsHTTP && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -225,6 +233,9 @@ func (c *Client) post(ctx context.Context, endpoint string, payload map[string]a
 }
 
 func (c *Client) decodeResponse(resp *http.Response, endpoint string, controlAPI bool) (apiResponse, error) {
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	}()
 	var result apiResponse
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&result)
 	code := resp.StatusCode
@@ -259,19 +270,8 @@ func (c *Client) decodeResponse(resp *http.Response, endpoint string, controlAPI
 }
 
 func (c *Client) rateLimit(resp *http.Response) error {
-	var delay time.Duration
-	raw := strings.TrimSpace(resp.Header.Get("Retry-After"))
-	if seconds, err := strconv.ParseInt(raw, 10, 32); err == nil && seconds > 0 {
-		delay = time.Duration(seconds) * time.Second
-	} else if until, err := http.ParseTime(raw); err == nil {
-		delay = max(0, time.Until(until))
-	}
-	configured := delay
-	applied := c.pacer.OnRateLimit(delay)
-	if configured == 0 {
-		delay = applied
-	}
-	return &provider.RateLimitError{RetryAfter: delay, Message: "城通网盘请求过于频繁"}
+	delay := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	return c.pacer.RecordRateLimit(&provider.RateLimitError{RetryAfter: delay, Message: "城通网盘请求过于频繁"})
 }
 
 func transportError(err error) error {

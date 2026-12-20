@@ -2,10 +2,8 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -50,27 +48,16 @@ func closeGuangYaPanQRSession(entry guangYaPanQRSessionEntry) {
 func (o *oauthSessionStore) putGuangYaPanQR(sid string, entry guangYaPanQRSessionEntry) {
 	now := time.Now()
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.pruneLocked(now)
-	for len(o.guangyapan) >= maxGuangYaPanQRSessions {
-		var oldestKey string
-		var oldestExp time.Time
-		for key, candidate := range o.guangyapan {
-			if oldestKey == "" || candidate.ExpiresAt.Before(oldestExp) {
-				oldestKey = key
-				oldestExp = candidate.ExpiresAt
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		closeGuangYaPanQRSession(o.guangyapan[oldestKey])
-		delete(o.guangyapan, oldestKey)
-	}
+	closed := o.pruneLocked(now)
+	closed.guangyapan = append(closed.guangyapan, evictOldestSessions(o.guangyapan, maxGuangYaPanQRSessions, func(e guangYaPanQRSessionEntry) time.Time {
+		return e.ExpiresAt
+	})...)
 	if previous, ok := o.guangyapan[sid]; ok {
-		closeGuangYaPanQRSession(previous)
+		closed.guangyapan = append(closed.guangyapan, previous)
 	}
 	o.guangyapan[sid] = entry
+	o.mu.Unlock()
+	closed.close()
 }
 
 func (o *oauthSessionStore) deleteGuangYaPanQR(sid string) {
@@ -113,10 +100,7 @@ func NewGuangYaPanOpener() provider.GuangYaPanOpener {
 	}
 }
 
-func guangYaPanAccountResponse(info guangyapan.AccountInfo, used, total int64, refreshed map[string]string) map[string]any {
-	if used == 0 && total == 0 {
-		used, total = info.UsedBytes, info.TotalBytes
-	}
+func guangYaPanAccountResponse(info guangyapan.AccountInfo, refreshed map[string]string) map[string]any {
 	account := firstNonEmptyTrimmed(info.Name, info.Nickname, info.Sub)
 	resp := map[string]any{
 		"valid":       true,
@@ -124,8 +108,8 @@ func guangYaPanAccountResponse(info guangyapan.AccountInfo, used, total int64, r
 		"name":        info.Name,
 		"nickname":    info.Nickname,
 		"sub":         info.Sub,
-		"used_bytes":  used,
-		"total_bytes": total,
+		"used_bytes":  info.UsedBytes,
+		"total_bytes": info.TotalBytes,
 	}
 	for _, key := range []string{"access_token", "refresh_token", "token_expires_at"} {
 		if value := strings.TrimSpace(refreshed[key]); value != "" {
@@ -152,7 +136,7 @@ func (s *Server) handleGuangYaPanVerify(w http.ResponseWriter, r *http.Request) 
 		ProxyURL           string `json:"proxy_url"`
 		InsecureSkipVerify bool   `json:"insecure_skip_verify"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -250,7 +234,7 @@ func (s *Server) handleGuangYaPanVerify(w http.ResponseWriter, r *http.Request) 
 		updated[key] = value
 	}
 	refreshedMu.Unlock()
-	writeData(w, http.StatusOK, guangYaPanAccountResponse(info, 0, 0, updated))
+	writeNoStoreData(w, http.StatusOK, guangYaPanAccountResponse(info, updated))
 }
 
 func (s *Server) handleGuangYaPanQRStart(w http.ResponseWriter, r *http.Request) {
@@ -259,11 +243,9 @@ func (s *Server) handleGuangYaPanQRStart(w http.ResponseWriter, r *http.Request)
 		ProxyURL           string `json:"proxy_url"`
 		InsecureSkipVerify bool   `json:"insecure_skip_verify"`
 	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
-			return
-		}
+	if err := decodeOptionalJSON(w, r, 64<<10, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
 	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
@@ -366,7 +348,7 @@ func (s *Server) handleGuangYaPanQRPoll(w http.ResponseWriter, r *http.Request) 
 		if res.ExpiresIn > 0 {
 			resp["token_expires_at"] = time.Now().Add(time.Duration(res.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)
 		}
-		writeData(w, http.StatusOK, resp)
+		writeNoStoreData(w, http.StatusOK, resp)
 	case guangyapan.DeviceAuthExpired:
 		s.oauthSessions.deleteGuangYaPanQR(sid)
 		writeData(w, http.StatusOK, map[string]any{
@@ -448,5 +430,5 @@ func (s *Server) testGuangYaPanRemote(ctx context.Context, rem store.Remote, pro
 	if err := client.CheckRoot(ctx); err != nil {
 		return nil, err
 	}
-	return guangYaPanAccountResponse(info, 0, 0, nil), nil
+	return guangYaPanAccountResponse(info, nil), nil
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -471,5 +472,160 @@ func TestRateLimitResponseCountedOnceWhenEngineRecordsError(t *testing.T) {
 	}
 	if n := client.Pacer().ConsecutiveRateLimits(); n != 1 {
 		t.Fatalf("ConsecutiveRateLimits after one 429 = %d, want 1", n)
+	}
+}
+
+func TestCloud139AuditFixes(t *testing.T) {
+	// 1. Progress rewind on part failure keeps emitted progress strictly monotonic.
+	var putAttempts atomic.Int32
+	var postCreateCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/part/1":
+			_, _ = io.Copy(io.Discard, r.Body)
+			if putAttempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/file/create":
+			postCreateCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pacer := provider.NewAdaptivePacer(1000, 1)
+	c, err := NewClient(provider.Cloud139Options{
+		Authorization:   "pc:13800138000:tok",
+		PersonalBaseURL: srv.URL,
+		RouteBaseURL:    srv.URL,
+		HTTPClient:      srv.Client(),
+		Pacer:           pacer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	payload := bytes.Repeat([]byte("z"), 128)
+	parts := []uploadPartSpec{{PartNumber: 1, PartSize: int64(len(payload)), offset: 0}}
+	partURLs := map[int]string{1: srv.URL + "/part/1"}
+	done := make(map[int]bool)
+
+	var progMu sync.Mutex
+	var seen []int64
+	report := func(total int64) {
+		progMu.Lock()
+		seen = append(seen, total)
+		progMu.Unlock()
+	}
+	if err := c.uploadPendingParts(context.Background(), bytes.NewReader(payload), parts, done, partURLs, "", uploadResumeState{Parallel: false}, nil, report); err != nil {
+		t.Fatalf("uploadPendingParts: %v", err)
+	}
+	if putAttempts.Load() != 2 {
+		t.Fatalf("expected 2 part PUT attempts, got %d", putAttempts.Load())
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] < seen[i-1] {
+			t.Fatalf("progress went backwards: %v", seen)
+		}
+	}
+	if len(seen) == 0 || seen[len(seen)-1] != int64(len(payload)) {
+		t.Fatalf("final progress = %v, want %d", seen, len(payload))
+	}
+
+	// 2. Non-idempotent /file/create is not retried on 5xx.
+	if err := c.signedPostOnce(context.Background(), srv.URL+"/file/create", c.Authorization(), map[string]any{"name": "x"}, nil, true); err == nil {
+		t.Fatal("expected error from 500 /file/create")
+	}
+	if postCreateCalls.Load() != 1 {
+		t.Fatalf("/file/create retried %d times, want 1", postCreateCalls.Load())
+	}
+
+	// 3. cache.invalidateDir(root, "") preserves subdir pathID and bounds cache size.
+	dc := newDirCache("/", time.Minute)
+	dc.setDirLocked("/", "", []fileEntry{
+		{FileID: "d1", ParentFileID: "/", Name: "sub", IsDir: true},
+		{FileID: "f1", ParentFileID: "/", Name: "top.txt", IsDir: false},
+	})
+	if _, ok := dc.getPathID("top.txt", false); ok {
+		t.Fatal("pathID should only cache directories")
+	}
+	dc.invalidateDir("/", "")
+	if id, ok := dc.getPathID("sub", false); !ok || id != "d1" {
+		t.Fatalf("sub pathID lost after root invalidateDir: %q (%v)", id, ok)
+	}
+	for i := 0; i < maxCacheDirs+30; i++ {
+		dc.mu.Lock()
+		dc.setDirLocked(fmt.Sprintf("d-%d", i), fmt.Sprintf("p-%d", i), nil)
+		dc.mu.Unlock()
+	}
+	if len(dc.dirs) > maxCacheDirs {
+		t.Fatalf("dirCache dirs = %d, want <= %d", len(dc.dirs), maxCacheDirs)
+	}
+
+	// 4. Singleflight fetch context detachment.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	sfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/file/list" {
+			listCalls.Add(1)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			_, _ = w.Write([]byte(`{"success":true,"data":{"items":[{"fileId":"f1","parentFileId":"/","name":"ok.txt","size":1,"type":"file"}]}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer sfSrv.Close()
+	sfClient, err := NewClient(provider.Cloud139Options{
+		Authorization:   "pc:13800138000:tok",
+		PersonalBaseURL: sfSrv.URL,
+		RouteBaseURL:    sfSrv.URL,
+		HTTPClient:      sfSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sfClient.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := sfClient.List(ctx1, "")
+		err1Ch <- err
+	}()
+	<-started
+
+	var (
+		got2 []provider.RemoteEntry
+		err2 error
+		wg   sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got2, err2 = sfClient.List(context.Background(), "")
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+	close(release)
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled caller got %v, want context.Canceled", err)
+	}
+	wg.Wait()
+	if err2 != nil || len(got2) != 1 || got2[0].Name != "ok.txt" {
+		t.Fatalf("peer waiter failed: err=%v entries=%+v", err2, got2)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 singleflight list call, got %d", listCalls.Load())
 	}
 }

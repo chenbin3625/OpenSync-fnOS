@@ -283,8 +283,12 @@ func fetchPCloudAuthTokenAt(
 		return "", classifyPCloudLoginStatus(resp)
 	}
 	if resp.StatusCode >= 500 || result.Result/1000 == 5 {
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 512 {
+			snippet = snippet[:512] + "..."
+		}
 		return "", fmt.Errorf("pcloud login temporarily unavailable: HTTP %d: %s",
-			resp.StatusCode, redactPCloudLoginError(strings.TrimSpace(string(body)), username, password))
+			resp.StatusCode, redactPCloudLoginError(snippet, username, password))
 	}
 	if resp.StatusCode != http.StatusOK || result.Result != 0 {
 		message := strings.TrimSpace(result.ErrorString)
@@ -308,7 +312,7 @@ func fetchPCloudAuthTokenAt(
 
 func classifyPCloudLoginStatus(resp *http.Response) error {
 	return &RateLimitError{
-		RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+		RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		Message:    "pcloud login rate limited: " + strings.TrimSpace(resp.Status),
 	}
 }

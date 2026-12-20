@@ -2139,17 +2139,17 @@ func (f *Fs) copySinglepart(ctx context.Context, remote, dstContainer, dstPath s
 	}
 
 	// Prepare mapped metadata/tags/headers if requested
+	none := azcore.ETagAny
 	options := blob.StartCopyFromURLOptions{
 		Tier: parseTier(f.opt.AccessTier),
+		AccessConditions: &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &none},
+		},
 	}
 	if src.etag != "" {
 		sourceETag := azcore.ETag(src.etag)
-		none := azcore.ETagAny
 		options.SourceModifiedAccessConditions = &blob.SourceModifiedAccessConditions{
 			SourceIfMatch: &sourceETag,
-		}
-		options.AccessConditions = &blob.AccessConditions{
-			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &none},
 		}
 	}
 	var postHeaders *blob.HTTPHeaders

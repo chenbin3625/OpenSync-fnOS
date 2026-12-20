@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -25,8 +24,10 @@ import (
 )
 
 const (
-	pan115QRSessionTTL   = 5 * time.Minute
-	cloud139QRSessionTTL = 5 * time.Minute
+	pan115QRSessionTTL    = 5 * time.Minute
+	cloud139QRSessionTTL  = 5 * time.Minute
+	maxPan115QRSessions   = 16
+	maxCloud139QRSessions = 16
 )
 
 func newTestRemoteHTTPClient(rem store.Remote, proxyURL string, timeout time.Duration) (*http.Client, bool, error) {
@@ -51,12 +52,16 @@ func closeCloud139QRSession(entry cloud139QRSessionEntry) {
 
 func (o *oauthSessionStore) putCloud139QR(sid string, entry cloud139QRSessionEntry) {
 	o.mu.Lock()
-	o.pruneLocked(time.Now())
+	closed := o.pruneLocked(time.Now())
+	closed.cloud139 = append(closed.cloud139, evictOldestSessions(o.cloud139QR, maxCloud139QRSessions, func(e cloud139QRSessionEntry) time.Time {
+		return e.ExpiresAt
+	})...)
 	if prev, exists := o.cloud139QR[sid]; exists {
-		closeCloud139QRSession(prev)
+		closed.cloud139 = append(closed.cloud139, prev)
 	}
 	o.cloud139QR[sid] = entry
 	o.mu.Unlock()
+	closed.close()
 }
 
 func (o *oauthSessionStore) deleteCloud139QR(sid string) {
@@ -85,12 +90,16 @@ func closePan115QRSession(entry pan115QRSessionEntry) {
 
 func (o *oauthSessionStore) putPan115QR(sid string, entry pan115QRSessionEntry) {
 	o.mu.Lock()
-	o.pruneLocked(time.Now())
+	closed := o.pruneLocked(time.Now())
+	closed.pan115 = append(closed.pan115, evictOldestSessions(o.pan115QR, maxPan115QRSessions, func(e pan115QRSessionEntry) time.Time {
+		return e.ExpiresAt
+	})...)
 	if prev, exists := o.pan115QR[sid]; exists {
-		closePan115QRSession(prev)
+		closed.pan115 = append(closed.pan115, prev)
 	}
 	o.pan115QR[sid] = entry
 	o.mu.Unlock()
+	closed.close()
 }
 
 func (o *oauthSessionStore) deletePan115QR(sid string) {
@@ -106,13 +115,6 @@ func (o *oauthSessionStore) deletePan115QR(sid string) {
 // NewCloud189Opener returns a provider.Cloud189Opener backed by the pure-Go Tianyi Cloud 189PC client.
 func NewCloud189Opener() provider.Cloud189Opener {
 	return func(_ context.Context, opts provider.Cloud189Options) (provider.Backend, error) {
-		if opts.HTTPClient == nil {
-			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			opts.HTTPClient = httpClient
-		}
 		return cloud189.NewClient(opts)
 	}
 }
@@ -120,13 +122,6 @@ func NewCloud189Opener() provider.Cloud189Opener {
 // NewCloud139Opener returns a provider.Cloud139Opener backed by the pure-Go China Mobile Cloud Drive client.
 func NewCloud139Opener() provider.Cloud139Opener {
 	return func(_ context.Context, opts provider.Cloud139Options) (provider.Backend, error) {
-		if opts.HTTPClient == nil {
-			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			opts.HTTPClient = httpClient
-		}
 		return cloud139.NewClient(opts)
 	}
 }
@@ -148,13 +143,6 @@ func NewWPSOpener() provider.WPSOpener {
 // NewPan115Opener returns the native 115 client for direct and wrapped connections.
 func NewPan115Opener() provider.Pan115Opener {
 	return func(_ context.Context, opts provider.Pan115Options) (provider.Backend, error) {
-		if opts.HTTPClient == nil {
-			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			opts.HTTPClient = httpClient
-		}
 		return pan115.NewClient(opts)
 	}
 }
@@ -162,13 +150,6 @@ func NewPan115Opener() provider.Pan115Opener {
 // NewAliyunDriveOpener returns a provider.AliyunDriveOpener backed by the pure-Go AliyunDrive Open client.
 func NewAliyunDriveOpener() provider.AliyunDriveOpener {
 	return func(_ context.Context, opts provider.AliyunDriveOptions) (provider.Backend, error) {
-		if opts.HTTPClient == nil {
-			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			opts.HTTPClient = httpClient
-		}
 		return aliyundrive.NewClient(opts)
 	}
 }
@@ -176,13 +157,6 @@ func NewAliyunDriveOpener() provider.AliyunDriveOpener {
 // NewBaiduPanOpener returns a provider.BaiduPanOpener backed by the pure-Go Baidu Netdisk OpenAPI client.
 func NewBaiduPanOpener() provider.BaiduPanOpener {
 	return func(_ context.Context, opts provider.BaiduPanOptions) (provider.Backend, error) {
-		if opts.HTTPClient == nil {
-			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			opts.HTTPClient = httpClient
-		}
 		return baidupan.NewClient(opts)
 	}
 }
@@ -235,9 +209,6 @@ func (s *Server) testCloud189Remote(
 		APIBaseURL:         strings.TrimSpace(rem.Config["api_base_url"]),
 		AuthBaseURL:        strings.TrimSpace(rem.Config["auth_base_url"]),
 		UploadBaseURL:      strings.TrimSpace(rem.Config["upload_base_url"]),
-	}
-	if s.cloud189VerifyOptionsHook != nil {
-		s.cloud189VerifyOptionsHook(&opts)
 	}
 	client, err := cloud189.NewClient(opts)
 	if err != nil {
@@ -384,9 +355,6 @@ func (s *Server) testAliyunDriveRemote(
 		APIBaseURL:         strings.TrimSpace(rem.Config["api_base_url"]),
 		OAuthBaseURL:       strings.TrimSpace(rem.Config["oauth_base_url"]),
 	}
-	if s.aliyundriveVerifyOptionsHook != nil {
-		s.aliyundriveVerifyOptionsHook(&opts)
-	}
 	client, err := aliyundrive.NewClient(opts)
 	if err != nil {
 		return nil, err
@@ -469,7 +437,7 @@ func (s *Server) testBaiduPanRemote(
 		ProxyURL:            proxyURL,
 		InsecureSkipVerify:  insecure,
 		RateLimitQPS:        rem.RateLimitQPS,
-		Pacer:               s.baidupanPacer(rem),
+		Pacer:               s.savedRemotePacer(rem),
 		OnTokenUpdate:       onTokenUpdate,
 		Session:             session,
 		SkipRefresh:         updateCredentials == nil,
@@ -499,23 +467,6 @@ func (s *Server) testBaiduPanRemote(
 	}, nil
 }
 
-func (s *Server) baidupanPacer(rem store.Remote) *provider.AdaptivePacer {
-	if s.factory != nil {
-		return s.factory.PacerForRemote(provider.RemoteSpec{
-			ID:           rem.ID,
-			Revision:     rem.Revision,
-			Driver:       provider.DriverBaiduPan,
-			Config:       rem.Config,
-			RateLimitQPS: rem.RateLimitQPS,
-		})
-	}
-	qps := rem.RateLimitQPS
-	if qps <= 0 {
-		qps = provider.DefaultCapabilities(provider.DriverBaiduPan).DefaultQPS
-	}
-	return provider.NewAdaptivePacer(qps, 0)
-}
-
 func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username      string `json:"username"`
@@ -534,7 +485,7 @@ func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
 		RootFolderID  string `json:"root_folder_id"`
 		ProxyURL      string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -573,9 +524,6 @@ func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
 		HTTPClient:    httpClient,
 		ProxyURL:      proxyURL,
 	}
-	if s.cloud189VerifyOptionsHook != nil {
-		s.cloud189VerifyOptionsHook(&opts)
-	}
 	client, err := cloud189.NewClient(opts)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "CLOUD189_INIT_FAILED", err.Error())
@@ -597,7 +545,7 @@ func (s *Server) handleCloud189Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeData(w, http.StatusOK, map[string]any{
+	writeNoStoreData(w, http.StatusOK, map[string]any{
 		"valid":          true,
 		"account":        res.Account,
 		"login_name":     res.LoginName,
@@ -637,7 +585,7 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 		RootFolderID   string `json:"root_folder_id"`
 		ProxyURL       string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -719,7 +667,7 @@ func (s *Server) handlePan115Verify(w http.ResponseWriter, r *http.Request) {
 			resp["token_expires_at"] = res.TokenExpiresAt.UTC().Format(time.RFC3339)
 		}
 	}
-	writeData(w, http.StatusOK, resp)
+	writeNoStoreData(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePan115QRStart(w http.ResponseWriter, r *http.Request) {
@@ -727,7 +675,7 @@ func (s *Server) handlePan115QRStart(w http.ResponseWriter, r *http.Request) {
 		ClientID string `json:"client_id"`
 		ProxyURL string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -744,8 +692,7 @@ func (s *Server) handlePan115QRStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	passportBase := s.pan115PassportBaseURL
-	sess, err := pan115.StartDeviceAuth(r.Context(), clientID, httpClient, passportBase)
+	sess, err := pan115.StartDeviceAuth(r.Context(), clientID, httpClient, "")
 	if err != nil {
 		httpClient.CloseIdleConnections()
 		writeError(w, http.StatusBadGateway, "PAN115_QR_START_FAILED", err.Error())
@@ -761,11 +708,10 @@ func (s *Server) handlePan115QRStart(w http.ResponseWriter, r *http.Request) {
 
 	sid := ulid.Make().String()
 	s.oauthSessions.putPan115QR(sid, pan115QRSessionEntry{
-		mu:              &sync.Mutex{},
-		Session:         sess,
-		HTTPClient:      httpClient,
-		PassportBaseURL: passportBase,
-		ExpiresAt:       time.Now().Add(pan115QRSessionTTL),
+		mu:         &sync.Mutex{},
+		Session:    sess,
+		HTTPClient: httpClient,
+		ExpiresAt:  time.Now().Add(pan115QRSessionTTL),
 	})
 
 	writeData(w, http.StatusOK, map[string]any{
@@ -834,7 +780,7 @@ func (s *Server) handlePan115QRPoll(w http.ResponseWriter, r *http.Request) {
 		if !res.ExpiresAt.IsZero() {
 			resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
 		}
-		writeData(w, http.StatusOK, resp)
+		writeNoStoreData(w, http.StatusOK, resp)
 	default:
 		writeError(w, http.StatusBadGateway, "PAN115_QR_POLL_FAILED", res.Message)
 	}
@@ -860,7 +806,7 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		RemoveWay     string `json:"remove_way"`
 		ProxyURL      string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -904,9 +850,6 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		HTTPClient:    httpClient,
 		ProxyURL:      proxyURL,
 	}
-	if s.aliyundriveVerifyOptionsHook != nil {
-		s.aliyundriveVerifyOptionsHook(&opts)
-	}
 	client, err := aliyundrive.NewClient(opts)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ALIYUNDRIVE_INIT_FAILED", err.Error())
@@ -928,7 +871,7 @@ func (s *Server) handleAliyunDriveVerify(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeData(w, http.StatusOK, map[string]any{
+	writeNoStoreData(w, http.StatusOK, map[string]any{
 		"valid":             true,
 		"user_id":           res.UserID,
 		"user_name":         res.UserName,
@@ -955,7 +898,7 @@ func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 		DownloadAPI   string  `json:"download_api"`
 		ProxyURL      string  `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1025,7 +968,7 @@ func (s *Server) handleBaiduPanVerify(w http.ResponseWriter, r *http.Request) {
 	if !res.ExpiresAt.IsZero() {
 		resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	writeData(w, http.StatusOK, resp)
+	writeNoStoreData(w, http.StatusOK, resp)
 }
 
 func (s *Server) testCloud139Remote(
@@ -1129,7 +1072,7 @@ func (s *Server) handleCloud139Verify(w http.ResponseWriter, r *http.Request) {
 		RemoveWay     string `json:"remove_way"`
 		ProxyURL      string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1191,14 +1134,17 @@ func (s *Server) handleCloud139Verify(w http.ResponseWriter, r *http.Request) {
 	if !res.ExpiresAt.IsZero() {
 		resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	writeData(w, http.StatusOK, resp)
+	writeNoStoreData(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCloud139QRStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProxyURL string `json:"proxy_url"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeOptionalJSON(w, r, 64<<10, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
 
 	proxyURL := s.resolveProxy(r.Context(), req.ProxyURL)
 	httpClient, err := provider.NewHTTPClient(proxyURL, false, 20*time.Second)
@@ -1300,7 +1246,7 @@ func (s *Server) handleCloud139QRPoll(w http.ResponseWriter, r *http.Request) {
 		if !res.ExpiresAt.IsZero() {
 			resp["token_expires_at"] = res.ExpiresAt.UTC().Format(time.RFC3339)
 		}
-		writeData(w, http.StatusOK, resp)
+		writeNoStoreData(w, http.StatusOK, resp)
 	default:
 		s.oauthSessions.deleteCloud139QR(sid)
 		writeData(w, http.StatusOK, map[string]any{
@@ -1323,7 +1269,7 @@ func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
 		UserAgent string `json:"user_agent"`
 		ProxyURL  string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1384,7 +1330,7 @@ func (s *Server) handleWPSVerify(w http.ResponseWriter, r *http.Request) {
 			"name": group.Name,
 		})
 	}
-	writeData(w, http.StatusOK, map[string]any{
+	writeNoStoreData(w, http.StatusOK, map[string]any{
 		"valid":              true,
 		"mode":               res.Mode,
 		"personal":           res.Personal,

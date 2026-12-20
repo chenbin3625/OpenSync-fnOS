@@ -66,6 +66,7 @@ func (c *Client) createDirectory(ctx context.Context, parent item, name string) 
 		ID string `json:"id"`
 	}
 	createErr := c.home(ctx, "CreateDirectory", params, &data, false)
+	c.invalidateDirCache(parent.RemoteID)
 	if createErr == nil && data.ID != "" {
 		return item{RemoteEntry: provider.RemoteEntry{
 			RemoteID: data.ID, ParentID: parent.RemoteID, Name: name, RelPath: path.Join(parent.RelPath, name), IsDir: true,
@@ -74,7 +75,7 @@ func (c *Client) createDirectory(ctx context.Context, parent item, name string) 
 	if errors.Is(createErr, provider.ErrAuthExpired) || errors.Is(createErr, provider.ErrRateLimited) {
 		return item{}, createErr
 	}
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	checkCtx, cancel := context.WithTimeout(provider.WithFreshMetadata(context.WithoutCancel(ctx)), 10*time.Second)
 	defer cancel()
 	child, err := c.findChild(checkCtx, parent.RemoteID, parent.RelPath, name)
 	if err == nil {
@@ -150,7 +151,8 @@ func (c *Client) delete(ctx context.Context, remotePath string, expected *provid
 	}
 	c.session.MutationMu.Lock()
 	defer c.session.MutationMu.Unlock()
-	entry, err := c.resolve(ctx, rel)
+	freshCtx := provider.WithFreshMetadata(ctx)
+	entry, err := c.resolve(freshCtx, rel)
 	if err != nil {
 		return err
 	}
@@ -159,7 +161,7 @@ func (c *Client) delete(ctx context.Context, remotePath string, expected *provid
 			return fmt.Errorf("%w: %q", provider.ErrRemoteChanged, rel)
 		}
 		if entry.IsDir {
-			children, err := c.listPage(ctx, entry.RemoteID, 0)
+			children, err := c.listPage(freshCtx, entry.RemoteID, 0)
 			if err != nil {
 				return err
 			}
@@ -183,13 +185,18 @@ func (c *Client) deleteItem(ctx context.Context, entry item) error {
 	params := c.fileParams()
 	params["vipLevel"], params["dirList"], params["fileList"] = "0", dirs, files
 	err := c.home(ctx, "DeleteFile", params, nil, false)
+	if entry.IsDir {
+		c.invalidateDirCache(entry.ParentID, entry.RemoteID)
+	} else {
+		c.invalidateDirCache(entry.ParentID)
+	}
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, provider.ErrAuthExpired) || errors.Is(err, provider.ErrRateLimited) {
 		return err
 	}
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	checkCtx, cancel := context.WithTimeout(provider.WithFreshMetadata(context.WithoutCancel(ctx)), 10*time.Second)
 	defer cancel()
 	entries, listErr := c.listByID(checkCtx, entry.ParentID, parentPath(entry.RelPath))
 	if listErr != nil {
@@ -217,16 +224,17 @@ func (c *Client) Move(ctx context.Context, srcPath, dstPath string) error {
 	}
 	c.session.MutationMu.Lock()
 	defer c.session.MutationMu.Unlock()
-	entry, err := c.resolve(ctx, src)
+	freshCtx := provider.WithFreshMetadata(ctx)
+	entry, err := c.resolve(freshCtx, src)
 	if err != nil || src == dst {
 		return err
 	}
-	dest, err := c.mkdir(ctx, parentPath(dst))
+	dest, err := c.mkdir(freshCtx, parentPath(dst))
 	if err != nil {
 		return err
 	}
 	name := path.Base(dst)
-	old, err := c.findChild(ctx, dest.RemoteID, dest.RelPath, name)
+	old, err := c.findChild(freshCtx, dest.RemoteID, dest.RelPath, name)
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return err
 	}
@@ -280,6 +288,7 @@ func (c *Client) renameItem(ctx context.Context, entry item, name string) error 
 	}
 	params["type"], params["fileType"], params["id"], params["name"] = kind, fileType, entry.RemoteID, name
 	err := c.home(ctx, "RenameFileOrDirectory", params, nil, false)
+	c.invalidateDirCache(entry.ParentID)
 	return c.checkPlacement(ctx, err, entry, entry.ParentID, parentPath(entry.RelPath), name)
 }
 
@@ -293,6 +302,7 @@ func (c *Client) moveItem(ctx context.Context, entry, dest item) error {
 		params["fromFamilyId"], params["familyId"] = c.familyID, c.familyID
 	}
 	err := c.home(ctx, "MoveFile", params, nil, false)
+	c.invalidateDirCache(entry.ParentID, dest.RemoteID)
 	return c.checkPlacement(ctx, err, entry, dest.RemoteID, dest.RelPath, entry.Name)
 }
 
@@ -301,7 +311,7 @@ func (c *Client) checkPlacement(ctx context.Context, opErr error, entry item, de
 	if opErr == nil || errors.Is(opErr, provider.ErrAuthExpired) || errors.Is(opErr, provider.ErrRateLimited) {
 		return opErr
 	}
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	checkCtx, cancel := context.WithTimeout(provider.WithFreshMetadata(context.WithoutCancel(ctx)), 10*time.Second)
 	defer cancel()
 	found, err := c.findChild(checkCtx, destID, destPath, name)
 	if err == nil && found.RemoteID == entry.RemoteID {
@@ -334,7 +344,7 @@ func (c *Client) publish(ctx context.Context, entry, old item, name string) erro
 		old.Name, old.RelPath = backup, path.Join(dir, backup)
 	}
 	publishErr := c.renameItem(ctx, entry, name)
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	cleanupCtx, cancel := context.WithTimeout(provider.WithFreshMetadata(context.WithoutCancel(ctx)), 15*time.Second)
 	defer cancel()
 	if publishErr != nil {
 		if old.RemoteID == "" {

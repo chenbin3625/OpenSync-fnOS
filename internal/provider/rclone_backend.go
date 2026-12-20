@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -55,6 +56,7 @@ type RcloneBackend struct {
 	httpPaced          bool
 	nutstore           bool
 	copyThenDelete     bool
+	transportWrapper   func(http.RoundTripper) http.RoundTripper
 	caps               Capabilities
 	delta              DeltaProvider
 	onClose            func() error
@@ -88,14 +90,41 @@ func NewRcloneBackend(
 	onClose func() error,
 ) *RcloneBackend {
 	caps := computeCapabilities(driver, rfs, cryptEnabled, compressionEnabled, rateLimitQPS)
-	if cryptEnabled || compressionEnabled {
-		delta = nil
-	}
 	var pacer *AdaptivePacer
 	if rateLimitQPS > 0 {
 		pacer = NewAdaptivePacer(rateLimitQPS, max(caps.DefaultConcurrency*2, 4))
 	}
-	return &RcloneBackend{
+	return newRcloneBackendWithPacer(
+		driver,
+		rfs,
+		cryptEnabled,
+		compressionEnabled,
+		proxyURL,
+		insecureSkipVerify,
+		rateLimitQPS,
+		pacer,
+		delta,
+		onClose,
+	)
+}
+
+func newRcloneBackendWithPacer(
+	driver DriverType,
+	rfs fs.Fs,
+	cryptEnabled bool,
+	compressionEnabled bool,
+	proxyURL string,
+	insecureSkipVerify bool,
+	rateLimitQPS float64,
+	pacer *AdaptivePacer,
+	delta DeltaProvider,
+	onClose func() error,
+) *RcloneBackend {
+	caps := computeCapabilities(driver, rfs, cryptEnabled, compressionEnabled, rateLimitQPS)
+	if cryptEnabled || compressionEnabled {
+		delta = nil
+	}
+	b := &RcloneBackend{
 		driver:             driver,
 		rfs:                rfs,
 		cryptEnabled:       cryptEnabled,
@@ -109,6 +138,23 @@ func NewRcloneBackend(
 		delta:              delta,
 		onClose:            onClose,
 	}
+	b.rebuildTransportWrapper()
+	return b
+}
+
+func (b *RcloneBackend) rebuildTransportWrapper() {
+	if b == nil {
+		return
+	}
+	if b.httpPaced && !b.nutstore && b.pacer != nil && usesRcloneHTTP(b.driver) {
+		driver := b.driver
+		pacer := b.pacer
+		b.transportWrapper = func(base http.RoundTripper) http.RoundTripper {
+			return pacedRcloneTransport{base: base, driver: driver, pacer: pacer}
+		}
+		return
+	}
+	b.transportWrapper = nil
 }
 
 // SetPacer attaches a shared account-level AdaptivePacer to this RcloneBackend.
@@ -120,6 +166,7 @@ func (b *RcloneBackend) SetPacer(pacer *AdaptivePacer) {
 	if pacer != nil {
 		b.caps.DefaultQPS = pacer.BaseQPS()
 	}
+	b.rebuildTransportWrapper()
 }
 
 // Pacer returns the AdaptivePacer governing this backend, if any.
@@ -329,11 +376,13 @@ func unsupportedBatchMoveResults(n int) []BatchMoveResult {
 }
 
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
-	ctx = buildRcloneContext(ctx, b.proxyURL, b.insecureSkipVerify)
-	if b.httpPaced && !b.nutstore && usesRcloneHTTP(b.driver) {
-		ctx = withRcloneHTTPPacer(ctx, b.driver, b.pacer)
+	rctx, ci := fs.AddConfig(ctx)
+	ci.HTTPProxy = b.proxyURL
+	ci.InsecureSkipVerify = b.insecureSkipVerify
+	if b.transportWrapper != nil {
+		ci.HTTPTransportWrapper = b.transportWrapper
 	}
-	return ctx
+	return rctx
 }
 
 // buildRcloneContext carries the transport settings for a single connection.
@@ -378,36 +427,50 @@ func (t pacedRcloneTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		return resp, err
 	}
 	retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	limited := resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusServiceUnavailable && retryAfter > 0)
-	if t.driver == DriverDropbox && resp.StatusCode == http.StatusTooManyRequests {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		restoreResponseBody(resp, body)
-		if hinted := dropboxRetryAfter(body); hinted > retryAfter {
-			retryAfter = hinted
+	var limitErr *RateLimitError
+	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusServiceUnavailable && retryAfter > 0) {
+		if t.driver == DriverDropbox && resp.StatusCode == http.StatusTooManyRequests {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+			restoreResponseBody(resp, body)
+			if hinted := dropboxRetryAfter(body); hinted > retryAfter {
+				retryAfter = hinted
+			}
 		}
-	}
-	if !limited && t.driver == DriverDropbox && resp.StatusCode == http.StatusConflict {
+		limitErr = &RateLimitError{
+			RetryAfter: retryAfter,
+			Message:    fmt.Sprintf("%s HTTP %d", t.driver, resp.StatusCode),
+		}
+	} else if t.driver == DriverDropbox && resp.StatusCode == http.StatusConflict {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		restoreResponseBody(resp, body)
 		msg := strings.ToLower(string(body))
-		limited = strings.Contains(msg, "too_many_write_operations") || strings.Contains(msg, "too_many_requests")
-	}
-	if t.driver == DriverGDrive && resp.StatusCode == http.StatusForbidden {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		limited = isGoogleDriveQuotaError(body)
+		if strings.Contains(msg, "too_many_write_operations") || strings.Contains(msg, "too_many_requests") {
+			limitErr = &RateLimitError{
+				RetryAfter: retryAfter,
+				Message:    fmt.Sprintf("%s HTTP %d", t.driver, resp.StatusCode),
+			}
+		}
+	} else if t.driver == DriverGDrive && resp.StatusCode == http.StatusForbidden {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		restoreResponseBody(resp, body)
+		limitErr = gdriveResponseRateLimit(resp, body)
 	}
-	if limited {
-		_ = resp.Body.Close()
-		return nil, t.pacer.RecordRateLimit(&RateLimitError{
-			RetryAfter: retryAfter,
-			Message:    fmt.Sprintf("%s HTTP %d", t.driver, resp.StatusCode),
-		})
+	if limitErr != nil {
+		drainAndClose(resp.Body)
+		return nil, t.pacer.RecordRateLimit(limitErr)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		t.pacer.OnSuccess()
 	}
 	return resp, nil
+}
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, body, 64<<10)
+	_ = body.Close()
 }
 
 func restoreResponseBody(resp *http.Response, body []byte) {
@@ -427,23 +490,6 @@ func dropboxRetryAfter(body []byte) time.Duration {
 		return 0
 	}
 	return time.Duration(payload.Error.RetryAfter) * time.Second
-}
-
-func isGoogleDriveQuotaError(body []byte) bool {
-	var envelope struct {
-		Error struct {
-			Errors []struct{ Reason string }
-		}
-	}
-	if json.Unmarshal(body, &envelope) != nil {
-		return false
-	}
-	for _, item := range envelope.Error.Errors {
-		if item.Reason == "rateLimitExceeded" || item.Reason == "userRateLimitExceeded" {
-			return true
-		}
-	}
-	return false
 }
 
 // List enumerates direct children under remotePath.
@@ -507,8 +553,19 @@ func (b *RcloneBackend) Stat(ctx context.Context, remotePath string) (RemoteEntr
 	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
 		return RemoteEntry{}, b.recordPacerOutcome(ClassifyError(err))
 	}
+	if errors.Is(err, fs.ErrorObjectNotFound) && b.reliableObjectNotFound() {
+		b.recordPacerOutcome(nil)
+		return RemoteEntry{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
+	}
 
-	// Fallback: inspect parent directory listing for directory metadata.
+	return b.statInParent(ctx, rctx, rel)
+}
+
+func (b *RcloneBackend) reliableObjectNotFound() bool {
+	return !b.cryptEnabled && !b.compressionEnabled && unwrapProviderFs(b.rfs) != nil
+}
+
+func (b *RcloneBackend) statInParent(ctx, rctx context.Context, rel string) (RemoteEntry, error) {
 	if err := b.waitPacer(ctx); err != nil {
 		return RemoteEntry{}, err
 	}
@@ -707,7 +764,8 @@ func (b *RcloneBackend) DeleteIfUnchanged(ctx context.Context, remotePath string
 	ctx = WithFreshMetadata(ctx)
 
 	if expected.IsDir {
-		current, err := b.Stat(ctx, rel)
+		rctx := b.withConfig(ctx)
+		current, err := b.statInParent(ctx, rctx, rel)
 		if err != nil {
 			return err
 		}
@@ -724,7 +782,6 @@ func (b *RcloneBackend) DeleteIfUnchanged(ctx context.Context, remotePath string
 		if err := b.waitPacer(ctx); err != nil {
 			return err
 		}
-		rctx := b.withConfig(ctx)
 		rmErr := b.retryTransientAuth(ctx, func() error {
 			return b.rfs.Rmdir(rctx, rel)
 		})
@@ -756,7 +813,10 @@ func (b *RcloneBackend) DeleteIfUnchanged(ctx context.Context, remotePath string
 		}
 		if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
 			b.recordPacerOutcome(nil)
-			if _, statErr := b.Stat(ctx, rel); statErr == nil {
+			if errors.Is(err, fs.ErrorDirNotFound) || b.reliableObjectNotFound() {
+				return fmt.Errorf("%w: %s", ErrNotFound, rel)
+			}
+			if _, statErr := b.statInParent(ctx, rctx, rel); statErr == nil {
 				return fmt.Errorf("%w: %q", ErrRemoteChanged, rel)
 			} else {
 				return statErr
@@ -910,38 +970,57 @@ func (b *RcloneBackend) MoveIfUnchanged(ctx context.Context, srcPath, dstPath st
 	if srcRel == dstRel {
 		return nil
 	}
-	current, err := b.Stat(ctx, srcRel)
-	if err != nil {
-		return err
-	}
-	if hasRemoteVersionExpectation(expected) {
-		if !MatchesRemoteVersion(expected, current) {
-			return fmt.Errorf("%w: %s", ErrRemoteChanged, srcRel)
-		}
-	}
-	if _, err := b.Stat(ctx, dstRel); err == nil {
-		return fmt.Errorf("%w: destination %s already exists", ErrRemoteChanged, dstRel)
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-
 	rctx := b.withConfig(ctx)
-	if current.IsDir {
-		return b.moveDirByCopy(ctx, rctx, srcRel, dstRel)
+	if err := b.waitPacer(ctx); err != nil {
+		return err
 	}
 	var obj fs.Object
-	if err := b.retryTransientAuth(ctx, func() error {
+	err := b.retryTransientAuth(ctx, func() error {
 		var objErr error
 		obj, objErr = b.rfs.NewObject(rctx, srcRel)
 		return objErr
-	}); err != nil {
+	})
+	if err == nil {
+		b.recordPacerOutcome(nil)
+		current := b.objectToRemoteEntry(rctx, obj)
+		if hasRemoteVersionExpectation(expected) && !MatchesRemoteVersion(expected, current) {
+			return fmt.Errorf("%w: %s", ErrRemoteChanged, srcRel)
+		}
+		if _, statErr := b.Stat(ctx, dstRel); statErr == nil {
+			return fmt.Errorf("%w: destination %s already exists", ErrRemoteChanged, dstRel)
+		} else if !errors.Is(statErr, ErrNotFound) {
+			return statErr
+		}
+		pinETag := expected.ETag
+		if pinETag == "" {
+			pinETag = current.ETag
+		}
+		return b.moveFileByCopy(ctx, rctx, obj, dstRel, pinETag)
+	}
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		b.recordPacerOutcome(nil)
+		return fmt.Errorf("%w: %s", ErrNotFound, srcRel)
+	}
+	if !errors.Is(err, fs.ErrorIsDir) && !errors.Is(err, fs.ErrorObjectNotFound) {
 		return b.recordPacerOutcome(ClassifyError(err))
 	}
-	pinETag := expected.ETag
-	if pinETag == "" {
-		pinETag = current.ETag
+	if errors.Is(err, fs.ErrorObjectNotFound) && b.reliableObjectNotFound() {
+		b.recordPacerOutcome(nil)
+		return fmt.Errorf("%w: %s", ErrNotFound, srcRel)
 	}
-	return b.moveFileByCopy(ctx, rctx, obj, dstRel, pinETag)
+	current, statErr := b.statInParent(ctx, rctx, srcRel)
+	if statErr != nil {
+		return statErr
+	}
+	if hasRemoteVersionExpectation(expected) && !MatchesRemoteVersion(expected, current) {
+		return fmt.Errorf("%w: %s", ErrRemoteChanged, srcRel)
+	}
+	if _, statErr := b.Stat(ctx, dstRel); statErr == nil {
+		return fmt.Errorf("%w: destination %s already exists", ErrRemoteChanged, dstRel)
+	} else if !errors.Is(statErr, ErrNotFound) {
+		return statErr
+	}
+	return b.moveDirByCopy(ctx, rctx, srcRel, dstRel)
 }
 
 type rcloneETagObject interface {
@@ -981,8 +1060,12 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 	if dstRel == srcRel || strings.HasPrefix(dstRel, srcRel+"/") {
 		return fmt.Errorf("cannot move directory %q into itself", srcRel)
 	}
+	type dirCopyFile struct {
+		rel string
+		obj fs.Object
+	}
 	var dirs []string
-	var files []string
+	var files []dirCopyFile
 	filesByRemote := make(map[string]struct {
 		object     fs.Object
 		sourceETag string
@@ -1005,7 +1088,8 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 				}
 				continue
 			}
-			files = append(files, rel)
+			obj, _ := de.(fs.Object)
+			files = append(files, dirCopyFile{rel: rel, obj: obj})
 		}
 		return nil
 	}
@@ -1026,20 +1110,24 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 
 	// Copy all files. Any failure aborts before source deletion.
 	for _, file := range files {
-		obj, err := b.rfs.NewObject(rctx, file)
-		if err != nil {
-			return b.recordPacerOutcome(ClassifyError(err))
+		obj := file.obj
+		if obj == nil {
+			var err error
+			obj, err = b.rfs.NewObject(rctx, file.rel)
+			if err != nil {
+				return b.recordPacerOutcome(ClassifyError(err))
+			}
 		}
 		versioned, ok := obj.(rcloneETagObject)
 		if !ok || strings.TrimSpace(versioned.ETag()) == "" {
-			return fmt.Errorf("%w: Azure source ETag is unavailable for %s", ErrUnsupported, file)
+			return fmt.Errorf("%w: Azure source ETag is unavailable for %s", ErrUnsupported, file.rel)
 		}
 		sourceETag := versioned.ETag()
-		target := dstRel + strings.TrimPrefix(file, srcRel)
+		target := dstRel + strings.TrimPrefix(file.rel, srcRel)
 		if _, err := b.rfs.Features().Copy(rctx, obj, target); err != nil {
 			return b.recordPacerOutcome(classifyAzureConditionalError(err))
 		}
-		filesByRemote[file] = struct {
+		filesByRemote[file.rel] = struct {
 			object     fs.Object
 			sourceETag string
 		}{object: obj, sourceETag: sourceETag}
@@ -1047,16 +1135,16 @@ func (b *RcloneBackend) moveDirByCopy(ctx context.Context, rctx context.Context,
 
 	// Delete source files, then directories bottom-up, then the root.
 	for _, file := range files {
-		moveState, ok := filesByRemote[file]
+		moveState, ok := filesByRemote[file.rel]
 		if !ok {
-			return b.recordPacerOutcome(fmt.Errorf("%w: missing conditional source state for %s", ErrRecoveryRequired, file))
+			return b.recordPacerOutcome(fmt.Errorf("%w: missing conditional source state for %s", ErrRecoveryRequired, file.rel))
 		}
 		versioned, ok := moveState.object.(rcloneETagObject)
 		if !ok {
-			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file, ErrUnsupported))
+			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file.rel, ErrUnsupported))
 		}
 		if err := versioned.RemoveIfETag(rctx, moveState.sourceETag); err != nil {
-			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file, classifyAzureConditionalError(err)))
+			return b.recordPacerOutcome(recoveryAfterCopy("delete source file "+file.rel, classifyAzureConditionalError(err)))
 		}
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
@@ -1112,9 +1200,14 @@ func (b *RcloneBackend) TestConnection(ctx context.Context) error {
 // Close shuts down the underlying rclone Fs (if it implements Shutdown) and releases resources.
 func (b *RcloneBackend) Close() error {
 	var firstErr error
+	if closer, ok := b.delta.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			firstErr = err
+		}
+	}
 	if b.rfs != nil {
 		if feats := b.rfs.Features(); feats != nil && feats.Shutdown != nil {
-			if err := feats.Shutdown(context.Background()); err != nil {
+			if err := feats.Shutdown(context.Background()); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -1243,6 +1336,23 @@ func unwrapObject(o fs.Object) fs.Object {
 	return cur
 }
 
+var (
+	quickXorHashType = sync.OnceValue(func() hash.Type {
+		var ht hash.Type
+		if err := ht.Set("quickxor"); err != nil {
+			return hash.None
+		}
+		return ht
+	})
+	dropboxHashType = sync.OnceValue(func() hash.Type {
+		var ht hash.Type
+		if err := ht.Set("dropbox"); err != nil {
+			return hash.None
+		}
+		return ht
+	})
+)
+
 func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (HashAlgo, string) {
 	if obj == nil {
 		return HashNone, ""
@@ -1260,11 +1370,8 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 
 	switch driver {
 	case DriverOneDrive:
-		var qx hash.Type
-		if err := qx.Set("quickxor"); err == nil {
-			if algo, h, ok := tryHash(qx, HashQuickXor); ok {
-				return algo, h
-			}
+		if algo, h, ok := tryHash(quickXorHashType(), HashQuickXor); ok {
+			return algo, h
 		}
 		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
 			return algo, h
@@ -1289,11 +1396,8 @@ func extractObjectHash(ctx context.Context, obj fs.Object, driver DriverType) (H
 			return algo, h
 		}
 	case DriverDropbox:
-		var dropboxHash hash.Type
-		if err := dropboxHash.Set("dropbox"); err == nil {
-			if algo, h, ok := tryHash(dropboxHash, HashDropbox); ok {
-				return algo, h
-			}
+		if algo, h, ok := tryHash(dropboxHashType(), HashDropbox); ok {
+			return algo, h
 		}
 	case DriverPan115, DriverAliyunDrive:
 		if algo, h, ok := tryHash(hash.SHA1, HashSHA1); ok {
@@ -1514,7 +1618,7 @@ func parseHTTPStatusError(resp *http.Response, body []byte, op string) error {
 		return fmt.Errorf("%w: %s HTTP 401: %s", ErrAuthExpired, op, msg)
 	case http.StatusTooManyRequests:
 		return &RateLimitError{
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    fmt.Sprintf("%s HTTP 429: %s", op, msg),
 		}
 	case http.StatusNotFound:
@@ -1522,10 +1626,6 @@ func parseHTTPStatusError(resp *http.Response, body []byte, op string) error {
 	default:
 		return fmt.Errorf("%s failed with HTTP %d: %s", op, resp.StatusCode, msg)
 	}
-}
-
-func parseRetryAfterHeader(val string, now time.Time) time.Duration {
-	return ParseRetryAfter(val, now)
 }
 
 func normalizeRemotePath(p string) string {

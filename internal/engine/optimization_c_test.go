@@ -260,14 +260,14 @@ func TestTransferSpaceDownloadKeepsOriginalAfterWriteExhaustion(t *testing.T) {
 	}
 	defer root.Close()
 	backend := &cUnknownSizeBackend{newMockBackend(provider.Capabilities{})}
-	backend.seedFile("photo", bytes.Repeat([]byte("N"), 64<<10), time.Now())
+	backend.seedFile("photo", bytes.Repeat([]byte("N"), 512<<10), time.Now())
 	executor := NewExecutor(newMockStateStore(), nil, nil, nil, nil, nil)
 	var readings atomic.Int32
 	executor.capacity.sample = func(dir *os.File) (uint64, int64, error) {
-		if readings.Add(1) > 2 {
-			return 1, 0, nil
+		if readings.Add(1) <= 1 {
+			return 1, 256 << 10, nil
 		}
-		return 1, 1 << 20, nil
+		return 1, 0, nil
 	}
 	run := &RunRecord{ID: "capacity-run"}
 	task := TaskSpec{ID: "capacity-task", Mode: ModeDownloadOnly, LocalPath: dir}

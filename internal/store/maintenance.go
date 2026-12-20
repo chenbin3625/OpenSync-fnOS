@@ -41,9 +41,6 @@ type DailyStats struct {
 	BytesDown     int64 `json:"bytes_down"`
 }
 
-// TodayStats is an alias for DailyStats.
-type TodayStats = DailyStats
-
 // RemotesSummary summarizes configured remotes grouped by health status.
 type RemotesSummary struct {
 	Total       int `json:"total"`
@@ -58,6 +55,7 @@ type RemotesSummary struct {
 // or mode changes) overlaps a task on another remote where either task writes locally.
 func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	t.LocalPath = NormalizeLocalPath(t.LocalPath)
+	t.RemotePath = NormalizeRemotePath(t.RemotePath)
 	if t.LocalPath == "" {
 		return errors.New("源目录不能为空")
 	}
@@ -72,16 +70,7 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	}
 	t.Priority = priority
 	mirror := applyMirrorTaskPolicies(&t)
-	if t.ConflictPolicy == "" {
-		t.ConflictPolicy = "keep_both_rename_local"
-	}
 	normalizeTaskCommonDefaults(&t)
-	if t.BandwidthUpKBps < 0 {
-		t.BandwidthUpKBps = 0
-	}
-	if t.BandwidthDownKBps < 0 {
-		t.BandwidthDownKBps = 0
-	}
 	rulesJSON, err := json.Marshal(t.IgnoreRules)
 	if err != nil {
 		return fmt.Errorf("marshal ignore rules: %w", err)
@@ -120,7 +109,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 	if err := ValidateTaskLocalPathTx(ctx, tx, remoteID, t.LocalPath, t.Mode, t.ID, crossRemote); err != nil {
 		return err
 	}
-	if NormalizeRemotePath(oldRemotePath) != NormalizeRemotePath(t.RemotePath) || oldMode != t.Mode {
+	normalizedOldRemotePath := NormalizeRemotePath(oldRemotePath)
+	if normalizedOldRemotePath != t.RemotePath || oldMode != t.Mode {
 		if err := ValidateTaskRemotePathTx(ctx, tx, remoteID, t.RemotePath, t.Mode, t.ID); err != nil {
 			return err
 		}
@@ -132,16 +122,16 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		if lastSyncAt > 0 {
 			return ErrCompressionLayoutLocked
 		}
-		var baselineCount int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tree_baseline WHERE task_id = ?`, t.ID).Scan(&baselineCount); err != nil {
-			return fmt.Errorf("count baseline for %s: %w", t.ID, err)
+		var hasBaseline int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tree_baseline WHERE task_id = ?)`, t.ID).Scan(&hasBaseline); err != nil {
+			return fmt.Errorf("check baseline for %s: %w", t.ID, err)
 		}
-		if baselineCount > 0 {
+		if hasBaseline != 0 {
 			return ErrCompressionLayoutLocked
 		}
 	}
 
-	rootChanged := oldLocalPath != t.LocalPath || oldRemotePath != t.RemotePath
+	rootChanged := oldLocalPath != t.LocalPath || normalizedOldRemotePath != t.RemotePath
 	scopeChanged := rootChanged || layoutChanged || oldIgnoreRules != string(rulesJSON) ||
 		!slices.Equal(decodeExcludedCategories(oldCategories), t.ExcludedCategories) ||
 		oldMinFileSizeBytes != t.MinFileSizeBytes || oldMaxFileSizeBytes != t.MaxFileSizeBytes ||
@@ -209,8 +199,8 @@ func (s *Store) UpdateTask(ctx context.Context, t SyncTask) error {
 		t.CompressionMode,
 		t.CompressionLevel,
 		boolToInt(t.NormalizeNFC),
-		mirror && (scopeChanged || mirrorModeChanged),
-		mirror,
+		boolToInt(mirror && (scopeChanged || mirrorModeChanged)),
+		boolToInt(mirror),
 		boolToInt(t.Enabled),
 		now,
 		t.ID,
@@ -287,7 +277,7 @@ func (s *Store) SearchTransferLogs(ctx context.Context, f LogFilter) (LogSearchP
 
 	whereClause, baseArgs := f.whereClause()
 	page := LogSearchPage{
-		Items: make([]TransferLog, 0),
+		Items: make([]TransferLog, 0, limit+1),
 	}
 
 	// Count total matching entries without cursor constraint.
@@ -374,7 +364,7 @@ func (s *Store) TransferStatsForDay(ctx context.Context, day time.Time) (DailySt
 }
 
 // TodayTransferStatsByRemote aggregates today's transfer counts and bytes grouped by remote_id.
-func (s *Store) TodayTransferStatsByRemote(ctx context.Context) (map[string]TodayStats, error) {
+func (s *Store) TodayTransferStatsByRemote(ctx context.Context) (map[string]DailyStats, error) {
 	now := time.Now()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
 
@@ -396,10 +386,10 @@ func (s *Store) TodayTransferStatsByRemote(ctx context.Context) (map[string]Toda
 	}
 	defer rows.Close()
 
-	res := make(map[string]TodayStats)
+	res := make(map[string]DailyStats)
 	for rows.Next() {
 		var remoteID string
-		var stats TodayStats
+		var stats DailyStats
 		if err := rows.Scan(
 			&remoteID,
 			&stats.UploadedCnt,
@@ -488,9 +478,43 @@ func (s *Store) ClearSyncRuns(ctx context.Context, taskID, remoteID string) (int
 	return res.RowsAffected()
 }
 
+const (
+	cleanupChunkSize        = 5000
+	auditRunKeepPerTask     = 50
+)
+
+func (s *Store) execChunkedDelete(ctx context.Context, label, query string, args ...any) (int64, error) {
+	var total int64
+	for {
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			return total, fmt.Errorf("begin %s: %w", label, err)
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			_ = tx.Rollback()
+			return total, fmt.Errorf("%s: %w", label, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			_ = tx.Rollback()
+			return total, fmt.Errorf("rows affected for %s: %w", label, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return total, fmt.Errorf("commit %s: %w", label, err)
+		}
+		total += affected
+		if affected < cleanupChunkSize {
+			return total, nil
+		}
+	}
+}
+
 // CleanupOldRecords purges transfer_logs and finished sync_runs older than
-// logRetentionDays, then trims each table to maxEntries newest rows.
-// In-flight sync_runs (status = 'running') are never deleted.
+// logRetentionDays, trims each table to maxEntries newest rows, and prunes
+// expired audit_runs (keeping the newest 50 per task) and resolved notification_events.
+// Deletes run in 5,000-row transactions. In-flight sync_runs (status = 'running')
+// and their transfer_logs are never deleted.
 func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntries int) (logsDeleted int64, runsDeleted int64, err error) {
 	if logRetentionDays < 1 {
 		logRetentionDays = 30
@@ -502,64 +526,102 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntr
 	}
 	cutoff := time.Now().Unix() - int64(logRetentionDays)*86400
 
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, fmt.Errorf("begin cleanup old records: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	logRes, err := tx.ExecContext(ctx, `DELETE FROM transfer_logs WHERE created_at < ?;`, cutoff)
-	if err != nil {
-		return 0, 0, fmt.Errorf("cleanup old transfer_logs: %w", err)
-	}
-	logsDeleted, _ = logRes.RowsAffected()
-	trimLogs, err := tx.ExecContext(ctx, `
+	delLogs, err := s.execChunkedDelete(ctx, "cleanup old transfer_logs", `
 		DELETE FROM transfer_logs
 		WHERE id IN (
 			SELECT id FROM transfer_logs
-			ORDER BY created_at DESC, id DESC
-			LIMIT -1 OFFSET ?
+			WHERE created_at < ?
+			  AND NOT EXISTS (SELECT 1 FROM sync_runs WHERE id = transfer_logs.run_id AND status = 'running')
+			LIMIT ?
 		);
-	`, maxEntries)
+	`, cutoff, cleanupChunkSize)
 	if err != nil {
-		return 0, 0, fmt.Errorf("trim transfer_logs: %w", err)
+		return 0, 0, err
 	}
-	if trimmed, _ := trimLogs.RowsAffected(); trimmed > 0 {
-		logsDeleted += trimmed
-	}
+	logsDeleted += delLogs
 
-	runRes, err := tx.ExecContext(ctx, `
-		DELETE FROM sync_runs
-		WHERE status != 'running'
-		  AND `+resumableRunGuardSQL+`
-		  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?));
-	`, cutoff, cutoff)
+	trimLogs, err := s.execChunkedDelete(ctx, "trim transfer_logs", `
+		DELETE FROM transfer_logs
+		WHERE id IN (
+			SELECT id FROM transfer_logs
+			WHERE id NOT IN (
+				SELECT id FROM transfer_logs
+				ORDER BY created_at DESC, id DESC
+				LIMIT ?
+			)
+			  AND NOT EXISTS (SELECT 1 FROM sync_runs WHERE id = transfer_logs.run_id AND status = 'running')
+			LIMIT ?
+		);
+	`, maxEntries, cleanupChunkSize)
 	if err != nil {
-		return 0, 0, fmt.Errorf("cleanup old sync_runs: %w", err)
+		return logsDeleted, 0, err
 	}
-	runsDeleted, _ = runRes.RowsAffected()
-	trimRuns, err := tx.ExecContext(ctx, `
+	logsDeleted += trimLogs
+
+	delRuns, err := s.execChunkedDelete(ctx, "cleanup old sync_runs", `
 		DELETE FROM sync_runs
-		WHERE status != 'running'
-		  AND `+resumableRunGuardSQL+`
-		  AND id IN (
+		WHERE id IN (
 			SELECT id FROM sync_runs
 			WHERE status != 'running'
 			  AND `+resumableRunGuardSQL+`
-			ORDER BY started_at DESC, id DESC
-			LIMIT -1 OFFSET ?
-		  );
-	`, maxEntries)
+			  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?))
+			LIMIT ?
+		);
+	`, cutoff, cutoff, cleanupChunkSize)
 	if err != nil {
-		return 0, 0, fmt.Errorf("trim sync_runs: %w", err)
+		return logsDeleted, 0, err
 	}
-	if trimmed, _ := trimRuns.RowsAffected(); trimmed > 0 {
-		runsDeleted += trimmed
+	runsDeleted += delRuns
+
+	trimRuns, err := s.execChunkedDelete(ctx, "trim sync_runs", `
+		DELETE FROM sync_runs
+		WHERE id IN (
+			SELECT id FROM sync_runs
+			WHERE status != 'running'
+			  AND `+resumableRunGuardSQL+`
+			  AND id NOT IN (
+				SELECT id FROM sync_runs
+				WHERE status != 'running'
+				  AND `+resumableRunGuardSQL+`
+				ORDER BY started_at DESC, id DESC
+				LIMIT ?
+			  )
+			LIMIT ?
+		);
+	`, maxEntries, cleanupChunkSize)
+	if err != nil {
+		return logsDeleted, runsDeleted, err
+	}
+	runsDeleted += trimRuns
+
+	if _, err := s.execChunkedDelete(ctx, "cleanup old audit_runs", `
+		DELETE FROM audit_runs
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id, status, finished_at, started_at,
+				       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, id DESC) AS rn
+				FROM audit_runs
+			)
+			WHERE rn > ?
+			  AND status != 'running'
+			  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?))
+			LIMIT ?
+		);
+	`, auditRunKeepPerTask, cutoff, cutoff, cleanupChunkSize); err != nil {
+		return logsDeleted, runsDeleted, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, 0, fmt.Errorf("commit cleanup old records: %w", err)
+	if _, err := s.execChunkedDelete(ctx, "cleanup resolved notification_events", `
+		DELETE FROM notification_events
+		WHERE id IN (
+			SELECT id FROM notification_events
+			WHERE status = 'resolved' AND updated_at < ?
+			LIMIT ?
+		);
+	`, cutoff, cleanupChunkSize); err != nil {
+		return logsDeleted, runsDeleted, err
 	}
+
 	return logsDeleted, runsDeleted, nil
 }
 
@@ -571,7 +633,8 @@ func (s *Store) ListRecentRunsAll(ctx context.Context, limit int) ([]SyncRun, er
 	return s.ListSyncRuns(ctx, "", limit)
 }
 
+var likePatternEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func escapeLikePattern(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return r.Replace(s)
+	return likePatternEscaper.Replace(s)
 }

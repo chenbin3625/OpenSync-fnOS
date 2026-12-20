@@ -85,16 +85,11 @@ func auditRunMode(mode string) string {
 
 func (s *Store) CreateAuditRun(ctx context.Context, run AuditRun) error {
 	_, err := s.writeDB.ExecContext(ctx, `
-		INSERT INTO audit_runs(
-			id, task_id, trigger_type, status, total_files, processed_files,
-			matched_files, mismatch_files, unverifiable_files, skipped_files,
-			error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-			read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		INSERT INTO audit_runs(`+auditRunColumns+`) VALUES (`+placeholders(23)+`);
 	`, run.ID, run.TaskID, run.TriggerType, run.Status, run.TotalFiles, run.ProcessedFiles,
 		run.MatchedFiles, run.MismatchFiles, run.UnverifiableFiles, run.SkippedFiles,
 		run.ErrorFiles, run.LocalHashAlgo, auditRunMode(run.AuditMode), run.SamplePercent, run.CandidateFiles, run.ConflictFiles,
-		run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, run.Incomplete, run.ErrorSummary, run.StartedAt, run.FinishedAt)
+		run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, boolToInt(run.Incomplete), run.ErrorSummary, run.StartedAt, run.FinishedAt)
 	if err != nil {
 		return fmt.Errorf("create audit run %s: %w", run.ID, err)
 	}
@@ -126,7 +121,7 @@ func (s *Store) FinalizeAuditRun(ctx context.Context, run AuditRun) error {
 	`, run.Status, run.TotalFiles, run.ProcessedFiles, run.MatchedFiles,
 		run.MismatchFiles, run.UnverifiableFiles, run.SkippedFiles, run.ErrorFiles,
 		run.LocalHashAlgo, auditRunMode(run.AuditMode), run.SamplePercent, run.CandidateFiles, run.ConflictFiles,
-		run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, run.Incomplete, run.ErrorSummary, run.FinishedAt, run.ID)
+		run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, boolToInt(run.Incomplete), run.ErrorSummary, run.FinishedAt, run.ID)
 	if err != nil {
 		return fmt.Errorf("finalize audit run %s: %w", run.ID, err)
 	}
@@ -143,8 +138,34 @@ func (s *Store) FinalizeAuditRun(ctx context.Context, run AuditRun) error {
 func (s *Store) UpdateAuditReadProgress(ctx context.Context, run AuditRun) error {
 	_, err := s.writeDB.ExecContext(ctx, `UPDATE audit_runs
 		SET read_budget_bytes = ?, read_bytes = ?, budget_skipped_files = ?, incomplete = ?, conflict_files = ?, candidate_files = ?
-		WHERE id = ?`, run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, run.Incomplete, run.ConflictFiles, run.CandidateFiles, run.ID)
+		WHERE id = ?`, run.ReadBudgetBytes, run.ReadBytes, run.BudgetSkippedFiles, boolToInt(run.Incomplete), run.ConflictFiles, run.CandidateFiles, run.ID)
 	return err
+}
+
+const insertAuditItemsPrefix = `
+	INSERT INTO audit_items(
+		run_id, task_id, rel_path, status, reason, size,
+		local_hash_algo, local_hash, baseline_local_hash_algo, baseline_local_hash,
+		remote_hash_algo, remote_hash, baseline_remote_hash_algo, baseline_remote_hash,
+		remote_etag, baseline_remote_etag, created_at
+	) VALUES `
+
+var (
+	insertAuditItemsBatchSQL  = buildMultiRowUpsertSQL(insertAuditItemsPrefix, 17, multiRowUpsertBatchSize, ";")
+	insertAuditItemsSingleSQL = insertAuditItemsPrefix + `(` + placeholders(17) + `);`
+)
+
+func appendAuditItemInsertArgs(dst []any, now int64, item *AuditItem) []any {
+	createdAt := item.CreatedAt
+	if createdAt == 0 {
+		createdAt = now
+	}
+	return append(dst,
+		item.RunID, item.TaskID, item.RelPath, item.Status, item.Reason, item.Size,
+		item.LocalHashAlgo, item.LocalHash, item.BaselineLocalHashAlgo, item.BaselineLocalHash,
+		item.RemoteHashAlgo, item.RemoteHash, item.BaselineRemoteHashAlgo, item.BaselineRemoteHash,
+		item.RemoteETag, item.BaselineRemoteETag, createdAt,
+	)
 }
 
 func (s *Store) AppendAuditItems(ctx context.Context, items []AuditItem) error {
@@ -156,31 +177,43 @@ func (s *Store) AppendAuditItems(ctx context.Context, items []AuditItem) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO audit_items(
-			run_id, task_id, rel_path, status, reason, size,
-			local_hash_algo, local_hash, baseline_local_hash_algo, baseline_local_hash,
-			remote_hash_algo, remote_hash, baseline_remote_hash_algo, baseline_remote_hash,
-			remote_etag, baseline_remote_etag, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
 	now := time.Now().Unix()
-	for _, item := range items {
-		createdAt := item.CreatedAt
-		if createdAt == 0 {
-			createdAt = now
+	i := 0
+	if len(items) >= multiRowUpsertBatchSize {
+		batchStmt, err := tx.PrepareContext(ctx, insertAuditItemsBatchSQL)
+		if err != nil {
+			return err
 		}
-		if _, err := stmt.ExecContext(ctx,
-			item.RunID, item.TaskID, item.RelPath, item.Status, item.Reason, item.Size,
-			item.LocalHashAlgo, item.LocalHash, item.BaselineLocalHashAlgo, item.BaselineLocalHash,
-			item.RemoteHashAlgo, item.RemoteHash, item.BaselineRemoteHashAlgo, item.BaselineRemoteHash,
-			item.RemoteETag, item.BaselineRemoteETag, createdAt,
-		); err != nil {
-			return fmt.Errorf("insert audit item %s %s: %w", item.RunID, item.RelPath, err)
+		args := make([]any, 0, multiRowUpsertBatchSize*17)
+		for ; i+multiRowUpsertBatchSize <= len(items); i += multiRowUpsertBatchSize {
+			args = args[:0]
+			for j := i; j < i+multiRowUpsertBatchSize; j++ {
+				args = appendAuditItemInsertArgs(args, now, &items[j])
+			}
+			if _, err := batchStmt.ExecContext(ctx, args...); err != nil {
+				_ = batchStmt.Close()
+				return fmt.Errorf("batch insert audit items at %d: %w", i, err)
+			}
+		}
+		if err := batchStmt.Close(); err != nil {
+			return err
+		}
+	}
+	if i < len(items) {
+		stmt, err := tx.PrepareContext(ctx, insertAuditItemsSingleSQL)
+		if err != nil {
+			return err
+		}
+		args := make([]any, 0, 17)
+		for ; i < len(items); i++ {
+			args = appendAuditItemInsertArgs(args[:0], now, &items[i])
+			if _, err := stmt.ExecContext(ctx, args...); err != nil {
+				_ = stmt.Close()
+				return fmt.Errorf("insert audit item %s %s: %w", items[i].RunID, items[i].RelPath, err)
+			}
+		}
+		if err := stmt.Close(); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -194,10 +227,7 @@ func (s *Store) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]
 		limit = 200
 	}
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, task_id, trigger_type, status, total_files, processed_files,
-		       matched_files, mismatch_files, unverifiable_files, skipped_files,
-		       error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
-		       read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at
+		SELECT `+auditRunColumns+`
 		FROM audit_runs
 		WHERE task_id = ?
 		ORDER BY started_at DESC, id DESC
@@ -207,15 +237,10 @@ func (s *Store) ListAuditRuns(ctx context.Context, taskID string, limit int) ([]
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]AuditRun, 0)
+	out := make([]AuditRun, 0, limit)
 	for rows.Next() {
-		var run AuditRun
-		if err := rows.Scan(
-			&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
-			&run.MatchedFiles, &run.MismatchFiles, &run.UnverifiableFiles, &run.SkippedFiles,
-			&run.ErrorFiles, &run.LocalHashAlgo, &run.AuditMode, &run.SamplePercent, &run.CandidateFiles, &run.ConflictFiles,
-			&run.ReadBudgetBytes, &run.ReadBytes, &run.BudgetSkippedFiles, &run.Incomplete, &run.ErrorSummary, &run.StartedAt, &run.FinishedAt,
-		); err != nil {
+		run, err := scanAuditRun(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, run)
@@ -228,7 +253,11 @@ const auditRunColumns = `id, task_id, trigger_type, status, total_files, process
 	error_files, local_hash_algo, audit_mode, sample_percent, candidate_files, conflict_files,
 	read_budget_bytes, read_bytes, budget_skipped_files, incomplete, error_summary, started_at, finished_at`
 
-func scanAuditRun(row *sql.Row) (AuditRun, error) {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAuditRun(row rowScanner) (AuditRun, error) {
 	var run AuditRun
 	err := row.Scan(
 		&run.ID, &run.TaskID, &run.TriggerType, &run.Status, &run.TotalFiles, &run.ProcessedFiles,
@@ -308,7 +337,7 @@ func (s *Store) SearchAuditItems(ctx context.Context, filter AuditItemFilter) (A
 	}
 	if q := strings.TrimSpace(filter.Query); q != "" {
 		where = append(where, `rel_path LIKE ? ESCAPE '\'`)
-		args = append(args, "%"+escapeLike(q)+"%")
+		args = append(args, "%"+escapeLikePattern(q)+"%")
 	}
 	clause := strings.Join(where, " AND ")
 
@@ -348,11 +377,4 @@ func (s *Store) SearchAuditItems(ctx context.Context, filter AuditItemFilter) (A
 		return AuditItemPage{}, err
 	}
 	return AuditItemPage{Items: items, Total: total, Limit: limit, Offset: offset}, nil
-}
-
-func escapeLike(raw string) string {
-	raw = strings.ReplaceAll(raw, `\`, `\\`)
-	raw = strings.ReplaceAll(raw, `%`, `\%`)
-	raw = strings.ReplaceAll(raw, `_`, `\_`)
-	return raw
 }

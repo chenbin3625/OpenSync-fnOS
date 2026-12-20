@@ -95,9 +95,10 @@ func (o *ossUpload) requestURL(values url.Values) string {
 }
 
 func (o *ossUpload) canonicalResource(req *http.Request) string {
-	resource := "/" + o.bucket + req.URL.EscapedPath()
-	if o.pathIncludesBucket {
-		resource = req.URL.EscapedPath()
+	key := strings.TrimPrefix(o.key, "/")
+	resource := "/" + key
+	if o.bucket != "" {
+		resource = "/" + strings.Trim(o.bucket, "/") + "/" + key
 	}
 	if req.URL.RawQuery != "" {
 		resource += "?" + req.URL.RawQuery
@@ -180,7 +181,7 @@ func (o *ossUpload) initiate(ctx context.Context) (string, error) {
 			return "", readErr
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if retryAfter <= 0 {
 				retryAfter = 5 * time.Second
 			}
@@ -189,7 +190,10 @@ func (o *ossUpload) initiate(ctx context.Context) (string, error) {
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			lastErr = ossHTTPError("PikPak OSS 初始化分片失败", resp.StatusCode, data)
-			if resp.StatusCode >= 500 && attempt < 2 {
+			if resp.StatusCode >= 500 && attempt < 2 && ctx.Err() == nil {
+				if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(attempt+1)*400*time.Millisecond)); sleepErr != nil {
+					return "", sleepErr
+				}
 				continue
 			}
 			return "", lastErr
@@ -221,7 +225,7 @@ func (o *ossUpload) uploadPart(ctx context.Context, uploadID string, partNumber 
 		return "", readErr
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if retryAfter <= 0 {
 			retryAfter = 5 * time.Second
 		}
@@ -260,6 +264,9 @@ func (o *ossUpload) complete(ctx context.Context, uploadID string, parts []compl
 		if err != nil {
 			lastErr = err
 			if attempt < 2 && ctx.Err() == nil {
+				if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(attempt+1)*300*time.Millisecond)); sleepErr != nil {
+					return sleepErr
+				}
 				continue
 			}
 			return err
@@ -269,7 +276,7 @@ func (o *ossUpload) complete(ctx context.Context, uploadID string, parts []compl
 			return readErr
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if retryAfter <= 0 {
 				retryAfter = 5 * time.Second
 			}
@@ -281,7 +288,10 @@ func (o *ossUpload) complete(ctx context.Context, uploadID string, parts []compl
 				return fmt.Errorf("%w: HTTP 404", errOSSUploadGone)
 			}
 			lastErr = ossHTTPError("PikPak OSS 合并分片失败", resp.StatusCode, data)
-			if resp.StatusCode >= 500 && attempt < 2 {
+			if resp.StatusCode >= 500 && attempt < 2 && ctx.Err() == nil {
+				if sleepErr := sleepContext(ctx, provider.JitterDuration(time.Duration(attempt+1)*400*time.Millisecond)); sleepErr != nil {
+					return sleepErr
+				}
 				continue
 			}
 			return lastErr

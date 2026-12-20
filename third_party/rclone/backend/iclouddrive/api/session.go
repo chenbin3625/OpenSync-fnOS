@@ -564,6 +564,7 @@ func (s *Session) AuthWithToken(ctx context.Context) error {
 		return err
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		return responseError(resp)
 	}

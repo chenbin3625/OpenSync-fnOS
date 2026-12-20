@@ -114,28 +114,35 @@ func ParseByteSize(raw string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse size %q: %w", raw, err)
 	}
-	if value < 0 || value > float64(math.MaxInt64)/float64(multiplier) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return 0, fmt.Errorf("size %q is out of range", raw)
 	}
-	return int64(math.Round(value * float64(multiplier))), nil
+	scaled := math.Round(value * float64(multiplier))
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("size %q is out of range", raw)
+	}
+	return int64(scaled), nil
 }
 
 // FormatBytes renders a byte count with binary units.
 func FormatBytes(n int64) string {
 	sign := ""
+	var mag uint64
 	if n < 0 {
 		sign = "-"
-		n = -n
+		mag = uint64(-(n + 1)) + 1
+	} else {
+		mag = uint64(n)
 	}
 	switch {
-	case n >= gib:
-		return fmt.Sprintf("%s%.2f GiB", sign, float64(n)/float64(gib))
-	case n >= mib:
-		return fmt.Sprintf("%s%.2f MiB", sign, float64(n)/float64(mib))
-	case n >= kib:
-		return fmt.Sprintf("%s%.1f KiB", sign, float64(n)/float64(kib))
+	case mag >= uint64(gib):
+		return fmt.Sprintf("%s%.2f GiB", sign, float64(mag)/float64(gib))
+	case mag >= uint64(mib):
+		return fmt.Sprintf("%s%.2f MiB", sign, float64(mag)/float64(mib))
+	case mag >= uint64(kib):
+		return fmt.Sprintf("%s%.1f KiB", sign, float64(mag)/float64(kib))
 	default:
-		return fmt.Sprintf("%s%d B", sign, n)
+		return fmt.Sprintf("%s%d B", sign, mag)
 	}
 }
 

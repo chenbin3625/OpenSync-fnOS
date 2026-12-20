@@ -36,7 +36,7 @@ func (c *Client) VerifyAccount(ctx context.Context) (AccountInfo, Quota, error) 
 	if err != nil {
 		return AccountInfo{}, Quota{}, mapError(err)
 	}
-	if _, err := c.ListDirByFID(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
+	if err := c.backend.ProbeDir(provider.WithFreshMetadata(ctx), c.rootFID); err != nil {
 		return AccountInfo{}, Quota{}, mapError(err)
 	}
 	return info, q, nil
@@ -52,51 +52,62 @@ func (c *Client) listDirByFIDWithPath(ctx context.Context, parentFID int64, dirR
 	if provider.FreshMetadataRequired(ctx) {
 		return c.backend.ListDir(ctx, parentFID)
 	}
-	if cached, ok := c.cache.getDir(parentFID); ok {
-		return cached, nil
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cached, ok := c.cache.getDir(parentFID); ok {
+			return cached, nil
+		}
 
-	c.cache.mu.Lock()
-	if flight, exists := c.cache.inFlight[parentFID]; exists {
-		c.cache.mu.Unlock()
-		select {
-		case <-flight.done:
-			if flight.err != nil {
-				return nil, flight.err
+		c.cache.mu.Lock()
+		if flight, exists := c.cache.inFlight[parentFID]; exists {
+			c.cache.mu.Unlock()
+			select {
+			case <-flight.done:
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+					continue
+				}
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				out := make([]Entry, len(flight.entries))
+				copy(out, flight.entries)
+				return out, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			out := make([]Entry, len(flight.entries))
-			copy(out, flight.entries)
-			return out, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
 		}
-	}
-	flight := &dirFlight{done: make(chan struct{})}
-	c.cache.inFlight[parentFID] = flight
-	c.cache.mu.Unlock()
+		flight := &dirFlight{done: make(chan struct{})}
+		c.cache.inFlight[parentFID] = flight
+		c.cache.mu.Unlock()
 
-	entries, err := c.backend.ListDir(ctx, parentFID)
+		entries, err := c.backend.ListDir(ctx, parentFID)
 
-	c.cache.mu.Lock()
-	if c.cache.inFlight[parentFID] == flight {
-		delete(c.cache.inFlight, parentFID)
-		if err == nil {
-			c.cache.setDirLocked(parentFID, dirRel, entries)
+		c.cache.mu.Lock()
+		if c.cache.inFlight[parentFID] == flight {
+			delete(c.cache.inFlight, parentFID)
+			if err == nil {
+				c.cache.setDirLocked(parentFID, dirRel, entries)
+			}
+		} else if err == nil {
+			err = fmt.Errorf("%w: 目录 %d 在读取期间发生变化", ErrInconsistentListing, parentFID)
 		}
-	} else if err == nil {
-		err = fmt.Errorf("%w: 目录 %d 在读取期间发生变化", ErrInconsistentListing, parentFID)
-	}
-	flight.entries = entries
-	flight.err = err
-	close(flight.done)
-	c.cache.mu.Unlock()
+		flight.entries = entries
+		flight.err = err
+		close(flight.done)
+		c.cache.mu.Unlock()
 
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		out := make([]Entry, len(entries))
+		copy(out, entries)
+		return out, nil
 	}
-	out := make([]Entry, len(entries))
-	copy(out, entries)
-	return out, nil
 }
 
 // StatEntry resolves relPath (relative to RootFolderID) into a raw 123Pan Entry.
@@ -169,23 +180,6 @@ func (c *Client) ListDir(ctx context.Context, relPath string) ([]Entry, error) {
 		return nil, fmt.Errorf("%s 不是目录", clean)
 	}
 	return c.listDirByFIDWithPath(ctx, st.FID, clean)
-}
-
-// ListDirPage uses the OpenAPI cursor. The Web protocol retains its complete
-// listing validation across pages.
-func (c *Client) ListDirPage(ctx context.Context, relPath string, cursor int64) ([]Entry, int64, error) {
-	backend, ok := c.backend.(*openAPIBackend)
-	if !ok {
-		return nil, 0, errors.New("当前 123 云盘协议不支持游标浏览")
-	}
-	dir, err := c.StatEntry(ctx, relPath)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !dir.IsDir {
-		return nil, 0, os.ErrNotExist
-	}
-	return backend.listDirPage(ctx, dir.FID, cursor)
 }
 
 // MkdirAll creates relPath and all missing parent directories, returning the
@@ -335,8 +329,8 @@ func (c *Client) MoveWithOverwrite(ctx context.Context, srcRel, dstRel string, o
 		return os.ErrExist
 	}
 	defer func() {
-		c.cache.invalidateSubtree(srcEntry.ParentFID, srcParentRel)
-		c.cache.invalidateSubtree(dstParentFID, dstParentRel)
+		c.cache.invalidateSubtree(srcEntry.ParentFID, srcClean)
+		c.cache.invalidateSubtree(dstParentFID, dstClean)
 		c.invalidateDownloadCache(srcEntry.FID)
 		if previous.FID != 0 {
 			c.invalidateDownloadCache(previous.FID)
@@ -540,19 +534,18 @@ func (c *Client) DownloadStream(ctx context.Context, relPath, rangeHeader, ifRan
 			return nil, nil, 0, err
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			_ = resp.Body.Close()
-			return nil, nil, resp.StatusCode, handleRateLimit(ctx, c.pacer, 0, false, parseRetryAfter(resp.Header.Get("Retry-After")), "123云盘 CDN 下载触发限流")
+			drainAndClose(resp.Body)
+			return nil, nil, resp.StatusCode, handleRateLimit(ctx, c.pacer, 0, false, provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), "123云盘 CDN 下载触发限流")
 		}
 		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusGone) && attempt == 0 {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+			drainAndClose(resp.Body)
 			c.invalidateDownloadCache(entry.FID)
 			continue
 		}
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
-			return nil, nil, resp.StatusCode, fmt.Errorf("123云盘下载返回 HTTP %d: %s", resp.StatusCode, scrubSecrets(strings.TrimSpace(string(snippet))))
+			return nil, nil, resp.StatusCode, fmt.Errorf("123云盘下载返回 HTTP %d: %s", resp.StatusCode, scrubSecrets(truncateRaw(snippet)))
 		}
 		c.pacer.OnSuccess()
 
@@ -607,11 +600,7 @@ func (c *Client) resolveDownloadURL(ctx context.Context, entry Entry, forceRefre
 		c.dlCacheMu.Lock()
 		delete(c.dlInFlight, entry.FID)
 		if err == nil && dlURL != "" {
-			c.dlCache[entry.FID] = cachedDownload{
-				URL:      dlURL,
-				Headers:  headers.Clone(),
-				ExpireAt: time.Now().Add(ttl),
-			}
+			c.setDownloadCacheLocked(entry.FID, dlURL, headers, ttl)
 		}
 		c.dlCacheMu.Unlock()
 
@@ -624,22 +613,61 @@ func (c *Client) resolveDownloadURL(ctx context.Context, entry Entry, forceRefre
 
 	dlURL, headers, ttl, err := c.backend.DownloadURL(ctx, entry)
 	if err != nil {
-		return nilURL(), nil, err
+		return "", nil, err
 	}
 	if ttl <= 0 {
 		ttl = c.dlTTL
 	}
 	c.dlCacheMu.Lock()
-	c.dlCache[entry.FID] = cachedDownload{
-		URL:      dlURL,
-		Headers:  headers.Clone(),
-		ExpireAt: time.Now().Add(ttl),
-	}
+	c.setDownloadCacheLocked(entry.FID, dlURL, headers, ttl)
 	c.dlCacheMu.Unlock()
 	return dlURL, headers.Clone(), nil
 }
 
-func nilURL() string { return "" }
+func (c *Client) setDownloadCacheLocked(fid int64, dlURL string, headers http.Header, ttl time.Duration) {
+	now := time.Now()
+	if _, exists := c.dlCache[fid]; !exists && len(c.dlCache) >= defaultDLCacheCapacity {
+		for k, v := range c.dlCache {
+			if !now.Before(v.ExpireAt) {
+				delete(c.dlCache, k)
+			}
+		}
+		for len(c.dlCache) >= defaultDLCacheCapacity {
+			var oldestKey int64
+			var oldestExp time.Time
+			first := true
+			for k, v := range c.dlCache {
+				if first || v.ExpireAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.ExpireAt
+					first = false
+				}
+			}
+			delete(c.dlCache, oldestKey)
+		}
+	}
+	c.dlCache[fid] = cachedDownload{
+		URL:      dlURL,
+		Headers:  headers.Clone(),
+		ExpireAt: now.Add(ttl),
+	}
+}
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
+func truncateRaw(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 512 {
+		return s[:512]
+	}
+	return s
+}
 
 func (c *Client) invalidateDownloadCache(fid int64) {
 	c.dlCacheMu.Lock()
@@ -675,19 +703,18 @@ func (c *Client) UploadFile(ctx context.Context, relPath string, opt UploadFileO
 		return nil, err
 	}
 
-	st, err := c.findChild(ctx, parentFID, fileName)
-	if err != nil {
-		return nil, err
-	}
-	var existing *Entry
-	if st.FID != 0 {
-		if st.IsDir {
-			return nil, fmt.Errorf("%w: 目标路径 %q 已存在同名目录", os.ErrExist, clean)
+	var existingFID int64
+	if !opt.Overwrite {
+		st, err := c.findChild(ctx, parentFID, fileName)
+		if err != nil {
+			return nil, err
 		}
-		if !opt.Overwrite {
+		if st.FID != 0 {
+			if st.IsDir {
+				return nil, fmt.Errorf("%w: 目标路径 %q 已存在同名目录", os.ErrExist, clean)
+			}
 			return nil, os.ErrExist
 		}
-		existing = &st
 	}
 
 	if opt.Concurrency <= 0 {
@@ -697,46 +724,19 @@ func (c *Client) UploadFile(ctx context.Context, relPath string, opt UploadFileO
 		opt.Concurrency = MaxUploadConcurrency
 	}
 
-	res, err := c.backend.UploadFile(ctx, parentFID, fileName, opt, existing)
+	res, err := c.backend.UploadFile(ctx, parentFID, fileName, opt)
 	if err != nil {
 		return nil, err
 	}
 	if res != nil {
 		res.ParentFID = parentFID
+		existingFID = res.FID
 	}
 	c.cache.invalidateDir(parentFID, parentRel)
-	if existing != nil {
-		c.invalidateDownloadCache(existing.FID)
+	if existingFID > 0 {
+		c.invalidateDownloadCache(existingFID)
 	}
 	return res, nil
-}
-
-// UploadStream uploads an io.Reader using the zero-spill upload path for
-// io.ReaderAt / io.ReadSeeker inputs, memory buffering for <= 4 MiB streams,
-// and a private temporary file only for larger non-seekable streams.
-func (c *Client) UploadStream(ctx context.Context, relPath string, body io.Reader, size int64, modTime *time.Time) (*UploadResult, error) {
-	if body == nil {
-		return nil, errors.New("上传数据流为空")
-	}
-	osFile, ra, actualSize, cleanup, err := prepareUploadSource(ctx, body, size)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	if err != nil {
-		return nil, err
-	}
-	mt := time.Now().UTC()
-	if modTime != nil && !modTime.IsZero() {
-		mt = modTime.UTC()
-	}
-	return c.UploadFile(ctx, relPath, UploadFileOptions{
-		File:        osFile,
-		ReaderAt:    ra,
-		Size:        actualSize,
-		ModTime:     mt,
-		Concurrency: c.uploadConcurrency,
-		Overwrite:   true,
-	})
 }
 
 func parentRelPath(clean string) string {

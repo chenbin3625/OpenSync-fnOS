@@ -131,7 +131,7 @@ func ExchangeBaiduPanAuthCode(
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, &RateLimitError{
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    "baidupan token exchange rate limited",
 		}
 	}

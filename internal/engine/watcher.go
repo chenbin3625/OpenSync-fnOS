@@ -5,18 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 )
 
 var errWatchQuota = errors.New("inotify watch quota reached")
@@ -105,6 +107,8 @@ type watchedTask struct {
 	dirtyOverflow   bool
 	overflowReason  string
 	watchIncomplete bool
+	watchError      bool
+	networkFS       bool
 	watchEpoch      uint64
 	gen             uint64
 	retryCount      int
@@ -127,21 +131,23 @@ type LocalWatcher struct {
 	maxWatchRatio   float64
 	maxUserWatches  int
 
-	mu              sync.Mutex
-	thresholds      WatchThresholds
-	tasks           map[string]*watchedTask
-	dirRefCount     map[string]int
-	rootSeqs        map[string]uint64
-	rootWatchStart  map[string]uint64
-	rootGenerations map[string]uint64
-	suppressed      map[string]echoSuppression
-	nextWatchEpoch  uint64
-	quotaAlerted    bool
-	started         bool
-	closed          bool
-	ctx             context.Context
-	cancel          context.CancelFunc
-	wg              sync.WaitGroup
+	dirOpMu           sync.Mutex // serializes fsw.Add / fsw.Remove against dirRefCount updates; acquire before mu
+	mu                sync.Mutex
+	thresholds        WatchThresholds
+	tasks             map[string]*watchedTask
+	dirRefCount       map[string]int
+	rootSeqs          map[string]uint64
+	rootWatchStart    map[string]uint64
+	rootGenerations   map[string]uint64
+	suppressed        map[string]echoSuppression
+	lastSuppressPrune time.Time
+	nextWatchEpoch    uint64
+	quotaAlerted      bool
+	started           bool
+	closed            bool
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
 }
 
 // NewLocalWatcher constructs a LocalWatcher. Call Start(ctx) to begin processing events
@@ -178,8 +184,8 @@ func NewLocalWatcher(onDirty func(taskID string), events EventSink, cfgs ...Watc
 	}
 	maxWatches := cfg.MaxUserWatches
 	if maxWatches <= 0 {
-		if limit, ok := readLinuxInotifyMaxWatches(); ok {
-			maxWatches = limit
+		if info := fnos.ReadInotifyInfo(); info.Supported && info.MaxUserWatches > 0 {
+			maxWatches = info.MaxUserWatches
 		}
 	}
 
@@ -327,12 +333,6 @@ func (w *LocalWatcher) ConfirmSuppressed(absPath string) {
 	}
 }
 
-// IsSuppressed reports whether absPath currently has an active echo suppression entry.
-func (w *LocalWatcher) IsSuppressed(absPath string) bool {
-	suppressed, _ := w.suppression(absPath)
-	return suppressed
-}
-
 // isEcho reports whether an event on absPath is an echo of an engine write:
 // the path is suppressed and, if the engine recorded the state it wrote, the
 // path still has that state.
@@ -349,34 +349,47 @@ func (w *LocalWatcher) suppression(absPath string) (bool, *localPathState) {
 		return false, nil
 	}
 	clean := filepath.Clean(absPath)
-	alt := resolveCanonicalPath(clean)
 	now := time.Now()
 
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	// Lazy prune when map grows.
-	if len(w.suppressed) > 256 {
+	if len(w.suppressed) == 0 {
+		w.mu.Unlock()
+		return false, nil
+	}
+	// Rate-limit lazy map pruning so large bursts do not repeatedly scan the whole map.
+	if len(w.suppressed) > 256 && now.Sub(w.lastSuppressPrune) >= time.Second {
+		w.lastSuppressPrune = now
 		for k, entry := range w.suppressed {
 			if !now.Before(entry.expires) {
 				delete(w.suppressed, k)
 			}
 		}
 	}
-
 	if entry, ok := w.suppressed[clean]; ok {
 		if now.Before(entry.expires) {
+			w.mu.Unlock()
 			return true, entry.written
 		}
 		delete(w.suppressed, clean)
 	}
-	if alt != "" && alt != clean {
-		if entry, ok := w.suppressed[alt]; ok {
-			if now.Before(entry.expires) {
-				return true, entry.written
-			}
-			delete(w.suppressed, alt)
+	hasMore := len(w.suppressed) > 0
+	w.mu.Unlock()
+
+	if !hasMore {
+		return false, nil
+	}
+	alt := resolveCanonicalPath(clean)
+	if alt == "" || alt == clean {
+		return false, nil
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if entry, ok := w.suppressed[alt]; ok {
+		if now.Before(entry.expires) {
+			return true, entry.written
 		}
+		delete(w.suppressed, alt)
 	}
 	return false, nil
 }
@@ -393,19 +406,27 @@ func (w *LocalWatcher) WatchStats() (watched int, limit int) {
 }
 
 func (w *LocalWatcher) activeRootWatches() map[string]bool {
-	active := make(map[string]bool)
-	for _, dir := range w.fsw.WatchList() {
-		active[dir] = true
-	}
 	w.mu.Lock()
 	tasks := make([]*watchedTask, 0, len(w.tasks))
+	want := make(map[string]struct{}, len(w.tasks))
 	for _, task := range w.tasks {
 		if _, registered := task.dirs[task.rootDir]; registered {
 			tasks = append(tasks, task)
+			want[task.rootDir] = struct{}{}
 		}
 	}
 	w.mu.Unlock()
+	if len(want) == 0 {
+		return nil
+	}
+	active := make(map[string]bool, len(want))
+	for _, dir := range w.fsw.WatchList() {
+		if _, isRoot := want[dir]; isRoot {
+			active[dir] = true
+		}
+	}
 	roots := make(map[string]bool, len(tasks))
+	var toRemove []string
 	for _, task := range tasks {
 		current, err := os.Stat(task.rootDir)
 		if active[task.rootDir] && err == nil && os.SameFile(task.rootInfo, current) {
@@ -414,15 +435,38 @@ func (w *LocalWatcher) activeRootWatches() map[string]bool {
 		}
 		w.mu.Lock()
 		if w.tasks[task.taskID] == task {
-			w.dropWatchesUnderLocked(task.rootDir)
+			toRemove = append(toRemove, w.dropWatchesUnderLocked(task.rootDir)...)
 		}
 		w.mu.Unlock()
 	}
+	w.removeUnreferencedWatches(toRemove)
 	return roots
 }
 
-func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
+func (w *LocalWatcher) removeUnreferencedWatches(dirs []string) {
+	if len(dirs) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(dirs))
+	w.dirOpMu.Lock()
+	defer w.dirOpMu.Unlock()
+	for _, dir := range dirs {
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		w.mu.Lock()
+		stillUnused := w.dirRefCount[dir] == 0
+		w.mu.Unlock()
+		if stillUnused {
+			_ = w.fsw.Remove(dir)
+		}
+	}
+}
+
+func (w *LocalWatcher) dropWatchesUnderLocked(root string) []string {
 	prefix := root + string(filepath.Separator)
+	var toRemove []string
 	for _, task := range w.tasks {
 		droppedRoot := false
 		droppedAny := false
@@ -437,7 +481,7 @@ func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
 			delete(task.dirs, dir)
 			if w.dirRefCount[dir] <= 1 {
 				delete(w.dirRefCount, dir)
-				_ = w.fsw.Remove(dir)
+				toRemove = append(toRemove, dir)
 			} else {
 				w.dirRefCount[dir]--
 			}
@@ -451,6 +495,7 @@ func (w *LocalWatcher) dropWatchesUnderLocked(root string) {
 			task.watchEpoch = w.nextWatchEpoch
 		}
 	}
+	return toRemove
 }
 
 func watchRootKey(task *watchedTask) string {
@@ -631,16 +676,19 @@ func (w *LocalWatcher) AddTask(taskID, rootDir string, ignore *IgnoreMatcher) er
 	w.RemoveTask(taskID)
 
 	evalRoot := resolveCanonicalPath(cleanRoot)
+	netFS := isRemoteFilesystem(cleanRoot)
 	wt := &watchedTask{
-		taskID:        taskID,
-		rootDir:       cleanRoot,
-		evalRoot:      evalRoot,
-		rootInfo:      info,
-		ignore:        ignore,
-		dirs:          make(map[string]struct{}),
-		dirtyPaths:    make(map[string]struct{}),
-		dirtyRelPaths: make(map[string]bool),
-		dirtyDirs:     make(map[string]bool),
+		taskID:          taskID,
+		rootDir:         cleanRoot,
+		evalRoot:        evalRoot,
+		rootInfo:        info,
+		ignore:          ignore,
+		dirs:            make(map[string]struct{}),
+		dirtyPaths:      make(map[string]struct{}),
+		dirtyRelPaths:   make(map[string]bool),
+		dirtyDirs:       make(map[string]bool),
+		networkFS:       netFS,
+		watchIncomplete: netFS,
 	}
 
 	w.mu.Lock()
@@ -716,9 +764,7 @@ func (w *LocalWatcher) RemoveTask(taskID string) {
 	}
 	w.mu.Unlock()
 
-	for _, dir := range toRemove {
-		_ = w.fsw.Remove(dir)
-	}
+	w.removeUnreferencedWatches(toRemove)
 }
 
 func (w *LocalWatcher) hasOtherTaskForRootLocked(taskID, root string) bool {
@@ -747,6 +793,12 @@ func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
 				return nil
 			}
 			w.markTaskWatchIncomplete(taskID)
+			if isPermissionError(err) && d != nil && d.IsDir() && absPath != rootDir {
+				return filepath.SkipDir
+			}
+			if absPath == rootDir {
+				return err
+			}
 			return nil
 		}
 		if !d.IsDir() {
@@ -771,12 +823,16 @@ func (w *LocalWatcher) watchSubtree(taskID, startDir string) error {
 
 		ok, watchErr := w.addDirWatch(taskID, filepath.Clean(absPath))
 		if watchErr != nil {
-			if errors.Is(watchErr, errWatchQuota) {
+			if errors.Is(watchErr, errWatchQuota) || errors.Is(watchErr, syscall.ENOSPC) {
 				w.markTaskWatchIncomplete(taskID)
 				return fs.SkipAll
 			}
 			if os.IsNotExist(watchErr) {
 				return nil
+			}
+			if isPermissionError(watchErr) && absPath != rootDir {
+				w.markTaskWatchIncomplete(taskID)
+				return filepath.SkipDir
 			}
 			w.markTaskWatchIncomplete(taskID)
 			return watchErr
@@ -800,7 +856,28 @@ func (w *LocalWatcher) markTaskWatchIncomplete(taskID string) {
 	}
 }
 
+// ClearWatchError allows a watcher whose incomplete state came only from a
+// transient fsnotify error to become complete again after a clean full scan.
+func (w *LocalWatcher) ClearWatchError(taskID string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if wt, ok := w.tasks[taskID]; ok && wt != nil && wt.watchError && !wt.networkFS {
+		if _, rootWatched := wt.dirs[wt.rootDir]; rootWatched {
+			wt.watchError = false
+			wt.watchIncomplete = false
+			w.nextWatchEpoch++
+			wt.watchEpoch = w.nextWatchEpoch
+		}
+	}
+}
+
 func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) (bool, error) {
+	w.dirOpMu.Lock()
+	defer w.dirOpMu.Unlock()
+
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -856,13 +933,15 @@ func (w *LocalWatcher) addDirWatch(taskID, cleanDir string) (bool, error) {
 			wt.dirs[cleanDir] = struct{}{}
 			w.dirRefCount[cleanDir]++
 		}
-	} else if needOSWatch {
 		w.mu.Unlock()
-		_ = w.fsw.Remove(cleanDir)
-		return false, nil
+		return true, nil
 	}
+	shouldRemove := needOSWatch && w.dirRefCount[cleanDir] == 0
 	w.mu.Unlock()
-	return true, nil
+	if shouldRemove {
+		_ = w.fsw.Remove(cleanDir)
+	}
+	return false, nil
 }
 
 func (w *LocalWatcher) eventLoop() {
@@ -876,16 +955,24 @@ func (w *LocalWatcher) eventLoop() {
 				return
 			}
 			w.handleEvent(ev)
-		case _, ok := <-w.fsw.Errors:
+		case err, ok := <-w.fsw.Errors:
 			if !ok {
 				return
 			}
+			slog.Warn("fsnotify watcher error", "error", err)
 			w.mu.Lock()
-			for _, wt := range w.tasks {
+			for id, wt := range w.tasks {
+				if wt == nil {
+					continue
+				}
+				if !wt.watchIncomplete {
+					wt.watchError = true
+				}
 				wt.watchIncomplete = true
 				wt.setDirtyOverflow("本地监听事件队列溢出或出错")
 				w.nextWatchEpoch++
 				wt.watchEpoch = w.nextWatchEpoch
+				w.scheduleDebounceLocked(id, wt)
 			}
 			w.bumpAllRootSeqsLocked()
 			w.mu.Unlock()
@@ -903,7 +990,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		return
 	}
 
-	fi, statErr := os.Stat(cleanPath)
+	fi, statErr := os.Lstat(cleanPath)
 	isDir := statErr == nil && fi.IsDir()
 
 	// Snapshot matching tasks without holding lock during filesystem walks.
@@ -914,6 +1001,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		rootKey string
 	}
 	var matches []taskMatch
+	var toRemove []string
 
 	w.mu.Lock()
 	if w.closed {
@@ -922,7 +1010,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 	}
 	lostWatch := w.dirRefCount[cleanPath] != 0 && (ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename))
 	if lostWatch {
-		w.dropWatchesUnderLocked(cleanPath)
+		toRemove = w.dropWatchesUnderLocked(cleanPath)
 	}
 	for _, wt := range w.tasks {
 		rel, inside := relativeToTaskRoot(cleanPath, wt.rootDir, wt.evalRoot)
@@ -940,6 +1028,8 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		w.bumpRootSeqLocked(match.rootKey)
 	}
 	w.mu.Unlock()
+
+	w.removeUnreferencedWatches(toRemove)
 
 	if len(matches) == 0 {
 		return
@@ -1050,8 +1140,15 @@ func (w *LocalWatcher) restoreDirty(taskID string, snap DirtySnapshot) {
 }
 
 func (wt *watchedTask) resetDirty() {
+	clear(wt.dirtyPaths)
 	clear(wt.dirtyRelPaths)
 	clear(wt.dirtyDirs)
+	if wt.timer != nil {
+		wt.timer.Stop()
+		wt.timer = nil
+	}
+	wt.gen++
+	wt.retryCount = 0
 	wt.dirtyMerged = 0
 	wt.dirtyOverflow = false
 	wt.overflowReason = ""
@@ -1119,6 +1216,18 @@ func (w *LocalWatcher) markTaskDirty(taskID, absPath, relPath string, trackForSt
 	w.markDirty(taskID, absPath, relPath, false, trackForStability)
 }
 
+func (w *LocalWatcher) scheduleDebounceLocked(taskID string, wt *watchedTask) {
+	wt.gen++
+	wt.retryCount = 0
+	gen := wt.gen
+	if wt.timer != nil {
+		wt.timer.Stop()
+	}
+	wt.timer = time.AfterFunc(w.debounceWindow, func() {
+		w.onDebounceFired(taskID, gen)
+	})
+}
+
 func (w *LocalWatcher) markDirty(taskID, absPath, relPath string, isDir, trackForStability bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1136,16 +1245,7 @@ func (w *LocalWatcher) markDirty(taskID, absPath, relPath string, isDir, trackFo
 		wt.dirtyPaths[absPath] = struct{}{}
 	}
 	wt.recordDirtyLocked(relPath, isDir, pathLimit, dirLimit)
-	wt.gen++
-	wt.retryCount = 0
-	gen := wt.gen
-
-	if wt.timer != nil {
-		wt.timer.Stop()
-	}
-	wt.timer = time.AfterFunc(w.debounceWindow, func() {
-		w.onDebounceFired(taskID, gen)
-	})
+	w.scheduleDebounceLocked(taskID, wt)
 }
 
 func (w *LocalWatcher) onDebounceFired(taskID string, firedGen uint64) {
@@ -1178,8 +1278,8 @@ func (w *LocalWatcher) verifyStabilityAndNotify(taskID string, firedGen uint64, 
 	// Capture baseline (size, mtime) for tracked regular files.
 	snaps := make(map[string]fileStatSnap, len(paths))
 	for _, p := range paths {
-		fi, err := os.Stat(p)
-		if err != nil || fi.IsDir() {
+		fi, err := os.Lstat(p)
+		if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
 			continue
 		}
 		snaps[p] = fileStatSnap{
@@ -1200,7 +1300,7 @@ func (w *LocalWatcher) verifyStabilityAndNotify(taskID string, firedGen uint64, 
 
 		unstable := make([]string, 0)
 		for p, prev := range snaps {
-			fi, err := os.Stat(p)
+			fi, err := os.Lstat(p)
 			if err != nil {
 				// Deleted mid-probe: treat as stable deletion.
 				continue
@@ -1290,16 +1390,4 @@ func resolveCanonicalPath(cleanPath string) string {
 		return filepath.Clean(filepath.Join(resolvedDir, base))
 	}
 	return ""
-}
-
-func readLinuxInotifyMaxWatches() (int, bool) {
-	data, err := os.ReadFile("/proc/sys/fs/inotify/max_user_watches")
-	if err != nil {
-		return 0, false
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n, true
 }

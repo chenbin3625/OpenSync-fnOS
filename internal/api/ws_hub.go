@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -18,14 +19,17 @@ type WSEvent struct {
 }
 
 type wsClient struct {
-	send chan []byte
+	send     chan []byte
+	snapshot chan []byte
 }
 
 // WSHub manages active admin WebSocket sessions and periodic heartbeats.
 type WSHub struct {
-	mu      sync.RWMutex
-	clients map[*wsClient]struct{}
-	done    chan struct{}
+	mu          sync.RWMutex
+	clients     map[*wsClient]struct{}
+	clientCount atomic.Int64
+	done        chan struct{}
+	devMode     bool
 }
 
 // NewWSHub creates and starts a WebSocket hub with 15s live heartbeat ticks.
@@ -49,17 +53,21 @@ func (h *WSHub) Close() {
 		close(h.done)
 	}
 	clear(h.clients)
+	h.clientCount.Store(0)
 }
 
 // ClientCount returns the number of active WebSocket connections.
 func (h *WSHub) ClientCount() int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.clients)
+	return int(h.clientCount.Load())
 }
 
 // Broadcast serializes an event and delivers it non-blockingly to all clients.
+// Transient transfer.snapshot frames are coalesced in a dedicated 1-slot buffer
+// per client so critical events are never dropped.
 func (h *WSHub) Broadcast(eventType string, payload any) {
+	if h.clientCount.Load() == 0 {
+		return
+	}
 	raw, err := json.Marshal(WSEvent{
 		Type:      eventType,
 		Timestamp: time.Now().UnixMilli(),
@@ -68,13 +76,25 @@ func (h *WSHub) Broadcast(eventType string, payload any) {
 	if err != nil {
 		return
 	}
+	isSnapshot := eventType == "transfer.snapshot"
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.clients {
+		if isSnapshot {
+			select {
+			case <-c.snapshot:
+			default:
+			}
+			select {
+			case c.snapshot <- raw:
+			default:
+			}
+			continue
+		}
 		select {
 		case c.send <- raw:
 		default:
-			// Slow consumer: drop transient progress frame rather than stalling sync.
+			// Slow consumer: avoid stalling sync when critical queue is completely full.
 		}
 	}
 }
@@ -87,8 +107,12 @@ func (h *WSHub) heartbeatLoop() {
 		case <-h.done:
 			return
 		case <-ticker.C:
+			count := h.clientCount.Load()
+			if count == 0 {
+				continue
+			}
 			h.Broadcast("system.heartbeat", map[string]any{
-				"clients": h.ClientCount(),
+				"clients": int(count),
 				"status":  "ok",
 			})
 		}
@@ -103,15 +127,34 @@ func (h *WSHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Protected by Unix socket + fnOS gateway AdminOnlyMiddleware
-	})
+	var acceptOpts *websocket.AcceptOptions
+	if h.devMode {
+		acceptOpts = &websocket.AcceptOptions{
+			OriginPatterns: []string{"localhost:*", "127.0.0.1:*", "[::1]:*"},
+		}
+	}
+	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
 
-	client := &wsClient{send: make(chan []byte, 32)}
+	// Marshal hello outside h.mu.Lock() to avoid blocking broadcasts during JSON encoding.
+	hello, _ := json.Marshal(WSEvent{
+		Type:      "system.hello",
+		Timestamp: time.Now().UnixMilli(),
+		Payload: map[string]any{
+			"clients": int(h.clientCount.Load()) + 1,
+			"message": "connected to opensync ws",
+		},
+	})
+
+	client := &wsClient{
+		send:     make(chan []byte, 32),
+		snapshot: make(chan []byte, 1),
+	}
+	client.send <- hello
+
 	h.mu.Lock()
 	select {
 	case <-h.done:
@@ -119,22 +162,13 @@ func (h *WSHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
-
-	// Send immediate hello frame so Phase 0 diagnostics confirm WS connectivity immediately.
-	hello, _ := json.Marshal(WSEvent{
-		Type:      "system.hello",
-		Timestamp: time.Now().UnixMilli(),
-		Payload: map[string]any{
-			"clients": len(h.clients) + 1,
-			"message": "connected to opensync ws",
-		},
-	})
-	client.send <- hello
 	h.clients[client] = struct{}{}
+	h.clientCount.Store(int64(len(h.clients)))
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		delete(h.clients, client)
+		h.clientCount.Store(int64(len(h.clients)))
 		h.mu.Unlock()
 	}()
 
@@ -166,7 +200,23 @@ func (h *WSHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	writeMsg := func(msg []byte) error {
+		wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+		err := conn.Write(wctx, websocket.MessageText, msg)
+		wcancel()
+		return err
+	}
+
 	for {
+		// Prioritize critical events over coalesced transfer snapshots.
+		select {
+		case msg := <-client.send:
+			if err := writeMsg(msg); err != nil {
+				return
+			}
+			continue
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			_ = conn.Close(websocket.StatusNormalClosure, "bye")
@@ -175,10 +225,11 @@ func (h *WSHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 			return
 		case msg := <-client.send:
-			wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
-			err := conn.Write(wctx, websocket.MessageText, msg)
-			wcancel()
-			if err != nil {
+			if err := writeMsg(msg); err != nil {
+				return
+			}
+		case msg := <-client.snapshot:
+			if err := writeMsg(msg); err != nil {
 				return
 			}
 		}

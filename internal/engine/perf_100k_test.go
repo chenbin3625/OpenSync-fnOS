@@ -19,6 +19,9 @@ func engineBytesToMB(b uint64) float64 {
 // Runs 5,000 files across 1,000 directories by default for fast `go test`,
 // and 100,000 files across 1,000 directories when OPENSYNC_PERF_100K=1.
 func TestScale100KComputeDiff(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping scale test in short mode")
+	}
 	fileCount := 5000
 	if os.Getenv("OPENSYNC_PERF_100K") == "1" {
 		fileCount = 100000
@@ -301,6 +304,9 @@ func TestScale100KComputeDiff(t *testing.T) {
 // clone the shared raw scan and materialize a task view instead of walking the
 // filesystem again. Run with OPENSYNC_PERF_100K=1 for the full 100K corpus.
 func TestScale100KSharedLocalSnapshot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping scale test in short mode")
+	}
 	fileCount := 5000
 	if os.Getenv("OPENSYNC_PERF_100K") == "1" {
 		fileCount = 100000

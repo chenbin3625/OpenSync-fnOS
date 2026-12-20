@@ -30,6 +30,7 @@ type fileInfo struct {
 }
 
 type filesResponse struct {
+	apiResult
 	Files      []fileInfo `json:"files"`
 	NextOffset int        `json:"next_offset"`
 }
@@ -126,15 +127,7 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 	if !dir.IsDir {
 		return nil, fmt.Errorf("%w: WPS 路径 %q 不是目录", provider.ErrNotFound, rel)
 	}
-	files, err := c.listFiles(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]provider.RemoteEntry, 0, len(files))
-	for _, file := range files {
-		entries = append(entries, file)
-	}
-	return entries, nil
+	return c.listFiles(ctx, dir)
 }
 
 func (c *Client) Stat(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
@@ -230,6 +223,10 @@ func (c *Client) listFiles(ctx context.Context, dir node) ([]provider.RemoteEntr
 }
 
 func (c *Client) listFilesByID(ctx context.Context, groupID, parentID int64, parentPath string) ([]node, error) {
+	if cached, ok := c.cachedDirNodes(groupID, parentID, provider.FreshMetadataRequired(ctx)); ok {
+		return cached, nil
+	}
+	gen := c.currentCacheGen()
 	var out []node
 	offset := 0
 	seenIDs := make(map[int64]bool)
@@ -288,12 +285,14 @@ func (c *Client) listFilesByID(ctx context.Context, groupID, parentID int64, par
 		}
 		next := response.NextOffset
 		if next < 0 {
+			c.cacheDirNodesIfUnchanged(gen, groupID, parentID, out)
 			return out, nil
 		}
 		if next == 0 && len(response.Files) > 0 {
 			return nil, fmt.Errorf("%w: WPS 目录 %q 分页游标未前进", provider.ErrRemoteChanged, parentPath)
 		}
 		if next == 0 {
+			c.cacheDirNodesIfUnchanged(gen, groupID, parentID, out)
 			return out, nil
 		}
 		if next < offset || next == offset {
@@ -314,12 +313,20 @@ func (c *Client) driveURLPrefix() string {
 // be an existing account space (group); existing folders are reused, so the
 // call is idempotent, and a file occupying any segment is reported as a conflict.
 func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteEntry, error) {
-	rel, err := cleanPath(remotePath)
+	dir, err := c.mkdirNode(ctx, remotePath)
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
+	return dir.RemoteEntry, nil
+}
+
+func (c *Client) mkdirNode(ctx context.Context, remotePath string) (node, error) {
+	rel, err := cleanPath(remotePath)
+	if err != nil {
+		return node{}, err
+	}
 	if rel == "" {
-		return provider.RemoteEntry{}, fmt.Errorf("%w: 不能创建 WPS 根目录", provider.ErrUnsupported)
+		return node{}, fmt.Errorf("%w: 不能创建 WPS 根目录", provider.ErrUnsupported)
 	}
 	c.mkdirMu.Lock()
 	defer c.mkdirMu.Unlock()
@@ -328,18 +335,18 @@ func (c *Client) Mkdir(ctx context.Context, remotePath string) (provider.RemoteE
 	current, err := c.resolve(ctx, parts[0])
 	if err != nil {
 		if errors.Is(err, provider.ErrNotFound) {
-			return provider.RemoteEntry{}, fmt.Errorf("%w: WPS 顶层是账号空间，不能自动创建 %q", provider.ErrUnsupported, parts[0])
+			return node{}, fmt.Errorf("%w: WPS 顶层是账号空间，不能自动创建 %q", provider.ErrUnsupported, parts[0])
 		}
-		return provider.RemoteEntry{}, err
+		return node{}, err
 	}
 	for _, segment := range parts[1:] {
 		next, err := c.ensureFolder(ctx, current, segment)
 		if err != nil {
-			return provider.RemoteEntry{}, err
+			return node{}, err
 		}
 		current = next
 	}
-	return current.RemoteEntry, nil
+	return current, nil
 }
 
 // ensureFolder returns the folder named segment under parent, creating it when missing.
@@ -366,8 +373,10 @@ func (c *Client) ensureFolder(ctx context.Context, parent node, segment string) 
 		"parentid": parentID,
 	}
 	createErr := c.doJSON(ctx, http.MethodPost, c.driveURL("/api/v5/files/folder"), body, nil)
+	c.invalidateDirCache(parent.groupID, parentID)
+	freshCtx := provider.WithFreshMetadata(ctx)
 	for attempt := 0; attempt < 6; attempt++ {
-		child, err := c.findChild(ctx, parent.groupID, parentID, parent.RelPath, segment)
+		child, err := c.findChild(freshCtx, parent.groupID, parentID, parent.RelPath, segment)
 		if err == nil {
 			if !child.IsDir {
 				return node{}, fmt.Errorf("%w: WPS 路径 %q 已存在同名文件", provider.ErrRemoteChanged, childPath)
@@ -396,24 +405,31 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 	if rel == "" {
 		return fmt.Errorf("%w: 不能删除 WPS 账号空间根", provider.ErrUnsupported)
 	}
-	item, err := c.resolve(ctx, rel)
+	item, err := c.resolve(provider.WithFreshMetadata(ctx), rel)
 	if err != nil {
 		return err
 	}
 	if item.kind == "group" || item.kind == "root" {
 		return fmt.Errorf("%w: 不能删除 WPS 账号空间", provider.ErrUnsupported)
 	}
+	parentID, _ := strconv.ParseInt(item.ParentID, 10, 64)
 	body := map[string]any{"fileids": []int64{item.fileID}}
 	endpoint := c.driveURL(fmt.Sprintf("/api/v3/groups/%d/files/batch/delete", item.groupID))
+	freshCtx := provider.WithFreshMetadata(ctx)
 	for attempt := 0; attempt < 10; attempt++ {
 		err = c.doJSON(ctx, http.MethodPost, endpoint, body, nil)
+		if item.IsDir {
+			c.invalidateGroupDirs(item.groupID)
+		} else {
+			c.invalidateDirCache(item.groupID, parentID)
+		}
 		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, errTaskDuplicated) {
 			return err
 		}
-		if _, statErr := c.Stat(ctx, rel); errors.Is(statErr, provider.ErrNotFound) {
+		if _, statErr := c.Stat(freshCtx, rel); errors.Is(statErr, provider.ErrNotFound) {
 			return nil
 		}
 		if err := sleepContext(ctx, recoveryRetryDelay); err != nil {

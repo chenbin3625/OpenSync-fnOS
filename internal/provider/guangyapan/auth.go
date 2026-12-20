@@ -18,11 +18,11 @@ func (c *Client) tokenForRequest(ctx context.Context, rejected string) (string, 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	c.authMu.Lock()
+	c.authMu.RLock()
 	current := c.auth.accessToken
 	refreshToken := c.auth.refreshToken
 	expiresAt := c.auth.expiresAt
-	c.authMu.Unlock()
+	c.authMu.RUnlock()
 
 	expired := !expiresAt.IsZero() && time.Until(expiresAt) <= tokenRefreshWindow
 	if rejected == "" && current != "" && !expired {
@@ -37,9 +37,9 @@ func (c *Client) tokenForRequest(ctx context.Context, rejected string) (string, 
 	if err := c.refreshAccessToken(ctx, rejected); err != nil {
 		return "", err
 	}
-	c.authMu.Lock()
+	c.authMu.RLock()
 	current = c.auth.accessToken
-	c.authMu.Unlock()
+	c.authMu.RUnlock()
 	if current == "" {
 		return "", fmt.Errorf("%w: 光鸭云盘刷新后 Access Token 为空", provider.ErrAuthExpired)
 	}
@@ -47,23 +47,25 @@ func (c *Client) tokenForRequest(ctx context.Context, rejected string) (string, 
 }
 
 func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error {
-	c.authMu.Lock()
-	if rejected != "" && c.auth.accessToken != "" && c.auth.accessToken != rejected {
-		c.authMu.Unlock()
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.authMu.RLock()
+	snap := c.auth
+	c.authMu.RUnlock()
+
+	if rejected != "" && snap.accessToken != "" && snap.accessToken != rejected {
 		return nil
 	}
-	if rejected == "" && c.auth.accessToken != "" && !c.auth.expiresAt.IsZero() &&
-		time.Until(c.auth.expiresAt) > tokenRefreshWindow {
-		c.authMu.Unlock()
+	if rejected == "" && snap.accessToken != "" && !snap.expiresAt.IsZero() &&
+		time.Until(snap.expiresAt) > tokenRefreshWindow {
 		return nil
 	}
 	if c.skipRefresh {
-		c.authMu.Unlock()
 		return fmt.Errorf("%w: 光鸭云盘已禁用凭据刷新", provider.ErrAuthExpired)
 	}
-	refreshToken := c.auth.refreshToken
+	refreshToken := snap.refreshToken
 	if refreshToken == "" {
-		c.authMu.Unlock()
 		return fmt.Errorf("%w: 光鸭云盘未配置 Refresh Token", provider.ErrAuthExpired)
 	}
 
@@ -77,16 +79,13 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		c.authMu.Unlock()
 		return err
 	}
 	if err := c.waitPacer(ctx); err != nil {
-		c.authMu.Unlock()
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.accountBaseURL, "/")+"/v1/auth/token", bytes.NewReader(body))
 	if err != nil {
-		c.authMu.Unlock()
 		return errors.New("光鸭云盘刷新凭据请求地址无效")
 	}
 	req.Header = c.accountHeaders()
@@ -94,13 +93,11 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 
 	resp, err := c.http().Do(req)
 	if err != nil {
-		c.authMu.Unlock()
 		return fmt.Errorf("光鸭云盘刷新凭据请求失败: %w", unwrapURLError(err))
 	}
 	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseSize))
 	_ = resp.Body.Close()
 	if readErr != nil {
-		c.authMu.Unlock()
 		return fmt.Errorf("读取光鸭云盘刷新凭据响应失败: %w", readErr)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -108,7 +105,6 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 		if apiErr.Msg == "" {
 			apiErr.Msg = "刷新凭据被限频"
 		}
-		c.authMu.Unlock()
 		c.pacerRateLimit(apiErr.RetryAfter)
 		return apiErr
 	}
@@ -116,18 +112,16 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 	var token tokenResponse
 	if len(bytes.TrimSpace(rawBody)) > 0 {
 		if err := json.Unmarshal(rawBody, &token); err != nil {
-			c.authMu.Unlock()
 			return fmt.Errorf("解析光鸭云盘刷新凭据响应失败: %w", err)
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || token.Error != "" || strings.TrimSpace(token.AccessToken) == "" {
-		c.authMu.Unlock()
-		msg := strings.TrimSpace(token.ErrorDescription)
+		msg := truncateString(token.ErrorDescription)
 		if msg == "" {
-			msg = strings.TrimSpace(token.Error)
+			msg = truncateString(token.Error)
 		}
 		if msg == "" {
-			msg = strings.TrimSpace(string(rawBody))
+			msg = truncateString(string(rawBody))
 		}
 		apiErr := &APIError{
 			HTTPStatus: resp.StatusCode,
@@ -144,15 +138,15 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 
 	now := time.Now().UTC()
 	nextAccessToken := strings.TrimSpace(token.AccessToken)
-	nextRefreshToken := c.auth.refreshToken
+	nextRefreshToken := snap.refreshToken
 	if token.RefreshToken != "" {
 		nextRefreshToken = strings.TrimSpace(token.RefreshToken)
 	}
-	nextTokenType := c.auth.tokenType
+	nextTokenType := snap.tokenType
 	if token.TokenType != "" {
 		nextTokenType = normalizeTokenType(token.TokenType)
 	}
-	nextSub := c.auth.sub
+	nextSub := snap.sub
 	if token.Sub != "" {
 		nextSub = strings.TrimSpace(token.Sub)
 	}
@@ -173,10 +167,10 @@ func (c *Client) refreshAccessToken(ctx context.Context, rejected string) error 
 	}
 	if c.onCredentialUpdate != nil {
 		if err := c.onCredentialUpdate(changes); err != nil {
-			c.authMu.Unlock()
 			return fmt.Errorf("保存光鸭云盘刷新凭据: %w", err)
 		}
 	}
+	c.authMu.Lock()
 	c.auth.accessToken = nextAccessToken
 	c.auth.refreshToken = nextRefreshToken
 	c.auth.tokenType = nextTokenType
@@ -204,68 +198,18 @@ func isOAuthInvalidGrant(code string) bool {
 }
 
 func (c *Client) accountGET(ctx context.Context, path string, out any) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	fullURL := strings.TrimRight(c.accountBaseURL, "/") + "/" + strings.TrimLeft(path, "/")
-	operation := "GET " + path
-	rejected := ""
-	refreshed := false
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := c.waitPacer(ctx); err != nil {
-			return err
-		}
-		token, err := c.tokenForRequest(ctx, rejected)
-		if err != nil {
-			return err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-		if err != nil {
-			return errors.New("光鸭云盘账号请求地址无效")
-		}
-		req.Header = c.accountHeaders()
-		req.Header.Set("Authorization", c.authorizationScheme()+" "+token)
-		resp, err := c.http().Do(req)
-		if err != nil {
-			return fmt.Errorf("光鸭云盘账号请求失败: %w", unwrapURLError(err))
-		}
-		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseSize))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return fmt.Errorf("读取光鸭云盘账号响应失败: %w", readErr)
-		}
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			if !refreshed {
-				refreshed = true
-				rejected = token
-				if err := c.refreshAccessToken(ctx, rejected); err != nil {
-					apiErr := newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
-					return fmt.Errorf("%w: %w", apiErr, err)
-				}
-				continue
-			}
-			return newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
-		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			apiErr := newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
-			if apiErr.Msg == "" {
-				apiErr.Msg = "账号请求被限频"
-			}
-			c.pacerRateLimit(apiErr.RetryAfter)
-			return apiErr
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
-		}
+	return c.doAuthedJSON(ctx, c.accountBaseURL, http.MethodGet, path, nil, func(token string) http.Header {
+		headers := c.accountHeaders()
+		headers.Set("Authorization", c.authorizationScheme()+" "+token)
+		return headers
+	}, func(rawBody []byte) error {
 		if out != nil && len(bytes.TrimSpace(rawBody)) > 0 {
 			if err := json.Unmarshal(rawBody, out); err != nil {
 				return fmt.Errorf("解析光鸭云盘账号响应失败: %w", err)
 			}
 		}
-		c.pacerSuccess()
 		return nil
-	}
-	return fmt.Errorf("%w: 光鸭云盘账号认证重试次数过多", provider.ErrAuthExpired)
+	}, "账号请求被限频")
 }
 
 func (c *Client) accountProfile(ctx context.Context) (accountProfile, error) {
@@ -292,9 +236,9 @@ func (c *Client) AccountInfo(ctx context.Context) (AccountInfo, error) {
 		Nickname: profile.Nickname,
 	}
 	if info.Sub == "" {
-		c.authMu.Lock()
+		c.authMu.RLock()
 		info.Sub = c.auth.sub
-		c.authMu.Unlock()
+		c.authMu.RUnlock()
 	}
 	// Quota is advisory: some accounts/regions may not expose the assets
 	// endpoint even though the token itself is valid. Do not fail the
@@ -339,8 +283,8 @@ func (c *Client) CheckRoot(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
-	if strings.TrimSpace(c.rootFolderID) != "" {
-		return c.verifyFolder(ctx, c.rootFolderID)
+	if rootID := c.getRootFolderID(); rootID != "" {
+		return c.verifyFolder(ctx, rootID)
 	}
 	if strings.TrimSpace(c.rootPath) == "" {
 		return nil

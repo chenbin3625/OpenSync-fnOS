@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path/filepath"
 	"runtime"
@@ -39,6 +40,8 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/webui"
 )
 
+const maxDefaultJSONBytes int64 = 1 << 20
+
 // Server wires HTTP REST endpoints, WebSocket hub, and embedded React/Semi SPA.
 type Server struct {
 	devMode          bool
@@ -52,12 +55,20 @@ type Server struct {
 	scheduler        *engine.Scheduler
 	oauthSessions    *oauthSessionStore
 	updateChecker    *UpdateChecker
+	updateHTTP       *http.Client
 	settingsMu       sync.Mutex
 	notificationMu   sync.Mutex
 	autoBackupMu     sync.Mutex
+	backupCryptoMu   sync.Mutex
 	notificationWake chan struct{}
+	autoBackupWake   chan struct{}
 	notificationHTTP *http.Client
 	trashMu          sync.RWMutex
+	trashLocksMu     sync.Mutex
+	trashLocks       map[string]*sync.RWMutex
+	bgWG             sync.WaitGroup
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
 
 	adminPasswordGuard  adminPasswordGuard
 	verifyAdminPassword adminPasswordVerifier
@@ -66,17 +77,13 @@ type Server struct {
 	quarkVerifyConfigHook          func(*quark.Config)
 	quarkQRStartFn                 func(ctx context.Context, cfg quark.Config) (*quark.QRAuthSession, error)
 	pan123VerifyOptionsHook        func(*pan123.Options)
-	cloud189VerifyOptionsHook      func(*provider.Cloud189Options)
 	cloud139VerifyOptionsHook      func(*provider.Cloud139Options)
 	cloud139QROptionsHook          func(*cloud139.QROptions)
 	pan115VerifyOptionsHook        func(*provider.Pan115Options)
-	pan115PassportBaseURL          string
-	aliyundriveVerifyOptionsHook   func(*provider.AliyunDriveOptions)
 	baidupanVerifyOptionsHook      func(*provider.BaiduPanOptions)
 	wpsVerifyOptionsHook           func(*provider.WPSOptions)
 	guangyapanVerifyOptionsHook    func(*guangyapan.Options)
 	guangyapanDeviceAuthConfigHook func(*guangyapan.DeviceAuthConfig)
-	sftpHostKeyFn                  func(ctx context.Context, host, port, proxyURL string) (provider.SFTPHostKeyResult, error)
 	s3VerifyOptionsHook            func(*s3.Options)
 	pikpakVerifyOptionsHook        func(*provider.PikPakOptions)
 	updateAPIBaseURL               string
@@ -84,8 +91,30 @@ type Server struct {
 	updateArchOverride             string
 }
 
+func newSharedNotificationHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 8 * time.Second,
+	}
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 // NewServer constructs an HTTP API server.
 func NewServer(devMode bool, gatewayPrefix string, st *store.Store, cipher *config.Cipher, fnosMgr *fnos.Manager) *Server {
+	wsHub := NewWSHub()
+	wsHub.devMode = devMode
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Server{
 		devMode:          devMode,
 		gatewayPrefix:    gatewayPrefix,
@@ -93,10 +122,39 @@ func NewServer(devMode bool, gatewayPrefix string, st *store.Store, cipher *conf
 		store:            st,
 		cipher:           cipher,
 		fnosMgr:          fnosMgr,
-		wsHub:            NewWSHub(),
+		wsHub:            wsHub,
 		oauthSessions:    newOAuthSessionStore(),
 		updateChecker:    newUpdateChecker(),
+		updateHTTP:       newUpdateCheckHTTPClient(15 * time.Second),
 		notificationWake: make(chan struct{}, 1),
+		autoBackupWake:   make(chan struct{}, 1),
+		notificationHTTP: newSharedNotificationHTTPClient(),
+		trashLocks:       make(map[string]*sync.RWMutex),
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
+	}
+}
+
+// loopContext returns a child context cancelled when either caller ctx or s.bgCtx ends.
+func (s *Server) loopContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.bgCtx == nil {
+		return context.WithCancel(ctx)
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.bgCtx, cancel)
+	return loopCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// CloseWS closes the WebSocket hub immediately without waiting for background loops.
+func (s *Server) CloseWS() {
+	if s.wsHub != nil {
+		s.wsHub.Close()
 	}
 }
 
@@ -111,14 +169,26 @@ func (s *Server) SetRuntime(factory *provider.Factory, scheduler *engine.Schedul
 	s.scheduler = scheduler
 }
 
-// Close releases background WebSocket and auth session resources.
+// Close stops background loops and releases WebSocket, auth session, and HTTP resources.
 func (s *Server) Close() {
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
 	if s.oauthSessions != nil {
 		s.oauthSessions.Close()
 	}
 	if s.wsHub != nil {
 		s.wsHub.Close()
 	}
+	if s.notificationHTTP != nil {
+		s.notificationHTTP.CloseIdleConnections()
+	}
+	if s.updateHTTP != nil {
+		s.updateHTTP.CloseIdleConnections()
+	}
+	closeDoHTransports()
+	evictSettingsCache(s.store)
 }
 
 // Handler returns the root http.Handler with gateway prefix stripping and admin guard.
@@ -280,13 +350,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"gateway":     ExtractGatewayIdentity(r),
 		"fnos":        s.fnosMgr.Snapshot(),
 		"db":          dbStats,
-		"supported_drivers": []string{
-			"webdav", "quark", "uc", "pan123",
-			"cloud189", "cloud139", "wopan", "pan115", "aliyundrive", "baidupan", "ctfile",
-			"huaweidrive", "wps", "xunlei", "guangyapan", "pikpak", "onedrive", "gdrive",
-			"dropbox", "mega", "pcloud", "iclouddrive", "sftp", "smb", "s3",
-			"box", "azureblob", "seafile",
-		},
+		"supported_drivers": provider.SupportedDrivers(),
 	})
 }
 
@@ -311,7 +375,7 @@ func (s *Server) handleFolderProbe(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -376,22 +440,22 @@ func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError
 			return &settingsValidationError{code: "INVALID_TRANSFER_SPACE", message: "预留空间和审计预算须在 0 到 1073741824 MiB 之间"}
 		}
 	}
-	if settings.LogRetentionDays < 1 {
-		settings.LogRetentionDays = 30
+	if settings.LogRetentionDays < config.MinLogRetentionDays {
+		settings.LogRetentionDays = config.DefaultLogRetentionDays
 	}
-	if settings.LogRetentionMaxEntries < 5 || settings.LogRetentionMaxEntries > 100000 {
-		return &settingsValidationError{code: "INVALID_LOG_RETENTION_MAX", message: "日志条数上限必须在 5 到 100000 之间"}
+	if settings.LogRetentionMaxEntries < config.MinLogRetentionMaxEntries || settings.LogRetentionMaxEntries > config.MaxLogRetentionMaxEntries {
+		return &settingsValidationError{code: "INVALID_LOG_RETENTION_MAX", message: fmt.Sprintf("日志条数上限必须在 %d 到 %d 之间", config.MinLogRetentionMaxEntries, config.MaxLogRetentionMaxEntries)}
 	}
-	if settings.TrashRetentionDays < 1 {
-		settings.TrashRetentionDays = 14
+	if settings.TrashRetentionDays < config.MinTrashRetentionDays {
+		settings.TrashRetentionDays = config.DefaultTrashRetentionDays
 	}
-	if settings.FullRescanIntervalDays < 1 {
+	if settings.FullRescanIntervalDays < config.MinFullRescanIntervalDays {
 		settings.FullRescanIntervalDays = config.DefaultFullRescanIntervalDays
-	} else if settings.FullRescanIntervalDays > 365 {
-		settings.FullRescanIntervalDays = 365
+	} else if settings.FullRescanIntervalDays > config.MaxFullRescanIntervalDays {
+		settings.FullRescanIntervalDays = config.MaxFullRescanIntervalDays
 	}
-	if settings.SyncFoldersPerRemote < 1 || settings.SyncFoldersPerRemote > config.MaxSyncFoldersPerRemote {
-		return &settingsValidationError{code: "INVALID_SYNC_FOLDERS_PER_REMOTE", message: "同一存储的并行同步文件夹数必须为 1 到 3"}
+	if settings.SyncFoldersPerRemote < config.MinSyncFoldersPerRemote || settings.SyncFoldersPerRemote > config.MaxSyncFoldersPerRemote {
+		return &settingsValidationError{code: "INVALID_SYNC_FOLDERS_PER_REMOTE", message: fmt.Sprintf("同一存储的并行同步文件夹数必须为 %d 到 %d", config.MinSyncFoldersPerRemote, config.MaxSyncFoldersPerRemote)}
 	}
 	if settings.TransferMemoryMB < 0 {
 		return &settingsValidationError{code: "INVALID_TRANSFER_MEMORY", message: "传输内存预算不能为负数"}
@@ -405,45 +469,60 @@ func normalizeAppSettings(settings *config.AppSettings) *settingsValidationError
 		return &settingsValidationError{code: "INVALID_REMOTE_BATCH_SIZE",
 			message: fmt.Sprintf("云端批量操作数量必须为 1 到 %d（1 表示逐个提交）", config.MaxRemoteBatchSize)}
 	}
-	if settings.AuditIntervalDays < 0 {
-		settings.AuditIntervalDays = 0
-	} else if settings.AuditIntervalDays > 365 {
-		return &settingsValidationError{code: "INVALID_AUDIT_INTERVAL", message: "哈希校验周期必须在 0 到 365 天之间，0 表示关闭定时校验"}
+	if settings.AuditIntervalDays < config.MinAuditIntervalDays {
+		settings.AuditIntervalDays = config.MinAuditIntervalDays
+	} else if settings.AuditIntervalDays > config.MaxAuditIntervalDays {
+		return &settingsValidationError{code: "INVALID_AUDIT_INTERVAL", message: fmt.Sprintf("哈希校验周期必须在 %d 到 %d 天之间，0 表示关闭定时校验", config.MinAuditIntervalDays, config.MaxAuditIntervalDays)}
 	}
-	if settings.HashlessAuditIntervalDays < 0 || settings.HashlessAuditIntervalDays > 365 {
-		return &settingsValidationError{code: "INVALID_HASHLESS_AUDIT_INTERVAL", message: "无哈希云盘抽样审计周期必须在 0 到 365 天之间，0 表示关闭抽样审计"}
+	if settings.HashlessAuditIntervalDays < config.MinHashlessAuditIntervalDays || settings.HashlessAuditIntervalDays > config.MaxHashlessAuditIntervalDays {
+		return &settingsValidationError{code: "INVALID_HASHLESS_AUDIT_INTERVAL", message: fmt.Sprintf("无哈希云盘抽样审计周期必须在 %d 到 %d 天之间，0 表示关闭抽样审计", config.MinHashlessAuditIntervalDays, config.MaxHashlessAuditIntervalDays)}
 	}
-	if settings.HashlessAuditSamplePercent < 1 || settings.HashlessAuditSamplePercent > 100 {
-		return &settingsValidationError{code: "INVALID_HASHLESS_AUDIT_SAMPLE", message: "抽样比例必须为 1 到 100 之间的整数"}
+	if settings.HashlessAuditSamplePercent < config.MinHashlessAuditSamplePercent || settings.HashlessAuditSamplePercent > config.MaxHashlessAuditSamplePercent {
+		return &settingsValidationError{code: "INVALID_HASHLESS_AUDIT_SAMPLE", message: fmt.Sprintf("抽样比例必须为 %d 到 %d 之间的整数", config.MinHashlessAuditSamplePercent, config.MaxHashlessAuditSamplePercent)}
 	}
 	if settings.WatchDirtyPathLimit < 0 || settings.WatchDirtyDirLimit < 0 || settings.WatchQuotaPercent < 0 {
 		return &settingsValidationError{code: "INVALID_WATCH_THRESHOLD", message: "本地监听阈值不能为负数，0 表示自动"}
 	}
 	if settings.WatchQuotaPercent > config.MaxWatchQuotaPercent {
-		return &settingsValidationError{code: "INVALID_WATCH_QUOTA_PERCENT", message: "inotify 配额占用比例不能超过 100%"}
+		return &settingsValidationError{code: "INVALID_WATCH_QUOTA_PERCENT", message: fmt.Sprintf("inotify 配额占用比例不能超过 %d%%", config.MaxWatchQuotaPercent)}
 	}
-	settings.NormalizeWatchThresholds()
+	settings.Normalize()
 	categoryExtensions, err := filecategory.NormalizeCustomExtensions(settings.CategoryExtensions)
 	if err != nil {
 		return &settingsValidationError{code: "INVALID_CATEGORY_EXTENSIONS", message: err.Error()}
 	}
 	settings.CategoryExtensions = categoryExtensions
-	settings.EnableBetaBidiSync = true
 	return nil
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	settings := config.DefaultAppSettings()
+	var patch json.RawMessage
+	if err := decodeJSON(w, r, 64<<10, &patch); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
 	previous, err := s.store.GetSettings(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "SETTINGS_LOAD_FAILED", err.Error())
 		return
 	}
-	settings.LocalSpaceReserveMiB = previous.LocalSpaceReserveMiB
-	settings.CloudSpaceReserveMiB = previous.CloudSpaceReserveMiB
-	settings.AuditReadBudgetMiB = previous.AuditReadBudgetMiB
-	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
+	settings := previous
+	var patchKeys map[string]json.RawMessage
+	if err := json.Unmarshal(patch, &patchKeys); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	if _, ok := patchKeys["category_extensions"]; ok {
+		// Go's json.Unmarshal merges into non-nil maps; replace category_extensions
+		// wholesale when the caller explicitly supplies it (including "{}").
+		settings.CategoryExtensions = nil
+	}
+	if err := json.Unmarshal(patch, &settings); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -451,7 +530,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, verr.code, verr.message)
 		return
 	}
-	err = s.applyGlobalSettings(ctx, settings, func(resetTaskIDs []string) error {
+	err = s.applyGlobalSettingsLocked(ctx, previous, settings, func(resetTaskIDs []string) error {
 		return s.store.SaveSettingsAndResetTasks(ctx, settings, resetTaskIDs)
 	})
 	if err != nil {
@@ -468,7 +547,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) applyGlobalSettings(ctx context.Context, settings config.AppSettings, persist func([]string) error) error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	resetTaskIDs, err := s.tasksAffectedByCategoryExtensions(ctx, settings.CategoryExtensions)
+	previous, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return err
+	}
+	return s.applyGlobalSettingsLocked(ctx, previous, settings, persist)
+}
+
+func (s *Server) applyGlobalSettingsLocked(ctx context.Context, previous, settings config.AppSettings, persist func([]string) error) error {
+	resetTaskIDs, err := s.tasksAffectedByCategoryExtensions(ctx, previous, settings.CategoryExtensions)
 	if err != nil {
 		return err
 	}
@@ -480,6 +567,7 @@ func (s *Server) applyGlobalSettings(ctx context.Context, settings config.AppSet
 	if err != nil {
 		return err
 	}
+	invalidateSettingsCache(s.store)
 	membudget.Configure(settings.TransferMemoryMB)
 	if s.scheduler != nil {
 		s.scheduler.UpdateWatchThresholds(WatchThresholdsFromSettings(settings))
@@ -493,11 +581,7 @@ func (s *Server) applyGlobalSettings(ctx context.Context, settings config.AppSet
 // tasksAffectedByCategoryExtensions lists tasks excluding a category whose
 // custom extensions differ from the saved settings. Their cached trees and
 // cursor must be rebuilt, like a direct ignore-rule edit does.
-func (s *Server) tasksAffectedByCategoryExtensions(ctx context.Context, next map[string][]string) ([]string, error) {
-	current, err := s.store.GetSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
+func (s *Server) tasksAffectedByCategoryExtensions(ctx context.Context, current config.AppSettings, next map[string][]string) ([]string, error) {
 	changed := filecategory.ChangedCategories(current.CategoryExtensions, next)
 	if len(changed) == 0 {
 		return nil, nil
@@ -595,16 +679,6 @@ func remoteTargetSummary(rem store.Remote) string {
 			return fmt.Sprintf("smb://%s", host)
 		}
 		return "SMB"
-	case "ftp":
-		host := strings.TrimSpace(rem.Config["host"])
-		port := strings.TrimSpace(rem.Config["port"])
-		if host != "" {
-			if port != "" {
-				return fmt.Sprintf("ftp://%s:%s", host, port)
-			}
-			return fmt.Sprintf("ftp://%s", host)
-		}
-		return "FTP"
 	case string(provider.DriverQuark):
 		if base := strings.TrimSpace(rem.Config["base_url"]); base != "" {
 			return redactURLCredentials(base)
@@ -712,7 +786,7 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProxyURL *string `json:"proxy_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeOptionalJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -751,7 +825,6 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 		ProxySource    string `json:"proxy_source,omitempty"`
 		EffectiveProxy string `json:"effective_proxy,omitempty"`
 		Reachable      bool   `json:"reachable"`
-		StatusCode     int    `json:"status_code,omitempty"`
 		LatencyMs      int64  `json:"latency_ms"`
 		Error          string `json:"error,omitempty"`
 	}
@@ -860,7 +933,7 @@ func (s *Server) handleCreateRemote(w http.ResponseWriter, r *http.Request) {
 		ScheduleEnabled    bool              `json:"schedule_enabled"`
 		ScheduleGrid       json.RawMessage   `json:"schedule_grid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &rawReq); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1154,6 +1227,9 @@ func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "REMOTE_DELETE_FAILED", err.Error())
 			return
 		}
+		if s.factory != nil {
+			s.factory.EvictRemote(id)
+		}
 		if s.scheduler != nil {
 			_ = s.scheduler.ReloadTasks(context.Background())
 		}
@@ -1173,6 +1249,9 @@ func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "REMOTE_DELETE_FAILED", err.Error())
 		return
+	}
+	if s.factory != nil {
+		s.factory.EvictRemote(id)
 	}
 	writeData(w, http.StatusOK, map[string]string{"deleted": id})
 }
@@ -1234,7 +1313,7 @@ func (s *Server) handleReorderTasks(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TaskIDs []string `json:"task_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1346,10 +1425,19 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		store.SyncTask
 		StartMode *string `json:"start_mode"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxDefaultJSONBytes, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
+	// Zero server-owned fields to prevent mass assignment from client input.
+	req.RestorePending = false
+	req.MirrorPending = false
+	req.LastError = ""
+	req.CreatedAt = 0
+	req.UpdatedAt = 0
+	req.LastSyncAt = 0
+	req.NextSyncAt = 0
+
 	req.RemoteID = strings.TrimSpace(req.RemoteID)
 	req.LocalPath = strings.TrimSpace(req.LocalPath)
 	req.RemotePath = strings.TrimSpace(req.RemotePath)
@@ -1374,11 +1462,16 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的路径分隔符或目录段")
 		return
 	}
-	if err := s.validateTaskSMBRoot(r.Context(), req.RemoteID, req.RemotePath); err != nil {
+	remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "TASK_CREATE_FAILED", err.Error())
+		return
+	}
+	if err := s.validateTaskSMBRootForRemote(r.Context(), remote, req.RemotePath); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", err.Error())
 		return
 	}
-	if err := s.validateTaskCompression(r.Context(), req.RemoteID, req.CompressionEnabled); err != nil {
+	if err := validateTaskCompressionForDriver(remote.Driver, req.CompressionEnabled); err != nil {
 		writeError(w, http.StatusBadRequest, "COMPRESSION_UNSUPPORTED", err.Error())
 		return
 	}
@@ -1422,11 +1515,6 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		req.MinFileSizeBytes = req.MaxFileSizeBytes
 	}
 	if req.Concurrency <= 0 {
-		remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "TASK_CREATE_FAILED", err.Error())
-			return
-		}
 		req.Concurrency = provider.DefaultRemoteConcurrency(provider.DriverType(remote.Driver), remote.Config)
 	}
 	req.LocalPath = validLocal
@@ -1446,7 +1534,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
-	s.wsHub.Broadcast("task.state", map[string]any{"task_id": req.ID, "status": req.Status})
+	s.Broadcast("task.state", map[string]any{"task_id": req.ID, "status": req.Status})
 	created, err := s.store.GetTask(r.Context(), req.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "TASK_READ_FAILED", err.Error())
@@ -1463,12 +1551,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 			response.StartWarning = "任务已保存，首次同步启动失败。" + err.Error()
 		}
 	}
-	if remote, err := s.store.GetRemote(r.Context(), s.cipher, req.RemoteID); err == nil {
-		if issues, ierr := s.store.TaskRemotePathIssues(r.Context(), remote.Driver, req.SyncTask); ierr == nil {
-			for _, issue := range issues {
-				if issue.Severity != "blocked" {
-					response.StartWarning = strings.TrimSpace(response.StartWarning + " " + issue.Error())
-				}
+	if issues, ierr := s.store.TaskRemotePathIssues(r.Context(), remote.Driver, req.SyncTask); ierr == nil {
+		for _, issue := range issues {
+			if issue.Severity != "blocked" {
+				response.StartWarning = strings.TrimSpace(response.StartWarning + " " + issue.Error())
 			}
 		}
 	}
@@ -1488,7 +1574,7 @@ type taskPrecheckRequest struct {
 
 func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
 	var req taskPrecheckRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 256<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -1571,22 +1657,29 @@ func (s *Server) handlePrecheckTask(w http.ResponseWriter, r *http.Request) {
 	}{report, issues})
 }
 
-func (s *Server) validateTaskCompression(ctx context.Context, remoteID string, enabled bool) error {
+func validateTaskCompressionForDriver(rawDriver string, enabled bool) error {
 	if !enabled {
 		return nil
 	}
-	rem, err := s.store.GetRemote(ctx, s.cipher, remoteID)
-	if err != nil {
-		return fmt.Errorf("load remote for compression validation: %w", err)
-	}
-	driver, err := provider.ParseDriverType(rem.Driver)
+	driver, err := provider.ParseDriverType(rawDriver)
 	if err != nil {
 		return err
 	}
 	if !provider.CompressionSupported(driver) {
-		return fmt.Errorf("当前连接类型 %s 不支持客户端压缩", rem.Driver)
+		return fmt.Errorf("当前连接类型 %s 不支持客户端压缩", rawDriver)
 	}
 	return nil
+}
+
+func (s *Server) validateTaskCompression(ctx context.Context, remoteID string, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	rem, err := s.store.GetRemoteMetadata(ctx, remoteID)
+	if err != nil {
+		return fmt.Errorf("load remote for compression validation: %w", err)
+	}
+	return validateTaskCompressionForDriver(rem.Driver, enabled)
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
@@ -1682,6 +1775,23 @@ func (s *Server) handleActiveTransfers(w http.ResponseWriter, r *http.Request) {
 		Transfers:    []engine.ActiveTransfer{},
 		TaskProgress: []engine.TaskTransferProgress{},
 	})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	if r.Body == nil {
+		return io.EOF
+	}
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes)).Decode(dst)
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes)).Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 func writeData(w http.ResponseWriter, status int, data any) {

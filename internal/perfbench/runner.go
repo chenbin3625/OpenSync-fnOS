@@ -130,11 +130,6 @@ func runOne(ctx context.Context, def scenarioDef, ds Dataset, opts Options) (Met
 }
 
 func selectScenarios(names []string) ([]scenarioDef, error) {
-	if len(names) == 0 {
-		out := make([]scenarioDef, len(scenarioDefs))
-		copy(out, scenarioDefs)
-		return out, nil
-	}
 	wanted := make(map[string]bool, len(names))
 	for _, name := range names {
 		name = strings.TrimSpace(name)
@@ -142,6 +137,11 @@ func selectScenarios(names []string) ([]scenarioDef, error) {
 			continue
 		}
 		wanted[name] = true
+	}
+	if len(wanted) == 0 {
+		out := make([]scenarioDef, len(scenarioDefs))
+		copy(out, scenarioDefs)
+		return out, nil
 	}
 	known := make(map[string]bool, len(scenarioDefs))
 	for _, def := range scenarioDefs {

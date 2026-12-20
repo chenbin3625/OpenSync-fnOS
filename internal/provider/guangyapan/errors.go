@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -100,7 +99,7 @@ func (e *APIError) kind() apiErrorKind {
 		strings.Contains(msg, "expired_token"),
 		strings.Contains(msg, "unauthorized"), strings.Contains(msg, "登录失效"),
 		strings.Contains(msg, "未登录"), strings.Contains(msg, "认证失败"),
-		strings.Contains(msg, "登录"), strings.Contains(msg, "invalid_grant"),
+		strings.Contains(msg, "invalid_grant"),
 		strings.Contains(msg, "invalid_client"):
 		return apiErrorAuth
 	default:
@@ -112,41 +111,29 @@ func (c *Client) checkOK(env *apiEnvelope, operation string) error {
 	if env == nil {
 		return &APIError{HTTPStatus: http.StatusBadGateway, Msg: "响应为空", Operation: operation}
 	}
-	msg := strings.TrimSpace(env.Msg)
-	if env.Code == 0 || isSuccessMsg(msg) {
+	if env.Code == 0 {
 		return nil
 	}
 	apiErr := &APIError{
 		HTTPStatus: http.StatusOK,
 		Code:       env.Code,
-		Msg:        msg,
+		Msg:        truncateString(env.Msg),
 		Operation:  operation,
 	}
 	if apiErr.kind() == apiErrorRateLimit && c != nil && c.pacer != nil {
-		c.pacer.OnRateLimit(0)
+		return c.pacer.RecordRateLimit(apiErr)
 	}
 	return apiErr
 }
 
-func isSuccessMsg(msg string) bool {
-	msg = strings.TrimSpace(msg)
-	return msg == "" || strings.EqualFold(msg, "success")
-}
+const maxErrorBodyBytes = 512
 
-func parseRetryAfter(raw string) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
+func truncateString(raw string) string {
+	msg := strings.TrimSpace(raw)
+	if len(msg) > maxErrorBodyBytes {
+		return msg[:maxErrorBodyBytes]
 	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if when, err := http.ParseTime(raw); err == nil {
-		if d := time.Until(when); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return msg
 }
 
 func newHTTPAPIError(status int, header http.Header, body []byte, operation string) *APIError {
@@ -157,18 +144,14 @@ func newHTTPAPIError(status int, header http.Header, body []byte, operation stri
 	var env apiEnvelope
 	if len(body) > 0 && json.Unmarshal(body, &env) == nil {
 		apiErr.Code = env.Code
-		apiErr.Msg = strings.TrimSpace(env.Msg)
+		apiErr.Msg = truncateString(env.Msg)
 	}
 	if apiErr.Msg == "" {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 512 {
-			msg = msg[:512]
-		}
-		apiErr.Msg = msg
+		apiErr.Msg = truncateString(string(body))
 	}
 	retryAfter := time.Duration(0)
 	if header != nil {
-		retryAfter = parseRetryAfter(header.Get("Retry-After"))
+		retryAfter = provider.ParseRetryAfter(header.Get("Retry-After"), time.Now())
 	}
 	apiErr.RetryAfter = retryAfter
 	return apiErr

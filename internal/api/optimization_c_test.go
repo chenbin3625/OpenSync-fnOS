@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 	"github.com/oklog/ulid/v2"
 )
@@ -25,7 +26,7 @@ func TestTrashBrowseRestoreAndAuthorization(t *testing.T) {
 	handler := srv.Handler()
 	local := filepath.Join(allowed, "source")
 	target := filepath.Join(allowed, "recovered")
-	stamp := time.Now().UTC().Format(trashTimestamp)
+	stamp := time.Now().UTC().Format(fnos.TrashStampLayout)
 	trash := filepath.Join(local, engine.TrashDir)
 	run := ulid.Make().String()
 	archive := filepath.Join(trash, stamp, run)
@@ -173,7 +174,7 @@ func TestTrashBrowseRestoreAndAuthorization(t *testing.T) {
 
 func TestTrashCrossVolumeAndCancelledRestore(t *testing.T) {
 	source := t.TempDir()
-	stamp := time.Now().UTC().Format(trashTimestamp)
+	stamp := time.Now().UTC().Format(fnos.TrashStampLayout)
 	name := stamp + "/original"
 	if err := os.Mkdir(filepath.Join(source, stamp), 0o755); err != nil {
 		t.Fatal(err)

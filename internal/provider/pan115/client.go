@@ -31,8 +31,6 @@ var (
 
 // Client implements provider.Backend for 115 Open and Cookie connections.
 type Client struct {
-	clientID     string
-	clientSecret string
 	rootFolderID string
 	pageSize     int
 	userAgent    string
@@ -61,6 +59,14 @@ type Client struct {
 
 	cache   *dirCache
 	mkdirMu sync.Mutex
+
+	cookieUploadMu      sync.Mutex
+	cachedCookieAccount *cookieUploadAccount
+	cookieAccountExp    time.Time
+
+	ossCredsMu     sync.Mutex
+	cachedOSSCreds ossCredentials
+	ossCredsExp    time.Time
 }
 
 // NewClient constructs a 115 client from provider.Pan115Options.
@@ -165,8 +171,6 @@ func NewClient(opts provider.Pan115Options) (*Client, error) {
 	}
 
 	c := &Client{
-		clientID:          strings.TrimSpace(opts.ClientID),
-		clientSecret:      strings.TrimSpace(opts.ClientSecret),
 		rootFolderID:      rootID,
 		pageSize:          pageSize,
 		userAgent:         ua,
@@ -385,11 +389,20 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			c.onRateLimit(retryAfter)
 			return nil, &provider.RateLimitError{RetryAfter: retryAfter, Message: "115 download rate limited"}
+		}
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if offset == entry.Size || rangeMatchesEOF(resp.Header.Get("Content-Range"), offset) {
+				c.onSuccess()
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			}
+			return nil, fmt.Errorf("pan115 download %q returned HTTP %d", clean, resp.StatusCode)
 		}
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
 			c.onSuccess()
@@ -403,12 +416,13 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			if c.cookie != "" {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("pan115 download %q returned HTTP %d", clean, resp.StatusCode)
 			}
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("pan115 download %q returned HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(snippet)))
+			return nil, fmt.Errorf("pan115 download %q returned HTTP %d: %s", clean, resp.StatusCode, truncateSnippet(snippet, 512))
 		}
 
 		if offset > 0 && resp.StatusCode == http.StatusOK {
@@ -588,8 +602,6 @@ func (c *Client) movePath(ctx context.Context, srcPath, dstPath string, overwrit
 	defer func() {
 		c.cache.invalidateSubtree(srcEntry.ParentFID, srcClean)
 		c.cache.invalidateSubtree(dstParentFID, dstClean)
-		c.cache.invalidateDir(srcEntry.ParentFID, srcParentRel)
-		c.cache.invalidateDir(dstParentFID, dstParentRel)
 	}()
 
 	// Check destination directory freshly for existing entry at dstName.
@@ -738,51 +750,62 @@ func (c *Client) listDir(ctx context.Context, parentFID, dirRel string) ([]Entry
 		return c.listDirRaw(ctx, parentFID)
 	}
 
-	if cached, ok := c.cache.getDir(parentFID); ok {
-		return cached, nil
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cached, ok := c.cache.getDir(parentFID); ok {
+			return cached, nil
+		}
 
-	c.cache.mu.Lock()
-	if flight, exists := c.cache.inFlight[parentFID]; exists {
-		c.cache.mu.Unlock()
-		select {
-		case <-flight.done:
-			if flight.err != nil {
-				return nil, flight.err
+		c.cache.mu.Lock()
+		if flight, exists := c.cache.inFlight[parentFID]; exists {
+			c.cache.mu.Unlock()
+			select {
+			case <-flight.done:
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+					continue
+				}
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				out := make([]Entry, len(flight.entries))
+				copy(out, flight.entries)
+				return out, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			out := make([]Entry, len(flight.entries))
-			copy(out, flight.entries)
-			return out, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
 		}
-	}
-	flight := &dirFlight{done: make(chan struct{})}
-	c.cache.inFlight[parentFID] = flight
-	c.cache.mu.Unlock()
+		flight := &dirFlight{done: make(chan struct{})}
+		c.cache.inFlight[parentFID] = flight
+		c.cache.mu.Unlock()
 
-	entries, err := c.listDirRaw(ctx, parentFID)
+		entries, err := c.listDirRaw(ctx, parentFID)
 
-	c.cache.mu.Lock()
-	if c.cache.inFlight[parentFID] == flight {
-		delete(c.cache.inFlight, parentFID)
-		if err == nil {
-			c.cache.setDirLocked(parentFID, dirRel, entries)
+		c.cache.mu.Lock()
+		if c.cache.inFlight[parentFID] == flight {
+			delete(c.cache.inFlight, parentFID)
+			if err == nil {
+				c.cache.setDirLocked(parentFID, dirRel, entries)
+			}
+		} else if err == nil {
+			err = fmt.Errorf("%w: cid %s", ErrInconsistentListing, parentFID)
 		}
-	} else if err == nil {
-		err = fmt.Errorf("%w: cid %s", ErrInconsistentListing, parentFID)
-	}
-	flight.entries = entries
-	flight.err = err
-	close(flight.done)
-	c.cache.mu.Unlock()
+		flight.entries = entries
+		flight.err = err
+		close(flight.done)
+		c.cache.mu.Unlock()
 
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		out := make([]Entry, len(entries))
+		copy(out, entries)
+		return out, nil
 	}
-	out := make([]Entry, len(entries))
-	copy(out, entries)
-	return out, nil
 }
 
 func (c *Client) listDirRaw(ctx context.Context, parentFID string) ([]Entry, error) {
@@ -1218,7 +1241,7 @@ func (c *Client) doAPIRequest(
 			return readErr
 		}
 
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if resp.StatusCode == http.StatusTooManyRequests {
 			c.onRateLimit(retryAfter)
 			return &apiError{HTTPStatus: resp.StatusCode, Message: "HTTP 429 Too Many Requests", RetryAfter: retryAfter}
@@ -1232,7 +1255,7 @@ func (c *Client) doAPIRequest(
 			aErr := &apiError{
 				HTTPStatus: resp.StatusCode,
 				Code:       env.Code,
-				Message:    firstNonEmpty(env.Message, strings.TrimSpace(string(raw))),
+				Message:    firstNonEmpty(env.Message, truncateSnippet(raw, 512)),
 			}
 			if attempt == 0 {
 				if _, rErr := c.refreshAccessToken(ctx, token); rErr != nil {
@@ -1247,7 +1270,7 @@ func (c *Client) doAPIRequest(
 			aErr := &apiError{
 				HTTPStatus: resp.StatusCode,
 				Code:       env.Code,
-				Message:    firstNonEmpty(env.Message, strings.TrimSpace(string(raw))),
+				Message:    firstNonEmpty(env.Message, truncateSnippet(raw, 512)),
 				RetryAfter: retryAfter,
 			}
 			if aErr.isRateLimited() {
@@ -1426,20 +1449,14 @@ func isAlreadyExistsError(err error) bool {
 		strings.Contains(aErr.Message, "同名")
 }
 
-func parseRetryAfter(raw string) time.Duration {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
+func rangeMatchesEOF(raw string, offset int64) bool {
+	raw = strings.TrimSpace(raw)
+	const prefix = "bytes */"
+	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return false
 	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(s); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
+	total, err := strconv.ParseInt(strings.TrimSpace(raw[len(prefix):]), 10, 64)
+	return err == nil && total >= 0 && offset == total
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

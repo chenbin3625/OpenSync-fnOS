@@ -107,13 +107,14 @@ func (c *Client) refreshCaptchaToken(ctx context.Context, action string) error {
 	}
 	c.pacer.OnSuccess()
 	c.auth.captchaToken = strings.TrimSpace(parsed.CaptchaToken)
+	var expiresAt time.Time
 	if parsed.ExpiresIn > 0 {
-		c.auth.captchaExpiresAt = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
+		expiresAt = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
 	}
 	if c.onCredentialUpdate != nil {
 		changes := map[string]string{"captcha_token": c.auth.captchaToken}
-		if !c.auth.captchaExpiresAt.IsZero() {
-			changes["captcha_token_expires_at"] = c.auth.captchaExpiresAt.Format(time.RFC3339)
+		if !expiresAt.IsZero() {
+			changes["captcha_token_expires_at"] = expiresAt.Format(time.RFC3339)
 		}
 		if err := c.onCredentialUpdate(changes); err != nil {
 			return fmt.Errorf("保存迅雷云盘验证码凭据: %w", err)

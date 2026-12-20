@@ -356,6 +356,8 @@ func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+var confValueReplacer = strings.NewReplacer("\r", "", "\n", "")
+
 // writeConfSection writes an INI section. Section keys come from fixed
 // whitelists; values are flattened to a single line so user-controlled text
 // cannot inject extra keys or sections.
@@ -383,7 +385,7 @@ func writeConfSection(b *strings.Builder, name string, values map[string]string,
 		}
 		b.WriteString(k)
 		b.WriteString(" = ")
-		b.WriteString(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+		b.WriteString(confValueReplacer.Replace(v))
 		b.WriteByte('\n')
 	}
 	b.WriteByte('\n')

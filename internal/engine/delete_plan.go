@@ -22,6 +22,7 @@ type deletePlan struct {
 	id         string
 	digest     string
 	diffAt     time.Time
+	expiresAt  time.Time
 	mirror     *MirrorPlanPreview
 	details    DeletePlanDetails
 	file       *os.File
@@ -106,7 +107,7 @@ type PlanDirectory struct {
 }
 
 func (p *deletePlan) valid() bool {
-	return p != nil && time.Now().Unix() < p.details.CreatedAt+int64(planTTL/time.Second)
+	return p != nil && !p.closed && time.Now().Before(p.expiresAt)
 }
 
 func (p *deletePlan) close() {
@@ -115,8 +116,9 @@ func (p *deletePlan) close() {
 			p.expiration.Stop()
 		}
 		p.closed = true
-		if p.readers == 0 {
+		if p.readers == 0 && p.file != nil {
 			_ = p.file.Close()
+			p.file = nil
 		}
 	}
 }
@@ -178,8 +180,9 @@ func (s *Scheduler) ReadPlan(ctx context.Context, taskID, planID, operation, dir
 	defer func() {
 		s.mu.Lock()
 		plan.readers--
-		if plan.closed && plan.readers == 0 {
+		if plan.closed && plan.readers == 0 && plan.file != nil {
 			_ = plan.file.Close()
+			plan.file = nil
 		}
 		s.mu.Unlock()
 	}()
@@ -188,9 +191,20 @@ func (s *Scheduler) ReadPlan(ctx context.Context, taskID, planID, operation, dir
 	if page.Limit <= 0 {
 		page.Limit = 100
 	}
-	page.Items = make([]DeletePlanItem, 0, page.Limit)
+	hasFilter := operation != "" || direction != "" || query != "" || directory != ""
+	var directories map[string]int
+	if export == nil {
+		page.Items = make([]DeletePlanItem, 0, page.Limit)
+		if hasFilter {
+			page.Total = 0
+			page.Directories = nil
+			directories = make(map[string]int)
+		}
+	} else {
+		page.Items = nil
+	}
 	query = strings.ToLower(query)
-	directories := make(map[string]int)
+	skipped := 0
 	decoder := json.NewDecoder(bufio.NewReader(io.NewSectionReader(plan.file, 0, 1<<63-1)))
 	for {
 		if err := ctx.Err(); err != nil {
@@ -222,6 +236,17 @@ func (s *Scheduler) ReadPlan(ctx context.Context, taskID, planID, operation, dir
 			}
 			continue
 		}
+		if !hasFilter {
+			if skipped < page.Offset {
+				skipped++
+				continue
+			}
+			page.Items = append(page.Items, item)
+			if len(page.Items) >= page.Limit {
+				break
+			}
+			continue
+		}
 		dir := path.Dir(item.Path)
 		if len(directories) < 100 || directories[dir] > 0 {
 			directories[dir]++
@@ -231,14 +256,19 @@ func (s *Scheduler) ReadPlan(ctx context.Context, taskID, planID, operation, dir
 		}
 		page.Total++
 	}
+	if export != nil {
+		return page, nil
+	}
 	page.HasMore = page.Offset < page.Total && len(page.Items) < page.Total-page.Offset
 	if page.HasMore {
 		page.NextOffset = page.Offset + len(page.Items)
 	}
-	for dir, count := range directories {
-		page.Directories = append(page.Directories, PlanDirectory{Path: dir, Count: count})
+	if hasFilter {
+		for dir, count := range directories {
+			page.Directories = append(page.Directories, PlanDirectory{Path: dir, Count: count})
+		}
+		slices.SortFunc(page.Directories, func(a, b PlanDirectory) int { return cmp.Compare(a.Path, b.Path) })
 	}
-	slices.SortFunc(page.Directories, func(a, b PlanDirectory) int { return cmp.Compare(a.Path, b.Path) })
 	return page, nil
 }
 
@@ -268,10 +298,18 @@ func buildDeletePlan(ctx context.Context, planID string, actions []Action, local
 		_ = file.Close()
 		return nil, err
 	}
-	plan := &deletePlan{id: planID, file: file, details: DeletePlanDetails{ID: planID, CreatedAt: time.Now().Unix()}}
+	now := time.Now()
+	plan := &deletePlan{id: planID, file: file, expiresAt: now.Add(planTTL), details: DeletePlanDetails{ID: planID, CreatedAt: now.Unix()}}
 	writer := bufio.NewWriter(file)
 	encoder := json.NewEncoder(writer)
 	summary := &plan.details.Summary
+	directories := make(map[string]int)
+	recordDir := func(p string) {
+		dir := path.Dir(p)
+		if len(directories) < 100 || directories[dir] > 0 {
+			directories[dir]++
+		}
+	}
 	for _, action := range actions {
 		if err := ctx.Err(); err != nil {
 			plan.close()
@@ -327,6 +365,8 @@ func buildDeletePlan(ctx context.Context, planID string, actions []Action, local
 			plan.close()
 			return nil, err
 		}
+		recordDir(item.Path)
+		plan.details.Total++
 	}
 	for _, item := range extra {
 		if err := ctx.Err(); err != nil {
@@ -337,7 +377,13 @@ func buildDeletePlan(ctx context.Context, planID string, actions []Action, local
 			plan.close()
 			return nil, err
 		}
+		recordDir(item.Path)
+		plan.details.Total++
 	}
+	for dir, count := range directories {
+		plan.details.Directories = append(plan.details.Directories, PlanDirectory{Path: dir, Count: count})
+	}
+	slices.SortFunc(plan.details.Directories, func(a, b PlanDirectory) int { return cmp.Compare(a.Path, b.Path) })
 	if err := writer.Flush(); err != nil {
 		plan.close()
 		return nil, err
@@ -408,9 +454,14 @@ func deletionPlanDigest(spec TaskSpec, dev, ino uint64, actions []Action, local 
 		entry := local[action.RelPath]
 		entry.SnapshotID = ""
 		observed := remote[action.RelPath]
-		targetLocal := local[action.TargetPath]
-		targetLocal.SnapshotID = ""
-		_ = encoder.Encode(deletion{action, entry, observed, targetLocal, remote[action.TargetPath], observed.LogicalSHA256})
+		var targetLocal LocalEntry
+		var targetRemote RemoteEntry
+		if action.TargetPath != "" {
+			targetLocal = local[action.TargetPath]
+			targetLocal.SnapshotID = ""
+			targetRemote = remote[action.TargetPath]
+		}
+		_ = encoder.Encode(deletion{action, entry, observed, targetLocal, targetRemote, observed.LogicalSHA256})
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -15,13 +14,6 @@ import (
 // NewPikPakOpener returns a provider.PikPakOpener backed by the pure-Go PikPak client.
 func NewPikPakOpener() provider.PikPakOpener {
 	return func(_ context.Context, opts provider.PikPakOptions) (provider.Backend, error) {
-		if opts.HTTPClient == nil {
-			httpClient, err := provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 60*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			opts.HTTPClient = httpClient
-		}
 		return pikpak.NewClient(opts)
 	}
 }
@@ -40,7 +32,7 @@ func (s *Server) handlePikPakVerify(w http.ResponseWriter, r *http.Request) {
 		ProxyURL           string `json:"proxy_url"`
 		InsecureSkipVerify bool   `json:"insecure_skip_verify"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
@@ -122,7 +114,7 @@ func (s *Server) handlePikPakVerify(w http.ResponseWriter, r *http.Request) {
 	if !credentials.Expiry.IsZero() {
 		resp["token_expires_at"] = credentials.Expiry.UTC().Format(time.RFC3339)
 	}
-	writeData(w, http.StatusOK, resp)
+	writeNoStoreData(w, http.StatusOK, resp)
 }
 
 func boolString(value bool) string {

@@ -1276,13 +1276,6 @@ func parseExtensions(extensionsIn ...string) (extensions, mimeTypes []string, er
 	return
 }
 
-type transportWrapperKey struct{}
-
-// WithTransportWrapper wraps the HTTP transport used by this Drive remote.
-func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
-	return context.WithValue(ctx, transportWrapperKey{}, wrap)
-}
-
 // OAuthClientCredentials resolves the same OAuth configuration as the Drive backend.
 func OAuthClientCredentials(m configmap.Mapper) (clientID, clientSecret, tokenURL string) {
 	config, _ := oauthutil.OverrideCredentials("", m, driveConfig)
@@ -1296,9 +1289,6 @@ func getClient(ctx context.Context, opt *Options) *http.Client {
 			t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 		}
 	})
-	if wrap, ok := ctx.Value(transportWrapperKey{}).(func(http.RoundTripper) http.RoundTripper); ok {
-		t = wrap(t)
-	}
 	return &http.Client{
 		Transport: t,
 	}

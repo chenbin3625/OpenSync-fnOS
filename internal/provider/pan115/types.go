@@ -16,7 +16,6 @@ const (
 	DefaultPassportBaseURL = "https://passportapi.115.com"
 	DefaultQRCodeBaseURL   = "https://qrcodeapi.115.com"
 
-	DefaultRootFolderID      = "0"
 	DefaultPageSize          = 200
 	MaxPageSize              = 1150
 	DefaultUploadConcurrency = 2
@@ -43,7 +42,6 @@ const (
 	pathUserInfo       = "/open/user/info"
 	pathFilesList      = "/open/ufile/files"
 	pathFolderAdd      = "/open/folder/add"
-	pathFolderGetInfo  = "/open/folder/get_info"
 	pathFileDownURL    = "/open/ufile/downurl"
 	pathFileUpdate     = "/open/ufile/update"
 	pathFileMove       = "/open/ufile/move"
@@ -535,7 +533,7 @@ func validateEntryName(name string) error {
 func parseRootFolderID(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return DefaultRootFolderID, nil
+		return "0", nil
 	}
 	id, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || id < 0 {

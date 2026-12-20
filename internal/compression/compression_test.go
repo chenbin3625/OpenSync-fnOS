@@ -31,3 +31,21 @@ func TestNormalizeAndEffectiveLevel(t *testing.T) {
 		t.Fatalf("unexpected defaults: gzip=%d zstd=%d", EffectiveLevel(ModeGzip, 0), EffectiveLevel(ModeZstd, 0))
 	}
 }
+
+func TestDisplayName(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		level int
+		want  string
+	}{
+		{"", 0, ""},
+		{"   ", 3, ""},
+		{" GZIP ", 0, "gzip (level -1)"},
+		{"Zstd", 0, "zstd (level 2)"},
+		{" zstd ", 4, "zstd (level 4)"},
+	} {
+		if got := DisplayName(tc.mode, tc.level); got != tc.want {
+			t.Fatalf("DisplayName(%q, %d) = %q, want %q", tc.mode, tc.level, got, tc.want)
+		}
+	}
+}

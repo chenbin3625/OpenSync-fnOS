@@ -12,7 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,11 +120,9 @@ func md5HexLower(s string) string {
 //
 //	"<timestamp>,<nonce>,<calcSign(bodyJSON, timestamp, nonce)>"
 func calcSign(bodyJSON, timestamp, nonce string) string {
-	encoded := encodeURIComponent(bodyJSON)
-	chars := strings.Split(encoded, "")
-	sort.Strings(chars)
-	sorted := strings.Join(chars, "")
-	b64 := base64.StdEncoding.EncodeToString([]byte(sorted))
+	buf := []byte(encodeURIComponent(bodyJSON))
+	slices.Sort(buf)
+	b64 := base64.StdEncoding.EncodeToString(buf)
 	combined := md5HexLower(b64) + md5HexLower(timestamp+":"+nonce)
 	return strings.ToUpper(md5HexLower(combined))
 }
@@ -227,7 +225,6 @@ func (c *Client) refreshTokenLocked(ctx context.Context) error {
 
 		c.authMu.Lock()
 		c.auth = newInfo
-		c.lastRefresh = time.Now()
 		c.lastForced = time.Time{}
 		c.forcedOK = true
 		c.forcedErr = ""
@@ -324,7 +321,7 @@ func (c *Client) postTokenRefresh(ctx context.Context, ticket, account string) (
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		return "", false, c.rateLimitError(retryAfter, "cloud139 令牌续期请求过于频繁 (HTTP 429)")
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {

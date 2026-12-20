@@ -1,6 +1,7 @@
 package guangyapan
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,7 +61,13 @@ func validObjectName(name string) bool {
 		!strings.ContainsAny(name, "/\\\x00")
 }
 
-func (c *Client) rootEntry() provider.RemoteEntry {
+func (c *Client) getRootFolderID() string {
+	c.rootMu.Lock()
+	defer c.rootMu.Unlock()
+	return strings.TrimSpace(c.rootFolderID)
+}
+
+func (c *Client) rootEntryLocked() provider.RemoteEntry {
 	return provider.RemoteEntry{
 		RemoteID: c.rootFolderID,
 		Name:     "",
@@ -73,7 +80,7 @@ func (c *Client) ensureRoot(ctx context.Context) (provider.RemoteEntry, error) {
 	c.rootMu.Lock()
 	defer c.rootMu.Unlock()
 	if c.rootFolderID != "" || c.rootPath == "" {
-		return c.rootEntry(), nil
+		return c.rootEntryLocked(), nil
 	}
 	resolved, err := c.resolveConfiguredRoot(ctx)
 	c.invalidateCache("")
@@ -84,7 +91,7 @@ func (c *Client) ensureRoot(ctx context.Context) (provider.RemoteEntry, error) {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: 光鸭云盘 RootPath %q 不是目录", provider.ErrNotFound, c.rootPath)
 	}
 	c.rootFolderID = resolved.RemoteID
-	return c.rootEntry(), nil
+	return c.rootEntryLocked(), nil
 }
 
 func (c *Client) resolveConfiguredRoot(ctx context.Context) (provider.RemoteEntry, error) {
@@ -183,7 +190,7 @@ func (c *Client) listFolder(ctx context.Context, parentID, parentPath string) ([
 		}
 		total = max(total, data.Total)
 		if total > 0 && len(entries) >= total || total == 0 && len(data.List) < listPageSize {
-			c.cacheEntriesIfUnchanged(gen, entries)
+			c.cacheEntriesIfUnchanged(parentPath, gen, entries)
 			return entries, nil
 		}
 		if added == 0 {
@@ -212,9 +219,15 @@ func (c *Client) findChild(ctx context.Context, parentID, parentPath, name strin
 	if !validObjectName(name) {
 		return provider.RemoteEntry{}, false, fmt.Errorf("无效的光鸭云盘名称: %q", name)
 	}
-	childPath := joinRelPath(parentPath, name)
-	if entry, ok := c.cachedEntry(childPath, fresh); ok {
-		return entry, true, nil
+	if !fresh {
+		if entry, complete, hit := c.cachedChild(parentPath, name); hit {
+			if entry.RemoteID != "" {
+				return entry, true, nil
+			}
+			if complete {
+				return provider.RemoteEntry{}, false, nil
+			}
+		}
 	}
 	entries, err := c.listFolder(ctx, parentID, parentPath)
 	if err != nil {
@@ -770,21 +783,80 @@ func (c *Client) effectiveCacheTTL() time.Duration {
 	return defaultCacheTTL
 }
 
+func (c *Client) ensureCacheLocked() {
+	if c.dirCache == nil {
+		c.dirCache = make(map[string]*cachedDir)
+	}
+	if c.dirOrder == nil {
+		c.dirOrder = list.New()
+	}
+	if c.dirGens == nil {
+		c.dirGens = make(map[string]uint64)
+	}
+}
+
+func (c *Client) effectiveMaxDirs() int {
+	if c.maxDirs > 0 {
+		return c.maxDirs
+	}
+	return defaultDirCacheCapacity
+}
+
+func (c *Client) removeDirLocked(parent string) {
+	if d, ok := c.dirCache[parent]; ok {
+		if d.orderEl != nil {
+			c.dirOrder.Remove(d.orderEl)
+			d.orderEl = nil
+		}
+		delete(c.dirCache, parent)
+	}
+}
+
+func (c *Client) evictDirsLocked(now time.Time) {
+	limit := c.effectiveMaxDirs()
+	if len(c.dirCache) < limit {
+		return
+	}
+	for el := c.dirOrder.Back(); el != nil && len(c.dirCache) >= limit; {
+		prev := el.Prev()
+		key := el.Value.(string)
+		if d, ok := c.dirCache[key]; ok && !d.expireAt.IsZero() && !now.Before(d.expireAt) {
+			c.removeDirLocked(key)
+		}
+		el = prev
+	}
+	for len(c.dirCache) >= limit {
+		tail := c.dirOrder.Back()
+		if tail == nil {
+			break
+		}
+		c.removeDirLocked(tail.Value.(string))
+	}
+}
+
 func (c *Client) invalidateCache(prefix string) {
 	prefix = strings.TrimRight(prefix, "/")
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	c.cacheGen++
-	if c.pathCache == nil {
-		return
-	}
+	c.ensureCacheLocked()
 	if prefix == "" {
-		clear(c.pathCache)
+		clear(c.dirCache)
+		c.dirOrder.Init()
+		for k := range c.dirGens {
+			c.dirGens[k]++
+		}
 		return
 	}
-	for key := range c.pathCache {
-		if key == prefix || strings.HasPrefix(key, prefix+"/") {
-			delete(c.pathCache, key)
+	parent, base := splitParentBase(prefix)
+	if d, ok := c.dirCache[parent]; ok {
+		delete(d.byName, base)
+	}
+	c.dirGens[parent]++
+	descPrefix := prefix + "/"
+	for key := range c.dirCache {
+		if key == prefix || strings.HasPrefix(key, descPrefix) {
+			c.removeDirLocked(key)
+			c.dirGens[key]++
 		}
 	}
 }
@@ -793,73 +865,107 @@ func (c *Client) invalidateChildren(parent string) uint64 {
 	parent = strings.TrimRight(parent, "/")
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	c.cacheGen++
-	gen := c.cacheGen
-	if c.pathCache == nil {
-		return gen
-	}
-	if parent == "" {
-		clear(c.pathCache)
-		return gen
-	}
-	childPrefix := parent + "/"
-	for key := range c.pathCache {
-		if strings.HasPrefix(key, childPrefix) {
-			delete(c.pathCache, key)
-		}
-	}
+	c.ensureCacheLocked()
+	c.dirGens[parent]++
+	gen := c.dirGens[parent]
+	c.removeDirLocked(parent)
 	return gen
 }
 
-func (c *Client) cacheEntriesIfUnchanged(gen uint64, entries []provider.RemoteEntry) {
+func (c *Client) cacheEntriesIfUnchanged(parent string, gen uint64, entries []provider.RemoteEntry) {
+	parent = strings.TrimRight(parent, "/")
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	if c.cacheGen != gen {
+	c.ensureCacheLocked()
+	if c.dirGens[parent] != gen {
 		return
 	}
-	if c.pathCache == nil {
-		c.pathCache = make(map[string]cachedPathEntry)
+	now := c.cacheNow()
+	if _, exists := c.dirCache[parent]; exists {
+		c.removeDirLocked(parent)
+	} else {
+		c.evictDirsLocked(now)
 	}
-	expireAt := c.cacheNow().Add(c.effectiveCacheTTL())
+	byName := make(map[string]provider.RemoteEntry, len(entries))
 	for _, entry := range entries {
-		if entry.RelPath == "" {
+		if entry.Name == "" {
 			continue
 		}
-		c.pathCache[entry.RelPath] = cachedPathEntry{
-			entry:    entry,
-			expireAt: expireAt,
-		}
+		byName[entry.Name] = entry
 	}
+	d := &cachedDir{
+		byName:   byName,
+		complete: true,
+		expireAt: now.Add(c.effectiveCacheTTL()),
+		gen:      gen,
+	}
+	d.orderEl = c.dirOrder.PushFront(parent)
+	c.dirCache[parent] = d
 }
 
 func (c *Client) cacheEntry(path string, entry provider.RemoteEntry) {
+	path = strings.TrimRight(path, "/")
 	if path == "" {
 		return
 	}
+	parent, base := splitParentBase(path)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	if c.pathCache == nil {
-		c.pathCache = make(map[string]cachedPathEntry)
+	c.ensureCacheLocked()
+	now := c.cacheNow()
+	d, ok := c.dirCache[parent]
+	if !ok {
+		c.evictDirsLocked(now)
+		d = &cachedDir{
+			byName:   make(map[string]provider.RemoteEntry),
+			complete: false,
+			expireAt: now.Add(c.effectiveCacheTTL()),
+			gen:      c.dirGens[parent],
+		}
+		d.orderEl = c.dirOrder.PushFront(parent)
+		c.dirCache[parent] = d
+	} else if d.orderEl != nil {
+		c.dirOrder.MoveToFront(d.orderEl)
 	}
-	c.pathCache[path] = cachedPathEntry{
-		entry:    entry,
-		expireAt: c.cacheNow().Add(c.effectiveCacheTTL()),
+	d.byName[base] = entry
+	if !d.complete {
+		d.expireAt = now.Add(c.effectiveCacheTTL())
 	}
+}
+
+func (c *Client) cachedChild(parent, name string) (provider.RemoteEntry, bool, bool) {
+	parent = strings.TrimRight(parent, "/")
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.dirCache == nil {
+		return provider.RemoteEntry{}, false, false
+	}
+	d, ok := c.dirCache[parent]
+	if !ok {
+		return provider.RemoteEntry{}, false, false
+	}
+	if !d.expireAt.IsZero() && !c.cacheNow().Before(d.expireAt) {
+		c.removeDirLocked(parent)
+		return provider.RemoteEntry{}, false, false
+	}
+	entry, found := d.byName[name]
+	if found {
+		return entry, d.complete, true
+	}
+	if d.complete {
+		return provider.RemoteEntry{}, true, true
+	}
+	return provider.RemoteEntry{}, false, false
 }
 
 func (c *Client) cachedEntry(path string, fresh bool) (provider.RemoteEntry, bool) {
 	if fresh || path == "" {
 		return provider.RemoteEntry{}, false
 	}
-	c.cacheMu.Lock()
-	defer c.cacheMu.Unlock()
-	cached, ok := c.pathCache[path]
-	if !ok {
+	parent, base := splitParentBase(strings.TrimRight(path, "/"))
+	entry, _, hit := c.cachedChild(parent, base)
+	if !hit || entry.RemoteID == "" {
 		return provider.RemoteEntry{}, false
 	}
-	if !cached.expireAt.IsZero() && !c.cacheNow().Before(cached.expireAt) {
-		delete(c.pathCache, path)
-		return provider.RemoteEntry{}, false
-	}
-	return cached.entry, true
+	return entry, true
 }

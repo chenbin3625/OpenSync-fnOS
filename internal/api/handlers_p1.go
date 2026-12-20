@@ -2,14 +2,10 @@ package api
 
 import (
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"html"
 	"io"
 	"net/http"
@@ -87,6 +83,7 @@ func (s *Server) handleGDriveWebCallback(w http.ResponseWriter, r *http.Request)
 		renderGDriveCallbackErrorHTML(w, http.StatusBadRequest, "全局代理配置无效", err.Error())
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	tok, err := provider.ExchangeAuthCode(r.Context(), httpClient, sess.ClientID, sess.ClientSecret, code, sess.Verifier, sess.RedirectURI)
 	if err != nil {
@@ -147,6 +144,7 @@ func (s *Server) handleOneDriveWebCallback(w http.ResponseWriter, r *http.Reques
 		renderOAuthCallbackErrorHTML(w, http.StatusBadRequest, "代理配置无效", err.Error(), "opensync:onedrive-error")
 		return
 	}
+	defer httpClient.CloseIdleConnections()
 
 	tok, err := provider.ExchangeOneDriveAuthCode(
 		r.Context(),
@@ -683,33 +681,27 @@ func (s *Server) resolveTaskActualPaths(ctx context.Context, task store.SyncTask
 	if !task.NormalizeNFC || s == nil || s.store == nil || logicalRel == "" {
 		return localActual, remoteActual
 	}
-	if localTree, err := s.store.LoadLocalTree(ctx, task.ID); err == nil {
-		if row, ok := localTree[logicalRel]; ok && row.RawRelPath != "" {
-			localActual = row.RawRelPath
-		} else {
-			ancs := engine.AncestorDirs(logicalRel)
-			for i := len(ancs) - 1; i >= 0; i-- {
-				if row, ok := localTree[ancs[i]]; ok && row.RawRelPath != "" {
-					localActual = row.RawRelPath + strings.TrimPrefix(logicalRel, ancs[i])
-					break
-				}
+	ancs := engine.AncestorDirs(logicalRel)
+	candidates := make([]string, 0, 1+len(ancs))
+	candidates = append(candidates, logicalRel)
+	candidates = append(candidates, ancs...)
+
+	resolve := func(table string) string {
+		raws, err := s.store.LookupRawRelPaths(ctx, table, task.ID, candidates)
+		if err != nil {
+			return logicalRel
+		}
+		if raw := raws[logicalRel]; raw != "" {
+			return raw
+		}
+		for i := len(ancs) - 1; i >= 0; i-- {
+			if raw := raws[ancs[i]]; raw != "" {
+				return raw + strings.TrimPrefix(logicalRel, ancs[i])
 			}
 		}
+		return logicalRel
 	}
-	if remoteTree, err := s.store.LoadRemoteTree(ctx, task.ID); err == nil {
-		if row, ok := remoteTree[logicalRel]; ok && row.RawRelPath != "" {
-			remoteActual = row.RawRelPath
-		} else {
-			ancs := engine.AncestorDirs(logicalRel)
-			for i := len(ancs) - 1; i >= 0; i-- {
-				if row, ok := remoteTree[ancs[i]]; ok && row.RawRelPath != "" {
-					remoteActual = row.RawRelPath + strings.TrimPrefix(logicalRel, ancs[i])
-					break
-				}
-			}
-		}
-	}
-	return localActual, remoteActual
+	return resolve("tree_local"), resolve("tree_remote")
 }
 
 func conflictLocalFile(root *os.Root, rel string, version *store.TreeBaselineRow) (os.FileInfo, error) {
@@ -803,20 +795,10 @@ func uploadLocalConflictWinner(
 
 	caps := backend.Capabilities()
 	var reader io.Reader = f
-	var hasher hash.Hash
+	hasher := engine.NewContentHasher(caps.PreferredHash)
 	var localHashAlgo string
-	switch caps.PreferredHash {
-	case provider.HashMD5:
-		hasher = md5.New()
-		localHashAlgo = string(provider.HashMD5)
-	case provider.HashSHA1:
-		hasher = sha1.New()
-		localHashAlgo = string(provider.HashSHA1)
-	case provider.HashSHA256:
-		hasher = sha256.New()
-		localHashAlgo = string(provider.HashSHA256)
-	}
 	if hasher != nil {
+		localHashAlgo = string(caps.PreferredHash)
 		reader = io.TeeReader(f, hasher)
 	}
 

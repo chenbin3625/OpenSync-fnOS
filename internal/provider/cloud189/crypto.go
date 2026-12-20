@@ -3,7 +3,6 @@ package cloud189
 import (
 	"bytes"
 	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
@@ -94,47 +93,6 @@ func aesECBEncrypt(plaintext, key string) (string, error) {
 	return strings.ToUpper(hex.EncodeToString(out)), nil
 }
 
-// aesECBDecrypt decrypts uppercase/lowercase hex AES-ECB + PKCS#7 ciphertext.
-func aesECBDecrypt(hexCipher, key string) (string, error) {
-	raw, err := hex.DecodeString(strings.TrimSpace(hexCipher))
-	if err != nil {
-		return "", fmt.Errorf("cloud189: decode AES-ECB hex: %w", err)
-	}
-	block, err := aes.NewCipher([]byte(key))
-	if err != nil {
-		return "", fmt.Errorf("cloud189: init AES-ECB cipher: %w", err)
-	}
-	bs := block.BlockSize()
-	if len(raw) == 0 || len(raw)%bs != 0 {
-		return "", errors.New("cloud189: invalid AES-ECB ciphertext length")
-	}
-	out := make([]byte, len(raw))
-	for off := 0; off < len(raw); off += bs {
-		block.Decrypt(out[off:off+bs], raw[off:off+bs])
-	}
-	unpadded, err := pkcs7Unpad(out, bs)
-	if err != nil {
-		return "", err
-	}
-	return string(unpadded), nil
-}
-
-// aesCBCEncrypt encrypts plaintext with AES-CBC + PKCS#7 padding and returns uppercase hex.
-func aesCBCEncrypt(plaintext, key, iv string) (string, error) {
-	block, err := aes.NewCipher([]byte(key))
-	if err != nil {
-		return "", fmt.Errorf("cloud189: init AES-CBC cipher: %w", err)
-	}
-	bs := block.BlockSize()
-	if len(iv) != bs {
-		return "", fmt.Errorf("cloud189: invalid AES-CBC IV length %d (want %d)", len(iv), bs)
-	}
-	padded := pkcs7Pad([]byte(plaintext), bs)
-	out := make([]byte, len(padded))
-	cipher.NewCBCEncrypter(block, []byte(iv)).CryptBlocks(out, padded)
-	return strings.ToUpper(hex.EncodeToString(out)), nil
-}
-
 func pkcs7Pad(data []byte, blockSize int) []byte {
 	padding := blockSize - len(data)%blockSize
 	padText := bytes.Repeat([]byte{byte(padding)}, padding)
@@ -142,22 +100,6 @@ func pkcs7Pad(data []byte, blockSize int) []byte {
 	out = append(out, data...)
 	out = append(out, padText...)
 	return out
-}
-
-func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
-	if len(data) == 0 || len(data)%blockSize != 0 {
-		return nil, errors.New("cloud189: invalid PKCS#7 padded length")
-	}
-	padLen := int(data[len(data)-1])
-	if padLen == 0 || padLen > blockSize || padLen > len(data) {
-		return nil, errors.New("cloud189: invalid PKCS#7 padding byte")
-	}
-	for i := len(data) - padLen; i < len(data); i++ {
-		if int(data[i]) != padLen {
-			return nil, errors.New("cloud189: corrupted PKCS#7 padding")
-		}
-	}
-	return data[:len(data)-padLen], nil
 }
 
 // newUUIDv4 generates a standards-compliant random UUID v4 using crypto/rand.

@@ -126,57 +126,7 @@ func (c *Client) refreshViaBaiduOAuth(ctx context.Context, refreshToken string) 
 	q.Set("client_secret", c.clientSecret)
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return "", "", time.Time{}, err
-	}
-	req.Header.Set("User-Agent", c.userAgent)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", "", time.Time{}, wrapHTTPClientError(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
-	if err != nil {
-		return "", "", time.Time{}, err
-	}
-
-	if resp.StatusCode == http.StatusTooManyRequests {
-		ra := parseRetryAfter(resp.Header.Get("Retry-After"))
-		c.onPacerRateLimit(ra)
-		return "", "", time.Time{}, &provider.RateLimitError{
-			RetryAfter: ra,
-			Message:    fmt.Sprintf("baidupan oauth rate limited (http=%d)", resp.StatusCode),
-		}
-	}
-
-	var parsed oauthTokenResp
-	_ = json.Unmarshal(body, &parsed)
-
-	if parsed.Error != "" {
-		msg := parsed.Error
-		if parsed.ErrorDescription != "" {
-			msg += ": " + parsed.ErrorDescription
-		}
-		return "", "", time.Time{}, baiduRefreshError("baidupan oauth refresh failed", msg)
-	}
-	if resp.StatusCode >= 400 {
-		return "", "", time.Time{}, fmt.Errorf("%w: baidupan oauth refresh http %d", provider.ErrAuthExpired, resp.StatusCode)
-	}
-
-	accessTok := strings.TrimSpace(parsed.AccessToken)
-	if accessTok == "" {
-		return "", "", time.Time{}, fmt.Errorf("%w: baidupan oauth returned empty access_token", provider.ErrAuthExpired)
-	}
-	c.onPacerSuccess()
-
-	var exp time.Time
-	if parsed.ExpiresIn > 0 {
-		exp = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
-	}
-	return accessTok, strings.TrimSpace(parsed.RefreshToken), exp, nil
+	return c.doOAuthRefresh(ctx, u.String(), "baidupan oauth refresh", false)
 }
 
 func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (string, string, time.Time, error) {
@@ -190,7 +140,11 @@ func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (
 	q.Set("driver_txt", "baiduyun_go")
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	return c.doOAuthRefresh(ctx, u.String(), "baidupan online token refresh", true)
+}
+
+func (c *Client) doOAuthRefresh(ctx context.Context, targetURL, label string, online bool) (string, string, time.Time, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
@@ -208,12 +162,11 @@ func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		ra := parseRetryAfter(resp.Header.Get("Retry-After"))
-		c.onPacerRateLimit(ra)
-		return "", "", time.Time{}, &provider.RateLimitError{
+		ra := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return "", "", time.Time{}, c.recordRateLimit(&provider.RateLimitError{
 			RetryAfter: ra,
-			Message:    fmt.Sprintf("baidupan online token refresh rate limited (http=%d)", resp.StatusCode),
-		}
+			Message:    fmt.Sprintf("%s rate limited (http=%d)", label, resp.StatusCode),
+		})
 	}
 
 	var parsed oauthTokenResp
@@ -224,23 +177,29 @@ func (c *Client) refreshViaOnlineURL(ctx context.Context, refreshToken string) (
 		if parsed.ErrorDescription != "" {
 			msg += ": " + parsed.ErrorDescription
 		}
-		return "", "", time.Time{}, baiduRefreshError("baidupan online token refresh failed", msg)
+		return "", "", time.Time{}, baiduRefreshError(label+" failed", msg)
 	}
 	if resp.StatusCode >= 400 {
-		msg := strings.TrimSpace(parsed.Text)
-		if msg == "" {
-			msg = fmt.Sprintf("http %d", resp.StatusCode)
+		if online {
+			msg := strings.TrimSpace(parsed.Text)
+			if msg == "" {
+				msg = fmt.Sprintf("http %d", resp.StatusCode)
+			}
+			return "", "", time.Time{}, baiduRefreshError(label+" failed", msg)
 		}
-		return "", "", time.Time{}, baiduRefreshError("baidupan online token refresh failed", msg)
+		return "", "", time.Time{}, fmt.Errorf("%w: %s http %d", provider.ErrAuthExpired, label, resp.StatusCode)
 	}
 
 	accessTok := strings.TrimSpace(parsed.AccessToken)
 	if accessTok == "" {
-		msg := strings.TrimSpace(parsed.Text)
-		if msg == "" {
-			msg = "empty access_token from online oauth refresh service"
+		if online {
+			msg := strings.TrimSpace(parsed.Text)
+			if msg == "" {
+				msg = "empty access_token from online oauth refresh service"
+			}
+			return "", "", time.Time{}, baiduRefreshError(label+" failed", msg)
 		}
-		return "", "", time.Time{}, baiduRefreshError("baidupan online token refresh failed", msg)
+		return "", "", time.Time{}, fmt.Errorf("%w: baidupan oauth returned empty access_token", provider.ErrAuthExpired)
 	}
 	c.onPacerSuccess()
 

@@ -10,8 +10,15 @@ const syncActionColumns = `id, run_id, task_id, phase, action_type, rel_path, ta
 	entry_type, size, state, retry_count, next_retry_at, error_msg,
 	progress_json, created_at, updated_at`
 
-func scanSyncActions(rows *sql.Rows, label string) ([]SyncActionRow, error) {
-	res := make([]SyncActionRow, 0)
+const syncActionColumnsA = `a.id, a.run_id, a.task_id, a.phase, a.action_type, a.rel_path, a.target_path,
+	a.entry_type, a.size, a.state, a.retry_count, a.next_retry_at, a.error_msg,
+	a.progress_json, a.created_at, a.updated_at`
+
+func scanSyncActions(rows *sql.Rows, label string, capHint int) ([]SyncActionRow, error) {
+	if capHint < 0 {
+		capHint = 0
+	}
+	res := make([]SyncActionRow, 0, capHint)
 	for rows.Next() {
 		var a SyncActionRow
 		if err := rows.Scan(
@@ -48,5 +55,5 @@ func (s *Store) ListTaskActions(ctx context.Context, taskID string, limit int) (
 	}
 	defer rows.Close()
 
-	return scanSyncActions(rows, "sync action")
+	return scanSyncActions(rows, "sync action", limit)
 }

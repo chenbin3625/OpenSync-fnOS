@@ -1,6 +1,7 @@
 package filecategory
 
 import (
+	"fmt"
 	"path"
 	"slices"
 	"testing"
@@ -83,6 +84,38 @@ func TestSanitizeDropsInvalidEntries(t *testing.T) {
 	got := SanitizeCustomExtensions(map[string][]string{"video": {"ts", "bad/x"}, "nope": {"x"}})
 	if len(got) != 1 || !slices.Equal(got[Video], []string{"ts"}) {
 		t.Fatalf("SanitizeCustomExtensions = %v", got)
+	}
+	if empty := SanitizeCustomExtensions(nil); len(empty) != 0 {
+		t.Fatalf("expected empty map for nil input, got %v", empty)
+	}
+}
+
+func TestSanitizeTruncatesOverflowPerCategory(t *testing.T) {
+	overflow := make([]string, MaxCustomExtensionsPerCategory+15)
+	for i := range overflow {
+		overflow[i] = fmt.Sprintf("x%03d", i)
+	}
+	got := SanitizeCustomExtensions(map[string][]string{
+		" Video ": overflow,
+		"audio":   {".DTS"},
+	})
+	if len(got[Video]) != MaxCustomExtensionsPerCategory {
+		t.Fatalf("video custom count = %d, want %d", len(got[Video]), MaxCustomExtensionsPerCategory)
+	}
+	if !slices.Equal(got[Audio], []string{"dts"}) {
+		t.Fatalf("audio category was wiped or altered: %v", got[Audio])
+	}
+}
+
+func TestExtensionsAndIgnoreRulesHandleUnnormalizedKeys(t *testing.T) {
+	custom := map[string][]string{" Video ": {".TS", "m2t", "mp4"}}
+	exts := Extensions(" VIDEO ", custom)
+	if !slices.Contains(exts, "ts") || !slices.Contains(exts, "m2t") {
+		t.Fatalf("Extensions missing unnormalized custom entries: %v", exts)
+	}
+	rules := IgnoreRules([]string{" Video "}, custom)
+	if !matchAny(rules, "clip.TS") || !matchAny(rules, "clip.M2T") {
+		t.Fatalf("IgnoreRules missing unnormalized custom entries: %v", rules)
 	}
 }
 

@@ -74,14 +74,15 @@ func (c *Client) prepareUploadReader(ctx context.Context, r io.Reader, size int6
 		}
 		return nil
 	}
+	ctxReader := &contextReader{ctx: ctx, r: r}
 	if size > 0 {
-		if _, err := io.CopyN(file, r, size); err != nil {
+		if _, err := io.CopyN(file, ctxReader, size); err != nil {
 			_ = cleanup()
 			return nil, fmt.Errorf("缓存 PikPak 上传数据: %w", err)
 		}
 	}
 	var extra [1]byte
-	if n, err := io.ReadFull(r, extra[:]); n != 0 {
+	if n, err := io.ReadFull(ctxReader, extra[:]); n != 0 {
 		_ = cleanup()
 		return nil, errors.New("PikPak 上传数据超过声明的文件大小")
 	} else if err != nil && !errors.Is(err, io.EOF) {
@@ -95,7 +96,19 @@ func (c *Client) prepareUploadReader(ctx context.Context, r io.Reader, size int6
 	return &uploadReader{at: file, close: cleanup}, nil
 }
 
-func calcGCID(at io.ReaderAt, size int64) (string, error) {
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r *contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func calcGCID(ctx context.Context, at io.ReaderAt, size int64) (string, error) {
 	blockSize := int64(0x40000)
 	for size/blockSize > 0x200 && blockSize < 0x200000 {
 		blockSize <<= 1
@@ -105,6 +118,9 @@ func calcGCID(at io.ReaderAt, size int64) (string, error) {
 	blockHash := sha1.New()
 	remaining := size
 	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		length := min(blockSize, remaining)
 		blockHash.Reset()
 		if _, err := io.CopyN(blockHash, reader, length); err != nil {
@@ -170,24 +186,25 @@ func saveUploadState(statePath string, state *uploadResumeState) error {
 	if statePath == "" || state == nil {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+	dir := filepath.Dir(statePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	tempPath := statePath + ".tmp"
-	file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	file, err := os.CreateTemp(dir, ".pikpak-upload-state-*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
+	tempPath := file.Name()
+	if err := file.Chmod(0o600); err != nil {
 		_ = file.Close()
 		_ = os.Remove(tempPath)
 		return err
 	}
-	if err := file.Sync(); err != nil {
+	if _, err := file.Write(data); err != nil {
 		_ = file.Close()
 		_ = os.Remove(tempPath)
 		return err
@@ -198,9 +215,6 @@ func saveUploadState(statePath string, state *uploadResumeState) error {
 	}
 	if err := os.Rename(tempPath, statePath); err != nil {
 		_ = os.Remove(tempPath)
-		return err
-	}
-	if err := os.Chmod(statePath, 0o600); err != nil {
 		return err
 	}
 	return nil
@@ -256,9 +270,23 @@ func (c *Client) deletePendingFile(ctx context.Context, fileID string) error {
 	return c.batchAction(ctx, "清理未完成上传", "batchDelete", []string{fileID}, "")
 }
 
-func (c *Client) waitUploadedEntry(ctx context.Context, parentID, parentRel, name string, size int64) (provider.RemoteEntry, error) {
+func (c *Client) waitUploadedEntry(ctx context.Context, parentID, parentRel, fileID, name string, size int64) (provider.RemoteEntry, error) {
 	for attempt := 0; attempt < 5; attempt++ {
-		entry, err := c.findChild(ctx, parentID, parentRel, name)
+		if strings.TrimSpace(fileID) != "" {
+			file, err := c.getFile(ctx, fileID)
+			if err == nil && (file.Phase == "" || file.Phase == phaseComplete) {
+				entry, entryErr := c.entryFromFile(file, parentRel, parentID)
+				if entryErr == nil {
+					if entry.IsDir || entry.Size != size {
+						return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 上传结果 %q 大小或类型不一致", provider.ErrRecoveryRequired, entry.RelPath)
+					}
+					return entry, nil
+				}
+			} else if err != nil && !errors.Is(err, provider.ErrNotFound) {
+				return provider.RemoteEntry{}, err
+			}
+		}
+		entry, err := c.findChild(provider.WithFreshMetadata(ctx), parentID, parentRel, name)
 		if err == nil {
 			if entry.IsDir || entry.Size != size {
 				return provider.RemoteEntry{}, fmt.Errorf("%w: PikPak 上传结果 %q 大小或类型不一致", provider.ErrRecoveryRequired, entry.RelPath)

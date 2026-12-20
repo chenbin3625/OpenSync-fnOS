@@ -115,12 +115,16 @@ func newWopanFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.
 	opts.InsecureSkipVerify = opts.InsecureSkipVerify || ci.InsecureSkipVerify
 	opts.Session = openers.wopanSession
 	if opts.Session == nil {
-		opts.Session = NewWopanSession(opts.token(), func(changes map[string]string) error {
-			for key, value := range changes {
-				m.Set(key, value)
+		persist := openers.persist
+		if persist == nil {
+			persist = func(changes map[string]string) error {
+				for key, value := range changes {
+					m.Set(key, value)
+				}
+				return nil
 			}
-			return nil
-		})
+		}
+		opts.Session = NewWopanSession(opts.token(), persist)
 	}
 	backend, err := opener(ctx, opts)
 	if err != nil {
@@ -137,7 +141,7 @@ func (f *Factory) openDirectWopan(ctx context.Context, spec RemoteSpec, proxyURL
 	opts := wopanOptions(func(key string) string { return spec.Config[key] })
 	opts.ProxyURL = proxyURL
 	opts.InsecureSkipVerify = insecure
-	opts.RateLimitQPS = resolveEffectiveQPS(spec)
+	opts.RateLimitQPS = EffectiveQPS(spec)
 	opts.Pacer = pacer
 	opts.Session = f.wopanSession(spec)
 	backend, err := opener(ctx, opts)

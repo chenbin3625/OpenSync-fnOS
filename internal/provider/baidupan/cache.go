@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const maxCacheDirs = 1024
+
 type dirListing struct {
 	entries  []baiduFile
 	byName   map[string]baiduFile
@@ -62,7 +64,35 @@ func (dc *dirCache) getChild(absDir, name string) (baiduFile, bool, bool) {
 	return f, found, true
 }
 
+func (dc *dirCache) evictDirsLocked(now time.Time) {
+	if len(dc.dirs) < maxCacheDirs {
+		return
+	}
+	for k, v := range dc.dirs {
+		if now.After(v.expireAt) {
+			delete(dc.dirs, k)
+		}
+	}
+	if len(dc.dirs) < maxCacheDirs {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, v := range dc.dirs {
+		if first || v.expireAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = v.expireAt
+			first = false
+		}
+	}
+	if !first {
+		delete(dc.dirs, oldestKey)
+	}
+}
+
 func (dc *dirCache) setDirLocked(absDir string, entries []baiduFile) {
+	now := time.Now()
 	copied := make([]baiduFile, len(entries))
 	copy(copied, entries)
 	byName := make(map[string]baiduFile, len(entries))
@@ -72,12 +102,14 @@ func (dc *dirCache) setDirLocked(absDir string, entries []baiduFile) {
 			byName[name] = f
 		}
 	}
-	listing := &dirListing{
+	if _, exists := dc.dirs[absDir]; !exists {
+		dc.evictDirsLocked(now)
+	}
+	dc.dirs[absDir] = &dirListing{
 		entries:  copied,
 		byName:   byName,
-		expireAt: time.Now().Add(dc.ttl),
+		expireAt: now.Add(dc.ttl),
 	}
-	dc.dirs[absDir] = listing
 }
 
 func (dc *dirCache) invalidateDir(absDir string) {

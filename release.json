@@ -6,18 +6,20 @@
   "branch": "main",
   "tag_prefix": "v",
   "latest": true,
-  "tools": ["git", "gh", "go", "npm", "make", "sha256sum"],
+  "tools": ["git", "gh", "go", "npm", "make", "bash", "python3", "shellcheck"],
   "version_hook": "scripts/release-version.sh",
   "prepare_hook": "scripts/release-prepare.sh",
   "build_hook": "scripts/release-build.sh",
   "changelog": "CHANGELOG.md",
   "commit_paths": ["VERSION"],
   "verify": [
-    "bash -n fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/upgrade_callback fpk/cmd/uninstall_init scripts/stage-fpk.sh",
-    "shellcheck fpk/cmd/main fpk/cmd/install_init fpk/cmd/install_callback fpk/cmd/upgrade_init fpk/cmd/upgrade_callback fpk/cmd/uninstall_init scripts/stage-fpk.sh",
+    "bash -n fpk/cmd/* scripts/*.sh",
+    "shellcheck fpk/cmd/* scripts/*.sh",
     "python3 -m json.tool fpk/config/privilege > /dev/null",
     "python3 -m json.tool fpk/config/resource > /dev/null",
     "python3 -m json.tool fpk/app/ui/config > /dev/null",
+    "npm --prefix web test",
+    "go test -tags e2e_bench -run '^$' ./cmd/perfbench ./internal/perfbench",
     "go test -race ./..."
   ]
 }

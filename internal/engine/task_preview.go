@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -91,7 +92,7 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 	if err := s.checkLocalPath(spec.LocalPath); err != nil {
 		return fail(err)
 	}
-	if _, err := ReconcileLocalRoot(ctx, s.store, spec.ID, spec.localRootBinding(), root); err != nil {
+	if _, err := VerifyLocalRoot(ctx, s.store, spec.ID, spec.localRootBinding(), root); err != nil {
 		return fail(err)
 	}
 	var backend provider.Backend
@@ -109,7 +110,7 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 		return fail(err)
 	}
 	defer backend.Close()
-	ctx = provider.WithFreshMetadata(provider.WithDirectorySnapshot(ctx))
+	ctx = withLocalHashCache(provider.WithFreshMetadata(provider.WithDirectorySnapshot(ctx)), s.hashCache)
 	baseline, err := s.store.LoadBaseline(ctx, spec.ID)
 	if err != nil {
 		return fail(err)
@@ -117,7 +118,7 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 	var allowMissing bool
 	if !spec.Mode.IsDownload() {
 		allowMissing = spec.Mode.IsMirror()
-		if !allowMissing && len(baseline) == 0 && spec.RemoteCursor == "" {
+		if !allowMissing && len(baseline) == 0 && spec.RemoteCursor == "" && spec.LastFullScanAt == 0 && spec.LastSyncAt == 0 {
 			previous, err := s.store.LoadRemoteTree(ctx, spec.ID)
 			if err != nil {
 				return fail(err)
@@ -133,13 +134,38 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 	if mirror {
 		preferredHash, localBaseline = provider.HashNone, nil
 	}
-	local, report, err := scanLocalRootWithExclusions(ctx, root, ignore, localBaseline, preferredHash, filter, spec.NormalizeNFC, true)
-	if err != nil {
-		return fail(err)
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	var (
+		local    map[string]LocalEntry
+		report   LocalScanReport
+		localErr error
+		remote   map[string]RemoteEntry
+		issues   []PathIssue
+		remErr   error
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		local, report, localErr = scanLocalRootWithExclusions(scanCtx, root, ignore, localBaseline, preferredHash, filter, spec.NormalizeNFC, true)
+		if localErr != nil {
+			cancelScan()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		remote, issues, remErr = scanRemoteFullBFS(scanCtx, backend, caps, ignore, allowMissing, baseline, filter, spec.NormalizeNFC, nil, false, true, false)
+		if remErr != nil {
+			cancelScan()
+		}
+	}()
+	wg.Wait()
+	if localErr != nil {
+		return fail(localErr)
 	}
-	remote, issues, err := scanRemoteFullBFS(ctx, backend, caps, ignore, allowMissing, baseline, filter, spec.NormalizeNFC, nil, false, true, false)
-	if err != nil {
-		return fail(err)
+	if remErr != nil {
+		return fail(remErr)
 	}
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled || crypt)
 	diffCaps.CompressionEnabled = caps.CompressionEnabled || spec.CompressionEnabled
@@ -181,11 +207,18 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 			}
 		}
 		diff = ComputeDiff(baseline, local, remote, opts)
-		if !spec.DeleteGuardDisabled && spec.LocalRootIno == 0 && len(local) == 0 && diff.RemoteDeleteCount > 0 {
+		hasActiveLocal := false
+		for _, entry := range local {
+			if !entry.Skipped {
+				hasActiveLocal = true
+				break
+			}
+		}
+		if !spec.DeleteGuardDisabled && spec.LocalRootIno == 0 && !hasActiveLocal && diff.RemoteDeleteCount > 0 {
 			diff.CircuitOpen, diff.CircuitReason = true, "本地目录为空且尚未绑定，远端删除需要确认"
 		}
 		if !spec.DeleteGuardDisabled && spec.RestorePending && !diff.CircuitOpen && countDeleteActions(diff.Actions) > 0 {
-			diff.CircuitReason = "导入后首次全量扫描涉及删除，需要确认"
+			diff.CircuitOpen, diff.CircuitReason = true, "导入后首次全量扫描涉及删除，需要确认"
 		}
 	}
 	for _, conflict := range append(diff.Conflicts, pathIssueConflicts(issues)...) {
@@ -208,6 +241,17 @@ func previewSkipItems(local map[string]LocalEntry, remote map[string]RemoteEntry
 		reasons[unsupported.RelPath] = "不支持的本地文件类型"
 	}
 	var items []DeletePlanItem
+	lookupReason := func(rel string) string {
+		if r := reasons[rel]; r != "" {
+			return r
+		}
+		for parent := ParentPath(rel); parent != ""; parent = ParentPath(parent) {
+			if r := reasons[parent]; r != "" {
+				return r
+			}
+		}
+		return ""
+	}
 	add := func(side, rel string, typ EntryType, size int64, specific string) {
 		if specific == "" {
 			switch {
@@ -223,7 +267,7 @@ func previewSkipItems(local map[string]LocalEntry, remote map[string]RemoteEntry
 	}
 	for rel, entry := range local {
 		if entry.Skipped {
-			add("local", rel, entry.EntryType, entry.Size, reasons[rel])
+			add("local", rel, entry.EntryType, entry.Size, lookupReason(rel))
 		}
 	}
 	for rel, entry := range remote {

@@ -63,6 +63,29 @@ var categories = []Category{
 	}},
 }
 
+var (
+	categoryIndex   map[string]int
+	defaultExtSets  map[string]map[string]struct{}
+	defaultExtRules map[string][]string
+)
+
+func init() {
+	categoryIndex = make(map[string]int, len(categories))
+	defaultExtSets = make(map[string]map[string]struct{}, len(categories))
+	defaultExtRules = make(map[string][]string, len(categories))
+	for i, c := range categories {
+		categoryIndex[c.ID] = i
+		set := make(map[string]struct{}, len(c.DefaultExtensions))
+		rules := make([]string, len(c.DefaultExtensions))
+		for j, ext := range c.DefaultExtensions {
+			set[ext] = struct{}{}
+			rules[j] = ExtensionRule(ext)
+		}
+		defaultExtSets[c.ID] = set
+		defaultExtRules[c.ID] = rules
+	}
+}
+
 // Categories returns the built-in categories in display order.
 func Categories() []Category {
 	out := make([]Category, len(categories))
@@ -74,12 +97,11 @@ func Categories() []Category {
 }
 
 func lookup(id string) (Category, bool) {
-	for _, c := range categories {
-		if c.ID == id {
-			return c, true
-		}
+	idx, ok := categoryIndex[id]
+	if !ok {
+		return Category{}, false
 	}
-	return Category{}, false
+	return categories[idx], true
 }
 
 // IsValid reports whether id names a built-in category.
@@ -140,6 +162,9 @@ func NormalizeExtension(raw string) (string, error) {
 // Extensions already covered by the category defaults are dropped, the rest
 // are deduplicated and sorted. Categories left without extras are removed.
 func NormalizeCustomExtensions(in map[string][]string) (map[string][]string, error) {
+	if len(in) == 0 {
+		return map[string][]string{}, nil
+	}
 	out := make(map[string][]string, len(in))
 	for rawID, exts := range in {
 		id := strings.ToLower(strings.TrimSpace(rawID))
@@ -147,19 +172,20 @@ func NormalizeCustomExtensions(in map[string][]string) (map[string][]string, err
 		if !ok {
 			return nil, fmt.Errorf("未知的文件类别 %q", rawID)
 		}
-		set := make(map[string]bool, len(exts))
+		defaults := defaultExtSets[id]
+		set := make(map[string]struct{}, len(exts)+len(out[id]))
 		for _, e := range out[id] {
-			set[e] = true
+			set[e] = struct{}{}
 		}
 		for _, raw := range exts {
 			ext, err := NormalizeExtension(raw)
 			if err != nil {
 				return nil, err
 			}
-			if slices.Contains(cat.DefaultExtensions, ext) {
+			if _, isDefault := defaults[ext]; isDefault {
 				continue
 			}
-			set[ext] = true
+			set[ext] = struct{}{}
 		}
 		if len(set) > MaxCustomExtensionsPerCategory {
 			return nil, fmt.Errorf("文件类别「%s」的自定义扩展名不能超过 %d 个", cat.Label, MaxCustomExtensionsPerCategory)
@@ -178,24 +204,49 @@ func NormalizeCustomExtensions(in map[string][]string) (map[string][]string, err
 }
 
 // SanitizeCustomExtensions is the lenient variant used when reading persisted
-// settings: invalid categories and extensions are dropped instead of failing.
+// settings: invalid categories and extensions are dropped and per-category
+// overflow is truncated instead of wiping all categories.
 func SanitizeCustomExtensions(in map[string][]string) map[string][]string {
-	clean := make(map[string][]string, len(in))
-	for id, exts := range in {
-		if !IsValid(strings.ToLower(strings.TrimSpace(id))) {
+	if len(in) == 0 {
+		return map[string][]string{}
+	}
+	sets := make(map[string]map[string]struct{}, len(in))
+	for rawID, exts := range in {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		defaults, ok := defaultExtSets[id]
+		if !ok {
 			continue
 		}
-		valid := make([]string, 0, len(exts))
+		set := sets[id]
 		for _, raw := range exts {
-			if _, err := NormalizeExtension(raw); err == nil {
-				valid = append(valid, raw)
+			ext, err := NormalizeExtension(raw)
+			if err != nil {
+				continue
 			}
+			if _, isDefault := defaults[ext]; isDefault {
+				continue
+			}
+			if set == nil {
+				set = make(map[string]struct{}, len(exts))
+				sets[id] = set
+			}
+			set[ext] = struct{}{}
 		}
-		clean[id] = valid
 	}
-	out, err := NormalizeCustomExtensions(clean)
-	if err != nil {
-		return map[string][]string{}
+	out := make(map[string][]string, len(sets))
+	for id, set := range sets {
+		if len(set) == 0 {
+			continue
+		}
+		list := make([]string, 0, len(set))
+		for e := range set {
+			list = append(list, e)
+		}
+		slices.Sort(list)
+		if len(list) > MaxCustomExtensionsPerCategory {
+			list = list[:MaxCustomExtensionsPerCategory]
+		}
+		out[id] = list
 	}
 	return out
 }
@@ -214,15 +265,43 @@ func ChangedCategories(before, after map[string][]string) []string {
 
 // Extensions returns the default plus custom extensions of category id.
 func Extensions(id string, custom map[string][]string) []string {
-	cat, ok := lookup(id)
+	normID := strings.ToLower(strings.TrimSpace(id))
+	cat, ok := lookup(normID)
 	if !ok {
 		return nil
 	}
 	out := slices.Clone(cat.DefaultExtensions)
-	for _, e := range custom[id] {
-		if !slices.Contains(out, e) {
-			out = append(out, e)
+	if len(custom) == 0 {
+		return out
+	}
+	defaults := defaultExtSets[normID]
+	var extras []string
+	if direct, exists := custom[normID]; exists && len(custom) == 1 {
+		extras = direct
+	} else {
+		for rawID, exts := range custom {
+			if strings.ToLower(strings.TrimSpace(rawID)) == normID {
+				extras = append(extras, exts...)
+			}
 		}
+	}
+	if len(extras) == 0 {
+		return out
+	}
+	seen := make(map[string]struct{}, len(extras))
+	for _, raw := range extras {
+		ext, err := NormalizeExtension(raw)
+		if err != nil {
+			continue
+		}
+		if _, isDefault := defaults[ext]; isDefault {
+			continue
+		}
+		if _, dup := seen[ext]; dup {
+			continue
+		}
+		seen[ext] = struct{}{}
+		out = append(out, ext)
 	}
 	return out
 }
@@ -231,22 +310,46 @@ func Extensions(id string, custom map[string][]string) []string {
 // match the extension case-insensitively, e.g. "mp4" -> "*.[mM][pP]4".
 // Unknown categories and invalid custom extensions are skipped.
 func IgnoreRules(excluded []string, custom map[string][]string) []string {
+	if len(excluded) == 0 {
+		return nil
+	}
 	want := make(map[string]bool, len(excluded))
 	for _, id := range excluded {
 		want[strings.ToLower(strings.TrimSpace(id))] = true
 	}
-	seen := make(map[string]bool)
+	var customByID map[string][]string
+	if len(custom) > 0 {
+		customByID = make(map[string][]string, len(custom))
+		for rawID, exts := range custom {
+			id := strings.ToLower(strings.TrimSpace(rawID))
+			if want[id] {
+				customByID[id] = append(customByID[id], exts...)
+			}
+		}
+	}
+	seen := make(map[string]struct{})
 	var rules []string
 	for _, c := range categories {
 		if !want[c.ID] {
 			continue
 		}
-		for _, raw := range Extensions(c.ID, custom) {
-			ext, err := NormalizeExtension(raw)
-			if err != nil || seen[ext] {
+		defRules := defaultExtRules[c.ID]
+		for i, ext := range c.DefaultExtensions {
+			if _, dup := seen[ext]; dup {
 				continue
 			}
-			seen[ext] = true
+			seen[ext] = struct{}{}
+			rules = append(rules, defRules[i])
+		}
+		for _, raw := range customByID[c.ID] {
+			ext, err := NormalizeExtension(raw)
+			if err != nil {
+				continue
+			}
+			if _, dup := seen[ext]; dup {
+				continue
+			}
+			seen[ext] = struct{}{}
 			rules = append(rules, ExtensionRule(ext))
 		}
 	}
@@ -258,6 +361,7 @@ func IgnoreRules(excluded []string, custom map[string][]string) []string {
 // literal because NormalizeExtension already rejected glob metacharacters.
 func ExtensionRule(ext string) string {
 	var b strings.Builder
+	b.Grow(2 + 4*len(ext))
 	b.WriteString("*.")
 	for _, r := range ext {
 		lower, upper := unicode.ToLower(r), unicode.ToUpper(r)

@@ -37,6 +37,9 @@ func NormalizeSeafileConfig(cfg map[string]string) (map[string]string, error) {
 	}
 	out := cloneStringMap(cfg)
 	for key, value := range out {
+		if key == "library_key" {
+			continue
+		}
 		out[key] = strings.TrimSpace(value)
 	}
 
@@ -109,7 +112,8 @@ func ExchangeSeafileAuthToken(
 		return "", fmt.Errorf("%w: 请填写 Seafile 密码", ErrInvalidSeafileConfig)
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: 30 * time.Second}
+		defer client.CloseIdleConnections()
 	}
 	authClient := *client
 	authClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {

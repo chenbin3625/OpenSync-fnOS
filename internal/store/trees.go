@@ -356,9 +356,86 @@ func appendRemoteTreeUpsertArgs(dst []any, taskID string, scanGen int64, row *Tr
 	)
 }
 
+const remoteMetadataColumns = `id, name, driver, proxy_url, crypt_enabled,
+	rate_limit_qps, polling_interval_sec, bandwidth_up_kbps, bandwidth_down_kbps,
+	schedule_enabled, schedule_grid_json,
+	status, last_error, created_at, updated_at, config_revision`
+
+func finalizeRemoteMetadata(r *Remote, schedGridJSON string, cryptFlag, schedFlag int) error {
+	r.CryptEnabled = cryptFlag == 1
+	r.ScheduleEnabled = schedFlag == 1
+	if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr != nil {
+		return fmt.Errorf("decode remote %s schedule grid: %w", r.ID, gerr)
+	} else {
+		r.ScheduleGrid = grid
+	}
+	if r.ScheduleEnabled && r.ScheduleGrid == nil {
+		return fmt.Errorf("remote %s has enabled schedule without a valid grid", r.ID)
+	}
+	return nil
+}
+
 // GetRemote loads a single remote by ID and decrypts its config and crypt config.
 func (s *Store) GetRemote(ctx context.Context, cipher *config.Cipher, id string) (Remote, error) {
 	return readRemote(ctx, s.readDB, cipher, id)
+}
+
+// GetRemoteMetadata loads remote metadata without decrypting config_enc or crypt_config_enc.
+func (s *Store) GetRemoteMetadata(ctx context.Context, id string) (Remote, error) {
+	var r Remote
+	var cryptFlag, schedFlag int
+	var schedGridJSON string
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT `+remoteMetadataColumns+`
+		FROM remotes WHERE id = ?;
+	`, id).Scan(
+		&r.ID, &r.Name, &r.Driver, &r.ProxyURL, &cryptFlag,
+		&r.RateLimitQPS, &r.PollingIntervalSec, &r.BandwidthUpKBps, &r.BandwidthDownKBps,
+		&schedFlag, &schedGridJSON,
+		&r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Revision,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Remote{}, ErrNotFound
+	}
+	if err != nil {
+		return Remote{}, fmt.Errorf("query remote metadata %s: %w", id, err)
+	}
+	if err := finalizeRemoteMetadata(&r, schedGridJSON, cryptFlag, schedFlag); err != nil {
+		return Remote{}, err
+	}
+	return r, nil
+}
+
+// ListRemoteMetadata returns metadata for all remotes without decrypting config_enc or crypt_config_enc.
+func (s *Store) ListRemoteMetadata(ctx context.Context) ([]Remote, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT `+remoteMetadataColumns+`
+		FROM remotes ORDER BY created_at DESC;
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make([]Remote, 0)
+	for rows.Next() {
+		var r Remote
+		var cryptFlag, schedFlag int
+		var schedGridJSON string
+		if err := rows.Scan(
+			&r.ID, &r.Name, &r.Driver, &r.ProxyURL, &cryptFlag,
+			&r.RateLimitQPS, &r.PollingIntervalSec, &r.BandwidthUpKBps, &r.BandwidthDownKBps,
+			&schedFlag, &schedGridJSON,
+			&r.Status, &r.LastError, &r.CreatedAt, &r.UpdatedAt, &r.Revision,
+		); err != nil {
+			return nil, err
+		}
+		if err := finalizeRemoteMetadata(&r, schedGridJSON, cryptFlag, schedFlag); err != nil {
+			return nil, err
+		}
+		res = append(res, r)
+	}
+	return res, rows.Err()
 }
 
 type remoteQuerier interface {
@@ -391,15 +468,8 @@ func readRemote(ctx context.Context, db remoteQuerier, cipher *config.Cipher, id
 	if err != nil {
 		return Remote{}, fmt.Errorf("query remote %s: %w", id, err)
 	}
-	r.CryptEnabled = cryptFlag == 1
-	r.ScheduleEnabled = schedFlag == 1
-	if grid, gerr := decodeScheduleGrid(schedGridJSON); gerr != nil {
-		return Remote{}, fmt.Errorf("decode remote %s schedule grid: %w", r.ID, gerr)
-	} else {
-		r.ScheduleGrid = grid
-	}
-	if r.ScheduleEnabled && r.ScheduleGrid == nil {
-		return Remote{}, fmt.Errorf("remote %s has enabled schedule without a valid grid", r.ID)
+	if err := finalizeRemoteMetadata(&r, schedGridJSON, cryptFlag, schedFlag); err != nil {
+		return Remote{}, err
 	}
 	if len(cfgEnc) > 0 {
 		plain, err := cipher.Decrypt(cfgEnc)
@@ -470,6 +540,9 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	if r.BandwidthDownKBps < 0 {
 		r.BandwidthDownKBps = 0
 	}
+	if r.ScheduleEnabled && len(r.ScheduleGrid) == 0 {
+		return Remote{}, errors.New("schedule_enabled requires a valid 7x24 schedule_grid")
+	}
 	schedGridJSON, err := encodeScheduleGrid(r.ScheduleGrid)
 	if err != nil {
 		return Remote{}, err
@@ -535,8 +608,9 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 				local_scan_gen = CASE WHEN ? THEN local_scan_gen ELSE 0 END,
 				mirror_pending = CASE WHEN NOT ? AND mode IN ('mirror_upload','mirror_download') THEN 1 ELSE mirror_pending END,
 				status = CASE WHEN status = 'auth_expired' THEN 'idle' ELSE status END,
-				last_error = CASE WHEN status = 'auth_expired' THEN '' ELSE last_error END
-			WHERE remote_id = ?`, boolToInt(preserveSyncHistory), boolToInt(preserveSyncHistory), id); err != nil {
+				last_error = CASE WHEN status = 'auth_expired' THEN '' ELSE last_error END,
+				updated_at = ?
+			WHERE remote_id = ?`, boolToInt(preserveSyncHistory), boolToInt(preserveSyncHistory), now, id); err != nil {
 			return Remote{}, err
 		}
 		tables := []string{"tree_remote"}
@@ -549,13 +623,13 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 			}
 		}
 		if !preserveSyncHistory {
-			if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status = 'open' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE conflicts SET status = 'stale' WHERE status IN ('open', 'resolving') AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`, id); err != nil {
 				return Remote{}, err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sync_actions
 				SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
-				WHERE state = 'pending' AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`,
+				WHERE state IN ('pending', 'running') AND task_id IN (SELECT id FROM sync_tasks WHERE remote_id = ?)`,
 				"云端连接配置已变更，中断断点已失效", now, id); err != nil {
 				return Remote{}, fmt.Errorf("invalidate pending sync actions for remote %s: %w", id, err)
 			}
@@ -569,13 +643,25 @@ func (s *Store) EditRemote(ctx context.Context, cipher *config.Cipher, id string
 	return r, nil
 }
 
+// remoteRotatedCredentialKeys lists ephemeral/credential fields that may be
+// rotated in place by UpdateRemoteConfig without changing the remote target.
+var remoteRotatedCredentialKeys = map[string]struct{}{
+	"cookie": {}, "cookies": {}, "token": {}, "access_token": {}, "refresh_token": {},
+	"token_expires_at": {}, "trust_token": {}, "session_id": {}, "master_key": {},
+	"session_key": {}, "session_secret": {}, "user_finger": {}, "authorization": {},
+	"device_sign": {}, "device_id": {}, "captcha_token": {}, "captcha_token_expires_at": {},
+}
+
 func sameRemoteTargetConfig(driver string, previous, next map[string]string) bool {
 	oldScope, newScope := maps.Clone(previous), maps.Clone(next)
+	for key := range remoteRotatedCredentialKeys {
+		delete(oldScope, key)
+		delete(newScope, key)
+	}
 	for _, key := range []string{
-		"cookie", "token", "refresh_token", "access_token", "authorization", "bearer_token", "session_token", "session",
-		"expires_at", "token_expires_at",
+		"bearer_token", "session_token", "session", "expires_at",
 		"pass", "password", "web_password", "client_secret", "access_key_id", "secret_access_key",
-		"key_pem", "key_file_pass", "direct_link_key", "cookies", "trust_token", "session_id", "master_key", "2fa",
+		"key_pem", "key_file_pass", "direct_link_key", "2fa",
 	} {
 		delete(oldScope, key)
 		delete(newScope, key)
@@ -670,17 +756,17 @@ func (s *Store) UpdateRemoteConfig(ctx context.Context, cipher *config.Cipher, i
 		return ErrConflict
 	}
 	for key, value := range changes {
+		if _, ok := remoteRotatedCredentialKeys[key]; ok {
+			current[key] = value
+			continue
+		}
 		switch key {
-		case "cookie", "cookies", "token", "access_token", "refresh_token", "token_expires_at",
-			"trust_token", "session_id", "master_key", "session_key", "session_secret", "user_finger",
-			"authorization", "sub", "device_sign", "device_id", "region":
+		case "sub", "region", "user_id":
 			current[key] = value
 		case "drive_id", "drive_type":
 			if current[key] == "" {
 				current[key] = value
 			}
-		case "captcha_token", "captcha_token_expires_at", "user_id":
-			current[key] = value
 		default:
 			return fmt.Errorf("invalid credential update field %q", key)
 		}
@@ -891,20 +977,23 @@ func (s *Store) RebindTaskLocalRoot(ctx context.Context, id string, rootIno, old
 			inArgs = append(inArgs, p[0])
 		}
 		caseSQL.WriteString(" ELSE %[1]s END")
-		in := strings.TrimSuffix(strings.Repeat("?,", len(pairs)), ",")
-		remap := func(table, col, filterSQL string, filterArgs []any) error {
-			q := fmt.Sprintf("UPDATE %s SET %s = %s WHERE task_id = ? AND %s IN (%s)%s",
-				table, col, fmt.Sprintf(caseSQL.String(), col), col, in, filterSQL)
-			args := append(append(append(append([]any{}, caseArgs...), id), inArgs...), filterArgs...)
+		in := placeholders(len(pairs))
+		remap := func(table, col string) error {
+			q := fmt.Sprintf("UPDATE %s SET %s = %s WHERE task_id = ? AND %s IN (%s)",
+				table, col, fmt.Sprintf(caseSQL.String(), col), col, in)
+			args := make([]any, 0, len(caseArgs)+1+len(inArgs))
+			args = append(args, caseArgs...)
+			args = append(args, id)
+			args = append(args, inArgs...)
 			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 				return fmt.Errorf("remap %s.%s for %s: %w", table, col, id, err)
 			}
 			return nil
 		}
-		if err := remap("tree_baseline", "local_dev", "", nil); err != nil {
+		if err := remap("tree_baseline", "local_dev"); err != nil {
 			return err
 		}
-		if err := remap("tree_local", "dev", "", nil); err != nil {
+		if err := remap("tree_local", "dev"); err != nil {
 			return err
 		}
 		// Unresolved conflicts compare the recorded local version on resolve.
@@ -983,8 +1072,11 @@ func (s *Store) ClearTaskRestorePending(ctx context.Context, id string) error {
 }
 
 func (s *Store) ClearTaskMirrorPending(ctx context.Context, id string) error {
-	_, err := s.writeDB.ExecContext(ctx, `UPDATE sync_tasks SET mirror_pending = 0 WHERE id = ?`, id)
-	return err
+	_, err := s.writeDB.ExecContext(ctx, `UPDATE sync_tasks SET mirror_pending = 0, updated_at = ? WHERE id = ? AND mirror_pending = 1;`, time.Now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("clear task %s mirror_pending: %w", id, err)
+	}
+	return nil
 }
 
 // UpdateTaskLastFullScanAt persists the timestamp of the task's latest completed full rescan.
@@ -1211,49 +1303,110 @@ func deletePathsTx(ctx context.Context, tx *sql.Tx, table, batchSQL, singleSQL, 
 	return nil
 }
 
-func upsertBaselineChunkTx(ctx context.Context, tx *sql.Tx, taskID string, upserts []TreeBaselineRow, now int64) error {
-	if len(upserts) == 0 {
+// LookupRawRelPaths returns stored raw_rel_path values for the requested rel_paths
+// from tree_local or tree_remote.
+func (s *Store) LookupRawRelPaths(ctx context.Context, table, taskID string, paths []string) (map[string]string, error) {
+	if table != "tree_local" && table != "tree_remote" {
+		return nil, fmt.Errorf("invalid tree table %q", table)
+	}
+	if len(paths) == 0 {
+		return map[string]string{}, nil
+	}
+	out := make(map[string]string, len(paths))
+	for start := 0; start < len(paths); start += batchDeleteChunkSize {
+		end := min(start+batchDeleteChunkSize, len(paths))
+		chunk := paths[start:end]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, taskID)
+		for _, p := range chunk {
+			args = append(args, p)
+		}
+		rows, err := s.readDB.QueryContext(ctx,
+			"SELECT rel_path, raw_rel_path FROM "+table+" WHERE task_id = ? AND raw_rel_path <> '' AND rel_path IN ("+placeholders(len(chunk))+");",
+			args...)
+		if err != nil {
+			return nil, fmt.Errorf("lookup raw_rel_path in %s: %w", table, err)
+		}
+		for rows.Next() {
+			var rel, raw string
+			if err := rows.Scan(&rel, &raw); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan raw_rel_path in %s: %w", table, err)
+			}
+			out[rel] = raw
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func upsertChunkTx[T any](
+	ctx context.Context,
+	tx *sql.Tx,
+	label string,
+	cols int,
+	batchSQL, singleSQL string,
+	rows []T,
+	appendArgs func(dst []any, row *T) []any,
+	rowKey func(row *T) string,
+) error {
+	if len(rows) == 0 {
 		return nil
 	}
 	i := 0
-	if len(upserts) >= multiRowUpsertBatchSize {
-		batchStmt, err := tx.PrepareContext(ctx, upsertBaselineBatchSQL)
+	if len(rows) >= multiRowUpsertBatchSize {
+		batchStmt, err := tx.PrepareContext(ctx, batchSQL)
 		if err != nil {
-			return fmt.Errorf("prepare baseline batch upsert: %w", err)
+			return fmt.Errorf("prepare %s batch upsert: %w", label, err)
 		}
-		args := make([]any, 0, multiRowUpsertBatchSize*17)
-		for ; i+multiRowUpsertBatchSize <= len(upserts); i += multiRowUpsertBatchSize {
+		args := make([]any, 0, multiRowUpsertBatchSize*cols)
+		for ; i+multiRowUpsertBatchSize <= len(rows); i += multiRowUpsertBatchSize {
 			args = args[:0]
 			for j := i; j < i+multiRowUpsertBatchSize; j++ {
-				args = appendBaselineUpsertArgs(args, taskID, &upserts[j], now)
+				args = appendArgs(args, &rows[j])
 			}
 			if _, err := batchStmt.ExecContext(ctx, args...); err != nil {
 				_ = batchStmt.Close()
-				return fmt.Errorf("batch upsert baseline: %w", err)
+				return fmt.Errorf("batch upsert %s: %w", label, err)
 			}
 		}
 		if err := batchStmt.Close(); err != nil {
 			return err
 		}
 	}
-	if i < len(upserts) {
-		upStmt, err := tx.PrepareContext(ctx, upsertBaselineSQL)
+	if i < len(rows) {
+		stmt, err := tx.PrepareContext(ctx, singleSQL)
 		if err != nil {
-			return fmt.Errorf("prepare baseline upsert: %w", err)
+			return fmt.Errorf("prepare %s upsert: %w", label, err)
 		}
-		args := make([]any, 0, 17)
-		for ; i < len(upserts); i++ {
-			args = appendBaselineUpsertArgs(args[:0], taskID, &upserts[i], now)
-			if _, err := upStmt.ExecContext(ctx, args...); err != nil {
-				_ = upStmt.Close()
-				return fmt.Errorf("upsert baseline %q: %w", upserts[i].RelPath, err)
+		args := make([]any, 0, cols)
+		for ; i < len(rows); i++ {
+			args = appendArgs(args[:0], &rows[i])
+			if _, err := stmt.ExecContext(ctx, args...); err != nil {
+				_ = stmt.Close()
+				return fmt.Errorf("upsert %s %q: %w", label, rowKey(&rows[i]), err)
 			}
 		}
-		if err := upStmt.Close(); err != nil {
+		if err := stmt.Close(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func upsertBaselineChunkTx(ctx context.Context, tx *sql.Tx, taskID string, upserts []TreeBaselineRow, now int64) error {
+	return upsertChunkTx(ctx, tx, "baseline", 17, upsertBaselineBatchSQL, upsertBaselineSQL, upserts,
+		func(dst []any, row *TreeBaselineRow) []any {
+			return appendBaselineUpsertArgs(dst, taskID, row, now)
+		},
+		func(row *TreeBaselineRow) string { return row.RelPath },
+	)
 }
 
 func (s *Store) batchUpdateBaselineTx(ctx context.Context, taskID string, upserts []TreeBaselineRow, deletes []string, now int64) error {
@@ -1277,12 +1430,29 @@ func (s *Store) batchUpdateBaselineTx(ctx context.Context, taskID string, upsert
 	return nil
 }
 
-// BatchUpdateBaseline applies baseline deletes and upserts for taskID atomically.
+// BatchUpdateBaseline applies baseline deletes and upserts for taskID.
+// Batches up to 5,000 operations execute in a single atomic transaction; larger updates are chunked.
 func (s *Store) BatchUpdateBaseline(ctx context.Context, taskID string, upserts []TreeBaselineRow, deletes []string) error {
 	if len(upserts) == 0 && len(deletes) == 0 {
 		return nil
 	}
-	return s.batchUpdateBaselineTx(ctx, taskID, upserts, deletes, time.Now().Unix())
+	now := time.Now().Unix()
+	if len(upserts)+len(deletes) <= treeWriteChunkSize {
+		return s.batchUpdateBaselineTx(ctx, taskID, upserts, deletes, now)
+	}
+	for start := 0; start < len(deletes); start += treeWriteChunkSize {
+		end := min(start+treeWriteChunkSize, len(deletes))
+		if err := s.batchUpdateBaselineTx(ctx, taskID, nil, deletes[start:end], now); err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(upserts); start += treeWriteChunkSize {
+		end := min(start+treeWriteChunkSize, len(upserts))
+		if err := s.batchUpdateBaselineTx(ctx, taskID, upserts[start:end], nil, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LoadLocalTree loads all local tree entries for taskID keyed by rel_path.
@@ -1333,48 +1503,12 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 }
 
 func upsertLocalTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeLocalRow) error {
-	if len(chunk) == 0 {
-		return nil
-	}
-	i := 0
-	if len(chunk) >= multiRowUpsertBatchSize {
-		batchStmt, err := tx.PrepareContext(ctx, upsertLocalTreeBatchSQL)
-		if err != nil {
-			return fmt.Errorf("prepare local tree batch upsert: %w", err)
-		}
-		args := make([]any, 0, multiRowUpsertBatchSize*13)
-		for ; i+multiRowUpsertBatchSize <= len(chunk); i += multiRowUpsertBatchSize {
-			args = args[:0]
-			for j := i; j < i+multiRowUpsertBatchSize; j++ {
-				args = appendLocalTreeUpsertArgs(args, taskID, scanGen, &chunk[j])
-			}
-			if _, err := batchStmt.ExecContext(ctx, args...); err != nil {
-				_ = batchStmt.Close()
-				return fmt.Errorf("batch upsert tree_local: %w", err)
-			}
-		}
-		if err := batchStmt.Close(); err != nil {
-			return err
-		}
-	}
-	if i < len(chunk) {
-		stmt, err := tx.PrepareContext(ctx, upsertLocalTreeSQL)
-		if err != nil {
-			return fmt.Errorf("prepare local tree upsert: %w", err)
-		}
-		args := make([]any, 0, 13)
-		for ; i < len(chunk); i++ {
-			args = appendLocalTreeUpsertArgs(args[:0], taskID, scanGen, &chunk[i])
-			if _, err := stmt.ExecContext(ctx, args...); err != nil {
-				_ = stmt.Close()
-				return fmt.Errorf("upsert tree_local %q: %w", chunk[i].RelPath, err)
-			}
-		}
-		if err := stmt.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return upsertChunkTx(ctx, tx, "tree_local", 14, upsertLocalTreeBatchSQL, upsertLocalTreeSQL, chunk,
+		func(dst []any, row *TreeLocalRow) []any {
+			return appendLocalTreeUpsertArgs(dst, taskID, scanGen, row)
+		},
+		func(row *TreeLocalRow) string { return row.RelPath },
+	)
 }
 
 func (s *Store) replaceLocalTreeChunk(ctx context.Context, taskID string, scanGen int64, chunk []TreeLocalRow, pruneStale bool) error {
@@ -1518,48 +1652,12 @@ func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]T
 }
 
 func upsertRemoteTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeRemoteRow) error {
-	if len(chunk) == 0 {
-		return nil
-	}
-	i := 0
-	if len(chunk) >= multiRowUpsertBatchSize {
-		batchStmt, err := tx.PrepareContext(ctx, upsertRemoteTreeBatchSQL)
-		if err != nil {
-			return fmt.Errorf("prepare remote tree batch upsert: %w", err)
-		}
-		args := make([]any, 0, multiRowUpsertBatchSize*13)
-		for ; i+multiRowUpsertBatchSize <= len(chunk); i += multiRowUpsertBatchSize {
-			args = args[:0]
-			for j := i; j < i+multiRowUpsertBatchSize; j++ {
-				args = appendRemoteTreeUpsertArgs(args, taskID, scanGen, &chunk[j])
-			}
-			if _, err := batchStmt.ExecContext(ctx, args...); err != nil {
-				_ = batchStmt.Close()
-				return fmt.Errorf("batch upsert tree_remote: %w", err)
-			}
-		}
-		if err := batchStmt.Close(); err != nil {
-			return err
-		}
-	}
-	if i < len(chunk) {
-		stmt, err := tx.PrepareContext(ctx, upsertRemoteTreeSQL)
-		if err != nil {
-			return fmt.Errorf("prepare remote tree upsert: %w", err)
-		}
-		args := make([]any, 0, 13)
-		for ; i < len(chunk); i++ {
-			args = appendRemoteTreeUpsertArgs(args[:0], taskID, scanGen, &chunk[i])
-			if _, err := stmt.ExecContext(ctx, args...); err != nil {
-				_ = stmt.Close()
-				return fmt.Errorf("upsert tree_remote %q: %w", chunk[i].RelPath, err)
-			}
-		}
-		if err := stmt.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return upsertChunkTx(ctx, tx, "tree_remote", 13, upsertRemoteTreeBatchSQL, upsertRemoteTreeSQL, chunk,
+		func(dst []any, row *TreeRemoteRow) []any {
+			return appendRemoteTreeUpsertArgs(dst, taskID, scanGen, row)
+		},
+		func(row *TreeRemoteRow) string { return row.RelPath },
+	)
 }
 
 func (s *Store) replaceRemoteTreeChunk(ctx context.Context, taskID string, scanGen int64, chunk []TreeRemoteRow, pruneStale bool) error {

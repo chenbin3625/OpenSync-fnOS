@@ -62,6 +62,7 @@ func validWPSSessionID(value string) bool {
 // WPSSession shares Cookie rotations across clients opened for one connection revision.
 type WPSSession struct {
 	mu         sync.Mutex
+	persistMu  sync.Mutex
 	cookie     string
 	generation uint64
 	persist    func(string) error
@@ -73,14 +74,41 @@ func NewWPSSession(cookie string, persist func(string) error) *WPSSession {
 	return &WPSSession{cookie: cookie, persist: persist}
 }
 
+func (s *WPSSession) persistLatest(expectedGen uint64, cookie string) bool {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if s.persist == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.generation != expectedGen || !s.pending {
+		s.mu.Unlock()
+		return s.pending
+	}
+	persist := s.persist
+	s.mu.Unlock()
+	err := persist(cookie)
+	s.mu.Lock()
+	if s.generation == expectedGen {
+		s.pending = err != nil
+	}
+	pending := s.pending
+	s.mu.Unlock()
+	return pending
+}
+
 // RequestCookie retries any pending write and returns the credentials used by the next request.
 func (s *WPSSession) RequestCookie() (string, uint64) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pending {
-		s.pending = s.persist(s.cookie) != nil
+	cookie, gen, pending := s.cookie, s.generation, s.pending
+	s.mu.Unlock()
+	if pending {
+		_ = s.persistLatest(gen, cookie)
+		s.mu.Lock()
+		cookie, gen = s.cookie, s.generation
+		s.mu.Unlock()
 	}
-	return s.cookie, s.generation
+	return cookie, gen
 }
 
 // ReplaceCookie replaces credentials supplied by the caller without persisting them.
@@ -102,11 +130,14 @@ func (s *WPSSession) Rotate(generation uint64, cookies []*http.Cookie) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if generation != s.generation {
+		s.mu.Unlock()
 		return
 	}
-	parts := strings.Split(s.cookie, "; ")
+	var parts []string
+	if s.cookie != "" {
+		parts = strings.Split(s.cookie, "; ")
+	}
 	now := time.Now()
 	for _, cookie := range cookies {
 		if cookie.Name != "wps_sid" && cookie.Name != "csrf" {
@@ -132,14 +163,20 @@ func (s *WPSSession) Rotate(generation uint64, cookies []*http.Cookie) {
 	}
 	next := strings.Join(parts, "; ")
 	if next == s.cookie {
+		s.mu.Unlock()
 		return
 	}
 	s.cookie = next
 	s.generation++
-	if s.persist != nil {
+	nextGen := s.generation
+	hasPersist := s.persist != nil
+	if hasPersist {
+		s.pending = true
+	}
+	s.mu.Unlock()
+	if hasPersist {
 		// An unsuccessful write can be retried independently of the completed API operation.
-		s.pending = s.persist(next) != nil
-		if s.pending {
+		if s.persistLatest(nextGen, next) {
 			slog.Warn("WPS Cookie 回写失败，将在下次 API 请求前重试")
 		}
 	}
@@ -158,9 +195,13 @@ func (f *Factory) wpsSession(spec RemoteSpec) *WPSSession {
 	if cookie == "" {
 		return nil
 	}
+	rid := strings.TrimSpace(spec.ID)
+	if rid == "" {
+		return NewWPSSession(cookie, nil)
+	}
 	f.wpsMu.Lock()
 	defer f.wpsMu.Unlock()
-	saved := f.wpsSessions[spec.ID]
+	saved := f.wpsSessions[rid]
 	if saved.session != nil && saved.revision == spec.Revision {
 		return saved.session
 	}
@@ -176,7 +217,7 @@ func (f *Factory) wpsSession(spec RemoteSpec) *WPSSession {
 		if f.wpsSessions == nil {
 			f.wpsSessions = make(map[string]wpsRemoteSession)
 		}
-		f.wpsSessions[spec.ID] = wpsRemoteSession{revision: spec.Revision, session: session}
+		f.wpsSessions[rid] = wpsRemoteSession{revision: spec.Revision, session: session}
 	}
 	return session
 }

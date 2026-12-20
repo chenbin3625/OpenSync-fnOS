@@ -391,7 +391,7 @@ func (f *fakePikPak) createFile(w http.ResponseWriter, r *http.Request) {
 		ParentID: body.ParentID,
 		Name:     body.Name,
 		Kind:     kindFile,
-		Phase:    phasePending,
+		Phase:    "PHASE_TYPE_PENDING",
 		Size:     body.Size,
 		ModTime:  time.Now().UTC(),
 	}

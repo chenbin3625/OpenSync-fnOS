@@ -41,7 +41,8 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 	if err != nil {
 		return nil, "", false, err
 	}
-	scope, err := b.resolve(ctx, "", false)
+	freshCtx := WithFreshMetadata(ctx)
+	scope, err := b.resolve(freshCtx, "", false)
 	if errors.Is(err, ErrNotFound) || (err == nil && !scope.isDir()) {
 		return nil, "", true, nil
 	}
@@ -119,6 +120,7 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 	}
 
 	parents := make(map[string]huaweiDriveFile)
+	resolved := make(map[string]huaweiDeltaParent)
 	changes := make([]DeltaChange, 0, len(latest))
 	for i, change := range rawChanges {
 		if latest[change.ID] != i {
@@ -137,7 +139,7 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 			return nil, "", true, nil
 		}
 		parentID := file.Parents[0]
-		parentPath, inScope, err := b.deltaParentPath(ctx, parentID, scope.ID, accountRoot.ID, parents)
+		parentPath, inScope, err := b.deltaParentPath(ctx, parentID, scope.ID, accountRoot.ID, parents, resolved)
 		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrCursorExpired) {
 			return nil, "", true, nil
 		}
@@ -170,7 +172,7 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 	}
 	if b.rootPath != "" {
 		// An ancestor may have moved while the account change feed was being read.
-		current, err := b.resolve(ctx, "", false)
+		current, err := b.resolve(freshCtx, "", false)
 		if errors.Is(err, ErrNotFound) || (err == nil && (!current.isDir() || current.ID != scope.ID)) {
 			return nil, "", true, nil
 		}
@@ -182,40 +184,89 @@ func (b *huaweiDriveBackend) DeltaList(ctx context.Context, cursor string) ([]De
 	return changes, string(encoded), false, err
 }
 
-func (b *huaweiDriveBackend) deltaParentPath(ctx context.Context, parentID, rootID, accountRootID string, parents map[string]huaweiDriveFile) (string, bool, error) {
-	var rel string
+type huaweiDeltaParent struct {
+	rel     string
+	inScope bool
+}
+
+func (b *huaweiDriveBackend) deltaParentPath(
+	ctx context.Context,
+	parentID, rootID, accountRootID string,
+	parents map[string]huaweiDriveFile,
+	resolved map[string]huaweiDeltaParent,
+) (string, bool, error) {
+	if parentID == huaweiDriveRoot {
+		parentID = accountRootID
+	}
+	if cached, ok := resolved[parentID]; ok {
+		return cached.rel, cached.inScope, nil
+	}
+	if parentID == rootID {
+		return "", true, nil
+	}
+	if parentID == accountRootID {
+		return "", false, nil
+	}
+
+	var chain []string
+	var names []string
 	seen := make(map[string]bool)
+	cur := parentID
+	var baseRel string
+	var inScope bool
 	for {
-		if parentID == huaweiDriveRoot {
-			parentID = accountRootID
+		if cur == huaweiDriveRoot {
+			cur = accountRootID
 		}
-		if parentID == rootID {
-			return rel, true, nil
+		if cached, ok := resolved[cur]; ok {
+			baseRel = cached.rel
+			inScope = cached.inScope
+			break
 		}
-		if parentID == accountRootID {
-			return "", false, nil
+		if cur == rootID {
+			inScope = true
+			break
 		}
-		if seen[parentID] {
+		if cur == accountRootID {
+			inScope = false
+			break
+		}
+		if seen[cur] {
 			return "", false, ErrCursorExpired
 		}
-		seen[parentID] = true
-		parent, ok := parents[parentID]
+		seen[cur] = true
+		parent, ok := parents[cur]
 		if !ok {
 			var err error
-			parent, err = b.getFile(ctx, parentID)
+			parent, err = b.getFile(ctx, cur)
 			if err != nil {
 				return "", false, err
 			}
-			parents[parentID] = parent
+			parents[cur] = parent
 		}
 		if parent.Recycled {
-			return "", false, nil
+			inScope = false
+			break
 		}
 		if !parent.isDir() || !ValidRelativePath(parent.Name) || strings.Contains(parent.Name, "/") ||
 			len(parent.Parents) != 1 || !validHuaweiID(parent.Parents[0]) {
 			return "", false, ErrNotFound
 		}
-		rel = path.Join(parent.Name, rel)
-		parentID = parent.Parents[0]
+		chain = append(chain, cur)
+		names = append(names, parent.Name)
+		cur = parent.Parents[0]
 	}
+	rel := baseRel
+	for i := len(chain) - 1; i >= 0; i-- {
+		if inScope {
+			rel = path.Join(rel, names[i])
+			resolved[chain[i]] = huaweiDeltaParent{rel: rel, inScope: true}
+		} else {
+			resolved[chain[i]] = huaweiDeltaParent{inScope: false}
+		}
+	}
+	if !inScope {
+		return "", false, nil
+	}
+	return rel, true, nil
 }

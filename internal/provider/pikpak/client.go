@@ -2,6 +2,7 @@ package pikpak
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,12 +145,204 @@ type Client struct {
 	partSize          int64
 	singlePutCutoff   int64
 
-	captchaMu     sync.Mutex
-	captchaToken  string
-	captchaExpiry time.Time
-	userMu        sync.Mutex
+	captchaMu        sync.RWMutex
+	captchaRefreshMu sync.Mutex
+	captchaToken     string
+	captchaExpiry    time.Time
+	userMu           sync.Mutex
 
-	mutationMu sync.Mutex
+	parentLocksMu sync.Mutex
+	parentLocks   map[string]*parentLock
+
+	dirCacheMu  sync.Mutex
+	dirCacheTTL time.Duration
+	dirCacheMax int
+	dirCacheGen uint64
+	dirCache    map[string]*pikpakDirCacheEntry
+	dirOrder    *list.List
+}
+
+type parentLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type pikpakDirCacheEntry struct {
+	entries  []provider.RemoteEntry
+	expireAt time.Time
+	orderEl  *list.Element
+}
+
+const (
+	defaultDirCacheTTL = 30 * time.Second
+	defaultDirCacheMax = 1024
+)
+
+func (c *Client) lockParents(keys ...string) func() {
+	uniq := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		k = strings.Trim(k, "/")
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		uniq = append(uniq, k)
+	}
+	sort.Strings(uniq)
+
+	c.parentLocksMu.Lock()
+	if c.parentLocks == nil {
+		c.parentLocks = make(map[string]*parentLock)
+	}
+	locks := make([]*parentLock, len(uniq))
+	for i, k := range uniq {
+		pl := c.parentLocks[k]
+		if pl == nil {
+			pl = &parentLock{}
+			c.parentLocks[k] = pl
+		}
+		pl.refs++
+		locks[i] = pl
+	}
+	c.parentLocksMu.Unlock()
+
+	for _, pl := range locks {
+		pl.mu.Lock()
+	}
+	return func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].mu.Unlock()
+		}
+		c.parentLocksMu.Lock()
+		for i, k := range uniq {
+			pl := locks[i]
+			pl.refs--
+			if pl.refs == 0 {
+				delete(c.parentLocks, k)
+			}
+		}
+		c.parentLocksMu.Unlock()
+	}
+}
+
+func (c *Client) ensureDirCacheLocked() {
+	if c.dirCache == nil {
+		c.dirCache = make(map[string]*pikpakDirCacheEntry)
+	}
+	if c.dirOrder == nil {
+		c.dirOrder = list.New()
+	}
+}
+
+func (c *Client) dirCacheSnapshotGen() uint64 {
+	c.dirCacheMu.Lock()
+	defer c.dirCacheMu.Unlock()
+	return c.dirCacheGen
+}
+
+func (c *Client) getCachedDir(parentID, kind string) ([]provider.RemoteEntry, bool) {
+	c.dirCacheMu.Lock()
+	defer c.dirCacheMu.Unlock()
+	entry, ok := c.dirCache[parentID]
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(entry.expireAt) {
+		if entry.orderEl != nil {
+			c.dirOrder.Remove(entry.orderEl)
+		}
+		delete(c.dirCache, parentID)
+		return nil, false
+	}
+	if kind == "" {
+		out := make([]provider.RemoteEntry, len(entry.entries))
+		copy(out, entry.entries)
+		return out, true
+	}
+	out := make([]provider.RemoteEntry, 0, len(entry.entries))
+	for _, e := range entry.entries {
+		if kind == kindFolder && !e.IsDir {
+			continue
+		}
+		if kind == kindFile && e.IsDir {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, true
+}
+
+func (c *Client) setCachedDir(parentID string, gen uint64, entries []provider.RemoteEntry) {
+	ttl := c.dirCacheTTL
+	if ttl <= 0 {
+		ttl = defaultDirCacheTTL
+	}
+	maxDirs := c.dirCacheMax
+	if maxDirs <= 0 {
+		maxDirs = defaultDirCacheMax
+	}
+	copied := make([]provider.RemoteEntry, len(entries))
+	copy(copied, entries)
+	now := time.Now()
+	c.dirCacheMu.Lock()
+	defer c.dirCacheMu.Unlock()
+	if c.dirCacheGen != gen {
+		return
+	}
+	c.ensureDirCacheLocked()
+	if old, ok := c.dirCache[parentID]; ok {
+		if old.orderEl != nil {
+			c.dirOrder.Remove(old.orderEl)
+		}
+		delete(c.dirCache, parentID)
+	} else {
+		for el := c.dirOrder.Back(); el != nil && len(c.dirCache) >= maxDirs; {
+			prev := el.Prev()
+			id := el.Value.(string)
+			if e, ok := c.dirCache[id]; ok && now.After(e.expireAt) {
+				c.dirOrder.Remove(el)
+				delete(c.dirCache, id)
+			}
+			el = prev
+		}
+		for len(c.dirCache) >= maxDirs {
+			tail := c.dirOrder.Back()
+			if tail == nil {
+				break
+			}
+			c.dirOrder.Remove(tail)
+			delete(c.dirCache, tail.Value.(string))
+		}
+	}
+	node := &pikpakDirCacheEntry{entries: copied, expireAt: now.Add(ttl)}
+	node.orderEl = c.dirOrder.PushFront(parentID)
+	c.dirCache[parentID] = node
+}
+
+func (c *Client) invalidateDirCache(parentID string) {
+	c.dirCacheMu.Lock()
+	defer c.dirCacheMu.Unlock()
+	c.dirCacheGen++
+	if c.dirCache == nil {
+		return
+	}
+	if old, ok := c.dirCache[parentID]; ok {
+		if old.orderEl != nil {
+			c.dirOrder.Remove(old.orderEl)
+		}
+		delete(c.dirCache, parentID)
+	}
+}
+
+func (c *Client) invalidateAllDirCache() {
+	c.dirCacheMu.Lock()
+	defer c.dirCacheMu.Unlock()
+	c.dirCacheGen++
+	clear(c.dirCache)
+	if c.dirOrder != nil {
+		c.dirOrder.Init()
+	}
 }
 
 var (
@@ -533,19 +727,23 @@ func (c *Client) tokenFromResponse(response tokenResponse) (provider.PikPakToken
 }
 
 func (c *Client) captchaFor(ctx context.Context, action string, login bool) (string, error) {
-	c.captchaMu.Lock()
+	c.captchaMu.RLock()
 	token := c.captchaToken
 	expiry := c.captchaExpiry
+	c.captchaMu.RUnlock()
 	if token != "" && (expiry.IsZero() || time.Now().Add(10*time.Second).Before(expiry)) {
-		c.captchaMu.Unlock()
 		return token, nil
 	}
-	c.captchaMu.Unlock()
 
-	c.captchaMu.Lock()
-	defer c.captchaMu.Unlock()
-	if c.captchaToken != "" && (c.captchaExpiry.IsZero() || time.Now().Add(10*time.Second).Before(c.captchaExpiry)) {
-		return c.captchaToken, nil
+	c.captchaRefreshMu.Lock()
+	defer c.captchaRefreshMu.Unlock()
+
+	c.captchaMu.RLock()
+	prevToken := c.captchaToken
+	prevExpiry := c.captchaExpiry
+	c.captchaMu.RUnlock()
+	if prevToken != "" && (prevExpiry.IsZero() || time.Now().Add(10*time.Second).Before(prevExpiry)) {
+		return prevToken, nil
 	}
 
 	meta := map[string]string{}
@@ -561,7 +759,7 @@ func (c *Client) captchaFor(ctx context.Context, action string, login bool) (str
 	}
 	payload := map[string]any{
 		"action":        action,
-		"captcha_token": c.captchaToken,
+		"captcha_token": prevToken,
 		"client_id":     c.profile.clientID,
 		"device_id":     c.deviceID,
 		"meta":          meta,
@@ -583,7 +781,9 @@ func (c *Client) captchaFor(ctx context.Context, action string, login bool) (str
 	if response.ExpiresIn > 0 {
 		expiry = time.Now().Add(time.Duration(response.ExpiresIn) * time.Second)
 	}
+	c.captchaMu.Lock()
 	c.captchaToken, c.captchaExpiry = token, expiry
+	c.captchaMu.Unlock()
 	if !login {
 		if err := c.session.SetCaptcha(token, expiry); err != nil {
 			return "", err
@@ -709,7 +909,7 @@ func (c *Client) doAPI(
 			rejected = token
 			continue
 		case callErr.Status == http.StatusTooManyRequests || isRateLimitAPIError(callErr.API):
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if retryAfter <= 0 {
 				retryAfter = 5 * time.Second
 			}
@@ -788,7 +988,7 @@ func (c *Client) postAuthJSON(
 		var callErr *apiCallError
 		if errors.As(decodeErr, &callErr) {
 			if callErr.Status == http.StatusTooManyRequests || isRateLimitAPIError(callErr.API) {
-				retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+				retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 				if retryAfter <= 0 {
 					retryAfter = 5 * time.Second
 				}
@@ -978,22 +1178,6 @@ func mapPikPakAPICallError(op string, callErr *apiCallError) error {
 		}
 		return fmt.Errorf("%s: %s", op, callErr.Error())
 	}
-}
-
-func parseRetryAfter(raw string) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
-	}
-	if when, err := http.ParseTime(raw); err == nil {
-		if delay := time.Until(when); delay > 0 {
-			return delay
-		}
-	}
-	return 0
 }
 
 func unwrapURLError(err error) error {

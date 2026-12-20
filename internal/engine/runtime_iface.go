@@ -208,6 +208,13 @@ type ActionProgressStore interface {
 	HasResumableActions(ctx context.Context, taskID string) (bool, error)
 }
 
+// ActionCommitStore is an optional extension of StateStore for atomically
+// committing action execution results and deferring pending actions on cancel.
+type ActionCommitStore interface {
+	CommitActionResult(ctx context.Context, taskID string, actionID int64, baselineUpsert *BaselineEntry, baselineDelete string, log TransferLogEntry) error
+	DeferPendingSyncActions(ctx context.Context, runID, reason string) error
+}
+
 // LocalTreeLoader is an optional extension of StateStore that loads the previously
 // persisted tree_local snapshot so incremental watch/delta passes and cross-side
 // content verification can reuse cached local entries and hashes.

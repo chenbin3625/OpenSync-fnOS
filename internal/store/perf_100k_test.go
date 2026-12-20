@@ -40,6 +40,9 @@ func readMemStatsNow() runtime.MemStats {
 // pre-allocated loads, incremental scan pruning, and DB file footprint.
 // Runs 5,000 rows by default for fast `go test`, and 100,000 rows when OPENSYNC_PERF_100K=1.
 func TestScale100KSQLiteTrees(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping perf test in short mode")
+	}
 	ctx := context.Background()
 
 	rowCount := 5000
@@ -325,6 +328,9 @@ func TestScale100KSQLiteTrees(t *testing.T) {
 // verifies concurrent readers succeed without stalling or races, and proves that a
 // mid-batch failure never prematurely prunes prior-generation rows.
 func TestChunkedTreeWritesAndInterruptSafety(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping perf test in short mode")
+	}
 	ctx := context.Background()
 	st, cipher := openTestStore(t)
 	_, task := seedRemoteAndTask(t, st, cipher, "rem-chunk", "task-chunk")

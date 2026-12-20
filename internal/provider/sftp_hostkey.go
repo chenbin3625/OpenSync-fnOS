@@ -257,47 +257,6 @@ func NormalizeSFTPHostPort(host, port string) (string, string, error) {
 	return normalizeSFTPHostPort(host, port)
 }
 
-// NormalizeSFTPHostKeys parses newline- or comma-separated SSH host keys, accepting both
-// full OpenSSH known_hosts lines ("host algo base64 [comment]") and bare "algo base64"
-// entries. Blank lines and "#" comments are skipped, entries are deduplicated, and the
-// result is formatted as a comma-separated "algo base64" string compatible with rclone's
-// sftp host_keys option.
-func NormalizeSFTPHostKeys(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-
-	seen := make(map[string]struct{})
-	out := make([]string, 0)
-
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "@revoked ") || strings.HasPrefix(lower, "@revoked\t") ||
-			strings.HasPrefix(lower, "@cert-authority ") || strings.HasPrefix(lower, "@cert-authority\t") {
-			continue
-		}
-
-		for _, part := range strings.Split(line, ",") {
-			normalized, ok := extractSFTPHostKeyEntry(part)
-			if !ok {
-				continue
-			}
-			if _, dup := seen[normalized]; dup {
-				continue
-			}
-			seen[normalized] = struct{}{}
-			out = append(out, normalized)
-		}
-	}
-
-	return strings.Join(out, ",")
-}
-
 // NormalizeSFTPHostKeysStrict normalizes host keys and rejects every non-empty
 // entry that cannot be parsed as a real SSH public key. This prevents a bad
 // fingerprint or malformed known_hosts value from silently selecting the
@@ -375,34 +334,6 @@ func extractStrictSFTPHostKeyEntry(raw string) (string, bool) {
 	return "", false
 }
 
-func extractSFTPHostKeyEntry(raw string) (string, bool) {
-	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) < 2 {
-		return "", false
-	}
-
-	// Prefer cryptographic public-key verification to distinguish
-	// bare "algo base64 [comment]" from "host algo base64 [comment]".
-	if normalized, ok := parseSSHPublicKeyPair(fields[0], fields[1]); ok {
-		return normalized, true
-	}
-	if len(fields) >= 3 {
-		if normalized, ok := parseSSHPublicKeyPair(fields[1], fields[2]); ok {
-			return normalized, true
-		}
-	}
-
-	// Fallback for syntactically valid algorithm + base64 entries.
-	if isSSHKeyAlgorithm(fields[0]) && isValidBase64Blob(fields[1]) {
-		return fields[0] + " " + fields[1], true
-	}
-	if len(fields) >= 3 && isSSHKeyAlgorithm(fields[1]) && isValidBase64Blob(fields[2]) {
-		return fields[1] + " " + fields[2], true
-	}
-
-	return "", false
-}
-
 func parseSSHPublicKeyPair(algo, b64 string) (string, bool) {
 	decoded, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil || len(decoded) == 0 {
@@ -438,12 +369,4 @@ func isSSHKeyAlgorithm(algo string) bool {
 			strings.HasPrefix(algo, "sk-ssh-") ||
 			strings.HasPrefix(algo, "sk-ecdsa-")
 	}
-}
-
-func isValidBase64Blob(b64 string) bool {
-	if len(b64) < 8 {
-		return false
-	}
-	decoded, err := base64.StdEncoding.DecodeString(b64)
-	return err == nil && len(decoded) > 0
 }

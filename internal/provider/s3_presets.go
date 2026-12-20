@@ -20,7 +20,6 @@ type S3Preset struct {
 	ListVersion      string
 	DisableHTTP2     bool
 	ETagMD5          string
-	Note             string
 }
 
 func s3PresetBool(v bool) *bool { return &v }

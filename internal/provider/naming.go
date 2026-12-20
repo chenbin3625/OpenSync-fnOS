@@ -96,10 +96,24 @@ const (
 	unixInvalidNameChars     = `/\`
 )
 
-var windowsReservedBaseNames = []string{
-	"CON", "PRN", "AUX", "NUL",
-	"COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-	"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+var (
+	windowsReservedBaseNames = []string{
+		"CON", "PRN", "AUX", "NUL",
+		"COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+	}
+	oneDriveReservedNames       = []string{".lock", "desktop.ini"}
+	oneDriveForbiddenSubstrings = []string{"_vti_"}
+	oneDriveForbiddenPrefixes   = []string{"~$"}
+)
+
+func asciiLowerIfNeeded(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
 }
 
 // NamingRulesFor returns the naming rules for driver. Every recognized driver
@@ -114,10 +128,10 @@ func NamingRulesFor(driver DriverType) NamingRules {
 			LeadingSpaceDisallowed:   true,
 			TrailingSpaceDisallowed:  true,
 			TrailingPeriodDisallowed: true,
-			ReservedNames:            []string{".lock", "desktop.ini"},
+			ReservedNames:            oneDriveReservedNames,
 			ReservedBaseNames:        windowsReservedBaseNames,
-			ForbiddenSubstrings:      []string{"_vti_"},
-			ForbiddenPrefixes:        []string{"~$"},
+			ForbiddenSubstrings:      oneDriveForbiddenSubstrings,
+			ForbiddenPrefixes:        oneDriveForbiddenPrefixes,
 			MaxComponentRunes:        255,
 			MaxPathRunes:             400,
 			CaseInsensitive:          true,
@@ -255,23 +269,21 @@ func (r NamingRules) ValidateComponent(name string) *NamingViolation {
 			Reason:    fmt.Sprintf("文件名 %q 为无效名称", name),
 		}
 	}
-	if r.ControlChars {
+	if r.ControlChars || r.InvalidChars != "" {
 		for _, ch := range name {
-			if ch < 0x20 || ch == 0x7f {
+			if r.ControlChars && (ch < 0x20 || ch == 0x7f) {
 				return &NamingViolation{
 					Kind:      "control_char",
 					Component: name,
 					Reason:    fmt.Sprintf("文件名 %q 包含控制字符 U+%04X", name, ch),
 				}
 			}
-		}
-	}
-	for _, ch := range name {
-		if strings.ContainsRune(r.InvalidChars, ch) {
-			return &NamingViolation{
-				Kind:      "invalid_char",
-				Component: name,
-				Reason:    fmt.Sprintf("文件名 %q 包含云盘不支持的字符 %q", name, ch),
+			if r.InvalidChars != "" && strings.ContainsRune(r.InvalidChars, ch) {
+				return &NamingViolation{
+					Kind:      "invalid_char",
+					Component: name,
+					Reason:    fmt.Sprintf("文件名 %q 包含云盘不支持的字符 %q", name, ch),
+				}
 			}
 		}
 	}
@@ -303,13 +315,33 @@ func (r NamingRules) ValidateComponent(name string) *NamingViolation {
 			Reason:    "文件名不能全部为空格",
 		}
 	}
-	lower := strings.ToLower(name)
-	for _, reserved := range r.ReservedNames {
-		if lower == strings.ToLower(reserved) {
-			return &NamingViolation{
-				Kind:      "reserved_name",
-				Component: name,
-				Reason:    fmt.Sprintf("文件名 %q 是云盘保留名称", name),
+	if len(r.ReservedNames) > 0 || len(r.ForbiddenSubstrings) > 0 || len(r.ForbiddenPrefixes) > 0 {
+		lower := strings.ToLower(name)
+		for _, reserved := range r.ReservedNames {
+			if lower == asciiLowerIfNeeded(reserved) {
+				return &NamingViolation{
+					Kind:      "reserved_name",
+					Component: name,
+					Reason:    fmt.Sprintf("文件名 %q 是云盘保留名称", name),
+				}
+			}
+		}
+		for _, sub := range r.ForbiddenSubstrings {
+			if strings.Contains(lower, asciiLowerIfNeeded(sub)) {
+				return &NamingViolation{
+					Kind:      "reserved_name",
+					Component: name,
+					Reason:    fmt.Sprintf("文件名 %q 包含云盘保留字符串 %q", name, sub),
+				}
+			}
+		}
+		for _, prefix := range r.ForbiddenPrefixes {
+			if strings.HasPrefix(lower, asciiLowerIfNeeded(prefix)) {
+				return &NamingViolation{
+					Kind:      "reserved_name",
+					Component: name,
+					Reason:    fmt.Sprintf("文件名 %q 不能以 %q 开头", name, prefix),
+				}
 			}
 		}
 	}
@@ -318,36 +350,20 @@ func (r NamingRules) ValidateComponent(name string) *NamingViolation {
 		if dot := strings.IndexByte(base, '.'); dot >= 0 {
 			base = base[:dot]
 		}
-		upperBase := strings.ToUpper(base)
-		for _, reserved := range r.ReservedBaseNames {
-			if upperBase == reserved {
-				return &NamingViolation{
-					Kind:      "reserved_name",
-					Component: name,
-					Reason:    fmt.Sprintf("文件名 %q 使用了云盘保留名称 %q", name, reserved),
+		isWindowsList := len(r.ReservedBaseNames) == len(windowsReservedBaseNames) && r.ReservedBaseNames[0] == windowsReservedBaseNames[0]
+		if !isWindowsList || len(base) == 3 || len(base) == 4 {
+			for _, reserved := range r.ReservedBaseNames {
+				if len(base) == len(reserved) && strings.EqualFold(base, reserved) {
+					return &NamingViolation{
+						Kind:      "reserved_name",
+						Component: name,
+						Reason:    fmt.Sprintf("文件名 %q 使用了云盘保留名称 %q", name, reserved),
+					}
 				}
 			}
 		}
 	}
-	for _, sub := range r.ForbiddenSubstrings {
-		if strings.Contains(lower, strings.ToLower(sub)) {
-			return &NamingViolation{
-				Kind:      "reserved_name",
-				Component: name,
-				Reason:    fmt.Sprintf("文件名 %q 包含云盘保留字符串 %q", name, sub),
-			}
-		}
-	}
-	for _, prefix := range r.ForbiddenPrefixes {
-		if strings.HasPrefix(lower, strings.ToLower(prefix)) {
-			return &NamingViolation{
-				Kind:      "reserved_name",
-				Component: name,
-				Reason:    fmt.Sprintf("文件名 %q 不能以 %q 开头", name, prefix),
-			}
-		}
-	}
-	if r.MaxComponentRunes > 0 {
+	if r.MaxComponentRunes > 0 && len(name) > r.MaxComponentRunes {
 		if count := utf8.RuneCountInString(name); count > r.MaxComponentRunes {
 			return &NamingViolation{
 				Kind:      "name_too_long",
@@ -365,37 +381,58 @@ func (r NamingRules) ValidateComponent(name string) *NamingViolation {
 func (r NamingRules) ValidatePath(remoteRoot, relPath string) []NamingViolation {
 	cleanRel := strings.Trim(relPath, "/")
 	var violations []NamingViolation
-	if cleanRel != "" {
-		for _, segment := range strings.Split(cleanRel, "/") {
-			if r.ForbidPeriodOnlySegments && (segment == "." || segment == "..") {
-				violations = append(violations, NamingViolation{
-					Kind:      "period_segment",
-					Component: segment,
-					Reason:    "路径包含 . 或 .. 目录段",
-				})
-				continue
-			}
-			if v := r.ValidateComponent(segment); v != nil {
-				violations = append(violations, *v)
-			}
+	for rest := cleanRel; rest != ""; {
+		var segment string
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			segment, rest = rest[:slash], rest[slash+1:]
+		} else {
+			segment, rest = rest, ""
 		}
-	}
-	full := strings.Trim(strings.Trim(remoteRoot, "/")+"/"+cleanRel, "/")
-	if r.MaxPathRunes > 0 {
-		if count := utf8.RuneCountInString(full); count > r.MaxPathRunes {
+		if r.ForbidPeriodOnlySegments && (segment == "." || segment == "..") {
 			violations = append(violations, NamingViolation{
-				Kind:      "path_too_long",
-				Component: full,
-				Reason:    fmt.Sprintf("路径长度 %d 个字符，超过云盘上限 %d", count, r.MaxPathRunes),
+				Kind:      "period_segment",
+				Component: segment,
+				Reason:    "路径包含 . 或 .. 目录段",
 			})
+			continue
+		}
+		if v := r.ValidateComponent(segment); v != nil {
+			violations = append(violations, *v)
 		}
 	}
-	if r.MaxPathBytes > 0 {
-		if count := len(full); count > r.MaxPathBytes {
+	if r.MaxPathRunes > 0 || r.MaxPathBytes > 0 {
+		cleanRoot := strings.Trim(remoteRoot, "/")
+		fullLen := len(cleanRoot) + len(cleanRel)
+		if cleanRoot != "" && cleanRel != "" {
+			fullLen++
+		}
+		buildFull := func() string {
+			if cleanRoot == "" {
+				return cleanRel
+			}
+			if cleanRel == "" {
+				return cleanRoot
+			}
+			return cleanRoot + "/" + cleanRel
+		}
+		if r.MaxPathRunes > 0 && fullLen > r.MaxPathRunes {
+			count := utf8.RuneCountInString(cleanRoot) + utf8.RuneCountInString(cleanRel)
+			if cleanRoot != "" && cleanRel != "" {
+				count++
+			}
+			if count > r.MaxPathRunes {
+				violations = append(violations, NamingViolation{
+					Kind:      "path_too_long",
+					Component: buildFull(),
+					Reason:    fmt.Sprintf("路径长度 %d 个字符，超过云盘上限 %d", count, r.MaxPathRunes),
+				})
+			}
+		}
+		if r.MaxPathBytes > 0 && fullLen > r.MaxPathBytes {
 			violations = append(violations, NamingViolation{
 				Kind:      "path_too_long",
-				Component: full,
-				Reason:    fmt.Sprintf("路径长度 %d 字节，超过云盘上限 %d 字节", count, r.MaxPathBytes),
+				Component: buildFull(),
+				Reason:    fmt.Sprintf("路径长度 %d 字节，超过云盘上限 %d 字节", fullLen, r.MaxPathBytes),
 			})
 		}
 	}

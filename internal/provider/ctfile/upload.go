@@ -26,7 +26,7 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 	if err != nil || rel == "" || reader == nil {
 		return provider.RemoteEntry{}, errors.New("城通网盘上传需要有效的文件路径和内容")
 	}
-	source, size, digest, progress, cleanup, err := prepareUpload(ctx, reader, size)
+	source, size, digest, verifyDigest, progress, cleanup, err := prepareUpload(ctx, reader, size)
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
@@ -61,9 +61,12 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 	exists := scalar(ticket.Exists)
 	reused, _ := strconv.ParseInt(exists, 10, 64)
 	rapid := reused > 0 || exists == "true"
-	var staged provider.RemoteEntry
+	var (
+		staged         provider.RemoteEntry
+		waitedEntries  []provider.RemoteEntry
+	)
 	if !rapid {
-		uploadErr := c.uploadMultipart(ctx, ticket.UploadURL, staging, source, size, digest, progress)
+		uploadErr := c.uploadMultipart(ctx, ticket.UploadURL, staging, source, size, digest, verifyDigest, progress)
 		if uploadErr != nil {
 			uploadErr = fmt.Errorf("上传城通网盘临时文件 %q: %w", path.Join(parent.RelPath, staging), uploadErr)
 			if errors.Is(uploadErr, provider.ErrRateLimited) || errors.Is(uploadErr, provider.ErrAuthExpired) {
@@ -71,21 +74,21 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 				// do not make confirmation requests wait behind the same cooldown.
 				return provider.RemoteEntry{}, uploadErr
 			}
-			staged, err = c.waitForUpload(ctx, parent, staging)
+			staged, waitedEntries, err = c.waitForUpload(ctx, parent, staging)
 			if err != nil {
 				return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, uploadErr)
 			}
-		} else if staged, err = c.waitForUpload(ctx, parent, staging); err != nil {
+		} else if staged, waitedEntries, err = c.waitForUpload(ctx, parent, staging); err != nil {
 			return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, err)
 		}
-	} else if staged, err = c.waitForUpload(ctx, parent, staging); err != nil {
+	} else if staged, waitedEntries, err = c.waitForUpload(ctx, parent, staging); err != nil {
 		return provider.RemoteEntry{}, c.cleanupFailedUpload(ctx, parent, staging, err)
 	}
 	if staged.IsDir || staged.Size != size || (staged.Hash != "" && staged.Hash != digest) {
 		err = fmt.Errorf("城通网盘临时文件 %q 的大小或摘要校验失败", staged.RelPath)
 	} else {
 		var published provider.RemoteEntry
-		published, err = c.publishUpload(ctx, parent, original, staged, name)
+		published, err = c.publishUpload(ctx, parent, original, staged, name, waitedEntries)
 		if err == nil {
 			if rapid && progress != nil {
 				progress.ReportProgress(size)
@@ -100,6 +103,7 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 		if cleanupErr := c.fileAction(cleanupCtx, "delete", staged.RemoteID, ""); cleanupErr != nil && !errors.Is(cleanupErr, provider.ErrNotFound) {
 			err = fmt.Errorf("%w: 无法确认城通网盘临时文件 %q 已清理: %w", provider.ErrRecoveryRequired, staged.RelPath, errors.Join(err, cleanupErr))
 		}
+		c.cache.invalidateDir(parent.RemoteID, parent.RelPath)
 	}
 	return provider.RemoteEntry{}, err
 }
@@ -107,7 +111,7 @@ func (c *Client) Put(ctx context.Context, remote string, reader io.Reader, size 
 func (c *Client) cleanupFailedUpload(ctx context.Context, parent provider.RemoteEntry, name string, cause error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
 	defer cancel()
-	entries, err := c.list(cleanupCtx, parent.RemoteID, parent.RelPath, false)
+	entries, err := c.listRaw(cleanupCtx, parent.RemoteID, parent.RelPath, false)
 	if err != nil {
 		return fmt.Errorf("%w: 无法确认城通网盘临时文件 %q 的状态: %w", provider.ErrRecoveryRequired, path.Join(parent.RelPath, name), errors.Join(cause, err))
 	}
@@ -118,34 +122,37 @@ func (c *Client) cleanupFailedUpload(ctx context.Context, parent provider.Remote
 	if err := c.fileAction(cleanupCtx, "delete", staged.RemoteID, ""); err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return fmt.Errorf("%w: 城通网盘临时文件 %q 保留在远端: %w", provider.ErrRecoveryRequired, staged.RelPath, errors.Join(cause, err))
 	}
+	c.cache.invalidateDir(parent.RemoteID, parent.RelPath)
 	return cause
 }
 
-func (c *Client) waitForUpload(ctx context.Context, parent provider.RemoteEntry, name string) (provider.RemoteEntry, error) {
+func (c *Client) waitForUpload(ctx context.Context, parent provider.RemoteEntry, name string) (provider.RemoteEntry, []provider.RemoteEntry, error) {
 	for attempt := range 3 {
 		if attempt != 0 {
 			timer := time.NewTimer(time.Duration(attempt) * 250 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return provider.RemoteEntry{}, ctx.Err()
+				return provider.RemoteEntry{}, nil, ctx.Err()
 			case <-timer.C:
 			}
 		}
-		entries, err := c.list(ctx, parent.RemoteID, parent.RelPath, false)
+		entries, err := c.listRaw(ctx, parent.RemoteID, parent.RelPath, false)
 		if err != nil {
-			return provider.RemoteEntry{}, fmt.Errorf("确认城通网盘临时文件 %q: %w", path.Join(parent.RelPath, name), err)
+			return provider.RemoteEntry{}, nil, fmt.Errorf("确认城通网盘临时文件 %q: %w", path.Join(parent.RelPath, name), err)
 		}
 		if entry := child(entries, name); entry.RemoteID != "" {
-			return entry, nil
+			return entry, entries, nil
 		}
 	}
-	return provider.RemoteEntry{}, fmt.Errorf("%w: 城通网盘未列出已上传的临时文件 %q", provider.ErrRecoveryRequired, path.Join(parent.RelPath, name))
+	return provider.RemoteEntry{}, nil, fmt.Errorf("%w: 城通网盘未列出已上传的临时文件 %q", provider.ErrRecoveryRequired, path.Join(parent.RelPath, name))
 }
 
-func (c *Client) publishUpload(ctx context.Context, parent, original, staged provider.RemoteEntry, name string) (provider.RemoteEntry, error) {
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
+func (c *Client) publishUpload(ctx context.Context, parent, original, staged provider.RemoteEntry, name string, entries []provider.RemoteEntry) (provider.RemoteEntry, error) {
+	unlock := c.lockParents(parent.RelPath)
+	defer unlock()
+	defer c.cache.invalidateDir(parent.RemoteID, parent.RelPath)
+
 	currentParent, err := c.resolveDir(ctx, parent.RelPath, false)
 	if err != nil {
 		return provider.RemoteEntry{}, err
@@ -153,9 +160,11 @@ func (c *Client) publishUpload(ctx context.Context, parent, original, staged pro
 	if currentParent.RemoteID != parent.RemoteID {
 		return provider.RemoteEntry{}, fmt.Errorf("%w: 目标目录 %q 已变化", provider.ErrRemoteChanged, parent.RelPath)
 	}
-	entries, err := c.list(ctx, parent.RemoteID, parent.RelPath, false)
-	if err != nil {
-		return provider.RemoteEntry{}, err
+	if len(entries) == 0 {
+		entries, err = c.listRaw(ctx, parent.RemoteID, parent.RelPath, false)
+		if err != nil {
+			return provider.RemoteEntry{}, err
+		}
 	}
 	current := child(entries, name)
 	if current.RemoteID != original.RemoteID || !provider.MatchesRemoteVersion(original, current) ||
@@ -186,7 +195,7 @@ func (c *Client) publishUpload(ctx context.Context, parent, original, staged pro
 
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
 	defer cancel()
-	entries, err = c.list(checkCtx, parent.RemoteID, parent.RelPath, false)
+	entries, err = c.listRaw(checkCtx, parent.RemoteID, parent.RelPath, false)
 	published := child(entries, name)
 	if err != nil || published.RemoteID != staged.RemoteID || published.Size != staged.Size ||
 		(backup.RemoteID != "" && child(entries, backup.Name).RemoteID != backup.RemoteID) {
@@ -201,13 +210,17 @@ func (c *Client) publishUpload(ctx context.Context, parent, original, staged pro
 	return published, nil
 }
 
-func prepareUpload(ctx context.Context, input io.Reader, size int64) (io.Reader, int64, string, provider.UploadSource, func(), error) {
+const maxMemorySpoolBytes int64 = 4 << 20
+
+func prepareUpload(ctx context.Context, input io.Reader, size int64) (io.Reader, int64, string, bool, provider.UploadSource, func(), error) {
 	cleanup := func() {}
 	progress, _ := input.(provider.UploadSource)
 	replay, _ := input.(io.ReadSeeker)
+	verifyDigest := false
 	if progress != nil {
 		if at := progress.UnthrottledReaderAt(); at != nil && size >= 0 && size < math.MaxInt64 {
 			replay = io.NewSectionReader(at, 0, size+1)
+			verifyDigest = true
 		} else {
 			progress = nil
 		}
@@ -223,14 +236,63 @@ func prepareUpload(ctx context.Context, input io.Reader, size int64) (io.Reader,
 		start, err = replay.Seek(0, io.SeekCurrent)
 		if err == nil {
 			src = replay
+			verifyDigest = true
 		} else {
 			replay = nil
+			verifyDigest = false
 		}
 	}
 	if replay == nil {
+		limited := &transferReader{ctx: ctx, reader: input}
+		var readSrc io.Reader = limited
+		if size >= 0 && size < math.MaxInt64 {
+			readSrc = io.LimitReader(readSrc, size+1)
+		}
+		if size <= maxMemorySpoolBytes {
+			var mem bytes.Buffer
+			if size > 0 {
+				mem.Grow(int(size))
+			}
+			n, err := io.CopyN(io.MultiWriter(&mem, hash), readSrc, maxMemorySpoolBytes+1)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, 0, "", false, nil, nil, err
+			}
+			if n <= maxMemorySpoolBytes {
+				if size >= 0 && size != n {
+					return nil, 0, "", false, nil, nil, fmt.Errorf("城通网盘上传源大小变化（预期 %d 字节，读到 %d 字节）", size, n)
+				}
+				return bytes.NewReader(mem.Bytes()), n, hex.EncodeToString(hash.Sum(nil)), false, nil, cleanup, nil
+			}
+			// Exceeded in-memory threshold: spill buffered prefix and remainder to a private temp file.
+			file, err := os.CreateTemp("", "opensync-ctfile-upload-*")
+			if err != nil {
+				return nil, 0, "", false, nil, nil, err
+			}
+			cleanup = func() {
+				_ = file.Close()
+				_ = os.Remove(file.Name())
+			}
+			if _, err := file.Write(mem.Bytes()); err != nil {
+				cleanup()
+				return nil, 0, "", false, nil, nil, err
+			}
+			rest, err := io.Copy(io.MultiWriter(file, hash), readSrc)
+			written := n + rest
+			if err == nil && size >= 0 && size != written {
+				err = fmt.Errorf("城通网盘上传源大小变化（预期 %d 字节，读到 %d 字节）", size, written)
+			}
+			if err == nil {
+				_, err = file.Seek(0, io.SeekStart)
+			}
+			if err != nil {
+				cleanup()
+				return nil, 0, "", false, nil, nil, err
+			}
+			return file, written, hex.EncodeToString(hash.Sum(nil)), false, nil, cleanup, nil
+		}
 		file, err := os.CreateTemp("", "opensync-ctfile-upload-*")
 		if err != nil {
-			return nil, 0, "", nil, nil, err
+			return nil, 0, "", false, nil, nil, err
 		}
 		cleanup = func() {
 			_ = file.Close()
@@ -250,9 +312,9 @@ func prepareUpload(ctx context.Context, input io.Reader, size int64) (io.Reader,
 	}
 	if err != nil {
 		cleanup()
-		return nil, 0, "", nil, nil, err
+		return nil, 0, "", false, nil, nil, err
 	}
-	return replay, written, hex.EncodeToString(hash.Sum(nil)), progress, cleanup, nil
+	return replay, written, hex.EncodeToString(hash.Sum(nil)), verifyDigest, progress, cleanup, nil
 }
 
 type transferReader struct {
@@ -300,7 +362,7 @@ func (b *multipartBody) Close() error {
 	return nil
 }
 
-func (c *Client) uploadMultipart(ctx context.Context, link, name string, source io.Reader, size int64, digest string, progress provider.UploadSource) error {
+func (c *Client) uploadMultipart(ctx context.Context, link, name string, source io.Reader, size int64, digest string, verifyDigest bool, progress provider.UploadSource) error {
 	endpoint, err := parseHTTPURL(link)
 	if err != nil {
 		return err
@@ -325,10 +387,18 @@ func (c *Client) uploadMultipart(ctx context.Context, link, name string, source 
 	}
 	readCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	checksum := md5.New()
-	content := &transferReader{ctx: readCtx, reader: io.LimitReader(source, size), progress: progress}
+	content := io.Reader(&transferReader{ctx: readCtx, reader: io.LimitReader(source, size), progress: progress})
+	var checksum interface {
+		io.Writer
+		Sum([]byte) []byte
+	}
+	if verifyDigest {
+		h := md5.New()
+		checksum = h
+		content = io.TeeReader(content, h)
+	}
 	body := &multipartBody{
-		reader: io.MultiReader(bytes.NewReader(framing.Bytes()[:headerLength]), io.TeeReader(content, checksum), bytes.NewReader(framing.Bytes()[headerLength:])),
+		reader: io.MultiReader(bytes.NewReader(framing.Bytes()[:headerLength]), content, bytes.NewReader(framing.Bytes()[headerLength:])),
 		cancel: cancel,
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), body)
@@ -350,7 +420,7 @@ func (c *Client) uploadMultipart(ctx context.Context, link, name string, source 
 	if _, err := c.decodeResponse(resp, "上传", false); err != nil {
 		return err
 	}
-	if hex.EncodeToString(checksum.Sum(nil)) != digest {
+	if verifyDigest && hex.EncodeToString(checksum.Sum(nil)) != digest {
 		return errors.New("城通网盘上传期间本地内容已改变")
 	}
 	return nil

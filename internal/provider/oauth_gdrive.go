@@ -205,34 +205,12 @@ func ExchangeAuthCode(ctx context.Context, client *http.Client, clientID, client
 	}
 	form.Set("redirect_uri", redirectURI)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, resolveGDriveTokenEndpoint(), strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, resolveGDriveTokenEndpoint(), form, "gdrive", "token exchange")
 	if err != nil {
-		return nil, fmt.Errorf("build gdrive token exchange request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("exchange gdrive auth code: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read gdrive token response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		var errBody oauthErrorPayload
-		_ = json.Unmarshal(body, &errBody)
-		if errBody.Error == "invalid_grant" || resp.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("%w: %s (%s)", ErrAuthExpired, errBody.Error, errBody.ErrorDescription)
-		}
-		if errBody.Error != "" {
-			return nil, fmt.Errorf("gdrive token exchange failed (%d %s): %s", resp.StatusCode, errBody.Error, errBody.ErrorDescription)
-		}
-		return nil, fmt.Errorf("gdrive token exchange failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	if status != http.StatusOK {
+		return nil, classifyOAuthTokenEndpointError(resp, body, "gdrive", "token exchange")
 	}
 
 	var tok OAuthToken
@@ -242,9 +220,7 @@ func ExchangeAuthCode(ctx context.Context, client *http.Client, clientID, client
 	if strings.TrimSpace(tok.AccessToken) == "" {
 		return nil, errors.New("gdrive token response missing access_token")
 	}
-	if tok.Expiry.IsZero() && tok.ExpiresIn > 0 {
-		tok.Expiry = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
-	}
+	normalizeOAuthToken(&tok, time.Now().UTC())
 	return &tok, nil
 }
 

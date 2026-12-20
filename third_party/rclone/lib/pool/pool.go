@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -215,17 +216,17 @@ type MemoryLimiter struct {
 	Release func(n int64)
 }
 
-var memoryLimiter *MemoryLimiter
+var memoryLimiter atomic.Pointer[MemoryLimiter]
 
 // SetMemoryLimiter installs l for all pools. Call it before any pool is used.
 func SetMemoryLimiter(l *MemoryLimiter) {
-	memoryLimiter = l
+	memoryLimiter.Store(l)
 }
 
 // acquire mem bytes of memory for the user
 func (bp *Pool) acquire(mem int64) error {
-	if memoryLimiter != nil {
-		return memoryLimiter.Acquire(mem)
+	if l := memoryLimiter.Load(); l != nil {
+		return l.Acquire(mem)
 	}
 	if totalMemory == nil {
 		return nil
@@ -236,8 +237,8 @@ func (bp *Pool) acquire(mem int64) error {
 
 // charge mem bytes of memory for the user without waiting
 func (bp *Pool) charge(mem int64) error {
-	if memoryLimiter != nil {
-		memoryLimiter.Charge(mem)
+	if l := memoryLimiter.Load(); l != nil {
+		l.Charge(mem)
 		return nil
 	}
 	return bp.acquire(mem)
@@ -245,8 +246,8 @@ func (bp *Pool) charge(mem int64) error {
 
 // release mem bytes of memory from the user
 func (bp *Pool) release(mem int64) {
-	if memoryLimiter != nil {
-		memoryLimiter.Release(mem)
+	if l := memoryLimiter.Load(); l != nil {
+		l.Release(mem)
 		return
 	}
 	if totalMemory == nil {

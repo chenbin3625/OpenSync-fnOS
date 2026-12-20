@@ -173,67 +173,74 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 		return nil, fmt.Errorf("cloud189: cannot open directory %q", clean)
 	}
 
-	dlURL, err := c.getDownloadURL(ctx, entry.RemoteID)
-	if err != nil {
-		return nil, mapError(err)
-	}
+	for attempt := 0; attempt < 2; attempt++ {
+		dlURL, err := c.getDownloadURL(ctx, entry.RemoteID)
+		if err != nil {
+			return nil, mapError(err)
+		}
 
-	if err := c.pacer.Wait(ctx); err != nil {
-		return nil, err
-	}
+		if err := c.pacer.Wait(ctx); err != nil {
+			return nil, err
+		}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", c.userAgent)
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	}
-
-	resp, err := c.streamClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-
-	switch resp.StatusCode {
-	case http.StatusPartialContent:
-		c.pacer.OnSuccess()
-		return resp.Body, nil
-	case http.StatusOK:
-		c.pacer.OnSuccess()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", c.userAgent)
 		if offset > 0 {
-			if _, skipErr := io.CopyN(io.Discard, resp.Body, offset); skipErr != nil {
-				_ = resp.Body.Close()
-				if errors.Is(skipErr, io.EOF) {
-					return io.NopCloser(bytes.NewReader(nil)), nil
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+
+		resp, err := c.streamClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+			c.pacer.OnSuccess()
+			return resp.Body, nil
+		case http.StatusOK:
+			c.pacer.OnSuccess()
+			if offset > 0 {
+				if _, skipErr := io.CopyN(io.Discard, resp.Body, offset); skipErr != nil {
+					_ = resp.Body.Close()
+					if errors.Is(skipErr, io.EOF) {
+						return io.NopCloser(bytes.NewReader(nil)), nil
+					}
+					return nil, fmt.Errorf("cloud189: skip %d bytes on 200 OK download: %w", offset, skipErr)
 				}
-				return nil, fmt.Errorf("cloud189: skip %d bytes on 200 OK download: %w", offset, skipErr)
 			}
-		}
-		return resp.Body, nil
-	case http.StatusRequestedRangeNotSatisfiable:
-		_ = resp.Body.Close()
-		if offset >= entry.Size {
-			return io.NopCloser(bytes.NewReader(nil)), nil
-		}
-		return nil, fmt.Errorf("cloud189: range not satisfiable for %q at offset %d", clean, offset)
-	default:
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		apiErr := parseAPIError(resp.StatusCode, resp.Header, body)
-		if apiErr == nil {
-			return nil, fmt.Errorf("cloud189: download of %q failed with HTTP %d", clean, resp.StatusCode)
-		}
-		if isRateLimitError(apiErr) {
-			c.pacer.OnRateLimit(apiErr.RetryAfter)
-			return nil, &provider.RateLimitError{
-				RetryAfter: apiErr.RetryAfter,
-				Message:    apiErr.Error(),
+			return resp.Body, nil
+		case http.StatusRequestedRangeNotSatisfiable:
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			if offset >= entry.Size {
+				return io.NopCloser(bytes.NewReader(nil)), nil
 			}
+			return nil, fmt.Errorf("cloud189: range not satisfiable for %q at offset %d", clean, offset)
+		default:
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			apiErr := parseAPIError(resp.StatusCode, resp.Header, body)
+			if apiErr == nil {
+				return nil, fmt.Errorf("cloud189: download of %q failed with HTTP %d", clean, resp.StatusCode)
+			}
+			if isRateLimitError(apiErr) {
+				return nil, c.pacer.RecordRateLimit(&provider.RateLimitError{
+					RetryAfter: apiErr.RetryAfter,
+					Message:    apiErr.Error(),
+				})
+			}
+			if attempt == 0 && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusGone) {
+				continue
+			}
+			return nil, mapError(apiErr)
 		}
-		return nil, mapError(apiErr)
 	}
+	return nil, fmt.Errorf("cloud189: download of %q failed after retry", clean)
 }
 
 // Delete implements provider.Backend by deleting remotePath via createBatchTask(DELETE).
@@ -580,7 +587,7 @@ func (c *Client) moveEntry(ctx context.Context, entry provider.RemoteEntry, name
 		return err
 	}
 	if resp.TaskID != "" {
-		return c.waitBatchTask(ctx, "MOVE", resp.TaskID, targetID, task, false)
+		return c.waitBatchTask(ctx, "MOVE", resp.TaskID)
 	}
 	return nil
 }
@@ -601,7 +608,7 @@ func (c *Client) deleteEntry(ctx context.Context, entry provider.RemoteEntry) er
 		return err
 	}
 	if resp.TaskID != "" {
-		return c.waitBatchTask(ctx, "DELETE", resp.TaskID, "", task, false)
+		return c.waitBatchTask(ctx, "DELETE", resp.TaskID)
 	}
 	return nil
 }
@@ -737,21 +744,37 @@ func (c *Client) listFolder(ctx context.Context, folderID, dirRel string, fresh 
 		c.cache.inFlight[folderID] = flight
 		c.cache.mu.Unlock()
 
-		entries, err := c.fetchAllFolderEntries(ctx, folderID, dirRel)
-		flight.entries = entries
-		flight.err = err
-		close(flight.done)
+		// Detach the fetch context so one caller cancelling does not abort peers
+		// waiting on the same single-flight listing.
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+			defer cancel()
+			entries, err := c.fetchAllFolderEntries(fetchCtx, folderID, dirRel)
+			c.cache.mu.Lock()
+			current := c.cache.inFlight[folderID] == flight
+			if current {
+				delete(c.cache.inFlight, folderID)
+			}
+			if err == nil && current {
+				c.cache.setDirLocked(folderID, dirRel, entries)
+			}
+			c.cache.mu.Unlock()
+			flight.entries = entries
+			flight.err = err
+			close(flight.done)
+		}()
 
-		c.cache.mu.Lock()
-		current := c.cache.inFlight[folderID] == flight
-		if current {
-			delete(c.cache.inFlight, folderID)
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return nil, flight.err
+			}
+			out := make([]provider.RemoteEntry, len(flight.entries))
+			copy(out, flight.entries)
+			return out, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		if err == nil && current {
-			c.cache.setDirLocked(folderID, dirRel, entries)
-		}
-		c.cache.mu.Unlock()
-		return entries, err
 	}
 
 	// Fresh listings are not written back: one fetched before a concurrent
@@ -766,8 +789,12 @@ func (c *Client) fetchAllFolderEntries(ctx context.Context, folderID, dirRel str
 		pageSize = DefaultPageSize
 	}
 
+	const maxListPages = 10000
 	entries := make([]provider.RemoteEntry, 0, 64)
 	for pageNum := 1; ; pageNum++ {
+		if pageNum > maxListPages {
+			return nil, fmt.Errorf("cloud189: folder %s exceeded maximum page limit (%d)", folderID, maxListPages)
+		}
 		resp, err := c.getFilesWithPage(ctx, folderID, isFamily, pageNum, pageSize)
 		if err != nil {
 			return nil, err
@@ -1027,21 +1054,7 @@ func (c *Client) checkBatchTask(ctx context.Context, taskType, taskID string) (*
 	return &resp, nil
 }
 
-func (c *Client) manageBatchTask(ctx context.Context, taskType, taskID, targetFolderID string, tasks ...batchTaskInfo) error {
-	taskInfosJSON, err := json.Marshal(tasks)
-	if err != nil {
-		return err
-	}
-	form := map[string]string{
-		"type":           taskType,
-		"taskId":         taskID,
-		"targetFolderId": targetFolderID,
-		"taskInfos":      string(taskInfosJSON),
-	}
-	return c.doSignedRequest(ctx, http.MethodPost, c.apiBaseURL+"/batch/manageBatchTask.action", nil, form, nil, nil, false)
-}
-
-func (c *Client) waitBatchTask(ctx context.Context, taskType, taskID, targetFolderID string, task batchTaskInfo, overwriteConflict bool) error {
+func (c *Client) waitBatchTask(ctx context.Context, taskType, taskID string) error {
 	pollInterval := c.batchPollInterval
 	if pollInterval <= 0 {
 		pollInterval = DefaultBatchPollInterval
@@ -1070,15 +1083,7 @@ func (c *Client) waitBatchTask(ctx context.Context, taskType, taskID, targetFold
 			}
 			return nil
 		case 2:
-			if overwriteConflict && targetFolderID != "" {
-				resolved := task
-				resolved.DealWay = 3 // overwrite conflicting target
-				if err := c.manageBatchTask(ctx, taskType, taskID, targetFolderID, resolved); err != nil {
-					return err
-				}
-			} else {
-				return fmt.Errorf("%w: task=%s type=%s", ErrBatchConflict, taskID, taskType)
-			}
+			return fmt.Errorf("%w: task=%s type=%s", ErrBatchConflict, taskID, taskType)
 		}
 
 		timer := time.NewTimer(pollInterval)

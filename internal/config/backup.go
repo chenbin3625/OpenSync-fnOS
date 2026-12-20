@@ -24,10 +24,13 @@ const BackupEnvelopeVersion = 1
 const BackupMinPassphraseLen = 8
 
 const (
-	backupKDFName    = "argon2id"
-	backupCipherName = "aes-256-gcm"
-	backupSaltSize   = 16
-	backupKeySize    = 32
+	backupKDFName     = "argon2id"
+	backupCipherName  = "aes-256-gcm"
+	backupSaltSize    = 16
+	backupMaxSaltSize = 64
+	backupKeySize     = 32
+	backupNonceSize   = 12
+	backupTagSize     = 16
 
 	// RFC 9106 second recommended option: t=3, m=64 MiB, p=4.
 	backupDefaultTime    = 3
@@ -120,7 +123,7 @@ func OpenBackup(passphrase string, data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: key derivation parameters out of range", ErrBackupFormat)
 	}
 	salt, err := base64.StdEncoding.DecodeString(k.Salt)
-	if err != nil || len(salt) < backupSaltSize {
+	if err != nil || len(salt) < backupSaltSize || len(salt) > backupMaxSaltSize {
 		return nil, fmt.Errorf("%w: invalid salt", ErrBackupFormat)
 	}
 	nonce, err := base64.StdEncoding.DecodeString(env.Nonce)
@@ -131,12 +134,12 @@ func OpenBackup(passphrase string, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid ciphertext", ErrBackupFormat)
 	}
+	if len(nonce) != backupNonceSize || len(sealed) < backupTagSize {
+		return nil, fmt.Errorf("%w: truncated ciphertext", ErrBackupFormat)
+	}
 	aead, err := backupAEAD(passphrase, k, salt)
 	if err != nil {
 		return nil, err
-	}
-	if len(nonce) != aead.NonceSize() || len(sealed) < aead.Overhead() {
-		return nil, fmt.Errorf("%w: truncated ciphertext", ErrBackupFormat)
 	}
 	plain, err := aead.Open(nil, nonce, sealed, backupAAD(env))
 	if err != nil {
@@ -147,6 +150,7 @@ func OpenBackup(passphrase string, data []byte) ([]byte, error) {
 
 func backupAEAD(passphrase string, k BackupKDFParams, salt []byte) (cipher.AEAD, error) {
 	key := argon2.IDKey([]byte(passphrase), salt, k.Time, k.MemoryKiB, k.Threads, backupKeySize)
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("init backup cipher: %w", err)

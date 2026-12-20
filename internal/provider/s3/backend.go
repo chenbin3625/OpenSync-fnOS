@@ -108,11 +108,7 @@ func (c *Client) List(ctx context.Context, remotePath string) ([]provider.Remote
 				return nil, fmt.Errorf("s3: invalid object key %q", obj.Key)
 			}
 
-			serverSideEncryption := strings.TrimSpace(obj.ServerSideEncryption)
-			if serverSideEncryption == "" {
-				serverSideEncryption = c.serverSideEncryption
-			}
-			etag, hashAlgo, hashVal := parseETagWithMode(obj.ETag, c.etagMD5Mode, serverSideEncryption)
+			etag, hashAlgo, hashVal := c.parseObjectETag(obj.ETag, obj.ServerSideEncryption)
 			entries = append(entries, provider.RemoteEntry{
 				Name:     path.Base(objKey),
 				RelPath:  objKey,
@@ -302,8 +298,27 @@ func (c *Client) Delete(ctx context.Context, remotePath string) error {
 		}
 		return err
 	}
-	for _, k := range keys {
-		if delErr := c.deleteObject(ctx, k); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
+	const maxDeleteBatch = 1000
+	for i := 0; i < len(keys); i += maxDeleteBatch {
+		end := min(i+maxDeleteBatch, len(keys))
+		batch := keys[i:end]
+		if len(batch) == 1 {
+			if delErr := c.deleteObject(ctx, batch[0]); delErr != nil && !errors.Is(delErr, provider.ErrNotFound) {
+				return delErr
+			}
+			continue
+		}
+		if delErr := c.deleteObjects(ctx, batch); delErr != nil {
+			var apiErr *APIError
+			if errors.As(delErr, &apiErr) &&
+				(apiErr.StatusCode == http.StatusMethodNotAllowed || apiErr.StatusCode == http.StatusNotImplemented) {
+				for _, k := range keys[i:] {
+					if singleErr := c.deleteObject(ctx, k); singleErr != nil && !errors.Is(singleErr, provider.ErrNotFound) {
+						return singleErr
+					}
+				}
+				return nil
+			}
 			return delErr
 		}
 	}
@@ -411,11 +426,11 @@ func (c *Client) move(ctx context.Context, srcPath, dstPath string, expected *pr
 		}
 	}
 	destinationPrefix := dstClean + "/"
-	existing, err := c.listAllObjects(ctx, destinationPrefix)
+	destPage, err := c.listPage(ctx, destinationPrefix, "", "", 1)
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return err
 	}
-	if len(existing) != 0 {
+	if destPage != nil && (len(destPage.Contents) > 0 || len(destPage.CommonPrefixes) > 0) {
 		return fmt.Errorf("%w: destination %s is not empty", provider.ErrRemoteChanged, dstClean)
 	}
 	if err := c.requireObjectAbsent(ctx, dstClean); err != nil {
@@ -437,11 +452,11 @@ func (c *Client) move(ctx context.Context, srcPath, dstPath string, expected *pr
 				provider.ErrRecoveryRequired, object.RelPath, classifyS3MoveError(delErr))
 		}
 	}
-	remaining, err := c.listAllObjects(ctx, srcPrefix)
+	remPage, err := c.listPage(ctx, srcPrefix, "", "", 1)
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return err
 	}
-	if len(remaining) != 0 {
+	if remPage != nil && (len(remPage.Contents) > 0 || len(remPage.CommonPrefixes) > 0) {
 		return fmt.Errorf("%w: source directory %s changed while moving", provider.ErrRecoveryRequired, srcClean)
 	}
 	return nil
@@ -497,9 +512,9 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return err
 }
 
-// Close implements provider.Backend by releasing idle HTTP connections.
+// Close implements provider.Backend by releasing idle HTTP connections owned by this client.
 func (c *Client) Close() error {
-	if c.httpClient != nil {
+	if c.ownsHTTP && c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
 	return nil

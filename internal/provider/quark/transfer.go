@@ -233,13 +233,33 @@ func removeUploadResumeState(statePath string) {
 
 // ComputeMD5AndSHA1 reads r once and returns lowercase hex MD5, SHA1, and total bytes read.
 func ComputeMD5AndSHA1(r io.Reader) (md5Hex string, sha1Hex string, size int64, err error) {
+	return computeMD5AndSHA1Context(context.Background(), r)
+}
+
+func computeMD5AndSHA1Context(ctx context.Context, r io.Reader) (md5Hex string, sha1Hex string, size int64, err error) {
 	md5h := md5.New()
 	sha1h := sha1.New()
-	n, err := io.Copy(io.MultiWriter(md5h, sha1h), r)
-	if err != nil {
-		return "", "", n, err
+	buf := make([]byte, 256<<10)
+	mw := io.MultiWriter(md5h, sha1h)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", "", size, err
+		}
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			if _, wErr := mw.Write(buf[:n]); wErr != nil {
+				return "", "", size, wErr
+			}
+			size += int64(n)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", "", size, readErr
+		}
 	}
-	return hex.EncodeToString(md5h.Sum(nil)), hex.EncodeToString(sha1h.Sum(nil)), n, nil
+	return hex.EncodeToString(md5h.Sum(nil)), hex.EncodeToString(sha1h.Sum(nil)), size, nil
 }
 
 func detectMimeType(fileName string) string {
@@ -518,11 +538,11 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 			if src, okSrc := r.(provider.UploadSource); okSrc && declaredSize >= 0 {
 				if ra := src.UnthrottledReaderAt(); ra != nil {
 					upSrc = src
-					md5Hex, sha1Hex, actualSize, err = ComputeMD5AndSHA1(io.NewSectionReader(ra, startPos, declaredSize))
+					md5Hex, sha1Hex, actualSize, err = computeMD5AndSHA1Context(ctx, io.NewSectionReader(ra, startPos, declaredSize))
 				}
 			}
 			if upSrc == nil {
-				md5Hex, sha1Hex, actualSize, err = ComputeMD5AndSHA1(rs)
+				md5Hex, sha1Hex, actualSize, err = computeMD5AndSHA1Context(ctx, rs)
 				if err == nil {
 					if _, seekBackErr := rs.Seek(startPos, io.SeekStart); seekBackErr != nil {
 						return nil, fmt.Errorf("rewind seekable upload reader: %w", seekBackErr)
@@ -550,14 +570,26 @@ func (c *Client) Upload(ctx context.Context, parentFID, fileName string, r io.Re
 		return res, err
 	}
 
-	// Path 3: non-seekable stream with known size <= 32 MiB -> buffer in memory for rapid upload.
+	// Path 3: non-seekable stream with known size <= rapidLimit (4 MiB default) -> buffer via transfer budget for rapid upload.
 	if declaredSize >= 0 {
-		data, err := io.ReadAll(io.LimitReader(r, declaredSize+1))
+		buf, release, err := provider.AcquireTransferBuffer(ctx, int(declaredSize))
 		if err != nil {
+			return nil, fmt.Errorf("申请夸克上传内存: %w", err)
+		}
+		defer release()
+		data := buf[:declaredSize]
+		n, err := io.ReadFull(r, data)
+		if err != nil && !(declaredSize == 0 && errors.Is(err, io.EOF)) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("quark upload stream length mismatch: declared %d, read %d", declaredSize, n)
+			}
 			return nil, fmt.Errorf("buffer quark upload stream: %w", err)
 		}
-		if int64(len(data)) != declaredSize {
-			return nil, fmt.Errorf("quark upload stream length mismatch: declared %d, read %d", declaredSize, len(data))
+		var extra [1]byte
+		if en, eErr := io.ReadFull(r, extra[:]); en > 0 {
+			return nil, fmt.Errorf("quark upload stream length mismatch: declared %d, read more", declaredSize)
+		} else if eErr != io.EOF {
+			return nil, fmt.Errorf("buffer quark upload stream: %w", eErr)
 		}
 		mSum := md5.Sum(data)
 		sSum := sha1.Sum(data)
@@ -1054,7 +1086,7 @@ func (c *Client) uploadPartsFromReader(
 	if err != nil {
 		return nil, fmt.Errorf("申请夸克上传内存: %w", err)
 	}
-	defer func() { release() }()
+	defer release()
 
 	for remaining > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1063,14 +1095,6 @@ func (c *Client) uploadPartsFromReader(
 		c.MaybeKeepalive(ctx)
 
 		toRead := min(sess.PartSize, remaining)
-		if int64(len(buf)) < toRead {
-			release()
-			newBuf, newRelease, acquireErr := provider.AcquireTransferBuffer(ctx, int(toRead))
-			if acquireErr != nil {
-				return nil, fmt.Errorf("申请夸克上传内存: %w", acquireErr)
-			}
-			buf, release = newBuf, newRelease
-		}
 		chunk := buf[:toRead]
 		if _, readErr := io.ReadFull(r, chunk); readErr != nil {
 			return nil, fmt.Errorf("read upload part %d: %w", partNum, readErr)
@@ -1152,7 +1176,7 @@ func (c *Client) uploadOSSPart(ctx context.Context, sess uploadSessionParams, pa
 		if err := c.waitRateLimit(ctx); err != nil {
 			return "", err
 		}
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -1164,34 +1188,24 @@ func (c *Client) uploadOSSPart(ctx context.Context, sess uploadSessionParams, pa
 		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
-			if c.backoff.Max > 0 && delay > c.backoff.Max {
-				delay = c.backoff.Max
-			}
-			if c.pacer != nil {
-				if pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay)); pacerDelay > delay {
-					delay = pacerDelay
-				}
-			}
-			lastErr = &provider.RateLimitError{
-				RetryAfter: max(retryAfter, delay),
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			rlErr := &provider.RateLimitError{
+				RetryAfter: retryAfter,
 				Message:    fmt.Sprintf("OSS part #%d PUT rate limited", partNumber),
 			}
-			if attempt < 2 {
-				if err := SleepBackoff(ctx, delay); err != nil {
-					return "", err
-				}
+			retry, err := c.handleRateLimit(ctx, attempt, 3, retryAfter, rlErr)
+			if retry {
+				lastErr = rlErr
 				continue
 			}
-			return "", lastErr
+			return "", err
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			pe := &ossPartError{
 				PartNumber: partNumber,
 				StatusCode: resp.StatusCode,
 				Code:       parseOSSErrorCode(respBody),
-				Body:       strings.TrimSpace(string(respBody)),
+				Body:       truncateSnippet(string(respBody)),
 			}
 			lastErr = pe
 			if resp.StatusCode == http.StatusForbidden || resp.StatusCode >= 500 {
@@ -1290,7 +1304,7 @@ func (c *Client) upCommit(ctx context.Context, sess uploadSessionParams, parts [
 		if err := c.waitRateLimit(ctx); err != nil {
 			return err
 		}
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			return fmt.Errorf("OSS CompleteMultipartUpload request failed: %w", err)
 		}
@@ -1298,40 +1312,30 @@ func (c *Client) upCommit(ctx context.Context, sess uploadSessionParams, parts [
 		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-			delay := provider.JitterDuration(c.backoff.NextDelay(attempt, retryAfter))
-			if c.backoff.Max > 0 && delay > c.backoff.Max {
-				delay = c.backoff.Max
-			}
-			if c.pacer != nil {
-				if pacerDelay := c.pacer.OnRateLimit(max(retryAfter, delay)); pacerDelay > delay {
-					delay = pacerDelay
-				}
-			}
-			lastErr = &provider.RateLimitError{
-				RetryAfter: max(retryAfter, delay),
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			rlErr := &provider.RateLimitError{
+				RetryAfter: retryAfter,
 				Message:    "OSS CompleteMultipartUpload rate limited",
 			}
-			if attempt < 2 {
-				if err := SleepBackoff(ctx, delay); err != nil {
-					return err
-				}
+			retry, err := c.handleRateLimit(ctx, attempt, 3, retryAfter, rlErr)
+			if retry {
+				lastErr = rlErr
 				continue
 			}
-			return lastErr
+			return err
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return &ossCommitError{
 				StatusCode: resp.StatusCode,
 				Code:       parseOSSErrorCode(body),
-				Body:       strings.TrimSpace(string(body)),
+				Body:       truncateSnippet(string(body)),
 			}
 		}
 		if bytes.Contains(body, []byte("<Error>")) {
 			return &ossCommitError{
 				StatusCode: resp.StatusCode,
 				Code:       parseOSSErrorCode(body),
-				Body:       strings.TrimSpace(string(body)),
+				Body:       truncateSnippet(string(body)),
 			}
 		}
 		if c.pacer != nil {
@@ -1382,9 +1386,28 @@ func (c *Client) GetDownloadURL(ctx context.Context, fid string) (*DownloadLink,
 			c.dlCacheMu.Lock()
 			delete(c.dlInFlight, fid)
 			if err == nil && link != nil && strings.TrimSpace(link.DownloadURL) != "" {
+				now := time.Now()
+				if _, exists := c.dlCache[fid]; !exists && len(c.dlCache) >= defaultDLCacheCapacity {
+					for k, v := range c.dlCache {
+						if !now.Before(v.expireAt) {
+							delete(c.dlCache, k)
+						}
+					}
+					for len(c.dlCache) >= defaultDLCacheCapacity {
+						var oldestKey string
+						var oldestExp time.Time
+						for k, v := range c.dlCache {
+							if oldestKey == "" || v.expireAt.Before(oldestExp) {
+								oldestKey = k
+								oldestExp = v.expireAt
+							}
+						}
+						delete(c.dlCache, oldestKey)
+					}
+				}
 				c.dlCache[fid] = cachedDownloadLink{
 					link:     *link,
-					expireAt: time.Now().Add(c.dlTTL),
+					expireAt: now.Add(c.dlTTL),
 				}
 			}
 			c.dlCacheMu.Unlock()
@@ -1505,7 +1528,7 @@ func (c *Client) openDownloadStream(ctx context.Context, fid string, offset, end
 		if err := c.waitRateLimit(ctx); err != nil {
 			return nil, -1, err
 		}
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.streamClient.Do(req)
 		if err != nil {
 			return nil, -1, fmt.Errorf("execute quark download: %w", err)
 		}
@@ -1552,6 +1575,12 @@ func (c *Client) openDownloadStream(ctx context.Context, fid string, offset, end
 			if offset == 0 && link.Size == 0 {
 				return io.NopCloser(bytes.NewReader(nil)), 0, nil
 			}
+			if total, ok := parseUnsatisfiedRangeTotal(resp.Header.Get("Content-Range")); ok && offset == total {
+				return io.NopCloser(bytes.NewReader(nil)), total, nil
+			}
+			if link.Size >= 0 && offset == link.Size {
+				return io.NopCloser(bytes.NewReader(nil)), link.Size, nil
+			}
 			return nil, -1, fmt.Errorf("quark download failed with HTTP %d", resp.StatusCode)
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusPreconditionFailed:
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1568,7 +1597,7 @@ func (c *Client) openDownloadStream(ctx context.Context, fid string, offset, end
 			// task until the user manually tests it again.
 			return nil, -1, fmt.Errorf("quark download failed with HTTP %d after refreshing the link", resp.StatusCode)
 		case http.StatusTooManyRequests:
-			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if c.pacer != nil {
 				c.pacer.OnRateLimit(retryAfter)
 			}
@@ -1586,7 +1615,7 @@ func (c *Client) openDownloadStream(ctx context.Context, fid string, offset, end
 		default:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			return nil, -1, fmt.Errorf("quark download failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return nil, -1, fmt.Errorf("quark download failed with HTTP %d: %s", resp.StatusCode, truncateSnippet(string(body)))
 		}
 	}
 	return nil, -1, errors.New("quark download failed after refreshing the link")
@@ -1720,6 +1749,19 @@ func parseContentRange(raw string) (start, end, total int64, ok bool) {
 		}
 	}
 	return start, end, total, true
+}
+
+func parseUnsatisfiedRangeTotal(raw string) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	const prefix = "bytes */"
+	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return -1, false
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(raw[len(prefix):]), 10, 64)
+	if err != nil || v < 0 {
+		return -1, false
+	}
+	return v, true
 }
 
 func (c *Client) applyDownloadHeaders(req *http.Request, host string, sameOrigin bool) {

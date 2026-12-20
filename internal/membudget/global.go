@@ -3,6 +3,8 @@ package membudget
 import (
 	"bufio"
 	"os"
+	stdpath "path"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -118,24 +120,77 @@ func readMemTotal(path string) int64 {
 }
 
 func readCgroupLimit() int64 {
-	for _, path := range []string{
-		"/sys/fs/cgroup/memory.max",                   // cgroup v2
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // cgroup v1
-	} {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
+	return readCgroupLimitFrom("/sys/fs/cgroup", "/proc/self/cgroup")
+}
+
+func readCgroupLimitFrom(cgroupRoot, procCgroupPath string) int64 {
+	root := filepath.Clean(cgroupRoot)
+	var best int64
+	consider := func(p string) {
+		if n := readMemoryLimitFile(p); n > 0 && (best <= 0 || n < best) {
+			best = n
 		}
-		value := strings.TrimSpace(string(raw))
-		if value == "" || value == "max" {
-			continue
-		}
-		n, err := strconv.ParseInt(value, 10, 64)
-		// cgroup v1 reports a huge number when unlimited.
-		if err != nil || n <= 0 || n >= 1<<60 {
-			continue
-		}
-		return n
 	}
-	return 0
+
+	if rel := readCgroupV2Path(procCgroupPath); rel != "" {
+		cur := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+		for {
+			r, err := filepath.Rel(root, cur)
+			if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				break
+			}
+			consider(filepath.Join(cur, "memory.max"))
+			if cur == root {
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	consider(filepath.Join(root, "memory.max"))
+	if best == 0 {
+		consider(filepath.Join(root, "memory", "memory.limit_in_bytes"))
+	}
+	return best
+}
+
+func readCgroupV2Path(procCgroupPath string) string {
+	f, err := os.Open(procCgroupPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "0::") {
+			continue
+		}
+		p := strings.TrimSpace(strings.TrimPrefix(line, "0::"))
+		if !strings.HasPrefix(p, "/") {
+			return ""
+		}
+		return stdpath.Clean(p)
+	}
+	return ""
+}
+
+func readMemoryLimitFile(path string) int64 {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	value := strings.TrimSpace(string(raw))
+	if value == "" || value == "max" {
+		return 0
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	// cgroup v1 reports a huge number when unlimited.
+	if err != nil || n <= 0 || n >= 1<<60 {
+		return 0
+	}
+	return n
 }

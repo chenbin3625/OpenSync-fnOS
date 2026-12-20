@@ -105,6 +105,8 @@ func guangYaPanOptions(get func(string) string) GuangYaPanOptions {
 		APIBaseURL:            strings.TrimSpace(get("api_base_url")),
 		AccountBaseURL:        strings.TrimSpace(get("account_base_url")),
 		UserAgent:             strings.TrimSpace(get("user_agent")),
+		ProxyURL:              strings.TrimSpace(get("proxy_url")),
+		InsecureSkipVerify:    parseBoolFlag(get("insecure_skip_verify")),
 		RateLimitQPS:          parsePositiveFloat(get("rate_limit_qps")),
 		UploadConcurrency:     parsePositiveInt(get("upload_concurrency")),
 		SkipCredentialRefresh: parseBoolFlag(get("skip_credential_refresh")),
@@ -122,23 +124,25 @@ func newGuangYaPanFs(ctx context.Context, name, root string, m configmap.Mapper)
 	}
 	get := func(key string) string {
 		value, _ := m.Get(key)
-		return strings.TrimSpace(value)
+		return value
 	}
 	opts := guangYaPanOptions(get)
 	opts.Pacer = openers.pacer
-	ci := fs.GetConfig(ctx)
-	opts.Pacer = openers.pacer
-	if ci != nil {
+	if ci := fs.GetConfig(ctx); ci != nil {
 		if opts.ProxyURL == "" {
 			opts.ProxyURL = ci.HTTPProxy
 		}
 		opts.InsecureSkipVerify = opts.InsecureSkipVerify || ci.InsecureSkipVerify
 	}
-	opts.OnCredentialUpdate = func(changes map[string]string) error {
-		for key, value := range changes {
-			m.Set(key, value)
+	if openers.persist != nil {
+		opts.OnCredentialUpdate = openers.persist
+	} else {
+		opts.OnCredentialUpdate = func(changes map[string]string) error {
+			for key, value := range changes {
+				m.Set(key, value)
+			}
+			return nil
 		}
-		return nil
 	}
 	backend, err := opener(ctx, opts)
 	if err != nil {

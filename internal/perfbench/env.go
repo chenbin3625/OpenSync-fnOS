@@ -269,14 +269,14 @@ func (e *benchEnv) remoteDirExists(rel string) bool {
 
 // putRemote simulates a peer device writing through the cloud API during
 // setup; it bypasses the engine on purpose.
-func (e *benchEnv) putRemote(rel string, data []byte) error {
+func (e *benchEnv) putRemote(ctx context.Context, rel string, data []byte) error {
 	u := e.httpSrv.URL + "/dav/sync/" + strings.TrimPrefix(rel, "/")
-	req, err := http.NewRequest(http.MethodPut, u, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	req.ContentLength = int64(len(data))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e.httpSrv.Client().Do(req)
 	if err != nil {
 		return err
 	}

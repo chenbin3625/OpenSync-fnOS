@@ -35,6 +35,8 @@ const (
 	maxJSONResponseSize      = 8 << 20
 	tokenRefreshWindow       = 5 * time.Minute
 	defaultCacheTTL          = 30 * time.Second
+	maxCachedDirs            = 256
+	apiRequestTimeout        = 60 * time.Second
 )
 
 // Options configures the Xunlei Pan client.
@@ -71,14 +73,13 @@ type Options struct {
 }
 
 type authState struct {
-	mu               sync.Mutex
-	accessToken      string
-	refreshToken     string
-	tokenType        string
-	expiresAt        time.Time
-	userID           string
-	captchaToken     string
-	captchaExpiresAt time.Time
+	mu           sync.Mutex
+	accessToken  string
+	refreshToken string
+	tokenType    string
+	expiresAt    time.Time
+	userID       string
+	captchaToken string
 }
 
 // Client implements provider.Backend for Xunlei Pan.
@@ -97,7 +98,9 @@ type Client struct {
 	captchaAlgorithms  []string
 	captchaSign        string
 	captchaTimestamp   string
+	apiClient          *http.Client
 	httpClient         *http.Client
+	ownsHTTP           bool
 	pacer              *provider.AdaptivePacer
 	uploadConcurrency  int
 	uploadChunkSize    int64
@@ -108,15 +111,16 @@ type Client struct {
 
 	mkdirMu sync.Mutex
 
-	cacheMu   sync.Mutex
-	cacheGen  uint64
-	cacheTTL  time.Duration
-	now       func() time.Time
-	pathCache map[string]cachedPathEntry
+	cacheMu      sync.Mutex
+	cacheGen     uint64
+	cacheTTL     time.Duration
+	cacheMaxDirs int
+	now          func() time.Time
+	dirCache     map[string]cachedDir
 }
 
-type cachedPathEntry struct {
-	entry    provider.RemoteEntry
+type cachedDir struct {
+	entries  map[string]provider.RemoteEntry
 	expireAt time.Time
 }
 
@@ -184,13 +188,20 @@ func NewClient(opts Options) (*Client, error) {
 	}
 
 	httpClient := opts.HTTPClient
-	if httpClient == nil {
+	ownsHTTP := httpClient == nil
+	if ownsHTTP {
 		var err error
 		httpClient, err = provider.NewHTTPClient(opts.ProxyURL, opts.InsecureSkipVerify, 0)
 		if err != nil {
 			return nil, err
 		}
 	}
+	apiClient := *httpClient
+	if apiClient.Timeout == 0 {
+		apiClient.Timeout = apiRequestTimeout
+	}
+	downloadClient := *httpClient
+	downloadClient.Timeout = 0
 
 	concurrency := opts.UploadConcurrency
 	if concurrency <= 0 {
@@ -236,23 +247,25 @@ func NewClient(opts Options) (*Client, error) {
 		captchaAlgorithms:  append([]string(nil), opts.CaptchaAlgorithms...),
 		captchaSign:        strings.TrimSpace(opts.CaptchaSign),
 		captchaTimestamp:   strings.TrimSpace(opts.CaptchaTimestamp),
-		httpClient:         httpClient,
+		apiClient:          &apiClient,
+		httpClient:         &downloadClient,
+		ownsHTTP:           ownsHTTP,
 		pacer:              pacer,
 		uploadConcurrency:  concurrency,
 		uploadChunkSize:    chunkSize,
 		uploadMinPartSize:  minPartSize,
 		onCredentialUpdate: opts.OnCredentialUpdate,
 		skipRefresh:        opts.SkipCredentialRefresh,
-		pathCache:          make(map[string]cachedPathEntry),
+		dirCache:           make(map[string]cachedDir),
 		cacheTTL:           defaultCacheTTL,
+		cacheMaxDirs:       maxCachedDirs,
 		auth: authState{
-			accessToken:      accessToken,
-			refreshToken:     refreshToken,
-			tokenType:        tokenType,
-			expiresAt:        opts.TokenExpiresAt,
-			userID:           strings.TrimSpace(opts.UserID),
-			captchaToken:     strings.TrimSpace(opts.CaptchaToken),
-			captchaExpiresAt: time.Time{},
+			accessToken:  accessToken,
+			refreshToken: refreshToken,
+			tokenType:    tokenType,
+			expiresAt:    opts.TokenExpiresAt,
+			userID:       strings.TrimSpace(opts.UserID),
+			captchaToken: strings.TrimSpace(opts.CaptchaToken),
 		},
 	}
 	if strings.TrimSpace(opts.DeviceID) == "" && client.onCredentialUpdate != nil {
@@ -319,10 +332,15 @@ func (c *Client) Capabilities() provider.Capabilities {
 // Pacer implements provider.PacerProvider.
 func (c *Client) Pacer() *provider.AdaptivePacer { return c.pacer }
 
-// Close releases idle HTTP transport connections.
+// Close releases idle HTTP transport connections owned by this client.
 func (c *Client) Close() error {
-	if c.httpClient != nil {
-		c.httpClient.CloseIdleConnections()
+	if c.ownsHTTP {
+		if c.apiClient != nil {
+			c.apiClient.CloseIdleConnections()
+		}
+		if c.httpClient != nil {
+			c.httpClient.CloseIdleConnections()
+		}
 	}
 	return nil
 }
@@ -444,14 +462,23 @@ func (c *Client) refreshAccessToken(ctx context.Context, refreshToken string) (*
 }
 
 func (c *Client) doPaced(req *http.Request) (*http.Response, error) {
+	client := c.apiClient
+	if client == nil {
+		client = c.httpClient
+	}
+	return c.doPacedWithClient(req, client)
+}
+
+func (c *Client) doPacedWithClient(req *http.Request, client *http.Client) (*http.Response, error) {
 	if err := c.pacer.Wait(req.Context()); err != nil {
 		return nil, err
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, unwrapURLError(err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		return nil, c.pacer.RecordRateLimit(&provider.RateLimitError{RetryAfter: retryAfter, Message: "迅雷云盘请求被限频"})
@@ -483,7 +510,11 @@ func (c *Client) do(
 	operation := method + " " + requestPath(fullURL)
 	captchaAction := method + ":" + requestPath(fullURL)
 
-	var rejected string
+	var (
+		rejected       string
+		authRetried    bool
+		captchaRetried bool
+	)
 	for attempt := 0; attempt < 3; attempt++ {
 		token := ""
 		if withAuth {
@@ -541,11 +572,13 @@ func (c *Client) do(
 				c.pacer.OnSuccess()
 				return nil
 			}
-			if withAuth && apiErr.requiresAuthRefresh() && attempt == 0 {
+			if withAuth && apiErr.requiresAuthRefresh() && !authRetried {
+				authRetried = true
 				rejected = token
 				continue
 			}
-			if withAuth && apiErr.requiresCaptcha() && attempt == 0 {
+			if withAuth && apiErr.requiresCaptcha() && !captchaRetried {
+				captchaRetried = true
 				if err := c.refreshCaptchaToken(ctx, captchaAction); err != nil {
 					return err
 				}
@@ -558,15 +591,13 @@ func (c *Client) do(
 		if apiErr == nil {
 			apiErr = &APIError{StatusCode: resp.StatusCode, Operation: operation}
 		}
-		if withAuth && resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+		if withAuth && (resp.StatusCode == http.StatusUnauthorized || apiErr.requiresAuthRefresh()) && !authRetried {
+			authRetried = true
 			rejected = token
 			continue
 		}
-		if withAuth && apiErr.requiresAuthRefresh() && attempt == 0 {
-			rejected = token
-			continue
-		}
-		if withAuth && apiErr.requiresCaptcha() && attempt == 0 {
+		if withAuth && apiErr.requiresCaptcha() && !captchaRetried {
+			captchaRetried = true
 			if err := c.refreshCaptchaToken(ctx, captchaAction); err != nil {
 				return err
 			}
@@ -731,64 +762,114 @@ func (c *Client) effectiveCacheTTL() time.Duration {
 	return defaultCacheTTL
 }
 
-// invalidateCache drops prefix and its descendants and advances the cache
+func (c *Client) effectiveCacheMaxDirs() int {
+	if c.cacheMaxDirs > 0 {
+		return c.cacheMaxDirs
+	}
+	return maxCachedDirs
+}
+
+func (c *Client) currentCacheGen() uint64 {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	return c.cacheGen
+}
+
+func (c *Client) evictDirCacheLocked(now time.Time) {
+	maxDirs := c.effectiveCacheMaxDirs()
+	if len(c.dirCache) < maxDirs {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	hasOldest := false
+	for k, v := range c.dirCache {
+		if !now.Before(v.expireAt) {
+			delete(c.dirCache, k)
+			continue
+		}
+		if !hasOldest || v.expireAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = v.expireAt
+			hasOldest = true
+		}
+	}
+	if len(c.dirCache) >= maxDirs && hasOldest {
+		delete(c.dirCache, oldestKey)
+	}
+}
+
+// invalidateCache drops prefix and its descendants and advances the mutation
 // generation so in-flight listings cannot write back entries observed earlier.
 func (c *Client) invalidateCache(prefix string) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	c.cacheGen++
-	if c.pathCache == nil {
+	if c.dirCache == nil {
 		return
 	}
 	if prefix == "" {
-		clear(c.pathCache)
+		clear(c.dirCache)
 		return
 	}
-	for key := range c.pathCache {
-		if key == prefix || strings.HasPrefix(key, prefix+"/") {
-			delete(c.pathCache, key)
+	delete(c.dirCache, prefix)
+	childPrefix := prefix + "/"
+	for key := range c.dirCache {
+		if strings.HasPrefix(key, childPrefix) {
+			delete(c.dirCache, key)
 		}
+	}
+	parent, base := splitParentBase(prefix)
+	if dir, ok := c.dirCache[parent]; ok {
+		delete(dir.entries, base)
 	}
 }
 
-// invalidateChildren drops cached descendants of parent and returns the new
-// generation, which a listing must still observe before caching its results.
-func (c *Client) invalidateChildren(parent string) uint64 {
+// invalidateChildren drops cached descendants of parent and advances the
+// mutation generation.
+func (c *Client) invalidateChildren(parent string) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	c.cacheGen++
-	gen := c.cacheGen
-	if c.pathCache == nil {
-		return gen
+	if c.dirCache == nil {
+		return
 	}
 	if parent == "" {
-		clear(c.pathCache)
-		return gen
+		clear(c.dirCache)
+		return
 	}
+	delete(c.dirCache, parent)
 	childPrefix := parent + "/"
-	for key := range c.pathCache {
+	for key := range c.dirCache {
 		if strings.HasPrefix(key, childPrefix) {
-			delete(c.pathCache, key)
+			delete(c.dirCache, key)
 		}
 	}
-	return gen
 }
 
-func (c *Client) cacheEntriesIfUnchanged(gen uint64, entries []provider.RemoteEntry) {
+func (c *Client) cacheDirIfUnchanged(gen uint64, parentPath string, entries []provider.RemoteEntry) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cacheGen != gen {
 		return
 	}
-	if c.pathCache == nil {
-		c.pathCache = make(map[string]cachedPathEntry)
+	if c.dirCache == nil {
+		c.dirCache = make(map[string]cachedDir)
 	}
-	expireAt := c.cacheNow().Add(c.effectiveCacheTTL())
+	now := c.cacheNow()
+	if _, exists := c.dirCache[parentPath]; !exists {
+		c.evictDirCacheLocked(now)
+	}
+	dirMap := make(map[string]provider.RemoteEntry, len(entries))
 	for _, entry := range entries {
-		if entry.RelPath == "" {
+		if entry.Name == "" {
 			continue
 		}
-		c.pathCache[entry.RelPath] = cachedPathEntry{entry: entry, expireAt: expireAt}
+		dirMap[entry.Name] = entry
+	}
+	c.dirCache[parentPath] = cachedDir{
+		entries:  dirMap,
+		expireAt: now.Add(c.effectiveCacheTTL()),
 	}
 }
 
@@ -796,27 +877,45 @@ func (c *Client) cacheEntry(path string, entry provider.RemoteEntry) {
 	if path == "" {
 		return
 	}
+	parent, base := splitParentBase(path)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	if c.pathCache == nil {
-		c.pathCache = make(map[string]cachedPathEntry)
+	if c.dirCache == nil {
+		c.dirCache = make(map[string]cachedDir)
 	}
-	c.pathCache[path] = cachedPathEntry{entry: entry, expireAt: c.cacheNow().Add(c.effectiveCacheTTL())}
+	now := c.cacheNow()
+	dir, ok := c.dirCache[parent]
+	if !ok || !now.Before(dir.expireAt) {
+		if !ok {
+			c.evictDirCacheLocked(now)
+		}
+		dir = cachedDir{
+			entries:  make(map[string]provider.RemoteEntry),
+			expireAt: now.Add(c.effectiveCacheTTL()),
+		}
+		c.dirCache[parent] = dir
+	} else {
+		dir.expireAt = now.Add(c.effectiveCacheTTL())
+		c.dirCache[parent] = dir
+	}
+	dir.entries[base] = entry
 }
 
 func (c *Client) cachedEntry(path string, fresh bool) (provider.RemoteEntry, bool) {
 	if fresh || path == "" {
 		return provider.RemoteEntry{}, false
 	}
+	parent, base := splitParentBase(path)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	cached, ok := c.pathCache[path]
+	dir, ok := c.dirCache[parent]
 	if !ok {
 		return provider.RemoteEntry{}, false
 	}
-	if !c.cacheNow().Before(cached.expireAt) {
-		delete(c.pathCache, path)
+	if !c.cacheNow().Before(dir.expireAt) {
+		delete(c.dirCache, parent)
 		return provider.RemoteEntry{}, false
 	}
-	return cached.entry, true
+	entry, ok := dir.entries[base]
+	return entry, ok
 }

@@ -103,8 +103,23 @@ func (t huaweiUploadTarget) endpoint(base, kind string) (string, string) {
 }
 
 func (b *huaweiDriveBackend) putMultipart(ctx context.Context, rel string, target huaweiUploadTarget, etag string, r io.Reader) (RemoteEntry, error) {
-	var payload bytes.Buffer
-	writer := multipart.NewWriter(&payload)
+	if target.Size == 0 && target.FileID == "" {
+		// Files:create can create an empty file without a media part or multipart buffer.
+		const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		var file huaweiDriveFile
+		err := b.jsonRequest(ctx, http.MethodPost, huaweiFileURL(b.endpoints.api, "", huaweiFields()), target.metadata(), &file)
+		if err != nil {
+			return RemoteEntry{}, err
+		}
+		return b.finishUpload(ctx, rel, target, file, emptySHA256)
+	}
+	rawBuf, releaseBuf, err := AcquireTransferBuffer(ctx, int(target.Size)+4096)
+	if err != nil {
+		return RemoteEntry{}, fmt.Errorf("申请华为云空间上传内存: %w", err)
+	}
+	defer releaseBuf()
+	payload := bytes.NewBuffer(rawBuf[:0])
+	writer := multipart.NewWriter(payload)
 	meta, err := writer.CreatePart(textproto.MIMEHeader{"Content-Type": {huaweiJSONType}})
 	if err != nil {
 		return RemoteEntry{}, err
@@ -124,15 +139,6 @@ func (b *huaweiDriveBackend) putMultipart(ctx context.Context, rel string, targe
 		return RemoteEntry{}, err
 	}
 	checksum := hex.EncodeToString(digest.Sum(nil))
-	if target.Size == 0 && target.FileID == "" {
-		// Files:create can create an empty file without a media part.
-		var file huaweiDriveFile
-		err := b.jsonRequest(ctx, http.MethodPost, huaweiFileURL(b.endpoints.api, "", huaweiFields()), target.metadata(), &file)
-		if err != nil {
-			return RemoteEntry{}, err
-		}
-		return b.finishUpload(ctx, rel, target, file, checksum)
-	}
 	method, endpoint := target.endpoint(b.endpoints.upload, "multipart")
 	headers := make(http.Header)
 	headers.Set("Content-Type", "multipart/related; boundary="+writer.Boundary())
@@ -143,7 +149,7 @@ func (b *huaweiDriveBackend) putMultipart(ctx context.Context, rel string, targe
 	if err != nil {
 		return RemoteEntry{}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return RemoteEntry{}, huaweiResponseError(resp)
 	}
@@ -179,7 +185,7 @@ func (b *huaweiDriveBackend) finishUpload(ctx context.Context, rel string, targe
 }
 
 func (b *huaweiDriveBackend) putResumable(ctx context.Context, rel string, target huaweiUploadTarget, current huaweiDriveFile, r io.Reader) (RemoteEntry, error) {
-	reader, checksum, cleanup, err := huaweiSeekableUpload(ctx, r, target.Size)
+	reader, checksum, unthrottled, cleanup, err := huaweiSeekableUpload(ctx, r, target.Size)
 	if err != nil {
 		return RemoteEntry{}, err
 	}
@@ -228,8 +234,11 @@ func (b *huaweiDriveBackend) putResumable(ctx context.Context, rel string, targe
 		}
 		offset = 0
 	}
-	if src, ok := r.(UploadSource); ok && offset > 0 {
-		src.ReportProgress(offset)
+	uploadSrc, isUploadSrc := r.(UploadSource)
+	if isUploadSrc && offset > 0 {
+		if _, isSpool := r.(*cryptSpoolReader); !isSpool {
+			uploadSrc.ReportProgress(offset)
+		}
 	}
 
 	var buffer []byte
@@ -269,6 +278,12 @@ func (b *huaweiDriveBackend) putResumable(ctx context.Context, rel string, targe
 			if _, err := io.ReadFull(reader, part); err != nil {
 				return RemoteEntry{}, fmt.Errorf("读取华为云空间上传分片: %w", err)
 			}
+			if unthrottled && isUploadSrc {
+				if err := uploadSrc.ThrottleBytes(ctx, len(part)); err != nil {
+					return RemoteEntry{}, err
+				}
+				uploadSrc.ReportProgress(int64(len(part)))
+			}
 			readOffset = offset + length
 			rangeHeader := fmt.Sprintf("bytes %d-%d/%d", offset, readOffset-1, target.Size)
 			next, file, err = b.uploadPart(ctx, &session, statePath, rangeHeader, part)
@@ -304,36 +319,38 @@ func (b *huaweiDriveBackend) putResumable(ctx context.Context, rel string, targe
 	return RemoteEntry{}, fmt.Errorf("华为云空间未确认 %q 的后续分片或上传完成", rel)
 }
 
-func huaweiSeekableUpload(ctx context.Context, r io.Reader, size int64) (io.ReadSeeker, string, func(), error) {
+func huaweiSeekableUpload(ctx context.Context, r io.Reader, size int64) (io.ReadSeeker, string, bool, func(), error) {
 	reader, seekable := r.(io.ReadSeeker)
 	digest := sha256.New()
 	source, _ := r.(io.ReaderAt)
+	unthrottled := false
 	if original, ok := r.(UploadSource); ok && original.UnthrottledReaderAt() != nil {
 		source = original.UnthrottledReaderAt()
 	}
 	if source != nil {
 		hashInput := io.NewSectionReader(source, 0, size)
 		if _, err := io.CopyN(digest, &huaweiContextReader{ctx: ctx, r: hashInput}, size); err != nil {
-			return nil, "", nil, err
+			return nil, "", false, nil, err
 		}
 		if !seekable {
 			reader = io.NewSectionReader(source, 0, size)
+			unthrottled = true
 		}
-		return reader, hex.EncodeToString(digest.Sum(nil)), func() {}, nil
+		return reader, hex.EncodeToString(digest.Sum(nil)), unthrottled, func() {}, nil
 	}
 	if seekable {
 		if _, err := io.CopyN(digest, &huaweiContextReader{ctx: ctx, r: r}, size); err != nil {
-			return nil, "", nil, err
+			return nil, "", false, nil, err
 		}
 		if _, err := reader.Seek(0, io.SeekStart); err != nil {
-			return nil, "", nil, err
+			return nil, "", false, nil, err
 		}
-		return reader, hex.EncodeToString(digest.Sum(nil)), func() {}, nil
+		return reader, hex.EncodeToString(digest.Sum(nil)), false, func() {}, nil
 	}
 	// rclone crypt provides a forward-only ciphertext reader.
 	tmp, err := os.CreateTemp("", "opensync-huaweidrive-upload-*")
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", false, nil, err
 	}
 	cleanup := func() {
 		_ = tmp.Close()
@@ -341,13 +358,13 @@ func huaweiSeekableUpload(ctx context.Context, r io.Reader, size int64) (io.Read
 	}
 	if _, err := io.CopyN(io.MultiWriter(tmp, digest), &huaweiContextReader{ctx: ctx, r: r}, size); err != nil {
 		cleanup()
-		return nil, "", nil, err
+		return nil, "", false, nil, err
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		cleanup()
-		return nil, "", nil, err
+		return nil, "", false, nil, err
 	}
-	return tmp, hex.EncodeToString(digest.Sum(nil)), cleanup, nil
+	return tmp, hex.EncodeToString(digest.Sum(nil)), false, cleanup, nil
 }
 
 type huaweiContextReader struct {
@@ -380,7 +397,7 @@ func (b *huaweiDriveBackend) startUpload(ctx context.Context, session *huaweiUpl
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return huaweiResponseError(resp)
 	}
@@ -416,7 +433,7 @@ func (b *huaweiDriveBackend) uploadPart(ctx context.Context, session *huaweiUplo
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusPermanentRedirect && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		return 0, nil, huaweiResponseError(resp)
 	}

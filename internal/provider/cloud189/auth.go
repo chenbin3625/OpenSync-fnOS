@@ -226,11 +226,11 @@ func (c *Client) ensureReady(ctx context.Context) error {
 
 // refreshSessionOnAuthError refreshes the session once when an API request fails
 // due to an expired/invalid session key. Concurrent callers share a single refresh.
-func (c *Client) refreshSessionOnAuthError(ctx context.Context, failedSessionKey string) error {
+func (c *Client) refreshSessionOnAuthError(ctx context.Context, failedSessionKey string, isFamily bool) error {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
-	curKey, curSecret := c.activeSession(c.isFamily())
+	curKey, curSecret := c.activeSession(isFamily)
 	if curKey != "" && curSecret != "" && curKey != failedSessionKey {
 		return nil
 	}
@@ -800,18 +800,17 @@ func (c *Client) doPlainRequest(
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readResponseBody(resp.Body)
 	if err != nil {
 		return nil, resp, err
 	}
 
 	if apiErr := parseAPIError(resp.StatusCode, resp.Header, respBody); apiErr != nil {
 		if isRateLimitError(apiErr) {
-			c.pacer.OnRateLimit(apiErr.RetryAfter)
-			return respBody, resp, &provider.RateLimitError{
+			return respBody, resp, c.pacer.RecordRateLimit(&provider.RateLimitError{
 				RetryAfter: apiErr.RetryAfter,
 				Message:    apiErr.Error(),
-			}
+			})
 		}
 		return respBody, resp, apiErr
 	}

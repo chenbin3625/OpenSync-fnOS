@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"slices"
 	"strings"
@@ -52,10 +53,20 @@ const (
 	masterKeyConfigKey = "master_key"
 )
 
+type megaKeyCall struct {
+	done  chan struct{}
+	srv   *mega.Mega
+	pacer *fs.Pacer
+	err   error
+}
+
 var (
-	megaCacheMu sync.Mutex                      // mutex for the below
-	megaCache   = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
-	megaPacers  = map[megaCacheKey]*fs.Pacer{}  // pace requests per cached client
+	megaCacheMu  sync.Mutex                      // mutex for the maps below (never held across network I/O)
+	megaCache    = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
+	megaPacers   = map[megaCacheKey]*fs.Pacer{}  // pace requests per cached client
+	megaInflight = map[megaCacheKey]*megaKeyCall{}
+	megaRefs     = map[*mega.Mega]int{}
+	megaClients  = map[*mega.Mega]*http.Client{}
 )
 
 // Register with Fs
@@ -155,6 +166,7 @@ type Fs struct {
 	rootNodeMu sync.Mutex   // mutex for _rootNode
 	_rootNode  *mega.Node   // root node - call findRoot to use this
 	mkdirMu    sync.Mutex   // used to serialize calls to mkdir / rmdir
+	shutdown   bool         // protected by megaCacheMu
 }
 
 // megaCacheKey identifies a Mega client and the settings captured by its
@@ -341,6 +353,43 @@ func (f *Fs) invalidateCache() {
 	}
 }
 
+// Shutdown releases this Fs reference to its cached Mega client and evicts
+// cache entries and idle HTTP connections once the last reference closes.
+func (f *Fs) Shutdown(ctx context.Context) error {
+	if f == nil || f.srv == nil {
+		return nil
+	}
+	var client *http.Client
+	megaCacheMu.Lock()
+	if f.shutdown {
+		megaCacheMu.Unlock()
+		return nil
+	}
+	f.shutdown = true
+	if refs := megaRefs[f.srv]; refs > 1 {
+		megaRefs[f.srv] = refs - 1
+	} else {
+		delete(megaRefs, f.srv)
+		for key, srv := range megaCache {
+			if srv == f.srv {
+				delete(megaCache, key)
+			}
+		}
+		for key, p := range megaPacers {
+			if p == f.pacer {
+				delete(megaPacers, key)
+			}
+		}
+		client = megaClients[f.srv]
+		delete(megaClients, f.srv)
+	}
+	megaCacheMu.Unlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
+	return nil
+}
+
 func (f *Fs) classifyError(err error) error {
 	if isMegaAuthError(err) {
 		f.invalidateCache()
@@ -367,8 +416,9 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, remote string) (info *mega
 	return f.findObject(rootNode, remote)
 }
 
-func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) *mega.Mega {
-	srv := mega.New().SetClient(fshttp.NewClient(ctx))
+func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) (*mega.Mega, *http.Client) {
+	httpClient := fshttp.NewClient(ctx)
+	srv := mega.New().SetClient(httpClient)
 	if ci != nil {
 		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
 	}
@@ -381,7 +431,7 @@ func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) *mega.Me
 			fs.Debugf("*go-mega*", format, v...)
 		})
 	}
-	return srv
+	return srv, httpClient
 }
 
 // NewFs constructs an Fs from the path, container:path
@@ -427,57 +477,110 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	var srv *mega.Mega
 	var sharedPacer *fs.Pacer
 	cacheErr := func() error {
-		megaCacheMu.Lock()
-		defer megaCacheMu.Unlock()
-		sharedPacer = megaPacers[cacheKey]
-		if sharedPacer == nil {
-			sharedPacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
-			megaPacers[cacheKey] = sharedPacer
-		}
-		srv = megaCache[cacheKey]
-		if srv == nil {
-			srv = newMegaClient(ctx, *opt, ci)
+		for {
+			megaCacheMu.Lock()
+			if existing := megaCache[cacheKey]; existing != nil {
+				srv = existing
+				sharedPacer = megaPacers[cacheKey]
+				if sharedPacer == nil {
+					sharedPacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
+					megaPacers[cacheKey] = sharedPacer
+				}
+				megaRefs[srv]++
+				megaCacheMu.Unlock()
+				return nil
+			}
+			if call := megaInflight[cacheKey]; call != nil {
+				megaCacheMu.Unlock()
+				<-call.done
+				if call.err != nil {
+					return call.err
+				}
+				continue
+			}
+			call := &megaKeyCall{done: make(chan struct{})}
+			megaInflight[cacheKey] = call
+			megaCacheMu.Unlock()
+
+			// Perform network login outside megaCacheMu so logins for distinct
+			// accounts/remotes never serialize on the global cache mutex.
+			candidate, httpClient := newMegaClient(ctx, *opt, ci)
+			var (
+				loginErr    error
+				newSessID   string
+				newMaster   string
+				setSession  bool
+			)
 			if strings.TrimSpace(opt.SessionID) == "" {
 				fs.Debugf(f, "Using username and password to initialize the Mega API")
-				err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
-				if err != nil {
-					return classifyMegaLoginError("couldn't login", err)
+				if err := candidate.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
+					loginErr = classifyMegaLoginError("couldn't login", err)
+				} else {
+					newSessID = candidate.GetSessionID()
+					newMaster = base64.StdEncoding.EncodeToString(candidate.GetMasterKey())
+					setSession = true
 				}
-				m.Set(sessionIDConfigKey, srv.GetSessionID())
-				encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
-				m.Set(masterKeyConfigKey, encodedMasterKey)
 			} else {
 				fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
 				decodedMasterKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
 				if err != nil {
-					return fmt.Errorf("couldn't decode master key: %w", err)
-				}
-				err = srv.LoginWithKeys(strings.TrimSpace(opt.SessionID), decodedMasterKey)
-				if err != nil {
+					loginErr = fmt.Errorf("couldn't decode master key: %w", err)
+				} else if err := candidate.LoginWithKeys(strings.TrimSpace(opt.SessionID), decodedMasterKey); err != nil {
 					if opt.Pass == "" || !isMegaAuthError(err) {
-						return classifyMegaLoginError("login with previous auth keys failed", err)
+						loginErr = classifyMegaLoginError("login with previous auth keys failed", err)
+					} else {
+						fs.Debugf(f, "Stored Mega session is no longer valid, retrying with username and password: %v", err)
+						httpClient.CloseIdleConnections()
+						candidate, httpClient = newMegaClient(ctx, *opt, ci)
+						if err := candidate.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
+							loginErr = classifyMegaLoginError("couldn't login", err)
+						} else {
+							newSessID = candidate.GetSessionID()
+							newMaster = base64.StdEncoding.EncodeToString(candidate.GetMasterKey())
+							setSession = true
+						}
 					}
-					fs.Debugf(f, "Stored Mega session is no longer valid, retrying with username and password: %v", err)
-					srv = newMegaClient(ctx, *opt, ci)
-					if err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
-						return classifyMegaLoginError("couldn't login", err)
-					}
-					m.Set(sessionIDConfigKey, srv.GetSessionID())
-					m.Set(masterKeyConfigKey, base64.StdEncoding.EncodeToString(srv.GetMasterKey()))
 				}
 			}
-			// Cache the session so all Fs instances with the same authentication
-			// and transport settings share it. The session-key alias lets a
-			// persisted session reuse the client created by a password login.
-			megaCache[cacheKey] = srv
+
+			if loginErr != nil {
+				megaCacheMu.Lock()
+				delete(megaInflight, cacheKey)
+				call.err = loginErr
+				close(call.done)
+				megaCacheMu.Unlock()
+				httpClient.CloseIdleConnections()
+				return loginErr
+			}
+
+			if setSession {
+				m.Set(sessionIDConfigKey, newSessID)
+				m.Set(masterKeyConfigKey, newMaster)
+			}
+
+			p := fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
+			persistedKey := cacheKey
+			persistedKey.auth = megaSessionFingerprint(candidate.GetSessionID(), candidate.GetMasterKey())
+
+			megaCacheMu.Lock()
+			delete(megaInflight, cacheKey)
+			megaCache[cacheKey] = candidate
+			megaPacers[cacheKey] = p
+			megaClients[candidate] = httpClient
+			megaRefs[candidate] = 1
+			if persistedKey != cacheKey {
+				megaCache[persistedKey] = candidate
+				megaPacers[persistedKey] = p
+			}
+			call.srv = candidate
+			call.pacer = p
+			close(call.done)
+			megaCacheMu.Unlock()
+
+			srv = candidate
+			sharedPacer = p
+			return nil
 		}
-		persistedKey := cacheKey
-		persistedKey.auth = megaSessionFingerprint(srv.GetSessionID(), srv.GetMasterKey())
-		if persistedKey != cacheKey {
-			megaCache[persistedKey] = srv
-			megaPacers[persistedKey] = sharedPacer
-		}
-		return nil
 	}()
 	if cacheErr != nil {
 		return nil, cacheErr
@@ -1468,6 +1571,7 @@ func (o *Object) ID() string {
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs              = (*Fs)(nil)
+	_ fs.Shutdowner      = (*Fs)(nil)
 	_ fs.Purger          = (*Fs)(nil)
 	_ fs.Mover           = (*Fs)(nil)
 	_ fs.PutUncheckeder  = (*Fs)(nil)

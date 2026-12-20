@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
@@ -129,7 +130,7 @@ func (c *Client) Open(ctx context.Context, remotePath string, offset int64) (io.
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			return nil, c.rateLimitError(retryAfter, fmt.Sprintf("cloud139 download rate limited (http 429): %s", c.scrubSecrets(strings.TrimSpace(string(snippet)))))
@@ -456,26 +457,34 @@ func (c *Client) listDirByIDWithPath(ctx context.Context, parentID, dirRel strin
 	c.cache.inFlight[parentID] = flight
 	c.cache.mu.Unlock()
 
-	entries, err := c.listDirByIDRaw(ctx, parentID)
-
-	c.cache.mu.Lock()
-	if c.cache.inFlight[parentID] == flight {
-		delete(c.cache.inFlight, parentID)
-		if err == nil {
-			c.cache.setDirLocked(parentID, dirRel, entries)
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		entries, err := c.listDirByIDRaw(fetchCtx, parentID)
+		c.cache.mu.Lock()
+		if c.cache.inFlight[parentID] == flight {
+			delete(c.cache.inFlight, parentID)
+			if err == nil {
+				c.cache.setDirLocked(parentID, dirRel, entries)
+			}
 		}
-	}
-	flight.entries = entries
-	flight.err = err
-	close(flight.done)
-	c.cache.mu.Unlock()
+		c.cache.mu.Unlock()
+		flight.entries = entries
+		flight.err = err
+		close(flight.done)
+	}()
 
-	if err != nil {
-		return nil, err
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		out := make([]fileEntry, len(flight.entries))
+		copy(out, flight.entries)
+		return out, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	out := make([]fileEntry, len(entries))
-	copy(out, entries)
-	return out, nil
 }
 
 func (c *Client) statChildFresh(ctx context.Context, parentID, name string) (fileEntry, error) {
@@ -564,7 +573,7 @@ func (c *Client) listDir(ctx context.Context, relPath string) ([]fileEntry, erro
 	}
 	snapshot := provider.DirectorySnapshotEnabled(ctx)
 	if !provider.FreshMetadataRequired(ctx) || snapshot {
-		if id, ok := c.cache.getPathID(clean); ok {
+		if id, ok := c.cache.getPathID(clean, snapshot); ok {
 			if entries, hit := c.cache.getDir(id, snapshot); hit {
 				return entries, nil
 			}

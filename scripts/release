@@ -238,12 +238,23 @@ def commit_release_changes(cfg: dict, args: argparse.Namespace, tag: str) -> str
     return git_out("rev-parse", "HEAD")
 
 
+_SHA256_CACHE: dict[tuple[Path, int, int], str] = {}
+
+
 def sha256_file(path: Path) -> str:
+    resolved = path.resolve()
+    st = resolved.stat()
+    key = (resolved, st.st_size, st.st_mtime_ns)
+    cached = _SHA256_CACHE.get(key)
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with resolved.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    result = digest.hexdigest()
+    _SHA256_CACHE[key] = result
+    return result
 
 
 def top_level_files(outdir: Path) -> list[Path]:
@@ -540,7 +551,8 @@ def main() -> None:
         outdir = ROOT / "dist" / "release" / version
         if not (outdir / "SHA256SUMS").is_file():
             die(f"cannot resume: {outdir}/SHA256SUMS is missing")
-        commit = git_out("rev-parse", "HEAD")
+        if not tag_exists_remote(tag):
+            run(["git", "push", "origin", tag])
         if not args.skip_docker and (cfg.get("docker") or {}).get("enabled"):
             warn("resume skips docker; the digest from the first run stays in the draft notes")
         publish_github(cfg, tag, version, prerelease, outdir, resume=True)

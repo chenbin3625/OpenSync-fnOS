@@ -54,12 +54,13 @@ type localHashFlight struct {
 // algorithm no matter how many upload_only targets it has. Concurrent requests for the
 // same key wait on a single in-flight computation.
 type LocalHashCache struct {
-	mu       sync.Mutex
-	max      int
-	entries  map[localHashKey]string
-	order    []localHashKey // FIFO eviction ring
-	next     int
-	inflight map[localHashKey]*localHashFlight
+	mu           sync.Mutex
+	max          int
+	entries      map[localHashKey]string
+	order        []localHashKey // FIFO eviction ring
+	next         int
+	inflight     map[localHashKey]*localHashFlight
+	scanInflight map[localHashKey]*localHashFlight // deduplicates scan-time callers while an upload flight is running
 
 	passes atomic.Int64 // local file content reads performed for hashing
 }
@@ -70,9 +71,10 @@ func NewLocalHashCache(maxEntries int) *LocalHashCache {
 		maxEntries = defaultLocalHashCacheEntries
 	}
 	return &LocalHashCache{
-		max:      maxEntries,
-		entries:  make(map[localHashKey]string),
-		inflight: make(map[localHashKey]*localHashFlight),
+		max:          maxEntries,
+		entries:      make(map[localHashKey]string),
+		inflight:     make(map[localHashKey]*localHashFlight),
+		scanInflight: make(map[localHashKey]*localHashFlight),
 	}
 }
 
@@ -93,6 +95,15 @@ func (c *LocalHashCache) lookup(key localHashKey) (string, bool) {
 	defer c.mu.Unlock()
 	sum, ok := c.entries[key]
 	return sum, ok
+}
+
+func (c *LocalHashCache) store(key localHashKey, sum string) {
+	if c == nil || sum == "" {
+		return
+	}
+	c.mu.Lock()
+	c.storeLocked(key, sum)
+	c.mu.Unlock()
 }
 
 func (c *LocalHashCache) storeLocked(key localHashKey, sum string) {
@@ -164,6 +175,8 @@ func (c *LocalHashCache) finish(key localHashKey, f *localHashFlight, sum string
 }
 
 // compute returns the hash for key, running fn at most once across concurrent callers.
+// Scan-time callers do not wait behind a network-paced upload flight, and concurrent
+// scan-time callers arriving during an upload flight are deduplicated via scanInflight.
 // fn reports ok=false when the file changed while hashing; such results are not cached.
 func (c *LocalHashCache) compute(ctx context.Context, key localHashKey, fn func() (string, bool, error)) (string, bool, error) {
 	for {
@@ -178,13 +191,40 @@ func (c *LocalHashCache) compute(ctx context.Context, key localHashKey, fn func(
 			return sum, ok, err
 		}
 		if flight.upload {
+			c.mu.Lock()
+			if sum, ok := c.entries[key]; ok {
+				c.mu.Unlock()
+				return sum, true, nil
+			}
+			if sf, busy := c.scanInflight[key]; busy {
+				c.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return "", false, ctx.Err()
+				case <-sf.done:
+				}
+				if sf.ok {
+					return sf.sum, true, nil
+				}
+				continue
+			}
+			sf := &localHashFlight{done: make(chan struct{})}
+			c.scanInflight[key] = sf
+			c.mu.Unlock()
+
 			c.passes.Add(1)
 			sum, ok, err := fn()
-			if ok && err == nil && sum != "" {
-				c.mu.Lock()
+			good := ok && err == nil && sum != ""
+			c.mu.Lock()
+			if good {
 				c.storeLocked(key, sum)
-				c.mu.Unlock()
 			}
+			if c.scanInflight[key] == sf {
+				delete(c.scanInflight, key)
+			}
+			c.mu.Unlock()
+			sf.sum, sf.ok = sum, good
+			close(sf.done)
 			return sum, ok, err
 		}
 		select {
@@ -313,20 +353,17 @@ type uploadHashPlan struct {
 // targets on the same local tree use, skipping any already cached or being computed.
 func planUploadHashes(ctx context.Context, fi os.FileInfo, primary provider.HashAlgo, shared []provider.HashAlgo) *uploadHashPlan {
 	plan := &uploadHashPlan{ctx: ctx, cache: localHashCacheFrom(ctx), primary: primary}
-	seen := make(map[provider.HashAlgo]bool, len(shared)+1)
-	for i, algo := range append([]provider.HashAlgo{primary}, shared...) {
-		if seen[algo] || newContentHasher(algo) == nil {
-			continue
+	planAlgo := func(algo provider.HashAlgo, isPrimary bool) {
+		if newContentHasher(algo) == nil {
+			return
 		}
-		seen[algo] = true
-		isPrimary := i == 0
 		if plan.cache == nil {
 			if isPrimary {
 				plan.algos = append(plan.algos, algo)
 				plan.keys = append(plan.keys, localHashKey{})
 				plan.flights = append(plan.flights, nil)
 			}
-			continue
+			return
 		}
 		key, ok := localHashKeyFromInfo(fi, algo)
 		if !ok {
@@ -335,7 +372,7 @@ func planUploadHashes(ctx context.Context, fi os.FileInfo, primary provider.Hash
 				plan.keys = append(plan.keys, localHashKey{})
 				plan.flights = append(plan.flights, nil)
 			}
-			continue
+			return
 		}
 		cached, hit, flight, claimed := plan.cache.claim(key, true)
 		switch {
@@ -355,10 +392,23 @@ func planUploadHashes(ctx context.Context, fi os.FileInfo, primary provider.Hash
 			}
 		}
 	}
-	if len(plan.algos) > 0 {
-		if plan.cache != nil {
-			plan.cache.passes.Add(1)
+	if len(shared) == 0 {
+		planAlgo(primary, true)
+	} else {
+		seen := make(map[provider.HashAlgo]bool, len(shared)+1)
+		if newContentHasher(primary) != nil {
+			seen[primary] = true
+			planAlgo(primary, true)
 		}
+		for _, algo := range shared {
+			if seen[algo] || newContentHasher(algo) == nil {
+				continue
+			}
+			seen[algo] = true
+			planAlgo(algo, false)
+		}
+	}
+	if len(plan.algos) > 0 {
 		hs := make([]hash.Hash, len(plan.algos))
 		for i, algo := range plan.algos {
 			hs[i] = newContentHasher(algo)
@@ -378,6 +428,9 @@ func (p *uploadHashPlan) finish(sum []byte) string {
 	var parts []string
 	if p.hasher != nil && sum != nil {
 		parts = p.hasher.split(sum)
+		if parts != nil && p.cache != nil {
+			p.cache.passes.Add(1)
+		}
 	}
 	primarySum := p.primarySum
 	for i, algo := range p.algos {
@@ -395,20 +448,26 @@ func (p *uploadHashPlan) finish(sum []byte) string {
 	if primarySum == "" && p.waitPrimary != nil && sum != nil {
 		// A scan-time hash runs at disk speed, so wait for it; a sibling upload's hash
 		// follows its network speed, so only take it if it already finished.
-		var cancelled <-chan struct{}
-		if !p.waitPrimary.upload && p.ctx != nil {
-			cancelled = p.ctx.Done()
-		} else {
-			closed := make(chan struct{})
-			close(closed)
-			cancelled = closed
-		}
-		select {
-		case <-p.waitPrimary.done:
-			if p.waitPrimary.ok {
-				primarySum = p.waitPrimary.sum
+		if p.waitPrimary.upload {
+			select {
+			case <-p.waitPrimary.done:
+				if p.waitPrimary.ok {
+					primarySum = p.waitPrimary.sum
+				}
+			default:
 			}
-		case <-cancelled:
+		} else {
+			var cancelled <-chan struct{}
+			if p.ctx != nil {
+				cancelled = p.ctx.Done()
+			}
+			select {
+			case <-p.waitPrimary.done:
+				if p.waitPrimary.ok {
+					primarySum = p.waitPrimary.sum
+				}
+			case <-cancelled:
+			}
 		}
 	}
 	return primarySum

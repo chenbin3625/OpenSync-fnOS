@@ -7,7 +7,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -70,8 +71,7 @@ type Report struct {
 // NewScenarioResult computes the per-metric median, duration spread, and
 // stability flag for one scenario.
 func NewScenarioResult(name, title string, samples []Metrics, maxSpreadPct float64) ScenarioResult {
-	cp := make([]Metrics, len(samples))
-	copy(cp, samples)
+	cp := slices.Clone(samples)
 	spread := durationSpreadPct(cp)
 	return ScenarioResult{
 		Name:              name,
@@ -118,9 +118,8 @@ func medianFloat(values []float64) float64 {
 	if len(values) == 0 {
 		return 0
 	}
-	cp := make([]float64, len(values))
-	copy(cp, values)
-	sort.Float64s(cp)
+	cp := slices.Clone(values)
+	slices.Sort(cp)
 	mid := len(cp) / 2
 	if len(cp)%2 == 0 {
 		return (cp[mid-1] + cp[mid]) / 2
@@ -293,12 +292,12 @@ func RenderText(w io.Writer, report *Report, comparisons []ScenarioComparison, o
 
 	unstable := make([]string, 0)
 	for _, sc := range report.Scenarios {
-		spread := fmt.Sprintf("%.1f%%", sc.DurationSpreadPct)
+		spread := fmt.Sprintf("%8s", fmt.Sprintf("%.1f%%", sc.DurationSpreadPct))
 		if !sc.Stable {
 			spread = red(spread)
 			unstable = append(unstable, sc.Title)
 		}
-		p("%-22s %4d %12s %8s %10.2f %12.1f %10d %12s %12s %12s\n",
+		p("%-22s %4d %12s %s %10.2f %12.1f %10d %12s %12s %12s\n",
 			sc.Title,
 			len(sc.Samples),
 			formatDurationMs(sc.Median.DurationMs),
@@ -313,7 +312,7 @@ func RenderText(w io.Writer, report *Report, comparisons []ScenarioComparison, o
 	}
 	if len(unstable) > 0 {
 		p("\n%s\n", red(fmt.Sprintf("警告：以下场景连续运行耗时波动超过 %.1f%%：%s",
-			opts.MaxSpreadPct, joinTitles(unstable))))
+			opts.MaxSpreadPct, strings.Join(unstable, "、"))))
 	}
 
 	if len(comparisons) > 0 {
@@ -369,17 +368,6 @@ func formatDeltaPct(d MetricDelta) string {
 		return "新增"
 	}
 	return fmt.Sprintf("%+.1f%%", d.DeltaPct)
-}
-
-func joinTitles(titles []string) string {
-	out := ""
-	for i, t := range titles {
-		if i > 0 {
-			out += "、"
-		}
-		out += t
-	}
-	return out
 }
 
 // ComparisonReport is the machine-readable result of comparing two reports.

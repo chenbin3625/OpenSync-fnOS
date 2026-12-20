@@ -7,6 +7,16 @@ import (
 	"time"
 )
 
+const (
+	maxCacheDirs    = 1024
+	maxCachePathIDs = 8192
+)
+
+type pathIDEntry struct {
+	id       string
+	expireAt time.Time
+}
+
 type dirListing struct {
 	entries  []fileEntry
 	byName   map[string]fileEntry
@@ -19,14 +29,14 @@ type dirFlight struct {
 	err     error
 }
 
-// dirCache caches parentFileID -> directory entries and cleanRelPath -> fileID
-// with a bounded TTL and in-flight request coalescing.
+// dirCache caches parentFileID -> directory entries and cleanRelPath -> dirFileID
+// with bounded size, TTL expiration, and in-flight request coalescing.
 type dirCache struct {
 	mu       sync.RWMutex
 	rootID   string
 	ttl      time.Duration
 	dirs     map[string]*dirListing
-	pathID   map[string]string
+	pathID   map[string]pathIDEntry
 	inFlight map[string]*dirFlight
 }
 
@@ -38,7 +48,7 @@ func newDirCache(rootID string, ttl time.Duration) *dirCache {
 		rootID:   rootID,
 		ttl:      ttl,
 		dirs:     make(map[string]*dirListing),
-		pathID:   map[string]string{"": rootID},
+		pathID:   make(map[string]pathIDEntry),
 		inFlight: make(map[string]*dirFlight),
 	}
 }
@@ -86,7 +96,73 @@ func (dc *dirCache) getChild(parentID, name string) (fileEntry, bool, bool) {
 	return e, found, true
 }
 
+func (dc *dirCache) evictDirsLocked(now time.Time) {
+	if len(dc.dirs) < maxCacheDirs {
+		return
+	}
+	for k, v := range dc.dirs {
+		if now.After(v.expireAt) {
+			delete(dc.dirs, k)
+		}
+	}
+	if len(dc.dirs) < maxCacheDirs {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, v := range dc.dirs {
+		if first || v.expireAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = v.expireAt
+			first = false
+		}
+	}
+	if !first {
+		delete(dc.dirs, oldestKey)
+	}
+}
+
+func (dc *dirCache) evictPathIDsLocked(now time.Time) {
+	if len(dc.pathID) < maxCachePathIDs {
+		return
+	}
+	for k, v := range dc.pathID {
+		if now.After(v.expireAt) {
+			delete(dc.pathID, k)
+		}
+	}
+	if len(dc.pathID) < maxCachePathIDs {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, v := range dc.pathID {
+		if first || v.expireAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = v.expireAt
+			first = false
+		}
+	}
+	if !first {
+		delete(dc.pathID, oldestKey)
+	}
+}
+
+func (dc *dirCache) setPathIDLocked(clean, id string, expireAt time.Time) {
+	if clean == "" || id == "" {
+		return
+	}
+	if _, exists := dc.pathID[clean]; !exists {
+		dc.evictPathIDsLocked(expireAt.Add(-dc.ttl))
+	}
+	dc.pathID[clean] = pathIDEntry{id: id, expireAt: expireAt}
+}
+
 func (dc *dirCache) setDirLocked(parentID, dirRel string, entries []fileEntry) {
+	now := time.Now()
+	exp := now.Add(dc.ttl)
 	copied := make([]fileEntry, len(entries))
 	copy(copied, entries)
 	byName := make(map[string]fileEntry, len(entries))
@@ -96,19 +172,27 @@ func (dc *dirCache) setDirLocked(parentID, dirRel string, entries []fileEntry) {
 	listing := &dirListing{
 		entries:  copied,
 		byName:   byName,
-		expireAt: time.Now().Add(dc.ttl),
+		expireAt: exp,
 	}
 
+	if _, exists := dc.dirs[parentID]; !exists {
+		dc.evictDirsLocked(now)
+	}
 	dc.dirs[parentID] = listing
 	if dirRel != "\x00" {
 		cleanDir := cleanRelPath(dirRel)
-		dc.pathID[cleanDir] = parentID
+		if cleanDir != "" {
+			dc.setPathIDLocked(cleanDir, parentID, exp)
+		}
 		for _, e := range entries {
+			if !e.IsDir || e.FileID == "" {
+				continue
+			}
 			childRel := e.Name
 			if cleanDir != "" {
 				childRel = cleanDir + "/" + e.Name
 			}
-			dc.pathID[childRel] = e.FileID
+			dc.setPathIDLocked(childRel, e.FileID, exp)
 		}
 	}
 }
@@ -119,9 +203,12 @@ func (dc *dirCache) getPathID(rel string) (string, bool) {
 		return dc.rootID, true
 	}
 	dc.mu.RLock()
-	id, ok := dc.pathID[clean]
+	entry, ok := dc.pathID[clean]
 	dc.mu.RUnlock()
-	return id, ok
+	if !ok || time.Now().After(entry.expireAt) {
+		return "", false
+	}
+	return entry.id, true
 }
 
 func (dc *dirCache) setPathID(rel, id string) {
@@ -129,8 +216,9 @@ func (dc *dirCache) setPathID(rel, id string) {
 	if clean == "" || id == "" {
 		return
 	}
+	now := time.Now()
 	dc.mu.Lock()
-	dc.pathID[clean] = id
+	dc.setPathIDLocked(clean, id, now.Add(dc.ttl))
 	dc.mu.Unlock()
 }
 
@@ -139,17 +227,13 @@ func (dc *dirCache) invalidateDir(parentID, dirRel string) {
 	dc.mu.Lock()
 	delete(dc.dirs, parentID)
 	delete(dc.inFlight, parentID)
-	if cleanDir == "" {
-		dc.pathID = map[string]string{"": dc.rootID}
-	} else {
+	if cleanDir != "" {
 		prefix := cleanDir + "/"
-		for p, id := range dc.pathID {
-			if p == cleanDir || strings.HasPrefix(p, prefix) {
-				if p != cleanDir {
-					delete(dc.pathID, p)
-					delete(dc.dirs, id)
-					delete(dc.inFlight, id)
-				}
+		for p, entry := range dc.pathID {
+			if strings.HasPrefix(p, prefix) {
+				delete(dc.pathID, p)
+				delete(dc.dirs, entry.id)
+				delete(dc.inFlight, entry.id)
 			}
 		}
 	}
@@ -166,16 +250,16 @@ func (dc *dirCache) invalidateSubtree(parentID, targetRel string) {
 	if cleanTarget == "" {
 		dc.dirs = make(map[string]*dirListing)
 		clear(dc.inFlight)
-		dc.pathID = map[string]string{"": dc.rootID}
+		dc.pathID = make(map[string]pathIDEntry)
 		dc.mu.Unlock()
 		return
 	}
 	prefix := cleanTarget + "/"
-	for p, id := range dc.pathID {
+	for p, entry := range dc.pathID {
 		if p == cleanTarget || strings.HasPrefix(p, prefix) {
 			delete(dc.pathID, p)
-			delete(dc.dirs, id)
-			delete(dc.inFlight, id)
+			delete(dc.dirs, entry.id)
+			delete(dc.inFlight, entry.id)
 		}
 	}
 	dc.mu.Unlock()

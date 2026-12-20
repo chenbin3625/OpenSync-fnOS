@@ -23,6 +23,7 @@ import (
 
 type protocolBackend interface {
 	About(ctx context.Context) (Quota, AccountInfo, error)
+	ProbeDir(ctx context.Context, parentID int64) error
 	ListDir(ctx context.Context, parentID int64) ([]Entry, error)
 	Mkdir(ctx context.Context, parentID int64, name string) (int64, error)
 	Move(ctx context.Context, entry Entry, dstParentID int64) error
@@ -31,14 +32,13 @@ type protocolBackend interface {
 	Delete(ctx context.Context, entry Entry) error
 	DeleteMany(ctx context.Context, entries []Entry) error
 	DownloadURL(ctx context.Context, entry Entry) (string, http.Header, time.Duration, error)
-	UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions, existing *Entry) (*UploadResult, error)
+	UploadFile(ctx context.Context, parentID int64, name string, opt UploadFileOptions) (*UploadResult, error)
 }
 
 // Client is a unified 123Pan filesystem client supporting both the official
 // Open Platform API ("open_api") and the personal Web API ("web").
 // Client directly implements provider.Backend.
 type Client struct {
-	protocol          string
 	rootFID           int64
 	userAgent         string
 	uploadConcurrency int
@@ -111,7 +111,6 @@ func NewClient(opts Options) (*Client, error) {
 	}
 
 	c := &Client{
-		protocol:          protocol,
 		rootFID:           rootFID,
 		userAgent:         ua,
 		uploadConcurrency: conc,
@@ -144,11 +143,6 @@ func NewClient(opts Options) (*Client, error) {
 		c.limiter = b.limiter
 	}
 	return c, nil
-}
-
-// Protocol returns the active protocol ("open_api" or "web").
-func (c *Client) Protocol() string {
-	return c.protocol
 }
 
 // Pacer returns the shared account-level AdaptivePacer if configured.

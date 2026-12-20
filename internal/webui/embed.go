@@ -14,13 +14,37 @@ import (
 	"sync"
 )
 
-//go:embed all:dist
+//go:embed dist
 var distFS embed.FS
 
 type cachedAsset struct {
-	gzip        []byte
+	raw         []byte
 	etag        string
+	gzipETag    string
 	contentType string
+	compress    bool
+
+	gzipOnce sync.Once
+	gzipData []byte
+}
+
+func (a *cachedAsset) gzipped() []byte {
+	a.gzipOnce.Do(func() {
+		var compressed bytes.Buffer
+		zw, err := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
+		if err != nil {
+			return
+		}
+		if _, err := zw.Write(a.raw); err != nil {
+			_ = zw.Close()
+			return
+		}
+		if err := zw.Close(); err != nil {
+			return
+		}
+		a.gzipData = compressed.Bytes()
+	})
+	return a.gzipData
 }
 
 type assetCache struct {
@@ -44,23 +68,14 @@ func (c *assetCache) get(name string, sub fs.FS) *cachedAsset {
 	if err != nil {
 		return nil
 	}
-	var compressed bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&compressed, gzip.DefaultCompression)
-	if err != nil {
-		return nil
-	}
-	if _, err := zw.Write(raw); err != nil {
-		_ = zw.Close()
-		return nil
-	}
-	if err := zw.Close(); err != nil {
-		return nil
-	}
 	sum := sha256.Sum256(raw)
+	tagHex := hex.EncodeToString(sum[:8])
 	entry = &cachedAsset{
-		gzip:        compressed.Bytes(),
-		etag:        `"` + hex.EncodeToString(sum[:8]) + `"`,
+		raw:         raw,
+		etag:        `"` + tagHex + `"`,
+		gzipETag:    `"` + tagHex + `-gzip"`,
 		contentType: contentTypeFor(name),
+		compress:    compressibleAsset(name),
 	}
 
 	c.mu.Lock()
@@ -74,7 +89,7 @@ func (c *assetCache) get(name string, sub fs.FS) *cachedAsset {
 }
 
 func contentTypeFor(name string) string {
-	switch path.Ext(name) {
+	switch strings.ToLower(path.Ext(name)) {
 	case ".js", ".mjs":
 		return "text/javascript; charset=utf-8"
 	case ".css":
@@ -85,16 +100,24 @@ func contentTypeFor(name string) string {
 		return "application/json; charset=utf-8"
 	case ".svg":
 		return "image/svg+xml"
-	case ".txt", ".map":
+	case ".txt":
 		return "text/plain; charset=utf-8"
+	case ".webp":
+		return "image/webp"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
+	case ".woff2":
+		return "font/woff2"
 	default:
 		return "application/octet-stream"
 	}
 }
 
 func compressibleAsset(name string) bool {
-	switch path.Ext(name) {
-	case ".js", ".mjs", ".css", ".html", ".json", ".svg", ".txt", ".map":
+	switch strings.ToLower(path.Ext(name)) {
+	case ".js", ".mjs", ".css", ".html", ".json", ".svg", ".txt":
 		return true
 	default:
 		return false
@@ -134,6 +157,10 @@ func cacheControlFor(name string) string {
 	return "public, max-age=3600"
 }
 
+func isAssetsPath(cleanPath string) bool {
+	return cleanPath == "assets" || strings.HasPrefix(cleanPath, "assets/")
+}
+
 func etagMatches(r *http.Request, etag string) bool {
 	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
 		candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "W/")
@@ -150,7 +177,10 @@ func Handler() http.Handler {
 	if err != nil {
 		panic("webui dist embed missing: " + err.Error())
 	}
-	fileServer := http.FileServer(http.FS(sub))
+	return newHandler(sub)
+}
+
+func newHandler(sub fs.FS) http.Handler {
 	cache := newAssetCache()
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -163,39 +193,48 @@ func Handler() http.Handler {
 		if cleanPath == "" {
 			cleanPath = "index.html"
 		}
-		if f, openErr := sub.Open(cleanPath); openErr != nil {
-			// Fallback to index.html for SPA routes.
+		if info, statErr := fs.Stat(sub, cleanPath); statErr != nil || info.IsDir() {
+			if isAssetsPath(cleanPath) {
+				http.NotFound(w, r)
+				return
+			}
+			// Fallback to index.html for SPA routes and non-asset directories.
 			cleanPath = "index.html"
-			r2 := r.Clone(r.Context())
-			r2.URL.Path = "/"
-			r = r2
-		} else {
-			_ = f.Close()
+		}
+
+		asset := cache.get(cleanPath, sub)
+		if asset == nil {
+			http.NotFound(w, r)
+			return
 		}
 
 		w.Header().Set("Cache-Control", cacheControlFor(cleanPath))
-		if compressibleAsset(cleanPath) {
+		w.Header().Set("Content-Type", asset.contentType)
+
+		body := asset.raw
+		etag := asset.etag
+		if asset.compress {
 			w.Header().Set("Vary", "Accept-Encoding")
 			if acceptsGzip(r) {
-				if asset := cache.get(cleanPath, sub); asset != nil {
-					w.Header().Set("Content-Type", asset.contentType)
+				if gz := asset.gzipped(); len(gz) > 0 {
+					body = gz
+					etag = asset.gzipETag
 					w.Header().Set("Content-Encoding", "gzip")
-					w.Header().Set("ETag", asset.etag)
-					if etagMatches(r, asset.etag) {
-						w.WriteHeader(http.StatusNotModified)
-						return
-					}
-					w.Header().Set("Content-Length", strconv.Itoa(len(asset.gzip)))
-					if r.Method == http.MethodHead {
-						return
-					}
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write(asset.gzip)
-					return
 				}
 			}
 		}
 
-		fileServer.ServeHTTP(w, r)
+		w.Header().Set("ETag", etag)
+		if etagMatches(r, etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(body)
 	})
 }

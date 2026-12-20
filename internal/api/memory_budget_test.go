@@ -102,11 +102,11 @@ func TestSystemStatsReportsMemoryBudget(t *testing.T) {
 	srv, _ := setupTestServer(t, true)
 	handler := srv.Handler()
 
-	lease, err := membudget.Global().Reserve(t.Context(), 1<<20)
+	buf, err := membudget.Global().GetBuffer(t.Context(), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lease.Release()
+	defer buf.Release()
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/stats", nil))

@@ -35,18 +35,38 @@ type nutstoreDAVResponse struct {
 	} `xml:"DAV: propstat"`
 }
 
+func isDAVStatus2xx(status string) bool {
+	i := 0
+	for i < len(status) && (status[i] == ' ' || status[i] == '\t') {
+		i++
+	}
+	for i < len(status) && status[i] != ' ' && status[i] != '\t' {
+		i++
+	}
+	for i < len(status) && (status[i] == ' ' || status[i] == '\t') {
+		i++
+	}
+	if i+3 > len(status) {
+		return false
+	}
+	return status[i] == '2' &&
+		status[i+1] >= '0' && status[i+1] <= '9' &&
+		status[i+2] >= '0' && status[i+2] <= '9' &&
+		(i+3 == len(status) || status[i+3] == ' ' || status[i+3] == '\t')
+}
+
 // WebDAV can report absent optional properties in a separate propstat.
 func (item nutstoreDAVResponse) entry(rel string) (RemoteEntry, error) {
 	entry := RemoteEntry{RelPath: rel}
 	if rel != "" {
 		entry.Name = path.Base(rel)
 	}
-	if item.Status != "" && !(&davapi.Prop{Status: []string{item.Status}}).StatusOK() {
+	if item.Status != "" && !isDAVStatus2xx(item.Status) {
 		return RemoteEntry{}, fmt.Errorf("nutstore PROPFIND %q returned %s", rel, item.Status)
 	}
 	var found, hasSize bool
 	for _, prop := range item.PropStats {
-		if prop.Status == "" || !(&davapi.Prop{Status: []string{prop.Status}}).StatusOK() {
+		if prop.Status == "" || !isDAVStatus2xx(prop.Status) {
 			continue
 		}
 		found = true
@@ -77,7 +97,7 @@ func (b *nutstoreBackend) propfind(ctx context.Context, target *url.URL, depth s
 	if err != nil {
 		return nil, nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusMultiStatus {
 		return nil, nil, fmt.Errorf("nutstore PROPFIND expected HTTP 207, received %d", resp.StatusCode)
 	}
@@ -96,7 +116,7 @@ func (b *nutstoreBackend) responsePath(base *url.URL, href string) (string, erro
 	u, err := base.Parse(href)
 	if err != nil || href == "" || u.User != nil || u.Scheme != b.endpoint.Scheme || !rest.SameHost(u, b.endpoint) ||
 		u.Fragment != "" || u.RawQuery != "" || u.ForceQuery ||
-		strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+		containsEncodedSlash(u.EscapedPath()) {
 		return "", fmt.Errorf("invalid Nutstore PROPFIND href")
 	}
 	full := strings.TrimSuffix(u.Path, "/")
@@ -154,6 +174,9 @@ func (b *nutstoreBackend) List(ctx context.Context, dir string) ([]RemoteEntry, 
 			}
 			return nil, err
 		}
+		if entries == nil && len(items) > 1 {
+			entries = make([]RemoteEntry, 0, len(items)-1)
+		}
 		foundDir := false
 		for _, item := range items {
 			rel, err := b.responsePath(target, item.Href)
@@ -204,7 +227,7 @@ func nutstoreNextPage(resp *http.Response, directory *url.URL) (*url.URL, error)
 			}
 			u, err := resp.Request.URL.Parse(link[1])
 			if err != nil || next != nil || u.User != nil || u.Scheme != directory.Scheme || !rest.SameHost(u, directory) ||
-				u.Fragment != "" || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") ||
+				u.Fragment != "" || containsEncodedSlash(u.EscapedPath()) ||
 				strings.TrimSuffix(u.Path, "/") != strings.TrimSuffix(directory.Path, "/") {
 				return nil, fmt.Errorf("Nutstore pagination Link does not uniquely address the listed directory")
 			}

@@ -409,6 +409,7 @@ func init() {
 			{Name: "api_base_url", Help: "Override API base URL (for testing).", Advanced: true},
 			{Name: "oauth_base_url", Help: "Override OAuth base URL (for testing).", Advanced: true},
 			{Name: "upload_base_url", Help: "Override Upload base URL (for testing).", Advanced: true},
+			{Name: "skip_credential_refresh", Help: "Do not refresh an expired access token.", Advanced: true},
 		},
 	})
 }
@@ -493,6 +494,17 @@ func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 	}
 
 	get := func(k string) string { v, _ := m.Get(k); return v }
+	onCredUpdate := openers.persist
+	if onCredUpdate == nil {
+		onCredUpdate = func(changes map[string]string) error {
+			for k, v := range changes {
+				if v != "" {
+					m.Set(k, v)
+				}
+			}
+			return nil
+		}
+	}
 	opts := Cloud189Options{
 		LoginType:          strings.TrimSpace(get("login_type")),
 		Username:           strings.TrimSpace(get("username")),
@@ -522,14 +534,7 @@ func newCloud189Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		AuthBaseURL:        strings.TrimSpace(get("auth_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
-		OnCredentialUpdate: func(changes map[string]string) error {
-			for k, v := range changes {
-				if v != "" {
-					m.Set(k, v)
-				}
-			}
-			return nil
-		},
+		OnCredentialUpdate: onCredUpdate,
 	}
 
 	backend, err := opener(ctx, opts)
@@ -578,13 +583,21 @@ func newCloud139Fs(ctx context.Context, name, root string, m configmap.Mapper) (
 		RefreshURL:           strings.TrimSpace(get("refresh_url")),
 		WebOrigin:            strings.TrimSpace(get("web_origin")),
 		OnAuthorizationUpdate: func(newAuth string, exp time.Time) {
+			changes := make(map[string]string, 2)
 			if newAuth != "" {
-				m.Set("authorization", newAuth)
+				changes["authorization"] = newAuth
 			}
 			if !exp.IsZero() {
-				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
+				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
 			} else {
-				m.Set("token_expires_at", "")
+				changes["token_expires_at"] = ""
+			}
+			if openers.persist != nil {
+				_ = openers.persist(changes)
+				return
+			}
+			for k, v := range changes {
+				m.Set(k, v)
 			}
 		},
 	}
@@ -633,15 +646,24 @@ func newPan115Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		PassportBaseURL:    strings.TrimSpace(get("passport_base_url")),
 		UploadBaseURL:      strings.TrimSpace(get("upload_base_url")),
 		OnTokenUpdate: func(accessTok, refreshTok string, exp time.Time) {
+			changes := make(map[string]string, 3)
 			if accessTok != "" {
-				m.Set("access_token", accessTok)
+				changes["access_token"] = accessTok
 			}
 			if refreshTok != "" {
-				m.Set("refresh_token", refreshTok)
+				changes["refresh_token"] = refreshTok
 			}
-			m.Set("token_expires_at", "")
 			if !exp.IsZero() {
-				m.Set("token_expires_at", exp.UTC().Format(time.RFC3339))
+				changes["token_expires_at"] = exp.UTC().Format(time.RFC3339)
+			} else {
+				changes["token_expires_at"] = ""
+			}
+			if openers.persist != nil {
+				_ = openers.persist(changes)
+				return
+			}
+			for k, v := range changes {
+				m.Set(k, v)
 			}
 		},
 	}
@@ -696,6 +718,10 @@ func newAliyunDriveFs(ctx context.Context, name, root string, m configmap.Mapper
 		APIBaseURL:         strings.TrimSpace(get("api_base_url")),
 		OAuthBaseURL:       strings.TrimSpace(get("oauth_base_url")),
 		OnCredentialUpdate: func(changes map[string]string) {
+			if openers.persist != nil {
+				_ = openers.persist(changes)
+				return
+			}
 			for k, v := range changes {
 				if v != "" {
 					m.Set(k, v)
@@ -731,22 +757,34 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 	if oauthURL == "" {
 		oauthURL = strings.TrimSpace(get("api_url_address"))
 	}
+	skipRefresh := parseBoolFlag(get("skip_credential_refresh"))
 	session := openers.baidupanSession
 	if session == nil {
+		var persist func(OAuthToken) error
+		if !skipRefresh {
+			persist = func(token OAuthToken) error {
+				changes := map[string]string{
+					"access_token":     token.AccessToken,
+					"refresh_token":    token.RefreshToken,
+					"token_expires_at": "",
+				}
+				if !token.Expiry.IsZero() {
+					changes["token_expires_at"] = token.Expiry.UTC().Format(time.RFC3339)
+				}
+				if openers.persist != nil {
+					return openers.persist(changes)
+				}
+				for k, v := range changes {
+					m.Set(k, v)
+				}
+				return nil
+			}
+		}
 		session = NewBaiduPanSession(OAuthToken{
 			AccessToken:  strings.TrimSpace(get("access_token")),
 			RefreshToken: strings.TrimSpace(get("refresh_token")),
 			Expiry:       parseRFC3339Time(get("token_expires_at")),
-		}, func(token OAuthToken) error {
-			m.Set("access_token", token.AccessToken)
-			m.Set("refresh_token", token.RefreshToken)
-			if token.Expiry.IsZero() {
-				m.Set("token_expires_at", "")
-			} else {
-				m.Set("token_expires_at", token.Expiry.UTC().Format(time.RFC3339))
-			}
-			return nil
-		})
+		}, persist)
 	}
 	opts := BaiduPanOptions{
 		ClientID:             strings.TrimSpace(get("client_id")),
@@ -771,7 +809,8 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 		OAuthBaseURL:         strings.TrimSpace(get("oauth_base_url")),
 		UploadBaseURL:        strings.TrimSpace(get("upload_base_url")),
 		Session:              session,
-		Pacer:                openers.baidupanPacer,
+		SkipRefresh:          skipRefresh,
+		Pacer:                openers.pacer,
 	}
 
 	backend, err := opener(ctx, opts)
@@ -784,12 +823,34 @@ func newBaiduPanFs(ctx context.Context, name, root string, m configmap.Mapper) (
 // providerFs adapts any provider.Backend to rclone's fs.Fs so rclone/backend/crypt
 // can transparently wrap pure-Go cloud drive backends.
 type providerFs struct {
-	driver   DriverType
-	name     string
-	root     string
-	backend  Backend
-	hashes   hash.Set
-	features *fs.Features
+	driver              DriverType
+	name                string
+	root                string
+	backend             Backend
+	hashes              hash.Set
+	features            *fs.Features
+	mkdirParentsOnWrite bool
+	confirmedDirsMu     sync.Mutex
+	confirmedDirs       map[string]struct{}
+}
+
+type putStreamProviderFs struct {
+	*providerFs
+}
+
+func (f *putStreamProviderFs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	return f.Put(ctx, in, src, options...)
+}
+
+func unwrapProviderFs(src fs.Fs) *providerFs {
+	switch v := src.(type) {
+	case *providerFs:
+		return v
+	case *putStreamProviderFs:
+		return v.providerFs
+	default:
+		return nil
+	}
 }
 
 type providerObject struct {
@@ -799,36 +860,67 @@ type providerObject struct {
 }
 
 var (
-	_ fs.Fs         = (*providerFs)(nil)
-	_ fs.Mover      = (*providerFs)(nil)
-	_ fs.DirMover   = (*providerFs)(nil)
-	_ fs.Shutdowner = (*providerFs)(nil)
-	_ fs.Object     = (*providerObject)(nil)
-	_ fs.IDer       = (*providerObject)(nil)
+	_ fs.Fs          = (*providerFs)(nil)
+	_ fs.Mover       = (*providerFs)(nil)
+	_ fs.DirMover    = (*providerFs)(nil)
+	_ fs.Shutdowner  = (*providerFs)(nil)
+	_ fs.PutStreamer = (*putStreamProviderFs)(nil)
+	_ BatchDeleter   = (*providerFs)(nil)
+	_ BatchMover     = (*providerFs)(nil)
+	_ fs.Object      = (*providerObject)(nil)
+	_ fs.IDer        = (*providerObject)(nil)
 )
 
+const providerConfirmedDirsCap = 4096
+
+func driverMkdirParentsOnWrite(driver DriverType) bool {
+	switch driver {
+	case DriverPan123, DriverS3, DriverWebDAV, DriverHuaweiDrive:
+		return false
+	default:
+		return true
+	}
+}
+
 func wrapBackendAsFs(ctx context.Context, driver DriverType, name, root string, backend Backend, hashes hash.Set) (fs.Fs, error) {
+	return wrapBackendAsFsWithOptions(ctx, driver, name, root, backend, hashes, true, false)
+}
+
+func wrapBackendAsFsWithOptions(
+	ctx context.Context,
+	driver DriverType,
+	name, root string,
+	backend Backend,
+	hashes hash.Set,
+	canHaveEmptyDirs bool,
+	putStream bool,
+) (fs.Fs, error) {
 	normRoot := normalizeRemotePath(root)
 	pf := &providerFs{
-		driver:  driver,
-		name:    name,
-		root:    normRoot,
-		backend: backend,
-		hashes:  hashes,
+		driver:              driver,
+		name:                name,
+		root:                normRoot,
+		backend:             backend,
+		hashes:              hashes,
+		mkdirParentsOnWrite: driverMkdirParentsOnWrite(driver),
+	}
+	var out fs.Fs = pf
+	if putStream {
+		out = &putStreamProviderFs{providerFs: pf}
 	}
 	pf.features = (&fs.Features{
-		CanHaveEmptyDirectories: true,
-	}).Fill(ctx, pf)
+		CanHaveEmptyDirectories: canHaveEmptyDirs,
+	}).Fill(ctx, out)
 
 	if normRoot != "" {
 		entry, statErr := backend.Stat(ctx, normRoot)
 		if statErr == nil && !entry.IsDir {
 			parent, _ := splitRemoteParentBase(normRoot)
 			pf.root = parent
-			return pf, fs.ErrorIsFile
+			return out, fs.ErrorIsFile
 		}
 	}
-	return pf, nil
+	return out, nil
 }
 
 func (f *providerFs) Name() string             { return f.name }
@@ -847,6 +939,114 @@ func (f *providerFs) fullPath(rel string) string {
 		return f.root
 	}
 	return f.root + "/" + norm
+}
+
+func (f *providerFs) stripRoot(rel string) string {
+	norm := normalizeRemotePath(rel)
+	if f.root == "" {
+		return norm
+	}
+	return strings.TrimPrefix(norm, f.root+"/")
+}
+
+func (f *providerFs) ensureParentDir(ctx context.Context, target string) error {
+	if !f.mkdirParentsOnWrite {
+		return nil
+	}
+	parent, _ := splitRemoteParentBase(target)
+	if parent == "" {
+		return nil
+	}
+	if !FreshMetadataRequired(ctx) {
+		f.confirmedDirsMu.Lock()
+		_, ok := f.confirmedDirs[parent]
+		f.confirmedDirsMu.Unlock()
+		if ok {
+			return nil
+		}
+	}
+	if _, err := f.backend.Mkdir(ctx, parent); err != nil {
+		return err
+	}
+	f.markDirConfirmed(parent)
+	return nil
+}
+
+func (f *providerFs) markDirConfirmed(dir string) {
+	if !f.mkdirParentsOnWrite || dir == "" {
+		return
+	}
+	f.confirmedDirsMu.Lock()
+	if f.confirmedDirs == nil || len(f.confirmedDirs) >= providerConfirmedDirsCap {
+		f.confirmedDirs = make(map[string]struct{})
+	}
+	f.confirmedDirs[dir] = struct{}{}
+	f.confirmedDirsMu.Unlock()
+}
+
+func (f *providerFs) invalidateDir(dir string) {
+	if dir == "" {
+		return
+	}
+	prefix := dir + "/"
+	f.confirmedDirsMu.Lock()
+	if f.confirmedDirs != nil {
+		delete(f.confirmedDirs, dir)
+		for k := range f.confirmedDirs {
+			if strings.HasPrefix(k, prefix) {
+				delete(f.confirmedDirs, k)
+			}
+		}
+	}
+	f.confirmedDirsMu.Unlock()
+}
+
+// BatchDeleteLimit/IfUnchanged expose the native backend's multi-ID deletion
+// capability through the rclone fs wrapper.
+func (f *providerFs) BatchDeleteLimit() int {
+	if bd, ok := f.backend.(BatchDeleter); ok {
+		return bd.BatchDeleteLimit()
+	}
+	return 0
+}
+
+func (f *providerFs) BatchDeleteIfUnchanged(ctx context.Context, reqs []BatchDeleteRequest) []error {
+	bd, ok := f.backend.(BatchDeleter)
+	if !ok {
+		return unsupportedBatchDeleteErrors(len(reqs))
+	}
+	scoped := make([]BatchDeleteRequest, len(reqs))
+	for i, req := range reqs {
+		scoped[i] = BatchDeleteRequest{Path: f.fullPath(req.Path), Expected: req.Expected}
+	}
+	return bd.BatchDeleteIfUnchanged(ctx, scoped)
+}
+
+// BatchMoveLimit/IfUnchanged expose the native backend's multi-ID move
+// capability through the rclone fs wrapper.
+func (f *providerFs) BatchMoveLimit() int {
+	if bm, ok := f.backend.(BatchMover); ok {
+		return bm.BatchMoveLimit()
+	}
+	return 0
+}
+
+func (f *providerFs) BatchMoveIfUnchanged(ctx context.Context, reqs []BatchMoveRequest) []BatchMoveResult {
+	bm, ok := f.backend.(BatchMover)
+	if !ok {
+		return unsupportedBatchMoveResults(len(reqs))
+	}
+	scoped := make([]BatchMoveRequest, len(reqs))
+	for i, req := range reqs {
+		scoped[i] = BatchMoveRequest{Src: f.fullPath(req.Src), Dst: f.fullPath(req.Dst), Expected: req.Expected}
+	}
+	out := bm.BatchMoveIfUnchanged(ctx, scoped)
+	for i := range out {
+		if out[i].Err == nil {
+			out[i].Entry.RelPath = f.stripRoot(out[i].Entry.RelPath)
+		}
+	}
+	return out
 }
 
 func (f *providerFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
@@ -905,13 +1105,14 @@ func (f *providerFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, o
 		return nil, fmt.Errorf("%s put requires non-empty remote path", f.driver)
 	}
 	target := f.fullPath(rel)
-	if parent, _ := splitRemoteParentBase(target); parent != "" {
-		if _, err := f.backend.Mkdir(ctx, parent); err != nil {
-			return nil, err
-		}
+	if err := f.ensureParentDir(ctx, target); err != nil {
+		return nil, err
 	}
 	entry, err := f.backend.Put(ctx, target, in, src.Size(), src.ModTime(ctx))
 	if err != nil {
+		if parent, _ := splitRemoteParentBase(target); parent != "" && errors.Is(err, ErrNotFound) {
+			f.invalidateDir(parent)
+		}
 		return nil, err
 	}
 	return &providerObject{fs: f, remote: rel, entry: entry}, nil
@@ -922,8 +1123,11 @@ func (f *providerFs) Mkdir(ctx context.Context, dir string) error {
 	if target == "" {
 		return nil
 	}
-	_, err := f.backend.Mkdir(ctx, target)
-	return err
+	if _, err := f.backend.Mkdir(ctx, target); err != nil {
+		return err
+	}
+	f.markDirConfirmed(target)
+	return nil
 }
 
 func (f *providerFs) Rmdir(ctx context.Context, dir string) error {
@@ -935,6 +1139,7 @@ func (f *providerFs) Rmdir(ctx context.Context, dir string) error {
 	entry, err := f.backend.Stat(ctx, target)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			f.invalidateDir(target)
 			return fs.ErrorDirNotFound
 		}
 		return err
@@ -945,6 +1150,7 @@ func (f *providerFs) Rmdir(ctx context.Context, dir string) error {
 	entries, err := f.backend.List(ctx, target)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			f.invalidateDir(target)
 			return fs.ErrorDirNotFound
 		}
 		return err
@@ -954,10 +1160,12 @@ func (f *providerFs) Rmdir(ctx context.Context, dir string) error {
 	}
 	if err := DeleteIfUnchanged(ctx, f.backend, target, entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
+			f.invalidateDir(target)
 			return fs.ErrorDirNotFound
 		}
 		return err
 	}
+	f.invalidateDir(target)
 	return nil
 }
 
@@ -972,10 +1180,8 @@ func (f *providerFs) Move(ctx context.Context, src fs.Object, remote string) (fs
 	}
 	srcFull := srcObj.fs.fullPath(srcObj.remote)
 	dstFull := f.fullPath(dstRel)
-	if parent, _ := splitRemoteParentBase(dstFull); parent != "" {
-		if _, err := f.backend.Mkdir(ctx, parent); err != nil {
-			return nil, err
-		}
+	if err := f.ensureParentDir(ctx, dstFull); err != nil {
+		return nil, err
 	}
 	if err := MoveIfUnchanged(WithFreshMetadata(ctx), f.backend, srcFull, dstFull, srcObj.entry); err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -990,8 +1196,8 @@ func (f *providerFs) Move(ctx context.Context, src fs.Object, remote string) (fs
 }
 
 func (f *providerFs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
-	srcFs, ok := src.(*providerFs)
-	if !ok || srcFs.backend != f.backend {
+	srcFs := unwrapProviderFs(src)
+	if srcFs == nil || srcFs.backend != f.backend {
 		return fs.ErrorCantDirMove
 	}
 	srcFull := srcFs.fullPath(srcRemote)
@@ -1015,10 +1221,8 @@ func (f *providerFs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemot
 	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if parent, _ := splitRemoteParentBase(dstFull); parent != "" {
-		if _, err := f.backend.Mkdir(ctx, parent); err != nil {
-			return err
-		}
+	if err := f.ensureParentDir(ctx, dstFull); err != nil {
+		return err
 	}
 	if err := MoveIfUnchanged(ctx, f.backend, srcFull, dstFull, srcEntry); err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -1026,6 +1230,8 @@ func (f *providerFs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemot
 		}
 		return err
 	}
+	srcFs.invalidateDir(srcFull)
+	f.markDirConfirmed(dstFull)
 	return nil
 }
 
@@ -1042,6 +1248,7 @@ func (o *providerObject) Remote() string                        { return o.remot
 func (o *providerObject) ModTime(ctx context.Context) time.Time { return o.entry.ModTime }
 func (o *providerObject) Size() int64                           { return o.entry.Size }
 func (o *providerObject) ID() string                            { return o.entry.RemoteID }
+func (o *providerObject) ParentID() string                      { return o.entry.ParentID }
 func (o *providerObject) Storable() bool                        { return true }
 func (o *providerObject) SetModTime(ctx context.Context, t time.Time) error {
 	return fs.ErrorCantSetModTime

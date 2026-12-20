@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -73,14 +72,21 @@ func init() {
 				value, _ := mapper.Get(key)
 				return strings.TrimSpace(value)
 			}
-			qps, _ := strconv.ParseFloat(get("rate_limit_qps"), 64)
+			proxyURL := get("proxy_url")
+			insecure := parseBoolFlag(get("insecure_skip_verify"))
+			if ci := fs.GetConfig(ctx); ci != nil {
+				if proxyURL == "" {
+					proxyURL = ci.HTTPProxy
+				}
+				insecure = insecure || ci.InsecureSkipVerify
+			}
 			backend, err := opener(ctx, WPSOptions{
 				Cookie:             get("cookie"),
 				Mode:               get("mode"),
 				UserAgent:          get("user_agent"),
-				ProxyURL:           get("proxy_url"),
-				InsecureSkipVerify: parseBoolFlag(get("insecure_skip_verify")),
-				RateLimitQPS:       qps,
+				ProxyURL:           proxyURL,
+				InsecureSkipVerify: insecure,
+				RateLimitQPS:       parsePositiveFloat(get("rate_limit_qps")),
 				Pacer:              openers.pacer,
 				LoginBaseURL:       get("login_base_url"),
 				PersonalBaseURL:    get("personal_base_url"),

@@ -115,9 +115,12 @@ func ParseXunleiTokenExpiry(value string) (time.Time, error) {
 	if value == "" {
 		return time.Time{}, nil
 	}
-	expiresAt, err := time.Parse(time.RFC3339, value)
+	expiresAt, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {
-		return time.Time{}, errors.New("迅雷云盘 token_expires_at 必须为 RFC3339 时间")
+		expiresAt, err = time.Parse(time.RFC3339, value)
+		if err != nil {
+			return time.Time{}, errors.New("迅雷云盘 token_expires_at 必须为 RFC3339 时间")
+		}
 	}
 	return expiresAt.UTC(), nil
 }
@@ -196,11 +199,17 @@ func newXunleiFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		}
 		opts.InsecureSkipVerify = opts.InsecureSkipVerify || ci.InsecureSkipVerify
 	}
-	opts.OnCredentialUpdate = func(changes map[string]string) error {
-		for key, value := range changes {
-			m.Set(key, value)
+	if !opts.SkipCredentialRefresh {
+		if openers.persist != nil {
+			opts.OnCredentialUpdate = openers.persist
+		} else {
+			opts.OnCredentialUpdate = func(changes map[string]string) error {
+				for key, value := range changes {
+					m.Set(key, value)
+				}
+				return nil
+			}
 		}
-		return nil
 	}
 	backend, err := opener(ctx, opts)
 	if err != nil {

@@ -19,17 +19,24 @@ func DefaultIgnoreRules() []string {
 }
 
 type ignoreRule struct {
-	raw      string
-	position int
-	pattern  string
-	negated  bool
-	dirOnly  bool
-	anchored bool
+	raw           string
+	position      int
+	pattern       string
+	negated       bool
+	dirOnly       bool
+	anchored      bool
+	hasGlob       bool
+	hasDoubleStar bool
+	patSegs       []string
+	literalPrefix string
+	prefixIsGlob  bool
 }
 
 // IgnoreMatcher evaluates gitignore-style glob patterns against POSIX relative paths.
 type IgnoreMatcher struct {
-	rules []ignoreRule
+	rules              []ignoreRule
+	hasNegatedAnchored bool
+	maxNegatedPos      int
 }
 
 // NewIgnoreMatcher compiles a slice of gitignore-style pattern strings.
@@ -42,6 +49,8 @@ type IgnoreMatcher struct {
 //   - negated rules prefixed with "!" (e.g. "!important.log")
 func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 	rules := make([]ignoreRule, 0, len(patterns))
+	var hasNegatedAnchored bool
+	var maxNegatedPos int
 	for index, raw := range patterns {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -77,9 +86,43 @@ func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 		}
 
 		r.pattern = line
+		r.hasGlob = strings.ContainsAny(line, "*?[")
+		r.hasDoubleStar = strings.Contains(line, "**")
+		if r.anchored {
+			segs := strings.Split(line, "/")
+			if r.hasDoubleStar {
+				// Collapse consecutive "**" segments once at compile time.
+				collapsed := make([]string, 0, len(segs))
+				for _, seg := range segs {
+					if seg == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1] == "**" {
+						continue
+					}
+					collapsed = append(collapsed, seg)
+				}
+				r.patSegs = collapsed
+			} else {
+				r.patSegs = segs
+			}
+		}
+		if r.negated && r.anchored {
+			hasNegatedAnchored = true
+			if r.position > maxNegatedPos {
+				maxNegatedPos = r.position
+			}
+			if i := strings.IndexAny(line, "*?["); i >= 0 {
+				r.literalPrefix = line[:i]
+				r.prefixIsGlob = true
+			} else {
+				r.literalPrefix = line
+			}
+		}
 		rules = append(rules, r)
 	}
-	return &IgnoreMatcher{rules: rules}
+	return &IgnoreMatcher{
+		rules:              rules,
+		hasNegatedAnchored: hasNegatedAnchored,
+		maxNegatedPos:      maxNegatedPos,
+	}
 }
 
 // Empty reports whether the matcher has no active rules.
@@ -90,30 +133,63 @@ func (m *IgnoreMatcher) Empty() bool {
 // skipScan keeps excluded folders traversable when a later rule explicitly
 // includes a descendant. Match still excludes the folder itself.
 func (m *IgnoreMatcher) skipScan(rel string, isDir bool) bool {
-	matched, _ := m.matchRule(rel, isDir)
+	matched, matchedPath := m.matchRule(rel, isDir)
 	if matched == nil || matched.negated {
 		return false
 	}
 	if !isDir {
 		return true
 	}
-	prefix := NormalizeRelPath(rel) + "/"
-	for _, rule := range m.rules {
+	return m.shouldSkipDir(matchedPath, matched, NormalizeRelPath(rel))
+}
+
+func (m *IgnoreMatcher) shouldSkipDir(_ string, matched *ignoreRule, normRel string) bool {
+	if !m.hasNegatedAnchored || matched.position >= m.maxNegatedPos {
+		return true
+	}
+	prefix := normRel + "/"
+	relSegs := strings.Count(normRel, "/") + 1
+	for i := range m.rules {
+		rule := &m.rules[i]
 		if !rule.negated || rule.position <= matched.position || !rule.anchored {
 			continue
 		}
-		literal := rule.pattern
-		if i := strings.IndexAny(literal, "*?["); i >= 0 {
-			literal = literal[:i]
-			if strings.HasPrefix(prefix, literal) {
-				return false
-			}
+		if !rule.hasDoubleStar && relSegs >= len(rule.patSegs) {
+			continue
 		}
-		if strings.HasPrefix(literal, prefix) {
+		if rule.prefixIsGlob && strings.HasPrefix(prefix, rule.literalPrefix) {
+			return false
+		}
+		if strings.HasPrefix(rule.literalPrefix, prefix) {
 			return false
 		}
 	}
 	return true
+}
+
+// hasSkippedAncestor reports in a single O(depth) pass whether any strict
+// ancestor directory of relPath would be skipped by skipScan.
+func (m *IgnoreMatcher) hasSkippedAncestor(relPath string) bool {
+	if m.Empty() {
+		return false
+	}
+	p := NormalizeRelPath(relPath)
+	if p == "" {
+		return false
+	}
+	var matched *ignoreRule
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' {
+			dir := p[:i]
+			if rule := m.matchSingle(dir, true, matched); rule != nil && (matched == nil || rule.position > matched.position) {
+				matched = rule
+			}
+			if matched != nil && !matched.negated && m.shouldSkipDir(dir, matched, dir) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Match uses the last matching rule across the path and its parent folders.
@@ -164,12 +240,19 @@ func (m *IgnoreMatcher) matchSingle(p string, isDir bool, parent *ignoreRule) *i
 		}
 		var matched bool
 		if r.anchored {
-			if !strings.ContainsAny(r.pattern, "*?[") {
+			if !r.hasGlob {
 				matched = r.pattern == p
+			} else if !r.hasDoubleStar {
+				ok, err := path.Match(r.pattern, p)
+				if err != nil {
+					matched = r.pattern == p
+				} else {
+					matched = ok
+				}
 			} else {
-				matched = matchGlobPath(r.pattern, p)
+				matched = matchSegsDP(r.patSegs, strings.Split(p, "/"))
 			}
-		} else if !strings.ContainsAny(r.pattern, "*?[") {
+		} else if !r.hasGlob {
 			matched = r.pattern == base
 		} else {
 			matched = matchGlobSegment(r.pattern, base)
@@ -190,51 +273,27 @@ func matchGlobSegment(pattern, name string) bool {
 	return ok
 }
 
-// matchGlobPath matches a full POSIX relative path against a pattern that may
-// contain "**" wildcards spanning zero or more path segments.
-func matchGlobPath(pattern, relPath string) bool {
-	if !strings.Contains(pattern, "**") {
-		// Exact match or prefix match for anchored directory-like patterns?
-		// Check glob match against full path.
-		ok, err := path.Match(pattern, relPath)
-		if err != nil {
-			return pattern == relPath
+// matchSegsDP matches pre-split pattern segments (which may include "**")
+// against path segments in O(P*S) time and O(S) space without recursion.
+func matchSegsDP(patSegs, pathSegs []string) bool {
+	pLen, sLen := len(patSegs), len(pathSegs)
+	prev := make([]bool, sLen+1)
+	curr := make([]bool, sLen+1)
+	prev[0] = true
+	for i := 0; i < pLen; i++ {
+		pat := patSegs[i]
+		if pat == "**" {
+			curr[0] = prev[0]
+			for j := 1; j <= sLen; j++ {
+				curr[j] = prev[j] || curr[j-1]
+			}
+		} else {
+			curr[0] = false
+			for j := 1; j <= sLen; j++ {
+				curr[j] = prev[j-1] && matchGlobSegment(pat, pathSegs[j-1])
+			}
 		}
-		return ok
+		prev, curr = curr, prev
 	}
-
-	patSegs := strings.Split(pattern, "/")
-	pathSegs := strings.Split(relPath, "/")
-	return matchSegsRecursive(patSegs, pathSegs)
-}
-
-func matchSegsRecursive(patSegs, pathSegs []string) bool {
-	for len(patSegs) > 0 {
-		if patSegs[0] == "**" {
-			// Collapse consecutive "**" segments.
-			for len(patSegs) > 1 && patSegs[1] == "**" {
-				patSegs = patSegs[1:]
-			}
-			// Trailing "**" matches everything remaining.
-			if len(patSegs) == 1 {
-				return true
-			}
-			// Try matching zero or more path segments with "**".
-			for i := 0; i <= len(pathSegs); i++ {
-				if matchSegsRecursive(patSegs[1:], pathSegs[i:]) {
-					return true
-				}
-			}
-			return false
-		}
-		if len(pathSegs) == 0 {
-			return false
-		}
-		if !matchGlobSegment(patSegs[0], pathSegs[0]) {
-			return false
-		}
-		patSegs = patSegs[1:]
-		pathSegs = pathSegs[1:]
-	}
-	return len(pathSegs) == 0
+	return prev[sLen]
 }

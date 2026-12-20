@@ -165,23 +165,124 @@ func (b *huaweiDriveBackend) findChild(ctx context.Context, parentID, name strin
 	return files[0], nil
 }
 
-func (b *huaweiDriveBackend) resolve(ctx context.Context, rel string, createDirs bool) (huaweiDriveFile, error) {
-	current := huaweiDriveFile{ID: b.rootID, MimeType: huaweiDriveFolder}
-	if b.rootID != huaweiDriveRoot {
-		var err error
-		current, err = b.getFile(ctx, b.rootID)
-		if err != nil {
-			return huaweiDriveFile{}, err
+func (b *huaweiDriveBackend) getCachedDir(full string) (huaweiDriveFile, bool) {
+	b.dirCacheMu.RLock()
+	entry, ok := b.dirCache[full]
+	b.dirCacheMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return huaweiDriveFile{}, false
+	}
+	return entry.file, true
+}
+
+func (b *huaweiDriveBackend) putCachedDir(full string, file huaweiDriveFile) {
+	if !file.isDir() || file.Recycled || !validHuaweiID(file.ID) {
+		return
+	}
+	now := time.Now()
+	b.dirCacheMu.Lock()
+	if b.dirCache == nil {
+		b.dirCache = make(map[string]huaweiDirCacheEntry)
+	} else if len(b.dirCache) >= huaweiDirCacheCap {
+		for k, v := range b.dirCache {
+			if now.After(v.expiresAt) {
+				delete(b.dirCache, k)
+			}
 		}
-		if !current.isDir() || current.Recycled {
-			return huaweiDriveFile{}, fmt.Errorf("%w: 华为云空间配置的根目录不可用", ErrNotFound)
+		if len(b.dirCache) >= huaweiDirCacheCap {
+			b.dirCache = make(map[string]huaweiDirCacheEntry)
 		}
 	}
+	b.dirCache[full] = huaweiDirCacheEntry{file: file, expiresAt: now.Add(huaweiDirCacheTTL)}
+	b.dirCacheMu.Unlock()
+}
+
+func (b *huaweiDriveBackend) invalidateDirCache(full string) {
+	if full == "" {
+		b.dirCacheMu.Lock()
+		b.dirCache = nil
+		b.dirCacheMu.Unlock()
+		return
+	}
+	prefix := full + "/"
+	b.dirCacheMu.Lock()
+	if b.dirCache != nil {
+		delete(b.dirCache, full)
+		for k := range b.dirCache {
+			if strings.HasPrefix(k, prefix) {
+				delete(b.dirCache, k)
+			}
+		}
+	}
+	b.dirCacheMu.Unlock()
+}
+
+func (b *huaweiDriveBackend) hasChildren(ctx context.Context, parentID string) (bool, error) {
+	if !validHuaweiID(parentID) {
+		return false, errors.New("华为云空间父目录 ID 无效")
+	}
+	query := huaweiFields()
+	query.Set("pageSize", "1")
+	query.Set("queryParam", "'"+parentID+"' in parentFolder and recycled = false")
+	var response struct {
+		Files []json.RawMessage `json:"files"`
+	}
+	if err := b.jsonRequest(ctx, http.MethodGet, huaweiFileURL(b.endpoints.api, "", query), nil, &response); err != nil {
+		return false, err
+	}
+	if response.Files == nil {
+		return false, errors.New("华为云空间目录响应缺少 files 数组")
+	}
+	return len(response.Files) > 0, nil
+}
+
+func (b *huaweiDriveBackend) resolve(ctx context.Context, rel string, createDirs bool) (huaweiDriveFile, error) {
+	fresh := FreshMetadataRequired(ctx)
 	full := path.Join(b.rootPath, rel)
+	if !fresh {
+		if cached, ok := b.getCachedDir(full); ok {
+			return cached, nil
+		}
+	}
+	current := huaweiDriveFile{ID: b.rootID, MimeType: huaweiDriveFolder}
+	if b.rootID != huaweiDriveRoot {
+		loadedRoot := false
+		if !fresh {
+			if cached, ok := b.getCachedDir(""); ok {
+				current = cached
+				loadedRoot = true
+			}
+		}
+		if !loadedRoot {
+			var err error
+			current, err = b.getFile(ctx, b.rootID)
+			if err != nil {
+				return huaweiDriveFile{}, err
+			}
+			if !current.isDir() || current.Recycled {
+				return huaweiDriveFile{}, fmt.Errorf("%w: 华为云空间配置的根目录不可用", ErrNotFound)
+			}
+			b.putCachedDir("", current)
+		}
+	}
 	if full == "" {
 		return current, nil
 	}
+	curPath := ""
+	usedCache := false
 	for name := range strings.SplitSeq(full, "/") {
+		nextPath := name
+		if curPath != "" {
+			nextPath = curPath + "/" + name
+		}
+		if !fresh {
+			if cached, ok := b.getCachedDir(nextPath); ok {
+				current = cached
+				curPath = nextPath
+				usedCache = true
+				continue
+			}
+		}
 		if !current.isDir() {
 			return huaweiDriveFile{}, fmt.Errorf("%w: %q 不是目录", ErrRemoteChanged, current.Name)
 		}
@@ -190,9 +291,18 @@ func (b *huaweiDriveBackend) resolve(ctx context.Context, rel string, createDirs
 			child, err = b.createDir(ctx, current.ID, name)
 		}
 		if err != nil {
+			if usedCache && (errors.Is(err, ErrNotFound) || errors.Is(err, ErrRemoteChanged)) {
+				b.invalidateDirCache(curPath)
+				return b.resolve(WithFreshMetadata(ctx), rel, createDirs)
+			}
 			return huaweiDriveFile{}, err
 		}
+		if child.isDir() {
+			b.putCachedDir(nextPath, child)
+		}
 		current = child
+		curPath = nextPath
+		usedCache = false
 	}
 	return current, nil
 }
@@ -368,7 +478,28 @@ func (b *huaweiDriveRcloneBackend) DeleteIfUnchanged(ctx context.Context, remote
 	if !ok {
 		return fmt.Errorf("%w: 华为云空间无法读取 %q 的原始文件版本", ErrUnsupported, rel)
 	}
-	return native.DeleteIfUnchanged(ctx, raw.fs.fullPath(raw.remote), raw.entry)
+	return native.deleteByID(ctx, raw.fs.fullPath(raw.remote), raw.entry)
+}
+
+func (b *huaweiDriveBackend) deleteByID(ctx context.Context, remotePath string, expected RemoteEntry) error {
+	rel, err := huaweiPath(remotePath)
+	if err != nil {
+		return err
+	}
+	if rel == "" {
+		return fmt.Errorf("%w: 华为云空间同步根目录不能删除", ErrUnsupported)
+	}
+	if !validHuaweiID(expected.RemoteID) {
+		return fmt.Errorf("%w: 华为云空间文件 %q 缺少条件删除所需的 ID", ErrUnsupported, rel)
+	}
+	file, err := b.getFile(ctx, expected.RemoteID)
+	if err != nil {
+		return err
+	}
+	if file.Recycled {
+		return fmt.Errorf("%w: %q", ErrNotFound, rel)
+	}
+	return b.deleteFile(ctx, rel, file, &expected)
 }
 
 func (b *huaweiDriveBackend) delete(ctx context.Context, remotePath string, expected *RemoteEntry) error {
@@ -383,6 +514,10 @@ func (b *huaweiDriveBackend) delete(ctx context.Context, remotePath string, expe
 	if err != nil {
 		return err
 	}
+	return b.deleteFile(ctx, rel, file, expected)
+}
+
+func (b *huaweiDriveBackend) deleteFile(ctx context.Context, rel string, file huaweiDriveFile, expected *RemoteEntry) error {
 	var headers http.Header
 	if expected != nil {
 		entry, err := file.entry(rel, strings.Join(file.Parents, ""))
@@ -409,18 +544,21 @@ func (b *huaweiDriveBackend) delete(ctx context.Context, remotePath string, expe
 		headers.Set("mergeStrategy", "save-if-unchanged")
 	}
 	if file.isDir() {
-		children, err := b.listChildren(ctx, file.ID, "")
+		nonEmpty, err := b.hasChildren(ctx, file.ID)
 		if err != nil {
 			return err
 		}
-		if len(children) != 0 {
+		if nonEmpty {
 			return fmt.Errorf("%w: 华为云空间目录 %q 非空", ErrRemoteChanged, rel)
 		}
 	}
 	var result huaweiDriveFile
-	err = b.jsonRequestWithHeaders(ctx, http.MethodPatch, huaweiFileURL(b.endpoints.api, file.ID, huaweiFields()), headers, huaweiWriteMetadata{Recycled: true}, &result)
+	err := b.jsonRequestWithHeaders(ctx, http.MethodPatch, huaweiFileURL(b.endpoints.api, file.ID, huaweiFields()), headers, huaweiWriteMetadata{Recycled: true}, &result)
 	if err == nil && (result.ID != file.ID || !result.Recycled) {
 		return fmt.Errorf("%w: 华为云空间未确认 %q 已进入回收站", ErrRecoveryRequired, rel)
+	}
+	if err == nil && file.isDir() {
+		b.invalidateDirCache(path.Join(b.rootPath, rel))
 	}
 	return err
 }
@@ -467,11 +605,19 @@ func (b *huaweiDriveBackend) Move(ctx context.Context, srcPath, dstPath string) 
 	err = b.jsonRequest(ctx, http.MethodPatch, huaweiFileURL(b.endpoints.api, source.ID, query), huaweiWriteMetadata{Name: name}, &result)
 	if err == nil && result.ID == source.ID && result.Name == name && !result.Recycled &&
 		len(result.Parents) == 1 && result.Parents[0] == parent.ID {
+		if source.isDir() {
+			b.invalidateDirCache(path.Join(b.rootPath, src))
+			b.putCachedDir(path.Join(b.rootPath, dst), result)
+		}
 		return nil
 	}
 	if ctx.Err() == nil && !errors.Is(err, ErrAuthExpired) && !errors.Is(err, ErrRateLimited) {
 		// Confirm the same file ID in case the update succeeded but the response was lost.
 		if current, lookupErr := b.findChild(ctx, parent.ID, name); lookupErr == nil && current.ID == source.ID {
+			if source.isDir() {
+				b.invalidateDirCache(path.Join(b.rootPath, src))
+				b.putCachedDir(path.Join(b.rootPath, dst), current)
+			}
 			return nil
 		}
 	}

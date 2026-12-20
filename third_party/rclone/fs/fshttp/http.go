@@ -314,7 +314,8 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 
 // NewTransport returns an http.RoundTripper with the correct timeouts
 func NewTransport(ctx context.Context) *Transport {
-	if fs.GetConfig(ctx).HTTPTransportWrapper != nil {
+	ci := fs.GetConfig(ctx)
+	if ci.HTTPTransportWrapper != nil || ci.HTTPProxy != "" || ci.InsecureSkipVerify || ci.DisableHTTP2 {
 		return NewTransportCustom(ctx, nil)
 	}
 	(*noTransport).Do(func() {

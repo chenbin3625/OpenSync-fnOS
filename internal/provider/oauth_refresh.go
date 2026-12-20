@@ -255,6 +255,43 @@ func refreshGDriveToken(
 	return postOAuthTokenRefresh(ctx, client, endpoint, form, refreshToken, "gdrive")
 }
 
+func postOAuthForm(
+	ctx context.Context,
+	client *http.Client,
+	endpoint string,
+	form url.Values,
+	providerName string,
+	operation string,
+) (int, *http.Response, []byte, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("build %s %s request: %w", providerName, operation, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("execute %s %s: %w", providerName, operation, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return resp.StatusCode, resp, nil, &RateLimitError{
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    providerName + " " + operation + " HTTP 429",
+		}
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, resp, nil, fmt.Errorf("read %s %s response: %w", providerName, operation, err)
+	}
+	return resp.StatusCode, resp, body, nil
+}
+
 func postOAuthTokenRefresh(
 	ctx context.Context,
 	client *http.Client,
@@ -263,26 +300,12 @@ func postOAuthTokenRefresh(
 	origRefreshToken string,
 	providerName string,
 ) (*OAuthToken, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, resp, body, err := postOAuthForm(ctx, client, endpoint, form, providerName, "token refresh")
 	if err != nil {
-		return nil, fmt.Errorf("build %s token refresh request: %w", providerName, err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("execute %s token refresh: %w", providerName, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read %s token refresh response: %w", providerName, err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyOAuthRefreshError(resp, body, providerName)
+	if status != http.StatusOK {
+		return nil, classifyOAuthTokenEndpointError(resp, body, providerName, "token refresh")
 	}
 
 	var tok OAuthToken
@@ -295,17 +318,11 @@ func postOAuthTokenRefresh(
 	if strings.TrimSpace(tok.RefreshToken) == "" {
 		tok.RefreshToken = origRefreshToken
 	}
-	if strings.TrimSpace(tok.TokenType) == "" {
-		tok.TokenType = "Bearer"
-	}
 	if tok.ExpiresIn > 0 {
 		tok.Expiry = time.Now().UTC().Add(time.Duration(tok.ExpiresIn) * time.Second)
 	}
+	normalizeOAuthToken(&tok, time.Now().UTC())
 	return &tok, nil
-}
-
-func classifyOAuthRefreshError(resp *http.Response, body []byte, providerName string) error {
-	return classifyOAuthTokenEndpointError(resp, body, providerName, "token refresh")
 }
 
 func classifyOAuthTokenEndpointError(resp *http.Response, body []byte, providerName, operation string) error {
@@ -321,7 +338,7 @@ func classifyOAuthTokenEndpointError(resp *http.Response, body []byte, providerN
 			msg = strings.TrimSpace(string(body))
 		}
 		return &RateLimitError{
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    fmt.Sprintf("%s %s HTTP 429: %s", providerName, operation, msg),
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -76,6 +77,9 @@ type PacerProvider interface {
 // cross-goroutine 429 cooldown synchronization, AIMD rate adaptation, and
 // optional concurrent transfer slot limiting.
 type AdaptivePacer struct {
+	unlimited       atomic.Bool
+	cooldownUntilNS atomic.Int64
+
 	mu             sync.Mutex
 	baseQPS        float64
 	currentQPS     float64
@@ -105,7 +109,7 @@ func NewAdaptivePacer(baseQPS float64, maxTransferSlots int) *AdaptivePacer {
 		slotCh = make(chan struct{}, maxTransferSlots)
 	}
 	nowFn := time.Now
-	return &AdaptivePacer{
+	p := &AdaptivePacer{
 		baseQPS:    baseQPS,
 		currentQPS: baseQPS,
 		burst:      burst,
@@ -114,6 +118,17 @@ func NewAdaptivePacer(baseQPS float64, maxTransferSlots int) *AdaptivePacer {
 		nowFn:      nowFn,
 		jitterFn:   JitterDuration,
 		slotCh:     slotCh,
+	}
+	p.unlimited.Store(baseQPS <= 0)
+	return p
+}
+
+func (p *AdaptivePacer) syncAtomicsLocked() {
+	p.unlimited.Store(p.currentQPS <= 0 && p.consecutive429 == 0)
+	if p.cooldownUntil.IsZero() {
+		p.cooldownUntilNS.Store(0)
+	} else {
+		p.cooldownUntilNS.Store(p.cooldownUntil.UnixNano())
 	}
 }
 
@@ -162,6 +177,7 @@ func (p *AdaptivePacer) UpdateBaseQPS(qps float64) {
 			p.burst = 0
 			p.tokens = 0
 		}
+		p.syncAtomicsLocked()
 		return
 	}
 	if p.currentQPS <= 0 || p.currentQPS > qps || p.consecutive429 == 0 {
@@ -172,6 +188,7 @@ func (p *AdaptivePacer) UpdateBaseQPS(qps float64) {
 		p.tokens = p.burst
 	}
 	p.last = p.nowFn()
+	p.syncAtomicsLocked()
 }
 
 // BaseQPS returns the configured baseline QPS.
@@ -203,16 +220,6 @@ func (p *AdaptivePacer) ConsecutiveRateLimits() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.consecutive429
-}
-
-// CooldownUntil returns the shared cooldown deadline, if any.
-func (p *AdaptivePacer) CooldownUntil() time.Time {
-	if p == nil {
-		return time.Time{}
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.cooldownUntil
 }
 
 // CooldownRemaining returns the remaining global cooldown duration (>= 0).
@@ -288,6 +295,12 @@ func (p *AdaptivePacer) Wait(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if p.unlimited.Load() {
+			cd := p.cooldownUntilNS.Load()
+			if cd == 0 || time.Now().UnixNano() >= cd {
+				return nil
+			}
 		}
 
 		p.mu.Lock()
@@ -414,13 +427,14 @@ func (p *AdaptivePacer) OnRateLimit(retryAfter time.Duration) time.Duration {
 	if deadline.After(p.cooldownUntil) {
 		p.cooldownUntil = deadline
 	}
+	p.syncAtomicsLocked()
 	return delay
 }
 
 // OnSuccess records a successful remote call, resetting consecutive 429 count
 // and gradually recovering currentQPS toward baseQPS via AIMD additive increase.
 func (p *AdaptivePacer) OnSuccess() {
-	if p == nil {
+	if p == nil || p.unlimited.Load() {
 		return
 	}
 	p.mu.Lock()
@@ -428,6 +442,7 @@ func (p *AdaptivePacer) OnSuccess() {
 
 	p.consecutive429 = 0
 	if p.currentQPS <= 0 || (p.baseQPS > 0 && p.currentQPS >= p.baseQPS) {
+		p.syncAtomicsLocked()
 		return
 	}
 	p.consecutiveOK++
@@ -457,6 +472,7 @@ func (p *AdaptivePacer) OnSuccess() {
 			p.burst = computeBurst(p.currentQPS)
 		}
 	}
+	p.syncAtomicsLocked()
 }
 
 func sleepPacer(ctx context.Context, d time.Duration) error {

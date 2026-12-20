@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestAuthorizedPathsAndSymlinkTraversalProtection(t *testing.T) {
@@ -443,4 +446,122 @@ func TestManagerListFoldersDisplayPathAndCache(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestDisplayPathCacheEnforcesMaxEntries(t *testing.T) {
+	mgr := NewManager(false, nil)
+	const total = displayPathCacheMaxEntries + 250
+	for i := 0; i < total; i++ {
+		mgr.storeDisplayPathCache("/sock", fmt.Sprintf("/vol1/dir-%d", i), fmt.Sprintf("/display/dir-%d", i), time.Minute)
+	}
+	mgr.displayPathMu.Lock()
+	gotLen := len(mgr.displayPathCache)
+	orderLen := mgr.displayPathOrder.Len()
+	mgr.displayPathMu.Unlock()
+	if gotLen > displayPathCacheMaxEntries {
+		t.Fatalf("displayPathCache len = %d, want <= %d", gotLen, displayPathCacheMaxEntries)
+	}
+	if orderLen != gotLen {
+		t.Fatalf("displayPathOrder len = %d, want %d", orderLen, gotLen)
+	}
+	if dp, ok := mgr.lookupDisplayPathCache("/sock", fmt.Sprintf("/vol1/dir-%d", total-1)); !ok || dp != fmt.Sprintf("/display/dir-%d", total-1) {
+		t.Fatalf("expected newest entry retained, got (%q, %v)", dp, ok)
+	}
+	if _, ok := mgr.lookupDisplayPathCache("/sock", "/vol1/dir-0"); ok {
+		t.Fatalf("expected oldest entry evicted")
+	}
+}
+
+func TestIsDirReadable(t *testing.T) {
+	base := t.TempDir()
+	emptyDir := filepath.Join(base, "empty")
+	nonEmptyDir := filepath.Join(base, "nonempty")
+	filePath := filepath.Join(base, "file.txt")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(nonEmptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyDir, "a"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !isDirReadable(emptyDir) {
+		t.Fatal("expected empty dir to be readable")
+	}
+	if !isDirReadable(nonEmptyDir) {
+		t.Fatal("expected non-empty dir to be readable")
+	}
+	if isDirReadable(filepath.Join(base, "missing")) {
+		t.Fatal("expected missing dir not to be readable")
+	}
+	if isDirReadable(filePath) {
+		t.Fatal("expected regular file not to be readable as dir")
+	}
+}
+
+func TestCheckOpenAPISocketAndToken(t *testing.T) {
+	t.Setenv("TRIM_API_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
+	t.Setenv("FNNAS_GATEWAY_SOCKET", "")
+	t.Setenv("TRIM_API_TOKEN", "  token-1  ")
+	t.Setenv("FNNAS_API_TOKEN", "  token-2  ")
+	if checkOpenAPISocket() {
+		t.Fatal("expected checkOpenAPISocket() = false when socket does not exist even with TRIM_API_TOKEN set")
+	}
+	if got := openAPIToken(); got != "token-1" {
+		t.Fatalf("openAPIToken() = %q, want %q", got, "token-1")
+	}
+	t.Setenv("TRIM_API_TOKEN", "   ")
+	if got := openAPIToken(); got != "token-2" {
+		t.Fatalf("openAPIToken() fallback = %q, want %q", got, "token-2")
+	}
+}
+
+func TestParseAccessiblePathsCommaHandling(t *testing.T) {
+	single := "/vol1/Photos, Videos"
+	if got := parseAccessiblePaths(single); len(got) != 1 || got[0] != single {
+		t.Fatalf("parseAccessiblePaths(%q) = %v, want single element", single, got)
+	}
+	if got := parseAccessiblePaths("/vol1/a,/vol2/b"); len(got) != 2 || got[0] != "/vol1/a" || got[1] != "/vol2/b" {
+		t.Fatalf("parseAccessiblePaths comma-abs = %v", got)
+	}
+	if got := parseAccessiblePaths("/vol1/a, /vol2/b"); len(got) != 2 || got[0] != "/vol1/a" || got[1] != "/vol2/b" {
+		t.Fatalf("parseAccessiblePaths comma-space-abs = %v", got)
+	}
+}
+
+func TestConvertDisplayPathSkipsNegativeCacheOnCancelledCtx(t *testing.T) {
+	var calls atomic.Int32
+	sockPath := startMockOpenAPIUnixServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"code":0,"data":[{"semanticPath":"/我的文件/OK"}]}`)
+	})
+	t.Setenv("TRIM_API_SOCKET", sockPath)
+	mgr := NewManager(false, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if dp := mgr.ConvertDisplayPath(ctx, "/vol1/test"); dp != "" {
+		t.Fatalf("expected empty display path on canceled ctx, got %q", dp)
+	}
+	if _, ok := mgr.lookupDisplayPathCache(sockPath, "/vol1/test"); ok {
+		t.Fatal("expected canceled ctx not to store negative cache entry")
+	}
+	if dp := mgr.ConvertDisplayPath(context.Background(), "/vol1/test"); dp != "/我的文件/OK" {
+		t.Fatalf("expected live lookup to succeed after canceled call, got %q", dp)
+	}
+}
+
+func TestOpenAPIRejectsOversizedResponse(t *testing.T) {
+	sockPath := startMockOpenAPIUnixServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"data":"`+strings.Repeat("a", maxOpenAPIResponseBytes+10)+`"}`)
+	})
+	_, err := ConvertPath(context.Background(), sockPath, "", "/vol1/big")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
 }

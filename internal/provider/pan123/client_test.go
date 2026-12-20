@@ -136,10 +136,10 @@ func TestOpenAPIRestartsExpiredMultipartCompletion(t *testing.T) {
 		SliceSize: 1 << 20, Servers: []string{server.URL}, DoneSlices: []int64{1, 2},
 	})
 	opts := UploadFileOptions{File: file, Size: int64(len(data)), ResumeStatePath: statePath}
-	if _, err := b.UploadFile(context.Background(), 0, "big.bin", opts, nil); err == nil || creates.Load() != 0 {
+	if _, err := b.UploadFile(context.Background(), 0, "big.bin", opts); err == nil || creates.Load() != 0 {
 		t.Fatalf("expected stale completion before creating a new session: %v", err)
 	}
-	result, err := b.UploadFile(context.Background(), 0, "big.bin", opts, nil)
+	result, err := b.UploadFile(context.Background(), 0, "big.bin", opts)
 	if err != nil || creates.Load() != 1 || result == nil || result.FID != 123 {
 		t.Fatalf("retry did not start a new session: %+v (%v)", result, err)
 	}

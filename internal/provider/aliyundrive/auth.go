@@ -214,20 +214,17 @@ func (c *Client) exchangeRefreshToken(ctx context.Context, refreshToken string) 
 	}
 	defer resp.Body.Close()
 
-	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter := provider.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
 
 	if isRateLimitStatus(resp.StatusCode) {
-		if c.pacer != nil {
-			c.pacer.OnRateLimit(retryAfter)
-		}
-		return "", "", time.Time{}, &provider.RateLimitError{
+		return "", "", time.Time{}, c.recordRateLimit(&provider.RateLimitError{
 			RetryAfter: retryAfter,
 			Message:    fmt.Sprintf("aliyundrive oauth refresh rate limited (http %d): %s", resp.StatusCode, scrubSecrets(strings.TrimSpace(string(rawResp)))),
-		}
+		})
 	}
 
 	var parsed oauthTokenResp
@@ -244,13 +241,10 @@ func (c *Client) exchangeRefreshToken(ctx context.Context, refreshToken string) 
 		errMsg = strings.TrimSpace(parsed.Text)
 	}
 	if isRateLimitText(errCode + " " + errMsg) {
-		if c.pacer != nil {
-			c.pacer.OnRateLimit(retryAfter)
-		}
-		return "", "", time.Time{}, &provider.RateLimitError{
+		return "", "", time.Time{}, c.recordRateLimit(&provider.RateLimitError{
 			RetryAfter: retryAfter,
 			Message:    fmt.Sprintf("aliyundrive oauth refresh rate limited (%s): %s", errCode, scrubSecrets(errMsg)),
-		}
+		})
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || errCode != "" {
 		if errMsg == "" {

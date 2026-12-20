@@ -120,10 +120,12 @@ func (c *Client) BatchDeleteIfUnchanged(ctx context.Context, reqs []provider.Bat
 				}
 				continue
 			}
+			targets := make([]string, 0, len(chunk))
 			for _, it := range chunk {
-				c.cache.invalidateSubtree(parentFID, parentRelPath(it.req.Path))
+				targets = append(targets, cleanRelPath(it.req.Path))
 				c.invalidateDownloadCache(it.entry.FID)
 			}
+			c.cache.invalidateSubtrees(parentFID, targets)
 		}
 	}
 	return errs
@@ -145,11 +147,65 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 	}
 	ctx = provider.WithFreshMetadata(ctx)
 
-	key := func(srcParent, dstParent int64) [2]int64 { return [2]int64{srcParent, dstParent} }
-	groups := make(map[[2]int64][]pan123MoveItem)
-	var order [][2]int64
+	dstGroups := make(map[int64][]pan123MoveItem)
+	var dstOrder []int64
 	dstFIDs := make(map[string]int64)
 	srcFIDs := make(map[string]string)
+	srcListings := make(map[int64]map[string]Entry)
+	srcListErr := make(map[int64]error)
+	dstNamesByFID := make(map[int64]map[string]struct{})
+	dstListErr := make(map[int64]error)
+
+	loadSrcByName := func(parentFID int64) (map[string]Entry, error) {
+		if err, failed := srcListErr[parentFID]; failed {
+			return nil, err
+		}
+		if byName, ok := srcListings[parentFID]; ok {
+			return byName, nil
+		}
+		entries, err := c.backend.ListDir(ctx, parentFID)
+		if err != nil {
+			mapped := mapError(err)
+			srcListErr[parentFID] = mapped
+			return nil, mapped
+		}
+		byName := make(map[string]Entry, len(entries))
+		for _, e := range entries {
+			if _, duplicate := byName[e.Name]; duplicate {
+				byName[e.Name] = Entry{}
+				continue
+			}
+			byName[e.Name] = e
+		}
+		srcListings[parentFID] = byName
+		return byName, nil
+	}
+
+	loadDstNames := func(dstParentFID int64) (map[string]struct{}, error) {
+		if err, failed := dstListErr[dstParentFID]; failed {
+			return nil, err
+		}
+		if names, ok := dstNamesByFID[dstParentFID]; ok {
+			return names, nil
+		}
+		if byName, ok := srcListings[dstParentFID]; ok {
+			names := make(map[string]struct{}, len(byName))
+			for name := range byName {
+				names[name] = struct{}{}
+			}
+			dstNamesByFID[dstParentFID] = names
+			return names, nil
+		}
+		entries, err := c.backend.ListDir(ctx, dstParentFID)
+		if err != nil {
+			mapped := mapError(err)
+			dstListErr[dstParentFID] = mapped
+			return nil, mapped
+		}
+		names := entryNameSet(entries)
+		dstNamesByFID[dstParentFID] = names
+		return names, nil
+	}
 
 	for i, req := range reqs {
 		cleanSrc := cleanRelPath(req.Src)
@@ -182,66 +238,40 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 			dstParentFID = fid
 			dstFIDs[dstParentRel] = fid
 		}
-		k := key(srcParentFID, dstParentFID)
-		if _, seen := groups[k]; !seen {
-			order = append(order, k)
-		}
-		groups[k] = append(groups[k], pan123MoveItem{idx: i, req: req})
-	}
-	for _, k := range order {
-		items := groups[k]
-		srcParentFID, dstParentFID := k[0], k[1]
-		srcEntries, err := c.backend.ListDir(ctx, srcParentFID)
+		srcByName, err := loadSrcByName(srcParentFID)
 		if err != nil {
-			mapped := mapError(err)
-			for _, it := range items {
-				out[it.idx].Err = mapped
-			}
+			out[i].Err = err
 			continue
 		}
-		byName := make(map[string]Entry, len(srcEntries))
-		for _, e := range srcEntries {
-			if _, duplicate := byName[e.Name]; duplicate {
-				byName[e.Name] = Entry{}
-				continue
-			}
-			byName[e.Name] = e
+		current, ok := srcByName[path.Base(cleanSrc)]
+		if !ok {
+			out[i].Err = provider.ErrNotFound
+			continue
 		}
-		var dstNames map[string]struct{}
-		if dstParentFID == srcParentFID {
-			dstNames = entryNameSet(srcEntries)
-		} else {
-			dstEntries, listErr := c.backend.ListDir(ctx, dstParentFID)
-			if listErr != nil {
-				mapped := mapError(listErr)
-				for _, it := range items {
-					out[it.idx].Err = mapped
-				}
-				continue
-			}
-			dstNames = entryNameSet(dstEntries)
+		if !provider.MatchesRemoteVersion(req.Expected, entryToRemoteEntry(current, req.Src)) {
+			out[i].Err = fmt.Errorf("%w: %q", provider.ErrRemoteChanged, req.Src)
+			continue
 		}
-		var submit []pan123MoveItem
-		for _, it := range items {
-			current, ok := byName[path.Base(cleanRelPath(it.req.Src))]
-			if !ok {
-				out[it.idx].Err = provider.ErrNotFound
-				continue
-			}
-			if !provider.MatchesRemoteVersion(it.req.Expected, entryToRemoteEntry(current, it.req.Src)) {
-				out[it.idx].Err = fmt.Errorf("%w: %q", provider.ErrRemoteChanged, it.req.Src)
-				continue
-			}
-			name := path.Base(it.req.Dst)
-			if _, occupied := dstNames[name]; occupied {
-				out[it.idx].Err = fmt.Errorf("%w: destination %q is no longer free", provider.ErrRemoteChanged, it.req.Dst)
-				continue
-			}
-			it.src = current
-			submit = append(submit, it)
-			dstNames[name] = struct{}{}
+		dstNames, err := loadDstNames(dstParentFID)
+		if err != nil {
+			out[i].Err = err
+			continue
 		}
-		for _, chunk := range chunkBatchMoves(submit) {
+		name := path.Base(cleanDst)
+		if _, occupied := dstNames[name]; occupied {
+			out[i].Err = fmt.Errorf("%w: destination %q is no longer free", provider.ErrRemoteChanged, req.Dst)
+			continue
+		}
+		dstNames[name] = struct{}{}
+		if _, seen := dstGroups[dstParentFID]; !seen {
+			dstOrder = append(dstOrder, dstParentFID)
+		}
+		dstGroups[dstParentFID] = append(dstGroups[dstParentFID], pan123MoveItem{idx: i, req: req, src: current})
+	}
+
+	for _, dstParentFID := range dstOrder {
+		items := dstGroups[dstParentFID]
+		for _, chunk := range chunkBatchMoves(items) {
 			batchEntries := make([]Entry, 0, len(chunk))
 			for _, it := range chunk {
 				batchEntries = append(batchEntries, it.src)
@@ -253,16 +283,23 @@ func (c *Client) BatchMoveIfUnchanged(ctx context.Context, reqs []provider.Batch
 				}
 				continue
 			}
+			srcTargetsByParent := make(map[int64][]string)
+			dstTargets := make([]string, 0, len(chunk))
 			for _, it := range chunk {
 				entry := it.req.Expected
 				entry.ParentID = strconv.FormatInt(dstParentFID, 10)
-				entry.Name = path.Base(it.req.Dst)
+				entry.Name = path.Base(cleanRelPath(it.req.Dst))
 				entry.RelPath = it.req.Dst
 				out[it.idx].Entry = entry
-				c.cache.invalidateSubtree(srcParentFID, parentRelPath(it.req.Src))
-				c.cache.invalidateSubtree(dstParentFID, parentRelPath(it.req.Dst))
+				srcParentFID, _ := strconv.ParseInt(strings.TrimSpace(it.req.Expected.ParentID), 10, 64)
+				srcTargetsByParent[srcParentFID] = append(srcTargetsByParent[srcParentFID], cleanRelPath(it.req.Src))
+				dstTargets = append(dstTargets, cleanRelPath(it.req.Dst))
 				c.invalidateDownloadCache(it.src.FID)
 			}
+			for srcParentFID, targets := range srcTargetsByParent {
+				c.cache.invalidateSubtrees(srcParentFID, targets)
+			}
+			c.cache.invalidateSubtrees(dstParentFID, dstTargets)
 		}
 	}
 	return out

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ const (
 	ModeBusiness       = "business"
 	businessDrivePath  = "/3rd/drive"
 	recoveryRetryDelay = 500 * time.Millisecond
+	defaultCacheTTL    = 10 * time.Second
+	maxCachedDirs      = 256
 )
 
 var errTaskDuplicated = errors.New("wps file task duplicated")
@@ -105,6 +108,15 @@ type Client struct {
 
 	mkdirMu sync.Mutex
 
+	cacheMu          sync.Mutex
+	cacheGen         uint64
+	cacheTTL         time.Duration
+	cacheMaxDirs     int
+	now              func() time.Time
+	groupCache       []Group
+	groupCacheExpire time.Time
+	dirCache         map[dirCacheKey]cachedDir
+
 	resolveMu sync.Mutex
 	resolved  bool
 	stateMu   sync.RWMutex
@@ -113,6 +125,16 @@ type Client struct {
 	userID    int64
 	isCompany bool
 	isPlus    bool
+}
+
+type dirCacheKey struct {
+	groupID  int64
+	parentID int64
+}
+
+type cachedDir struct {
+	nodes    []node
+	expireAt time.Time
 }
 
 var (
@@ -130,6 +152,10 @@ type loginState struct {
 	IsPlus           bool   `json:"is_plus"`
 	LoginMode        string `json:"loginmode"`
 	UserID           int64  `json:"userid"`
+}
+
+func (s *loginState) apiEnvelope() apiResult {
+	return apiResult{Result: s.Result, Msg: s.Msg}
 }
 
 // Group is a top-level WPS drive space (personal cloud, team space, etc.).
@@ -225,6 +251,9 @@ func NewClient(opts provider.WPSOptions) (*Client, error) {
 		pacer:           pacer,
 		qps:             qps,
 		session:         session,
+		cacheTTL:        defaultCacheTTL,
+		cacheMaxDirs:    maxCachedDirs,
+		dirCache:        make(map[dirCacheKey]cachedDir),
 	}, nil
 }
 
@@ -282,12 +311,124 @@ func (c *Client) UpdateCookie(cookie string) {
 	defer c.resolveMu.Unlock()
 	if c.session.ReplaceCookie(normalized) {
 		c.resolved = false
+		c.invalidateAllCaches()
+	}
+}
+
+func (c *Client) cacheNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) effectiveCacheTTL() time.Duration {
+	if c.cacheTTL > 0 {
+		return c.cacheTTL
+	}
+	return defaultCacheTTL
+}
+
+func (c *Client) currentCacheGen() uint64 {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	return c.cacheGen
+}
+
+func (c *Client) invalidateAllCaches() {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.cacheGen++
+	c.groupCache = nil
+	c.groupCacheExpire = time.Time{}
+	clear(c.dirCache)
+}
+
+func (c *Client) invalidateDirCache(groupID, parentID int64) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.cacheGen++
+	delete(c.dirCache, dirCacheKey{groupID: groupID, parentID: parentID})
+}
+
+func (c *Client) invalidateGroupDirs(groupID int64) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.cacheGen++
+	for key := range c.dirCache {
+		if key.groupID == groupID {
+			delete(c.dirCache, key)
+		}
+	}
+}
+
+func (c *Client) cachedDirNodes(groupID, parentID int64, fresh bool) ([]node, bool) {
+	if fresh {
+		return nil, false
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	key := dirCacheKey{groupID: groupID, parentID: parentID}
+	cached, ok := c.dirCache[key]
+	if !ok {
+		return nil, false
+	}
+	if !c.cacheNow().Before(cached.expireAt) {
+		delete(c.dirCache, key)
+		return nil, false
+	}
+	return slices.Clone(cached.nodes), true
+}
+
+func (c *Client) cacheDirNodesIfUnchanged(gen uint64, groupID, parentID int64, nodes []node) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.cacheGen != gen {
+		return
+	}
+	if c.dirCache == nil {
+		c.dirCache = make(map[dirCacheKey]cachedDir)
+	}
+	now := c.cacheNow()
+	maxDirs := c.cacheMaxDirs
+	if maxDirs <= 0 {
+		maxDirs = maxCachedDirs
+	}
+	key := dirCacheKey{groupID: groupID, parentID: parentID}
+	if _, exists := c.dirCache[key]; !exists && len(c.dirCache) >= maxDirs {
+		var oldestKey dirCacheKey
+		var oldestExp time.Time
+		hasOldest := false
+		for k, v := range c.dirCache {
+			if !now.Before(v.expireAt) {
+				delete(c.dirCache, k)
+				continue
+			}
+			if !hasOldest || v.expireAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expireAt
+				hasOldest = true
+			}
+		}
+		if len(c.dirCache) >= maxDirs && hasOldest {
+			delete(c.dirCache, oldestKey)
+		}
+	}
+	c.dirCache[key] = cachedDir{
+		nodes:    slices.Clone(nodes),
+		expireAt: now.Add(c.effectiveCacheTTL()),
 	}
 }
 
 type apiResult struct {
 	Result string `json:"result"`
 	Msg    string `json:"msg"`
+}
+
+func (r apiResult) apiEnvelope() apiResult { return r }
+
+type envelopeGetter interface {
+	apiEnvelope() apiResult
 }
 
 type apiError struct {
@@ -365,7 +506,7 @@ func (c *Client) fetchLogin(ctx context.Context) (loginState, error) {
 	return state, nil
 }
 
-func (c *Client) applyLoginLocked(state loginState) {
+func (c *Client) applyLoginLocked(state loginState) error {
 	personal := c.configuredMode == ModePersonal
 	if c.configuredMode == ModeAuto {
 		personal = !state.IsCompanyAccount
@@ -373,6 +514,10 @@ func (c *Client) applyLoginLocked(state loginState) {
 	companyID := state.CurrentCompanyID
 	if companyID == 0 {
 		companyID = state.CompanyID
+	}
+	if !personal && companyID == 0 {
+		c.resolved = false
+		return fmt.Errorf("%w: WPS 企业账号缺少 company_id，请确认企业空间已激活", provider.ErrAuthExpired)
 	}
 	c.stateMu.Lock()
 	c.personal = personal
@@ -382,6 +527,7 @@ func (c *Client) applyLoginLocked(state loginState) {
 	c.isPlus = state.IsPlus
 	c.stateMu.Unlock()
 	c.resolved = true
+	return nil
 }
 
 func (c *Client) ensureMode(ctx context.Context) error {
@@ -394,11 +540,7 @@ func (c *Client) ensureMode(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.applyLoginLocked(state)
-	if !c.personal && c.companyID == 0 {
-		return fmt.Errorf("%w: WPS 企业账号缺少 company_id，请确认企业空间已激活", provider.ErrAuthExpired)
-	}
-	return nil
+	return c.applyLoginLocked(state)
 }
 
 func (c *Client) isPersonal() bool {
@@ -484,8 +626,19 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(data), []byte("\ufeff")))
 	var envelope apiResult
 	var decodeErr error
-	if len(trimmed) > 0 {
-		decodeErr = json.Unmarshal(trimmed, &envelope)
+	outDecoded := false
+	if len(trimmed) > 0 && trimmed[0] != '<' {
+		if out != nil {
+			if getter, ok := out.(envelopeGetter); ok {
+				decodeErr = json.Unmarshal(trimmed, out)
+				outDecoded = true
+				envelope = getter.apiEnvelope()
+			} else {
+				decodeErr = json.Unmarshal(trimmed, &envelope)
+			}
+		} else {
+			decodeErr = json.Unmarshal(trimmed, &envelope)
+		}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return c.rateLimitError(resp, firstNonEmpty(envelope.Msg, "WPS API 触发限频"))
@@ -516,8 +669,10 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body, out 
 		if len(trimmed) == 0 {
 			return errors.New("WPS 响应为空")
 		}
-		if err := json.Unmarshal(trimmed, out); err != nil {
-			return fmt.Errorf("解析 WPS 响应: %w", err)
+		if !outDecoded {
+			if err := json.Unmarshal(trimmed, out); err != nil {
+				return fmt.Errorf("解析 WPS 响应: %w", err)
+			}
 		}
 	}
 	c.session.Rotate(generation, resp.Cookies())
@@ -542,8 +697,7 @@ func (c *Client) Verify(ctx context.Context) (VerifyResult, error) {
 	c.resolveMu.Lock()
 	state, err := c.fetchLogin(ctx)
 	if err == nil {
-		c.applyLoginLocked(state)
-		err = c.modeErrorLocked()
+		err = c.applyLoginLocked(state)
 	}
 	result := VerifyResult{
 		Mode:             c.accountModeLocked(),
@@ -557,19 +711,12 @@ func (c *Client) Verify(ctx context.Context) (VerifyResult, error) {
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	groups, err := c.listGroups(ctx)
+	groups, err := c.listGroups(provider.WithFreshMetadata(ctx))
 	if err != nil {
 		return VerifyResult{}, err
 	}
 	result.Groups = groups
 	return result, nil
-}
-
-func (c *Client) modeErrorLocked() error {
-	if !c.personal && c.companyID == 0 {
-		return fmt.Errorf("%w: WPS 企业账号缺少 company_id，请确认企业空间已激活", provider.ErrAuthExpired)
-	}
-	return nil
 }
 
 func (c *Client) accountModeLocked() string {
@@ -583,10 +730,21 @@ func (c *Client) listGroups(ctx context.Context) ([]Group, error) {
 	if err := c.ensureMode(ctx); err != nil {
 		return nil, err
 	}
+	fresh := provider.FreshMetadataRequired(ctx)
+	if !fresh {
+		c.cacheMu.Lock()
+		if len(c.groupCache) > 0 && c.cacheNow().Before(c.groupCacheExpire) {
+			cached := slices.Clone(c.groupCache)
+			c.cacheMu.Unlock()
+			return cached, nil
+		}
+		c.cacheMu.Unlock()
+	}
+	gen := c.currentCacheGen()
 	var groups []Group
 	var err error
 	if c.isPersonal() {
-		groups, err = c.listPersonalGroups(ctx)
+		groups, err = c.listDriveGroups(ctx)
 	} else {
 		groups, err = c.listBusinessGroups(ctx)
 		if err != nil && errors.Is(err, provider.ErrNotFound) {
@@ -610,27 +768,17 @@ func (c *Client) listGroups(ctx context.Context) ([]Group, error) {
 		seenIDs[group.ID] = true
 		seenNames[group.Name] = true
 	}
-	return groups, nil
-}
-
-func (c *Client) listPersonalGroups(ctx context.Context) ([]Group, error) {
-	var response struct {
-		Groups []struct {
-			ID   int64  `json:"id"`
-			Name string `json:"name"`
-		} `json:"groups"`
+	c.cacheMu.Lock()
+	if c.cacheGen == gen {
+		c.groupCache = slices.Clone(groups)
+		c.groupCacheExpire = c.cacheNow().Add(c.effectiveCacheTTL())
 	}
-	if err := c.doJSON(ctx, http.MethodGet, c.driveURL("/api/v3/groups"), nil, &response); err != nil {
-		return nil, err
-	}
-	groups := make([]Group, 0, len(response.Groups))
-	for _, group := range response.Groups {
-		groups = append(groups, Group{ID: group.ID, Name: group.Name})
-	}
+	c.cacheMu.Unlock()
 	return groups, nil
 }
 
 type groupListResponse struct {
+	apiResult
 	Groups []struct {
 		GroupID int64  `json:"group_id"`
 		ID      int64  `json:"id"`

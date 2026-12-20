@@ -2,6 +2,7 @@ package guangyapan
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -27,9 +28,10 @@ const (
 	defaultUserAgent      = "GuangShanYun/1.0.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Electron/38.0.0 Safari/537.36"
 	maxJSONResponseSize   = 8 << 20
 	tokenRefreshWindow    = 5 * time.Minute
-	defaultTaskTimeout    = 5 * time.Minute
-	defaultUploadPartSize = int64(1 << 20)
-	defaultCacheTTL       = 30 * time.Second
+	defaultTaskTimeout      = 5 * time.Minute
+	defaultUploadPartSize   = int64(1 << 20)
+	defaultCacheTTL         = 30 * time.Second
+	defaultDirCacheCapacity = 1024
 )
 
 // Options configures the GuangYaPan client.
@@ -65,9 +67,12 @@ type authState struct {
 	expiresAt    time.Time
 }
 
-type cachedPathEntry struct {
-	entry    provider.RemoteEntry
+type cachedDir struct {
+	byName   map[string]provider.RemoteEntry
+	complete bool
 	expireAt time.Time
+	gen      uint64
+	orderEl  *list.Element
 }
 
 // Client implements provider.Backend for GuangYaPan.
@@ -91,16 +96,20 @@ type Client struct {
 	onCredentialUpdate func(map[string]string) error
 	skipRefresh        bool
 	auth               authState
-	authMu             sync.Mutex
+	authMu             sync.RWMutex
+	refreshMu          sync.Mutex
 	rootMu             sync.Mutex
 
-	cacheMu   sync.Mutex
-	cacheGen  uint64
-	cacheTTL  time.Duration
-	pathCache map[string]cachedPathEntry
-	now       func() time.Time
+	cacheMu  sync.Mutex
+	cacheTTL time.Duration
+	maxDirs  int
+	dirCache map[string]*cachedDir
+	dirOrder *list.List
+	dirGens  map[string]uint64
+	now      func() time.Time
 
-	uploader ossUploader
+	uploader     ossUploader
+	uploaderOnce sync.Once
 }
 
 var (
@@ -187,9 +196,6 @@ func NewClient(opts Options) (*Client, error) {
 		pacer = provider.NewAdaptivePacer(qps, max(concurrency*2, 4))
 	}
 	tokenType := "Bearer"
-	if accessToken == "" && refreshToken != "" {
-		tokenType = "Bearer"
-	}
 	client := &Client{
 		apiBaseURL:         apiBaseURL,
 		accountBaseURL:     accountBaseURL,
@@ -207,8 +213,12 @@ func NewClient(opts Options) (*Client, error) {
 		onCredentialUpdate: opts.OnCredentialUpdate,
 		skipRefresh:        opts.SkipCredentialRefresh,
 		cacheTTL:           defaultCacheTTL,
-		pathCache:          make(map[string]cachedPathEntry),
+		maxDirs:            defaultDirCacheCapacity,
+		dirCache:           make(map[string]*cachedDir),
+		dirOrder:           list.New(),
+		dirGens:            make(map[string]uint64),
 		now:                time.Now,
+		uploader:           newAliyunOSSUploader(httpClient, pacer),
 		auth: authState{
 			accessToken:  accessToken,
 			refreshToken: refreshToken,
@@ -376,17 +386,27 @@ func (c *Client) apiHeaders(token string) http.Header {
 }
 
 func (c *Client) authorizationScheme() string {
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
 	if strings.EqualFold(c.auth.tokenType, "bearer") || strings.TrimSpace(c.auth.tokenType) == "" {
 		return "Bearer"
 	}
 	return strings.TrimSpace(c.auth.tokenType)
 }
 
-// postAPI performs the HTTP request and auth refresh only. Business codes are
-// validated by checkOK.
-func (c *Client) postAPI(ctx context.Context, path string, body any) (*apiEnvelope, error) {
+func (c *Client) getUploader() ossUploader {
+	if c.uploader != nil {
+		return c.uploader
+	}
+	c.uploaderOnce.Do(func() {
+		if c.uploader == nil {
+			c.uploader = newAliyunOSSUploader(c.http(), c.pacer)
+		}
+	})
+	return c.uploader
+}
+
+func (c *Client) doAuthedJSON(ctx context.Context, baseURL, method, path string, body any, buildHeaders func(token string) http.Header, parse func(rawBody []byte) error, rateLimitMsg string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -395,42 +415,42 @@ func (c *Client) postAPI(ctx context.Context, path string, body any) (*apiEnvelo
 		var err error
 		bodyBytes, err = json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	fullURL := strings.TrimRight(c.apiBaseURL, "/") + "/" + strings.TrimLeft(path, "/")
-	operation := "POST " + path
+	fullURL := strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(path, "/")
+	operation := method + " " + path
 
 	rejected := ""
 	refreshed := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := c.waitPacer(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		token, err := c.tokenForRequest(ctx, rejected)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var reader io.Reader
 		if bodyBytes != nil {
 			reader = bytes.NewReader(bodyBytes)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, reader)
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, reader)
 		if err != nil {
-			return nil, errors.New("光鸭云盘请求地址无效")
+			return errors.New("光鸭云盘请求地址无效")
 		}
-		req.Header = c.apiHeaders(token)
+		req.Header = buildHeaders(token)
 		if bodyBytes != nil {
 			req.ContentLength = int64(len(bodyBytes))
 		}
 		resp, err := c.http().Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("光鸭云盘请求失败: %w", unwrapURLError(err))
+			return fmt.Errorf("光鸭云盘请求失败: %w", unwrapURLError(err))
 		}
 		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseSize))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("读取光鸭云盘响应失败: %w", readErr)
+			return fmt.Errorf("读取光鸭云盘响应失败: %w", readErr)
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -439,35 +459,50 @@ func (c *Client) postAPI(ctx context.Context, path string, body any) (*apiEnvelo
 				rejected = token
 				if err := c.refreshAccessToken(ctx, rejected); err != nil {
 					apiErr := newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
-					return nil, fmt.Errorf("%w: %w", apiErr, err)
+					return fmt.Errorf("%w: %w", apiErr, err)
 				}
 				continue
 			}
-			apiErr := newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
-			return nil, apiErr
+			return newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			apiErr := newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
 			if apiErr.Msg == "" {
-				apiErr.Msg = "请求被限频"
+				apiErr.Msg = rateLimitMsg
 			}
 			c.pacerRateLimit(apiErr.RetryAfter)
-			return nil, apiErr
+			return apiErr
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
+			return newHTTPAPIError(resp.StatusCode, resp.Header, rawBody, operation)
 		}
-
-		env := &apiEnvelope{}
-		if trimmed := bytes.TrimSpace(rawBody); len(trimmed) > 0 {
-			if err := json.Unmarshal(trimmed, env); err != nil {
-				return nil, fmt.Errorf("解析光鸭云盘响应失败: %w", err)
+		if parse != nil {
+			if err := parse(rawBody); err != nil {
+				return err
 			}
 		}
 		c.pacerSuccess()
-		return env, nil
+		return nil
 	}
-	return nil, fmt.Errorf("%w: 光鸭云盘认证重试次数过多", provider.ErrAuthExpired)
+	return fmt.Errorf("%w: 光鸭云盘认证重试次数过多", provider.ErrAuthExpired)
+}
+
+// postAPI performs the HTTP request and auth refresh only. Business codes are
+// validated by checkOK.
+func (c *Client) postAPI(ctx context.Context, path string, body any) (*apiEnvelope, error) {
+	env := &apiEnvelope{}
+	err := c.doAuthedJSON(ctx, c.apiBaseURL, http.MethodPost, path, body, c.apiHeaders, func(rawBody []byte) error {
+		if trimmed := bytes.TrimSpace(rawBody); len(trimmed) > 0 {
+			if err := json.Unmarshal(trimmed, env); err != nil {
+				return fmt.Errorf("解析光鸭云盘响应失败: %w", err)
+			}
+		}
+		return nil
+	}, "请求被限频")
+	if err != nil {
+		return nil, err
+	}
+	return env, nil
 }
 
 func unwrapURLError(err error) error {

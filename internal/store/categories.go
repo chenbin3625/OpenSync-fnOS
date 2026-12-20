@@ -23,10 +23,11 @@ func encodeExcludedCategories(t *SyncTask) (string, error) {
 // decodeExcludedCategories reads the JSON column leniently: unknown IDs from a
 // newer build are dropped so an older binary still loads the task.
 func decodeExcludedCategories(raw string) []string {
-	var ids []string
-	if raw != "" {
-		_ = json.Unmarshal([]byte(raw), &ids)
+	if raw == "" || raw == "[]" {
+		return []string{}
 	}
+	var ids []string
+	_ = json.Unmarshal([]byte(raw), &ids)
 	valid := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if filecategory.IsValid(id) {

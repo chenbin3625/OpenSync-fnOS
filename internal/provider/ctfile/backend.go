@@ -81,6 +81,22 @@ func (item listItem) entry(parentID, dir string, folderList bool) (provider.Remo
 }
 
 func (c *Client) list(ctx context.Context, folderID, dir string, dirsOnly bool) ([]provider.RemoteEntry, error) {
+	if !provider.FreshMetadataRequired(ctx) {
+		if cached, ok := c.cache.getDir(folderID, dirsOnly); ok {
+			return cached, nil
+		}
+	}
+	entries, err := c.listRaw(ctx, folderID, dir, dirsOnly)
+	if err != nil {
+		return nil, err
+	}
+	if !provider.FreshMetadataRequired(ctx) {
+		c.cache.setDir(folderID, dir, dirsOnly, entries)
+	}
+	return entries, nil
+}
+
+func (c *Client) listRaw(ctx context.Context, folderID, dir string, dirsOnly bool) ([]provider.RemoteEntry, error) {
 	entries := make([]provider.RemoteEntry, 0)
 	byID := make(map[string]provider.RemoteEntry)
 	byName := make(map[string]string)
@@ -162,33 +178,90 @@ func child(entries []provider.RemoteEntry, name string) provider.RemoteEntry {
 	return provider.RemoteEntry{}
 }
 
+func parentAncestors(dir string) []string {
+	clean := strings.Trim(path.Clean("/"+dir), "/")
+	if clean == "" || clean == "." {
+		return nil
+	}
+	parts := strings.Split(clean, "/")
+	out := make([]string, 0, len(parts))
+	out = append(out, "")
+	cur := ""
+	for i := 0; i < len(parts)-1; i++ {
+		if cur == "" {
+			cur = parts[i]
+		} else {
+			cur += "/" + parts[i]
+		}
+		out = append(out, cur)
+	}
+	return out
+}
+
 func (c *Client) resolveDir(ctx context.Context, dir string, create bool) (provider.RemoteEntry, error) {
+	if create && dir != "" {
+		unlock := c.lockParents(parentAncestors(dir)...)
+		defer unlock()
+	}
+	return c.resolveDirLocked(ctx, dir, create)
+}
+
+func (c *Client) resolveDirLocked(ctx context.Context, dir string, create bool) (provider.RemoteEntry, error) {
 	parent := provider.RemoteEntry{RemoteID: c.rootID, Name: "/", IsDir: true}
 	if dir == "" {
 		return parent, nil
 	}
-	for name := range strings.SplitSeq(dir, "/") {
-		entries, err := c.list(ctx, parent.RemoteID, parent.RelPath, true)
-		if err != nil {
-			return provider.RemoteEntry{}, err
+	fresh := provider.FreshMetadataRequired(ctx)
+	if !fresh {
+		if cached, ok := c.cache.getPath(dir); ok {
+			return cached, nil
 		}
-		entry := child(entries, name)
-		if entry.RemoteID == "" {
-			if !create {
-				return provider.RemoteEntry{}, fmt.Errorf("%w: %q", provider.ErrNotFound, dir)
+	}
+	for name := range strings.SplitSeq(dir, "/") {
+		nextRel := path.Join(parent.RelPath, name)
+		if !fresh {
+			if cached, ok := c.cache.getPath(nextRel); ok {
+				parent = cached
+				continue
 			}
-			// Check for a file at this path before creating a folder of the same name.
-			entries, err = c.list(ctx, parent.RemoteID, parent.RelPath, false)
-			if err != nil {
-				return provider.RemoteEntry{}, err
+		}
+		var (
+			entry provider.RemoteEntry
+			err   error
+		)
+		if create {
+			entries, listErr := c.list(ctx, parent.RemoteID, parent.RelPath, true)
+			if listErr != nil {
+				return provider.RemoteEntry{}, listErr
 			}
 			entry = child(entries, name)
 			if entry.RemoteID == "" {
-				entry, err = c.createDir(ctx, parent, name)
-				if err != nil {
-					return provider.RemoteEntry{}, err
+				// Check for a file at this path before creating a folder of the same name.
+				entries, listErr = c.listRaw(ctx, parent.RemoteID, parent.RelPath, false)
+				if listErr != nil {
+					return provider.RemoteEntry{}, listErr
+				}
+				entry = child(entries, name)
+				if entry.RemoteID == "" {
+					entry, err = c.createDir(ctx, parent, name)
+					if err == nil {
+						c.cache.invalidateDir(parent.RemoteID, parent.RelPath)
+						c.cache.setPath(nextRel, entry)
+					}
 				}
 			}
+		} else {
+			entries, listErr := c.list(ctx, parent.RemoteID, parent.RelPath, true)
+			if listErr != nil {
+				return provider.RemoteEntry{}, listErr
+			}
+			entry = child(entries, name)
+			if entry.RemoteID == "" {
+				return provider.RemoteEntry{}, fmt.Errorf("%w: %q", provider.ErrNotFound, dir)
+			}
+		}
+		if err != nil {
+			return provider.RemoteEntry{}, err
 		}
 		if !entry.IsDir {
 			return provider.RemoteEntry{}, fmt.Errorf("城通网盘路径 %q 已被文件占用", entry.RelPath)
@@ -251,8 +324,6 @@ func (c *Client) Mkdir(ctx context.Context, remote string) (provider.RemoteEntry
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
-	c.mutationMu.Lock()
-	defer c.mutationMu.Unlock()
 	return c.resolveDir(ctx, rel, true)
 }
 
@@ -303,6 +374,7 @@ func (c *Client) Open(ctx context.Context, remote string, offset int64) (io.Read
 		c.pacer.OnSuccess()
 		return resp.Body, nil
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests:

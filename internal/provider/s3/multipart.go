@@ -36,7 +36,7 @@ func (c *Client) createMultipartUpload(ctx context.Context, key string) (string,
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, readErr := readResponseBody(resp, 256<<10)
 	if readErr != nil {
 		return "", fmt.Errorf("s3: read CreateMultipartUpload response: %w", readErr)
 	}
@@ -52,7 +52,10 @@ func (c *Client) createMultipartUpload(ctx context.Context, key string) (string,
 
 func (c *Client) listParts(ctx context.Context, key, uploadID string) (map[int]string, bool, error) {
 	parts := make(map[int]string)
+	seenMarkers := make(map[string]struct{})
 	marker := ""
+	prevMarkerNum := 0
+	prevMaxPart := 0
 	for {
 		q := url.Values{"uploadId": {uploadID}}
 		if marker != "" {
@@ -62,7 +65,7 @@ func (c *Client) listParts(ctx context.Context, key, uploadID string) (map[int]s
 		if err != nil {
 			return nil, false, err
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		body, readErr := readResponseBody(resp, 4<<20)
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, false, fmt.Errorf("s3: read ListParts response: %w", readErr)
@@ -82,23 +85,44 @@ func (c *Client) listParts(ctx context.Context, key, uploadID string) (map[int]s
 		if err := xml.Unmarshal(body, &parsed); err != nil {
 			return nil, false, fmt.Errorf("s3: decode ListParts XML: %w", err)
 		}
+		pageMaxPart := 0
 		for _, p := range parsed.Parts {
 			if p.PartNumber > 0 && strings.TrimSpace(p.ETag) != "" {
 				parts[p.PartNumber] = strings.TrimSpace(p.ETag)
+			}
+			if p.PartNumber > pageMaxPart {
+				pageMaxPart = p.PartNumber
 			}
 		}
 		if !parsed.IsTruncated {
 			break
 		}
-		if strings.TrimSpace(parsed.NextPartNumberMarker) == "" {
+		nextMarker := strings.TrimSpace(parsed.NextPartNumberMarker)
+		if nextMarker == "" {
 			return nil, false, errors.New("s3: ListParts truncated response missing part marker")
 		}
-		marker = strings.TrimSpace(parsed.NextPartNumberMarker)
+		if _, exists := seenMarkers[nextMarker]; exists {
+			return nil, false, errors.New("s3: ListParts returned a repeated part marker")
+		}
+		if nextNum, err := strconv.Atoi(nextMarker); err == nil {
+			if nextNum <= prevMarkerNum {
+				return nil, false, errors.New("s3: ListParts part marker did not advance")
+			}
+			prevMarkerNum = nextNum
+		}
+		if pageMaxPart > 0 && pageMaxPart <= prevMaxPart {
+			return nil, false, errors.New("s3: ListParts part numbers did not advance")
+		}
+		if pageMaxPart > prevMaxPart {
+			prevMaxPart = pageMaxPart
+		}
+		seenMarkers[nextMarker] = struct{}{}
+		marker = nextMarker
 	}
 	return parts, true, nil
 }
 
-func (c *Client) uploadPart(ctx context.Context, key, uploadID string, partNumber int, data []byte) (string, error) {
+func (c *Client) uploadPart(ctx context.Context, key, uploadID string, partNumber int, data []byte, payloadSHA256 string) (string, error) {
 	q := url.Values{
 		"partNumber": {strconv.Itoa(partNumber)},
 		"uploadId":   {uploadID},
@@ -107,12 +131,12 @@ func (c *Client) uploadPart(ctx context.Context, key, uploadID string, partNumbe
 	headers := map[string]string{
 		"Content-MD5": base64.StdEncoding.EncodeToString(sum[:]),
 	}
-	resp, err := c.doRequest(ctx, http.MethodPut, key, q, data, headers)
+	resp, err := c.doRequestWithHash(ctx, http.MethodPut, key, q, data, payloadSHA256, headers)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, _ := readResponseBody(resp, 256<<10)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", c.parseErrorResponse(fmt.Sprintf("UploadPart(%d)", partNumber), resp, body)
 	}
@@ -162,7 +186,7 @@ func (c *Client) completeMultipartUploadWithHeaders(ctx context.Context, key, up
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	body, readErr := readResponseBody(resp, 512<<10)
 	if readErr != nil {
 		return "", fmt.Errorf("s3: read CompleteMultipartUpload response: %w", readErr)
 	}
@@ -384,6 +408,10 @@ func (c *Client) uploadSeekableMultipart(
 	numParts := int((fileSize + partSize - 1) / partSize)
 	partETags := make(map[int]string, numParts)
 	missing := make([]int, 0, numParts)
+	var (
+		verifyDigest = sha256.New()
+		verifyBuf    []byte
+	)
 	for pn := 1; pn <= numParts; pn++ {
 		etag := existingParts[pn]
 		if saved, ok := resume.Parts[pn]; ok && etag != "" && saved.ETag == etag {
@@ -391,11 +419,18 @@ func (c *Client) uploadSeekableMultipart(
 				return "", err
 			}
 			length := partByteLen(fileSize, partSize, pn)
-			digest := sha256.New()
-			if _, err := io.CopyN(digest, io.NewSectionReader(ra, int64(pn-1)*partSize, length), length); err != nil {
+			if verifyBuf == nil {
+				verifyBuf = make([]byte, 32<<10)
+			}
+			verifyDigest.Reset()
+			copied, err := io.CopyBuffer(verifyDigest, io.NewSectionReader(ra, int64(pn-1)*partSize, length), verifyBuf)
+			if err != nil || copied != length {
+				if err == nil {
+					err = io.ErrUnexpectedEOF
+				}
 				return "", fmt.Errorf("s3: verify resumable part %d: %w", pn, err)
 			}
-			if hex.EncodeToString(digest.Sum(nil)) == saved.SHA256 {
+			if hex.EncodeToString(verifyDigest.Sum(nil)) == saved.SHA256 {
 				partETags[pn] = etag
 				continue
 			}
@@ -417,9 +452,12 @@ func (c *Client) uploadSeekableMultipart(
 		close(partCh)
 
 		var (
-			mu       sync.Mutex
-			firstErr error
-			wg       sync.WaitGroup
+			mu          sync.Mutex
+			saveMu      sync.Mutex
+			resumeGen   uint64
+			savedGen    uint64
+			firstErr    error
+			wg          sync.WaitGroup
 		)
 		setErr := func(err error) {
 			mu.Lock()
@@ -454,26 +492,44 @@ func (c *Client) uploadSeekableMultipart(
 						setErr(fmt.Errorf("s3: read part %d: %w", pn, err))
 						return
 					}
-					etag, err := c.uploadPart(uploadCtx, key, uploadID, pn, buf)
+					var partSHA string
+					if resumePath != "" {
+						if len(buf) == 0 {
+							partSHA = emptyPayloadSHA256
+						} else {
+							partSHA = sha256Hex(buf)
+						}
+					}
+					etag, err := c.uploadPart(uploadCtx, key, uploadID, pn, buf, partSHA)
+					release()
 					if err != nil {
-						release()
 						setErr(err)
 						return
 					}
-					var partSHA string
-					if resumePath != "" {
-						partSHA = sha256Hex(buf)
-					}
-					release()
+					var (
+						snapshot    s3ResumeRecord
+						snapshotGen uint64
+					)
 					mu.Lock()
 					partETags[pn] = etag
 					if resumePath != "" {
 						resume.Parts[pn] = s3ResumePart{ETag: etag, SHA256: partSHA}
 						resume.UpdatedAt = c.now().UTC().Unix()
-						// If the checkpoint cannot be written, a retry will upload unverified parts again.
-						_ = saveResumeRecord(resumePath, resume)
+						resumeGen++
+						snapshotGen = resumeGen
+						snapshot = resume
+						snapshot.Parts = maps.Clone(resume.Parts)
 					}
 					mu.Unlock()
+					if resumePath != "" {
+						saveMu.Lock()
+						if snapshotGen >= savedGen {
+							savedGen = snapshotGen
+							// If the checkpoint cannot be written, a retry will upload unverified parts again.
+							_ = saveResumeRecord(resumePath, snapshot)
+						}
+						saveMu.Unlock()
+					}
 				}
 			}()
 		}
@@ -590,7 +646,7 @@ func (c *Client) uploadStreaming(ctx context.Context, key string, r io.Reader, d
 					job.release()
 					continue
 				}
-				etag, upErr := c.uploadPart(uploadCtx, key, uploadID, job.partNum, job.data)
+				etag, upErr := c.uploadPart(uploadCtx, key, uploadID, job.partNum, job.data, "")
 				job.release()
 				if upErr != nil {
 					setErr(upErr)

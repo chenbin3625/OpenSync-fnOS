@@ -2,12 +2,12 @@ package engine
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"hash"
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -18,8 +18,12 @@ import (
 // BandwidthLimiter implements a thread-safe, context-aware token bucket rate limiter
 // in bytes/sec that can be shared across concurrent transfers and dynamically reconfigured.
 type BandwidthLimiter struct {
+	rateBPSAtomic  atomic.Int64
+	maxChunkAtomic atomic.Int64
+
 	mu      sync.Mutex
 	rateBPS float64
+	rateGen uint64
 	burst   float64
 	tokens  float64
 	last    time.Time
@@ -44,15 +48,25 @@ func (e *Executor) refreshBandwidth(ctx context.Context) {
 	}
 }
 
+func (e *Executor) hasActiveTransfers() bool {
+	if e.activeRuns.Load() > 0 {
+		return true
+	}
+	return e.progress != nil && e.progress.HasActive()
+}
+
 func (e *Executor) followBandwidth(ctx context.Context) {
+	e.refreshBandwidth(ctx)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
-		e.refreshBandwidth(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if e.hasActiveTransfers() {
+				e.refreshBandwidth(ctx)
+			}
 		}
 	}
 }
@@ -62,9 +76,13 @@ func (l *BandwidthLimiter) SetLimitKBps(kbps int) {
 	if l == nil {
 		return
 	}
+	rateInt := int64(max(0, kbps)) * 1024
+	if l.rateBPSAtomic.Load() == rateInt {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	rate := float64(max(0, kbps)) * 1024
+	rate := float64(rateInt)
 	if l.rateBPS == rate {
 		return
 	}
@@ -72,57 +90,52 @@ func (l *BandwidthLimiter) SetLimitKBps(kbps int) {
 		close(l.changed)
 	}
 	l.changed = make(chan struct{})
+	l.rateGen++
 	if rate == 0 {
 		l.rateBPS = 0
 		l.burst = 0
 		l.tokens = 0
+		l.rateBPSAtomic.Store(0)
+		l.maxChunkAtomic.Store(0)
 		return
 	}
 	burst := rate / 2.0
 	if burst < 4096 {
 		burst = 4096
 	}
-	if burst > 256*1024 {
-		burst = 256 * 1024
+	maxBurst := max(256.0*1024.0, rate/10.0)
+	if maxBurst > 4*1024*1024 {
+		maxBurst = 4 * 1024 * 1024
+	}
+	if burst > maxBurst {
+		burst = maxBurst
+	}
+	chunk := int64(burst / 2)
+	if chunk < 1024 {
+		chunk = 1024
+	}
+	if chunk > 256*1024 {
+		chunk = 256 * 1024
 	}
 	now := time.Now()
 	if l.rateBPS == 0 {
 		l.tokens = burst
 	} else {
-		l.tokens = min(burst, l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rateBPS)
+		// Clamp negative debt from superseded reservations whose waiters will exit on <-changed.
+		l.tokens = max(0, min(burst, l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rateBPS))
 	}
 	l.rateBPS = rate
 	l.burst = burst
 	l.last = now
-}
-
-// LimitBPS returns the current limit in bytes/sec (0 if unlimited).
-func (l *BandwidthLimiter) LimitBPS() int64 {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return int64(l.rateBPS)
+	l.rateBPSAtomic.Store(rateInt)
+	l.maxChunkAtomic.Store(chunk)
 }
 
 func (l *BandwidthLimiter) maxChunk() int {
 	if l == nil {
 		return 0
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.rateBPS <= 0 {
-		return 0
-	}
-	chunk := int(l.burst / 2)
-	if chunk < 1024 {
-		chunk = 1024
-	}
-	if chunk > 32*1024 {
-		chunk = 32 * 1024
-	}
-	return chunk
+	return int(l.maxChunkAtomic.Load())
 }
 
 // WaitN blocks until n bytes of bandwidth quota are available or ctx is cancelled.
@@ -133,9 +146,24 @@ func (l *BandwidthLimiter) WaitN(ctx context.Context, n int) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if l.rateBPSAtomic.Load() <= 0 {
+		return nil
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for n > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if l.rateBPSAtomic.Load() <= 0 {
+			return nil
 		}
 		l.mu.Lock()
 		if l.rateBPS <= 0 {
@@ -146,22 +174,49 @@ func (l *BandwidthLimiter) WaitN(ctx context.Context, n int) error {
 		l.tokens = min(l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rateBPS)
 		l.last = now
 		chunk := min(n, int(l.burst))
-		if l.tokens >= float64(chunk) {
-			l.tokens -= float64(chunk)
+		// Reserve deficit upfront so concurrent waiters stagger instead of stampeding.
+		l.tokens -= float64(chunk)
+		if l.tokens >= 0 {
 			n -= chunk
 			l.mu.Unlock()
 			continue
 		}
-		wait := time.Duration((float64(chunk) - l.tokens) / l.rateBPS * float64(time.Second))
+		wait := time.Duration((-l.tokens) / l.rateBPS * float64(time.Second))
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
 		changed := l.changed
+		gen := l.rateGen
 		l.mu.Unlock()
-		timer := time.NewTimer(wait)
+
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+		}
 		select {
 		case <-ctx.Done():
+			l.mu.Lock()
+			if l.rateGen == gen {
+				l.tokens = min(l.burst, l.tokens+float64(chunk))
+			}
+			l.mu.Unlock()
+			return ctx.Err()
 		case <-timer.C:
+			n -= chunk
 		case <-changed:
+			l.mu.Lock()
+			if l.rateGen == gen {
+				l.tokens = min(l.burst, l.tokens+float64(chunk))
+			}
+			l.mu.Unlock()
 		}
-		timer.Stop()
 	}
 	return nil
 }
@@ -389,16 +444,6 @@ func (t *teeReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return newPos, nil
 }
 
-// SumHex returns the hex-encoded digest for a complete read of expectedSize bytes,
-// preserving the digest captured before a Seek(0, io.SeekStart) rewind if the
-// provider short-circuited (e.g. rapid upload) without re-reading the stream.
-func (t *teeReadSeeker) SumHex(expectedSize int64) string {
-	if sum := t.sumBytes(expectedSize); sum != nil {
-		return hex.EncodeToString(sum)
-	}
-	return ""
-}
-
 // sumBytes returns the raw digest of a complete sequential pass over expectedSize
 // bytes, or nil when no such pass happened.
 func (t *teeReadSeeker) sumBytes(expectedSize int64) []byte {
@@ -435,14 +480,49 @@ type progressSample struct {
 	bytes int64
 }
 
+const progressRingSize = 64
+
 type activeTransferState struct {
 	taskID     string
 	relPath    string
 	direction  string
-	bytesDone  int64
+	bytesDone  atomic.Int64
 	bytesTotal int64
 	startedAt  time.Time
-	samples    []progressSample
+
+	sampleMu    sync.Mutex
+	samples     [progressRingSize]progressSample
+	sampleHead  int
+	sampleCount int
+}
+
+func (st *activeTransferState) pushSample(at time.Time, bytes int64) {
+	st.sampleMu.Lock()
+	defer st.sampleMu.Unlock()
+	if st.sampleCount > 0 {
+		lastIdx := (st.sampleHead + st.sampleCount - 1) % progressRingSize
+		if at.Sub(st.samples[lastIdx].at) < 50*time.Millisecond {
+			st.samples[lastIdx] = progressSample{at: at, bytes: bytes}
+			return
+		}
+	}
+	if st.sampleCount < progressRingSize {
+		idx := (st.sampleHead + st.sampleCount) % progressRingSize
+		st.samples[idx] = progressSample{at: at, bytes: bytes}
+		st.sampleCount++
+	} else {
+		st.samples[st.sampleHead] = progressSample{at: at, bytes: bytes}
+		st.sampleHead = (st.sampleHead + 1) % progressRingSize
+	}
+	cutoff := at.Add(-speedRollingWindow)
+	for st.sampleCount > 1 {
+		nextIdx := (st.sampleHead + 1) % progressRingSize
+		if !st.samples[nextIdx].at.Before(cutoff) {
+			break
+		}
+		st.sampleHead = nextIdx
+		st.sampleCount--
+	}
 }
 
 type taskTransferKey struct {
@@ -475,7 +555,7 @@ type ProgressTracker struct {
 	events   EventSink
 	interval time.Duration
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	active  map[string]*activeTransferState
 	batches map[taskTransferKey]*taskTransferState
 	running bool
@@ -496,6 +576,17 @@ func NewProgressTracker(events EventSink, interval ...time.Duration) *ProgressTr
 		active:   make(map[string]*activeTransferState),
 		batches:  make(map[taskTransferKey]*taskTransferState),
 	}
+}
+
+// HasActive reports whether at least one transfer is currently in flight.
+func (p *ProgressTracker) HasActive() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	has := len(p.active) > 0
+	p.mu.RUnlock()
+	return has
 }
 
 // Close stops any running broadcast ticker and waits for clean shutdown.
@@ -524,16 +615,18 @@ func (p *ProgressTracker) StartTransfer(taskID, relPath, direction string, total
 	}
 	id := ulid.Make().String()
 	now := time.Now()
+	st := &activeTransferState{
+		taskID:      taskID,
+		relPath:     relPath,
+		direction:   direction,
+		bytesTotal:  totalBytes,
+		startedAt:   now,
+		sampleCount: 1,
+	}
+	st.samples[0] = progressSample{at: now, bytes: 0}
 
 	p.mu.Lock()
-	p.active[id] = &activeTransferState{
-		taskID:     taskID,
-		relPath:    relPath,
-		direction:  direction,
-		bytesTotal: totalBytes,
-		startedAt:  now,
-		samples:    []progressSample{{at: now, bytes: 0}},
-	}
+	p.active[id] = st
 	if !p.running && !p.closed && p.events != nil {
 		p.running = true
 		p.stopCh = make(chan struct{})
@@ -617,46 +710,23 @@ func (p *ProgressTracker) CompleteTaskBatch(taskID, direction string, bytes int6
 	}
 }
 
-// AddBytes records delta bytes transferred for transferID.
-func (p *ProgressTracker) AddBytes(transferID string, delta int64) {
-	if p == nil || transferID == "" || delta <= 0 {
+// CompleteTransfer atomically removes transferID from active transfers and
+// credits its completed bytes to the task batch so snapshots never jump backwards.
+func (p *ProgressTracker) CompleteTransfer(transferID, taskID, direction string, bytes int64) {
+	if p == nil {
 		return
 	}
-	now := time.Now()
-
-	p.mu.Lock()
-	st, ok := p.active[transferID]
-	if ok {
-		st.bytesDone += delta
-		// Record rolling sample (coalesce sub-50ms bursts to keep slice compact).
-		if n := len(st.samples); n > 0 && now.Sub(st.samples[n-1].at) < 50*time.Millisecond {
-			st.samples[n-1] = progressSample{at: now, bytes: st.bytesDone}
-		} else {
-			st.samples = append(st.samples, progressSample{at: now, bytes: st.bytesDone})
-		}
-		// Prune samples older than rolling window while retaining at least one anchor.
-		cutoff := now.Add(-speedRollingWindow)
-		trim := 0
-		for trim+1 < len(st.samples) && st.samples[trim+1].at.Before(cutoff) {
-			trim++
-		}
-		if trim > 0 {
-			st.samples = st.samples[trim:]
-		}
-	}
-	p.mu.Unlock()
-}
-
-// FinishTransfer removes transferID from active transfers. When the last active
-// transfer finishes, a final zero TransferSnapshot is emitted immediately.
-func (p *ProgressTracker) FinishTransfer(transferID string) {
-	if p == nil || transferID == "" {
-		return
-	}
-
 	var emitIdle bool
 	p.mu.Lock()
-	delete(p.active, transferID)
+	if transferID != "" {
+		delete(p.active, transferID)
+	}
+	if taskID != "" && direction != "" {
+		if batch := p.batches[taskTransferKey{taskID: taskID, direction: direction}]; batch != nil {
+			batch.filesDone++
+			batch.bytesDone += max(0, bytes)
+		}
+	}
 	if len(p.active) == 0 {
 		emitIdle = true
 		if p.running && p.stopCh != nil {
@@ -673,6 +743,31 @@ func (p *ProgressTracker) FinishTransfer(transferID string) {
 	}
 }
 
+// AddBytes records delta bytes transferred for transferID without taking the
+// global tracker write lock.
+func (p *ProgressTracker) AddBytes(transferID string, delta int64) {
+	if p == nil || transferID == "" || delta <= 0 {
+		return
+	}
+	p.mu.RLock()
+	st, ok := p.active[transferID]
+	p.mu.RUnlock()
+	if !ok {
+		return
+	}
+	done := st.bytesDone.Add(delta)
+	st.pushSample(time.Now(), done)
+}
+
+// FinishTransfer removes transferID from active transfers. When the last active
+// transfer finishes, a final zero TransferSnapshot is emitted immediately.
+func (p *ProgressTracker) FinishTransfer(transferID string) {
+	if p == nil || transferID == "" {
+		return
+	}
+	p.CompleteTransfer(transferID, "", "", 0)
+}
+
 // Snapshot returns an immutable point-in-time TransferSnapshot with rolling SpeedBPS and ETASec.
 func (p *ProgressTracker) Snapshot() TransferSnapshot {
 	if p == nil {
@@ -680,19 +775,20 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 	}
 	now := time.Now()
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 
 	transfers := make([]ActiveTransfer, 0, len(p.active))
 	var uploadBPS, downloadBPS int64
 	activeBatchBytes := make(map[taskTransferKey]int64)
 
 	for _, st := range p.active {
-		speed := computeRollingSpeed(st, now)
+		done := st.bytesDone.Load()
+		speed := computeRollingSpeed(st, done, now)
 		var eta int64
-		if speed > 0 && st.bytesTotal > st.bytesDone {
-			eta = (st.bytesTotal - st.bytesDone) / speed
-			if eta == 0 && st.bytesTotal > st.bytesDone {
+		if speed > 0 && st.bytesTotal > done {
+			eta = (st.bytesTotal - done) / speed
+			if eta == 0 && st.bytesTotal > done {
 				eta = 1
 			}
 		}
@@ -701,7 +797,7 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 			TaskID:     st.taskID,
 			RelPath:    st.relPath,
 			Direction:  st.direction,
-			BytesDone:  st.bytesDone,
+			BytesDone:  done,
 			BytesTotal: st.bytesTotal,
 			SpeedBPS:   speed,
 			ETASec:     eta,
@@ -713,7 +809,7 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 		case "download":
 			downloadBPS += speed
 		}
-		activeBatchBytes[taskTransferKey{taskID: st.taskID, direction: st.direction}] += st.bytesDone
+		activeBatchBytes[taskTransferKey{taskID: st.taskID, direction: st.direction}] += done
 	}
 
 	sort.Slice(transfers, func(i, j int) bool {
@@ -773,13 +869,19 @@ func (p *ProgressTracker) broadcastLoop(stopCh chan struct{}) {
 	}
 }
 
-func computeRollingSpeed(st *activeTransferState, now time.Time) int64 {
-	if st.bytesDone <= 0 {
+func computeRollingSpeed(st *activeTransferState, bytesDone int64, now time.Time) int64 {
+	if bytesDone <= 0 {
 		return 0
 	}
-	if len(st.samples) >= 2 {
-		first := st.samples[0]
-		last := st.samples[len(st.samples)-1]
+	st.sampleMu.Lock()
+	count := st.sampleCount
+	var first, last progressSample
+	if count >= 2 {
+		first = st.samples[st.sampleHead]
+		last = st.samples[(st.sampleHead+count-1)%progressRingSize]
+	}
+	st.sampleMu.Unlock()
+	if count >= 2 {
 		// If transfer stalled past window, measure against now so speed decays smoothly.
 		endTime := now
 		if last.at.After(endTime) {
@@ -797,5 +899,5 @@ func computeRollingSpeed(st *activeTransferState, now time.Time) int64 {
 	if elapsed < 0.05 {
 		elapsed = 0.05
 	}
-	return int64(float64(st.bytesDone) / elapsed)
+	return int64(float64(bytesDone) / elapsed)
 }

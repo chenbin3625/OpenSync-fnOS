@@ -114,14 +114,17 @@ func NewPikPakDeviceID(seed string) string {
 // backend instances opened for the same saved connection revision.
 type PikPakSession struct {
 	mu             sync.Mutex
+	persistMu      sync.Mutex
 	token          PikPakToken
 	deviceID       string
 	captchaToken   string
 	captchaExpiry  time.Time
 	persist        func(map[string]string) error
+	pendingPersist map[string]string
 	refreshing     bool
 	refreshDone    chan struct{}
 	lastRefreshErr error
+	refreshSeq     uint64
 }
 
 // NewPikPakSession constructs a shared PikPak credential session.
@@ -171,45 +174,6 @@ func (s *PikPakSession) Snapshot() PikPakToken {
 	return s.token
 }
 
-// SetToken replaces the session credentials after a fresh username/password login.
-func (s *PikPakSession) SetToken(token PikPakToken) error {
-	if s == nil {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if token.AccessToken == "" {
-		return fmt.Errorf("%w: PikPak 返回了空的 Access Token", ErrAuthExpired)
-	}
-	if token.RefreshToken == "" {
-		token.RefreshToken = s.token.RefreshToken
-	}
-	if token.UserID == "" {
-		token.UserID = s.token.UserID
-	}
-	s.token = token
-	if s.persist == nil {
-		return nil
-	}
-	changes := map[string]string{
-		"access_token":  token.AccessToken,
-		"refresh_token": token.RefreshToken,
-	}
-	if !token.Expiry.IsZero() {
-		changes["token_expires_at"] = token.Expiry.UTC().Format(time.RFC3339)
-	}
-	if token.UserID != "" {
-		changes["user_id"] = token.UserID
-	}
-	if s.deviceID != "" {
-		changes["device_id"] = s.deviceID
-	}
-	if err := s.persist(changes); err != nil {
-		return fmt.Errorf("保存 PikPak 登录凭据: %w", err)
-	}
-	return nil
-}
-
 // Captcha returns the cached captcha token and its expiry, if known.
 func (s *PikPakSession) Captcha() (string, time.Time) {
 	if s == nil {
@@ -256,6 +220,28 @@ func (s *PikPakSession) InvalidateCaptcha() {
 	s.mu.Unlock()
 }
 
+func (s *PikPakSession) retryPendingPersist() error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	if len(s.pendingPersist) == 0 || s.persist == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	snapshot := cloneStringMap(s.pendingPersist)
+	persist := s.persist
+	s.mu.Unlock()
+	if err := persist(snapshot); err != nil {
+		return fmt.Errorf("保存 PikPak 续期凭据: %w", err)
+	}
+	s.mu.Lock()
+	if mapsEqual(s.pendingPersist, snapshot) {
+		s.pendingPersist = nil
+	}
+	s.mu.Unlock()
+	return nil
+}
+
 // AccessToken renews expired or rejected credentials. Concurrent callers wait
 // for a single rotation and reuse its result across tasks.
 func (s *PikPakSession) AccessToken(
@@ -268,12 +254,12 @@ func (s *PikPakSession) AccessToken(
 		return "", fmt.Errorf("%w: PikPak 凭据会话未初始化", ErrAuthExpired)
 	}
 	waited := false
+	waitedSeq := uint64(0)
 	for {
-		s.mu.Lock()
 		if err := ctx.Err(); err != nil {
-			s.mu.Unlock()
 			return "", err
 		}
+		s.mu.Lock()
 		now := time.Now()
 		valid := s.token.AccessToken != "" && s.token.AccessToken != strings.TrimSpace(rejected) &&
 			(s.token.Expiry.IsZero() || now.Add(30*time.Second).Before(s.token.Expiry))
@@ -285,51 +271,97 @@ func (s *PikPakSession) AccessToken(
 			}
 			return "", fmt.Errorf("%w: PikPak 需要先刷新凭据后重新测试代理", ErrAuthExpired)
 		}
+		hasPending := len(s.pendingPersist) > 0 && s.persist != nil
 		if valid {
 			token := s.token.AccessToken
 			s.mu.Unlock()
+			if hasPending {
+				if err := s.retryPendingPersist(); err != nil {
+					return "", err
+				}
+			}
 			return token, nil
 		}
 		if s.refreshing {
 			done := s.refreshDone
+			seq := s.refreshSeq
 			s.mu.Unlock()
-			waited = true
 			select {
 			case <-done:
+				waited = true
+				waitedSeq = seq
 				continue
 			case <-ctx.Done():
 				return "", ctx.Err()
 			}
 		}
-		if waited && s.lastRefreshErr != nil {
+		if waited && waitedSeq == s.refreshSeq && s.lastRefreshErr != nil {
 			err := s.lastRefreshErr
 			s.mu.Unlock()
 			return "", err
 		}
 		refreshToken := s.token.RefreshToken
 		s.refreshing = true
-		s.refreshDone = make(chan struct{})
-		done := s.refreshDone
+		s.refreshSeq++
+		s.lastRefreshErr = nil
+		done := make(chan struct{})
+		s.refreshDone = done
 		s.mu.Unlock()
 
-		token, err := refresh(ctx, refreshToken)
+		if hasPending {
+			if err := s.retryPendingPersist(); err != nil {
+				s.mu.Lock()
+				s.lastRefreshErr = err
+				s.refreshing = false
+				close(done)
+				s.mu.Unlock()
+				return "", err
+			}
+		}
 
-		s.mu.Lock()
-		if err == nil {
-			if strings.TrimSpace(token.AccessToken) == "" {
-				err = fmt.Errorf("%w: PikPak 返回了空的 Access Token", ErrAuthExpired)
+		var (
+			token      PikPakToken
+			refreshErr error
+			panicked   = true
+		)
+		func() {
+			defer func() {
+				if panicked {
+					s.mu.Lock()
+					s.lastRefreshErr = nil
+					s.refreshing = false
+					close(done)
+					s.mu.Unlock()
+				}
+			}()
+			token, refreshErr = refresh(ctx, refreshToken)
+			panicked = false
+		}()
+
+		var persistErr error
+		var accessToken string
+		if refreshErr == nil {
+			token.AccessToken = strings.TrimSpace(token.AccessToken)
+			token.RefreshToken = strings.TrimSpace(token.RefreshToken)
+			token.UserID = strings.TrimSpace(token.UserID)
+			if token.AccessToken == "" {
+				refreshErr = fmt.Errorf("%w: PikPak 返回了空的 Access Token", ErrAuthExpired)
 			} else {
-				if strings.TrimSpace(token.RefreshToken) == "" {
+				s.mu.Lock()
+				if token.RefreshToken == "" {
 					token.RefreshToken = s.token.RefreshToken
 				}
-				if strings.TrimSpace(token.UserID) == "" {
+				if token.UserID == "" {
 					token.UserID = s.token.UserID
 				}
 				s.token = token
-				if s.persist != nil {
+				accessToken = token.AccessToken
+				hasPersist := s.persist != nil
+				if hasPersist {
 					changes := map[string]string{
-						"access_token":  token.AccessToken,
-						"refresh_token": token.RefreshToken,
+						"access_token":     token.AccessToken,
+						"refresh_token":    token.RefreshToken,
+						"token_expires_at": "",
 					}
 					if !token.Expiry.IsZero() {
 						changes["token_expires_at"] = token.Expiry.UTC().Format(time.RFC3339)
@@ -340,21 +372,33 @@ func (s *PikPakSession) AccessToken(
 					if s.deviceID != "" {
 						changes["device_id"] = s.deviceID
 					}
-					if persistErr := s.persist(changes); persistErr != nil {
-						err = fmt.Errorf("保存 PikPak 续期凭据: %w", persistErr)
-					}
+					s.pendingPersist = changes
+				}
+				s.mu.Unlock()
+				if hasPersist {
+					persistErr = s.retryPendingPersist()
 				}
 			}
 		}
-		s.lastRefreshErr = err
+
+		s.mu.Lock()
+		switch {
+		case refreshErr != nil && (errors.Is(refreshErr, context.Canceled) || errors.Is(refreshErr, context.DeadlineExceeded)):
+			s.lastRefreshErr = nil
+		case refreshErr != nil:
+			s.lastRefreshErr = refreshErr
+		default:
+			s.lastRefreshErr = persistErr
+		}
 		s.refreshing = false
 		close(done)
-		if err != nil {
-			s.mu.Unlock()
-			return "", err
-		}
-		accessToken := s.token.AccessToken
 		s.mu.Unlock()
+		if refreshErr != nil {
+			return "", refreshErr
+		}
+		if persistErr != nil {
+			return "", persistErr
+		}
 		return accessToken, nil
 	}
 }
@@ -378,6 +422,8 @@ func pikPakOptionsFromConfig(get func(string) string) PikPakOptions {
 		APIBaseURL:            strings.TrimSpace(get("api_base_url")),
 		AuthBaseURL:           strings.TrimSpace(get("auth_base_url")),
 		RateLimitQPS:          parsePositiveFloat(get("rate_limit_qps")),
+		ProxyURL:              strings.TrimSpace(get("proxy_url")),
+		InsecureSkipVerify:    parseBoolFlag(get("insecure_skip_verify")),
 		UploadConcurrency:     parsePositiveInt(get("upload_concurrency")),
 		PartSize:              parsePositiveInt64(get("part_size")),
 		SinglePutCutoff:       parsePositiveInt64(get("single_put_cutoff")),
@@ -470,16 +516,27 @@ type pikpakRemoteSession struct {
 }
 
 func (f *Factory) pikpakSession(spec RemoteSpec) *PikPakSession {
-	f.pikpakMu.Lock()
-	defer f.pikpakMu.Unlock()
-	saved := f.pikpakSessions[spec.ID]
-	if saved.session != nil && saved.revision == spec.Revision {
-		return saved.session
-	}
+	rid := strings.TrimSpace(spec.ID)
 	opts := pikPakOptionsFromConfig(func(key string) string { return spec.Config[key] })
 	deviceID := opts.DeviceID
 	if deviceID == "" {
 		deviceID = NewPikPakDeviceID(opts.Username)
+	}
+	if spec.SkipCredentialRefresh || rid == "" {
+		return NewPikPakSession(PikPakToken{
+			OAuthToken: OAuthToken{
+				AccessToken:  opts.AccessToken,
+				RefreshToken: opts.RefreshToken,
+				Expiry:       opts.TokenExpiresAt,
+			},
+			UserID: strings.TrimSpace(spec.Config["user_id"]),
+		}, deviceID, nil)
+	}
+	f.pikpakMu.Lock()
+	defer f.pikpakMu.Unlock()
+	saved := f.pikpakSessions[rid]
+	if saved.session != nil && saved.revision == spec.Revision {
+		return saved.session
 	}
 	var persist func(map[string]string) error
 	if f.onConfigPersist != nil {
@@ -497,7 +554,7 @@ func (f *Factory) pikpakSession(spec RemoteSpec) *PikPakSession {
 		if f.pikpakSessions == nil {
 			f.pikpakSessions = make(map[string]pikpakRemoteSession)
 		}
-		f.pikpakSessions[spec.ID] = pikpakRemoteSession{revision: spec.Revision, session: session}
+		f.pikpakSessions[rid] = pikpakRemoteSession{revision: spec.Revision, session: session}
 	}
 	return session
 }
@@ -517,7 +574,7 @@ func (f *Factory) openDirectPikPak(
 	opts := pikPakOptionsFromConfig(func(key string) string { return spec.Config[key] })
 	opts.ProxyURL = effectiveProxy
 	opts.InsecureSkipVerify = insecureSkipVerify
-	opts.RateLimitQPS = resolveEffectiveQPS(spec)
+	opts.RateLimitQPS = EffectiveQPS(spec)
 	opts.Pacer = pacer
 	opts.Session = f.pikpakSession(spec)
 	opts.SkipCredentialRefresh = spec.SkipCredentialRefresh
@@ -543,16 +600,29 @@ func newPikPakFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 	}
 	opts := pikPakOptionsFromConfig(get)
 	opts.Pacer = openers.pacer
-	ci := fs.GetConfig(ctx)
-	if opts.ProxyURL == "" {
-		opts.ProxyURL = ci.HTTPProxy
+	if ci := fs.GetConfig(ctx); ci != nil {
+		if opts.ProxyURL == "" {
+			opts.ProxyURL = ci.HTTPProxy
+		}
+		opts.InsecureSkipVerify = opts.InsecureSkipVerify || ci.InsecureSkipVerify
 	}
-	opts.InsecureSkipVerify = opts.InsecureSkipVerify || ci.InsecureSkipVerify
 	opts.Session = openers.pikpakSession
 	if opts.Session == nil {
 		deviceID := opts.DeviceID
 		if deviceID == "" {
 			deviceID = NewPikPakDeviceID(opts.Username)
+		}
+		var persist func(map[string]string) error
+		if !opts.SkipCredentialRefresh {
+			persist = openers.persist
+			if persist == nil {
+				persist = func(changes map[string]string) error {
+					for key, value := range changes {
+						m.Set(key, value)
+					}
+					return nil
+				}
+			}
 		}
 		opts.Session = NewPikPakSession(PikPakToken{
 			OAuthToken: OAuthToken{
@@ -560,12 +630,8 @@ func newPikPakFs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 				RefreshToken: opts.RefreshToken,
 				Expiry:       opts.TokenExpiresAt,
 			},
-		}, deviceID, func(changes map[string]string) error {
-			for key, value := range changes {
-				m.Set(key, value)
-			}
-			return nil
-		})
+			UserID: strings.TrimSpace(get("user_id")),
+		}, deviceID, persist)
 	}
 	backend, err := opener(ctx, opts)
 	if err != nil {
@@ -586,6 +652,7 @@ func init() {
 			{Name: "refresh_token", Help: "PikPak OAuth refresh token (recommended).", Sensitive: true},
 			{Name: "access_token", Help: "PikPak OAuth access token.", Sensitive: true},
 			{Name: "token_expires_at", Help: "RFC3339 access token expiry.", Advanced: true},
+			{Name: "user_id", Help: "PikPak account user ID.", Advanced: true},
 			{Name: "device_id", Help: "32-character PikPak device ID.", Advanced: true, Sensitive: true},
 			{Name: "captcha_token", Help: "PikPak captcha token.", Advanced: true, Sensitive: true},
 			{Name: "platform", Help: "PikPak client profile: web, android, or pc.", Advanced: true},

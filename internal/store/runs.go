@@ -233,7 +233,11 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 			SET status = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN 'error' ELSE status END,
 			    last_error = CASE WHEN status IN ('scanning', 'diffing', 'running') THEN ? ELSE last_error END,
 			    updated_at = ?
-			WHERE id IN (`+placeholders(len(resumableTasks))+`)`,
+			WHERE (status IN ('scanning', 'diffing', 'running') OR id IN (
+				SELECT task_id FROM sync_runs WHERE status = 'running'
+			) OR id IN (
+				SELECT task_id FROM conflicts WHERE status = 'resolving'
+			)) AND id IN (`+placeholders(len(resumableTasks))+`)`,
 			append([]any{resumeReason, now}, sortedKeyArgs(resumableTasks)...)...); err != nil {
 			return 0, fmt.Errorf("recover resumable tasks: %w", err)
 		}
@@ -241,17 +245,17 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 	if _, err := tx.ExecContext(ctx, "UPDATE conflicts SET status = 'open', resolved_at = 0 WHERE status = 'resolving'"); err != nil {
 		return 0, fmt.Errorf("release interrupted conflicts: %w", err)
 	}
-	// Close leftovers from already-terminal batches, except checkpointed actions
-	// whose run was preserved for action-level recovery.
+	// Close leftovers from already-terminal batches, preserving checkpointed
+	// actions of cancelled runs for action-level recovery.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE sync_actions SET state = 'skipped',
 		    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
 		    next_retry_at = 0, updated_at = ?
 		WHERE state IN ('pending', 'running') AND run_id IN (
-			SELECT id FROM sync_runs WHERE status IN ('cancelled', 'success', 'partial', 'failed')
-		) AND run_id NOT IN (
-			SELECT id FROM sync_runs WHERE status = 'cancelled' AND error_summary = ?
-		)`, "同步批次已结束，动作未完成或结果未确认", now, resumeReason); err != nil {
+			SELECT id FROM sync_runs WHERE status IN ('cancelled', 'success', 'partial', 'failed', 'circuit_open')
+		) AND NOT (
+			progress_json <> '' AND run_id IN (SELECT id FROM sync_runs WHERE status = 'cancelled')
+		)`, "同步批次已结束，动作未完成或结果未确认", now); err != nil {
 		return 0, fmt.Errorf("close unfinished historical actions: %w", err)
 	}
 	// Unfinished actions without a checkpoint follow the legacy rescan path.
@@ -267,16 +271,31 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int64, error) {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE sync_actions SET state = 'pending', updated_at = ?
 		WHERE state = 'running' AND progress_json <> '' AND run_id IN (
-			SELECT id FROM sync_runs WHERE status = 'running'
+			SELECT id FROM sync_runs WHERE status IN ('running', 'cancelled')
 		)`, now); err != nil {
 		return 0, fmt.Errorf("preserve checkpointed actions: %w", err)
 	}
-	res, err := tx.ExecContext(ctx, `
-		UPDATE sync_runs SET status = 'cancelled',
-		    error_summary = CASE WHEN id IN (`+placeholders(len(resumableRuns))+`) THEN ? ELSE ? END,
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE audit_runs
+		SET status = 'cancelled',
+		    error_summary = CASE WHEN error_summary = '' THEN ? ELSE error_summary END,
 		    finished_at = max(started_at, ?)
-		WHERE status = 'running'`,
-		append(sortedKeyArgs(resumableRuns), resumeReason, reason, now)...)
+		WHERE status = 'running'`, "同步服务退出时校验尚未完成", now); err != nil {
+		return 0, fmt.Errorf("recover interrupted audit runs: %w", err)
+	}
+	var res sql.Result
+	if len(resumableRuns) == 0 {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE sync_runs SET status = 'cancelled', error_summary = ?, finished_at = max(started_at, ?)
+			WHERE status = 'running'`, reason, now)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE sync_runs SET status = 'cancelled',
+			    error_summary = CASE WHEN id IN (`+placeholders(len(resumableRuns))+`) THEN ? ELSE ? END,
+			    finished_at = max(started_at, ?)
+			WHERE status = 'running'`,
+			append(sortedKeyArgs(resumableRuns), resumeReason, reason, now)...)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("recover interrupted runs: %w", err)
 	}
@@ -297,7 +316,7 @@ func resumableCheckpointOwners(ctx context.Context, tx *sql.Tx) (map[string]stru
 		SELECT DISTINCT a.run_id, a.task_id
 		FROM sync_actions a
 		JOIN sync_runs r ON r.id = a.run_id
-		WHERE r.status = 'running' AND a.state IN ('pending', 'running') AND a.progress_json <> '';`)
+		WHERE r.status IN ('running', 'cancelled') AND a.state IN ('pending', 'running') AND a.progress_json <> '';`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query resumable actions: %w", err)
 	}
@@ -422,6 +441,61 @@ func (s *Store) ListSyncRunsByFilter(ctx context.Context, taskID, remoteID strin
 	return res, rows.Err()
 }
 
+const insertSyncActionsPrefix = `
+	INSERT INTO sync_actions(
+		run_id, task_id, phase, action_type, rel_path, target_path,
+		entry_type, size, state, retry_count, next_retry_at, error_msg,
+		progress_json, created_at, updated_at
+	) VALUES `
+
+var (
+	insertSyncActionsBatchSQL  = buildMultiRowUpsertSQL(insertSyncActionsPrefix, 15, multiRowUpsertBatchSize, " RETURNING id;")
+	insertSyncActionsSingleSQL = insertSyncActionsPrefix + "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id;"
+)
+
+func appendSyncActionInsertArgs(dst []any, runID, taskID string, now int64, a *SyncActionRow) []any {
+	entryType := a.EntryType
+	if entryType == "" {
+		entryType = "file"
+	}
+	state := a.State
+	if state == "" {
+		state = "pending"
+	}
+	createdAt := a.CreatedAt
+	if createdAt == 0 {
+		createdAt = now
+	}
+	updatedAt := a.UpdatedAt
+	if updatedAt == 0 {
+		updatedAt = now
+	}
+	return append(dst,
+		runID, taskID, a.Phase, a.ActionType, a.RelPath, a.TargetPath,
+		entryType, a.Size, state, a.RetryCount, a.NextRetryAt, a.ErrorMsg,
+		a.ProgressJSON, createdAt, updatedAt,
+	)
+}
+
+func scanReturnedActionIDs(stmt *sql.Stmt, ctx context.Context, args []any, ids []int64) ([]int64, error) {
+	rows, err := stmt.QueryContext(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan inserted sync action id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 // InsertSyncActions transactionally persists planned sync actions and returns their assigned autoincrement IDs.
 func (s *Store) InsertSyncActions(ctx context.Context, runID, taskID string, actions []SyncActionRow) ([]int64, error) {
 	if len(actions) == 0 {
@@ -433,59 +507,64 @@ func (s *Store) InsertSyncActions(ctx context.Context, runID, taskID string, act
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO sync_actions(
-			run_id, task_id, phase, action_type, rel_path, target_path,
-			entry_type, size, state, retry_count, next_retry_at, error_msg,
-			progress_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("prepare insert sync action: %w", err)
-	}
-
 	now := time.Now().Unix()
 	ids := make([]int64, 0, len(actions))
-	for _, a := range actions {
-		entryType := a.EntryType
-		if entryType == "" {
-			entryType = "file"
-		}
-		state := a.State
-		if state == "" {
-			state = "pending"
-		}
-		createdAt := a.CreatedAt
-		if createdAt == 0 {
-			createdAt = now
-		}
-		updatedAt := a.UpdatedAt
-		if updatedAt == 0 {
-			updatedAt = now
-		}
-		res, err := stmt.ExecContext(ctx,
-			runID, taskID, a.Phase, a.ActionType, a.RelPath, a.TargetPath,
-			entryType, a.Size, state, a.RetryCount, a.NextRetryAt, a.ErrorMsg,
-			a.ProgressJSON, createdAt, updatedAt,
-		)
+	i := 0
+	if len(actions) >= multiRowUpsertBatchSize {
+		batchStmt, err := tx.PrepareContext(ctx, insertSyncActionsBatchSQL)
 		if err != nil {
-			_ = stmt.Close()
-			return nil, fmt.Errorf("insert sync action %q: %w", a.RelPath, err)
+			return nil, fmt.Errorf("prepare batch insert sync actions: %w", err)
 		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			_ = stmt.Close()
-			return nil, fmt.Errorf("last insert id for sync action: %w", err)
+		args := make([]any, 0, multiRowUpsertBatchSize*15)
+		for ; i+multiRowUpsertBatchSize <= len(actions); i += multiRowUpsertBatchSize {
+			args = args[:0]
+			for j := i; j < i+multiRowUpsertBatchSize; j++ {
+				args = appendSyncActionInsertArgs(args, runID, taskID, now, &actions[j])
+			}
+			ids, err = scanReturnedActionIDs(batchStmt, ctx, args, ids)
+			if err != nil {
+				_ = batchStmt.Close()
+				return nil, fmt.Errorf("batch insert sync actions at %d: %w", i, err)
+			}
 		}
-		ids = append(ids, id)
+		if err := batchStmt.Close(); err != nil {
+			return nil, err
+		}
 	}
-	if err := stmt.Close(); err != nil {
-		return nil, err
+	if i < len(actions) {
+		stmt, err := tx.PrepareContext(ctx, insertSyncActionsSingleSQL)
+		if err != nil {
+			return nil, fmt.Errorf("prepare insert sync action: %w", err)
+		}
+		args := make([]any, 0, 15)
+		for ; i < len(actions); i++ {
+			args = appendSyncActionInsertArgs(args[:0], runID, taskID, now, &actions[i])
+			ids, err = scanReturnedActionIDs(stmt, ctx, args, ids)
+			if err != nil {
+				_ = stmt.Close()
+				return nil, fmt.Errorf("insert sync action %q: %w", actions[i].RelPath, err)
+			}
+		}
+		if err := stmt.Close(); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit insert sync actions: %w", err)
 	}
 	return ids, nil
+}
+
+// DeferPendingSyncActions marks all remaining pending actions of runID as skipped.
+func (s *Store) DeferPendingSyncActions(ctx context.Context, runID, reason string) error {
+	if _, err := s.writeDB.ExecContext(ctx, `
+		UPDATE sync_actions
+		SET state = 'skipped', error_msg = ?, next_retry_at = 0, updated_at = ?
+		WHERE run_id = ? AND state = 'pending';
+	`, reason, time.Now().Unix(), runID); err != nil {
+		return fmt.Errorf("defer pending sync actions for run %s: %w", runID, err)
+	}
+	return nil
 }
 
 // ListPendingSyncActions returns all pending actions for runID ordered strictly by phase ASC, id ASC.
@@ -501,7 +580,7 @@ func (s *Store) ListPendingSyncActions(ctx context.Context, runID string) ([]Syn
 	}
 	defer rows.Close()
 
-	return scanSyncActions(rows, "sync action")
+	return scanSyncActions(rows, "sync action", 0)
 }
 
 // UpdateSyncActionState updates the state and error_msg of a sync action.
@@ -552,18 +631,19 @@ func (s *Store) CheckpointSyncActionProgress(ctx context.Context, actionID int64
 // runs that carry a step checkpoint, ordered by phase and id.
 func (s *Store) ListResumableSyncActions(ctx context.Context, taskID string) ([]SyncActionRow, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT `+syncActionColumns+`
-		FROM sync_actions
-		WHERE task_id = ? AND state IN ('pending', 'running') AND progress_json <> ''
-		  AND run_id IN (SELECT id FROM sync_runs WHERE status = 'cancelled')
-		ORDER BY phase ASC, id ASC;
+		SELECT `+syncActionColumnsA+`
+		FROM sync_actions a
+		JOIN sync_runs r ON r.id = a.run_id
+		WHERE a.task_id = ? AND a.state IN ('pending', 'running') AND a.progress_json <> ''
+		  AND r.status = 'cancelled'
+		ORDER BY a.phase ASC, a.id ASC;
 	`, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("list resumable sync actions for task %s: %w", taskID, err)
 	}
 	defer rows.Close()
 
-	return scanSyncActions(rows, "resumable sync action")
+	return scanSyncActions(rows, "resumable sync action", 0)
 }
 
 // CompletedMoveTarget identifies a move action that already finished in a run.
@@ -605,9 +685,10 @@ func (s *Store) HasResumableSyncActions(ctx context.Context, taskID string) (boo
 	var exists int
 	err := s.readDB.QueryRowContext(ctx, `
 		SELECT EXISTS(
-			SELECT 1 FROM sync_actions
-			WHERE task_id = ? AND state IN ('pending', 'running') AND progress_json <> ''
-			  AND run_id IN (SELECT id FROM sync_runs WHERE status = 'cancelled')
+			SELECT 1 FROM sync_actions a
+			JOIN sync_runs r ON r.id = a.run_id
+			WHERE a.task_id = ? AND a.state IN ('pending', 'running') AND a.progress_json <> ''
+			  AND r.status = 'cancelled'
 		);`, taskID).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check resumable sync actions for task %s: %w", taskID, err)
@@ -655,6 +736,19 @@ func (s *Store) CommitActionResult(ctx context.Context, taskID string, actionID 
 		if _, err := tx.ExecContext(ctx, upsertBaselineSQL, baselineUpsertArgs(taskID, *baselineUpsert, now)...); err != nil {
 			return fmt.Errorf("upsert tree_baseline %q: %w", baselineUpsert.RelPath, err)
 		}
+		if baselineUpsert.RelPath != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE conflicts
+				SET status = 'resolved', resolved_at = ?
+				WHERE task_id = ?
+				  AND status = 'open'
+				  AND resolution_applied = 'skipped'
+				  AND conflict_copy_path = ''
+				  AND rel_path = ?;
+			`, now, taskID, baselineUpsert.RelPath); err != nil {
+				return fmt.Errorf("resolve open skipped conflicts for %q: %w", baselineUpsert.RelPath, err)
+			}
+		}
 	}
 
 	if log.TaskID == "" {
@@ -692,13 +786,15 @@ func (s *Store) CommitFileBaselineAndLog(ctx context.Context, taskID string, ups
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	now := time.Now().Unix()
+
 	if deletePath != "" {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM tree_baseline WHERE task_id = ? AND rel_path = ?;", taskID, deletePath); err != nil {
 			return fmt.Errorf("delete tree_baseline %q: %w", deletePath, err)
 		}
 	}
 	if upsert != nil {
-		if _, err := tx.ExecContext(ctx, upsertBaselineSQL, baselineUpsertArgs(taskID, *upsert, time.Now().Unix())...); err != nil {
+		if _, err := tx.ExecContext(ctx, upsertBaselineSQL, baselineUpsertArgs(taskID, *upsert, now)...); err != nil {
 			return fmt.Errorf("upsert tree_baseline %q: %w", upsert.RelPath, err)
 		}
 		if log.RunID != "" && log.TargetPath != "" && log.RelPath == upsert.RelPath {
@@ -732,7 +828,7 @@ func (s *Store) CommitFileBaselineAndLog(ctx context.Context, taskID string, ups
 		log.Status = "success"
 	}
 	if log.CreatedAt == 0 {
-		log.CreatedAt = time.Now().Unix()
+		log.CreatedAt = now
 	}
 	if log.ActionType != "" {
 		if _, err := tx.ExecContext(ctx, `
@@ -787,96 +883,12 @@ func normalizeConflictRecord(c ConflictRecord) ConflictRecord {
 	return c
 }
 
-func recordConflictTx(ctx context.Context, tx *sql.Tx, c ConflictRecord) (inserted bool, err error) {
-	c = normalizeConflictRecord(c)
-
-	if c.Status == "open" && c.ResolutionApplied == "skipped" && c.ConflictCopyPath == "" {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT id FROM conflicts
-			WHERE task_id = ? AND rel_path = ? AND conflict_type = ?
-			  AND resolution_applied = 'skipped' AND conflict_copy_path = '' AND status = 'open'
-			ORDER BY created_at DESC, rowid DESC;
-		`, c.TaskID, c.RelPath, c.ConflictType)
-		if err != nil {
-			return false, fmt.Errorf("query existing open skipped conflicts for %q: %w", c.RelPath, err)
-		}
-		var existingIDs []string
-		for rows.Next() {
-			var id string
-			if scanErr := rows.Scan(&id); scanErr != nil {
-				_ = rows.Close()
-				return false, fmt.Errorf("scan existing conflict id: %w", scanErr)
-			}
-			existingIDs = append(existingIDs, id)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return false, err
-		}
-		if err := rows.Close(); err != nil {
-			return false, err
-		}
-
-		if len(existingIDs) > 0 {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE conflicts
-				SET run_id = ?, local_meta_json = ?, remote_meta_json = ?, created_at = ?,
-				    reason = ?, suggestion = ?
-				WHERE id = ?;
-			`, c.RunID, c.LocalMetaJSON, c.RemoteMetaJSON, c.CreatedAt, c.Reason, c.Suggestion, existingIDs[0]); err != nil {
-				return false, fmt.Errorf("update existing skipped conflict %s: %w", existingIDs[0], err)
-			}
-			for _, dupID := range existingIDs[1:] {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM conflicts WHERE id = ?;`, dupID); err != nil {
-					return false, fmt.Errorf("prune duplicate skipped conflict %s: %w", dupID, err)
-				}
-			}
-			return false, nil
-		}
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO conflicts(
-			id, task_id, run_id, rel_path, conflict_type, resolution_applied,
-			conflict_copy_path, local_meta_json, remote_meta_json, status, created_at, resolved_at,
-			reason, suggestion
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`,
-		c.ID, c.TaskID, c.RunID, c.RelPath, c.ConflictType, c.ResolutionApplied,
-		c.ConflictCopyPath, c.LocalMetaJSON, c.RemoteMetaJSON, c.Status, c.CreatedAt, c.ResolvedAt,
-		c.Reason, c.Suggestion,
-	); err != nil {
-		return false, fmt.Errorf("insert conflict %s: %w", c.ID, err)
-	}
-	return true, nil
-}
-
 // RecordConflict persists a detected sync conflict while deduplicating repeated open
 // skipped conflicts for the same (task_id, rel_path, conflict_type) so periodic runs
 // do not accumulate unbounded identical open conflict rows.
 func (s *Store) RecordConflict(ctx context.Context, c ConflictRecord) (inserted bool, err error) {
-	c = normalizeConflictRecord(c)
-	if c.Status != "open" || c.ResolutionApplied != "skipped" || c.ConflictCopyPath != "" {
-		if err := s.InsertConflict(ctx, c); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return false, fmt.Errorf("begin record conflict %s: %w", c.RelPath, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	inserted, err = recordConflictTx(ctx, tx, c)
-	if err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit record conflict %q: %w", c.RelPath, err)
-	}
-	return inserted, nil
+	count, _, err := s.RecordConflicts(ctx, []ConflictRecord{c})
+	return count > 0, err
 }
 
 type conflictDedupKey struct {
@@ -1102,8 +1114,6 @@ func (s *Store) ResolveOpenSkippedConflicts(ctx context.Context, taskID string, 
 			end = len(unique)
 		}
 		chunk := unique[start:end]
-		placeholders := strings.Repeat("?,", len(chunk))
-		placeholders = placeholders[:len(placeholders)-1]
 		args := make([]any, 0, 2+len(chunk))
 		args = append(args, now, taskID)
 		for _, p := range chunk {
@@ -1116,14 +1126,16 @@ func (s *Store) ResolveOpenSkippedConflicts(ctx context.Context, taskID string, 
 			  AND status = 'open'
 			  AND resolution_applied = 'skipped'
 			  AND conflict_copy_path = ''
-			  AND rel_path IN (`+placeholders+`);
+			  AND rel_path IN (`+placeholders(len(chunk))+`);
 		`, args...)
 		if err != nil {
 			return total, fmt.Errorf("resolve open skipped conflicts for %s: %w", taskID, err)
 		}
-		if affected, aerr := res.RowsAffected(); aerr == nil {
-			total += affected
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return total, aerr
 		}
+		total += affected
 	}
 	return total, nil
 }

@@ -48,6 +48,16 @@ type LocalRootRebindStore interface {
 // device number differs and the filesystem id or the baseline entries prove the
 // directory is unchanged, the stored device numbers are migrated in place.
 func ReconcileLocalRoot(ctx context.Context, st StateStore, taskID string, bound LocalRootBinding, root *os.Root) (LocalRootBinding, error) {
+	return reconcileOrVerifyLocalRoot(ctx, st, taskID, bound, root, true)
+}
+
+// VerifyLocalRoot performs the same root identity verification as
+// ReconcileLocalRoot without mutating persisted device bindings.
+func VerifyLocalRoot(ctx context.Context, st StateStore, taskID string, bound LocalRootBinding, root *os.Root) (LocalRootBinding, error) {
+	return reconcileOrVerifyLocalRoot(ctx, st, taskID, bound, root, false)
+}
+
+func reconcileOrVerifyLocalRoot(ctx context.Context, st StateStore, taskID string, bound LocalRootBinding, root *os.Root, rebind bool) (LocalRootBinding, error) {
 	info, err := root.Stat(".")
 	if err != nil {
 		return LocalRootBinding{}, fmt.Errorf("stat local sync root: %w", err)
@@ -75,6 +85,9 @@ func ReconcileLocalRoot(ctx context.Context, st StateStore, taskID string, bound
 	}
 	if !proven {
 		return cur, ErrLocalRootReplaced
+	}
+	if !rebind {
+		return cur, nil
 	}
 	devMap[bound.Dev] = cur.Dev
 	if err := rebinder.RebindTaskLocalRoot(ctx, taskID, cur.Ino, bound.Dev, cur.Dev, cur.Fsid, devMap); err != nil {

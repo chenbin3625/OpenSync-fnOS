@@ -98,7 +98,7 @@ func run() error {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), notifySignals()...)
 	defer stop()
 
 	report, err := perfbench.Run(ctx, perfbench.Options{
@@ -125,11 +125,11 @@ func run() error {
 	var comparisons []perfbench.ScenarioComparison
 	if base != nil {
 		if base.Dataset != report.Dataset || base.Scale != report.Scale {
-			fmt.Fprintf(os.Stdout, "警告：基线与本次的规模不同（基线 %s，本次 %s），对比结果仅供参考\n",
+			fmt.Fprintf(os.Stderr, "警告：基线与本次的规模不同（基线 %s，本次 %s），对比结果仅供参考\n",
 				base.Scale, report.Scale)
 		}
 		if base.Runs != report.Runs {
-			fmt.Fprintf(os.Stdout, "警告：基线与本次每场景运行次数不同（基线 %d，本次 %d）\n", base.Runs, report.Runs)
+			fmt.Fprintf(os.Stderr, "警告：基线与本次每场景运行次数不同（基线 %d，本次 %d）\n", base.Runs, report.Runs)
 		}
 		comparisons = perfbench.Compare(base, report, *threshold)
 		if *compareOut != "" {

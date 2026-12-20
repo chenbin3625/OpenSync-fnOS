@@ -11,6 +11,7 @@ func TestSQLiteMemoryProfileForDeviceSizes(t *testing.T) {
 		readConns  int
 		tempStore  string
 	}{
+		{0, -8000, -4000, 4, "MEMORY"},
 		{2 * gib, -4000, -2000, 2, "FILE"},
 		{4 * gib, -8000, -4000, 4, "MEMORY"},
 		{16 * gib, -16000, -8000, 4, "MEMORY"},

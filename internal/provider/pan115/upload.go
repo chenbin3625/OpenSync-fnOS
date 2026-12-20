@@ -23,7 +23,6 @@ import (
 )
 
 const (
-	mib = int64(1 << 20)
 	gib = int64(1 << 30)
 	tib = int64(1 << 40)
 )
@@ -117,11 +116,33 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	}
 
 	// Check whether an entry with the same name already exists in parentID.
+	// Reuse cached directory listings when fresh metadata isn't required.
 	// Never delete an existing file before hashing/init/STS/OSS upload completes;
 	// instead upload to a unique staging name and swap atomically after upload.
-	existing, found, err := c.findChildFresh(ctx, parentID, fileName)
-	if err != nil {
-		return provider.RemoteEntry{}, mapError(err)
+	var (
+		existing Entry
+		found    bool
+	)
+	if !provider.FreshMetadataRequired(ctx) {
+		if cached, hit, ok := c.cache.getChild(parentID, fileName); ok {
+			existing, found = cached, hit
+		} else {
+			entries, listErr := c.listDir(ctx, parentID, parentRel)
+			if listErr != nil {
+				return provider.RemoteEntry{}, mapError(listErr)
+			}
+			for _, e := range entries {
+				if e.Name == fileName {
+					existing, found = e, true
+					break
+				}
+			}
+		}
+	} else {
+		existing, found, err = c.findChildFresh(ctx, parentID, fileName)
+		if err != nil {
+			return provider.RemoteEntry{}, mapError(err)
+		}
 	}
 	var existingFile *Entry
 	uploadName := fileName
@@ -217,7 +238,10 @@ func (c *Client) Put(ctx context.Context, remotePath string, r io.Reader, size i
 	if err != nil {
 		return provider.RemoteEntry{}, mapError(err)
 	}
-	holder := newSTSHolder(sts, c.fetchOSSCredentials)
+	holder := newSTSHolder(sts, func(rCtx context.Context) (ossCredentials, error) {
+		c.invalidateOSSCredentials()
+		return c.fetchOSSCredentials(rCtx)
+	})
 	cbHeaders := encodeOSSCallback(initResp.Callback.Value)
 
 	// Step 4: Upload to Aliyun OSS (single PUT for small files, multipart for large files).
@@ -350,23 +374,68 @@ func (c *Client) apiUploadInit(ctx context.Context, account *cookieUploadAccount
 	return &out, nil
 }
 
+const defaultOSSCredsCacheTTL = 5 * time.Minute
+
+func parseOSSExpiration(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Now().Add(defaultOSSCredsCacheTTL)
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Add(-time.Minute)
+		}
+	}
+	return time.Now().Add(defaultOSSCredsCacheTTL)
+}
+
+func (c *Client) invalidateOSSCredentials() {
+	c.ossCredsMu.Lock()
+	c.cachedOSSCreds = ossCredentials{}
+	c.ossCredsExp = time.Time{}
+	c.ossCredsMu.Unlock()
+}
+
 func (c *Client) fetchOSSCredentials(ctx context.Context) (ossCredentials, error) {
+	c.ossCredsMu.Lock()
+	cached := c.cachedOSSCreds
+	valid := cached.AccessKeyID != "" && time.Now().Before(c.ossCredsExp)
+	c.ossCredsMu.Unlock()
+	if valid {
+		return cached, nil
+	}
+
+	var (
+		creds ossCredentials
+		exp   time.Time
+		err   error
+	)
 	if c.cookie != "" {
-		return c.cookieOSSCredentials(ctx)
+		creds, exp, err = c.cookieOSSCredentials(ctx)
+		if err != nil {
+			return ossCredentials{}, err
+		}
+	} else {
+		var tok uploadTokenData
+		if err := c.doAPIForm(ctx, http.MethodGet, pathUploadGetToken, nil, nil, &tok); err != nil {
+			return ossCredentials{}, err
+		}
+		if tok.AccessKeyID == "" || tok.AccessKeySecret == "" {
+			return ossCredentials{}, errors.New("pan115 upload/get_token returned incomplete STS credentials")
+		}
+		creds = ossCredentials{
+			Endpoint:        tok.Endpoint,
+			AccessKeyID:     tok.AccessKeyID,
+			AccessKeySecret: tok.AccessKeySecret,
+			SecurityToken:   tok.SecurityToken,
+		}
+		exp = parseOSSExpiration(tok.Expiration)
 	}
-	var tok uploadTokenData
-	if err := c.doAPIForm(ctx, http.MethodGet, pathUploadGetToken, nil, nil, &tok); err != nil {
-		return ossCredentials{}, err
-	}
-	if tok.AccessKeyID == "" || tok.AccessKeySecret == "" {
-		return ossCredentials{}, errors.New("pan115 upload/get_token returned incomplete STS credentials")
-	}
-	return ossCredentials{
-		Endpoint:        tok.Endpoint,
-		AccessKeyID:     tok.AccessKeyID,
-		AccessKeySecret: tok.AccessKeySecret,
-		SecurityToken:   tok.SecurityToken,
-	}, nil
+	c.ossCredsMu.Lock()
+	c.cachedOSSCreds = creds
+	c.ossCredsExp = exp
+	c.ossCredsMu.Unlock()
+	return creds, nil
 }
 
 // stsHolder coordinates STS credential refresh across concurrent part uploaders.
@@ -472,9 +541,7 @@ func (c *Client) uploadMultipartOSS(
 	reportProgress func(int64),
 ) ([]byte, error) {
 	// 115 verifies the whole-file SHA1 while parts are appended, so multipart
-	// uploads must use OSS sequential mode and be sent in part order. Sending
-	// parts concurrently produces invalid callbacks for files > 20 MiB.
-	conc := 1
+	// uploads must use OSS sequential mode and be sent in part order.
 	sequential := true
 
 	var uploadID string
@@ -561,51 +628,10 @@ func (c *Client) uploadMultipartOSS(
 		return lastErr
 	}
 
-	if conc == 1 || partCount == 1 {
-		for i := 0; i < partCount; i++ {
-			if err := uploadOnePart(ctx, i); err != nil {
-				abortUpload()
-				return nil, err
-			}
-		}
-	} else {
-		partCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
-		jobs := make(chan int, partCount)
-		for i := 0; i < partCount; i++ {
-			jobs <- i
-		}
-		close(jobs)
-
-		var (
-			wg       sync.WaitGroup
-			errOnce  sync.Once
-			firstErr error
-		)
-		workers := min(conc, partCount)
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idx := range jobs {
-					if partCtx.Err() != nil {
-						return
-					}
-					if err := uploadOnePart(partCtx, idx); err != nil {
-						errOnce.Do(func() {
-							firstErr = err
-							cancel()
-						})
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
+	for i := 0; i < partCount; i++ {
+		if err := uploadOnePart(ctx, i); err != nil {
 			abortUpload()
-			return nil, firstErr
+			return nil, err
 		}
 	}
 
