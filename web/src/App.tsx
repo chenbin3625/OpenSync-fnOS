@@ -44,6 +44,7 @@ import {
   type RemoteItem,
   type SyncTaskItem,
   type SystemStats,
+  type TaskScanProgress,
   type TaskTransferProgress,
 } from './lib/api';
 import { formatTimestamp, type DriverKey } from './lib/format';
@@ -85,6 +86,7 @@ const DISMISSED_UPDATE_KEY = 'opensync-dismissed-update';
 const EMPTY_REMOTES: RemoteItem[] = [];
 const EMPTY_TASKS: SyncTaskItem[] = [];
 const EMPTY_TASK_PROGRESS: TaskTransferProgress[] = [];
+const EMPTY_SCAN_PROGRESS: TaskScanProgress[] = [];
 
 const ActivityPopoverSlot = memo(function ActivityPopoverSlot({
   stats,
@@ -147,6 +149,7 @@ const OverviewTabSlot = memo(function OverviewTabSlot({
       statsLoading={statsLoading}
       activeTransfers={transferSnapshot.transfers}
       taskProgress={transferSnapshot.task_progress ?? EMPTY_TASK_PROGRESS}
+      scanProgress={transferSnapshot.scan_progress ?? EMPTY_SCAN_PROGRESS}
       conflictCount={conflictCount}
       pendingItems={pendingItems}
       pendingLoading={pendingLoading}
@@ -194,6 +197,7 @@ const TaskListTabSlot = memo(function TaskListTabSlot({
       allTasks={allTasks}
       remotes={remotes}
       taskProgress={transferSnapshot.task_progress ?? EMPTY_TASK_PROGRESS}
+      scanProgress={transferSnapshot.scan_progress ?? EMPTY_SCAN_PROGRESS}
       onRefresh={onRefresh}
       onCreateTask={onCreateTask}
       onEditTask={onEditTask}

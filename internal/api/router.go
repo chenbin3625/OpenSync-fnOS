@@ -1774,6 +1774,7 @@ func (s *Server) handleActiveTransfers(w http.ResponseWriter, r *http.Request) {
 		DownloadBPS:  0,
 		Transfers:    []engine.ActiveTransfer{},
 		TaskProgress: []engine.TaskTransferProgress{},
+		ScanProgress: []engine.TaskScanProgress{},
 	})
 }
 

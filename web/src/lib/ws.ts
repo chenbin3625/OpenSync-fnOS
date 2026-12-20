@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { wsUrl, type ActiveTransfer, type TaskTransferProgress, type TransferSnapshot } from './api.ts';
+import { wsUrl, type ActiveTransfer, type TaskScanProgress, type TaskTransferProgress, type TransferSnapshot } from './api.ts';
 
 export interface WSEventFrame {
   type: string;
@@ -42,6 +42,7 @@ const EMPTY_SNAPSHOT: TransferSnapshot = {
   download_bps: 0,
   transfers: [],
   task_progress: [],
+  scan_progress: [],
 };
 
 const MAX_SPEED_SAMPLES = 60;
@@ -135,7 +136,8 @@ function isSnapshotIdle(snapshot: TransferSnapshot): boolean {
     snapshot.upload_bps === 0 &&
     snapshot.download_bps === 0 &&
     snapshot.transfers.length === 0 &&
-    (snapshot.task_progress?.length ?? 0) === 0
+    (snapshot.task_progress?.length ?? 0) === 0 &&
+    (snapshot.scan_progress?.length ?? 0) === 0
   );
 }
 
@@ -168,11 +170,26 @@ function parseTransferSnapshot(payload: Record<string, unknown> | undefined): Tr
       bytes_total: Number(item.bytes_total ?? 0) || 0,
     }));
 
+  const rawScanProgress = Array.isArray(payload.scan_progress) ? payload.scan_progress : [];
+  const scanProgress: TaskScanProgress[] = rawScanProgress
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      task_id: String(item.task_id ?? ''),
+      phase: String(item.phase ?? ''),
+      message: typeof item.message === 'string' && item.message ? item.message : undefined,
+      pages: typeof item.pages === 'number' && Number.isFinite(item.pages) ? item.pages : undefined,
+      dirs: typeof item.dirs === 'number' && Number.isFinite(item.dirs) ? item.dirs : undefined,
+      items: typeof item.items === 'number' && Number.isFinite(item.items) ? item.items : undefined,
+      updated_at: typeof item.updated_at === 'number' && Number.isFinite(item.updated_at) ? item.updated_at : undefined,
+    }))
+    .filter((item) => Boolean(item.task_id));
+
   return {
     upload_bps: Number(payload.upload_bps ?? 0) || 0,
     download_bps: Number(payload.download_bps ?? 0) || 0,
     transfers,
     task_progress: taskProgress,
+    scan_progress: scanProgress,
   };
 }
 
@@ -324,13 +341,20 @@ export const useWSStore = create<WSState>((set, get) => ({
             if (idle && prevIdle && isLastSampleZero(state.speedHistory)) {
               return state;
             }
+            const noBandwidth =
+              snapshot.upload_bps === 0 &&
+              snapshot.download_bps === 0 &&
+              snapshot.transfers.length === 0 &&
+              isLastSampleZero(state.speedHistory);
             return {
               transferSnapshot: snapshot,
-              speedHistory: appendSpeedSample(state.speedHistory, {
-                ts: frameTs,
-                upBps: snapshot.upload_bps,
-                downBps: snapshot.download_bps,
-              }),
+              speedHistory: noBandwidth
+                ? state.speedHistory
+                : appendSpeedSample(state.speedHistory, {
+                    ts: frameTs,
+                    upBps: snapshot.upload_bps,
+                    downBps: snapshot.download_bps,
+                  }),
             };
           });
           return;

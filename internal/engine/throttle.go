@@ -604,13 +604,15 @@ type ProgressTracker struct {
 	events   EventSink
 	interval time.Duration
 
-	mu      sync.RWMutex
-	active  map[string]*activeTransferState
-	batches map[taskTransferKey]*taskTransferState
-	running bool
-	closed  bool
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	mu                sync.RWMutex
+	active            map[string]*activeTransferState
+	batches           map[taskTransferKey]*taskTransferState
+	scans             map[string]*TaskScanProgress
+	lastScanBroadcast map[string]time.Time
+	running           bool
+	closed            bool
+	stopCh            chan struct{}
+	wg                sync.WaitGroup
 }
 
 // NewProgressTracker creates a ProgressTracker. Broadcast interval defaults to 500ms.
@@ -620,10 +622,12 @@ func NewProgressTracker(events EventSink, interval ...time.Duration) *ProgressTr
 		iv = interval[0]
 	}
 	return &ProgressTracker{
-		events:   events,
-		interval: iv,
-		active:   make(map[string]*activeTransferState),
-		batches:  make(map[taskTransferKey]*taskTransferState),
+		events:            events,
+		interval:          iv,
+		active:            make(map[string]*activeTransferState),
+		batches:           make(map[taskTransferKey]*taskTransferState),
+		scans:             make(map[string]*TaskScanProgress),
+		lastScanBroadcast: make(map[string]time.Time),
 	}
 }
 
@@ -817,10 +821,64 @@ func (p *ProgressTracker) FinishTransfer(transferID string) {
 	p.CompleteTransfer(transferID, "", "", 0)
 }
 
+// SetScanProgress records live scan/diff progress for a task and emits a
+// throttled transfer.snapshot event (immediately on phase transitions).
+func (p *ProgressTracker) SetScanProgress(progress TaskScanProgress) {
+	if p == nil || progress.TaskID == "" {
+		return
+	}
+	now := time.Now()
+	if progress.UpdatedAt == 0 {
+		progress.UpdatedAt = now.UnixMilli()
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	prev := p.scans[progress.TaskID]
+	emit := prev == nil || prev.Phase != progress.Phase || now.Sub(p.lastScanBroadcast[progress.TaskID]) >= p.interval
+	cp := progress
+	p.scans[progress.TaskID] = &cp
+	if emit {
+		p.lastScanBroadcast[progress.TaskID] = now
+	}
+	events := p.events
+	p.mu.Unlock()
+
+	if emit && events != nil {
+		events.Broadcast("transfer.snapshot", p.Snapshot())
+	}
+}
+
+// ClearScanProgress removes scan/diff progress for taskID and broadcasts a
+// snapshot immediately when an entry was cleared.
+func (p *ProgressTracker) ClearScanProgress(taskID string) {
+	if p == nil || taskID == "" {
+		return
+	}
+	p.mu.Lock()
+	_, existed := p.scans[taskID]
+	delete(p.scans, taskID)
+	delete(p.lastScanBroadcast, taskID)
+	events := p.events
+	closed := p.closed
+	p.mu.Unlock()
+
+	if existed && events != nil && !closed {
+		events.Broadcast("transfer.snapshot", p.Snapshot())
+	}
+}
+
 // Snapshot returns an immutable point-in-time TransferSnapshot with rolling SpeedBPS and ETASec.
 func (p *ProgressTracker) Snapshot() TransferSnapshot {
 	if p == nil {
-		return TransferSnapshot{Transfers: []ActiveTransfer{}, TaskProgress: []TaskTransferProgress{}}
+		return TransferSnapshot{
+			Transfers:    []ActiveTransfer{},
+			TaskProgress: []TaskTransferProgress{},
+			ScanProgress: []TaskScanProgress{},
+		}
 	}
 	now := time.Now()
 
@@ -889,11 +947,20 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 		return taskProgress[i].Direction < taskProgress[j].Direction
 	})
 
+	scanProgress := make([]TaskScanProgress, 0, len(p.scans))
+	for _, sc := range p.scans {
+		scanProgress = append(scanProgress, *sc)
+	}
+	sort.Slice(scanProgress, func(i, j int) bool {
+		return scanProgress[i].TaskID < scanProgress[j].TaskID
+	})
+
 	return TransferSnapshot{
 		UploadBPS:    uploadBPS,
 		DownloadBPS:  downloadBPS,
 		Transfers:    transfers,
 		TaskProgress: taskProgress,
+		ScanProgress: scanProgress,
 	}
 }
 

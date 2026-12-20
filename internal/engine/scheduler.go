@@ -2366,6 +2366,24 @@ func (s *Scheduler) executeTaskRun(
 		}
 		return
 	}
+	defer s.progress.ClearScanProgress(spec.ID)
+	s.progress.SetScanProgress(TaskScanProgress{
+		TaskID:  spec.ID,
+		Phase:   "scanning",
+		Message: "正在扫描本地与云端目录…",
+	})
+	attachScanProgress := func(base context.Context) context.Context {
+		return provider.WithScanProgress(base, func(p provider.ScanProgress) {
+			s.progress.SetScanProgress(TaskScanProgress{
+				TaskID:  spec.ID,
+				Phase:   p.Stage,
+				Message: formatScanProgressMessage(p),
+				Pages:   p.Pages,
+				Dirs:    p.Dirs,
+				Items:   p.Items,
+			})
+		})
+	}
 
 	if err := s.checkLocalPath(spec.LocalPath); err != nil {
 		finishRun(RunStatusFailed, StatusError, fmt.Sprintf("validate local path: %v", err))
@@ -2480,7 +2498,7 @@ func (s *Scheduler) executeTaskRun(
 		)
 		deltaErr := scanRemoteRetry(runCtx, backend, func() error {
 			var derr error
-			changes, deltaNext, resetRequired, derr = backend.DeltaList(runCtx, spec.RemoteCursor)
+			changes, deltaNext, resetRequired, derr = backend.DeltaList(attachScanProgress(runCtx), spec.RemoteCursor)
 			return derr
 		})
 		if deltaErr != nil && !errors.Is(deltaErr, provider.ErrCursorExpired) {
@@ -2868,6 +2886,8 @@ func (s *Scheduler) executeTaskRun(
 		}
 	}
 
+	remoteScanCtx := attachScanProgress(scanCtx)
+
 	if deferUploadOnlyRemoteScan {
 		runLocalScan()
 		if localErr == nil {
@@ -2880,7 +2900,7 @@ func (s *Scheduler) executeTaskRun(
 				remoteReusedUnchanged = true
 			case len(changedDirs) <= maxPartialWatchDirs:
 				var partialIssues []PathIssue
-				remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC, recoverSwaps)
+				remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(remoteScanCtx, backend, caps, ignore, existingRemote, changedDirs, baseline, sizeFilter, spec.NormalizeNFC, recoverSwaps)
 				remoteIssues = append(remoteIssues, partialIssues...)
 				remoteFull = false
 			case spec.ConflictPolicy == ConflictLocalWins:
@@ -2891,7 +2911,7 @@ func (s *Scheduler) executeTaskRun(
 			default:
 				allowMissingRoot := len(baseline) == 0 && len(existingRemote) == 0 && cursor == "" && !spec.Mode.IsDownload()
 				var scanIssues []PathIssue
-				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan && !needsLogicalSizes, recoverSwaps)
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(remoteScanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan && !needsLogicalSizes, recoverSwaps)
 				remoteIssues = append(remoteIssues, scanIssues...)
 			}
 		}
@@ -2905,7 +2925,7 @@ func (s *Scheduler) executeTaskRun(
 			defer scanWG.Done()
 			if mirror {
 				recoverTargetSwaps := retry == nil && spec.Mode == ModeMirrorUpload && !spec.MirrorPending && !spec.RestorePending && !checkingCircuit
-				remoteSnap, remoteIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(scanCtx), backend, caps, ignore, spec.Mode == ModeMirrorUpload,
+				remoteSnap, remoteIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(remoteScanCtx), backend, caps, ignore, spec.Mode == ModeMirrorUpload,
 					baseline, sizeFilter, spec.NormalizeNFC, nil, false, true, recoverTargetSwaps)
 				remoteFull = remoteErr == nil
 				if remoteErr != nil {
@@ -2921,7 +2941,7 @@ func (s *Scheduler) executeTaskRun(
 				dirtyDirs := collectDirtyRemoteDirs(dirty.Dirs, dirtyPaths, spec.NormalizeNFC)
 				if dirtyKnown && len(dirtyDirs) > 0 && len(dirtyDirs) <= max(maxPartialWatchDirs, dirty.DirLimit) {
 					var partialIssues []PathIssue
-					remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(scanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC, recoverSwaps)
+					remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithIssues(remoteScanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline, sizeFilter, spec.NormalizeNFC, recoverSwaps)
 					remoteIssues = append(remoteIssues, partialIssues...)
 					remoteFull = false
 					if remoteErr != nil {
@@ -2955,10 +2975,10 @@ func (s *Scheduler) executeTaskRun(
 				cursor = ""
 			}
 			if retry != nil || checkingCircuit {
-				remoteSnap, scanIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(scanCtx), backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, nil, false, false, false)
+				remoteSnap, scanIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(remoteScanCtx), backend, caps, ignore, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, nil, false, false, false)
 				remoteFull = remoteErr == nil
 			} else {
-				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(scanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan && !needsLogicalSizes, recoverSwaps)
+				remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(remoteScanCtx, backend, ignore, existingRemote, cursor, allowMissingRoot, baseline, sizeFilter, spec.NormalizeNFC, !forceFullScan && !needsLogicalSizes, recoverSwaps)
 			}
 			remoteIssues = append(remoteIssues, scanIssues...)
 			if remoteErr != nil {
@@ -3024,6 +3044,12 @@ func (s *Scheduler) executeTaskRun(
 		}
 		return
 	}
+	s.progress.SetScanProgress(TaskScanProgress{
+		TaskID:  spec.ID,
+		Phase:   "diffing",
+		Message: fmt.Sprintf("正在比对变更（本地 %d 项，云端 %d 项）", len(localSnap), len(remoteSnap)),
+		Items:   len(localSnap) + len(remoteSnap),
+	})
 
 	// Path compatibility precheck: validate every path that this round may
 	// write to the remote before computing actions. Incompatible entries are
@@ -3118,7 +3144,7 @@ func (s *Scheduler) executeTaskRun(
 		}
 		if !remoteFull {
 			var scanIssues []PathIssue
-			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(provider.WithFreshMetadata(runCtx), backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC, false, false)
+			remoteSnap, nextCursor, remoteFull, scanIssues, remoteErr = scanRemoteWithNFCAndIssues(provider.WithFreshMetadata(attachScanProgress(runCtx)), backend, ignore, existingRemote, "", false, baseline, sizeFilter, spec.NormalizeNFC, false, false)
 			remoteIssues = scanIssues
 			if remoteErr != nil {
 				if finishIfCanceled() {
@@ -3188,6 +3214,7 @@ func (s *Scheduler) executeTaskRun(
 			}
 			return
 		}
+		s.progress.ClearScanProgress(spec.ID)
 		if err := verifyOpenedLocalRoot(localRoot); err != nil {
 			finishRun(RunStatusFailed, StatusError, err.Error())
 			return
@@ -3388,6 +3415,7 @@ func (s *Scheduler) executeTaskRun(
 		}
 		return
 	}
+	s.progress.ClearScanProgress(spec.ID)
 	s.mu.Lock()
 	tr.circuitOpen = false
 	tr.clearDeletePlan()
@@ -3717,6 +3745,28 @@ func (s *Scheduler) markAuthExpired(ctx context.Context, tr *taskRuntime, spec T
 		})
 	}
 	return true
+}
+
+func formatScanProgressMessage(p provider.ScanProgress) string {
+	switch p.Stage {
+	case "delta_init":
+		if p.Pages > 0 {
+			return fmt.Sprintf("正在初始化云端增量游标（第 %d 页，已扫描 %d 项）", p.Pages, p.Items)
+		}
+		return "正在初始化云端增量游标…"
+	case "delta_sync":
+		if p.Pages > 0 {
+			return fmt.Sprintf("正在拉取云端增量变更（第 %d 页，已扫描 %d 项）", p.Pages, p.Items)
+		}
+		return "正在拉取云端增量变更…"
+	case "remote_bfs":
+		if p.Dirs > 0 || p.Items > 0 {
+			return fmt.Sprintf("正在扫描云端目录（已扫描 %d 个目录，%d 项）", p.Dirs, p.Items)
+		}
+		return "正在扫描云端目录…"
+	default:
+		return "正在扫描本地与云端目录…"
+	}
 }
 
 func (s *Scheduler) broadcastTaskState(taskID, status, lastErr string, run *RunRecord) {

@@ -1101,8 +1101,8 @@ func TestOneDriveDeltaClient(t *testing.T) {
 
 		tok := r.URL.Query().Get("token")
 		switch {
-		case r.URL.Path == "/v1.0/me/drive/root/delta" && tok == "":
-			// Page 1 of initial delta.
+		case r.URL.Path == "/v1.0/me/drive/root:/Photos:/delta" && tok == "":
+			// Page 1 of initial scoped delta.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"value": []map[string]any{
 					{
@@ -1136,11 +1136,11 @@ func TestOneDriveDeltaClient(t *testing.T) {
 						"parentReference": map[string]any{"id": "dir-photos", "path": "/drive/root:/Photos/2026"},
 					},
 				},
-				"@odata.nextLink": srv.URL + "/v1.0/me/drive/root/delta?token=page2",
+				"@odata.nextLink": srv.URL + "/v1.0/me/drive/root:/Photos:/delta?token=page2",
 			})
 
-		case tok == "page2":
-			// Page 2 finishes initial delta and returns deltaLink.
+		case r.URL.Path == "/v1.0/me/drive/root:/Photos:/delta" && tok == "page2":
+			// Page 2 finishes initial scoped delta and returns deltaLink.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"value": []map[string]any{
 					{
@@ -1151,10 +1151,10 @@ func TestOneDriveDeltaClient(t *testing.T) {
 						"parentReference":      map[string]any{"id": "dir-photos", "path": "/drive/root:/Photos"},
 					},
 				},
-				"@odata.deltaLink": srv.URL + "/v1.0/me/drive/root/delta?token=delta-v1",
+				"@odata.deltaLink": srv.URL + "/v1.0/me/drive/root:/Photos:/delta?token=delta-v1",
 			})
 
-		case tok == "delta-v1":
+		case r.URL.Path == "/v1.0/me/drive/root:/Photos:/delta" && tok == "delta-v1":
 			// Incremental page with deletion and update.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"value": []map[string]any{
@@ -1168,7 +1168,7 @@ func TestOneDriveDeltaClient(t *testing.T) {
 						},
 					},
 				},
-				"@odata.deltaLink": srv.URL + "/v1.0/me/drive/root/delta?token=delta-v2",
+				"@odata.deltaLink": srv.URL + "/v1.0/me/drive/root:/Photos:/delta?token=delta-v2",
 			})
 
 		case tok == "expired-cursor":
@@ -1226,13 +1226,13 @@ func TestOneDriveDeltaClient(t *testing.T) {
 	}
 
 	// 3. HTTP 410 Gone -> resetRequired=true.
-	_, _, resetRequired, err = client.DeltaList(ctx, srv.URL+"/v1.0/me/drive/root/delta?token=expired-cursor")
+	_, _, resetRequired, err = client.DeltaList(ctx, srv.URL+"/v1.0/me/drive/root:/Photos:/delta?token=expired-cursor")
 	if err != nil || !resetRequired {
 		t.Fatalf("expected resetRequired=true and nil err on 410 Gone, got reset=%v err=%v", resetRequired, err)
 	}
 
 	// 4. HTTP 429 -> ErrRateLimited with RetryAfter.
-	_, _, _, err = client.DeltaList(ctx, srv.URL+"/v1.0/me/drive/root/delta?token=rate-limited")
+	_, _, _, err = client.DeltaList(ctx, srv.URL+"/v1.0/me/drive/root:/Photos:/delta?token=rate-limited")
 	var rlErr *provider.RateLimitError
 	if !errors.As(err, &rlErr) || !errors.Is(err, provider.ErrRateLimited) || rlErr.RetryAfter != 7*time.Second {
 		t.Fatalf("expected RateLimitError with RetryAfter=7s, got %v", err)

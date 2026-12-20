@@ -34,6 +34,7 @@ import {
   type RemoteItem,
   type SyncTaskItem,
   type SystemStats,
+  type TaskScanProgress,
   type TaskTransferProgress,
   type TransferLogItem,
 } from '../../lib/api';
@@ -629,6 +630,7 @@ export interface OverviewTabProps {
   statsLoading?: boolean;
   activeTransfers: ActiveTransfer[];
   taskProgress: TaskTransferProgress[];
+  scanProgress?: TaskScanProgress[];
   conflictCount: number;
   pendingItems?: PendingItem[];
   pendingLoading: boolean;
@@ -650,6 +652,7 @@ export default function OverviewTab({
   statsLoading = false,
   activeTransfers,
   taskProgress,
+  scanProgress = [],
   conflictCount,
   pendingItems = [],
   pendingLoading,
@@ -765,6 +768,14 @@ export default function OverviewTab({
     }
     return map;
   }, [remoteTaskProgress]);
+
+  const scanProgressByTask = useMemo(() => {
+    const map = new Map<string, TaskScanProgress>();
+    for (const item of scanProgress) {
+      if (item.task_id) map.set(item.task_id, item);
+    }
+    return map;
+  }, [scanProgress]);
 
   const overallProgress = useMemo(
     () => remoteTaskProgress.reduce(
@@ -1325,6 +1336,16 @@ export default function OverviewTab({
                             </div>
                           );
                         })}
+                        {isRun && (taskProgressByTask.get(task.id) ?? []).length === 0 && scanProgressByTask.get(task.id)?.message && (
+                          <Text
+                            size="small"
+                            type="tertiary"
+                            ellipsis={{ showTooltip: true }}
+                            style={{ display: 'block', marginTop: 2 }}
+                          >
+                            {scanProgressByTask.get(task.id)?.message}
+                          </Text>
+                        )}
                         <Space spacing={6} style={{ marginTop: 3 }} wrap>
                           <StatusTag
                             label={getStatusTagMeta(task.status).label}
