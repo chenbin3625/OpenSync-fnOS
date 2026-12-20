@@ -177,8 +177,14 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 
 		if targetPath != "" && !replace {
 			equal := sourceType == EntryDir || sameFileContent(loc, rem, opts.Caps)
-			if sourceType == EntryFile && opts.MirrorVerifiedFiles != nil {
-				equal = opts.MirrorVerifiedFiles[sourcePath]
+			if sourceType == EntryFile {
+				if opts.MirrorVerifiedFiles != nil {
+					equal = opts.MirrorVerifiedFiles[sourcePath]
+				} else if !equal && !opts.Caps.CryptEnabled && !opts.Caps.CompressionEnabled && opts.Caps.RemoteHashUnreliable && loc.Hash != "" {
+					if base, hasBase := baseline[sourcePath]; hasBase {
+						equal = mirrorBaselineMatchesUnreliableRemote(base, loc, rem, provider.HashAlgo(loc.HashAlgo), loc.Hash, opts.Caps)
+					}
+				}
 			}
 			if equal {
 				prev, hasPrev := baseline[sourcePath]
@@ -268,15 +274,41 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 	return result
 }
 
-func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Backend, local map[string]LocalEntry, remote map[string]RemoteEntry, caps ProviderCaps, taskLimit, globalLimit *BandwidthLimiter) (map[string]bool, error) {
+func mirrorBaselineMatchesUnreliableRemote(base BaselineEntry, loc LocalEntry, rem RemoteEntry, algo provider.HashAlgo, localSum string, caps ProviderCaps) bool {
+	if base.EntryType != EntryFile || loc.Size != rem.Size {
+		return false
+	}
+	if loc.Size != base.Size || base.LocalHash == "" || !hashAlgoCompatible(string(algo), base.LocalHashAlgo) || !strings.EqualFold(localSum, base.LocalHash) {
+		return false
+	}
+	if rem.Size != base.RemoteSize {
+		return false
+	}
+	if base.RemoteHash == "" || rem.Hash == "" || !hashAlgoCompatible(rem.HashAlgo, base.RemoteHashAlgo) || !strings.EqualFold(rem.Hash, base.RemoteHash) {
+		return false
+	}
+	if base.RemoteETag != "" && rem.ETag != "" && rem.ETag != base.RemoteETag {
+		return false
+	}
+	if caps.HasFileID {
+		return base.RemoteID != "" && rem.RemoteID != "" && rem.RemoteID == base.RemoteID
+	}
+	return (base.RemoteETag != "" && rem.ETag == base.RemoteETag) ||
+		(base.RemoteModTimeNs != 0 && mtimeEqual(rem.ModTimeNs, base.RemoteModTimeNs, caps.ModTimeWindowSec))
+}
+
+func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Backend, baseline map[string]BaselineEntry, local map[string]LocalEntry, remote map[string]RemoteEntry, caps ProviderCaps, taskLimit, globalLimit *BandwidthLimiter) (map[string]bool, error) {
 	verified := make(map[string]bool)
 	transformed := caps.CryptEnabled || caps.CompressionEnabled
 	type verifyJob struct {
-		rel  string
-		loc  LocalEntry
-		rem  RemoteEntry
-		algo provider.HashAlgo
-		sum  string
+		rel               string
+		loc               LocalEntry
+		rem               RemoteEntry
+		base              BaselineEntry
+		hasBase           bool
+		algo              provider.HashAlgo
+		sum               string
+		fromRemoteContent bool
 	}
 	var jobs []verifyJob
 	for rel, loc := range local {
@@ -295,11 +327,22 @@ func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Back
 		}
 		algo := provider.HashAlgo(rem.HashAlgo)
 		sum := rem.Hash
-		if transformed || sum == "" || !isSupportedHashAlgo(algo) {
+		fromRemoteContent := transformed || sum == "" || !isSupportedHashAlgo(algo)
+		if fromRemoteContent {
 			algo = provider.HashSHA256
 			sum = ""
 		}
-		jobs = append(jobs, verifyJob{rel: rel, loc: loc, rem: rem, algo: algo, sum: sum})
+		base, hasBase := baseline[rel]
+		jobs = append(jobs, verifyJob{
+			rel:               rel,
+			loc:               loc,
+			rem:               rem,
+			base:              base,
+			hasBase:           hasBase,
+			algo:              algo,
+			sum:               sum,
+			fromRemoteContent: fromRemoteContent,
+		})
 	}
 	if len(jobs) == 0 {
 		return verified, nil
@@ -336,7 +379,7 @@ func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Back
 		job := jobs[idx]
 		sum := job.sum
 		out := verifyOutcome{algo: job.algo}
-		if sum == "" {
+		if job.fromRemoteContent {
 			fingerprint, size, err := readMirrorRemoteFingerprint(workerCtx, backend, job.rem, taskLimit, globalLimit)
 			if err != nil {
 				return err
@@ -360,8 +403,12 @@ func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Back
 		if !stable || !MatchesLocalVersion(job.loc, info) {
 			return fmt.Errorf("本地镜像文件 %q 在扫描后发生变更", job.rel)
 		}
+		equal := strings.EqualFold(localSum, sum)
+		if !equal && !job.fromRemoteContent && caps.RemoteHashUnreliable && job.hasBase {
+			equal = mirrorBaselineMatchesUnreliableRemote(job.base, job.loc, job.rem, job.algo, localSum, caps)
+		}
 		out.done = true
-		out.match = strings.EqualFold(localSum, sum)
+		out.match = equal
 		out.localSum = localSum
 		outcomes[idx] = out
 		return nil

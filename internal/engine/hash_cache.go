@@ -421,12 +421,16 @@ func planUploadHashes(ctx context.Context, fi os.FileInfo, primary provider.Hash
 // finish publishes computed sums (sum is the tee's concatenated digest, nil when the
 // stream was invalidated or the upload failed) and returns the primary hex digest.
 func (p *uploadHashPlan) finish(sum []byte) string {
+	return p.finishWithPrimary(sum, "")
+}
+
+func (p *uploadHashPlan) finishWithPrimary(sum []byte, recordedPrimary string) string {
 	if p == nil || p.finished {
 		return ""
 	}
 	p.finished = true
 	var parts []string
-	if p.hasher != nil && sum != nil {
+	if p.hasher != nil && len(sum) > 0 {
 		parts = p.hasher.split(sum)
 		if parts != nil && p.cache != nil {
 			p.cache.passes.Add(1)
@@ -437,6 +441,8 @@ func (p *uploadHashPlan) finish(sum []byte) string {
 		hexSum := ""
 		if parts != nil {
 			hexSum = parts[i]
+		} else if algo == p.primary && recordedPrimary != "" {
+			hexSum = recordedPrimary
 		}
 		if algo == p.primary && hexSum != "" {
 			primarySum = hexSum
@@ -444,6 +450,9 @@ func (p *uploadHashPlan) finish(sum []byte) string {
 		if p.flights[i] != nil {
 			p.cache.finish(p.keys[i], p.flights[i], hexSum, hexSum != "")
 		}
+	}
+	if primarySum == "" && recordedPrimary != "" {
+		primarySum = recordedPrimary
 	}
 	if primarySum == "" && p.waitPrimary != nil && sum != nil {
 		// A scan-time hash runs at disk speed, so wait for it; a sibling upload's hash

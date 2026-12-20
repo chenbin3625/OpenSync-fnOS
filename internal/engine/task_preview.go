@@ -169,6 +169,9 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 	}
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled || crypt)
 	diffCaps.CompressionEnabled = caps.CompressionEnabled || spec.CompressionEnabled
+	if spec.RemoteDriver == string(provider.DriverBaiduPan) {
+		diffCaps.RemoteHashUnreliable = true
+	}
 	if !mirror && !diffCaps.CryptEnabled && !diffCaps.CompressionEnabled {
 		if err := populateCrossSideLocalHashes(ctx, root, baseline, nil, local, remote, diffCaps, &report); err != nil {
 			return fail(err)
@@ -200,7 +203,7 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 			executor := s.executor
 			s.mu.Unlock()
 			executor.refreshBandwidth(ctx)
-			opts.MirrorVerifiedFiles, err = verifyMirrorFiles(ctx, root, backend, local, remote, diffCaps,
+			opts.MirrorVerifiedFiles, err = verifyMirrorFiles(ctx, root, backend, baseline, local, remote, diffCaps,
 				NewBandwidthLimiter(spec.BandwidthDownKBps), s.globalDownLimiter)
 			if err != nil {
 				return fail(err)

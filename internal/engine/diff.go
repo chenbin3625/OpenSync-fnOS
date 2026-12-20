@@ -1101,7 +1101,7 @@ func classifyRemoteFile(rem RemoteEntry, base BaselineEntry, caps ProviderCaps) 
 		if expMod == 0 && base.LocalModTimeNs != 0 {
 			expMod = base.LocalModTimeNs
 		}
-		if expHash == "" && base.LocalHash != "" {
+		if !caps.RemoteHashUnreliable && expHash == "" && base.LocalHash != "" {
 			expHash = base.LocalHash
 			expAlgo = base.LocalHashAlgo
 		}

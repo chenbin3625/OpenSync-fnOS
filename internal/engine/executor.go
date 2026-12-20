@@ -2286,33 +2286,54 @@ func (s *execState) uploadFileWithProgress(relPath, observedLocalPath string, de
 	uploadedBytes = max(max(0, storedSize), remEntry.Size)
 
 	var localHashAlgo, localHash string
+	var recordedPrimary string
 	streamSum := []byte{}
 	if tee != nil {
 		streamSum = tee.sumBytes(size)
+		if streamSum == nil && !s.task.CryptEnabled && !s.task.CompressionEnabled {
+			recordedPrimary = tee.recordedSum(hashAlgo)
+		}
+	} else if !s.task.CryptEnabled && !s.task.CompressionEnabled {
+		recordedPrimary = rl.recordedSum(hashAlgo)
 	}
-	if sumHex := hashPlan.finish(streamSum); sumHex != "" {
+	if sumHex := hashPlan.finishWithPrimary(streamSum, recordedPrimary); sumHex != "" {
 		localHashAlgo = normalizeHashAlgo(hashAlgo)
 		localHash = sumHex
-	}
-	if localHash == "" && !s.task.CryptEnabled && !s.task.CompressionEnabled && remEntry.Hash != "" &&
-		hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {
-		localHashAlgo = normalizeHashAlgo(remEntry.HashAlgo)
-		localHash = strings.ToLower(strings.TrimSpace(remEntry.Hash))
-		if cache := localHashCacheFrom(s.execCtx); cache != nil {
-			if key, ok := localHashKeyFromInfo(fi, provider.HashAlgo(localHashAlgo)); ok {
-				cache.store(key, localHash)
+		if recordedPrimary != "" && localHash == recordedPrimary {
+			if cache := localHashCacheFrom(s.execCtx); cache != nil {
+				if key, ok := localHashKeyFromInfo(fi, provider.HashAlgo(localHashAlgo)); ok {
+					cache.store(key, localHash)
+				}
 			}
 		}
 	}
+	remoteHashUnreliable := s.caps.RemoteHashUnreliable || s.task.RemoteDriver == string(provider.DriverBaiduPan)
 	if localHash == "" {
-		if loc, ok, _ := s.lookupLocalSnap(relPath); ok && loc.Hash != "" {
+		if loc, ok, _ := s.lookupLocalSnap(relPath); ok && loc.Hash != "" && hashAlgoCompatible(normalizeHashAlgo(hashAlgo), loc.HashAlgo) {
 			localHashAlgo = loc.HashAlgo
 			localHash = loc.Hash
+		} else if !remoteHashUnreliable && !s.task.CryptEnabled && !s.task.CompressionEnabled && remEntry.Hash != "" &&
+			hashAlgoCompatible(normalizeHashAlgo(hashAlgo), normalizeHashAlgo(remEntry.HashAlgo)) {
+			localHashAlgo = normalizeHashAlgo(remEntry.HashAlgo)
+			localHash = strings.ToLower(strings.TrimSpace(remEntry.Hash))
+			if cache := localHashCacheFrom(s.execCtx); cache != nil {
+				if key, ok := localHashKeyFromInfo(fi, provider.HashAlgo(localHashAlgo)); ok {
+					cache.store(key, localHash)
+				}
+			}
+		} else if remoteHashUnreliable && !s.task.CryptEnabled && !s.task.CompressionEnabled && isSupportedHashAlgo(hashAlgo) {
+			if sum, stable, hashErr := computeVerifiedFileHashWithMeta(s.execCtx, s.localRoot, filepath.FromSlash(localActual), hashAlgo, size, modTime.UnixNano(), dev, ino, localChangeTimeNs(fi)); hashErr == nil && stable && sum != "" {
+				localHashAlgo = normalizeHashAlgo(hashAlgo)
+				localHash = sum
+			}
 		}
-	} else if loc, ok, _ := s.lookupLocalSnap(relPath); ok && loc.Hash == "" {
-		loc.HashAlgo = localHashAlgo
-		loc.Hash = localHash
-		s.setLocalSnapEntry(loc)
+	}
+	if localHash != "" {
+		if loc, ok, _ := s.lookupLocalSnap(relPath); ok && (loc.Hash == "" || !strings.EqualFold(loc.Hash, localHash) || !strings.EqualFold(loc.HashAlgo, localHashAlgo)) {
+			loc.HashAlgo = localHashAlgo
+			loc.Hash = localHash
+			s.setLocalSnapEntry(loc)
+		}
 	}
 
 	remSize := remEntry.Size
@@ -2712,7 +2733,7 @@ func (s *execState) stageDownloadWithProgress(relPath, dirName string, deferFini
 		}
 	}
 	if verifyHash && !strings.EqualFold(localHash, remoteHash) {
-		if !transformed && remoteHashAlgo == provider.HashMD5 && s.task.RemoteDriver == string(provider.DriverBaiduPan) {
+		if !transformed && remoteHashAlgo == provider.HashMD5 && (s.caps.RemoteHashUnreliable || s.task.RemoteDriver == string(provider.DriverBaiduPan)) {
 			// Baidu Netdisk's list/filemetas MD5 is unreliable for files uploaded
 			// in multiple slices: the recorded MD5 can differ from the actual
 			// bytes even though the downloaded content is intact. The byte count

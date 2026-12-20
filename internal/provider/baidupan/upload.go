@@ -177,6 +177,9 @@ func (c *Client) putFile(
 	if err != nil {
 		return provider.RemoteEntry{}, err
 	}
+	if rec, ok := r.(provider.ContentHashRecorder); ok && hashes.contentMD5 != "" {
+		rec.RecordContentHash(provider.HashMD5, hashes.contentMD5)
+	}
 
 	blockListBytes, err := json.Marshal(hashes.blockList)
 	if err != nil {
@@ -338,10 +341,23 @@ func (c *Client) putFile(
 		entry.RelPath = relPath
 		entry.IsDir = false
 		entry.Size = actualSize
-		entry.ModTime = modTime
 		if entry.Hash == "" {
-			entry.HashAlgo = provider.HashMD5
-			entry.Hash = hashes.contentMD5
+			if hashes.partCount <= 1 {
+				entry.HashAlgo = provider.HashMD5
+				entry.Hash = hashes.contentMD5
+			} else if st, stErr := c.statAbs(provider.WithFreshMetadata(ctx), absPath); stErr == nil && (f.FsID <= 0 || st.FsID == f.FsID) {
+				stEntry := fileToRemoteEntry(st, relPath)
+				if stEntry.Hash != "" {
+					entry.HashAlgo = stEntry.HashAlgo
+					entry.Hash = stEntry.Hash
+				}
+				if entry.ModTime.IsZero() && !stEntry.ModTime.IsZero() {
+					entry.ModTime = stEntry.ModTime
+				}
+				if entry.RemoteID == "" && stEntry.RemoteID != "" {
+					entry.RemoteID = stEntry.RemoteID
+				}
+			}
 		}
 		return entry
 	}
@@ -452,9 +468,30 @@ func (c *Client) putFile(
 	if cResp.FsID > 0 {
 		remoteID = strconv.FormatInt(cResp.FsID, 10)
 	}
+	var remoteModTime time.Time
+	switch {
+	case cResp.Mtime > 0:
+		remoteModTime = time.Unix(cResp.Mtime, 0).UTC()
+	case cResp.Ctime > 0:
+		remoteModTime = time.Unix(cResp.Ctime, 0).UTC()
+	}
 	md5Val := normalizeMD5(cResp.MD5)
 	if md5Val == "" {
-		md5Val = hashes.contentMD5
+		if hashes.partCount <= 1 {
+			md5Val = hashes.contentMD5
+		} else if st, stErr := c.statAbs(provider.WithFreshMetadata(ctx), absPath); stErr == nil && (cResp.FsID <= 0 || st.FsID == cResp.FsID) {
+			md5Val = normalizeMD5(st.MD5)
+			if remoteModTime.IsZero() {
+				remoteModTime = fileModTime(st)
+			}
+			if remoteID == "" && st.FsID > 0 {
+				remoteID = strconv.FormatInt(st.FsID, 10)
+			}
+		}
+	}
+	hashAlgo := provider.HashNone
+	if md5Val != "" {
+		hashAlgo = provider.HashMD5
 	}
 
 	return provider.RemoteEntry{
@@ -463,8 +500,8 @@ func (c *Client) putFile(
 		RelPath:  relPath,
 		IsDir:    false,
 		Size:     actualSize,
-		ModTime:  modTime,
-		HashAlgo: provider.HashMD5,
+		ModTime:  remoteModTime,
+		HashAlgo: hashAlgo,
 		Hash:     md5Val,
 	}, nil
 }

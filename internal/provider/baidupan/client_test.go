@@ -30,6 +30,22 @@ type fakeUploadSource struct {
 	readCalls        atomic.Int32
 	throttledBytes   atomic.Int64
 	reportedProgress atomic.Int64
+	mu               sync.Mutex
+	recordedAlgo     provider.HashAlgo
+	recordedSum      string
+}
+
+func (f *fakeUploadSource) RecordContentHash(algo provider.HashAlgo, sum string) {
+	f.mu.Lock()
+	f.recordedAlgo = algo
+	f.recordedSum = sum
+	f.mu.Unlock()
+}
+
+func (f *fakeUploadSource) recordedHash() (provider.HashAlgo, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.recordedAlgo, f.recordedSum
 }
 
 func (f *fakeUploadSource) Read(p []byte) (int, error) {
@@ -811,6 +827,196 @@ func TestPutRapidUploadAndUploadSource(t *testing.T) {
 	if entry.RemoteID != "88888" || entry.Hash != wantContentMD5 || entry.HashAlgo != provider.HashMD5 || entry.Size != int64(len(payload)) {
 		t.Fatalf("unexpected rapid entry: %+v", entry)
 	}
+	if gotAlgo, gotSum := upSrc.recordedHash(); gotAlgo != provider.HashMD5 || gotSum != wantContentMD5 {
+		t.Fatalf("recorded hash = (%v, %q), want (%v, %q)", gotAlgo, gotSum, provider.HashMD5, wantContentMD5)
+	}
+}
+
+func TestPutUnreliableMultipartMD5AndServerModTime(t *testing.T) {
+	t.Parallel()
+
+	const (
+		partSize    int64 = 4096
+		serverMtime int64 = 1720000123
+		localMtime  int64 = 1710000000
+	)
+	payload := bytes.Repeat([]byte("baidupan-multipart-pseudo-md5-"), 200) // 6000 bytes (2 parts)
+	realMD5 := md5Hex(payload)
+	pseudoMD5 := md5Hex([]byte("baidu-slice-pseudo-md5"))
+
+	t.Run("multipart create returns pseudo md5 and server mtime", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("method") {
+			case "precreate":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errno":       0,
+					"return_type": 1,
+					"uploadid":    "u-pseudo",
+					"block_list":  []int{0, 1},
+				})
+			case "upload":
+				_ = json.NewEncoder(w).Encode(map[string]any{"md5": "slice-ok"})
+			case "create":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errno": 0,
+					"fs_id": 600001,
+					"size":  len(payload),
+					"md5":   pseudoMD5,
+					"mtime": serverMtime,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(provider.BaiduPanOptions{
+			AccessToken:          "tok",
+			APIBaseURL:           srv.URL,
+			UploadBaseURL:        srv.URL,
+			CustomUploadPartSize: partSize,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer c.Close()
+
+		src := &fakeUploadSource{data: payload}
+		entry, err := c.Put(context.Background(), "large.bin", src, int64(len(payload)), time.Unix(localMtime, 0).UTC())
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if entry.HashAlgo != provider.HashMD5 || entry.Hash != pseudoMD5 {
+			t.Fatalf("returned hash = (%v, %q), want (%v, %q)", entry.HashAlgo, entry.Hash, provider.HashMD5, pseudoMD5)
+		}
+		if entry.ModTime.Unix() != serverMtime {
+			t.Fatalf("returned modTime = %v, want unix %d (not local %d)", entry.ModTime, serverMtime, localMtime)
+		}
+		if gotAlgo, gotSum := src.recordedHash(); gotAlgo != provider.HashMD5 || gotSum != realMD5 {
+			t.Fatalf("recorded content hash = (%v, %q), want (%v, %q)", gotAlgo, gotSum, provider.HashMD5, realMD5)
+		}
+	})
+
+	t.Run("rapid upload preserves server mtime and records content md5", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("method") != "precreate" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errno":       0,
+				"return_type": 2,
+				"info": map[string]any{
+					"fs_id":           600002,
+					"path":            "/rapid.bin",
+					"server_filename": "rapid.bin",
+					"size":            len(payload),
+					"md5":             pseudoMD5,
+					"server_mtime":    serverMtime,
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(provider.BaiduPanOptions{
+			AccessToken:          "tok",
+			APIBaseURL:           srv.URL,
+			CustomUploadPartSize: partSize,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer c.Close()
+
+		src := &fakeUploadSource{data: payload}
+		entry, err := c.Put(context.Background(), "rapid.bin", src, int64(len(payload)), time.Unix(localMtime, 0).UTC())
+		if err != nil {
+			t.Fatalf("Put rapid: %v", err)
+		}
+		if entry.HashAlgo != provider.HashMD5 || entry.Hash != pseudoMD5 {
+			t.Fatalf("returned rapid hash = (%v, %q), want (%v, %q)", entry.HashAlgo, entry.Hash, provider.HashMD5, pseudoMD5)
+		}
+		if entry.ModTime.Unix() != serverMtime {
+			t.Fatalf("returned rapid modTime = %v, want unix %d", entry.ModTime, serverMtime)
+		}
+		if gotAlgo, gotSum := src.recordedHash(); gotAlgo != provider.HashMD5 || gotSum != realMD5 {
+			t.Fatalf("recorded rapid hash = (%v, %q), want (%v, %q)", gotAlgo, gotSum, provider.HashMD5, realMD5)
+		}
+	})
+
+	t.Run("multipart create omitting md5 fetches metadata via stat instead of fabricating", func(t *testing.T) {
+		t.Parallel()
+		var listCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("method") {
+			case "precreate":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errno":       0,
+					"return_type": 1,
+					"uploadid":    "u-nomd5",
+					"block_list":  []int{0, 1},
+				})
+			case "upload":
+				_ = json.NewEncoder(w).Encode(map[string]any{"md5": "slice-ok"})
+			case "create":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errno": 0,
+					"fs_id": 600003,
+					"size":  len(payload),
+				})
+			case "list":
+				listCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errno": 0,
+					"list": []map[string]any{
+						{
+							"fs_id":           600003,
+							"path":            "/nomd5.bin",
+							"server_filename": "nomd5.bin",
+							"size":            len(payload),
+							"isdir":           0,
+							"md5":             pseudoMD5,
+							"server_mtime":    serverMtime,
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(provider.BaiduPanOptions{
+			AccessToken:          "tok",
+			APIBaseURL:           srv.URL,
+			UploadBaseURL:        srv.URL,
+			CustomUploadPartSize: partSize,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer c.Close()
+
+		src := &fakeUploadSource{data: payload}
+		entry, err := c.Put(context.Background(), "nomd5.bin", src, int64(len(payload)), time.Unix(localMtime, 0).UTC())
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if listCalls.Load() != 1 {
+			t.Fatalf("listCalls = %d, want 1", listCalls.Load())
+		}
+		if entry.HashAlgo != provider.HashMD5 || entry.Hash != pseudoMD5 {
+			t.Fatalf("returned hash = (%v, %q), want (%v, %q)", entry.HashAlgo, entry.Hash, provider.HashMD5, pseudoMD5)
+		}
+		if entry.ModTime.Unix() != serverMtime {
+			t.Fatalf("returned modTime = %v, want unix %d", entry.ModTime, serverMtime)
+		}
+		if gotAlgo, gotSum := src.recordedHash(); gotAlgo != provider.HashMD5 || gotSum != realMD5 {
+			t.Fatalf("recorded hash = (%v, %q), want (%v, %q)", gotAlgo, gotSum, provider.HashMD5, realMD5)
+		}
+	})
 }
 
 func TestPutMultipartLocateUploadResumeAndOverwrite(t *testing.T) {

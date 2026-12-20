@@ -106,8 +106,13 @@ func TestDefaultCapabilities(t *testing.T) {
 	}
 
 	baidu := DefaultCapabilities(DriverBaiduPan)
-	if !baidu.HasFileID || baidu.SupportsDelta || !baidu.SupportsServerMove || baidu.PreferredHash != HashMD5 || baidu.DefaultQPS != 3.0 || baidu.DefaultConcurrency != 3 {
+	if !baidu.HasFileID || baidu.SupportsDelta || !baidu.SupportsServerMove || baidu.PreferredHash != HashMD5 || baidu.DefaultQPS != 3.0 || baidu.DefaultConcurrency != 3 || !baidu.RemoteHashUnreliable {
 		t.Fatalf("unexpected baidupan capabilities: %+v", baidu)
+	}
+	for _, d := range []DriverType{DriverGDrive, DriverOneDrive, DriverPan123, DriverQuark, DriverS3, DriverAliyunDrive, DriverCloud139} {
+		if DefaultCapabilities(d).RemoteHashUnreliable {
+			t.Fatalf("expected %s RemoteHashUnreliable=false", d)
+		}
 	}
 
 	xunlei := DefaultCapabilities(DriverXunlei)

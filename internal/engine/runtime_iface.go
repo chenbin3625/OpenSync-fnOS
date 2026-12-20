@@ -372,12 +372,13 @@ type TransferSnapshot struct {
 // ProviderCapsFromBackend maps provider.Capabilities + crypt state into diff engine ProviderCaps.
 func ProviderCapsFromBackend(caps provider.Capabilities, cryptEnabled bool) ProviderCaps {
 	return ProviderCaps{
-		HasFileID:          caps.HasFileID,
-		SupportsServerMove: caps.SupportsServerMove,
-		SupportsSetModTime: caps.SupportsSetModTime,
-		ModTimeWindowSec:   1,
-		CaseInsensitive:    caps.CaseInsensitive,
-		CryptEnabled:       cryptEnabled,
-		CompressionEnabled: caps.CompressionEnabled,
+		HasFileID:            caps.HasFileID,
+		SupportsServerMove:   caps.SupportsServerMove,
+		SupportsSetModTime:   caps.SupportsSetModTime,
+		ModTimeWindowSec:     1,
+		CaseInsensitive:      caps.CaseInsensitive,
+		CryptEnabled:         cryptEnabled,
+		CompressionEnabled:   caps.CompressionEnabled,
+		RemoteHashUnreliable: caps.RemoteHashUnreliable,
 	}
 }

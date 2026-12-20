@@ -6,6 +6,7 @@ import (
 	"hash"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -231,14 +232,38 @@ type RateLimitedReader struct {
 	globalLimiter *BandwidthLimiter
 	onProgress    func(delta int64)
 
-	pos       int64
-	highWater int64
+	pos          int64
+	highWater    int64
+	recordedAlgo provider.HashAlgo
+	recordedHex  string
 }
 
 var (
-	_ io.ReadSeeker         = (*RateLimitedReader)(nil)
-	_ provider.UploadSource = (*RateLimitedReader)(nil)
+	_ io.ReadSeeker                = (*RateLimitedReader)(nil)
+	_ provider.UploadSource        = (*RateLimitedReader)(nil)
+	_ provider.ContentHashRecorder = (*RateLimitedReader)(nil)
 )
+
+// RecordContentHash captures a local content hash computed by a backend that
+// bypassed streaming Read via UploadSource.UnthrottledReaderAt.
+func (r *RateLimitedReader) RecordContentHash(algo provider.HashAlgo, sum string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(sum))
+	if trimmed == "" || algo == "" || algo == provider.HashNone {
+		return
+	}
+	r.recordedAlgo = algo
+	r.recordedHex = trimmed
+}
+
+func (r *RateLimitedReader) recordedSum(algo provider.HashAlgo) string {
+	if r == nil || r.recordedHex == "" || !strings.EqualFold(string(r.recordedAlgo), string(algo)) {
+		return ""
+	}
+	return r.recordedHex
+}
 
 // UnthrottledReaderAt returns the underlying io.ReaderAt (e.g. *os.File) when
 // available so providers can pre-hash files at full disk speed without consuming
@@ -356,19 +381,43 @@ func (r *RateLimitedReader) Seek(offset int64, whence int) (int64, error) {
 // preserving io.ReadSeeker so providers (such as Quark) can pre-hash and rewind
 // without spooling to disk.
 type teeReadSeeker struct {
-	rs          io.ReadSeeker
-	h           hash.Hash
-	pos         int64
-	bytesHashed int64
-	invalidated bool
-	lastSum     []byte
-	lastHashed  int64
+	rs           io.ReadSeeker
+	h            hash.Hash
+	pos          int64
+	bytesHashed  int64
+	invalidated  bool
+	lastSum      []byte
+	lastHashed   int64
+	recordedAlgo provider.HashAlgo
+	recordedHex  string
 }
 
 var (
-	_ io.ReadSeeker         = (*teeReadSeeker)(nil)
-	_ provider.UploadSource = (*teeReadSeeker)(nil)
+	_ io.ReadSeeker                = (*teeReadSeeker)(nil)
+	_ provider.UploadSource        = (*teeReadSeeker)(nil)
+	_ provider.ContentHashRecorder = (*teeReadSeeker)(nil)
 )
+
+// RecordContentHash captures a local content hash computed by a backend that
+// bypassed streaming Read via UploadSource.UnthrottledReaderAt.
+func (t *teeReadSeeker) RecordContentHash(algo provider.HashAlgo, sum string) {
+	if t == nil {
+		return
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(sum))
+	if trimmed == "" || algo == "" || algo == provider.HashNone {
+		return
+	}
+	t.recordedAlgo = algo
+	t.recordedHex = trimmed
+}
+
+func (t *teeReadSeeker) recordedSum(algo provider.HashAlgo) string {
+	if t == nil || t.recordedHex == "" || !strings.EqualFold(string(t.recordedAlgo), string(algo)) {
+		return ""
+	}
+	return t.recordedHex
+}
 
 func (t *teeReadSeeker) UnthrottledReaderAt() io.ReaderAt {
 	if t == nil {

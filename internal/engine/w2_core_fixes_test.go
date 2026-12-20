@@ -108,7 +108,7 @@ func TestVerifyMirrorFilesZeroByteAndFingerprintWeakETagWithHash(t *testing.T) {
 	b := &w2OpenCountingBackend{mockBackend: newMockBackend(provider.Capabilities{}), opens: &opens}
 	local := map[string]LocalEntry{"empty.txt": {RelPath: "empty.txt", EntryType: EntryFile, Size: 0}}
 	remote := map[string]RemoteEntry{"empty.txt": {RelPath: "empty.txt", EntryType: EntryFile, Size: 0, ETag: `W/"weak"`}}
-	verified, err := verifyMirrorFiles(t.Context(), root, b, local, remote, ProviderCaps{}, nil, nil)
+	verified, err := verifyMirrorFiles(t.Context(), root, b, nil, local, remote, ProviderCaps{}, nil, nil)
 	if err != nil || !verified["empty.txt"] || opens.Load() != 0 {
 		t.Fatalf("0-byte verifyMirrorFiles = (%v, %v, opens=%d), want (true, nil, opens=0)", verified, err, opens.Load())
 	}

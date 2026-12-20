@@ -229,13 +229,14 @@ func (e RemoteEntry) ActualPath() string {
 
 // ProviderCaps describes the storage backend capabilities relevant to diffing.
 type ProviderCaps struct {
-	HasFileID          bool  `json:"has_file_id"`
-	SupportsServerMove bool  `json:"supports_server_move"`
-	SupportsSetModTime bool  `json:"supports_set_mod_time"`
-	ModTimeWindowSec   int64 `json:"mod_time_window_sec"`
-	CaseInsensitive    bool  `json:"case_insensitive"`
-	CryptEnabled       bool  `json:"crypt_enabled"`
-	CompressionEnabled bool  `json:"compression_enabled"`
+	HasFileID            bool  `json:"has_file_id"`
+	SupportsServerMove   bool  `json:"supports_server_move"`
+	SupportsSetModTime   bool  `json:"supports_set_mod_time"`
+	ModTimeWindowSec     int64 `json:"mod_time_window_sec"`
+	CaseInsensitive      bool  `json:"case_insensitive"`
+	CryptEnabled         bool  `json:"crypt_enabled"`
+	CompressionEnabled   bool  `json:"compression_enabled"`
+	RemoteHashUnreliable bool  `json:"remote_hash_unreliable,omitempty"`
 }
 
 // ExecutorConfig configures optional runtime behavior for Executor.

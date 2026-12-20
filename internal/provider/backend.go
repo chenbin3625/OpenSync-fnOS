@@ -194,6 +194,10 @@ type Capabilities struct {
 	// SupportsRapidUpload indicates whether the backend can skip uploading bytes
 	// when the server already has matching content hashes.
 	SupportsRapidUpload bool `json:"supports_rapid_upload"`
+	// RemoteHashUnreliable reports that per-file hashes returned by the remote
+	// (such as Baidu Netdisk multipart MD5) may not equal the raw file content
+	// hash, even though they remain usable as opaque remote version markers.
+	RemoteHashUnreliable bool `json:"remote_hash_unreliable,omitempty"`
 
 	// DirChangeToken declares which directory metadata token is reliable for
 	// change detection. Providers must only set this when the token changes for
@@ -428,6 +432,7 @@ func DefaultCapabilities(driver DriverType) Capabilities {
 			SupportsMultipartUpload: true,
 			SupportsUploadResume:    true,
 			SupportsRapidUpload:     true,
+			RemoteHashUnreliable:    true,
 		}
 	case DriverCtFile:
 		return Capabilities{
@@ -635,6 +640,13 @@ type UploadSource interface {
 	UnthrottledReaderAt() io.ReaderAt
 	ThrottleBytes(ctx context.Context, n int) error
 	ReportProgress(delta int64)
+}
+
+// ContentHashRecorder is optionally implemented by upload readers so backends
+// that bypass streaming Read via UploadSource.UnthrottledReaderAt can report
+// the actual local content hash they already computed during upload.
+type ContentHashRecorder interface {
+	RecordContentHash(algo HashAlgo, sum string)
 }
 
 // RemoteEntry represents metadata for a file or directory on a remote provider.

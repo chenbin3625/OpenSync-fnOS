@@ -2999,6 +2999,9 @@ func (s *Scheduler) executeTaskRun(
 
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled)
 	diffCaps.CompressionEnabled = compressionEnabled
+	if spec.RemoteDriver == string(provider.DriverBaiduPan) {
+		diffCaps.RemoteHashUnreliable = true
+	}
 	if !mirror && !spec.CryptEnabled && !compressionEnabled {
 		var loadPrevLocal func() map[string]LocalEntry
 		if hasLocalTreeLoad {
@@ -3068,7 +3071,7 @@ func (s *Scheduler) executeTaskRun(
 		diffOpts.MirrorPending = spec.MirrorPending || spec.RestorePending || checkingCircuit
 		executor.refreshBandwidth(runCtx)
 		taskDown := NewBandwidthLimiter(spec.BandwidthDownKBps)
-		diffOpts.MirrorVerifiedFiles, err = verifyMirrorFiles(runCtx, localRoot, backend, localSnap, remoteSnap, diffCaps,
+		diffOpts.MirrorVerifiedFiles, err = verifyMirrorFiles(runCtx, localRoot, backend, baseline, localSnap, remoteSnap, diffCaps,
 			taskDown, executor.globalDownLimiter)
 		if err == nil {
 			diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
