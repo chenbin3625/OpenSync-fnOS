@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { wsUrl, type ActiveTransfer, type TaskScanProgress, type TaskTransferProgress, type TransferSnapshot } from './api.ts';
+import { apiUrl, wsUrl, type ActiveTransfer, type TaskScanProgress, type TaskTransferProgress, type TransferSnapshot } from './api.ts';
 
 export interface WSEventFrame {
   type: string;
@@ -50,12 +50,53 @@ const MAX_ALERT_QUEUE = 100;
 const INITIAL_SEED_SAMPLES = 20;
 const RECONNECT_BASE_MS = 3000;
 const RECONNECT_MAX_MS = 30_000;
+const WS_TICKET_TIMEOUT_MS = 10_000;
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
 let shouldReconnect = false;
 let lifecycleBound = false;
 let alertSeq = 0;
+let connectSeq = 0;
+let pendingTicketAbort: AbortController | null = null;
+
+function abortPendingTicket(): void {
+  if (pendingTicketAbort) {
+    pendingTicketAbort.abort();
+    pendingTicketAbort = null;
+  }
+}
+
+async function requestWSTicket(signal?: AbortSignal): Promise<{ ticket: string | null; fallback: boolean }> {
+  if (typeof fetch !== 'function') {
+    return { ticket: null, fallback: true };
+  }
+  const fetchSignal =
+    signal && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, AbortSignal.timeout(WS_TICKET_TIMEOUT_MS)])
+      : signal;
+  const resp = await fetch(apiUrl('api/v1/ws/ticket'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: fetchSignal,
+  });
+  if (resp.status === 404 || resp.status === 405) {
+    return { ticket: null, fallback: true };
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const payload = (await resp.json()) as { data?: { ticket?: unknown } } | null;
+  const rawTicket = payload?.data?.ticket;
+  const ticket = typeof rawTicket === 'string' ? rawTicket.trim() : '';
+  if (!ticket) {
+    throw new Error('missing ws ticket');
+  }
+  return { ticket, fallback: false };
+}
 
 function isDocumentHidden(): boolean {
   return typeof document !== 'undefined' && Boolean(document.hidden);
@@ -242,11 +283,16 @@ function scheduleReconnect(connectFn: () => void): void {
 const handleVisibilityChange = () => {
   if (!shouldReconnect) return;
   if (isDocumentHidden()) {
+    connectSeq += 1;
+    abortPendingTicket();
     clearReconnectTimer();
-    const existing = useWSStore.getState().socket;
+    const state = useWSStore.getState();
+    const existing = state.socket;
     if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
       useWSStore.setState({ socket: null, status: 'disconnected' });
       existing.close();
+    } else if (state.status !== 'disconnected') {
+      useWSStore.setState({ socket: null, status: 'disconnected' });
     }
     return;
   }
@@ -307,140 +353,188 @@ export const useWSStore = create<WSState>((set, get) => ({
       return;
     }
 
-    set({ status: 'connecting' });
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(wsUrl('api/v1/ws'));
-    } catch {
-      set({ status: 'disconnected', socket: null });
-      scheduleReconnect(() => get().connect());
-      return;
-    }
-    set({ socket: ws });
+    abortPendingTicket();
+    const seq = ++connectSeq;
+    // Clear any CLOSING socket reference before awaiting the ticket so stale events cannot fire.
+    set({ status: 'connecting', socket: null });
 
-    ws.onopen = () => {
-      if (get().socket !== ws) return;
-      reconnectAttempts = 0;
-      set({ status: 'connected' });
-    };
-
-    ws.onmessage = (evt) => {
-      if (get().socket !== ws) return;
-      try {
-        const parsed: unknown = JSON.parse(evt.data);
-        if (!isValidEventFrame(parsed)) return;
-        const frame = parsed;
-        const now = Date.now();
-        const frameTs = normalizeTimestampMs(frame.timestamp, now);
-
-        if (frame.type === 'transfer.snapshot') {
-          const snapshot = parseTransferSnapshot(frame.payload);
-          set((state) => {
-            const idle = isSnapshotIdle(snapshot);
-            const prevIdle = isSnapshotIdle(state.transferSnapshot);
-            if (idle && prevIdle && isLastSampleZero(state.speedHistory)) {
-              return state;
-            }
-            const noBandwidth =
-              snapshot.upload_bps === 0 &&
-              snapshot.download_bps === 0 &&
-              snapshot.transfers.length === 0 &&
-              isLastSampleZero(state.speedHistory);
-            return {
-              transferSnapshot: snapshot,
-              speedHistory: noBandwidth
-                ? state.speedHistory
-                : appendSpeedSample(state.speedHistory, {
-                    ts: frameTs,
-                    upBps: snapshot.upload_bps,
-                    downBps: snapshot.download_bps,
-                  }),
-            };
-          });
-          return;
-        }
-
-        if (frame.type === 'system.heartbeat') {
-          set((state) => {
-            const hasActive = state.transferSnapshot.transfers.length > 0;
-            const upBps = hasActive ? state.transferSnapshot.upload_bps : 0;
-            const downBps = hasActive ? state.transferSnapshot.download_bps : 0;
-            if (upBps === 0 && downBps === 0 && isLastSampleZero(state.speedHistory)) {
-              return state;
-            }
-            return {
-              speedHistory: appendSpeedSample(state.speedHistory, {
-                ts: frameTs,
-                upBps,
-                downBps,
-              }),
-            };
-          });
-          return;
-        }
-
-        if (frame.type === 'task.state') {
-          set((state) => ({
-            taskStateRevision: state.taskStateRevision + 1,
-          }));
-          return;
-        }
-
-        if (frame.type === 'conflict.new') {
-          set((state) => ({
-            conflictRevision: state.conflictRevision + 1,
-          }));
-          return;
-        }
-
-        if (frame.type === 'audit.state') {
-          set((state) => ({
-            auditRevision: state.auditRevision + 1,
-          }));
-          return;
-        }
-
-        if (frame.type === 'remote.alert' || frame.type === 'system.alert') {
-          alertSeq += 1;
-          const alert: WSAlert = {
-            id: alertSeq,
-            key: buildAlertKey(frame.type, frame.payload),
-            type: frame.type,
-            code: typeof frame.payload?.code === 'string' ? frame.payload.code : undefined,
-            message: buildAlertMessage(frame.type, frame.payload),
-            timestamp: frameTs,
-          };
-          set((state) => {
-            const queue = [...state.alertQueue, alert].slice(-MAX_ALERT_QUEUE);
-            const current = state.lastAlert && queue.some((item) => item.id === state.lastAlert?.id)
-              ? state.lastAlert
-              : queue[0] ?? null;
-            return { alertQueue: queue, lastAlert: current };
-          });
-        }
-      } catch {
-        // ignore malformed frames
+    const openSocket = (targetUrl: string) => {
+      if (!shouldReconnect || isDocumentHidden() || seq !== connectSeq) {
+        return;
       }
+      const current = get().socket;
+      if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(targetUrl);
+      } catch {
+        set({ status: 'disconnected', socket: null });
+        scheduleReconnect(() => get().connect());
+        return;
+      }
+      set({ socket: ws });
+
+      ws.onopen = () => {
+        if (get().socket !== ws) return;
+        reconnectAttempts = 0;
+        set({ status: 'connected' });
+      };
+
+      ws.onmessage = (evt) => {
+        if (get().socket !== ws) return;
+        try {
+          const parsed: unknown = JSON.parse(evt.data);
+          if (!isValidEventFrame(parsed)) return;
+          const frame = parsed;
+          const now = Date.now();
+          const frameTs = normalizeTimestampMs(frame.timestamp, now);
+
+          if (frame.type === 'transfer.snapshot') {
+            const snapshot = parseTransferSnapshot(frame.payload);
+            set((state) => {
+              const idle = isSnapshotIdle(snapshot);
+              const prevIdle = isSnapshotIdle(state.transferSnapshot);
+              if (idle && prevIdle && isLastSampleZero(state.speedHistory)) {
+                return state;
+              }
+              const noBandwidth =
+                snapshot.upload_bps === 0 &&
+                snapshot.download_bps === 0 &&
+                snapshot.transfers.length === 0 &&
+                isLastSampleZero(state.speedHistory);
+              return {
+                transferSnapshot: snapshot,
+                speedHistory: noBandwidth
+                  ? state.speedHistory
+                  : appendSpeedSample(state.speedHistory, {
+                      ts: frameTs,
+                      upBps: snapshot.upload_bps,
+                      downBps: snapshot.download_bps,
+                    }),
+              };
+            });
+            return;
+          }
+
+          if (frame.type === 'system.heartbeat') {
+            set((state) => {
+              const hasActive = state.transferSnapshot.transfers.length > 0;
+              const upBps = hasActive ? state.transferSnapshot.upload_bps : 0;
+              const downBps = hasActive ? state.transferSnapshot.download_bps : 0;
+              if (upBps === 0 && downBps === 0 && isLastSampleZero(state.speedHistory)) {
+                return state;
+              }
+              return {
+                speedHistory: appendSpeedSample(state.speedHistory, {
+                  ts: frameTs,
+                  upBps,
+                  downBps,
+                }),
+              };
+            });
+            return;
+          }
+
+          if (frame.type === 'task.state') {
+            set((state) => ({
+              taskStateRevision: state.taskStateRevision + 1,
+            }));
+            return;
+          }
+
+          if (frame.type === 'conflict.new') {
+            set((state) => ({
+              conflictRevision: state.conflictRevision + 1,
+            }));
+            return;
+          }
+
+          if (frame.type === 'audit.state') {
+            set((state) => ({
+              auditRevision: state.auditRevision + 1,
+            }));
+            return;
+          }
+
+          if (frame.type === 'remote.alert' || frame.type === 'system.alert') {
+            alertSeq += 1;
+            const alert: WSAlert = {
+              id: alertSeq,
+              key: buildAlertKey(frame.type, frame.payload),
+              type: frame.type,
+              code: typeof frame.payload?.code === 'string' ? frame.payload.code : undefined,
+              message: buildAlertMessage(frame.type, frame.payload),
+              timestamp: frameTs,
+            };
+            set((state) => {
+              const queue = [...state.alertQueue, alert].slice(-MAX_ALERT_QUEUE);
+              const current = state.lastAlert && queue.some((item) => item.id === state.lastAlert?.id)
+                ? state.lastAlert
+                : queue[0] ?? null;
+              return { alertQueue: queue, lastAlert: current };
+            });
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (get().socket !== ws) return;
+        set({
+          status: 'disconnected',
+          socket: null,
+        });
+        scheduleReconnect(() => get().connect());
+      };
+
+      ws.onerror = () => {
+        if (get().socket !== ws) return;
+        ws.close();
+      };
     };
 
-    ws.onclose = () => {
-      if (get().socket !== ws) return;
-      set({
-        status: 'disconnected',
-        socket: null,
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    pendingTicketAbort = controller;
+    void requestWSTicket(controller?.signal)
+      .then(({ ticket, fallback }) => {
+        if (pendingTicketAbort === controller) {
+          pendingTicketAbort = null;
+        }
+        if (!shouldReconnect || isDocumentHidden() || seq !== connectSeq) {
+          return;
+        }
+        if (ticket) {
+          openSocket(wsUrl(`api/v1/ws?ticket=${encodeURIComponent(ticket)}`));
+          return;
+        }
+        if (fallback) {
+          openSocket(wsUrl('api/v1/ws'));
+          return;
+        }
+        set({ status: 'disconnected', socket: null });
+        scheduleReconnect(() => get().connect());
+      })
+      .catch(() => {
+        if (pendingTicketAbort === controller) {
+          pendingTicketAbort = null;
+        }
+        if (!shouldReconnect || isDocumentHidden() || seq !== connectSeq) {
+          return;
+        }
+        set({ status: 'disconnected', socket: null });
+        scheduleReconnect(() => get().connect());
       });
-      scheduleReconnect(() => get().connect());
-    };
-
-    ws.onerror = () => {
-      if (get().socket !== ws) return;
-      ws.close();
-    };
   },
 
   disconnect: () => {
     shouldReconnect = false;
     reconnectAttempts = 0;
+    connectSeq += 1;
+    abortPendingTicket();
     clearReconnectTimer();
     unbindLifecycleListeners();
     const existing = get().socket;

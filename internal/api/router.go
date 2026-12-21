@@ -320,6 +320,7 @@ func (s *Server) Handler() http.Handler {
 	s.RegisterDFeatureRoutes(protected)
 
 	// Real-time WebSocket stream
+	protected.HandleFunc("POST /api/v1/ws/ticket", s.handleIssueWSTicket)
 	protected.Handle("GET /api/v1/ws", s.wsHub)
 
 	// Embedded React + Semi Design SPA
@@ -328,6 +329,23 @@ func (s *Server) Handler() http.Handler {
 	root.Handle("/", AdminOnlyMiddleware(s.devMode)(protected))
 
 	return StripGatewayPrefix(s.gatewayPrefix)(root)
+}
+
+func (s *Server) handleIssueWSTicket(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "禁止跨站请求实时连接凭据")
+		return
+	}
+	ticket, err := s.wsHub.IssueTicket()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "WS_UNAVAILABLE", "实时连接服务不可用")
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"ticket":     ticket,
+		"expires_in": int(wsTicketTTL / time.Second),
+	})
 }
 
 func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {

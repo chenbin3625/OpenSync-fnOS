@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -317,6 +318,353 @@ func TestWSHubOriginCheckAndSnapshotCoalescing(t *testing.T) {
 	snapRaw := <-c.snapshot
 	if !strings.Contains(string(snapRaw), `"seq":19`) {
 		t.Fatalf("expected latest coalesced snapshot seq=19, got %s", snapRaw)
+	}
+}
+
+func TestWSHubProxyAwareOriginAndTicketLifecycle(t *testing.T) {
+	cases := []struct {
+		name    string
+		devMode bool
+		host    string
+		headers http.Header
+		wantOK  bool
+	}{
+		{
+			name:    "port-stripped host matches LAN origin",
+			host:    "192.168.1.10",
+			headers: http.Header{"Origin": []string{"http://192.168.1.10:5666"}},
+			wantOK:  true,
+		},
+		{
+			name:    "default https port normalized",
+			host:    "nas.example.com:443",
+			headers: http.Header{"Origin": []string{"https://nas.example.com"}},
+			wantOK:  true,
+		},
+		{
+			name:    "default http port normalized",
+			host:    "nas.example.com:80",
+			headers: http.Header{"Origin": []string{"http://nas.example.com"}},
+			wantOK:  true,
+		},
+		{
+			name:    "ipv6 port-stripped host matches origin",
+			host:    "[fd00::1]",
+			headers: http.Header{"Origin": []string{"http://[fd00::1]:5666"}},
+			wantOK:  true,
+		},
+		{
+			name:    "ipv6 explicit port mismatch rejected",
+			host:    "[fd00::1]:5666",
+			headers: http.Header{"Origin": []string{"http://[fd00::1]:9999"}},
+			wantOK:  false,
+		},
+		{
+			name: "x-forwarded-host single matches",
+			host: "unix",
+			headers: http.Header{
+				"Origin":           []string{"http://192.168.1.10:5666"},
+				"X-Forwarded-Host": []string{"192.168.1.10:5666"},
+			},
+			wantOK: true,
+		},
+		{
+			name: "x-forwarded-host multi-hop matches",
+			host: "localhost",
+			headers: http.Header{
+				"Origin":           []string{"https://nas.example.com"},
+				"X-Forwarded-Host": []string{"nas.example.com, internal.proxy"},
+			},
+			wantOK: true,
+		},
+		{
+			name: "rfc7239 forwarded host quoted matches",
+			host: "unix",
+			headers: http.Header{
+				"Origin":    []string{"http://192.168.1.10:5666"},
+				"Forwarded": []string{`for=192.168.1.50;host="192.168.1.10:5666";proto=http`},
+			},
+			wantOK: true,
+		},
+		{
+			name: "x-forwarded-port matching allowed",
+			host: "192.168.1.10",
+			headers: http.Header{
+				"Origin":           []string{"http://192.168.1.10:5666"},
+				"X-Forwarded-Port": []string{"5666"},
+			},
+			wantOK: true,
+		},
+		{
+			name: "x-forwarded-port mismatch rejected",
+			host: "192.168.1.10",
+			headers: http.Header{
+				"Origin":           []string{"http://192.168.1.10:5666"},
+				"X-Forwarded-Port": []string{"443"},
+			},
+			wantOK: false,
+		},
+		{
+			name:    "explicit port mismatch rejected",
+			host:    "192.168.1.10:5666",
+			headers: http.Header{"Origin": []string{"http://192.168.1.10:9999"}},
+			wantOK:  false,
+		},
+		{
+			name:    "cross-origin rejected",
+			host:    "192.168.1.10:5666",
+			headers: http.Header{"Origin": []string{"https://evil.example.com"}},
+			wantOK:  false,
+		},
+		{
+			name:    "null origin rejected",
+			host:    "192.168.1.10:5666",
+			headers: http.Header{"Origin": []string{"null"}},
+			wantOK:  false,
+		},
+		{
+			name:    "non-http origin rejected",
+			host:    "192.168.1.10:5666",
+			headers: http.Header{"Origin": []string{"javascript://x"}},
+			wantOK:  false,
+		},
+		{
+			name: "sec-fetch-site cross-site rejected even for matching host",
+			host: "192.168.1.10:5666",
+			headers: http.Header{
+				"Origin":         []string{"http://192.168.1.10:5666"},
+				"Sec-Fetch-Site": []string{"cross-site"},
+			},
+			wantOK: false,
+		},
+		{
+			name:    "devMode allows loopback origin",
+			devMode: true,
+			host:    "127.0.0.1:8080",
+			headers: http.Header{"Origin": []string{"http://localhost:5173"}},
+			wantOK:  true,
+		},
+		{
+			name:    "devMode rejects evil origin",
+			devMode: true,
+			host:    "127.0.0.1:8080",
+			headers: http.Header{"Origin": []string{"https://evil.example.com"}},
+			wantOK:  false,
+		},
+		{
+			name:    "empty origin allowed for non-browser client",
+			host:    "192.168.1.10:5666",
+			headers: http.Header{},
+			wantOK:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := NewWSHub()
+			hub.devMode = tc.devMode
+			defer hub.Close()
+
+			req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/api/v1/ws", nil)
+			req.Host = tc.host
+			for k, vals := range tc.headers {
+				for _, v := range vals {
+					req.Header.Add(k, v)
+				}
+			}
+			err := hub.authorizeRequest(req)
+			if tc.wantOK && err != nil {
+				t.Fatalf("expected authorized, got error: %v", err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatalf("expected rejected, got nil error")
+			}
+		})
+	}
+
+	// Ticket lifecycle: single-use, cross-site blocked even with ticket, expiry, bounded cap, closed hub.
+	nowTime := time.Unix(1_700_000_000, 0)
+	hub := NewWSHub()
+	hub.now = func() time.Time { return nowTime }
+	defer hub.Close()
+
+	ticket, err := hub.IssueTicket()
+	if err != nil || ticket == "" {
+		t.Fatalf("IssueTicket failed: ticket=%q err=%v", ticket, err)
+	}
+	crossReq := httptest.NewRequest(http.MethodGet, "/api/v1/ws?ticket="+url.QueryEscape(ticket), nil)
+	crossReq.Header.Set("Origin", "https://evil.example.com")
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	if err := hub.authorizeRequest(crossReq); err == nil {
+		t.Fatal("expected Sec-Fetch-Site: cross-site to be rejected even with valid ticket")
+	}
+
+	// First same-origin/proxy-rewritten use succeeds.
+	okReq := httptest.NewRequest(http.MethodGet, "/api/v1/ws?ticket="+url.QueryEscape(ticket), nil)
+	okReq.Host = "unix"
+	okReq.Header.Set("Origin", "http://192.168.1.10:5666")
+	if err := hub.authorizeRequest(okReq); err != nil {
+		t.Fatalf("expected valid ticket to authorize handshake, got: %v", err)
+	}
+	// Replay fails.
+	replayReq := httptest.NewRequest(http.MethodGet, "/api/v1/ws?ticket="+url.QueryEscape(ticket), nil)
+	replayReq.Host = "unix"
+	replayReq.Header.Set("Origin", "http://192.168.1.10:5666")
+	if err := hub.authorizeRequest(replayReq); err == nil {
+		t.Fatal("expected replayed ticket to be rejected")
+	}
+
+	// Expiry check.
+	expTicket, err := hub.IssueTicket()
+	if err != nil {
+		t.Fatalf("IssueTicket expiring: %v", err)
+	}
+	nowTime = nowTime.Add(wsTicketTTL + time.Second)
+	expReq := httptest.NewRequest(http.MethodGet, "/api/v1/ws?ticket="+url.QueryEscape(expTicket), nil)
+	expReq.Host = "unix"
+	expReq.Header.Set("Origin", "http://192.168.1.10:5666")
+	if err := hub.authorizeRequest(expReq); err == nil {
+		t.Fatal("expected expired ticket to be rejected")
+	}
+
+	// Bounded capacity check.
+	for i := range wsMaxTickets + 20 {
+		nowTime = nowTime.Add(time.Millisecond)
+		if _, err := hub.IssueTicket(); err != nil {
+			t.Fatalf("IssueTicket #%d: %v", i, err)
+		}
+	}
+	hub.ticketMu.Lock()
+	ticketLen := len(hub.tickets)
+	hub.ticketMu.Unlock()
+	if ticketLen > wsMaxTickets {
+		t.Fatalf("ticket map len = %d, want <= %d", ticketLen, wsMaxTickets)
+	}
+
+	// Closed hub refuses to issue tickets.
+	hub.Close()
+	if _, err := hub.IssueTicket(); err == nil {
+		t.Fatal("expected closed hub IssueTicket to return error")
+	}
+}
+
+func TestWSTicketAndUpgradeOverUnixSocket(t *testing.T) {
+	srv, _ := setupTestServer(t, false)
+
+	sockDir, err := os.MkdirTemp("/tmp", "fncs-ws-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp sock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "app.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+	})
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+
+	// Non-admin ticket request rejected with 403.
+	req, _ := http.NewRequest(http.MethodPost, "http://unix/app/opensync/api/v1/ws/ticket", strings.NewReader("{}"))
+	req.Header.Set("X-Trim-Isadmin", "false")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST ticket non-admin: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin POST ticket = %d, want 403", resp.StatusCode)
+	}
+
+	// Cross-site ticket request rejected with 403.
+	req, _ = http.NewRequest(http.MethodPost, "http://unix/app/opensync/api/v1/ws/ticket", strings.NewReader("{}"))
+	req.Header.Set("X-Trim-Isadmin", "true")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST ticket cross-site: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site POST ticket = %d, want 403", resp.StatusCode)
+	}
+
+	// Admin ticket request succeeds with Cache-Control: no-store.
+	req, _ = http.NewRequest(http.MethodPost, "http://unix/app/opensync/api/v1/ws/ticket", strings.NewReader("{}"))
+	req.Header.Set("X-Trim-Isadmin", "true")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST ticket admin: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin POST ticket = %d, want 200", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	var ticketResp struct {
+		Data struct {
+			Ticket    string `json:"ticket"`
+			ExpiresIn int    `json:"expires_in"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ticketResp); err != nil {
+		t.Fatalf("decode ticket response: %v", err)
+	}
+	if ticketResp.Data.Ticket == "" || ticketResp.Data.ExpiresIn != int(wsTicketTTL/time.Second) {
+		t.Fatalf("unexpected ticket response: %+v", ticketResp.Data)
+	}
+
+	// Simulate fnOS gateway rewriting Host to "unix" without X-Forwarded-Host or Sec-Fetch-Site.
+	wsURL := "ws://unix/app/opensync/api/v1/ws?ticket=" + url.QueryEscape(ticketResp.Data.Ticket)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPClient: client,
+		HTTPHeader: http.Header{
+			"X-Trim-Isadmin": []string{"true"},
+			"Origin":         []string{"http://192.168.1.10:5666"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ws dial with ticket failed: %v", err)
+	}
+	defer conn.CloseNow()
+
+	_, msg, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read hello: %v", err)
+	}
+	if !strings.Contains(string(msg), `"type":"system.hello"`) {
+		t.Fatalf("expected system.hello, got %s", string(msg))
+	}
+
+	// Replaying the same single-use ticket must return 403.
+	if badConn, badResp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPClient: client,
+		HTTPHeader: http.Header{
+			"X-Trim-Isadmin": []string{"true"},
+			"Origin":         []string{"http://192.168.1.10:5666"},
+		},
+	}); err == nil {
+		badConn.CloseNow()
+		t.Fatal("expected replayed ticket WebSocket dial to fail")
+	} else if badResp != nil && badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed ticket status = %d, want 403", badResp.StatusCode)
 	}
 }
 
