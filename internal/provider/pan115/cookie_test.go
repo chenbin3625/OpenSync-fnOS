@@ -184,6 +184,38 @@ func TestPan115CookieUploadInitResponse(t *testing.T) {
 	}
 }
 
+func TestPan115CookieUploadInitRejectsNonECDHResponses(t *testing.T) {
+	client := newCookieTestClient(t, "")
+	cipher, err := ec115.NewEcdhCipher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway144 := []byte(`{"state":false,"error":"` + strings.Repeat("x", 118) + `"}`)
+	if len(gateway144) != 144 {
+		t.Fatalf("gateway response length = %d, want 144", len(gateway144))
+	}
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", nil},
+		{"short_json", []byte(`{"state":false}`)},
+		{"short_json_block", []byte(`{"state":false,"error":"bad"}`)},
+		{"gateway_144", gateway144},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := cipher.Decrypt(tc.raw); err == nil {
+				t.Fatalf("expected ec115 decrypt error for %s", tc.name)
+			} else if strings.Contains(err.Error(), "slice bounds out of range") || strings.Contains(err.Error(), "runtime error") {
+				t.Fatalf("ec115 decrypt hit recovered panic for %s: %v", tc.name, err)
+			}
+			if _, err := client.decodeCookieUploadInit(tc.raw, nil, cipher); err == nil {
+				t.Fatalf("expected upload init decode error for %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestPan115CookieRejectsRedirectAndRedactsUpstreamErrors(t *testing.T) {
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

@@ -229,9 +229,9 @@ go test ./internal/provider -run TestE2ESeafile -count=1 -v
 
 ## 参考
 
-- rclone v1.76.0 Box: https://github.com/rclone/rclone/tree/v1.76.0/backend/box
-- rclone v1.76.0 Azure Blob: https://github.com/rclone/rclone/tree/v1.76.0/backend/azureblob
-- rclone v1.76.0 Seafile: https://github.com/rclone/rclone/tree/v1.76.0/backend/seafile
+- rclone v1.76.1 Box: https://github.com/rclone/rclone/tree/v1.76.1/backend/box
+- rclone v1.76.1 Azure Blob: https://github.com/rclone/rclone/tree/v1.76.1/backend/azureblob
+- rclone v1.76.1 Seafile: https://github.com/rclone/rclone/tree/v1.76.1/backend/seafile
 - Box JWT authentication: https://developer.box.com/guides/authentication/jwt/
 - Azure Blob authentication: https://learn.microsoft.com/azure/storage/blobs/authorize-data-operations-portal
 - Seafile Web API: https://download.seafile.com/published/web-api/home.md

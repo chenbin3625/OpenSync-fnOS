@@ -150,7 +150,7 @@ func newOverwriteFs(t *testing.T, mode int) (*Fs, *memFs) {
 		f.modeHandler = &gzipModeHandler{}
 		f.opt.CompressionMode = "gzip"
 	case Zstd:
-		f.modeHandler = &zstdModeHandler{}
+		f.modeHandler = &zstdModeHandler{level: 1}
 		f.opt.CompressionMode = "zstd"
 		f.opt.CompressionLevel = 1
 	}

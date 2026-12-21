@@ -22,9 +22,9 @@ for tool in go jq patch python3; do
 done
 
 module=github.com/rclone/rclone
-version=v1.76.0
-source_sum='h1:Gabl7KmhxyOXyMtFNA/s6wZ3LZ/2x0NP7xZLNEW3Guo='
-mod_sum='h1:PoNZIA6Rv+01jY+WxLTz08i/QBEPz/6L5s1aD24Z5tc='
+version=v1.76.1
+source_sum='h1:YreBBzOylSemPwtocvA9+Y1L3W6NbUrLoqqYk4MH2GY='
+mod_sum='h1:GbtP+qvCYwfEvv+qAfLGqbsy3+rZpeFN6QHScEByfHc='
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/fncs-rclone.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 cp go.mod "$scratch/upstream.mod"
@@ -69,7 +69,7 @@ for backend in box azureblob seafile; do
     fi
 done
 
-patch -d "$generated" -p1 -F 0 -i "$repo_dir/scripts/rclone-v1.76.0-proxy.patch"
+patch -d "$generated" -p1 -F 0 -i "$repo_dir/scripts/rclone-v1.76.1-proxy.patch"
 
 if ! grep -Fq 'func (o *Object) RemoveIfETag' "$generated/backend/azureblob/azureblob.go"; then
     printf 'Azure conditional move patch was not applied\n' >&2

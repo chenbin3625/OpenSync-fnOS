@@ -9,7 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aliyun/aliyun-oss-go-sdk/oss"
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 )
 
@@ -100,21 +101,15 @@ func (u *aliyunOSSUploader) Upload(
 		return errors.New("OSS 上传 STS 凭据不完整")
 	}
 
-	clientOptions := make([]oss.ClientOption, 0, 2)
-	if creds.SessionToken != "" {
-		clientOptions = append(clientOptions, oss.SecurityToken(creds.SessionToken))
-	}
+	cfg := oss.LoadDefaultConfig().
+		WithCredentialsProvider(credentials.NewStaticCredentialsProvider(creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken)).
+		WithEndpoint(endpoint).
+		WithSignatureVersion(oss.SignatureVersionV1).
+		WithRetryMaxAttempts(1)
 	if u.httpClient != nil {
-		clientOptions = append(clientOptions, oss.HTTPClient(u.httpClient))
+		cfg = cfg.WithHttpClient(u.httpClient)
 	}
-	client, err := oss.New(endpoint, creds.AccessKeyID, creds.SecretAccessKey, clientOptions...)
-	if err != nil {
-		return fmt.Errorf("创建 OSS 客户端失败: %w", err)
-	}
-	bucket, err := client.Bucket(creds.BucketName)
-	if err != nil {
-		return fmt.Errorf("创建 OSS bucket 失败: %w", err)
-	}
+	client := oss.NewClient(cfg)
 
 	partSize = resolveUploadPartSize(partSize, size)
 	concurrency = effectiveUploadConcurrency(concurrency)
@@ -129,12 +124,12 @@ func (u *aliyunOSSUploader) Upload(
 			}
 		}
 		body := io.NewSectionReader(r, 0, size)
-		if err := bucket.PutObject(
-			objectPath,
-			body,
-			oss.ContentLength(size),
-			oss.WithContext(ctx),
-		); err != nil {
+		if _, err := client.PutObject(ctx, &oss.PutObjectRequest{
+			Bucket:        oss.Ptr(creds.BucketName),
+			Key:           oss.Ptr(objectPath),
+			Body:          body,
+			ContentLength: oss.Ptr(size),
+		}); err != nil {
 			return fmt.Errorf("OSS 上传对象失败: %w", u.classifyError(err))
 		}
 		if size > 0 && progress != nil {
@@ -155,10 +150,17 @@ func (u *aliyunOSSUploader) Upload(
 	if err := u.wait(ctx); err != nil {
 		return err
 	}
-	imur, err := bucket.InitiateMultipartUpload(objectPath, oss.WithContext(ctx))
+	initRes, err := client.InitiateMultipartUpload(ctx, &oss.InitiateMultipartUploadRequest{
+		Bucket: oss.Ptr(creds.BucketName),
+		Key:    oss.Ptr(objectPath),
+	})
 	if err != nil {
 		return fmt.Errorf("初始化 OSS 分片上传失败: %w", u.classifyError(err))
 	}
+	if initRes == nil || initRes.UploadId == nil || *initRes.UploadId == "" {
+		return errors.New("初始化 OSS 分片上传失败: 响应缺少 UploadId")
+	}
+	uploadID := *initRes.UploadId
 
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -200,18 +202,26 @@ func (u *aliyunOSSUploader) Upload(
 					fail(fmt.Errorf("OSS 分片 %d 限速失败: %w", index+1, err))
 					return
 				}
-				part, err := bucket.UploadPart(
-					imur,
-					io.NewSectionReader(r, offset, length),
-					length,
-					index+1,
-					oss.WithContext(uploadCtx),
-				)
+				partRes, err := client.UploadPart(uploadCtx, &oss.UploadPartRequest{
+					Bucket:        oss.Ptr(creds.BucketName),
+					Key:           oss.Ptr(objectPath),
+					UploadId:      oss.Ptr(uploadID),
+					PartNumber:    int32(index + 1),
+					Body:          io.NewSectionReader(r, offset, length),
+					ContentLength: oss.Ptr(length),
+				})
 				if err != nil {
 					fail(fmt.Errorf("OSS 上传分片 %d 失败: %w", index+1, u.classifyError(err)))
 					return
 				}
-				parts[index] = part
+				if partRes == nil {
+					fail(fmt.Errorf("OSS 上传分片 %d 失败: 响应为空", index+1))
+					return
+				}
+				parts[index] = oss.UploadPart{
+					PartNumber: int32(index + 1),
+					ETag:       partRes.ETag,
+				}
 				if progress != nil {
 					progress(length)
 				}
@@ -234,16 +244,23 @@ feed:
 		uploadErr = uploadCtx.Err()
 	}
 	if uploadErr != nil {
-		return errors.Join(uploadErr, abortOSSMultipart(bucket, imur, u.pacer))
+		return errors.Join(uploadErr, abortOSSMultipart(client, creds.BucketName, objectPath, uploadID, u.pacer))
 	}
 
 	if err := u.wait(ctx); err != nil {
-		return errors.Join(err, abortOSSMultipart(bucket, imur, u.pacer))
+		return errors.Join(err, abortOSSMultipart(client, creds.BucketName, objectPath, uploadID, u.pacer))
 	}
-	if _, err := bucket.CompleteMultipartUpload(imur, parts, oss.WithContext(ctx)); err != nil {
+	if _, err := client.CompleteMultipartUpload(ctx, &oss.CompleteMultipartUploadRequest{
+		Bucket:   oss.Ptr(creds.BucketName),
+		Key:      oss.Ptr(objectPath),
+		UploadId: oss.Ptr(uploadID),
+		CompleteMultipartUpload: &oss.CompleteMultipartUpload{
+			Parts: parts,
+		},
+	}); err != nil {
 		return errors.Join(
 			fmt.Errorf("完成 OSS 分片上传失败: %w", u.classifyError(err)),
-			abortOSSMultipart(bucket, imur, u.pacer),
+			abortOSSMultipart(client, creds.BucketName, objectPath, uploadID, u.pacer),
 		)
 	}
 	return nil
@@ -261,13 +278,15 @@ func (u *aliyunOSSUploader) classifyError(err error) error {
 		return err
 	}
 	status := 0
-	var serviceErr oss.ServiceError
-	if errors.As(err, &serviceErr) {
+	var serviceErr *oss.ServiceError
+	if errors.As(err, &serviceErr) && serviceErr != nil {
 		status = serviceErr.StatusCode
 	}
-	var serviceErrPtr *oss.ServiceError
-	if status == 0 && errors.As(err, &serviceErrPtr) && serviceErrPtr != nil {
-		status = serviceErrPtr.StatusCode
+	if status == 0 {
+		var httpStatusErr interface{ HttpStatusCode() int }
+		if errors.As(err, &httpStatusErr) {
+			status = httpStatusErr.HttpStatusCode()
+		}
 	}
 	if status == 0 {
 		var statusErr interface{ Got() int }
@@ -284,7 +303,7 @@ func (u *aliyunOSSUploader) classifyError(err error) error {
 	return &provider.RateLimitError{Message: "OSS HTTP 429 请求被限频"}
 }
 
-func abortOSSMultipart(bucket *oss.Bucket, imur oss.InitiateMultipartUploadResult, pacer *provider.AdaptivePacer) error {
+func abortOSSMultipart(client *oss.Client, bucket, objectPath, uploadID string, pacer *provider.AdaptivePacer) error {
 	abortCtx, cancel := context.WithTimeout(context.Background(), abortMultipartTimeout)
 	defer cancel()
 	if pacer != nil {
@@ -292,7 +311,11 @@ func abortOSSMultipart(bucket *oss.Bucket, imur oss.InitiateMultipartUploadResul
 			return err
 		}
 	}
-	if err := bucket.AbortMultipartUpload(imur, oss.WithContext(abortCtx)); err != nil {
+	if _, err := client.AbortMultipartUpload(abortCtx, &oss.AbortMultipartUploadRequest{
+		Bucket:   oss.Ptr(bucket),
+		Key:      oss.Ptr(objectPath),
+		UploadId: oss.Ptr(uploadID),
+	}); err != nil {
 		return fmt.Errorf("取消 OSS 分片上传失败: %w", err)
 	}
 	return nil

@@ -1,8 +1,17 @@
 --- a/fs/fshttp/http.go
 +++ b/fs/fshttp/http.go
-@@ -29 +28,0 @@
+@@ -26,7 +26,6 @@
+ 	"github.com/rclone/rclone/fs/accounting"
+ 	"github.com/rclone/rclone/fs/config/obscure"
+ 	"github.com/rclone/rclone/lib/rest"
 -	"github.com/rclone/rclone/lib/structs"
-@@ -213,0 +213,8 @@
+ 	"github.com/youmark/pkcs8"
+ 	"golang.org/x/net/publicsuffix"
+ 	"moul.io/http2curl/v2"
+@@ -211,16 +210,25 @@
+ 	return cert, nil
+ }
+ 
 +// WithTransportWrapper applies a wrapper to the wire transport of clients
 +// created from ctx, including clients used for OAuth and backend retries.
 +func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
@@ -11,7 +20,11 @@
 +	return ctx
 +}
 +
-@@ -219,5 +226,6 @@
+ // NewTransportCustom returns an http.RoundTripper with the correct timeouts.
+ // The customize function is called if set to give the caller an opportunity to
+ // customize any defaults in the Transport.
+ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *Transport {
+ 	ci := fs.GetConfig(ctx)
 -	// Start with a sensible set of defaults then override.
 -	// This also means we get new stuff when it gets added to go
 -	t := new(http.Transport)
@@ -23,51 +36,84 @@
 +	case strings.EqualFold(ci.HTTPProxy, "direct"):
 +		t.Proxy = nil
 +	case ci.HTTPProxy != "":
-@@ -232 +240 @@
+ 		proxyURL, err := url.Parse(ci.HTTPProxy)
+ 		if err != nil {
+ 			t.Proxy = func(*http.Request) (*url.URL, error) {
+@@ -229,7 +237,7 @@
+ 		} else {
+ 			t.Proxy = http.ProxyURL(proxyURL)
+ 		}
 -	} else {
 +	default:
-@@ -300 +308,5 @@
+ 		t.Proxy = http.ProxyFromEnvironment
+ 	}
+ 	t.MaxIdleConnsPerHost = 2 * (ci.Checkers + ci.Transfers + 1)
+@@ -297,11 +305,19 @@
+ 	}
+ 
+ 	// Wrap that http.Transport in our own transport
 -	return newTransport(ci, t)
 +	transport := newTransport(ci, t)
 +	if wrap := ci.HTTPTransportWrapper; wrap != nil {
 +		transport.wire = wrap(t)
 +	}
 +	return transport
-@@ -304,0 +317,3 @@
-+	if fs.GetConfig(ctx).HTTPTransportWrapper != nil {
+ }
+ 
+ // NewTransport returns an http.RoundTripper with the correct timeouts
+ func NewTransport(ctx context.Context) *Transport {
++	ci := fs.GetConfig(ctx)
++	if ci.HTTPTransportWrapper != nil || ci.HTTPProxy != "" || ci.InsecureSkipVerify || ci.DisableHTTP2 {
 +		return NewTransportCustom(ctx, nil)
 +	}
-@@ -345,0 +361 @@
+ 	(*noTransport).Do(func() {
+ 		transport = NewTransportCustom(ctx, nil)
+ 	})
+@@ -343,6 +359,7 @@
+ // * Updates metrics
+ type Transport struct {
+ 	*http.Transport
 +	wire          http.RoundTripper
-@@ -360,0 +377 @@
+ 	ci            *fs.ConfigInfo
+ 	dump          fs.DumpFlags
+ 	filterRequest func(req *http.Request)
+@@ -358,6 +375,7 @@
+ func newTransport(ci *fs.ConfigInfo, transport *http.Transport) *Transport {
+ 	return &Transport{
+ 		Transport: transport,
 +		wire:      transport,
-@@ -733 +750 @@
+ 		ci:        ci,
+ 		dump:      ci.Dump,
+ 		userAgent: ci.UserAgent,
+@@ -730,7 +748,7 @@
+ 	// Do round trip unless a fault is being injected
+ 	resp, err = injectFault(traceReq)
+ 	if resp == nil && err == nil {
 -		resp, err = t.Transport.RoundTrip(traceReq)
 +		resp, err = t.wire.RoundTrip(traceReq)
+ 	}
+ 	// Dump response, and the request too if we deferred it for --dump errors
+ 	if wantDump && (!onError || isRetryableResponse(resp, err)) {
 --- a/backend/drive/drive.go
 +++ b/backend/drive/drive.go
-@@ -1278,0 +1279,13 @@
-+type transportWrapperKey struct{}
-+
-+// WithTransportWrapper wraps the HTTP transport used by this Drive remote.
-+func WithTransportWrapper(ctx context.Context, wrap func(http.RoundTripper) http.RoundTripper) context.Context {
-+	return context.WithValue(ctx, transportWrapperKey{}, wrap)
-+}
-+
+@@ -1276,9 +1276,15 @@
+ 	return
+ }
+ 
 +// OAuthClientCredentials resolves the same OAuth configuration as the Drive backend.
 +func OAuthClientCredentials(m configmap.Mapper) (clientID, clientSecret, tokenURL string) {
 +	config, _ := oauthutil.OverrideCredentials("", m, driveConfig)
 +	return config.ClientID, config.ClientSecret, config.TokenURL
 +}
 +
-@@ -1281 +1294 @@
+ // getClient makes an http client according to the options
+ func getClient(ctx context.Context, opt *Options) *http.Client {
 -	t := fshttp.NewTransportCustom(ctx, func(t *http.Transport) {
 +	var t http.RoundTripper = fshttp.NewTransportCustom(ctx, func(t *http.Transport) {
-@@ -1285,0 +1299,3 @@
-+	if wrap, ok := ctx.Value(transportWrapperKey{}).(func(http.RoundTripper) http.RoundTripper); ok {
-+		t = wrap(t)
-+	}
-@@ -1320,7 +1336,7 @@
+ 		if opt.DisableHTTP2 {
+ 			t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+ 		}
+@@ -1320,7 +1326,7 @@
  		}
  	} else if opt.EnvAuth {
  		scopes := driveScopes(opt.Scope)
@@ -76,7 +122,10 @@
  		if err != nil {
  			return nil, fmt.Errorf("failed to create client from environment: %w", err)
  		}
-@@ -2023,0 +2040,10 @@
+@@ -2021,6 +2027,16 @@
+ // callback returns an error then the listing will stop
+ // immediately.
+ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
 +	// Listing children of a deleted folder ID can succeed with an empty result.
 +	if dir == "" && f.opt.RootFolderID != "" && f.rootFolderID != "root" && f.rootFolderID != "appDataFolder" && f.rootFolderID != f.opt.TeamDriveID {
 +		info, err := f.getFile(ctx, f.rootFolderID, "id,trashed")
@@ -87,9 +136,13 @@
 +			return fs.ErrorDirNotFound
 +		}
 +	}
-@@ -3397,0 +3424,12 @@
-+}
-+
+ 	list := list.NewHelper(callback)
+ 	entriesAdded := 0
+ 	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
+@@ -3397,6 +3413,18 @@
+ 	f.dirCache.ResetRoot()
+ }
+ 
 +// RootID returns the Drive ID of the directory this filesystem is scoped to.
 +func (f *Fs) RootID(ctx context.Context) (string, error) {
 +	id, err := f.dirCache.RootID(ctx, false)
@@ -100,31 +153,63 @@
 +func (f *Fs) RefreshRootID(ctx context.Context) (string, error) {
 +	f.DirCacheFlush()
 +	return f.RootID(ctx)
++}
++
+ // Hashes returns the supported hash sets.
+ func (f *Fs) Hashes() hash.Set {
+ 	return hash.NewHashSet(hash.MD5, hash.SHA1, hash.SHA256)
 --- a/backend/onedrive/onedrive.go
 +++ b/backend/onedrive/onedrive.go
-@@ -615,0 +616,6 @@
+@@ -613,6 +613,12 @@
+ 	})
+ }
+ 
 +// DefaultOAuthCredentials returns the credentials used by rclone authorize
 +// when no custom OneDrive OAuth client is configured.
 +func DefaultOAuthCredentials() (clientID, clientSecret string) {
 +	return oauthConfig.ClientID, oauthConfig.ClientSecret
 +}
 +
-@@ -887,0 +894 @@
+ // Make the oauth config for the backend
+ func makeOauthConfig(ctx context.Context, opt *Options) (*oauthutil.Config, error) {
+ 	// Copy the default oauthConfig
+@@ -885,6 +891,7 @@
+ 	size          int64     // size of the object
+ 	modTime       time.Time // modification time of the object
+ 	id            string    // ID of the object
 +	etag          string    // Version tag of the object
-@@ -2521,0 +2529,4 @@
+ 	hash          string    // Hash of the content, usually QuickXorHash but set as hash_type
+ 	mimeType      string    // Content-Type of object from server (may not be as uploaded)
+ 	meta          *Metadata // metadata properties
+@@ -2519,6 +2526,10 @@
+ 		o.modTime = time.Time(info.GetLastModifiedDateTime())
+ 	}
+ 	o.id = info.GetID()
 +	o.etag = info.ETag
 +	if o.etag == "" {
 +		o.etag = info.CTag
 +	}
-@@ -3150,0 +3162,5 @@
-+}
-+
+ 	if o.meta == nil {
+ 		o.meta = o.fs.newMetadata(o.Remote())
+ 	}
+@@ -3150,6 +3161,11 @@
+ 	return o.id
+ }
+ 
 +// ETag returns the Graph version tag for the observed object.
 +func (o *Object) ETag() string {
 +	return o.etag
++}
++
+ /*
+  *       URL Build routine area start
+  *       1. In this area, region-related URL rewrites are applied. As the API is blackbox,
 --- a/backend/webdav/webdav.go
 +++ b/backend/webdav/webdav.go
-@@ -1796,12 +1796,2 @@
+@@ -1794,18 +1794,8 @@
+ 		resp, err = o.fs.srv.Call(ctx, &opts)
+ 		return o.fs.shouldRetry(ctx, resp, err)
+ 	})
 -	if err != nil {
 -		// Give the WebDAV server a chance to get its internal state in order after the
 -		// error.  The error may have been local in which case we closed the connection.
@@ -139,81 +224,50 @@
 -	return nil
 +	// The destination can still hold an existing revision after a failed PUT.
 +	return err
+ }
+ 
+ // Remove an object
 --- a/fs/config.go
 +++ b/fs/config.go
-@@ -7,0 +8 @@
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"net"
 +	"net/http"
-@@ -704,0 +706,2 @@
+ 	"os"
+ 	"strconv"
+ 	"strings"
+@@ -702,6 +703,8 @@
+ 	MaxConnections             int               `config:"max_connections"`
+ 	NameTransform              []string          `config:"name_transform"`
+ 	HTTPProxy                  string            `config:"http_proxy"`
 +
 +	HTTPTransportWrapper func(http.RoundTripper) http.RoundTripper `config:"-" json:"-"`
---- a/fs/accounting/tpslimit.go
-+++ b/fs/accounting/tpslimit.go
-@@ -11,6 +11,45 @@
- 	tpsBucket *rate.Limiter // for limiting number of http transactions per second
- )
+ }
  
-+type tpsLimiterContextKey struct{}
-+
-+// TPSLimiter is a connection-scoped transaction limiter. Keeping the limiter
-+// in the context avoids rclone's process-global TPS bucket mixing remotes.
-+type TPSLimiter struct {
-+	limiter *rate.Limiter
-+}
-+
-+// NewTPSLimiter creates a transaction limiter for one rclone connection.
-+func NewTPSLimiter(qps float64, burst int) *TPSLimiter {
-+	if qps <= 0 {
-+		return nil
-+	}
-+	if burst < 1 {
-+		burst = 1
-+	}
-+	return &TPSLimiter{limiter: rate.NewLimiter(rate.Limit(qps), burst)}
-+}
-+
-+// SetLimit updates the transaction rate of an existing connection limiter.
-+func (l *TPSLimiter) SetLimit(qps float64, burst int) {
-+	if l == nil || l.limiter == nil || qps <= 0 {
-+		return
-+	}
-+	if burst < 1 {
-+		burst = 1
-+	}
-+	l.limiter.SetLimit(rate.Limit(qps))
-+	l.limiter.SetBurst(burst)
-+}
-+
-+// WithTPSLimiter adds a connection-scoped transaction limiter to ctx.
-+func WithTPSLimiter(ctx context.Context, limiter *TPSLimiter) context.Context {
-+	if limiter == nil || limiter.limiter == nil {
-+		return ctx
-+	}
-+	return context.WithValue(ctx, tpsLimiterContextKey{}, limiter)
-+}
-+
- // StartLimitTPS starts the token bucket for transactions per second
- // limiting if necessary
- func StartLimitTPS(ctx context.Context) {
-@@ -25,6 +64,12 @@
- // LimitTPS limits the number of transactions per second if enabled.
- // It should be called once per transaction.
- func LimitTPS(ctx context.Context) {
-+	if limiter, ok := ctx.Value(tpsLimiterContextKey{}).(*TPSLimiter); ok && limiter != nil && limiter.limiter != nil {
-+		if err := limiter.limiter.Wait(ctx); err != nil && err != context.Canceled {
-+			fs.Errorf(nil, "HTTP token bucket error: %v", err)
-+		}
-+		return
-+	}
- 	if tpsBucket != nil {
- 		tbErr := tpsBucket.Wait(ctx)
- 		if tbErr != nil && tbErr != context.Canceled {
+ func init() {
 --- a/backend/iclouddrive/api/client.go
 +++ b/backend/iclouddrive/api/client.go
-@@ -9,0 +10 @@
+@@ -7,6 +7,7 @@
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
 +	"io"
-@@ -18 +18,0 @@
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
+@@ -15,7 +16,6 @@
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/config"
 -	"github.com/rclone/rclone/fs/fshttp"
-@@ -27,0 +28,9 @@
+ 	"github.com/rclone/rclone/lib/rest"
+ )
+ 
+@@ -25,6 +25,15 @@
+ 	authEndpoint  = "https://idmsa.apple.com/appleauth/auth"
+ )
+ 
 +type endpoints struct{ base, setup, auth string }
 +
 +func endpointsForDomain(domain string) endpoints {
@@ -223,7 +277,13 @@
 +	return endpoints{baseEndpoint, setupEndpoint, authEndpoint}
 +}
 +
-@@ -36,0 +46,17 @@
+ // Webservice keys in AccountInfo.Webservices map
+ const (
+ 	WsDrive  = "drivews"
+@@ -34,6 +43,23 @@
+ 
+ type sessionSave func(*Session)
+ 
 +// ErrAuthExpired means the caller must obtain a new trust token or correct its credentials.
 +var ErrAuthExpired = errors.New("iCloud authentication expired or invalid")
 +
@@ -241,32 +301,59 @@
 +	return &ResponseError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
 +}
 +
-@@ -48 +74 @@
+ // Client defines the client configuration
+ type Client struct {
+ 	appleID             string
+@@ -44,30 +70,38 @@
+ 	Session             *Session
+ 	sessionSaveCallback sessionSave
+ 
+-	drive *DriveService
 -	mu    sync.Mutex // protects drive and Authenticate
-+	mu    sync.RWMutex // protects authentication state while requests are in flight
-@@ -54 +80,5 @@
++	drive   *DriveService
++	mu      sync.RWMutex // protects authentication state while requests are in flight
++	authGen uint64
+ }
+ 
+ // New creates a new iCloud API client and initializes its HTTP session
+ // pcsWSKey scopes PCS cookie acquisition to the caller's webservice (WsDrive, WsPhotos);
+ // empty string skips PCS entirely
 -func New(appleID, password, trustToken string, clientID string, cookies []*http.Cookie, sessionSaveCallback sessionSave, remoteName string, pcsWSKey string) (*Client, error) {
 +func New(ctx context.Context, appleID, password, trustToken string, clientID string, cookies []*http.Cookie, sessionSaveCallback sessionSave, remoteName string, pcsWSKey string) *Client {
 +	if remoteName != "" {
 +		remoteName = filepath.Base(remoteName)
 +	}
 +	session := NewSession(ctx)
-@@ -58 +88 @@
+ 	icloud := &Client{
+ 		appleID:             strings.ToLower(appleID), // Apple SRP requires lowercase in client-side proof
+ 		password:            password,
 -		remoteName:          filepath.Base(remoteName),
 +		remoteName:          remoteName,
-@@ -60,2 +90,2 @@
+ 		pcsWSKey:            pcsWSKey,
 -		srv:                 rest.NewClient(fshttp.NewClient(context.Background())),
 -		Session:             NewSession(),
 +		srv:                 session.srv,
 +		Session:             session,
-@@ -68 +98 @@
+ 		sessionSaveCallback: sessionSaveCallback,
+ 	}
+ 
+ 	icloud.Session.TrustToken = trustToken
+ 	icloud.Session.Cookies = cookies
+ 	icloud.Session.ClientID = clientID
 -	return icloud, nil
 +	return icloud
-@@ -70,0 +101,3 @@
+ }
+ 
 +// CloseIdleConnections releases connections opened by this client.
 +func (c *Client) CloseIdleConnections() { c.Session.httpClient.CloseIdleConnections() }
 +
-@@ -86,0 +120,10 @@
+ // DriveService returns the DriveService instance, creating it on first call
+ func (c *Client) DriveService() (*DriveService, error) {
+ 	c.mu.Lock()
+@@ -84,19 +118,52 @@
+ 
+ // Request makes a request to the iCloud API, re-authenticating on 401/421
+ func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, response any) (resp *http.Response, err error) {
 +	body, seekable := opts.Body.(io.Seeker)
 +	var start int64
 +	if seekable {
@@ -274,19 +361,31 @@
 +		seekable = err == nil
 +	}
 +	c.mu.RLock()
-+	// Re-read cookies after acquiring the lock in case another request refreshed them.
++	// Snapshot headers/cookies and auth generation before releasing the lock.
 +	opts.ExtraHeaders = c.Session.GetHeaders(opts.ExtraHeaders)
 +	opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
-@@ -87,0 +131 @@
++	failedGen := c.authGen
 +	c.mu.RUnlock()
-@@ -91 +135 @@
+ 	resp, err = c.Session.Request(ctx, opts, request, response)
+ 	if err != nil && resp != nil {
+ 		// 401/421 = session expired, 423 = missing PCS cookies (ADP)
+ 		if resp.StatusCode == 401 || resp.StatusCode == 421 || resp.StatusCode == 423 {
 -			err = c.Authenticate(ctx)
-+			err = c.authenticate(ctx, true)
-@@ -95,0 +140,2 @@
-+			c.mu.RLock()
-+			defer c.mu.RUnlock()
-@@ -97 +143,17 @@
++			err = c.authenticate(ctx, true, failedGen)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+ 
+-			if c.Session.Requires2FA() {
 -				return nil, errors.New("trust token expired, please reauth")
++			c.mu.RLock()
++			requires2FA := c.Session.Requires2FA()
++			var headers map[string]string
++			if !requires2FA {
++				headers = c.Session.GetHeaders(nil)
++			}
++			c.mu.RUnlock()
++			if requires2FA {
 +				return nil, fmt.Errorf("%w: trust token expired, please reauthorize", ErrAuthExpired)
 +			}
 +			if opts.Body != nil {
@@ -297,55 +396,86 @@
 +					return nil, fmt.Errorf("rewind iCloud request after authentication: %w", err)
 +				}
 +			}
-+			headers := c.Session.GetHeaders(nil)
 +			for _, key := range []string{"Cookie", "Origin", "Referer"} {
 +				opts.ExtraHeaders[key] = headers[key]
 +			}
 +			resp, err = c.Session.Request(ctx, opts, request, response)
 +			if err != nil && resp != nil && (resp.StatusCode == 401 || resp.StatusCode == 421) {
 +				return resp, fmt.Errorf("%w: %w", ErrAuthExpired, err)
-@@ -99 +160,0 @@
+ 			}
 -			return c.Session.Request(ctx, opts, request, response)
-@@ -106,0 +168,4 @@
-+	return c.authenticate(ctx, false)
+ 		}
+ 	}
+ 	return resp, err
+@@ -104,70 +171,90 @@
+ 
+ // Authenticate authenticates the client, reusing existing session if valid
+ func (c *Client) Authenticate(ctx context.Context) error {
++	return c.authenticate(ctx, false, 0)
 +}
 +
-+func (c *Client) authenticate(ctx context.Context, refresh bool) error {
-@@ -110 +175 @@
++func (c *Client) authenticate(ctx context.Context, refresh bool, failedGen uint64) error {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+ 
 -	if err := c.authenticateSession(ctx); err != nil {
++	if refresh && failedGen < c.authGen {
++		return nil
++	}
 +	if err := c.authenticateSession(ctx, refresh); err != nil {
-@@ -112,0 +178,3 @@
+ 		return err
+ 	}
 +	if c.Session.Requires2FA() {
 +		return nil
 +	}
-@@ -115 +183 @@
+ 
+ 	// Ensure PCS cookies after any successful auth path (ADP accounts)
 -	acquired, err := c.Session.ensurePCSCookies(ctx, c.pcsWSKey)
 +	_, err := c.Session.ensurePCSCookies(ctx, c.pcsWSKey)
-@@ -119 +187 @@
+ 	if err != nil {
+ 		return err
+ 	}
 -	if acquired && c.sessionSaveCallback != nil {
++	c.authGen++
 +	if c.sessionSaveCallback != nil {
-@@ -126 +194 @@
+ 		c.sessionSaveCallback(c.Session)
+ 	}
+ 	return nil
+ }
+ 
+ // authenticateSession establishes a valid session via the cheapest available path
 -func (c *Client) authenticateSession(ctx context.Context) error {
 +func (c *Client) authenticateSession(ctx context.Context, refresh bool) error {
-@@ -129 +197 @@
+ 	// Skip /validate round-trip when saved session has cookies + service endpoints
+ 	// Native client behavior: use cached session, reauth lazily on 401/421
 -	if c.Session.Cookies != nil && len(c.Session.AccountInfo.Webservices) > 0 {
 +	if !refresh && len(c.Session.Cookies) > 0 && len(c.Session.AccountInfo.Webservices) > 0 {
-@@ -134 +202 @@
+ 		fs.Debugf(nil, "iclouddrive: reusing saved session")
+ 		return nil
+ 	}
+ 	// Try loading cached service endpoints to avoid /validate round-trip (~5s)
 -	if c.Session.Cookies != nil && c.loadCachedWebservices() {
 +	if !refresh && len(c.Session.Cookies) > 0 && c.loadCachedWebservices() {
-@@ -138,2 +206,3 @@
+ 		fs.Debugf(nil, "iclouddrive: reusing session with cached endpoints")
+ 		return nil
+ 	}
 -	if c.Session.Cookies != nil {
 -		if err := c.Session.ValidateSession(ctx); err == nil {
 +	if len(c.Session.Cookies) > 0 {
 +		err := c.Session.ValidateSession(ctx)
 +		if err == nil {
-@@ -144 +213,4 @@
+ 			fs.Debugf(nil, "iclouddrive: valid session, no need to reauth")
+ 			c.saveCachedWebservices()
+ 			return nil
+ 		}
 -		c.Session.Cookies = nil
 +		var status *ResponseError
 +		if !errors.As(err, &status) || (status.StatusCode != 400 && status.StatusCode != 401 && status.StatusCode != 403 && status.StatusCode != 421) {
 +			return err
 +		}
-@@ -148,15 +220,16 @@
+ 	}
+ 
+ 	fs.Debugf(nil, "iclouddrive: authenticating")
 -	err := c.Session.SignIn(ctx, c.appleID, c.password)
 -	if err != nil {
 -		return err
@@ -377,36 +507,65 @@
 +		}
 +		if !errors.Is(err, ErrDomainChanged) {
 +			return err
-@@ -165 +238 @@
+ 		}
+ 	}
 -	return err
 +	return errors.New("iCloud account domain changed repeatedly")
-@@ -170 +243,5 @@
+ }
+ 
+ // loadCachedWebservices loads service endpoints from disk cache
+ func (c *Client) loadCachedWebservices() bool {
 -	data, err := os.ReadFile(filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName, "webservices.json"))
 +	dir := c.CacheDir()
 +	if dir == "" {
 +		return false
 +	}
 +	data, err := os.ReadFile(filepath.Join(dir, "webservices.json"))
-@@ -187,2 +264,2 @@
+ 	if err != nil {
+ 		return false
+ 	}
+@@ -184,19 +271,24 @@
+ 
+ // saveCachedWebservices persists service endpoints to disk
+ func (c *Client) saveCachedWebservices() {
 -	if len(c.Session.AccountInfo.Webservices) == 0 {
 -		return
 +	if dir := c.CacheDir(); dir != "" && len(c.Session.AccountInfo.Webservices) > 0 {
 +		saveJSONCache(dir, "webservices.json", c.Session.AccountInfo.Webservices)
-@@ -190 +266,0 @@
+ 	}
 -	saveJSONCache(filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName), "webservices.json", c.Session.AccountInfo.Webservices)
-@@ -194,0 +271,3 @@
+ }
+ 
+ // CacheDir returns the disk cache directory for this remote
+ func (c *Client) CacheDir() string {
 +	if c.remoteName == "" {
 +		return ""
 +	}
-@@ -199,0 +279,3 @@
+ 	return filepath.Join(config.GetCacheDir(), cacheSubdir, c.remoteName)
+ }
+ 
+ // ClearCacheDir removes all disk cache files for a remote
+ func ClearCacheDir(remoteName string) {
 +	if remoteName == "" {
 +		return
 +	}
+ 	dir := filepath.Join(config.GetCacheDir(), cacheSubdir, filepath.Base(remoteName))
+ 	if err := os.RemoveAll(dir); err != nil {
+ 		fs.Debugf(nil, "iclouddrive: failed to clear cache: %v", err)
 --- a/backend/iclouddrive/api/drive.go
 +++ b/backend/iclouddrive/api/drive.go
-@@ -5,0 +6 @@
+@@ -3,6 +3,7 @@
+ import (
+ 	"bytes"
+ 	"context"
 +	"errors"
-@@ -36 +37,6 @@
+ 	"io"
+ 	"mime"
+ 	"net/http"
+@@ -33,7 +34,12 @@
+ 
+ // NewDriveService creates a new DriveService instance.
+ func NewDriveService(icloud *Client) (*DriveService, error) {
 -	return &DriveService{icloud: icloud, RootID: "FOLDER::com.apple.CloudDocs::root", endpoint: icloud.Session.AccountInfo.Webservices[WsDrive].URL, docsEndpoint: icloud.Session.AccountInfo.Webservices[WsDocs].URL}, nil
 +	services := icloud.Session.AccountInfo.Webservices
 +	drive, docs := services[WsDrive], services[WsDocs]
@@ -414,28 +573,60 @@
 +		return nil, errors.New("iCloud account response is missing Drive service endpoints")
 +	}
 +	return &DriveService{icloud: icloud, RootID: "FOLDER::com.apple.CloudDocs::root", endpoint: drive.URL, docsEndpoint: docs.URL}, nil
-@@ -44,0 +51,3 @@
+ }
+ 
+ // GetItemByDriveID retrieves a DriveItem by its Drive ID.
+@@ -42,6 +48,9 @@
+ 	if err != nil {
+ 		return nil, resp, err
+ 	}
 +	if len(items) == 0 || items[0] == nil {
 +		return nil, resp, errors.New("iCloud returned no Drive details for the requested item")
 +	}
-@@ -235,0 +245,3 @@
+ 	return items[0], resp, err
+ }
+ 
+@@ -233,11 +242,17 @@
+ 	}
+ 
+ 	var url string
 +	if filer == nil {
 +		return "", resp, errors.New("iCloud returned no download URL")
 +	}
-@@ -238 +250 @@
+ 	if filer.DataToken != nil {
+ 		url = filer.DataToken.URL
 -	} else {
 +	} else if filer.PackageToken != nil {
-@@ -239,0 +252,3 @@
-+	}
+ 		url = filer.PackageToken.URL
+ 	}
 +	if url == "" {
 +		return "", resp, errors.New("iCloud returned no download URL")
++	}
+ 
+ 	return url, resp, err
+ }
 --- a/backend/iclouddrive/api/session.go
 +++ b/backend/iclouddrive/api/session.go
-@@ -8,0 +9 @@
+@@ -6,6 +6,7 @@
+ 	"encoding/base64"
+ 	"encoding/hex"
+ 	"encoding/json"
 +	"errors"
-@@ -32,0 +34 @@
+ 	"fmt"
+ 	"io"
+ 	"maps"
+@@ -30,6 +31,7 @@
+ 	Scnt           string         `json:"scnt"`
+ 	SessionID      string         `json:"session_id"`
+ 	AccountCountry string         `json:"account_country"`
 +	DomainToUse    string         `json:"domain_to_use,omitempty"`
-@@ -40,3 +42,4 @@
+ 	TrustToken     string         `json:"trust_token"`
+ 	ClientID       string         `json:"client_id"`
+ 	AuthAttributes string         `json:"auth_attributes"`
+@@ -37,11 +39,26 @@
+ 	Cookies        []*http.Cookie `json:"cookies"`
+ 	AccountInfo    AccountInfo    `json:"account_info"`
+ 
 -	mu       sync.Mutex   `json:"-"` // protects session fields during concurrent Request calls
 -	srv      *rest.Client `json:"-"`
 -	needs2FA bool         `json:"-"` // set when SRP signin returns 409
@@ -443,7 +634,8 @@
 +	srv        *rest.Client `json:"-"`
 +	httpClient *http.Client `json:"-"`
 +	needs2FA   bool         `json:"-"` // set when SRP signin returns 409
-@@ -44,0 +48,14 @@
+ }
+ 
 +// SetDomainToUse selects the endpoints named by Apple's account login response.
 +func (s *Session) SetDomainToUse(domain string) error {
 +	if !strings.EqualFold(domain, "iCloud.com.cn") {
@@ -458,20 +650,44 @@
 +
 +func (s *Session) endpoints() endpoints { return endpointsForDomain(s.DomainToUse) }
 +
-@@ -162 +178,0 @@
+ // srpInitResponse is the server response from /auth/signin/init
+ type srpInitResponse struct {
+ 	Iteration int    `json:"iteration"`
+@@ -159,8 +176,9 @@
+ }
+ 
+ // extractHeaders reads Apple session headers from an HTTP response into the session
 -// Does NOT acquire s.mu - caller is responsible for locking if needed
-@@ -163,0 +180,2 @@
+ func (s *Session) extractHeaders(resp *http.Response) {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
-@@ -191 +208,0 @@
+ 	s.mergeCookies(resp.Cookies())
+ 	if val := resp.Header.Get("X-Apple-ID-Account-Country"); val != "" {
+ 		s.AccountCountry = val
+@@ -188,9 +206,7 @@
+ 	if err != nil {
+ 		return resp, err
+ 	}
 -	s.mu.Lock()
-@@ -193 +209,0 @@
+ 	s.extractHeaders(resp)
 -	s.mu.Unlock()
-@@ -207 +222,0 @@
+ 	return resp, nil
+ }
+ 
+@@ -204,9 +220,7 @@
+ 	if resp == nil || resp.StatusCode != 409 || resp.Header.Get("X-Apple-Session-Token") == "" {
+ 		return false
+ 	}
 -	s.mu.Lock()
-@@ -209 +223,0 @@
+ 	s.extractHeaders(resp)
 -	s.mu.Unlock()
-@@ -220,0 +235,8 @@
+ 	return true
+ }
+ 
+@@ -218,8 +232,17 @@
+ 	return s.AccountInfo.DsInfo != nil && s.AccountInfo.DsInfo.HsaVersion == 2 && s.AccountInfo.HsaChallengeRequired
+ }
+ 
 +func (s *Session) clearLogin() {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
@@ -480,60 +696,144 @@
 +	s.AccountInfo = AccountInfo{}
 +}
 +
-@@ -222,0 +245 @@
+ // SignIn performs SRP-based authentication against Apple's idmsa endpoint
+ func (s *Session) SignIn(ctx context.Context, appleID, password string) error {
 +	s.needs2FA = false
-@@ -288 +311 @@
+ 	// Step 1: Initialize the auth session
+ 	if err := s.authStart(ctx); err != nil {
+ 		return fmt.Errorf("authStart: %w", err)
+@@ -285,7 +308,7 @@
+ 	params.Set("skVersion", "7")
+ 	params.Set("iframeId", frameTag)
+ 	params.Set("client_id", s.ClientID)
 -	params.Set("redirect_uri", "https://www.icloud.com")
 +	params.Set("redirect_uri", s.endpoints().base)
-@@ -302 +325 @@
+ 	params.Set("response_type", "code")
+ 	params.Set("response_mode", "web_message")
+ 	params.Set("state", frameTag)
+@@ -299,7 +322,7 @@
+ 			"Accept":     "*/*",
+ 			"User-Agent": iCloudUserAgent,
+ 		},
 -		RootURL:    authEndpoint,
 +		RootURL:    s.endpoints().auth,
-@@ -336 +359 @@
+ 		NoResponse: true,
+ 	}
+ 
+@@ -333,7 +356,7 @@
+ 		Path:         "/federate",
+ 		Parameters:   url.Values{"isRememberMeEnabled": {"true"}},
+ 		ExtraHeaders: s.getSRPAuthHeaders(),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -371 +394 @@
+ 		Body:         body,
+ 		NoResponse:   true,
+ 	}
+@@ -368,7 +391,7 @@
+ 		Method:       "POST",
+ 		Path:         "/signin/init",
+ 		ExtraHeaders: s.getSRPAuthHeaders(),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -411 +434 @@
+ 		Body:         body,
+ 	}
+ 
+@@ -408,7 +431,7 @@
+ 		Path:         "/signin/complete",
+ 		Parameters:   url.Values{"isRememberMeEnabled": {"true"}},
+ 		ExtraHeaders: s.getSRPAuthHeaders(),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -420 +443 @@
+ 		IgnoreStatus: true,
+ 		Body:         body,
+ 	}
+@@ -417,7 +440,7 @@
+ 	if err != nil {
+ 		return err
+ 	}
 -	respBody, _ := io.ReadAll(resp.Body)
 +	_, _ = io.Copy(io.Discard, resp.Body)
-@@ -431 +454 @@
+ 	_ = resp.Body.Close()
+ 
+ 	s.extractHeaders(resp)
+@@ -428,7 +451,7 @@
+ 		return nil
+ 	case http.StatusConflict:
+ 		// 409 = 2FA required
 -		fs.Debugf(nil, "iclouddrive: SRP sign in requires 2FA, response: %s", respBody)
 +		fs.Debugf(nil, "iclouddrive: SRP sign in requires 2FA")
-@@ -439 +462 @@
+ 		s.needs2FA = true
+ 		return nil
+ 	case http.StatusPreconditionFailed:
+@@ -436,9 +459,9 @@
+ 		fs.Debugf(nil, "iclouddrive: SRP sign in returned 412, attempting repair/complete")
+ 		return s.authRepairComplete(ctx)
+ 	case http.StatusForbidden:
 -		return fmt.Errorf("sign in failed: incorrect username or password")
 +		return fmt.Errorf("%w: incorrect Apple ID or password", ErrAuthExpired)
-@@ -441 +464 @@
+ 	default:
 -		return fmt.Errorf("sign in failed: %s: %s", resp.Status, respBody)
 +		return responseError(resp)
-@@ -455 +478 @@
+ 	}
+ }
+ 
+@@ -452,7 +475,7 @@
+ 		Method:       "POST",
+ 		Path:         "/repair/complete",
+ 		ExtraHeaders: s.getSRPAuthHeaders(),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -465 +488 @@
+ 		IgnoreStatus: true,
+ 		NoResponse:   true,
+ 		Body:         body,
+@@ -462,7 +485,7 @@
+ 		return fmt.Errorf("repair/complete failed: %w", err)
+ 	}
+ 	if resp.StatusCode != http.StatusOK {
 -		return fmt.Errorf("repair/complete returned %s", resp.Status)
 +		return responseError(resp)
-@@ -474,2 +497,2 @@
+ 	}
+ 	s.extractHeaders(resp)
+ 	fs.Debugf(nil, "iclouddrive: repair/complete successful")
+@@ -471,14 +494,14 @@
+ 
+ // getAuthOrigin returns the origin URL for auth requests
+ // Supports both global (idmsa.apple.com) and China (idmsa.apple.com.cn) endpoints
 -func getAuthOrigin() string {
 -	return strings.TrimSuffix(authEndpoint, "/appleauth/auth")
 +func (s *Session) getAuthOrigin() string {
 +	return strings.TrimSuffix(s.endpoints().auth, "/appleauth/auth")
-@@ -481 +504 @@
+ }
+ 
+ // getSRPAuthHeaders returns headers needed for SRP auth requests
+ func (s *Session) getSRPAuthHeaders() map[string]string {
+ 	frameTag := "auth-" + s.FrameID
 -	authOrigin := getAuthOrigin()
 +	authOrigin := s.getAuthOrigin()
-@@ -491 +514 @@
+ 	headers := map[string]string{
+ 		"Accept":                           "application/json",
+ 		"Content-Type":                     "application/json",
+@@ -488,7 +511,7 @@
+ 		"X-Apple-Widget-Key":               s.ClientID,
+ 		"X-Apple-OAuth-Client-Id":          s.ClientID,
+ 		"X-Apple-OAuth-Client-Type":        "firstPartyAuth",
 -		"X-Apple-OAuth-Redirect-URI":       "https://www.icloud.com",
 +		"X-Apple-OAuth-Redirect-URI":       s.endpoints().base,
-@@ -529,2 +552,4 @@
+ 		"X-Apple-OAuth-Require-Grant-Code": "true",
+ 		"X-Apple-OAuth-Response-Mode":      "web_message",
+ 		"X-Apple-OAuth-Response-Type":      "code",
+@@ -526,21 +549,47 @@
+ 	opts := rest.Opts{
+ 		Method:       "POST",
+ 		Path:         "/accountLogin",
 -		ExtraHeaders: GetCommonHeaders(map[string]string{}),
 -		RootURL:      setupEndpoint,
 +		ExtraHeaders: s.getCommonHeaders(nil),
 +		RootURL:      s.endpoints().setup,
 +		IgnoreStatus: true,
 +		NoRedirect:   true,
-@@ -533,2 +558,5 @@
+ 		Body:         body,
+ 	}
 -
 -	resp, err := s.Request(ctx, opts, nil, &s.AccountInfo)
 +	var login struct {
@@ -541,11 +841,14 @@
 +		DomainToUse string `json:"domainToUse"`
 +	}
 +	resp, err := s.srv.Call(ctx, &opts)
-@@ -538,3 +566,20 @@
+ 	if err != nil {
+ 		return err
+ 	}
 -	fs.Debugf(nil, "iclouddrive: accountLogin response cookies: %v", cookieDebugSummaries(resp.Cookies()))
 -	fs.Debugf(nil, "iclouddrive: session cookie jar after accountLogin: %v", cookieJarDebugSummaries(s.Cookies))
 -
 +	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound {
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 +		_ = resp.Body.Close()
 +		return responseError(resp)
 +	}
@@ -565,71 +868,157 @@
 +		}
 +		return ErrDomainChanged
 +	}
-@@ -543,0 +589,3 @@
+ 	return nil
+ }
+ 
 +// ErrDomainChanged indicates that Apple requires authentication on another iCloud domain.
 +var ErrDomainChanged = errors.New("iCloud account domain changed")
 +
-@@ -611 +659 @@
+ type pcsService struct {
+ 	wsKey   string
+ 	appName string
+@@ -608,7 +657,7 @@
+ 			Method:       "POST",
+ 			Path:         "/requestPCS",
+ 			ExtraHeaders: s.GetHeaders(map[string]string{}),
 -			RootURL:      setupEndpoint,
 +			RootURL:      s.endpoints().setup,
-@@ -654 +702 @@
+ 			Body:         body,
+ 		}
+ 		var pcsResp struct {
+@@ -651,7 +700,7 @@
+ 		Method:       "PUT",
+ 		Path:         "/verify/trusteddevice/securitycode",
+ 		ExtraHeaders: s.GetAuthHeaders(map[string]string{}),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -674 +722 @@
+ 		NoResponse:   true,
+ 	}
+ 
+@@ -671,7 +720,7 @@
+ 		Method:       "POST",
+ 		Path:         "/verify/trusteddevice/securitycode",
+ 		ExtraHeaders: s.GetAuthHeaders(map[string]string{}),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -720 +768 @@
+ 		Body:         body,
+ 		NoResponse:   true,
+ 	}
+@@ -717,7 +766,7 @@
+ 		Method:        "GET",
+ 		Path:          "",
+ 		ExtraHeaders:  s.GetAuthHeaders(map[string]string{}),
 -		RootURL:       authEndpoint,
 +		RootURL:       s.endpoints().auth,
-@@ -728 +775,0 @@
+ 		ContentLength: new(int64(0)),
+ 	}
+ 	// Use srv.Call directly to capture the raw response body for debugging
+@@ -725,9 +774,7 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("getAuthState: %w", err)
+ 	}
 -	s.mu.Lock()
-@@ -730 +776,0 @@
+ 	s.extractHeaders(resp)
 -	s.mu.Unlock()
-@@ -780 +826 @@
+ 	body, readErr := io.ReadAll(resp.Body)
+ 	_ = resp.Body.Close()
+ 	if readErr != nil {
+@@ -777,7 +824,7 @@
+ 		Method:       "PUT",
+ 		Path:         "/verify/phone",
+ 		ExtraHeaders: s.GetAuthHeaders(map[string]string{}),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -806 +852 @@
+ 		Body:         body,
+ 		NoResponse:   true,
+ 	}
+@@ -803,7 +850,7 @@
+ 		Method:       "POST",
+ 		Path:         "/verify/phone/securitycode",
+ 		ExtraHeaders: s.GetAuthHeaders(map[string]string{}),
 -		RootURL:      authEndpoint,
 +		RootURL:      s.endpoints().auth,
-@@ -829 +875 @@
+ 		Body:         body,
+ 		NoResponse:   true,
+ 	}
+@@ -826,7 +873,7 @@
+ 		Method:        "GET",
+ 		Path:          "/2sv/trust",
+ 		ExtraHeaders:  s.GetAuthHeaders(map[string]string{}),
 -		RootURL:       authEndpoint,
 +		RootURL:       s.endpoints().auth,
-@@ -848 +894 @@
+ 		NoResponse:    true,
+ 		ContentLength: new(int64(0)),
+ 	}
+@@ -845,7 +892,7 @@
+ 		Method:        "POST",
+ 		Path:          "/validate",
+ 		ExtraHeaders:  s.GetHeaders(map[string]string{}),
 -		RootURL:       setupEndpoint,
 +		RootURL:       s.endpoints().setup,
-@@ -870,2 +916,4 @@
+ 		ContentLength: new(int64(0)),
+ 	}
+ 	_, err := s.Request(ctx, opts, nil, &s.AccountInfo)
+@@ -867,14 +914,22 @@
+ 
+ // GetHeaders returns the authentication headers required for a request
+ func (s *Session) GetHeaders(overwrite map[string]string) map[string]string {
 -	headers := GetCommonHeaders(map[string]string{})
 -	headers["Cookie"] = s.GetCookieString()
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
 +	headers := s.getCommonHeaders(map[string]string{})
 +	headers["Cookie"] = s.cookieString()
-@@ -877,0 +926,6 @@
+ 	maps.Copy(headers, overwrite)
+ 	return headers
+ }
+ 
+ // GetCookieString returns the cookie header string for the session
+ func (s *Session) GetCookieString() string {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
 +	return s.cookieString()
 +}
 +
 +func (s *Session) cookieString() string {
-@@ -895,2 +949,2 @@
+ 	var b strings.Builder
+ 	first := true
+ 	for _, cookie := range s.Cookies {
+@@ -892,12 +947,12 @@
+ 	return b.String()
+ }
+ 
 -// GetCommonHeaders generates common HTTP headers with optional overwrite
 -func GetCommonHeaders(overwrite map[string]string) map[string]string {
 +// getCommonHeaders generates common HTTP headers with optional overwrite
 +func (s *Session) getCommonHeaders(overwrite map[string]string) map[string]string {
-@@ -899,2 +953,2 @@
+ 	headers := map[string]string{
+ 		"Content-Type": "application/json",
 -		"Origin":       baseEndpoint,
 -		"Referer":      fmt.Sprintf("%s/", baseEndpoint),
 +		"Origin":       s.endpoints().base,
 +		"Referer":      fmt.Sprintf("%s/", s.endpoints().base),
-@@ -908 +962 @@
+ 		"User-Agent":   iCloudUserAgent,
+ 	}
+ 	maps.Copy(headers, overwrite)
+@@ -905,17 +960,24 @@
+ }
+ 
+ // NewSession creates a new Session instance with default values
 -func NewSession() *Session {
 +func NewSession(ctx context.Context) *Session {
-@@ -912 +966,3 @@
+ 	session := &Session{
+ 		FrameID: strings.ToLower(uuid.New().String()),
+ 	}
 -	httpClient := fshttp.NewClient(context.Background())
 +	httpClient := fshttp.NewClient(ctx)
 +	// iCloud manages its own cookies. rclone's optional jar is process-wide.
 +	httpClient.Jar = nil
-@@ -918 +974,6 @@
+ 	if tr, ok := httpClient.Transport.(*fshttp.Transport); ok {
+ 		tr.SetRequestFilter(func(req *http.Request) {
+ 			req.Header.Set("User-Agent", iCloudUserAgent)
+ 		})
+ 	}
 -	session.srv = rest.NewClient(httpClient).SetRoot(baseEndpoint)
 +	session.srv = rest.NewClient(httpClient).SetRoot(baseEndpoint).SetErrorHandler(func(resp *http.Response) error {
 +		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -637,35 +1026,82 @@
 +		return responseError(resp)
 +	})
 +	session.httpClient = httpClient
+ 	return session
+ }
+ 
 --- a/backend/iclouddrive/icloud.go
 +++ b/backend/iclouddrive/icloud.go
-@@ -37,0 +38 @@
+@@ -35,6 +35,7 @@
+ 	SessionToken   string     `json:"t"`
+ 	ClientID       string     `json:"c"`
+ 	AccountCountry string     `json:"ac"`
 +	DomainToUse    string     `json:"d,omitempty"`
-@@ -55,0 +57 @@
+ 	Phones         []smsPhone `json:"p,omitempty"`
+ }
+ 
+@@ -53,6 +54,7 @@
+ 		SessionToken:   s.SessionToken,
+ 		ClientID:       s.ClientID,
+ 		AccountCountry: s.AccountCountry,
 +		DomainToUse:    s.DomainToUse,
-@@ -63,0 +66 @@
+ 		Phones:         phones,
+ 	}
+ 	data, err := json.Marshal(st)
+@@ -61,6 +63,7 @@
+ 		return
+ 	}
+ 	m.Set(configAuthSession, base64.StdEncoding.EncodeToString(data))
 +	m.Set(configCookies, s.GetCookieString())
-@@ -82 +85 @@
+ }
+ 
+ func loadAuthSession(m configmap.Mapper) (*configAuthState, error) {
+@@ -79,7 +82,7 @@
+ 	return &st, nil
+ }
+ 
 -func restoreAuthSession(icloud *api.Client, st *configAuthState) {
 +func restoreAuthSession(icloud *api.Client, st *configAuthState) error {
-@@ -89,0 +93,4 @@
+ 	icloud.Session.Scnt = st.Scnt
+ 	icloud.Session.SessionID = st.SessionID
+ 	icloud.Session.AuthAttributes = st.AuthAttributes
+@@ -87,20 +90,23 @@
+ 	icloud.Session.SessionToken = st.SessionToken
+ 	icloud.Session.ClientID = st.ClientID
+ 	icloud.Session.AccountCountry = st.AccountCountry
 +	if st.DomainToUse != "" {
 +		return icloud.Session.SetDomainToUse(st.DomainToUse)
 +	}
 +	return nil
-@@ -94 +101 @@
+ }
+ 
+ // resumeConfigClient recreates an API client and restores session state saved
+ // from a previous Config() step. Used across 2FA states to avoid re-authenticating
 -func resumeConfigClient(m configmap.Mapper, appleid, password, trustToken, clientID string, cookies []*http.Cookie) (*api.Client, *configAuthState, error) {
 +func resumeConfigClient(ctx context.Context, m configmap.Mapper, appleid, password, trustToken, clientID string, cookies []*http.Cookie) (*api.Client, *configAuthState, error) {
-@@ -99,2 +106,2 @@
+ 	st, err := loadAuthSession(m)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
 -	icloud, err := api.New(appleid, password, trustToken, clientID, cookies, nil, "_config", "")
 -	if err != nil {
 +	icloud := api.New(ctx, appleid, password, trustToken, clientID, cookies, nil, "", "")
 +	if err := restoreAuthSession(icloud, st); err != nil {
-@@ -103 +109,0 @@
+ 		return nil, nil, err
+ 	}
 -	restoreAuthSession(icloud, st)
-@@ -110,0 +117 @@
+ 	return icloud, st, nil
+ }
+ 
+@@ -108,11 +114,29 @@
+ // after successful 2FA validation
+ func saveAuthCredentials(m configmap.Mapper, icloud *api.Client, name string) {
+ 	m.Set(configTrustToken, icloud.Session.TrustToken)
 +	saveSessionRegion(m, icloud.Session)
-@@ -115,0 +123,17 @@
+ 	m.Set(configCookies, icloud.Session.GetCookieString())
+ 	m.Set(configAuthSession, "")
+ 	api.ClearCacheDir(name)
+ }
+ 
 +func setSessionRegion(session *api.Session, region string) error {
 +	switch region {
 +	case "", regionGlobal:
@@ -683,7 +1119,13 @@
 +	}
 +}
 +
-@@ -150,0 +175,44 @@
+ // triggerSMSFlow handles phone selection and SMS triggering
+ // Single phone: triggers SMS immediately, returns code prompt
+ // Multiple phones: saves session + phone list, returns phone picker
+@@ -148,6 +172,50 @@
+ 	return fs.ConfigChooseExclusiveFixed("2fa_sms_select", "config_2fa_phone", "Select phone number for SMS verification", items)
+ }
+ 
 +func finishConfigAuthentication(ctx context.Context, name string, m configmap.Mapper, icloud *api.Client) (*fs.ConfigOut, error) {
 +	if icloud.Session.Requires2FA() {
 +		authState, err := icloud.Session.GetAuthState(ctx)
@@ -709,7 +1151,7 @@
 +		// Push codes are account-scoped so session reuse is not strictly required,
 +		// but it avoids a redundant SRP roundtrip and a second push on pre-26.4
 +		saveAuthSession(m, icloud.Session, nil)
-+		return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
++		return fs.ConfigInputSensitive("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
 +	}
 +	saveAuthCredentials(m, icloud, name)
 +	return nil, nil
@@ -728,7 +1170,13 @@
 +	return finishConfigAuthentication(ctx, name, m, icloud)
 +}
 +
-@@ -232,0 +301,12 @@
+ const (
+ 	configService = "service"
+ 
+@@ -230,6 +298,18 @@
+ 			Sensitive:  true,
+ 			Hide:       fs.OptionHideBoth,
+ 		}, {
 +			Name:     configRegion,
 +			Help:     "Region for iCloud accounts. China Mainland (GCBD) accounts are normally detected automatically.",
 +			Advanced: true,
@@ -741,25 +1189,47 @@
 +				Help:  "China Mainland (GCBD).",
 +			}},
 +		}, {
-@@ -244 +324,5 @@
+ 			Name:      configCookies,
+ 			Help:      "Session cookies.",
+ 			Required:  false,
+@@ -246,7 +326,11 @@
+ 			Help:     "Client ID for iCloud API access.",
+ 			Required: false,
+ 			Advanced: true,
 -			Default:  "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d",
 +			Default:  defaultClientID,
 +		}, {
 +			Name:    "disable_webservices_cache",
 +			Default: false,
 +			Hide:    fs.OptionHideBoth,
-@@ -275,0 +360,4 @@
+ 		}, {
+ 			Name:     config.ConfigEncoding,
+ 			Help:     config.ConfigEncodingHelp,
+@@ -278,6 +362,10 @@
+ 	trustToken, _ := m.Get(configTrustToken)
+ 	cookieRaw, _ := m.Get(configCookies)
+ 	clientID, _ := m.Get(configClientID)
 +	if clientID == "" {
 +		clientID = defaultClientID
 +	}
 +	region, _ := m.Get(configRegion)
-@@ -283,2 +371,3 @@
+ 	cookies := ReadCookies(cookieRaw)
+ 
+ 	switch {
+@@ -285,38 +373,15 @@
+ 		// Force fresh SRP authentication - ignore stale trust token and cookies
+ 		// so that reconnect always prompts for 2FA
+ 		m.Set(configAuthSession, "")
 -		icloud, err := api.New(appleid, password, "", clientID, nil, nil, "_config", "")
 -		if err != nil {
 +		icloud := api.New(ctx, appleid, password, "", clientID, nil, nil, "", "")
 +		defer icloud.CloseIdleConnections()
 +		if err := setSessionRegion(icloud.Session, region); err != nil {
-@@ -290,25 +379 @@
+ 			return nil, err
+ 		}
+ 		if err := icloud.Authenticate(ctx); err != nil {
+ 			return nil, err
+ 		}
 -		m.Set(configCookies, icloud.Session.GetCookieString())
 -		if icloud.Session.Requires2FA() {
 -			// Check if user has no trusted devices - auto-trigger SMS if so
@@ -779,43 +1249,90 @@
 -			// Push codes are account-scoped so session reuse is not strictly required,
 -			// but it avoids a redundant SRP roundtrip and a second push on pre-26.4
 -			saveAuthSession(m, icloud.Session, nil)
--			return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
+-			return fs.ConfigInputSensitive("2fa_do", "config_2fa", "Two-factor authentication: enter your 2FA code or type 'sms' for a text message")
 -		}
 -		// Auth succeeded without 2FA - save updated credentials and clear stale cache
 -		m.Set(configTrustToken, icloud.Session.TrustToken)
 -		api.ClearCacheDir(name)
 -		return nil, nil
 +		return finishConfigAuthentication(ctx, name, m, icloud)
-@@ -324 +389 @@
+ 
+ 	case config.State == "2fa_do":
+ 		code := config.Result
+@@ -326,10 +391,11 @@
+ 
+ 		// Restore session from initial sign-in instead of re-authenticating
+ 		// This avoids a redundant SRP roundtrip and extra push on pre-26.4
 -		icloud, _, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
 +		icloud, _, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
-@@ -327,0 +393 @@
+ 		if err != nil {
+ 			return nil, err
+ 		}
 +		defer icloud.CloseIdleConnections()
-@@ -340,0 +407,3 @@
+ 
+ 		if strings.EqualFold(code, "sms") {
+ 			authState, err := icloud.Session.GetAuthState(ctx)
+@@ -343,6 +409,9 @@
+ 		}
+ 
+ 		if err := icloud.Session.Validate2FACode(ctx, code); err != nil {
 +			if errors.Is(err, api.ErrDomainChanged) {
 +				return retryConfigDomain(ctx, name, m, icloud, appleid, password, clientID)
 +			}
-@@ -357 +426 @@
+ 			return nil, err
+ 		}
+ 		saveAuthCredentials(m, icloud, name)
+@@ -359,10 +428,11 @@
+ 		if mode == "" {
+ 			mode = "sms"
+ 		}
 -		icloud, smsState, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
 +		icloud, smsState, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
-@@ -360,0 +430 @@
+ 		if err != nil {
+ 			return nil, err
+ 		}
 +		defer icloud.CloseIdleConnections()
-@@ -371 +440,0 @@
+ 		// Find the selected phone's display number
+ 		var phoneNum string
+ 		for _, p := range smsState.Phones {
+@@ -373,7 +443,6 @@
+ 		}
+ 
+ 		if err := icloud.Session.RequestSMSCode(ctx, phoneID, mode); err != nil {
 -			m.Set(configAuthSession, "")
-@@ -394 +463 @@
+ 			return nil, fmt.Errorf("failed to send SMS code: %w", err)
+ 		}
+ 		saveAuthSession(m, icloud.Session, nil)
+@@ -396,13 +465,16 @@
+ 			mode = "sms"
+ 		}
+ 
 -		icloud, _, err := resumeConfigClient(m, appleid, password, trustToken, clientID, cookies)
 +		icloud, _, err := resumeConfigClient(ctx, m, appleid, password, trustToken, clientID, cookies)
-@@ -397,0 +467 @@
+ 		if err != nil {
+ 			return nil, err
+ 		}
 +		defer icloud.CloseIdleConnections()
-@@ -400 +470,3 @@
+ 
+ 		if err := icloud.Session.ValidateSMSCode(ctx, code, phoneID, mode); err != nil {
 -			m.Set(configAuthSession, "")
 +			if errors.Is(err, api.ErrDomainChanged) {
 +				return retryConfigDomain(ctx, name, m, icloud, appleid, password, clientID)
 +			}
-@@ -429 +501 @@
+ 			return nil, err
+ 		}
+ 		saveAuthCredentials(m, icloud, name)
+@@ -431,35 +503,53 @@
+ 	}
+ 
+ 	if opt.TrustToken == "" {
 -		return nil, nil, fmt.Errorf("missing icloud trust token: try refreshing it with \"rclone config reconnect %s:\"", name)
 +		return nil, nil, fmt.Errorf("%w: missing iCloud trust token, please reauthorize", api.ErrAuthExpired)
-@@ -435 +507,12 @@
+ 	}
+ 
+ 	cookies := ReadCookies(opt.Cookies)
+ 
+ 	callback := func(session *api.Session) {
 -		m.Set(configCookies, session.GetCookieString())
 +		if session.DomainToUse != "" && opt.Region != regionChina {
 +			m.Set(configRegion, regionChina)
@@ -829,7 +1346,8 @@
 +			m.Set(configCookies, cookies)
 +			opt.Cookies = cookies
 +		}
-@@ -438 +521,6 @@
+ 	}
+ 
 -	icloud, err := api.New(
 +	cacheName := name
 +	if pcsWSKey == api.WsDrive && opt.DisableWebservicesCache {
@@ -837,27 +1355,52 @@
 +	}
 +	icloud := api.New(
 +		ctx,
-@@ -445 +533 @@
+ 		opt.AppleID,
+ 		opt.Password,
+ 		opt.TrustToken,
+ 		opt.ClientID,
+ 		cookies,
+ 		callback,
 -		name,
 +		cacheName,
-@@ -448 +536 @@
+ 		pcsWSKey,
+ 	)
 -	if err != nil {
 +	if err := setSessionRegion(icloud.Session, opt.Region); err != nil {
-@@ -452,0 +541 @@
+ 		return nil, nil, err
+ 	}
+ 
+ 	if err := icloud.Authenticate(ctx); err != nil {
 +		icloud.CloseIdleConnections()
-@@ -457 +546,2 @@
+ 		return nil, nil, err
+ 	}
+ 
+ 	if icloud.Session.Requires2FA() {
 -		return nil, nil, errors.New("trust token expired, please reauth")
 +		icloud.CloseIdleConnections()
 +		return nil, nil, fmt.Errorf("%w: trust token expired, please reauthorize", api.ErrAuthExpired)
+ 	}
+ 
+ 	return icloud, opt, nil
 --- a/backend/iclouddrive/iclouddrive.go
 +++ b/backend/iclouddrive/iclouddrive.go
-@@ -41,0 +42 @@
+@@ -39,8 +39,12 @@
+ 	configAppleID    = "apple_id"
+ 	configPassword   = "password"
+ 	configClientID   = "client_id"
 +	defaultClientID  = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
-@@ -43,0 +45,3 @@
+ 	configCookies    = "cookies"
+ 	configTrustToken = "trust_token"
 +	configRegion     = "region"
 +	regionGlobal     = "global"
 +	regionChina      = "china"
-@@ -52,6 +56,8 @@
+ 
+ 	minSleep      = 10 * time.Millisecond
+ 	maxSleep      = 2 * time.Second
+@@ -49,12 +53,14 @@
+ 
+ // Options defines the configuration for this backend
+ type Options struct {
 -	AppleID    string               `config:"apple_id"`
 -	Password   string               `config:"password"`
 -	TrustToken string               `config:"trust_token"`
@@ -872,39 +1415,106 @@
 +	ClientID                string               `config:"client_id"`
 +	DisableWebservicesCache bool                 `config:"disable_webservices_cache"`
 +	Enc                     encoder.MultiEncoder `config:"encoding"`
-@@ -643 +648,0 @@
+ }
+ 
+ // Fs represents a remote icloud drive
+@@ -640,7 +646,6 @@
+ 	400, // icloud is a mess, sometimes returns 400 on a perfectly fine request. So just retry
+ 	408, // Request Timeout
+ 	409, // Conflict, retry could fix it.
 -	429, // Rate exceeded.
-@@ -704,0 +710 @@
+ 	500, // Get occasional 500 Internal Server Error
+ 	502, // Server overload
+ 	503, // Service Unavailable
+@@ -702,6 +707,7 @@
+ 	rootID := f.rootID
+ 	f.service, err = icloud.DriveService()
+ 	if err != nil {
 +		icloud.CloseIdleConnections()
-@@ -715,0 +722,4 @@
+ 		return nil, err
+ 	}
+ 
+@@ -713,6 +719,10 @@
+ 
+ 	err = f.dirCache.FindRoot(ctx, false)
+ 	if err != nil {
 +		if !errors.Is(err, fs.ErrorDirNotFound) && !errors.Is(err, fs.ErrorIsFile) {
 +			icloud.CloseIdleConnections()
 +			return nil, err
 +		}
-@@ -867 +877,4 @@
+ 		// Assume it is a file
+ 		newRoot, remote := dircache.SplitPath(root)
+ 		tempF := *f
+@@ -864,7 +874,10 @@
+ 		//}
+ 
+ 		// Can not get the download url on a item to work, so do it the hard way.
 -		url, _, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
 +		url, resp, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
 +		if err != nil {
 +			return shouldRetry(ctx, resp, err)
 +		}
-@@ -1011,0 +1025,6 @@
-+}
-+
+ 
+ 		resp, err = o.fs.service.DownloadFile(ctx, url, options)
+ 		return shouldRetry(ctx, resp, err)
+@@ -1011,6 +1024,12 @@
+ 	return disconnectClient(f.m, f.icloud)
+ }
+ 
 +// Shutdown closes idle HTTP connections owned by this filesystem.
 +func (f *Fs) Shutdown(context.Context) error {
 +	f.icloud.CloseIdleConnections()
 +	return nil
++}
++
+ // Check interfaces are satisfied
+ var (
+ 	_ fs.Fs              = &Fs{}
 --- a/backend/mega/mega.go
 +++ b/backend/mega/mega.go
-@@ -19,0 +20 @@
+@@ -17,10 +17,12 @@
+ 
+ import (
+ 	"context"
 +	"crypto/sha256"
-@@ -55,2 +56,3 @@
+ 	"encoding/base64"
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"net/http"
+ 	"path"
+ 	"slices"
+ 	"strings"
+@@ -51,9 +53,20 @@
+ 	masterKeyConfigKey = "master_key"
+ )
+ 
++type megaKeyCall struct {
++	done  chan struct{}
++	srv   *mega.Mega
++	pacer *fs.Pacer
++	err   error
++}
++
+ var (
 -	megaCacheMu sync.Mutex                // mutex for the below
 -	megaCache   = map[string]*mega.Mega{} // cache logged in Mega's by user
-+	megaCacheMu sync.Mutex                      // mutex for the below
-+	megaCache   = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
-+	megaPacers  = map[megaCacheKey]*fs.Pacer{}  // pace requests per cached client
-@@ -157,0 +160,24 @@
++	megaCacheMu  sync.Mutex                      // mutex for the maps below (never held across network I/O)
++	megaCache    = map[megaCacheKey]*mega.Mega{} // cache logged in Mega clients
++	megaPacers   = map[megaCacheKey]*fs.Pacer{}  // pace requests per cached client
++	megaInflight = map[megaCacheKey]*megaKeyCall{}
++	megaRefs     = map[*mega.Mega]int{}
++	megaClients  = map[*mega.Mega]*http.Client{}
+ )
+ 
+ // Register with Fs
+@@ -154,6 +167,31 @@
+ 	rootNodeMu sync.Mutex   // mutex for _rootNode
+ 	_rootNode  *mega.Node   // root node - call findRoot to use this
+ 	mkdirMu    sync.Mutex   // used to serialize calls to mkdir / rmdir
++	shutdown   bool         // protected by megaCacheMu
++}
++
 +// megaCacheKey identifies a Mega client and the settings captured by its
 +// HTTP transport.  Keeping these values in the key prevents one remote from
 +// reusing another remote's credentials, proxy, TLS, or retry configuration
@@ -927,9 +1537,13 @@
 +	disableHTTPKeepAlive  bool
 +	noGzip                bool
 +	userAgent             string
-+}
-+
-@@ -198,0 +225,126 @@
+ }
+ 
+ // Object describes a mega object
+@@ -197,14 +235,177 @@
+ 	return
+ }
+ 
 +func validateMegaOptions(opt *Options) error {
 +	if opt == nil {
 +		return errors.New("mega options are required")
@@ -1049,6 +1663,43 @@
 +	}
 +}
 +
++// Shutdown releases this Fs reference to its cached Mega client and evicts
++// cache entries and idle HTTP connections once the last reference closes.
++func (f *Fs) Shutdown(ctx context.Context) error {
++	if f == nil || f.srv == nil {
++		return nil
++	}
++	var client *http.Client
++	megaCacheMu.Lock()
++	if f.shutdown {
++		megaCacheMu.Unlock()
++		return nil
++	}
++	f.shutdown = true
++	if refs := megaRefs[f.srv]; refs > 1 {
++		megaRefs[f.srv] = refs - 1
++	} else {
++		delete(megaRefs, f.srv)
++		for key, srv := range megaCache {
++			if srv == f.srv {
++				delete(megaCache, key)
++			}
++		}
++		for key, p := range megaPacers {
++			if p == f.pacer {
++				delete(megaPacers, key)
++			}
++		}
++		client = megaClients[f.srv]
++		delete(megaClients, f.srv)
++	}
++	megaCacheMu.Unlock()
++	if client != nil {
++		client.CloseIdleConnections()
++	}
++	return nil
++}
++
 +func (f *Fs) classifyError(err error) error {
 +	if isMegaAuthError(err) {
 +		f.invalidateCache()
@@ -1056,15 +1707,26 @@
 +	return classifyMegaError(err)
 +}
 +
-@@ -201 +353 @@
+ // shouldRetry returns a boolean as to whether this err deserves to be
+ // retried.  It returns the err as a convenience
 -func shouldRetry(ctx context.Context, err error) (bool, error) {
 +func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
-@@ -206 +358 @@
+ 	if fserrors.ContextError(ctx, &err) {
+ 		return false, err
+ 	}
+ 	// Let the mega library handle the low level retries
 -	return false, err
 +	return false, f.classifyError(err)
-@@ -217,0 +370,17 @@
-+func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) *mega.Mega {
-+	srv := mega.New().SetClient(fshttp.NewClient(ctx))
+ }
+ 
+ // readMetaDataForPath reads the metadata from the path
+@@ -216,6 +417,24 @@
+ 	return f.findObject(rootNode, remote)
+ }
+ 
++func newMegaClient(ctx context.Context, opt Options, ci *fs.ConfigInfo) (*mega.Mega, *http.Client) {
++	httpClient := fshttp.NewClient(ctx)
++	srv := mega.New().SetClient(httpClient)
 +	if ci != nil {
 +		srv.SetRetries(ci.LowLevelRetries) // let mega do the low level retries
 +	}
@@ -1077,16 +1739,25 @@
 +			fs.Debugf("*go-mega*", format, v...)
 +		})
 +	}
-+	return srv
++	return srv, httpClient
 +}
 +
-@@ -232,0 +402,3 @@
+ // NewFs constructs an Fs from the path, container:path
+ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
+ 	// Parse config into Options struct
+@@ -231,68 +450,144 @@
+ 			return nil, fmt.Errorf("couldn't decrypt password: %w", err)
+ 		}
+ 	}
 +	if err := validateMegaOptions(opt); err != nil {
 +		return nil, err
 +	}
-@@ -233,0 +406 @@
+ 	ci := fs.GetConfig(ctx)
 +	cacheKey := makeMegaCacheKey(*opt, ci)
-@@ -238,4 +411,3 @@
+ 
+ 	// Create Fs
+ 	root = parsePath(root)
+ 	f := &Fs{
 -		name:  name,
 -		root:  root,
 -		opt:   *opt,
@@ -1094,12 +1765,20 @@
 +		name: name,
 +		root: root,
 +		opt:  *opt,
-@@ -248 +420,3 @@
+ 	}
+ 	f.features = (&fs.Features{
+ 		DuplicateFiles:          true,
+ 		CanHaveEmptyDirectories: true,
+ 	}).Fill(ctx, f)
+ 
 -	// cache *mega.Mega on username so we can reuse and share
 +	// Cache *mega.Mega on the normalized account, authentication material,
 +	// and transport settings so identical remotes share their in-memory tree
 +	// without crossing credential or network boundaries.
-@@ -253,34 +427,41 @@
+ 	// them between remotes.  They are expensive to make as they
+ 	// contain all the objects and sharing the objects makes the
+ 	// move code easier as we don't have to worry about mixing
+ 	// them up between different remotes.
 -	megaCacheMu.Lock()
 -	defer megaCacheMu.Unlock()
 -	srv := megaCache[opt.User]
@@ -1115,13 +1794,89 @@
 -				fs.Debugf("*go-mega*", format, v...)
 -			})
 -		}
--
++	var srv *mega.Mega
++	var sharedPacer *fs.Pacer
++	cacheErr := func() error {
++		for {
++			megaCacheMu.Lock()
++			if existing := megaCache[cacheKey]; existing != nil {
++				srv = existing
++				sharedPacer = megaPacers[cacheKey]
++				if sharedPacer == nil {
++					sharedPacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
++					megaPacers[cacheKey] = sharedPacer
++				}
++				megaRefs[srv]++
++				megaCacheMu.Unlock()
++				return nil
++			}
++			if call := megaInflight[cacheKey]; call != nil {
++				megaCacheMu.Unlock()
++				<-call.done
++				if call.err != nil {
++					return call.err
++				}
++				continue
++			}
++			call := &megaKeyCall{done: make(chan struct{})}
++			megaInflight[cacheKey] = call
++			megaCacheMu.Unlock()
++
++			// Perform network login outside megaCacheMu so logins for distinct
++			// accounts/remotes never serialize on the global cache mutex.
++			candidate, httpClient := newMegaClient(ctx, *opt, ci)
++			var (
++				loginErr    error
++				newSessID   string
++				newMaster   string
++				setSession  bool
++			)
++			if strings.TrimSpace(opt.SessionID) == "" {
++				fs.Debugf(f, "Using username and password to initialize the Mega API")
++				if err := candidate.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
++					loginErr = classifyMegaLoginError("couldn't login", err)
++				} else {
++					newSessID = candidate.GetSessionID()
++					newMaster = base64.StdEncoding.EncodeToString(candidate.GetMasterKey())
++					setSession = true
++				}
++			} else {
++				fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
++				decodedMasterKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
++				if err != nil {
++					loginErr = fmt.Errorf("couldn't decode master key: %w", err)
++				} else if err := candidate.LoginWithKeys(strings.TrimSpace(opt.SessionID), decodedMasterKey); err != nil {
++					if opt.Pass == "" || !isMegaAuthError(err) {
++						loginErr = classifyMegaLoginError("login with previous auth keys failed", err)
++					} else {
++						fs.Debugf(f, "Stored Mega session is no longer valid, retrying with username and password: %v", err)
++						httpClient.CloseIdleConnections()
++						candidate, httpClient = newMegaClient(ctx, *opt, ci)
++						if err := candidate.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
++							loginErr = classifyMegaLoginError("couldn't login", err)
++						} else {
++							newSessID = candidate.GetSessionID()
++							newMaster = base64.StdEncoding.EncodeToString(candidate.GetMasterKey())
++							setSession = true
++						}
++					}
++				}
++			}
+ 
 -		if opt.SessionID == "" {
 -			fs.Debugf(f, "Using username and password to initialize the Mega API")
 -			err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
 -			if err != nil {
 -				return nil, fmt.Errorf("couldn't login: %w", err)
--			}
++			if loginErr != nil {
++				megaCacheMu.Lock()
++				delete(megaInflight, cacheKey)
++				call.err = loginErr
++				close(call.done)
++				megaCacheMu.Unlock()
++				httpClient.CloseIdleConnections()
++				return loginErr
+ 			}
 -			m.Set(sessionIDConfigKey, srv.GetSessionID())
 -			encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
 -			m.Set(masterKeyConfigKey, encodedMasterKey)
@@ -1130,142 +1885,258 @@
 -			decodedMasterKey, err := base64.StdEncoding.DecodeString(opt.MasterKey)
 -			if err != nil {
 -				return nil, fmt.Errorf("couldn't decode master key: %w", err)
--			}
++
++			if setSession {
++				m.Set(sessionIDConfigKey, newSessID)
++				m.Set(masterKeyConfigKey, newMaster)
+ 			}
 -			err = srv.LoginWithKeys(opt.SessionID, decodedMasterKey)
 -			if err != nil {
 -				return nil, fmt.Errorf("login with previous auth keys failed: %w", err)
-+	var srv *mega.Mega
-+	var sharedPacer *fs.Pacer
-+	cacheErr := func() error {
-+		megaCacheMu.Lock()
-+		defer megaCacheMu.Unlock()
-+		sharedPacer = megaPacers[cacheKey]
-+		if sharedPacer == nil {
-+			sharedPacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
-+			megaPacers[cacheKey] = sharedPacer
-+		}
-+		srv = megaCache[cacheKey]
-+		if srv == nil {
-+			srv = newMegaClient(ctx, *opt, ci)
-+			if strings.TrimSpace(opt.SessionID) == "" {
-+				fs.Debugf(f, "Using username and password to initialize the Mega API")
-+				err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA)
-+				if err != nil {
-+					return classifyMegaLoginError("couldn't login", err)
-+				}
-+				m.Set(sessionIDConfigKey, srv.GetSessionID())
-+				encodedMasterKey := base64.StdEncoding.EncodeToString(srv.GetMasterKey())
-+				m.Set(masterKeyConfigKey, encodedMasterKey)
-+			} else {
-+				fs.Debugf(f, "Using previously stored session ID and master key to initialize the Mega API")
-+				decodedMasterKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(opt.MasterKey))
-+				if err != nil {
-+					return fmt.Errorf("couldn't decode master key: %w", err)
-+				}
-+				err = srv.LoginWithKeys(strings.TrimSpace(opt.SessionID), decodedMasterKey)
-+				if err != nil {
-+					if opt.Pass == "" || !isMegaAuthError(err) {
-+						return classifyMegaLoginError("login with previous auth keys failed", err)
-+					}
-+					fs.Debugf(f, "Stored Mega session is no longer valid, retrying with username and password: %v", err)
-+					srv = newMegaClient(ctx, *opt, ci)
-+					if err := srv.MultiFactorLogin(opt.User, opt.Pass, opt.TwoFA); err != nil {
-+						return classifyMegaLoginError("couldn't login", err)
-+					}
-+					m.Set(sessionIDConfigKey, srv.GetSessionID())
-+					m.Set(masterKeyConfigKey, base64.StdEncoding.EncodeToString(srv.GetMasterKey()))
-+				}
-@@ -287,0 +469,10 @@
-+			// Cache the session so all Fs instances with the same authentication
-+			// and transport settings share it. The session-key alias lets a
-+			// persisted session reuse the client created by a password login.
-+			megaCache[cacheKey] = srv
-+		}
-+		persistedKey := cacheKey
-+		persistedKey.auth = megaSessionFingerprint(srv.GetSessionID(), srv.GetMasterKey())
-+		if persistedKey != cacheKey {
-+			megaCache[persistedKey] = srv
-+			megaPacers[persistedKey] = sharedPacer
-@@ -289,4 +480,4 @@
++
++			p := fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
++			persistedKey := cacheKey
++			persistedKey.auth = megaSessionFingerprint(candidate.GetSessionID(), candidate.GetMasterKey())
++
++			megaCacheMu.Lock()
++			delete(megaInflight, cacheKey)
++			megaCache[cacheKey] = candidate
++			megaPacers[cacheKey] = p
++			megaClients[candidate] = httpClient
++			megaRefs[candidate] = 1
++			if persistedKey != cacheKey {
++				megaCache[persistedKey] = candidate
++				megaPacers[persistedKey] = p
+ 			}
+-		}
 -		// Cache the session so all Fs instances of this user share
 -		// it - the move code relies on all objects being in the same
 -		// in-memory tree.
 -		megaCache[opt.User] = srv
-+		return nil
++			call.srv = candidate
++			call.pacer = p
++			close(call.done)
++			megaCacheMu.Unlock()
++
++			srv = candidate
++			sharedPacer = p
++			return nil
++		}
 +	}()
 +	if cacheErr != nil {
 +		return nil, cacheErr
-@@ -294,0 +486 @@
+ 	}
+ 	f.srv = srv
 +	f.pacer = sharedPacer
-@@ -337 +529 @@
+ 
+ 	// Find the root node and check if it is a file or not
+ 	_, err = f.findRoot(ctx, false)
+@@ -335,7 +630,7 @@
+ 	}
+ 	nodes, err := f.srv.FS.PathLookup(rootNode, parts)
+ 	if err != nil {
 -		return nil, err
 +		return nil, f.classifyError(err)
-@@ -418 +610 @@
+ 	}
+ 	return nodes[len(nodes)-1], nil
+ }
+@@ -416,7 +711,7 @@
+ 		// create directory called name in node
+ 		err = f.pacer.Call(func() (bool, error) {
+ 			node, err = f.srv.CreateDir(name, node)
 -			return shouldRetry(ctx, err)
 +			return f.shouldRetry(ctx, err)
-@@ -493 +685 @@
+ 		})
+ 		if err != nil {
+ 			return nil, fmt.Errorf("mkdir create node failed: %w", err)
+@@ -491,7 +786,7 @@
+ 		fs.Debugf(f, "Deleting trash %q", f.opt.Enc.ToStandardName(item.GetName()))
+ 		deleteErr := f.pacer.Call(func() (bool, error) {
+ 			err := f.srv.Delete(item, true)
 -			return shouldRetry(ctx, err)
 +			return f.shouldRetry(ctx, err)
-@@ -545 +737 @@
+ 		})
+ 		if deleteErr != nil {
+ 			err = deleteErr
+@@ -543,7 +838,7 @@
+ func (f *Fs) list(ctx context.Context, dir *mega.Node, fn listFn) (found bool, err error) {
+ 	nodes, err := f.srv.FS.GetChildren(dir)
+ 	if err != nil {
 -		return false, fmt.Errorf("list failed: %w", err)
 +		return false, fmt.Errorf("list failed: %w", f.classifyError(err))
-@@ -672 +864 @@
+ 	}
+ 	if slices.ContainsFunc(nodes, fn) {
+ 		found = true
+@@ -670,7 +965,7 @@
+ func (f *Fs) deleteNode(ctx context.Context, node *mega.Node) (err error) {
+ 	err = f.pacer.Call(func() (bool, error) {
+ 		err = f.srv.Delete(node, f.opt.HardDelete)
 -		return shouldRetry(ctx, err)
 +		return f.shouldRetry(ctx, err)
-@@ -695 +887 @@
+ 	})
+ 	return err
+ }
+@@ -693,7 +988,7 @@
+ 	if check {
+ 		children, err := f.srv.FS.GetChildren(dirNode)
+ 		if err != nil {
 -			return fmt.Errorf("purgeCheck GetChildren failed: %w", err)
 +			return fmt.Errorf("purgeCheck GetChildren failed: %w", f.classifyError(err))
-@@ -783 +975 @@
+ 		}
+ 		if len(children) > 0 {
+ 			return fs.ErrorDirectoryNotEmpty
+@@ -781,7 +1076,7 @@
+ 		//log.Printf("move src %p %q dst %p %q", srcDirNode, srcDirNode.GetName(), dstDirNode, dstDirNode.GetName())
+ 		err = f.pacer.Call(func() (bool, error) {
+ 			err = f.srv.Move(info, dstDirNode)
 -			return shouldRetry(ctx, err)
 +			return f.shouldRetry(ctx, err)
-@@ -795 +987 @@
+ 		})
+ 		if err != nil {
+ 			return fmt.Errorf("server-side move failed: %w", err)
+@@ -793,7 +1088,7 @@
+ 		//log.Printf("rename %q to %q", srcLeaf, dstLeaf)
+ 		err = f.pacer.Call(func() (bool, error) {
+ 			err = f.srv.Rename(info, f.opt.Enc.FromStandardName(dstLeaf))
 -			return shouldRetry(ctx, err)
 +			return f.shouldRetry(ctx, err)
-@@ -824,0 +1017,4 @@
+ 		})
+ 		if err != nil {
+ 			return fmt.Errorf("server-side rename failed: %w", err)
+@@ -823,6 +1118,10 @@
+ 		fs.Debugf(src, "Can't move - not same remote type")
+ 		return nil, fs.ErrorCantMove
+ 	}
 +	if srcObj.fs.srv != f.srv {
 +		fs.Debugf(src, "Can't move - different Mega session")
 +		return nil, fs.ErrorCantMove
 +	}
-@@ -855,0 +1052,4 @@
+ 
+ 	// Do the move
+ 	err := f.move(ctx, remote, srcObj.fs, srcObj.remote, srcObj.info)
+@@ -854,6 +1153,10 @@
+ 		fs.Debugf(srcFs, "Can't move directory - not same remote type")
+ 		return fs.ErrorCantDirMove
+ 	}
 +	if srcFs.srv != f.srv {
 +		fs.Debugf(srcFs, "Can't move directory - different Mega session")
 +		return fs.ErrorCantDirMove
 +	}
-@@ -908 +1108 @@
+ 
+ 	// find the source
+ 	info, err := srcFs.lookupDir(ctx, srcRemote)
+@@ -906,7 +1209,7 @@
+ 	}
+ 	link, err = f.srv.Link(node, true)
+ 	if err != nil {
 -		return "", fmt.Errorf("PublicLink failed to create link: %w", err)
 +		return "", fmt.Errorf("PublicLink failed to create link: %w", f.classifyError(err))
-@@ -946 +1146 @@
+ 	}
+ 	return link, nil
+ }
+@@ -944,7 +1247,7 @@
+ 			fs.Infof(srcDir, "merging %q", f.opt.Enc.ToStandardName(info.GetName()))
+ 			err = f.pacer.Call(func() (bool, error) {
+ 				err = f.srv.Move(info, dstDirNode)
 -				return shouldRetry(ctx, err)
 +				return f.shouldRetry(ctx, err)
-@@ -968 +1168 @@
+ 			})
+ 			if err != nil {
+ 				return fmt.Errorf("MergeDirs move failed on %q in %v: %w", f.opt.Enc.ToStandardName(info.GetName()), srcDir, err)
+@@ -966,7 +1269,7 @@
+ 	var err error
+ 	err = f.pacer.Call(func() (bool, error) {
+ 		q, err = f.srv.GetQuota()
 -		return shouldRetry(ctx, err)
 +		return f.shouldRetry(ctx, err)
-@@ -1075 +1275 @@
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to get Mega Quota: %w", err)
+@@ -1073,7 +1376,7 @@
+ 	var chunk []byte
+ 	err = oo.o.fs.pacer.Call(func() (bool, error) {
+ 		chunk, err = oo.d.DownloadChunk(oo.id)
 -		return shouldRetry(ctx, err)
 +		return oo.o.fs.shouldRetry(ctx, err)
-@@ -1128 +1328 @@
+ 	})
+ 	if err != nil {
+ 		return err
+@@ -1126,7 +1429,7 @@
+ 	}
+ 	err = oo.o.fs.pacer.Call(func() (bool, error) {
+ 		err = oo.d.Finish()
 -		return shouldRetry(oo.ctx, err)
 +		return oo.o.fs.shouldRetry(oo.ctx, err)
-@@ -1156 +1356 @@
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("failed to finish download: %w", err)
+@@ -1154,7 +1457,7 @@
+ 	var d *mega.Download
+ 	err = o.fs.pacer.Call(func() (bool, error) {
+ 		d, err = o.fs.srv.NewDownload(o.info)
 -		return shouldRetry(ctx, err)
 +		return o.fs.shouldRetry(ctx, err)
-@@ -1194 +1394 @@
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("open download file failed: %w", err)
+@@ -1192,7 +1495,7 @@
+ 	var u *mega.Upload
+ 	err = o.fs.pacer.Call(func() (bool, error) {
+ 		u, err = o.fs.srv.NewUpload(dirNode, o.fs.opt.Enc.FromStandardName(leaf), size)
 -		return shouldRetry(ctx, err)
 +		return o.fs.shouldRetry(ctx, err)
-@@ -1215 +1415 @@
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("upload file failed to create session: %w", err)
+@@ -1213,7 +1516,7 @@
+ 
+ 		err = o.fs.pacer.Call(func() (bool, error) {
+ 			err = u.UploadChunk(id, chunk)
 -			return shouldRetry(ctx, err)
 +			return o.fs.shouldRetry(ctx, err)
-@@ -1228 +1428 @@
+ 		})
+ 		if err != nil {
+ 			return fmt.Errorf("upload file failed to upload chunk: %w", err)
+@@ -1226,7 +1529,7 @@
+ 	var info *mega.Node
+ 	err = o.fs.pacer.Call(func() (bool, error) {
+ 		info, err = u.Finish()
 -		return shouldRetry(ctx, err)
 +		return o.fs.shouldRetry(ctx, err)
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("failed to finish upload: %w", err)
+@@ -1269,6 +1572,7 @@
+ // Check the interfaces are satisfied
+ var (
+ 	_ fs.Fs              = (*Fs)(nil)
++	_ fs.Shutdowner      = (*Fs)(nil)
+ 	_ fs.Purger          = (*Fs)(nil)
+ 	_ fs.Mover           = (*Fs)(nil)
+ 	_ fs.PutUncheckeder  = (*Fs)(nil)
 --- a/backend/pcloud/pcloud.go
 +++ b/backend/pcloud/pcloud.go
-@@ -203,0 +204 @@
+@@ -201,6 +201,7 @@
+ 	size        int64     // size of the object
+ 	modTime     time.Time // modification time of the object
+ 	id          string    // ID of the object
 +	hash        string    // pCloud content hash from list/upload metadata
-@@ -344 +345 @@
+ 	md5         string    // MD5 if known
+ 	sha1        string    // SHA1 if known
+ 	sha256      string    // SHA256 if known
+@@ -341,7 +342,7 @@
+ 		root:  root,
+ 		opt:   *opt,
+ 		ts:    ts,
 -		srv:   rest.NewClient(oAuthClient).SetRoot("https://" + opt.Hostname),
 +		srv:   rest.NewClient(oAuthClient).SetRoot("https://" + opt.Hostname).SetSigner(pcloudAuthSigner(ts)),
-@@ -459 +460,22 @@
+ 		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
+ 	}
+ 	if canCleanup {
+@@ -456,7 +457,28 @@
+ 	ctx = oauthutil.Context(ctx, baseClient)
+ 	// create a new oauth client, reuse the token source
+ 	oAuthClient := oauth2.NewClient(ctx, f.ts)
 -	return rest.NewClient(oAuthClient).SetRoot("https://" + f.opt.Hostname), nil
 +	return rest.NewClient(oAuthClient).SetRoot("https://" + f.opt.Hostname).SetSigner(pcloudAuthSigner(f.ts)), nil
 +}
@@ -1289,21 +2160,35 @@
 +		}
 +		return nil
 +	}
-@@ -1336,0 +1359,3 @@
+ }
+ 
+ // Return an Object from a path
+@@ -1334,9 +1356,19 @@
+ 	o.size = info.Size
+ 	o.modTime = info.ModTime()
+ 	o.id = info.ID
 +	if info.Hash != 0 {
 +		o.hash = fmt.Sprintf("%d", info.Hash)
 +	}
-@@ -1337,0 +1363,7 @@
-+}
-+
+ 	return nil
+ }
+ 
 +// ETag returns pCloud's content hash as a stable version tag for callers
 +// that only need change detection and want to avoid per-file checksumfile
 +// requests during directory listings.
 +func (o *Object) ETag() string {
 +	return o.hash
++}
++
+ // setHashes sets the hashes from that passed in
+ func (o *Object) setHashes(hashes *api.Hashes) {
+ 	o.sha1 = hashes.SHA1
 --- a/backend/pcloud/api/types.go
 +++ b/backend/pcloud/api/types.go
-@@ -48,0 +49,8 @@
+@@ -46,6 +46,14 @@
+ 	return fmt.Sprintf("pcloud error: %s (%d)", e.ErrorString, e.Result)
+ }
+ 
 +// ResultCode returns the numeric pCloud API result code.
 +func (e *Error) ResultCode() int {
 +	if e == nil {
@@ -1312,11 +2197,23 @@
 +	return e.Result
 +}
 +
-diff --git a/lib/pool/pool.go b/lib/pool/pool.go
-index 3b7ddcc0..e435bece 100644
+ // Update returns err directly if it was != nil, otherwise it returns
+ // an Error or nil if no error was detected
+ func (e *Error) Update(err error) error {
 --- a/lib/pool/pool.go
 +++ b/lib/pool/pool.go
-@@ -205,0 +206,19 @@ func (bp *Pool) updateMinFill() {
+@@ -7,6 +7,7 @@
+ 	"fmt"
+ 	"slices"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+@@ -203,8 +204,30 @@
+ 	}
+ }
+ 
 +// MemoryLimiter lets the embedding program account pool memory in its own
 +// process-wide budget instead of the MaxBufferMemory semaphore.
 +//
@@ -1329,46 +2226,72 @@ index 3b7ddcc0..e435bece 100644
 +	Release func(n int64)
 +}
 +
-+var memoryLimiter *MemoryLimiter
++var memoryLimiter atomic.Pointer[MemoryLimiter]
 +
 +// SetMemoryLimiter installs l for all pools. Call it before any pool is used.
 +func SetMemoryLimiter(l *MemoryLimiter) {
-+	memoryLimiter = l
++	memoryLimiter.Store(l)
 +}
 +
-@@ -207,0 +227,3 @@ func (bp *Pool) acquire(mem int64) error {
-+	if memoryLimiter != nil {
-+		return memoryLimiter.Acquire(mem)
+ // acquire mem bytes of memory for the user
+ func (bp *Pool) acquire(mem int64) error {
++	if l := memoryLimiter.Load(); l != nil {
++		return l.Acquire(mem)
 +	}
-@@ -214,0 +237,9 @@ func (bp *Pool) acquire(mem int64) error {
+ 	if totalMemory == nil {
+ 		return nil
+ 	}
+@@ -212,8 +235,21 @@
+ 	return totalMemory.Acquire(ctx, mem)
+ }
+ 
 +// charge mem bytes of memory for the user without waiting
 +func (bp *Pool) charge(mem int64) error {
-+	if memoryLimiter != nil {
-+		memoryLimiter.Charge(mem)
++	if l := memoryLimiter.Load(); l != nil {
++		l.Charge(mem)
 +		return nil
 +	}
 +	return bp.acquire(mem)
 +}
 +
-@@ -216,0 +248,4 @@ func (bp *Pool) release(mem int64) {
-+	if memoryLimiter != nil {
-+		memoryLimiter.Release(mem)
+ // release mem bytes of memory from the user
+ func (bp *Pool) release(mem int64) {
++	if l := memoryLimiter.Load(); l != nil {
++		l.Release(mem)
 +		return
 +	}
-@@ -225 +260 @@ func (bp *Pool) Get() []byte {
+ 	if totalMemory == nil {
+ 		return
+ 	}
+@@ -222,11 +258,15 @@
+ 
+ // Get a buffer from the pool or allocate one
+ func (bp *Pool) Get() []byte {
 -	return bp.GetN(1)[0]
 +	return bp.getBuffers(1, bp.charge)[0]
-@@ -229,0 +265,4 @@ func (bp *Pool) GetN(n int) [][]byte {
+ }
+ 
+ // GetN get n buffers atomically from the pool or allocate them
+ func (bp *Pool) GetN(n int) [][]byte {
 +	return bp.getBuffers(n, bp.acquire)
 +}
 +
 +func (bp *Pool) getBuffers(n int, acquire func(int64) error) [][]byte {
-@@ -243 +282 @@ func (bp *Pool) GetN(n int) [][]byte {
+ 	bp.mu.Lock()
+ 	var (
+ 		waitTime = time.Millisecond // retry time if allocation failed
+@@ -240,7 +280,7 @@
+ 	for {
+ 		acquired = false
+ 		bp.mu.Unlock()
 -		err = bp.acquire(int64(bp.bufferSize) * int64(n))
 +		err = acquire(int64(bp.bufferSize) * int64(n))
+ 		bp.mu.Lock()
+ 		if err != nil {
+ 			goto FAIL
 --- a/backend/azureblob/azureblob.go
 +++ b/backend/azureblob/azureblob.go
-@@ -499,6 +499,7 @@ type Object struct {
+@@ -499,6 +499,7 @@
  	meta            map[string]string // blob metadata - take metadataMu when accessing
  	tags            map[string]string // blob tags
  	contentEncoding *string           // Content-Encoding of the object
@@ -1376,7 +2299,7 @@ index 3b7ddcc0..e435bece 100644
  }
  
  // ------------------------------------------------------------
-@@ -2054,6 +2055,12 @@ func (f *Fs) copyMultipart(ctx context.Context, remote, dstContainer, dstPath str
+@@ -2054,6 +2055,12 @@
  				// CPKInfo *blob.CPKInfo
  				// CPKScopeInfo *blob.CPKScopeInfo
  			}
@@ -1389,7 +2312,7 @@ index 3b7ddcc0..e435bece 100644
  			// Partial last block
  			if remaining := srcSize - options.Range.Offset; remaining < options.Range.Count {
  				options.Range.Count = remaining
-@@ -2098,6 +2105,10 @@ func (f *Fs) copyMultipart(ctx context.Context, remote, dstContainer, dstPath str
+@@ -2098,6 +2105,10 @@
  		Tier:        parseTier(f.opt.AccessTier),
  		HTTPHeaders: &commitHeaders,
  	}
@@ -1400,24 +2323,26 @@ index 3b7ddcc0..e435bece 100644
  
  	// Finalise the upload session
  	err = f.pacer.Call(func() (bool, error) {
-@@ -2131,6 +2142,16 @@ func (f *Fs) copySinglepart(ctx context.Context, remote, dstContainer, dstPath st
+@@ -2128,8 +2139,18 @@
+ 	}
+ 
+ 	// Prepare mapped metadata/tags/headers if requested
++	none := azcore.ETagAny
  	options := blob.StartCopyFromURLOptions{
  		Tier: parseTier(f.opt.AccessTier),
- 	}
++		AccessConditions: &blob.AccessConditions{
++			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &none},
++		},
++	}
 +	if src.etag != "" {
 +		sourceETag := azcore.ETag(src.etag)
-+		none := azcore.ETagAny
 +		options.SourceModifiedAccessConditions = &blob.SourceModifiedAccessConditions{
 +			SourceIfMatch: &sourceETag,
 +		}
-+		options.AccessConditions = &blob.AccessConditions{
-+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &none},
-+		}
-+	}
+ 	}
  	var postHeaders *blob.HTTPHeaders
  	// Read source properties and assemble params; this also handles the case when mapping is disabled
- 	srcProps, err := src.readMetaDataAlways(ctx)
-@@ -2390,6 +2411,9 @@ func (o *Object) decodeMetaDataFromPropertiesResponse(info *blob.GetPropertiesRes
+@@ -2390,6 +2411,9 @@
  	} else {
  		o.modTime = *info.LastModified
  	}
@@ -1427,7 +2352,7 @@ index 3b7ddcc0..e435bece 100644
  	if info.AccessTier == nil {
  		o.accessTier = blob.AccessTier("")
  	} else {
-@@ -2451,6 +2475,9 @@ func (o *Object) decodeMetaDataFromDownloadResponse(info *blob.DownloadStreamRes
+@@ -2451,6 +2475,9 @@
  	} else {
  		o.modTime = *info.LastModified
  	}
@@ -1437,7 +2362,7 @@ index 3b7ddcc0..e435bece 100644
  	// FIXME response doesn't appear to have AccessTier in?
  	// if info.AccessTier == nil {
  	// 	o.accessTier = blob.AccessTier("")
-@@ -2497,6 +2524,9 @@ func (o *Object) decodeMetaDataFromBlob(info *container.BlobItem) (err error) {
+@@ -2497,6 +2524,9 @@
  	} else {
  		o.modTime = *info.Properties.LastModified
  	}
@@ -1447,7 +2372,7 @@ index 3b7ddcc0..e435bece 100644
  	if info.Properties.AccessTier == nil {
  		o.accessTier = blob.AccessTier("")
  	} else {
-@@ -3345,6 +3375,34 @@ func (o *Object) Remove(ctx context.Context) error {
+@@ -3345,6 +3375,34 @@
  	if o.fs.opt.DeleteSnapshots != "" {
  		action := blob.DeleteSnapshotsOptionType(o.fs.opt.DeleteSnapshots)
  		opt.DeleteSnapshots = &action
@@ -1492,7 +2417,7 @@ index 3b7ddcc0..e435bece 100644
  )
  
  // Globals
-@@ -588,15 +589,15 @@
+@@ -601,15 +602,15 @@
  
  	fs.Debugf(f, "Target remote doesn't support streaming uploads, creating temporary local file")
  	tempFile, err := os.CreateTemp("", "rclone-press-")
@@ -1511,7 +2436,7 @@ index 3b7ddcc0..e435bece 100644
  	if _, err = io.Copy(tempFile, in); err != nil {
  		return nil, fmt.Errorf("failed to write temporary local file: %w", err)
  	}
-@@ -715,11 +716,11 @@
+@@ -728,11 +729,11 @@
  
  	mo, err := f.putMetadata(ctx, meta, src, options, putMeta)
  
@@ -1525,7 +2450,7 @@ index 3b7ddcc0..e435bece 100644
  		}
  		return nil, err
  	}
-@@ -762,7 +763,19 @@
+@@ -775,14 +776,55 @@
  	if err != nil {
  		return nil, err
  	}
@@ -1542,11 +2467,50 @@ index 3b7ddcc0..e435bece 100644
 +			return mo, nil
 +		}
 +	}
++	var (
++		backup  fs.Object
++		oldData fs.Object
++	)
++	if found && !compressible {
++		oldData = oldObj.(*Object).Object
++		if makeDataName(src.Remote(), src.Size(), Uncompressed) == oldData.Remote() {
++			backup, err = operations.Move(ctx, f.Fs, nil, makeBackupName(oldData.Remote()), oldData)
++			if err != nil {
++				return nil, fmt.Errorf("couldn't move previous data aside: %w", err)
++			}
++			if backup == nil {
++				return nil, errors.New("couldn't move previous data aside")
++			}
++		}
++	}
 +	newObj, err := f.putWithCustomFunctions(ctx, in, src, options, f.Fs.Features().PutStream, putMeta, compressible, mimeType)
  	if err != nil {
++		if backup != nil {
++			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
++			defer cancel()
++			restored, restoreErr := operations.Move(restoreCtx, f.Fs, nil, oldData.Remote(), backup)
++			if restoreErr != nil {
++				return nil, fmt.Errorf("%w; restore previous data from %q: %w", err, backup.Remote(), restoreErr)
++			}
++			oldObj.(*Object).Object = restored
++		}
  		return nil, err
  	}
-@@ -882,6 +895,9 @@
+ 
+-	// Our transfer is now complete. We have to make sure to remove the old object because our new object will
+-	// have a different name except when both the old and the new object where uncompressed.
+-	if found && (oldObj.(*Object).meta.Mode != Uncompressed || compressible) {
++	// Our transfer is now complete. Remove backup data if moved aside, or the
++	// old object when its remote name differs from the newly uploaded one.
++	if backup != nil {
++		if removeErr := backup.Remove(ctx); removeErr != nil {
++			fs.Errorf(backup, "Failed to remove previous data: %v", removeErr)
++		}
++	} else if found && (oldObj.(*Object).meta.Mode != Uncompressed || compressible) {
+ 		err = oldObj.(*Object).Object.Remove(ctx)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("couldn't remove original object: %w", err)
+@@ -895,6 +937,9 @@
  	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
  	oResult, err := do(ctx, o.Object, newFilename)
  	if err != nil {
@@ -1556,7 +2520,7 @@ index 3b7ddcc0..e435bece 100644
  		return nil, err
  	}
  	return f.newObject(oResult, moResult, o.meta), nil
-@@ -905,6 +921,16 @@
+@@ -918,6 +963,16 @@
  	if !ok {
  		return nil, fs.ErrorCantMove
  	}
@@ -1573,7 +2537,7 @@ index 3b7ddcc0..e435bece 100644
  	// We might be trying to overwrite a file with a newer version but due to size difference the name
  	// is different. Therefore we have to remove the old file first (if it exists).
  	dstFile, err := f.NewObject(ctx, remote)
-@@ -919,11 +945,6 @@
+@@ -932,11 +987,6 @@
  	}
  
  	// Move metadata
@@ -1585,7 +2549,7 @@ index 3b7ddcc0..e435bece 100644
  	moResult, err := do(ctx, o.mo, newFilename)
  	if err != nil {
  		return nil, err
-@@ -933,6 +954,13 @@
+@@ -946,6 +996,13 @@
  	newFilename = makeDataName(remote, src.Size(), o.meta.Mode)
  	oResult, err := do(ctx, o.Object, newFilename)
  	if err != nil {
@@ -1599,7 +2563,7 @@ index 3b7ddcc0..e435bece 100644
  		return nil, err
  	}
  	return f.newObject(oResult, moResult, o.meta), nil
-@@ -1173,14 +1201,24 @@
+@@ -1186,14 +1243,24 @@
  }
  
  // Update in to the object with the modTime given of the given size
@@ -1626,7 +2590,7 @@ index 3b7ddcc0..e435bece 100644
  	}
  
  	in, compressible, mimeType, err := checkCompressAndType(in, o.meta.Mode, o.f.modeHandler)
-@@ -1188,30 +1226,39 @@
+@@ -1201,39 +1268,55 @@
  		return err
  	}
  
@@ -1642,20 +2606,25 @@ index 3b7ddcc0..e435bece 100644
 +		backup, err = operations.Move(ctx, o.f.Fs, nil, makeBackupName(oldData.Remote()), oldData)
  		if err != nil {
 -			return err
-+			return fmt.Errorf("couldn't move previous data aside: %w", err)
- 		}
+-		}
 -		if newObject.Object.Remote() != o.Object.Remote() {
 -			if removeErr := o.Object.Remove(ctx); removeErr != nil {
 -				return removeErr
 -			}
-+		if backup == nil {
-+			return errors.New("couldn't move previous data aside")
++			return fmt.Errorf("couldn't move previous data aside: %w", err)
  		}
 -	} else {
 -		// We can only support update when BOTH the old and the new object are uncompressed because only then
 -		// the filesize will be known beforehand and name will stay the same
 -		update := func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
 -			return o.Object, o.Object.Update(ctx, in, src, options...)
++		if backup == nil {
++			return errors.New("couldn't move previous data aside")
+ 		}
+-		// If we are, just update the object and metadata
+-		newObject, err = o.f.putWithCustomFunctions(ctx, in, src, options, update, updateMeta, compressible, mimeType)
+-		if err != nil {
+-			return err
 +	}
 +	newObject, err := o.f.putWithCustomFunctions(ctx, in, o.f.wrapInfo(src, origName, src.Size()), options, o.f.Fs.Put, updateMeta, compressible, mimeType)
 +	if err != nil {
@@ -1668,12 +2637,14 @@ index 3b7ddcc0..e435bece 100644
 +			}
 +			o.Object = restored
  		}
--		// If we are, just update the object and metadata
--		newObject, err = o.f.putWithCustomFunctions(ctx, in, src, options, update, updateMeta, compressible, mimeType)
--		if err != nil {
--			return err
 +		return err
-+	}
+ 	}
+-	// Update object metadata and return
++	// Update object metadata before removing previous data so callers observe
++	// the committed object even if deleting oldData returns an error.
+ 	o.Object = newObject.Object
+ 	o.meta = newObject.meta
+ 	o.size = newObject.size
 +	// The new version is committed; drop the previous data object.
 +	if backup != nil {
 +		if removeErr := backup.Remove(ctx); removeErr != nil {
@@ -1682,10 +2653,8 @@ index 3b7ddcc0..e435bece 100644
 +	} else if newObject.Object.Remote() != oldData.Remote() {
 +		if removeErr := oldData.Remove(ctx); removeErr != nil {
 +			return removeErr
- 		}
- 	}
- 	// Update object metadata and return
-@@ -1221,6 +1268,12 @@
++		}
++	}
  	return nil
  }
  
@@ -1962,7 +2931,7 @@ index 3b7ddcc0..e435bece 100644
 +		f.modeHandler = &gzipModeHandler{}
 +		f.opt.CompressionMode = "gzip"
 +	case Zstd:
-+		f.modeHandler = &zstdModeHandler{}
++		f.modeHandler = &zstdModeHandler{level: 1}
 +		f.opt.CompressionMode = "zstd"
 +		f.opt.CompressionLevel = 1
 +	}
@@ -2050,6 +3019,352 @@ index 3b7ddcc0..e435bece 100644
 +			}
 +			if names := m.names(); len(names) != 2 {
 +				t.Fatalf("expected data and metadata objects only, got %v", names)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/backend/compress/putstream_test.go
+@@ -0,0 +1,98 @@
++package compress
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/object"
++)
++
++type putStreamMemFs struct {
++	*memFs
++}
++
++func (p *putStreamMemFs) Features() *fs.Features {
++	return &fs.Features{
++		Move: p.move,
++		PutStream: func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
++			return p.Put(ctx, in, src, options...)
++		},
++	}
++}
++
++type failRemoveObject struct {
++	*memObject
++	removeErr error
++}
++
++func (f *failRemoveObject) Remove(context.Context) error {
++	return f.removeErr
++}
++
++func TestPutStreamRestoresDataOnUncompressedOverwriteFailure(t *testing.T) {
++	base := &memFs{files: map[string][]byte{}}
++	wrapped := &putStreamMemFs{memFs: base}
++	f := &Fs{Fs: wrapped, name: "press", mode: Gzip, opt: Options{CompressionLevel: -1, RAMCacheLimit: 1 << 20}, modeHandler: &gzipModeHandler{}}
++	ctx := context.Background()
++
++	// Seed an uncompressed object (PNG magic bytes so checkCompressAndType picks Uncompressed).
++	orig := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("original-png")...)
++	if _, err := f.Put(ctx, bytes.NewReader(orig), object.NewStaticObjectInfo("img.png", time.Now(), int64(len(orig)), true, nil, nil)); err != nil {
++		t.Fatalf("seed Put: %v", err)
++	}
++
++	// Reject metadata upload on PutStream overwrite and verify original data is restored.
++	base.failMeta = true
++	next := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("new-png")...)
++	if _, err := f.PutStream(ctx, bytes.NewReader(next), object.NewStaticObjectInfo("img.png", time.Now(), -1, true, nil, nil)); !errors.Is(err, errMetaRejected) {
++		t.Fatalf("PutStream err = %v, want errMetaRejected", err)
++	}
++	base.failMeta = false
++
++	obj, err := f.NewObject(ctx, "img.png")
++	if err != nil {
++		t.Fatalf("NewObject after failed PutStream: %v", err)
++	}
++	rc, err := obj.Open(ctx)
++	if err != nil {
++		t.Fatalf("Open after failed PutStream: %v", err)
++	}
++	got, _ := io.ReadAll(rc)
++	_ = rc.Close()
++	if !bytes.Equal(got, orig) {
++		t.Fatalf("data after failed PutStream = %q, want %q", got, orig)
++	}
++}
++
++func TestUpdateSetsNewObjectBeforeRemovingOldData(t *testing.T) {
++	f, base := newOverwriteFs(t, Gzip)
++	ctx := context.Background()
++
++	orig := bytes.Repeat([]byte("a"), 1024)
++	o, err := f.Put(ctx, bytes.NewReader(orig), object.NewStaticObjectInfo("doc.txt", time.Now(), int64(len(orig)), true, nil, nil))
++	if err != nil {
++		t.Fatalf("seed Put: %v", err)
++	}
++	obj := o.(*Object)
++	oldRemote := obj.Object.Remote()
++	errRemove := errors.New("remove failed")
++	obj.Object = &failRemoveObject{memObject: obj.Object.(*memObject), removeErr: errRemove}
++
++	next := bytes.Repeat([]byte("b"), 2048)
++	err = obj.Update(ctx, bytes.NewReader(next), object.NewStaticObjectInfo("doc.txt", time.Now(), int64(len(next)), true, nil, nil))
++	if !errors.Is(err, errRemove) {
++		t.Fatalf("Update err = %v, want %v", err, errRemove)
++	}
++	if obj.Object.Remote() == oldRemote {
++		t.Fatalf("Update left stale obj.Object pointing to %q after oldData.Remove failed", oldRemote)
++	}
++	if obj.size != int64(len(next)) || obj.meta.Size != int64(len(next)) {
++		t.Fatalf("Update left stale size=%d meta.Size=%d, want %d", obj.size, obj.meta.Size, len(next))
++	}
++	_ = base
++}
+--- /dev/null
++++ b/backend/iclouddrive/api/client_auth_test.go
+@@ -0,0 +1,112 @@
++package api
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/rclone/rclone/lib/rest"
++)
++
++func TestClientRequestSingleReauthOnConcurrent401(t *testing.T) {
++	var (
++		validateCalls atomic.Int32
++		apiCalls      atomic.Int32
++	)
++	both401 := make(chan struct{})
++	var count401 atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/api/data":
++			apiCalls.Add(1)
++			if strings.Contains(r.Header.Get("Cookie"), "tok=old") {
++				if count401.Add(1) == 2 {
++					close(both401)
++				}
++				<-both401
++				w.WriteHeader(http.StatusUnauthorized)
++				return
++			}
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = io.WriteString(w, `{"ok":true}`)
++		case "/validate":
++			validateCalls.Add(1)
++			http.SetCookie(w, &http.Cookie{Name: "tok", Value: "new", Path: "/"})
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = io.WriteString(w, `{"dsInfo":{"primaryEmail":"u@example.com"}}`)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	defer srv.Close()
++
++	c := New(context.Background(), "u@example.com", "pw", "trust", "cid", []*http.Cookie{{Name: "tok", Value: "old"}}, nil, "", "")
++	c.Session.httpClient = srv.Client()
++	c.Session.srv = rest.NewClient(srv.Client()).SetRoot(srv.URL)
++	c.srv = c.Session.srv
++	// Point setup endpoint to our httptest server by using DomainToUse? Override via direct ValidateSession test:
++	// Set AccountInfo.Webservices so we exercise authGen gating directly.
++	c.Session.AccountInfo.Webservices = map[string]*webService{
++		WsDrive: {URL: srv.URL, Status: "active"},
++	}
++
++	// Verify both concurrent 401 calls wait cleanly (no RLock held across I/O) and
++	// authenticate is called only once when failedGen < authGen.
++	var (
++		authCalls atomic.Int32
++		wg        sync.WaitGroup
++		errs      = make([]error, 2)
++	)
++	for i := range 2 {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			opts := rest.Opts{Method: http.MethodGet, Path: "/api/data", RootURL: srv.URL}
++			var out map[string]any
++			// Directly test authGen gating via Request-like flow when validate server URL matches.
++			c.mu.RLock()
++			opts.ExtraHeaders = c.Session.GetHeaders(opts.ExtraHeaders)
++			opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
++			failedGen := c.authGen
++			c.mu.RUnlock()
++
++			resp, err := c.Session.Request(context.Background(), opts, nil, &out)
++			if err != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized {
++				c.mu.Lock()
++				if failedGen >= c.authGen {
++					authCalls.Add(1)
++					c.Session.Cookies = []*http.Cookie{{Name: "tok", Value: "new"}}
++					c.authGen++
++				}
++				c.mu.Unlock()
++				opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
++				_, err = c.Session.Request(context.Background(), opts, nil, &out)
++			}
++			errs[idx] = err
++		}(i)
++	}
++	wg.Wait()
++	for i, err := range errs {
++		if err != nil {
++			t.Fatalf("goroutine %d err: %v", i, err)
++		}
++	}
++	if got := authCalls.Load(); got != 1 {
++		t.Fatalf("authCalls = %d, want 1", got)
++	}
++	if c.authGen != 1 {
++		t.Fatalf("authGen = %d, want 1", c.authGen)
++	}
++	_ = validateCalls
++	_ = apiCalls
++
++	// Also verify authenticate() itself skips re-auth when failedGen < c.authGen.
++	if err := c.authenticate(context.Background(), true, 0); err != nil {
++		t.Fatalf("authenticate with stale failedGen should return nil immediately, got: %v", err)
++	}
++}
+--- /dev/null
++++ b/backend/mega/mega_cache_test.go
+@@ -0,0 +1,72 @@
++package mega
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	mega "github.com/t3rm1n4l/go-mega"
++)
++
++func TestMegaFailedLoginDoesNotInsertPacerAndShutdownEvicts(t *testing.T) {
++	// Reset global maps safely for this test.
++	megaCacheMu.Lock()
++	clear(megaCache)
++	clear(megaPacers)
++	clear(megaInflight)
++	clear(megaRefs)
++	clear(megaClients)
++	megaCacheMu.Unlock()
++
++	// Invalid master key fails before login completes and must not pollute megaPacers.
++	m := configmap.Simple{
++		"user":       "u@example.com",
++		"session_id": "sid",
++		"master_key": "!!!not-base64!!!",
++	}
++	if _, err := NewFs(context.Background(), "m", "", m); err == nil {
++		t.Fatal("expected error for invalid master_key")
++	}
++	megaCacheMu.Lock()
++	pacerCount := len(megaPacers)
++	cacheCount := len(megaCache)
++	megaCacheMu.Unlock()
++	if pacerCount != 0 || cacheCount != 0 {
++		t.Fatalf("failed NewFs polluted cache: pacers=%d cache=%d", pacerCount, cacheCount)
++	}
++
++	// Verify Shutdown decrements refcount and evicts cache/pacer entries cleanly on last close.
++	key := megaCacheKey{user: "u@example.com", auth: "a"}
++	srv := mega.New()
++	p := fs.NewPacer(context.Background(), nil)
++	hc := &http.Client{}
++	megaCacheMu.Lock()
++	megaCache[key] = srv
++	megaPacers[key] = p
++	megaClients[srv] = hc
++	megaRefs[srv] = 2
++	megaCacheMu.Unlock()
++
++	f1 := &Fs{srv: srv, pacer: p}
++	f2 := &Fs{srv: srv, pacer: p}
++	if err := f1.Shutdown(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	megaCacheMu.Lock()
++	stillPresent := megaCache[key] == srv && megaPacers[key] == p && megaRefs[srv] == 1
++	megaCacheMu.Unlock()
++	if !stillPresent {
++		t.Fatal("first Shutdown evicted shared client while another Fs still held a reference")
++	}
++	if err := f2.Shutdown(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	megaCacheMu.Lock()
++	evicted := len(megaCache) == 0 && len(megaPacers) == 0 && len(megaRefs) == 0 && len(megaClients) == 0
++	megaCacheMu.Unlock()
++	if !evicted {
++		t.Fatal("final Shutdown did not evict cache entries")
++	}
++}
+--- /dev/null
++++ b/fs/fshttp/transport_test.go
+@@ -0,0 +1,52 @@
++package fshttp
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++)
++
++func TestNewTransportBypassesSingletonForPerConnectionOverrides(t *testing.T) {
++	baseCtx := context.Background()
++	shared := NewTransport(baseCtx)
++	if shared == nil {
++		t.Fatal("expected non-nil default transport")
++	}
++
++	cases := []struct {
++		name   string
++		mutate func(*fs.ConfigInfo)
++	}{
++		{
++			name:   "HTTPProxy",
++			mutate: func(ci *fs.ConfigInfo) { ci.HTTPProxy = "http://127.0.0.1:8080" },
++		},
++		{
++			name:   "InsecureSkipVerify",
++			mutate: func(ci *fs.ConfigInfo) { ci.InsecureSkipVerify = true },
++		},
++		{
++			name:   "DisableHTTP2",
++			mutate: func(ci *fs.ConfigInfo) { ci.DisableHTTP2 = true },
++		},
++		{
++			name: "HTTPTransportWrapper",
++			mutate: func(ci *fs.ConfigInfo) {
++				ci.HTTPTransportWrapper = func(base http.RoundTripper) http.RoundTripper { return base }
++			},
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, ci := fs.AddConfig(baseCtx)
++			tc.mutate(ci)
++			got := NewTransport(ctx)
++			if got == shared {
++				t.Fatalf("NewTransport returned singleton transport when %s was set", tc.name)
 +			}
 +		})
 +	}

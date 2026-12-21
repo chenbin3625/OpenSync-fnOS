@@ -20,7 +20,7 @@ _ "github.com/rclone/rclone/backend/mega"
 _ "github.com/rclone/rclone/backend/pcloud"
 ```
 
-`third_party/rclone` 使用固定版本 v1.76.0，并通过以下命令一次生成：
+`third_party/rclone` 使用固定版本 v1.76.1，并通过以下命令一次生成：
 
 ```bash
 scripts/regenerate-rclone.sh <临时目录>
@@ -134,7 +134,7 @@ rclone authorize "dropbox"
 - 也可以切换到「手动 Token 导入」页签，粘贴 rclone 生成的 `trust_token` 与 `cookies`。
 - `trust_token` 通常约 30 天失效，之后必须重新 2FA 授权。不能承诺无人值守长期双向同步。
 - 本项目只接 `service=drive`，不接 `service=photos`。
-- `region` 是 OpenSync 的展示/校验字段。rclone v1.76.0 没有独立 `region` 配置项，代码仍使用内置 Apple 端点；中国区网页接口兼容性尚未验证，不能视为已支持。
+- `region` 是 OpenSync 的展示/校验字段。rclone v1.76.1 没有独立 `region` 配置项，代码仍使用内置 Apple 端点；中国区网页接口兼容性尚未验证，不能视为已支持。
 - 开启高级数据保护后，Apple 可能要求受信设备批准 PCS cookie；遇到 cookie 错误应重新授权，或在受信设备上批准访问。
 - 网页授权步骤使用 rclone 默认 HTTP 客户端；单网盘代理覆盖主要作用于后续同步。如果 NAS 无法直连 Apple 登录服务，请先在系统环境配置可用的 `HTTPS_PROXY`。
 
@@ -201,14 +201,14 @@ web/src/components/wizard/InternationalRcloneAuthFields.tsx
 
 ## 参考
 
-- rclone v1.76.0 Dropbox backend: https://github.com/rclone/rclone/tree/v1.76.0/backend/dropbox
-- rclone v1.76.0 Dropbox docs: https://rclone.org/dropbox/
-- rclone v1.76.0 MEGA backend: https://github.com/rclone/rclone/tree/v1.76.0/backend/mega
-- rclone v1.76.0 MEGA docs: https://rclone.org/mega/
-- rclone v1.76.0 pCloud backend: https://github.com/rclone/rclone/tree/v1.76.0/backend/pcloud
-- rclone v1.76.0 pCloud docs: https://rclone.org/pcloud/
-- rclone v1.76.0 iCloud Drive backend: https://github.com/rclone/rclone/tree/v1.76.0/backend/iclouddrive
-- rclone v1.76.0 iCloud Drive docs: https://rclone.org/iclouddrive/
+- rclone v1.76.1 Dropbox backend: https://github.com/rclone/rclone/tree/v1.76.1/backend/dropbox
+- rclone v1.76.1 Dropbox docs: https://rclone.org/dropbox/
+- rclone v1.76.1 MEGA backend: https://github.com/rclone/rclone/tree/v1.76.1/backend/mega
+- rclone v1.76.1 MEGA docs: https://rclone.org/mega/
+- rclone v1.76.1 pCloud backend: https://github.com/rclone/rclone/tree/v1.76.1/backend/pcloud
+- rclone v1.76.1 pCloud docs: https://rclone.org/pcloud/
+- rclone v1.76.1 iCloud Drive backend: https://github.com/rclone/rclone/tree/v1.76.1/backend/iclouddrive
+- rclone v1.76.1 iCloud Drive docs: https://rclone.org/iclouddrive/
 - Dropbox API documentation: https://www.dropbox.com/developers/documentation/http/documentation
 - pCloud OAuth API: https://docs.pcloud.com/methods/oauth_2.0/oauth2_token.html
 - pCloud regional API hosts: https://docs.pcloud.com/
