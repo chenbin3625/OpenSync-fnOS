@@ -4,6 +4,20 @@
 
 ---
 
+## [v0.34.1] - 2026-12-21
+
+### 网盘与对象存储
+
+- 光鸭云盘：将阿里云 OSS 上传客户端从旧版 `aliyun-oss-go-sdk` 迁移至官方新版 `alibabacloud-oss-go-sdk-v2`（v1.6.2），保留 V1 签名、STS 凭据、单次与并发分片上传、共享 429 限频退避及异常中止机制，并补充单分片与多分片上传单元测试。
+- 115 网盘：升级 `115driver` 依赖以修复 `ec115` 解密在遇到非 ECDH 网关错误响应时触发切片越界异常或返回空明文的问题，并补充回归测试。
+
+### 依赖与安全
+
+- 将内置 `third_party/rclone` 子集升级至 `v1.76.1`（同步更新 `scripts/rclone-v1.76.1-proxy.patch`、`scripts/regenerate-rclone.sh` 及文档），吸收上游在压缩包装层（gzip/zstd 级别校验与管道死锁修复）、SMB/SFTP 连接回收、Seafile 加密库 Range 与令牌校验、WebDAV/OAuth/2FA 敏感项脱敏、路径转换点号转义及 HTTP 鉴权安全方面的修复。
+- 升级 `azcore`/`azblob`、`pkg/sftp`、`go-mega`、`go-smb2`、`dropbox-sdk-go-unofficial`、`golang-jwt/jwt`、`google.golang.org/api`、`golang.org/x/*` 等 Go 依赖版本。
+
+---
+
 ## [v0.34.0] - 2026-12-21
 
 ### 通知推送与安全
