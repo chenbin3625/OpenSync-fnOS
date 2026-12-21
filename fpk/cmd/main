@@ -23,6 +23,10 @@ ETC_DIR="${TRIM_PKGETC:-}"
 PID_FILE="${VAR_DIR}/app.pid"
 LOG_FILE="${VAR_DIR}/logs/app.log"
 MAX_LOG_BYTES=$((10 * 1024 * 1024))
+START_TIMEOUT_SEC="${OPENSYNC_START_TIMEOUT_SEC:-60}"
+case "${START_TIMEOUT_SEC}" in
+    '' | *[!0-9]* | 0) START_TIMEOUT_SEC=60 ;;
+esac
 
 # pid_is_opensync PID: succeeds only when PID is this package's opensync process,
 # so a stale PID file whose number was reused by an unrelated process is never
@@ -128,10 +132,12 @@ case "${1:-}" in
         child_pid="$!"
         echo "${child_pid}" > "${PID_FILE}"
 
-        # Wait up to 10 seconds (50 * 0.2s) for the Unix domain socket to become ready.
+        # Wait up to START_TIMEOUT_SEC seconds for the Unix domain socket to become ready.
         # Liveness uses the PID just spawned: until nohup execs the binary, its
         # /proc entry does not look like opensync yet.
-        for ((i = 0; i < 50; i++)); do
+        max_wait_steps=$((START_TIMEOUT_SEC * 5))
+        child_exited=0
+        for ((i = 0; i < max_wait_steps; i++)); do
             if [ -S "${SOCK}" ] && is_running; then
                 if [ -z "${old_sock_id}" ]; then
                     exit 0
@@ -142,6 +148,7 @@ case "${1:-}" in
                 fi
             fi
             if ! kill -0 "${child_pid}" 2>/dev/null; then
+                child_exited=1
                 break
             fi
             sleep 0.2
@@ -151,7 +158,9 @@ case "${1:-}" in
         if [ -f "${LOG_FILE}" ]; then
             detail="$(tail -c "+$((log_offset + 1))" "${LOG_FILE}" 2>/dev/null | tail -n 5 || true)"
         fi
+        timed_out=0
         if kill -0 "${child_pid}" 2>/dev/null; then
+            timed_out=1
             kill -TERM "${child_pid}" 2>/dev/null || true
             for ((i = 0; i < 25; i++)); do
                 if ! kill -0 "${child_pid}" 2>/dev/null; then
@@ -173,10 +182,16 @@ case "${1:-}" in
         if ! kill -0 "${child_pid}" 2>/dev/null && [ -z "${old_sock_id}" ]; then
             rm -f "${SOCK}" || true
         fi
+        if [ "${timed_out}" -eq 1 ] || [ "${child_exited}" -eq 0 ]; then
+            if [ -n "${detail}" ]; then
+                fail "opensync 启动超时（${START_TIMEOUT_SEC}s，详见 ${LOG_FILE}）：${detail}"
+            fi
+            fail "opensync 启动超时（${START_TIMEOUT_SEC}s），请检查日志：${LOG_FILE}"
+        fi
         if [ -n "${detail}" ]; then
             fail "opensync 启动失败（详见 ${LOG_FILE}）：${detail}"
         fi
-        fail "opensync 启动超时（10s），请检查日志：${LOG_FILE}"
+        fail "opensync 启动失败（进程提前退出），请检查日志：${LOG_FILE}"
         ;;
     stop)
         if ! is_running; then

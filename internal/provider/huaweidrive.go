@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/backend/overview"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/hash"
@@ -397,7 +398,9 @@ func huaweiFields() url.Values { return url.Values{"fields": {"*"}} }
 
 func init() {
 	fs.Register(&fs.RegInfo{
-		Name: string(DriverHuaweiDrive), Description: "Huawei Drive",
+		Name:        string(DriverHuaweiDrive),
+		Description: "Huawei Drive",
+		Overview:    &overview.BackendConfig{},
 		NewFs: func(ctx context.Context, name, root string, _ configmap.Mapper) (fs.Fs, error) {
 			open := globalStorageRouter.openersFor(name).huaweidrive
 			if open == nil {

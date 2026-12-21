@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rclone/rclone/fs"
 )
 
 func huaweiTestFactory(server *httptest.Server, persist CredentialPersistFunc) *Factory {
@@ -819,5 +821,24 @@ func TestHuaweiDriveMutationsAndCrypt(t *testing.T) {
 	}
 	if _, err := crypt.Stat(t.Context(), "private.txt"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recycled encrypted entry is still visible: %v", err)
+	}
+}
+
+func TestHuaweiDriveRegisteredWithOverview(t *testing.T) {
+	info, err := fs.Find(string(DriverHuaweiDrive))
+	if err != nil {
+		t.Fatalf("fs.Find(%q): %v", DriverHuaweiDrive, err)
+	}
+	if info == nil || info.Overview == nil {
+		t.Fatalf("expected non-nil RegInfo and Overview for %q, got %#v", DriverHuaweiDrive, info)
+	}
+	for _, entry := range fs.Registry {
+		if entry == nil || entry.Overview == nil {
+			name := "<nil>"
+			if entry != nil {
+				name = entry.Name
+			}
+			t.Fatalf("registered backend %q has nil Overview", name)
+		}
 	}
 }

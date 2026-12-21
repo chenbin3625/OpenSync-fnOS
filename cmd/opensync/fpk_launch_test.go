@@ -86,7 +86,13 @@ func TestFPKLaunchSetsInMemoryRcloneConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, warning := range []string{"Couldn't find configuration directory", "Defaulting to storing config", "Use --config flag"} {
+	for _, warning := range []string{
+		"Couldn't find configuration directory",
+		"Defaulting to storing config",
+		"Use --config flag",
+		"internal error: no overview data found",
+		"ERROR :",
+	} {
 		if strings.Contains(string(logs), warning) {
 			t.Fatalf("rclone configuration warning during startup: %s", logs)
 		}
@@ -180,12 +186,15 @@ func TestFPKStartTimeoutKillsChildAndShowsOnlyNewLogs(t *testing.T) {
 		}
 	})
 	cmd := exec.CommandContext(t.Context(), "bash", "../../fpk/cmd/main", "start")
-	cmd.Env = append(os.Environ(), "TRIM_APPDEST="+dir, "TRIM_PKGVAR="+dir, "TRIM_PKGETC="+dir)
+	cmd.Env = append(os.Environ(), "TRIM_APPDEST="+dir, "TRIM_PKGVAR="+dir, "TRIM_PKGETC="+dir, "OPENSYNC_START_TIMEOUT_SEC=2")
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("expected startup timeout failure, got success: %s", out)
 	}
 	msg := string(out)
+	if !strings.Contains(msg, "启动超时（2s") {
+		t.Fatalf("expected timeout diagnostic in error output: %s", msg)
+	}
 	if !strings.Contains(msg, "NEW_STARTUP_LINE") {
 		t.Fatalf("expected new startup log line in error output: %s", msg)
 	}
@@ -227,7 +236,7 @@ func TestFPKStopAndUninstallInitPreserveSocketWithoutOwnedPID(t *testing.T) {
 		"TRIM_APPDEST=" + dir,
 		"TRIM_PKGVAR=" + dir,
 	}
-	for _, script := range [][]string{{"../../fpk/cmd/main", "stop"}, {"../../fpk/cmd/uninstall_init"}} {
+	for _, script := range [][]string{{"../../fpk/cmd/main", "stop"}, {"../../fpk/cmd/uninstall_init"}, {"../../fpk/cmd/upgrade_init"}} {
 		cmd := exec.CommandContext(t.Context(), "bash", script...)
 		cmd.Env = env
 		if out, err := cmd.CombinedOutput(); err != nil {

@@ -82,12 +82,11 @@ if [[ -d "$generated/lib/structs" ]] && ! grep -rq 'github.com/rclone/rclone/lib
 fi
 
 # Prune embedded backend overview YAMLs for backends not present in this subset.
-# Keep huaweidrive.yaml because internal/provider/huaweidrive.go leaves Overview nil.
 if [[ -d "$generated/docs/data/backends" ]]; then
     for yaml in "$generated/docs/data/backends/"*.yaml; do
         [[ -e "$yaml" ]] || continue
         base="$(basename "$yaml" .yaml)"
-        if [[ ! -d "$generated/backend/$base" && "$base" != "huaweidrive" ]]; then
+        if [[ ! -d "$generated/backend/$base" ]]; then
             rm -f "$yaml"
         fi
     done

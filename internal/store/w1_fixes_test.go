@@ -147,6 +147,122 @@ func TestMigrationV34IndexesAndColumnCleanup(t *testing.T) {
 	}
 }
 
+func TestMigrationV34PopulatedAndIdempotentColumnDrop(t *testing.T) {
+	ctx := context.Background()
+
+	seedV33DB := func(t *testing.T, dbPath string) {
+		t.Helper()
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);`); err != nil {
+			_ = rawDB.Close()
+			t.Fatal(err)
+		}
+		s := &Store{writeDB: rawDB}
+		for _, m := range migrations {
+			if m.version >= 34 {
+				continue
+			}
+			if err := s.applyMigration(ctx, m); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d: %v", m.version, err)
+			}
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("populated upgrade preserves rows", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "v33-populated.db")
+		seedV33DB(t, dbPath)
+
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			`INSERT INTO remotes(id, name, driver, config_enc, created_at, updated_at) VALUES ('r1', 'test', 'webdav', X'00', 1, 1);`,
+			`INSERT INTO sync_tasks(id, remote_id, local_path, remote_path, mode, max_file_size_mb, created_at, updated_at) VALUES ('t1', 'r1', '/vol1/1000/a', '/a', 'bidirectional', 50, 1, 1);`,
+			`INSERT INTO sync_runs(id, task_id, trigger_type, status, started_at, finished_at) VALUES ('run1', 't1', 'manual', 'success', 100, 200);`,
+			`INSERT INTO sync_actions(run_id, task_id, phase, action_type, rel_path, target_path, entry_type, size, state, retry_count, next_retry_at, error_msg, created_at, updated_at, progress_json) VALUES ('run1', 't1', 1, 'upload', 'a.txt', '', 'file', 10, 'done', 0, 0, '', 100, 200, '');`,
+			`INSERT INTO transfer_logs(task_id, run_id, action_type, rel_path, target_path, bytes, duration_ms, status, error_msg, created_at) VALUES ('t1', 'run1', 'upload', 'a.txt', '', 10, 5, 'ok', '', 100);`,
+			`INSERT INTO conflicts(id, task_id, run_id, rel_path, conflict_type, resolution_applied, local_meta_json, remote_meta_json, status, created_at) VALUES ('c1', 't1', 'run1', 'a.txt', 'both', 'skipped', '{}', '{}', 'open', 100);`,
+			`INSERT INTO audit_runs(id, task_id, trigger_type, status, started_at) VALUES ('ar1', 't1', 'manual', 'success', 100);`,
+			`INSERT INTO audit_items(run_id, task_id, rel_path, status, created_at) VALUES ('ar1', 't1', 'a.txt', 'matched', 100);`,
+			`INSERT INTO notification_events(id, event_type, event_key, title, message, created_at, updated_at) VALUES ('n1', 'err', 'k1', 't', 'm', 100, 100);`,
+		} {
+			if _, err := rawDB.ExecContext(ctx, q); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("seed %q: %v", q, err)
+			}
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("upgrade populated v33 db to v34: %v", err)
+		}
+		defer st.Close()
+
+		stats, err := st.Stats(ctx)
+		if err != nil || stats.SchemaVersion != 34 {
+			t.Fatalf("schema version = %d err = %v, want 34", stats.SchemaVersion, err)
+		}
+		var colCnt int
+		if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('sync_tasks') WHERE name = 'max_file_size_mb'`).Scan(&colCnt); err != nil {
+			t.Fatal(err)
+		}
+		if colCnt != 0 {
+			t.Fatalf("expected max_file_size_mb column to be dropped")
+		}
+		for _, table := range []string{
+			"remotes", "sync_tasks", "sync_runs", "sync_actions",
+			"transfer_logs", "conflicts", "audit_runs", "audit_items", "notification_events",
+		} {
+			var cnt int
+			if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&cnt); err != nil {
+				t.Fatalf("count %s: %v", table, err)
+			}
+			if cnt != 1 {
+				t.Fatalf("table %s row count = %d, want 1", table, cnt)
+			}
+		}
+	})
+
+	t.Run("column already dropped is idempotent", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "v33-dropped.db")
+		seedV33DB(t, dbPath)
+
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `ALTER TABLE sync_tasks DROP COLUMN max_file_size_mb;`); err != nil {
+			_ = rawDB.Close()
+			t.Fatal(err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("upgrade v33 db without max_file_size_mb to v34: %v", err)
+		}
+		defer st.Close()
+
+		stats, err := st.Stats(ctx)
+		if err != nil || stats.SchemaVersion != 34 {
+			t.Fatalf("schema version = %d err = %v, want 34", stats.SchemaVersion, err)
+		}
+	})
+}
+
 func TestLoadLocalSnapshotEntryCountMismatchReturnsMiss(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)

@@ -629,9 +629,8 @@ CREATE INDEX IF NOT EXISTS idx_actions_task_target_id ON sync_actions(task_id, t
 CREATE INDEX IF NOT EXISTS idx_runs_started_at ON sync_runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_rowid ON sync_runs(task_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_notification_events_status_updated ON notification_events(status, updated_at DESC, id DESC);
-
-ALTER TABLE sync_tasks DROP COLUMN max_file_size_mb;
 `,
+		fn: dropSyncTasksMaxFileSizeMBTx,
 	},
 }
 
@@ -792,7 +791,23 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
+func dropSyncTasksMaxFileSizeMBTx(ctx context.Context, tx *sql.Tx) error {
+	var cnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('sync_tasks') WHERE name = 'max_file_size_mb';`).Scan(&cnt); err != nil {
+		return fmt.Errorf("check sync_tasks.max_file_size_mb column: %w", err)
+	}
+	if cnt == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE sync_tasks DROP COLUMN max_file_size_mb;`); err != nil {
+		return fmt.Errorf("drop sync_tasks.max_file_size_mb column: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) applyMigration(ctx context.Context, m migration) error {
+	start := time.Now()
+	slog.Info("applying database migration", "version", m.version, "name", m.name)
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration %d: %w", m.version, err)
@@ -817,5 +832,6 @@ func (s *Store) applyMigration(ctx context.Context, m migration) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration %d: %w", m.version, err)
 	}
+	slog.Info("database migration applied", "version", m.version, "name", m.name, "duration_ms", time.Since(start).Milliseconds())
 	return nil
 }
