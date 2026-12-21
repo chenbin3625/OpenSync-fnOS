@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
@@ -489,4 +491,588 @@ func (s *Store) ListAutomaticBackups(ctx context.Context, limit int) ([]Automati
 func (s *Store) ForgetAutomaticBackup(ctx context.Context, id string) error {
 	_, err := s.writeDB.ExecContext(ctx, `DELETE FROM automatic_backups WHERE id=?`, id)
 	return err
+}
+
+// NotificationGlobalSettings stores global notification enablement and default event subscriptions (v2).
+type NotificationGlobalSettings struct {
+	SchemaVersion int             `json:"schema_version"`
+	Enabled       bool            `json:"enabled"`
+	Events        map[string]bool `json:"events"`
+}
+
+// NotificationChannelRecord represents a configured notification channel instance (v2).
+type NotificationChannelRecord struct {
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Type          string            `json:"type"`
+	Enabled       bool              `json:"enabled"`
+	Config        map[string]string `json:"config"`
+	Secrets       map[string]string `json:"secrets,omitempty"`
+	Events        map[string]bool   `json:"events"` // nil = inherit global; non-nil = custom override
+	ProxyURL      string            `json:"proxy_url"`
+	SortOrder     int               `json:"sort_order"`
+	LastSuccessAt int64             `json:"last_success_at"`
+	LastErrorAt   int64             `json:"last_error_at"`
+	LastError     string            `json:"last_error"`
+	CreatedAt     int64             `json:"created_at"`
+	UpdatedAt     int64             `json:"updated_at"`
+}
+
+// NotificationDeliveryRecord is an inspection view of pending or failed notification deliveries.
+type NotificationDeliveryRecord struct {
+	EventID        string `json:"event_id"`
+	Channel        string `json:"channel"`
+	Phase          string `json:"phase"`
+	EventType      string `json:"event_type"`
+	Title          string `json:"title"`
+	Message        string `json:"message"`
+	DueAt          int64  `json:"due_at"`
+	Attempts       int    `json:"attempts"`
+	LastError      string `json:"last_error"`
+	EventCreatedAt int64  `json:"event_created_at"`
+}
+
+// NotificationBackupBundle carries v2 notification settings and channels for backup/restore.
+type NotificationBackupBundle struct {
+	Global   NotificationGlobalSettings  `json:"global"`
+	Channels []NotificationChannelRecord `json:"channels"`
+}
+
+func encryptNotificationSecrets(cipher *config.Cipher, secrets map[string]string) ([]byte, error) {
+	if len(secrets) == 0 {
+		return nil, nil
+	}
+	filtered := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		if v != "" {
+			filtered[k] = v
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+	if cipher == nil {
+		return nil, errors.New("cipher is required to encrypt notification secrets")
+	}
+	plain, err := json.Marshal(filtered)
+	if err != nil {
+		return nil, fmt.Errorf("marshal notification secrets: %w", err)
+	}
+	defer clear(plain)
+	return cipher.Encrypt(plain)
+}
+
+func decryptNotificationSecrets(cipher *config.Cipher, enc []byte) (map[string]string, error) {
+	if len(enc) == 0 {
+		return map[string]string{}, nil
+	}
+	if cipher == nil {
+		return nil, errors.New("cipher is required to decrypt notification secrets")
+	}
+	plain, err := cipher.Decrypt(enc)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt notification secrets: %w", err)
+	}
+	defer clear(plain)
+	var secrets map[string]string
+	if err := json.Unmarshal(plain, &secrets); err != nil {
+		return nil, fmt.Errorf("decode notification secrets: %w", err)
+	}
+	if secrets == nil {
+		secrets = map[string]string{}
+	}
+	return secrets, nil
+}
+
+func encodeNotificationConfig(cfg map[string]string) (string, error) {
+	if len(cfg) == 0 {
+		return "{}", nil
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("marshal notification config: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeNotificationConfig(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return map[string]string{}, nil
+	}
+	var cfg map[string]string
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return nil, fmt.Errorf("decode notification config: %w", err)
+	}
+	if cfg == nil {
+		cfg = map[string]string{}
+	}
+	return cfg, nil
+}
+
+func encodeNotificationEvents(events map[string]bool) (string, error) {
+	if events == nil {
+		return "", nil
+	}
+	raw, err := json.Marshal(events)
+	if err != nil {
+		return "", fmt.Errorf("marshal notification events: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeNotificationEvents(raw string) (map[string]bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	events := make(map[string]bool)
+	if err := json.Unmarshal([]byte(trimmed), &events); err != nil {
+		return nil, fmt.Errorf("decode notification events: %w", err)
+	}
+	return events, nil
+}
+
+func saveNotificationGlobalSettingsTx(ctx context.Context, db sqlExecer, settings NotificationGlobalSettings) error {
+	settings.SchemaVersion = 2
+	if settings.Events == nil {
+		settings.Events = map[string]bool{}
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode notification global settings: %w", err)
+	}
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO notification_settings(key, value_json, updated_at) VALUES('global', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+	`, string(raw), time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("save notification global settings: %w", err)
+	}
+	return nil
+}
+
+func insertNotificationChannelTx(ctx context.Context, db sqlExecer, cipher *config.Cipher, rec NotificationChannelRecord, orIgnore bool) error {
+	now := time.Now().Unix()
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = now
+	}
+	if rec.UpdatedAt == 0 {
+		rec.UpdatedAt = now
+	}
+	cfgJSON, err := encodeNotificationConfig(rec.Config)
+	if err != nil {
+		return err
+	}
+	secretsEnc, err := encryptNotificationSecrets(cipher, rec.Secrets)
+	if err != nil {
+		return err
+	}
+	eventsJSON, err := encodeNotificationEvents(rec.Events)
+	if err != nil {
+		return err
+	}
+	verb := "INSERT"
+	if orIgnore {
+		verb = "INSERT OR IGNORE"
+	}
+	_, err = db.ExecContext(ctx, verb+` INTO notification_channels(
+		id, name, type, enabled, config_json, secrets_enc, events_json,
+		proxy_url, sort_order, last_success_at, last_error_at, last_error,
+		created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Name, rec.Type, boolToInt(rec.Enabled), cfgJSON, secretsEnc, eventsJSON,
+		rec.ProxyURL, rec.SortOrder, rec.LastSuccessAt, rec.LastErrorAt, rec.LastError,
+		rec.CreatedAt, rec.UpdatedAt,
+	)
+	return err
+}
+
+// EnsureNotificationSettingsV2 idempotently upgrades legacy v1 notification settings
+// into v2 global settings plus rows in notification_channels without modifying other
+// notification_settings keys (such as automatic_backup or manual_export).
+func (s *Store) EnsureNotificationSettingsV2(ctx context.Context, cipher *config.Cipher) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin notification v2 migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT value_json FROM notification_settings WHERE key='global'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err := saveNotificationGlobalSettingsTx(ctx, tx, NotificationGlobalSettings{
+			SchemaVersion: 2,
+			Enabled:       false,
+			Events:        map[string]bool{},
+		}); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err != nil {
+		return fmt.Errorf("read notification settings: %w", err)
+	}
+
+	var probe struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+		return fmt.Errorf("parse notification settings version: %w", err)
+	}
+	if probe.SchemaVersion >= 2 {
+		return nil
+	}
+
+	var legacy struct {
+		Enabled  bool            `json:"enabled"`
+		Events   map[string]bool `json:"events"`
+		Channels map[string]struct {
+			Enabled    bool   `json:"enabled"`
+			Credential string `json:"credential"`
+			Sender     string `json:"sender"`
+			Recipient  string `json:"recipient"`
+			Address    string `json:"address"`
+			Username   string `json:"username"`
+		} `json:"channels"`
+	}
+	if err := json.Unmarshal([]byte(raw), &legacy); err != nil {
+		return fmt.Errorf("decode legacy notification settings: %w", err)
+	}
+
+	now := time.Now().Unix()
+	sortOrder := 0
+	for _, id := range []string{"webhook", "wecom", "smtp"} {
+		ch, ok := legacy.Channels[id]
+		if !ok {
+			continue
+		}
+		if !ch.Enabled && ch.Credential == "" && ch.Address == "" && ch.Sender == "" && ch.Recipient == "" && ch.Username == "" {
+			continue
+		}
+
+		var plain string
+		if ch.Credential != "" {
+			if cipher == nil {
+				return fmt.Errorf("cipher is required to migrate legacy %s credential", id)
+			}
+			encoded, err := hex.DecodeString(ch.Credential)
+			if err != nil {
+				return fmt.Errorf("decode legacy %s credential: %w", id, err)
+			}
+			plainBytes, err := cipher.Decrypt(encoded)
+			if err != nil {
+				return fmt.Errorf("decrypt legacy %s credential: %w", id, err)
+			}
+			plain = string(plainBytes)
+			clear(plainBytes)
+		}
+
+		rec := NotificationChannelRecord{
+			ID:        id,
+			Type:      id,
+			Enabled:   ch.Enabled,
+			Config:    map[string]string{},
+			Secrets:   map[string]string{},
+			SortOrder: sortOrder,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		switch id {
+		case "webhook":
+			rec.Name = "Webhook"
+			rec.Config["method"] = "POST"
+			if plain != "" {
+				rec.Secrets["url"] = plain
+			}
+		case "wecom":
+			rec.Name = "企业微信机器人"
+			rec.Config["msg_type"] = "text"
+			rec.ProxyURL = "direct"
+			if plain != "" {
+				rec.Secrets["webhook_url"] = plain
+			}
+		case "smtp":
+			rec.Name = "SMTP 邮件"
+			rec.Config["address"] = ch.Address
+			rec.Config["username"] = ch.Username
+			rec.Config["sender"] = ch.Sender
+			rec.Config["recipient"] = ch.Recipient
+			rec.Config["tls_mode"] = "auto"
+			if plain != "" {
+				rec.Secrets["password"] = plain
+			}
+		}
+		sortOrder++
+		if err := insertNotificationChannelTx(ctx, tx, cipher, rec, true); err != nil {
+			return fmt.Errorf("migrate legacy notification channel %s: %w", id, err)
+		}
+	}
+
+	events := legacy.Events
+	if events == nil {
+		events = map[string]bool{}
+	}
+	if err := saveNotificationGlobalSettingsTx(ctx, tx, NotificationGlobalSettings{
+		SchemaVersion: 2,
+		Enabled:       legacy.Enabled,
+		Events:        events,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetNotificationGlobalSettings loads v2 global notification settings.
+func (s *Store) GetNotificationGlobalSettings(ctx context.Context) (NotificationGlobalSettings, error) {
+	var raw string
+	err := s.readDB.QueryRowContext(ctx, `SELECT value_json FROM notification_settings WHERE key='global'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NotificationGlobalSettings{
+			SchemaVersion: 2,
+			Enabled:       false,
+			Events:        map[string]bool{},
+		}, nil
+	}
+	if err != nil {
+		return NotificationGlobalSettings{}, fmt.Errorf("get notification global settings: %w", err)
+	}
+	var settings NotificationGlobalSettings
+	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+		return NotificationGlobalSettings{}, fmt.Errorf("decode notification global settings: %w", err)
+	}
+	if settings.Events == nil {
+		settings.Events = map[string]bool{}
+	}
+	return settings, nil
+}
+
+// SaveNotificationGlobalSettings persists v2 global notification settings with schema_version=2.
+func (s *Store) SaveNotificationGlobalSettings(ctx context.Context, settings NotificationGlobalSettings) error {
+	return saveNotificationGlobalSettingsTx(ctx, s.writeDB, settings)
+}
+
+const notificationChannelColumns = `id, name, type, enabled, config_json, secrets_enc, events_json,
+	proxy_url, sort_order, last_success_at, last_error_at, last_error, created_at, updated_at`
+
+func scanNotificationChannel(scan func(dest ...any) error, cipher *config.Cipher) (NotificationChannelRecord, error) {
+	var rec NotificationChannelRecord
+	var enabledFlag int
+	var cfgJSON, eventsJSON string
+	var secretsEnc []byte
+	if err := scan(
+		&rec.ID, &rec.Name, &rec.Type, &enabledFlag, &cfgJSON, &secretsEnc, &eventsJSON,
+		&rec.ProxyURL, &rec.SortOrder, &rec.LastSuccessAt, &rec.LastErrorAt, &rec.LastError,
+		&rec.CreatedAt, &rec.UpdatedAt,
+	); err != nil {
+		return NotificationChannelRecord{}, err
+	}
+	rec.Enabled = enabledFlag == 1
+	cfg, err := decodeNotificationConfig(cfgJSON)
+	if err != nil {
+		return NotificationChannelRecord{}, fmt.Errorf("channel %s: %w", rec.ID, err)
+	}
+	rec.Config = cfg
+	secrets, err := decryptNotificationSecrets(cipher, secretsEnc)
+	if err != nil {
+		return NotificationChannelRecord{}, fmt.Errorf("channel %s: %w", rec.ID, err)
+	}
+	rec.Secrets = secrets
+	events, err := decodeNotificationEvents(eventsJSON)
+	if err != nil {
+		return NotificationChannelRecord{}, fmt.Errorf("channel %s: %w", rec.ID, err)
+	}
+	rec.Events = events
+	return rec, nil
+}
+
+// ListNotificationChannels returns all notification channels ordered by sort_order, created_at, id.
+func (s *Store) ListNotificationChannels(ctx context.Context, cipher *config.Cipher) ([]NotificationChannelRecord, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT `+notificationChannelColumns+`
+		FROM notification_channels ORDER BY sort_order ASC, created_at ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list notification channels: %w", err)
+	}
+	defer rows.Close()
+	result := make([]NotificationChannelRecord, 0)
+	for rows.Next() {
+		rec, err := scanNotificationChannel(rows.Scan, cipher)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, rec)
+	}
+	return result, rows.Err()
+}
+
+// GetNotificationChannel loads a single notification channel by ID, returning sql.ErrNoRows if missing.
+func (s *Store) GetNotificationChannel(ctx context.Context, cipher *config.Cipher, id string) (NotificationChannelRecord, error) {
+	row := s.readDB.QueryRowContext(ctx, `SELECT `+notificationChannelColumns+` FROM notification_channels WHERE id=?`, id)
+	return scanNotificationChannel(row.Scan, cipher)
+}
+
+// CreateNotificationChannel encrypts secrets and inserts a new notification channel.
+func (s *Store) CreateNotificationChannel(ctx context.Context, cipher *config.Cipher, rec NotificationChannelRecord) error {
+	return insertNotificationChannelTx(ctx, s.writeDB, cipher, rec, false)
+}
+
+// UpdateNotificationChannel updates an existing notification channel, returning sql.ErrNoRows if missing.
+func (s *Store) UpdateNotificationChannel(ctx context.Context, cipher *config.Cipher, rec NotificationChannelRecord) error {
+	cfgJSON, err := encodeNotificationConfig(rec.Config)
+	if err != nil {
+		return err
+	}
+	secretsEnc, err := encryptNotificationSecrets(cipher, rec.Secrets)
+	if err != nil {
+		return err
+	}
+	eventsJSON, err := encodeNotificationEvents(rec.Events)
+	if err != nil {
+		return err
+	}
+	res, err := s.writeDB.ExecContext(ctx, `UPDATE notification_channels SET
+		name=?, type=?, enabled=?, config_json=?, secrets_enc=?, events_json=?,
+		proxy_url=?, sort_order=?, updated_at=?
+		WHERE id=?`,
+		rec.Name, rec.Type, boolToInt(rec.Enabled), cfgJSON, secretsEnc, eventsJSON,
+		rec.ProxyURL, rec.SortOrder, time.Now().Unix(), rec.ID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// DeleteNotificationChannel removes a channel and cancels its pending deliveries in one transaction.
+func (s *Store) DeleteNotificationChannel(ctx context.Context, id string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM notification_channels WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_deliveries WHERE channel=? AND due_at > 0`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RecordNotificationChannelHealth updates last delivery success/error metadata for a channel.
+func (s *Store) RecordNotificationChannelHealth(ctx context.Context, id string, success bool, errMsg string, ts int64) error {
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	var err error
+	if success {
+		_, err = s.writeDB.ExecContext(ctx,
+			`UPDATE notification_channels SET last_success_at=?, last_error='', last_error_at=0 WHERE id=?`,
+			ts, id)
+	} else {
+		_, err = s.writeDB.ExecContext(ctx,
+			`UPDATE notification_channels SET last_error_at=?, last_error=? WHERE id=?`,
+			ts, errMsg, id)
+	}
+	return err
+}
+
+// CountPendingNotificationDeliveriesByChannel returns pending delivery counts grouped by channel ID.
+func (s *Store) CountPendingNotificationDeliveriesByChannel(ctx context.Context) (map[string]int, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT channel, COUNT(*) FROM notification_deliveries WHERE due_at > 0 GROUP BY channel`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var channel string
+		var cnt int
+		if err := rows.Scan(&channel, &cnt); err != nil {
+			return nil, err
+		}
+		counts[channel] = cnt
+	}
+	return counts, rows.Err()
+}
+
+// ListNotificationDeliveries returns pending and failed notification deliveries for inspection.
+func (s *Store) ListNotificationDeliveries(ctx context.Context, limit int) ([]NotificationDeliveryRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.readDB.QueryContext(ctx, `SELECT d.event_id, d.channel, d.phase, e.event_type, e.title, e.message,
+			d.due_at, d.attempts, d.last_error, e.created_at
+		FROM notification_deliveries d
+		JOIN notification_events e ON e.id = d.event_id
+		WHERE d.due_at > 0 OR d.last_error <> ''
+		ORDER BY CASE WHEN d.due_at > 0 THEN 0 ELSE 1 END, d.due_at ASC, d.attempts DESC, e.created_at DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]NotificationDeliveryRecord, 0)
+	for rows.Next() {
+		var rec NotificationDeliveryRecord
+		if err := rows.Scan(
+			&rec.EventID, &rec.Channel, &rec.Phase, &rec.EventType, &rec.Title, &rec.Message,
+			&rec.DueAt, &rec.Attempts, &rec.LastError, &rec.EventCreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		result = append(result, rec)
+	}
+	return result, rows.Err()
+}
+
+// RetryNotificationDeliveries reschedules matching pending/failed deliveries to run immediately.
+func (s *Store) RetryNotificationDeliveries(ctx context.Context, eventID, channel, phase string) (int64, error) {
+	now := time.Now().Unix()
+	var (
+		res sql.Result
+		err error
+	)
+	switch {
+	case eventID != "":
+		res, err = s.writeDB.ExecContext(ctx,
+			`UPDATE notification_deliveries SET due_at=? WHERE event_id=? AND channel=? AND phase=? AND (due_at > 0 OR last_error <> '')`,
+			now, eventID, channel, phase)
+	case channel != "":
+		res, err = s.writeDB.ExecContext(ctx,
+			`UPDATE notification_deliveries SET due_at=? WHERE channel=? AND (due_at > 0 OR last_error <> '')`,
+			now, channel)
+	default:
+		res, err = s.writeDB.ExecContext(ctx,
+			`UPDATE notification_deliveries SET due_at=? WHERE last_error <> '' OR due_at > 0`,
+			now)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ClearFailedNotificationDeliveries clears error markers and pending retry schedules for failed deliveries.
+func (s *Store) ClearFailedNotificationDeliveries(ctx context.Context) (int64, error) {
+	res, err := s.writeDB.ExecContext(ctx,
+		`UPDATE notification_deliveries SET due_at=0, last_error='' WHERE last_error <> ''`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

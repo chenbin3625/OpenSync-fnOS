@@ -1,165 +1,79 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"crypto/tls"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log/slog"
-	"mime"
-	"net"
 	"net/http"
-	"net/mail"
-	"net/smtp"
-	"net/url"
-	"strings"
+	"sync"
 	"time"
+
+	"github.com/chenbin3625/OpenSync-fnOS/internal/notify"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
-func validateNotificationChannel(name string, channel notificationChannel) error {
-	switch name {
-	case "webhook", "wecom":
-		if !channel.Enabled && channel.Credential == "" {
-			return nil
-		}
-		u, err := url.Parse(channel.Credential)
-		if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
-			return errors.New("请输入有效的 HTTP 或 HTTPS 通知地址")
-		}
-		if name == "wecom" && (u.Scheme != "https" || u.Host != "qyapi.weixin.qq.com" || u.Path != "/cgi-bin/webhook/send" || u.Query().Get("key") == "") {
-			return errors.New("请输入企业微信机器人的 HTTPS Webhook 地址")
-		}
-	case "smtp":
-		if !channel.Enabled && channel.Address == "" {
-			return nil
-		}
-		host, port, err := net.SplitHostPort(channel.Address)
-		if err != nil || host == "" || port == "" || strings.ContainsAny(channel.Address+channel.Sender+channel.Recipient, "\r\n") {
-			return errors.New("请输入 SMTP 主机和端口")
-		}
-		for _, value := range []string{channel.Sender, channel.Recipient} {
-			if address, err := mail.ParseAddress(value); err != nil || address.Address != value {
-				return errors.New("请输入有效的发件和收件地址")
-			}
-		}
-		if (channel.Username == "") != (channel.Credential == "") {
-			return errors.New("SMTP 用户名和密码须同时填写")
-		}
-	default:
+const (
+	maxNotificationDeliveryAttempts = 12
+	maxConcurrentDeliveries         = 4
+)
+
+func (s *Server) notifyClientForProxy(proxyURL string) (*http.Client, error) {
+	// Preserve test hooks that replace s.notificationHTTP directly.
+	if s.notificationHTTP != nil && s.notificationHTTP != s.defaultNotifyHTTP {
+		return s.notificationHTTP, nil
+	}
+	if s.notifyPool == nil {
+		return nil, errors.New("通知 HTTP 客户端未初始化")
+	}
+	return s.notifyPool.ClientForProxy(proxyURL)
+}
+
+func (s *Server) deliverToChannel(ctx context.Context, ch store.NotificationChannelRecord, msg notify.Message) error {
+	p, ok := notify.Get(ch.Type)
+	if !ok {
 		return errors.New("不支持的通知渠道")
 	}
-	return nil
-}
-
-func (s *Server) deliverNotification(ctx context.Context, name string, channel notificationChannel, id, title, message string) error {
-	channel.Enabled = true
-	if err := validateNotificationChannel(name, channel); err != nil {
+	cfg, secrets := p.Normalize(ch.Config, ch.Secrets)
+	if err := p.Validate(cfg, secrets); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	if name == "smtp" {
-		if err := sendNotificationMail(ctx, channel, title, message); err != nil {
-			return errors.New("SMTP 投递失败，请检查连接、TLS、认证及收发地址")
+	var (
+		client *http.Client
+		err    error
+	)
+	if p.Meta().SupportsProxy {
+		resolved := s.resolveProxy(ctx, ch.ProxyURL)
+		client, err = s.notifyClientForProxy(resolved)
+		if err != nil {
+			return err
 		}
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return p.Send(sendCtx, notify.Runtime{HTTPClient: client}, cfg, secrets, msg)
+}
+
+func channelWantsEvent(settings store.NotificationGlobalSettings, ch store.NotificationChannelRecord, eventType string) bool {
+	if !settings.Enabled || !ch.Enabled {
+		return false
+	}
+	if ch.Events == nil {
+		return settings.Events[eventType]
+	}
+	return ch.Events[eventType]
+}
+
+func resolveNotificationChannels(settings store.NotificationGlobalSettings, channels []store.NotificationChannelRecord, eventType string) []string {
+	if !settings.Enabled {
 		return nil
 	}
-	var payload any = map[string]string{"id": id, "title": title, "message": message}
-	if name == "wecom" {
-		payload = map[string]any{"msgtype": "text", "text": map[string]string{"content": title + "\n" + message}}
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, channel.Credential, bytes.NewReader(body))
-	if err != nil {
-		return errors.New("无法创建通知请求")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", id)
-	client := s.notificationHTTP
-	if client == nil {
-		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.New("通知接收端无法连接")
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("通知接收端返回 HTTP %d", resp.StatusCode)
-	}
-	if name == "wecom" {
-		var result struct {
-			Code *int `json:"errcode"`
-		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&result); err != nil || result.Code == nil || *result.Code != 0 {
-			return errors.New("企业微信机器人未接受通知")
+	var ids []string
+	for _, ch := range channels {
+		if channelWantsEvent(settings, ch, eventType) {
+			ids = append(ids, ch.ID)
 		}
 	}
-	return nil
-}
-
-func sendNotificationMail(ctx context.Context, channel notificationChannel, subject, body string) error {
-	host, port, _ := net.SplitHostPort(channel.Address)
-	conf := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	var conn net.Conn
-	var err error
-	if port == "465" {
-		dialer := tls.Dialer{Config: conf}
-		conn, err = dialer.DialContext(ctx, "tcp", channel.Address)
-	} else {
-		dialer := net.Dialer{}
-		conn, err = dialer.DialContext(ctx, "tcp", channel.Address)
-	}
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetDeadline(deadline); err != nil {
-		return err
-	}
-	client, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	if port != "465" {
-		if err := client.StartTLS(conf); err != nil {
-			return err
-		}
-	}
-	if channel.Username != "" {
-		if err := client.Auth(smtp.PlainAuth("", channel.Username, channel.Credential, host)); err != nil {
-			return err
-		}
-	}
-	if err := client.Mail(channel.Sender); err != nil {
-		return err
-	}
-	if err := client.Rcpt(channel.Recipient); err != nil {
-		return err
-	}
-	w, err := client.Data()
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", channel.Sender, channel.Recipient, mime.QEncoding.Encode("utf-8", subject), body); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	_ = client.Quit()
-	return nil
+	return ids
 }
 
 // Broadcast preserves the live stream and wakes the durable state collector.
@@ -203,12 +117,19 @@ func (s *Server) StartNotificationLoop(ctx context.Context) {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
 		for loopCtx.Err() == nil {
-			settings, err := s.loadNotificationSettings(loopCtx)
-			if err != nil {
+			if err := s.ensureNotificationV2(loopCtx); err != nil {
+				if loopCtx.Err() == nil {
+					slog.Warn("notification v2 migration failed", "err", err)
+				}
+			} else if settings, err := s.store.GetNotificationGlobalSettings(loopCtx); err != nil {
 				if loopCtx.Err() == nil {
 					slog.Warn("notification settings load failed", "err", err)
 				}
-			} else if err := s.refreshPersistentAlertsWithSettings(loopCtx, settings); err != nil && loopCtx.Err() == nil {
+			} else if channels, err := s.store.ListNotificationChannels(loopCtx, s.cipher); err != nil {
+				if loopCtx.Err() == nil {
+					slog.Warn("notification channels load failed", "err", err)
+				}
+			} else if err := s.refreshPersistentAlertsWithSettings(loopCtx, settings, channels); err != nil && loopCtx.Err() == nil {
 				slog.Warn("notification state refresh failed", "err", err)
 			}
 			select {
@@ -233,47 +154,111 @@ func (s *Server) StartNotificationLoop(ctx context.Context) {
 	}()
 }
 
-func notificationChannels(settings notificationSettings, eventType string) []string {
-	var channels []string
-	if settings.Enabled && settings.Events[eventType] {
-		for name, channel := range settings.Channels {
-			if channel.Enabled {
-				channels = append(channels, name)
-			}
-		}
-	}
-	return channels
-}
-
 func (s *Server) flushNotificationDeliveries(ctx context.Context) error {
-	settings, err := s.loadNotificationSettings(ctx)
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		return err
+	}
+	settings, err := s.store.GetNotificationGlobalSettings(ctx)
 	if err != nil {
 		return err
+	}
+	channels, err := s.store.ListNotificationChannels(ctx, s.cipher)
+	if err != nil {
+		return err
+	}
+	channelByID := make(map[string]store.NotificationChannelRecord, len(channels))
+	for _, ch := range channels {
+		channelByID[ch.ID] = ch
 	}
 	jobs, err := s.store.DueNotificationDeliveries(ctx, time.Now().Unix())
 	if err != nil {
 		return err
 	}
-	for _, job := range jobs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		channel := settings.Channels[job.Channel]
-		var next int64
-		var failure string
-		if settings.Enabled && settings.Events[job.EventType] && channel.Enabled {
-			title, message := job.Title, job.Message
-			if job.Phase == "resolved" {
-				title, message = "已恢复 · "+title, "状态已恢复或不再适用"
-			}
-			if err := s.deliverNotification(ctx, job.Channel, channel, job.EventID+"-"+job.Phase, title, message); err != nil {
-				failure = err.Error()
-				next = time.Now().Add(time.Minute * time.Duration(1<<min(job.Attempts, 8))).Unix()
-			}
-		}
-		if err := s.store.FinishNotificationDelivery(ctx, job, next, failure); err != nil {
-			return err
-		}
+	if len(jobs) == 0 {
+		return nil
 	}
-	return nil
+
+	// Group jobs by channel so deliveries to the same channel run strictly sequentially
+	// while distinct channels execute concurrently up to maxConcurrentDeliveries.
+	grouped := make(map[string][]store.NotificationDelivery)
+	order := make([]string, 0)
+	for _, job := range jobs {
+		if _, exists := grouped[job.Channel]; !exists {
+			order = append(order, job.Channel)
+		}
+		grouped[job.Channel] = append(grouped[job.Channel], job)
+	}
+
+	sem := make(chan struct{}, maxConcurrentDeliveries)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(e error) {
+		if e == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+	}
+
+	for _, channelID := range order {
+		if err := ctx.Err(); err != nil {
+			recordErr(err)
+			break
+		}
+		chJobs := grouped[channelID]
+		ch, chExists := channelByID[channelID]
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(chJobs []store.NotificationDelivery, ch store.NotificationChannelRecord, chExists bool) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			for _, job := range chJobs {
+				if err := ctx.Err(); err != nil {
+					recordErr(err)
+					return
+				}
+				if !settings.Enabled || !chExists || !channelWantsEvent(settings, ch, job.EventType) {
+					if err := s.store.FinishNotificationDelivery(ctx, job, 0, ""); err != nil {
+						recordErr(err)
+						return
+					}
+					continue
+				}
+				msg := notify.BuildMessage(job.EventID+"-"+job.Phase, job.EventType, job.Phase, job.Title, job.Message, time.Now())
+				sendErr := s.deliverToChannel(ctx, ch, msg)
+				nowTS := time.Now().Unix()
+				if sendErr == nil {
+					if err := s.store.FinishNotificationDelivery(ctx, job, 0, ""); err != nil {
+						recordErr(err)
+						return
+					}
+					if err := s.store.RecordNotificationChannelHealth(ctx, ch.ID, true, "", nowTS); err != nil {
+						recordErr(err)
+					}
+					continue
+				}
+				failure := notify.ClampErrorMessage(sendErr.Error(), 256)
+				nextAttempts := job.Attempts + 1
+				var nextDue int64
+				if nextAttempts < maxNotificationDeliveryAttempts {
+					nextDue = time.Now().Add(time.Minute * time.Duration(1<<min(job.Attempts, 8))).Unix()
+				}
+				if err := s.store.FinishNotificationDelivery(ctx, job, nextDue, failure); err != nil {
+					recordErr(err)
+					return
+				}
+				if err := s.store.RecordNotificationChannelHealth(ctx, ch.ID, false, failure, nowTS); err != nil {
+					recordErr(err)
+				}
+			}
+		}(chJobs, ch, chExists)
+	}
+	wg.Wait()
+	return firstErr
 }

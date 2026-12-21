@@ -100,9 +100,10 @@ func TestMigrationV34IndexesAndColumnCleanup(t *testing.T) {
 	}
 	defer st.Close()
 
+	wantSchema := migrations[len(migrations)-1].version
 	stats, err := st.Stats(ctx)
-	if err != nil || stats.SchemaVersion != 34 {
-		t.Fatalf("schema version = %d err = %v, want 34", stats.SchemaVersion, err)
+	if err != nil || stats.SchemaVersion != wantSchema {
+		t.Fatalf("schema version = %d err = %v, want %d", stats.SchemaVersion, err, wantSchema)
 	}
 
 	dropped := []string{
@@ -209,9 +210,10 @@ func TestMigrationV34PopulatedAndIdempotentColumnDrop(t *testing.T) {
 		}
 		defer st.Close()
 
+		wantSchema := migrations[len(migrations)-1].version
 		stats, err := st.Stats(ctx)
-		if err != nil || stats.SchemaVersion != 34 {
-			t.Fatalf("schema version = %d err = %v, want 34", stats.SchemaVersion, err)
+		if err != nil || stats.SchemaVersion != wantSchema {
+			t.Fatalf("schema version = %d err = %v, want %d", stats.SchemaVersion, err, wantSchema)
 		}
 		var colCnt int
 		if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('sync_tasks') WHERE name = 'max_file_size_mb'`).Scan(&colCnt); err != nil {
@@ -256,9 +258,10 @@ func TestMigrationV34PopulatedAndIdempotentColumnDrop(t *testing.T) {
 		}
 		defer st.Close()
 
+		wantSchema := migrations[len(migrations)-1].version
 		stats, err := st.Stats(ctx)
-		if err != nil || stats.SchemaVersion != 34 {
-			t.Fatalf("schema version = %d err = %v, want 34", stats.SchemaVersion, err)
+		if err != nil || stats.SchemaVersion != wantSchema {
+			t.Fatalf("schema version = %d err = %v, want %d", stats.SchemaVersion, err, wantSchema)
 		}
 	})
 }

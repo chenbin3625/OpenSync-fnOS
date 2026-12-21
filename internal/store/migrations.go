@@ -632,6 +632,30 @@ CREATE INDEX IF NOT EXISTS idx_notification_events_status_updated ON notificatio
 `,
 		fn: dropSyncTasksMaxFileSizeMBTx,
 	},
+	{
+		version: 35,
+		name:    "notification_channels_v2",
+		sql: `
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    type            TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    config_json     TEXT NOT NULL DEFAULT '{}',
+    secrets_enc     BLOB,
+    events_json     TEXT NOT NULL DEFAULT '',
+    proxy_url       TEXT NOT NULL DEFAULT '',
+    sort_order      INTEGER NOT NULL DEFAULT 0,
+    last_success_at INTEGER NOT NULL DEFAULT 0,
+    last_error_at   INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notification_channels_enabled
+    ON notification_channels(enabled, sort_order, created_at);
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

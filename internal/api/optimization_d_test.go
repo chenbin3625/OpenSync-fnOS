@@ -3,17 +3,22 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/notify"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
@@ -23,28 +28,145 @@ func (mock notificationMockTransport) RoundTrip(r *http.Request) (*http.Response
 	return mock(r)
 }
 
+func decodeChannelData(t *testing.T, body []byte) notificationChannelResponse {
+	t.Helper()
+	var resp struct {
+		Data notificationChannelResponse `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode channel response: %v (%s)", err, body)
+	}
+	return resp.Data
+}
+
 func TestNotificationSMTPPasswordBoundToAccount(t *testing.T) {
 	instance := newBackupTestInstance(t, t.TempDir())
-	channel := notificationChannel{Enabled: true, Address: "smtp.example.org:465", Username: "sender", Credential: "test-password", Sender: "sender@example.org", Recipient: "recipient@example.org"}
-	save := func(channel notificationChannel, want int) {
+
+	// SMTP: address/username -> password
+	smtpReq := notificationChannelUpsertRequest{
+		Name:    "SMTP 主邮箱",
+		Type:    "smtp",
+		Enabled: true,
+		Config: map[string]string{
+			"address":   "smtp.example.org:465",
+			"username":  "sender",
+			"sender":    "sender@example.org",
+			"recipient": "recipient@example.org",
+		},
+		Secrets: map[string]string{"password": "test-password"},
+	}
+	rec := instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", smtpReq)
+	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), "test-password") {
+		t.Fatalf("create SMTP channel: %d %s", rec.Code, rec.Body)
+	}
+	smtpID := decodeChannelData(t, rec.Body.Bytes()).ID
+	updateSMTP := func(req notificationChannelUpsertRequest, want int, wantCode string) {
 		t.Helper()
-		settings := notificationSettings{Channels: map[string]notificationChannel{"smtp": channel}}
-		r := instance.do(t, http.MethodPut, "/api/v1/system/notification-settings", settings)
-		if r.Code != want || strings.Contains(r.Body.String(), "test-password") {
-			t.Fatalf("SMTP settings: %d %s", r.Code, r.Body)
+		r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+smtpID, req)
+		if r.Code != want || strings.Contains(r.Body.String(), "test-password") || (wantCode != "" && !strings.Contains(r.Body.String(), wantCode)) {
+			t.Fatalf("update SMTP: %d %s", r.Code, r.Body)
 		}
 	}
-	save(channel, http.StatusOK)
-	channel.Credential = ""
-	channel.Recipient = "second@example.org"
-	save(channel, http.StatusOK)
-	channel.Username = "another"
-	save(channel, http.StatusBadRequest)
-	channel.Username = "sender"
-	channel.Address = "mail.example.org:587"
-	save(channel, http.StatusBadRequest)
-	channel.Credential = "new-test-password"
-	save(channel, http.StatusOK)
+	smtpReq.Secrets = nil
+	smtpReq.Config["recipient"] = "second@example.org"
+	updateSMTP(smtpReq, http.StatusOK, "")
+	smtpReq.Config["username"] = "another"
+	updateSMTP(smtpReq, http.StatusBadRequest, "NOTIFICATION_SECRET_REQUIRED")
+	smtpReq.Config["username"] = "sender"
+	smtpReq.Config["address"] = "mail.example.org:587"
+	updateSMTP(smtpReq, http.StatusBadRequest, "NOTIFICATION_SECRET_REQUIRED")
+	smtpReq.Secrets = map[string]string{"password": "new-test-password"}
+	updateSMTP(smtpReq, http.StatusOK, "")
+
+	// Telegram: api_base_url -> bot_token
+	tgReq := notificationChannelUpsertRequest{
+		Name:    "Telegram",
+		Type:    "telegram",
+		Enabled: true,
+		Config:  map[string]string{"chat_id": "123456", "api_base_url": "https://api.telegram.org"},
+		Secrets: map[string]string{"bot_token": "123456:SECRET_TG_TOKEN"},
+	}
+	rec = instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", tgReq)
+	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), "SECRET_TG_TOKEN") {
+		t.Fatalf("create Telegram: %d %s", rec.Code, rec.Body)
+	}
+	tgID := decodeChannelData(t, rec.Body.Bytes()).ID
+	tgReq.Secrets = nil
+	tgReq.Config["chat_id"] = "789012"
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+tgID, tgReq); r.Code != http.StatusOK {
+		t.Fatalf("update Telegram chat_id: %d %s", r.Code, r.Body)
+	}
+	tgReq.Config["api_base_url"] = "https://tg-proxy.example.org"
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+tgID, tgReq); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "NOTIFICATION_SECRET_REQUIRED") {
+		t.Fatalf("expected Telegram reentry error: %d %s", r.Code, r.Body)
+	}
+	tgReq.Secrets = map[string]string{"bot_token": "123456:NEW_TG_TOKEN"}
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+tgID, tgReq); r.Code != http.StatusOK {
+		t.Fatalf("update Telegram with new token: %d %s", r.Code, r.Body)
+	}
+
+	// Bark: server_url -> device_key
+	barkReq := notificationChannelUpsertRequest{
+		Name:    "Bark",
+		Type:    "bark",
+		Enabled: true,
+		Config:  map[string]string{"server_url": "https://api.day.app", "group": "OpenSync"},
+		Secrets: map[string]string{"device_key": "bark_secret_key"},
+	}
+	rec = instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", barkReq)
+	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), "bark_secret_key") {
+		t.Fatalf("create Bark: %d %s", rec.Code, rec.Body)
+	}
+	barkID := decodeChannelData(t, rec.Body.Bytes()).ID
+	barkReq.Secrets = nil
+	barkReq.Config["group"] = "NAS"
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+barkID, barkReq); r.Code != http.StatusOK {
+		t.Fatalf("update Bark group: %d %s", r.Code, r.Body)
+	}
+	barkReq.Config["server_url"] = "https://bark.example.org"
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+barkID, barkReq); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "NOTIFICATION_SECRET_REQUIRED") {
+		t.Fatalf("expected Bark reentry error: %d %s", r.Code, r.Body)
+	}
+	barkReq.Secrets = map[string]string{"device_key": "bark_new_key"}
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+barkID, barkReq); r.Code != http.StatusOK {
+		t.Fatalf("update Bark with new key: %d %s", r.Code, r.Body)
+	}
+
+	// Webhook: url -> signing_secret & auth_header
+	whReq := notificationChannelUpsertRequest{
+		Name:    "Webhook",
+		Type:    "webhook",
+		Enabled: true,
+		Config:  map[string]string{"method": "POST"},
+		Secrets: map[string]string{
+			"url":            "https://hook1.example.org/notify",
+			"signing_secret": "wh-signing-secret",
+			"auth_header":    "Bearer wh-auth-token",
+		},
+	}
+	rec = instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", whReq)
+	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), "wh-signing-secret") || strings.Contains(rec.Body.String(), "wh-auth-token") {
+		t.Fatalf("create Webhook: %d %s", rec.Code, rec.Body)
+	}
+	whID := decodeChannelData(t, rec.Body.Bytes()).ID
+	whReq.Secrets = nil
+	whReq.Config["method"] = "PUT"
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+whID, whReq); r.Code != http.StatusOK {
+		t.Fatalf("update Webhook method: %d %s", r.Code, r.Body)
+	}
+	whReq.Secrets = map[string]string{"url": "https://hook2.example.org/notify"}
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+whID, whReq); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "NOTIFICATION_SECRET_REQUIRED") {
+		t.Fatalf("expected Webhook reentry error: %d %s", r.Code, r.Body)
+	}
+	whReq.ClearSecrets = []string{"signing_secret", "auth_header"}
+	r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+whID, whReq)
+	if r.Code != http.StatusOK {
+		t.Fatalf("update Webhook with clear_secrets: %d %s", r.Code, r.Body)
+	}
+	updatedWH := decodeChannelData(t, r.Body.Bytes())
+	if !updatedWH.SecretStatus["url"] || updatedWH.SecretStatus["signing_secret"] || updatedWH.SecretStatus["auth_header"] {
+		t.Fatalf("unexpected Webhook secret_status: %+v", updatedWH.SecretStatus)
+	}
 }
 
 func TestPendingCenterImportantNotifications(t *testing.T) {
@@ -108,18 +230,31 @@ func TestOptimizationDNotificationRetryRecoveryAndHealth(t *testing.T) {
 	s := instance.srv
 	ctx := t.Context()
 	const credential = "notification-credential-private"
-	settings := notificationSettings{Enabled: true, Events: map[string]bool{"capacity": true, "daily_summary": true},
-		Channels: map[string]notificationChannel{"webhook": {Enabled: true, Credential: "http://127.0.0.1/notify?token=" + credential}}}
-	rec := instance.do(t, http.MethodPut, "/api/v1/system/notification-settings", settings)
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), credential) {
+	rec := instance.do(t, http.MethodPut, "/api/v1/system/notification-settings", notificationGlobalSettingsDTO{
+		Enabled: true,
+		Events:  map[string]bool{"capacity": true, "daily_summary": true},
+	})
+	if rec.Code != http.StatusOK {
 		t.Fatalf("settings response: %d %s", rec.Code, rec.Body)
 	}
-	raw, err := s.store.GetNotificationSettings(ctx)
-	if err != nil || strings.Contains(raw, credential) {
-		t.Fatalf("stored settings were not encrypted: %v", err)
+	whReq := notificationChannelUpsertRequest{
+		Name:    "Webhook",
+		Type:    "webhook",
+		Enabled: true,
+		Config:  map[string]string{"method": "POST"},
+		Secrets: map[string]string{"url": "http://127.0.0.1/notify?token=" + credential},
 	}
-	settings.Channels["webhook"] = notificationChannel{Enabled: true}
-	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-settings", settings); r.Code != http.StatusOK {
+	rec = instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", whReq)
+	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), credential) {
+		t.Fatalf("channel response: %d %s", rec.Code, rec.Body)
+	}
+	whID := decodeChannelData(t, rec.Body.Bytes()).ID
+	rawDB, err := os.ReadFile(filepath.Join(s.store.DataDir(), "state.db"))
+	if err != nil || bytes.Contains(rawDB, []byte(credential)) {
+		t.Fatalf("stored channel credential was not encrypted: %v", err)
+	}
+	whReq.Secrets = nil
+	if r := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+whID, whReq); r.Code != http.StatusOK {
 		t.Fatal(r.Body)
 	}
 	remote := store.Remote{ID: "remote", Name: "private connection", Driver: "webdav", Config: map[string]string{"pass": "cloud-password-private"}}
@@ -668,5 +803,423 @@ func TestOptimizationDAutoRefreshSkipsCredentialExpiringAlert(t *testing.T) {
 	}
 	if got["gdrive-error"] != "remote_error" {
 		t.Fatalf("expected remote_error for error remote with auto-refresh, got %q", got["gdrive-error"])
+	}
+}
+
+func TestNotificationProvidersAndChannelLifecycle(t *testing.T) {
+	instance := newBackupTestInstance(t, t.TempDir())
+	s := instance.srv
+	ctx := t.Context()
+
+	// Providers are returned in canonical order (all 12).
+	rec := instance.do(t, http.MethodGet, "/api/v1/system/notification-providers", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get providers: %d %s", rec.Code, rec.Body)
+	}
+	var providersResp struct {
+		Data []notify.ProviderMeta `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &providersResp); err != nil {
+		t.Fatal(err)
+	}
+	wantOrder := []string{
+		"dingtalk", "feishu", "wecom", "wecom_app",
+		"telegram", "bark", "serverchan", "pushplus",
+		"gotify", "ntfy", "smtp", "webhook",
+	}
+	gotOrder := make([]string, len(providersResp.Data))
+	for i, m := range providersResp.Data {
+		gotOrder[i] = m.Type
+	}
+	if !reflect.DeepEqual(gotOrder, wantOrder) {
+		t.Fatalf("provider order = %v, want %v", gotOrder, wantOrder)
+	}
+
+	// Reject non-official IM domains and invalid proxies.
+	badCases := []struct {
+		name string
+		req  notificationChannelUpsertRequest
+		code string
+	}{
+		{
+			name: "dingtalk non-official",
+			req: notificationChannelUpsertRequest{
+				Name: "Bad DingTalk", Type: "dingtalk", Enabled: true,
+				Secrets: map[string]string{"webhook_url": "https://evil.example.org/robot/send?access_token=abc"},
+			},
+			code: "INVALID_NOTIFICATION_CHANNEL",
+		},
+		{
+			name: "feishu non-official",
+			req: notificationChannelUpsertRequest{
+				Name: "Bad Feishu", Type: "feishu", Enabled: true,
+				Secrets: map[string]string{"webhook_url": "https://evil.example.org/open-apis/bot/v2/hook/abc"},
+			},
+			code: "INVALID_NOTIFICATION_CHANNEL",
+		},
+		{
+			name: "wecom non-official",
+			req: notificationChannelUpsertRequest{
+				Name: "Bad WeCom", Type: "wecom", Enabled: true,
+				Secrets: map[string]string{"webhook_url": "https://evil.example.org/cgi-bin/webhook/send?key=abc"},
+			},
+			code: "INVALID_NOTIFICATION_CHANNEL",
+		},
+		{
+			name: "invalid proxy scheme",
+			req: notificationChannelUpsertRequest{
+				Name: "Bad Proxy", Type: "webhook", Enabled: true, ProxyURL: "ftp://proxy.example.org:21",
+				Secrets: map[string]string{"url": "https://hook.example.org/notify"},
+			},
+			code: "INVALID_PROXY_URL",
+		},
+	}
+	for _, tc := range badCases {
+		r := instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", tc.req)
+		if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), tc.code) {
+			t.Fatalf("%s: got %d %s, want 400 %s", tc.name, r.Code, r.Body, tc.code)
+		}
+	}
+
+	// Create DingTalk, Telegram, Bark, Webhook channels.
+	dingRec := instance.do(t, http.MethodPost, "/api/v1/system/notification-channels", notificationChannelUpsertRequest{
+		Name: "钉钉群", Type: "dingtalk", Enabled: true, ProxyURL: "DIRECT",
+		Config:  map[string]string{"msg_type": "markdown", "keyword": "OpenSync"},
+		Secrets: map[string]string{"webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=ding-secret", "secret": "SEC123456"},
+	})
+	if dingRec.Code != http.StatusCreated || strings.Contains(dingRec.Body.String(), "ding-secret") || strings.Contains(dingRec.Body.String(), "SEC123456") {
+		t.Fatalf("create dingtalk: %d %s", dingRec.Code, dingRec.Body)
+	}
+	ding := decodeChannelData(t, dingRec.Body.Bytes())
+	if ding.ProxyURL != "direct" || !ding.SecretStatus["webhook_url"] || !ding.SecretStatus["secret"] {
+		t.Fatalf("unexpected dingtalk response: %+v", ding)
+	}
+
+	// Clear optional secret on DingTalk.
+	updDing := instance.do(t, http.MethodPut, "/api/v1/system/notification-channels/"+ding.ID, notificationChannelUpsertRequest{
+		Name: "钉钉群", Type: "dingtalk", Enabled: true, ProxyURL: "direct",
+		Config:       map[string]string{"msg_type": "markdown", "keyword": "OpenSync"},
+		ClearSecrets: []string{"secret"},
+	})
+	if updDing.Code != http.StatusOK {
+		t.Fatalf("clear dingtalk secret: %d %s", updDing.Code, updDing.Body)
+	}
+	ding = decodeChannelData(t, updDing.Body.Bytes())
+	if !ding.SecretStatus["webhook_url"] || ding.SecretStatus["secret"] {
+		t.Fatalf("expected secret cleared: %+v", ding.SecretStatus)
+	}
+
+	// Draft test works without persisting anything to DB, and saved test sends without mutating config.
+	var draftHits int
+	s.notificationHTTP = &http.Client{Transport: notificationMockTransport(func(r *http.Request) (*http.Response, error) {
+		draftHits++
+		if r.URL.Host == "oapi.dingtalk.com" {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"errcode":0}`))}, nil
+		}
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})}
+	draftResp := instance.do(t, http.MethodPost, "/api/v1/system/notification-channels/test", notificationChannelDraftTestRequest{
+		Type:    "webhook",
+		Config:  map[string]string{"method": "POST"},
+		Secrets: map[string]string{"url": "https://draft.example.org/hook"},
+	})
+	if draftResp.Code != http.StatusOK || draftHits != 1 {
+		t.Fatalf("draft test: %d %s hits=%d", draftResp.Code, draftResp.Body, draftHits)
+	}
+	channels, err := s.store.ListNotificationChannels(ctx, s.cipher)
+	if err != nil || len(channels) != 1 {
+		t.Fatalf("draft test must not persist channel, got %d (%v)", len(channels), err)
+	}
+
+	// Draft test with existing ID merges stored secret without modifying DB health/config.
+	draftExisting := instance.do(t, http.MethodPost, "/api/v1/system/notification-channels/test", notificationChannelDraftTestRequest{
+		ID:     ding.ID,
+		Type:   "dingtalk",
+		Config: map[string]string{"msg_type": "text"},
+	})
+	if draftExisting.Code != http.StatusOK || draftHits != 2 {
+		t.Fatalf("draft test with id: %d %s hits=%d", draftExisting.Code, draftExisting.Body, draftHits)
+	}
+	afterDraft, err := s.store.GetNotificationChannel(ctx, s.cipher, ding.ID)
+	if err != nil || afterDraft.Config["msg_type"] != "markdown" || afterDraft.LastSuccessAt != 0 {
+		t.Fatalf("draft test mutated saved channel: %+v %v", afterDraft, err)
+	}
+
+	// Saved test updates last_success_at.
+	savedTest := instance.do(t, http.MethodPost, "/api/v1/system/notification-channels/"+ding.ID+"/test", nil)
+	if savedTest.Code != http.StatusOK || draftHits != 3 {
+		t.Fatalf("saved test: %d %s", savedTest.Code, savedTest.Body)
+	}
+	afterSaved, err := s.store.GetNotificationChannel(ctx, s.cipher, ding.ID)
+	if err != nil || afterSaved.LastSuccessAt == 0 {
+		t.Fatalf("saved test did not record health: %+v %v", afterSaved, err)
+	}
+
+	// Per-channel event overrides: inherit (nil), custom ({capacity:true}), empty ({}).
+	global := store.NotificationGlobalSettings{
+		SchemaVersion: 2,
+		Enabled:       true,
+		Events:        map[string]bool{"task_error": true, "capacity": true},
+	}
+	chInherit := store.NotificationChannelRecord{ID: "inherit", Enabled: true, Events: nil}
+	chCapOnly := store.NotificationChannelRecord{ID: "cap", Enabled: true, Events: map[string]bool{"capacity": true}}
+	chNone := store.NotificationChannelRecord{ID: "none", Enabled: true, Events: map[string]bool{}}
+	gotTask := resolveNotificationChannels(global, []store.NotificationChannelRecord{chInherit, chCapOnly, chNone}, "task_error")
+	gotCap := resolveNotificationChannels(global, []store.NotificationChannelRecord{chInherit, chCapOnly, chNone}, "capacity")
+	if !reflect.DeepEqual(gotTask, []string{"inherit"}) {
+		t.Fatalf("task_error channels = %v, want [inherit]", gotTask)
+	}
+	if !reflect.DeepEqual(gotCap, []string{"inherit", "cap"}) {
+		t.Fatalf("capacity channels = %v, want [inherit cap]", gotCap)
+	}
+
+	// Delete channel.
+	delResp := instance.do(t, http.MethodDelete, "/api/v1/system/notification-channels/"+ding.ID, nil)
+	if delResp.Code != http.StatusOK || !strings.Contains(delResp.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete channel: %d %s", delResp.Code, delResp.Body)
+	}
+	listResp := instance.do(t, http.MethodGet, "/api/v1/system/notification-channels", nil)
+	var listData struct {
+		Data []notificationChannelResponse `json:"data"`
+	}
+	if err := json.Unmarshal(listResp.Body.Bytes(), &listData); err != nil || len(listData.Data) != 0 {
+		t.Fatalf("expected 0 channels after delete, got %d (%s)", len(listData.Data), listResp.Body)
+	}
+}
+
+func TestNotificationLegacyV1MigrationViaAPI(t *testing.T) {
+	instance := newBackupTestInstance(t, t.TempDir())
+	s := instance.srv
+	ctx := t.Context()
+
+	encHex := func(plain string) string {
+		t.Helper()
+		enc, err := s.cipher.Encrypt([]byte(plain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hex.EncodeToString(enc)
+	}
+	const webhookURL = "http://127.0.0.1/legacy-hook"
+	const wecomURL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=legacy-wecom-key"
+	const smtpPass = "legacy-smtp-pass"
+
+	legacyJSON, err := json.Marshal(map[string]any{
+		"enabled": true,
+		"events":  map[string]bool{"capacity": true},
+		"channels": map[string]any{
+			"webhook": map[string]any{"enabled": true, "credential": encHex(webhookURL)},
+			"wecom":   map[string]any{"enabled": true, "credential": encHex(wecomURL)},
+			"smtp": map[string]any{
+				"enabled": true, "address": "smtp.example.org:465", "username": "u",
+				"credential": encHex(smtpPass), "sender": "a@example.org", "recipient": "b@example.org",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveNotificationSettings(ctx, string(legacyJSON)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveNotificationEvent(ctx, newAlert("capacity", "legacy-task", "空间不足", "请检查"), []string{"webhook"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := instance.do(t, http.MethodGet, "/api/v1/system/notification-channels", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list channels after v1 seed: %d %s", rec.Code, rec.Body)
+	}
+	for _, secret := range []string{webhookURL, "legacy-wecom-key", smtpPass} {
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Fatalf("migrated API response leaked %q", secret)
+		}
+	}
+	var resp struct {
+		Data []notificationChannelResponse `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Data) != 3 {
+		t.Fatalf("expected 3 migrated channels, got %+v (%v)", resp.Data, err)
+	}
+	var delivered int
+	s.notificationHTTP = &http.Client{Transport: notificationMockTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != webhookURL {
+			t.Errorf("unexpected webhook target: %s", r.URL.String())
+		}
+		delivered++
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})}
+	if err := s.flushNotificationDeliveries(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if delivered != 1 {
+		t.Fatalf("expected pending legacy webhook delivery to flush once, got %d", delivered)
+	}
+}
+
+func TestNotificationBoundedRetryAndHealth(t *testing.T) {
+	instance := newBackupTestInstance(t, t.TempDir())
+	s := instance.srv
+	ctx := t.Context()
+
+	if err := s.store.SaveNotificationGlobalSettings(ctx, store.NotificationGlobalSettings{
+		SchemaVersion: 2, Enabled: true, Events: map[string]bool{"task_error": true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ch := store.NotificationChannelRecord{
+		ID: "ch-bounded", Name: "重试测试渠道", Type: "webhook", Enabled: true,
+		Config:  map[string]string{"method": "POST"},
+		Secrets: map[string]string{"url": "http://127.0.0.1/bounded"},
+	}
+	if err := s.store.CreateNotificationChannel(ctx, s.cipher, ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveNotificationEvent(ctx, newAlert("task_error", "task-1", "同步失败", "模拟失败"), []string{ch.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	failMode := true
+	s.notificationHTTP = &http.Client{Transport: notificationMockTransport(func(r *http.Request) (*http.Response, error) {
+		if failMode {
+			return &http.Response{StatusCode: 500, Body: http.NoBody}, nil
+		}
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})}
+
+	for attempt := 1; attempt <= maxNotificationDeliveryAttempts; attempt++ {
+		if err := s.flushNotificationDeliveries(ctx); err != nil {
+			t.Fatal(err)
+		}
+		deliveries, err := s.store.ListNotificationDeliveries(ctx, 10)
+		if err != nil || len(deliveries) != 1 {
+			t.Fatalf("attempt %d: deliveries=%+v err=%v", attempt, deliveries, err)
+		}
+		if deliveries[0].Attempts != attempt {
+			t.Fatalf("attempt %d: got attempts=%d", attempt, deliveries[0].Attempts)
+		}
+		if attempt < maxNotificationDeliveryAttempts {
+			if deliveries[0].DueAt == 0 {
+				t.Fatalf("attempt %d stopped retrying too early", attempt)
+			}
+			// Pull due_at back to now for the next iteration.
+			if _, err := s.store.RetryNotificationDeliveries(ctx, deliveries[0].EventID, deliveries[0].Channel, deliveries[0].Phase); err != nil {
+				t.Fatal(err)
+			}
+		} else if deliveries[0].DueAt != 0 || deliveries[0].LastError == "" {
+			t.Fatalf("attempt %d did not cap retry with last_error retained: %+v", attempt, deliveries[0])
+		}
+	}
+
+	// Verify channel health recorded failure.
+	afterFail, err := s.store.GetNotificationChannel(ctx, s.cipher, ch.ID)
+	if err != nil || afterFail.LastErrorAt == 0 || afterFail.LastError == "" {
+		t.Fatalf("expected failure health recorded: %+v %v", afterFail, err)
+	}
+
+	// GET /notification-deliveries includes channel_name.
+	rec := instance.do(t, http.MethodGet, "/api/v1/system/notification-deliveries", nil)
+	var listResp struct {
+		Data []notificationDeliveryResponse `json:"data"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &listResp) != nil || len(listResp.Data) != 1 || listResp.Data[0].ChannelName != ch.Name {
+		t.Fatalf("list deliveries: %d %s", rec.Code, rec.Body)
+	}
+
+	// Manual retry reschedules capped delivery; clearing removes failed record.
+	retryResp := instance.do(t, http.MethodPost, "/api/v1/system/notification-deliveries/retry", map[string]string{
+		"event_id": listResp.Data[0].EventID, "channel": ch.ID, "phase": listResp.Data[0].Phase,
+	})
+	if retryResp.Code != http.StatusOK || !strings.Contains(retryResp.Body.String(), `"retried":1`) {
+		t.Fatalf("retry deliveries: %d %s", retryResp.Code, retryResp.Body)
+	}
+	clearResp := instance.do(t, http.MethodDelete, "/api/v1/system/notification-deliveries", nil)
+	if clearResp.Code != http.StatusOK || !strings.Contains(clearResp.Body.String(), `"cleared":1`) {
+		t.Fatalf("clear deliveries: %d %s", clearResp.Code, clearResp.Body)
+	}
+	rec = instance.do(t, http.MethodGet, "/api/v1/system/notification-deliveries", nil)
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil || len(listResp.Data) != 0 {
+		t.Fatalf("expected empty deliveries after clear: %s", rec.Body)
+	}
+
+	// Subsequent success updates channel health and clears error.
+	failMode = false
+	if err := s.store.SaveNotificationEvent(ctx, newAlert("task_error", "task-2", "同步失败", "恢复测试"), []string{ch.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flushNotificationDeliveries(ctx); err != nil {
+		t.Fatal(err)
+	}
+	afterOK, err := s.store.GetNotificationChannel(ctx, s.cipher, ch.ID)
+	if err != nil || afterOK.LastSuccessAt == 0 || afterOK.LastError != "" || afterOK.LastErrorAt != 0 {
+		t.Fatalf("expected success health cleared error: %+v %v", afterOK, err)
+	}
+}
+
+func TestNotificationProxyRouting(t *testing.T) {
+	instance := newBackupTestInstance(t, t.TempDir())
+	s := instance.srv
+	ctx := t.Context()
+
+	var proxiedHits int
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedHits++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxySrv.Close()
+
+	directTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer directTarget.Close()
+
+	settings := config.DefaultAppSettings()
+	settings.ProxyURL = proxySrv.URL
+	if err := s.store.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+
+	// direct -> Proxy == nil
+	directClient, err := s.notifyClientForProxy(s.resolveProxy(ctx, "direct"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr, ok := directClient.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatalf("direct client should disable proxy, got transport %#v", directClient.Transport)
+	}
+
+	// inherit ("") -> resolves to global proxy URL
+	inheritClient, err := s.notifyClientForProxy(s.resolveProxy(ctx, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testReq, _ := http.NewRequest(http.MethodPost, "http://example.invalid/hook", nil)
+	if tr, ok := inheritClient.Transport.(*http.Transport); !ok || tr.Proxy == nil {
+		t.Fatalf("inherit client missing proxy func")
+	} else if gotProxy, err := tr.Proxy(testReq); err != nil || gotProxy == nil || gotProxy.String() != proxySrv.URL {
+		t.Fatalf("inherit proxy = %v (%v), want %s", gotProxy, err, proxySrv.URL)
+	}
+
+	// custom proxy routes real webhook HTTP request through mock proxy server.
+	customProxy := "http://" + proxySrv.Listener.Addr().String()
+	parsedCustom, _ := url.Parse(customProxy)
+	customClient, err := s.notifyClientForProxy(s.resolveProxy(ctx, customProxy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr, ok := customClient.Transport.(*http.Transport); !ok || tr.Proxy == nil {
+		t.Fatalf("custom proxy client missing proxy func")
+	} else if gotProxy, err := tr.Proxy(testReq); err != nil || gotProxy == nil || gotProxy.Host != parsedCustom.Host {
+		t.Fatalf("custom proxy = %v (%v), want host %s", gotProxy, err, parsedCustom.Host)
+	}
+	if err := s.deliverToChannel(ctx, store.NotificationChannelRecord{
+		ID: "proxy-wh", Type: "webhook", Enabled: true, ProxyURL: customProxy,
+		Config:  map[string]string{"method": "POST"},
+		Secrets: map[string]string{"url": directTarget.URL + "/hook"},
+	}, notify.BuildMessage("m1", "test", string(notify.PhaseTest), "t", "b", time.Now())); err != nil {
+		t.Fatalf("deliver via proxy: %v", err)
+	}
+	if proxiedHits != 1 {
+		t.Fatalf("expected 1 proxied request, got %d", proxiedHits)
 	}
 }

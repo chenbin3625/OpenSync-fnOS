@@ -18,8 +18,17 @@ test('connection refresh keeps unsaved edits and switching connections resets th
 
 test('saving notifications refreshes the cache before reopening', async (t) => {
   const page = await setup(t, (req, path) => {
+    if (path.endsWith('/notification-providers')) {
+      return { json: { data: [] } };
+    }
+    if (path.endsWith('/notification-channels')) {
+      return { json: { data: [] } };
+    }
+    if (path.endsWith('/notification-deliveries')) {
+      return { json: { data: [] } };
+    }
     if (path.endsWith('/notification-settings')) {
-      return { json: { data: req.method() === 'PUT' ? req.postDataJSON() : { enabled: false, events: {}, channels: {} } } };
+      return { json: { data: req.method() === 'PUT' ? req.postDataJSON() : { enabled: false, events: {} } } };
     }
   });
   await page.evaluate(() => window.show('notifications'));

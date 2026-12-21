@@ -14,6 +14,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/notify"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
@@ -29,12 +30,13 @@ const maxSealedBackupBytes = maxConfigBackupBytes - (1 << 20)
 
 // configBackupPayload is the plaintext sealed inside the encrypted backup envelope.
 type configBackupPayload struct {
-	Schema     int                 `json:"schema"`
-	AppVersion string              `json:"app_version"`
-	ExportedAt int64               `json:"exported_at"`
-	Remotes    []backupRemote      `json:"remotes"`
-	Tasks      []backupTask        `json:"tasks"`
-	Settings   *config.AppSettings `json:"settings,omitempty"`
+	Schema        int                             `json:"schema"`
+	AppVersion    string                          `json:"app_version"`
+	ExportedAt    int64                           `json:"exported_at"`
+	Remotes       []backupRemote                  `json:"remotes"`
+	Tasks         []backupTask                    `json:"tasks"`
+	Settings      *config.AppSettings             `json:"settings,omitempty"`
+	Notifications *store.NotificationBackupBundle `json:"notifications,omitempty"`
 }
 
 type backupRemote struct {
@@ -192,6 +194,40 @@ func (s *Server) buildConfigBackupPayload(ctx context.Context, includeSettings b
 			return configBackupPayload{}, fmt.Errorf("read settings: %w", err)
 		}
 		payload.Settings = &settings
+
+		if err := s.ensureNotificationV2(ctx); err != nil {
+			return configBackupPayload{}, fmt.Errorf("migrate notifications: %w", err)
+		}
+		globalNotif, err := s.store.GetNotificationGlobalSettings(ctx)
+		if err != nil {
+			return configBackupPayload{}, fmt.Errorf("read notification settings: %w", err)
+		}
+		globalNotif.SchemaVersion = 2
+		if globalNotif.Events == nil {
+			globalNotif.Events = map[string]bool{}
+		}
+		channels, err := s.store.ListNotificationChannels(ctx, s.cipher)
+		if err != nil {
+			return configBackupPayload{}, fmt.Errorf("list notification channels: %w", err)
+		}
+		cleanChannels := make([]store.NotificationChannelRecord, 0, len(channels))
+		for _, ch := range channels {
+			cleanChannels = append(cleanChannels, store.NotificationChannelRecord{
+				ID:        ch.ID,
+				Name:      ch.Name,
+				Type:      ch.Type,
+				Enabled:   ch.Enabled,
+				Config:    cloneStrMap(ch.Config),
+				Secrets:   cloneStrMap(ch.Secrets),
+				Events:    cloneBoolMap(ch.Events),
+				ProxyURL:  ch.ProxyURL,
+				SortOrder: ch.SortOrder,
+			})
+		}
+		payload.Notifications = &store.NotificationBackupBundle{
+			Global:   globalNotif,
+			Channels: cleanChannels,
+		}
 	}
 	return payload, nil
 }
@@ -205,8 +241,9 @@ type configImportRequest struct {
 	// TaskIDs selects backup task IDs to import; nil imports every task without issues.
 	TaskIDs []string `json:"task_ids"`
 	// LocalPathOverrides maps a backup task ID to the local directory to use on this instance.
-	LocalPathOverrides map[string]string `json:"local_path_overrides"`
-	ImportSettings     bool              `json:"import_settings"`
+	LocalPathOverrides  map[string]string `json:"local_path_overrides"`
+	ImportSettings      bool              `json:"import_settings"`
+	ImportNotifications *bool             `json:"import_notifications,omitempty"`
 }
 
 type configImportRemotePlan struct {
@@ -235,16 +272,20 @@ type configImportTaskPlan struct {
 }
 
 type configImportPlan struct {
-	AppVersion       string                   `json:"app_version"`
-	ExportedAt       int64                    `json:"exported_at"`
-	Remotes          []configImportRemotePlan `json:"remotes"`
-	Tasks            []configImportTaskPlan   `json:"tasks"`
-	HasSettings      bool                     `json:"has_settings"`
-	SettingsImported bool                     `json:"settings_imported"`
+	AppVersion               string                   `json:"app_version"`
+	ExportedAt               int64                    `json:"exported_at"`
+	Remotes                  []configImportRemotePlan `json:"remotes"`
+	Tasks                    []configImportTaskPlan   `json:"tasks"`
+	HasSettings              bool                     `json:"has_settings"`
+	SettingsImported         bool                     `json:"settings_imported"`
+	HasNotifications         bool                     `json:"has_notifications"`
+	NotificationChannelCount int                      `json:"notification_channel_count"`
+	NotificationsImported    bool                     `json:"notifications_imported"`
 
-	remotes  []store.Remote
-	tasks    []store.SyncTask
-	settings *config.AppSettings
+	remotes       []store.Remote
+	tasks         []store.SyncTask
+	settings      *config.AppSettings
+	notifications *store.NotificationBackupBundle
 }
 
 func (s *Server) decodeConfigImportRequest(w http.ResponseWriter, r *http.Request) (configImportRequest, configBackupPayload, bool) {
@@ -331,8 +372,18 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		}
 		settings = &normalized
 	}
+	wantNotifications := plan.notifications != nil && ((req.ImportNotifications != nil && *req.ImportNotifications) || (req.ImportNotifications == nil && req.ImportSettings))
+	var notifBundle *store.NotificationBackupBundle
+	if wantNotifications {
+		validated, verr := validateNotificationBackupBundle(plan.notifications)
+		if verr != nil {
+			writeError(w, http.StatusBadRequest, "CONFIG_IMPORT_FAILED", "备份中的通知配置无效："+verr.Error())
+			return
+		}
+		notifBundle = validated
+	}
 	importAll := func(resetTaskIDs []string) error {
-		return s.store.ImportConfig(ctx, s.cipher, plan.remotes, plan.tasks, settings, resetTaskIDs)
+		return s.store.ImportConfigWithNotifications(ctx, s.cipher, plan.remotes, plan.tasks, settings, resetTaskIDs, notifBundle)
 	}
 	if settings != nil {
 		err = s.applyGlobalSettings(ctx, *settings, importAll)
@@ -354,6 +405,7 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan.SettingsImported = settings != nil
+	plan.NotificationsImported = notifBundle != nil
 	if s.scheduler != nil {
 		_ = s.scheduler.ReloadTasks(context.Background())
 	}
@@ -368,12 +420,17 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 // existence, authorization and overlap with existing or other imported tasks.
 func (s *Server) planConfigImport(ctx context.Context, req configImportRequest, payload configBackupPayload) (configImportPlan, error) {
 	plan := configImportPlan{
-		AppVersion:  payload.AppVersion,
-		ExportedAt:  payload.ExportedAt,
-		Remotes:     make([]configImportRemotePlan, 0, len(payload.Remotes)),
-		Tasks:       make([]configImportTaskPlan, 0, len(payload.Tasks)),
-		HasSettings: payload.Settings != nil,
-		settings:    payload.Settings,
+		AppVersion:       payload.AppVersion,
+		ExportedAt:       payload.ExportedAt,
+		Remotes:          make([]configImportRemotePlan, 0, len(payload.Remotes)),
+		Tasks:            make([]configImportTaskPlan, 0, len(payload.Tasks)),
+		HasSettings:      payload.Settings != nil,
+		HasNotifications: payload.Notifications != nil,
+		settings:         payload.Settings,
+		notifications:    payload.Notifications,
+	}
+	if payload.Notifications != nil {
+		plan.NotificationChannelCount = len(payload.Notifications.Channels)
 	}
 	existingRemotes, err := s.store.ListRemotes(ctx, s.cipher)
 	if err != nil {
@@ -612,4 +669,61 @@ func uniqueImportedRemoteName(name string, used map[string]bool) string {
 		candidate = fmt.Sprintf("%s (导入 %d)", name, i)
 	}
 	return candidate
+}
+
+func validateNotificationBackupBundle(bundle *store.NotificationBackupBundle) (*store.NotificationBackupBundle, error) {
+	global := bundle.Global
+	global.SchemaVersion = 2
+	if global.Events == nil {
+		global.Events = map[string]bool{}
+	} else {
+		global.Events = cloneBoolMap(global.Events)
+	}
+	seenIDs := make(map[string]bool, len(bundle.Channels))
+	cleanChannels := make([]store.NotificationChannelRecord, 0, len(bundle.Channels))
+	for _, ch := range bundle.Channels {
+		name, err := validateNotificationChannelName(ch.Name)
+		if err != nil {
+			return nil, err
+		}
+		p, ok := notify.Get(strings.TrimSpace(ch.Type))
+		if !ok {
+			return nil, fmt.Errorf("不支持的通知渠道类型 %q", ch.Type)
+		}
+		proxyURL, err := normalizeChannelProxy(p, ch.ProxyURL)
+		if err != nil {
+			return nil, err
+		}
+		cfg, secrets, err := notify.FilterMaps(p.Meta(), ch.Config, ch.Secrets)
+		if err != nil {
+			return nil, err
+		}
+		normCfg, normSecrets := p.Normalize(cfg, secrets)
+		if err := p.Validate(normCfg, normSecrets); err != nil {
+			return nil, err
+		}
+		id := strings.TrimSpace(ch.ID)
+		if id == "" {
+			id = ulid.Make().String()
+		}
+		if seenIDs[id] {
+			return nil, fmt.Errorf("通知渠道 ID %q 重复", id)
+		}
+		seenIDs[id] = true
+		cleanChannels = append(cleanChannels, store.NotificationChannelRecord{
+			ID:        id,
+			Name:      name,
+			Type:      p.Meta().Type,
+			Enabled:   ch.Enabled,
+			Config:    normCfg,
+			Secrets:   normSecrets,
+			Events:    cloneBoolMap(ch.Events),
+			ProxyURL:  proxyURL,
+			SortOrder: ch.SortOrder,
+		})
+	}
+	return &store.NotificationBackupBundle{
+		Global:   global,
+		Channels: cleanChannels,
+	}, nil
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/filecategory"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/notify"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/aliyundrive"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider/cloud139"
@@ -60,10 +61,12 @@ type Server struct {
 	notificationMu   sync.Mutex
 	autoBackupMu     sync.Mutex
 	backupCryptoMu   sync.Mutex
-	notificationWake chan struct{}
-	autoBackupWake   chan struct{}
-	notificationHTTP *http.Client
-	trashMu          sync.RWMutex
+	notificationWake  chan struct{}
+	autoBackupWake    chan struct{}
+	notificationHTTP  *http.Client
+	defaultNotifyHTTP *http.Client
+	notifyPool        *notify.ClientPool
+	trashMu           sync.RWMutex
 	trashLocksMu     sync.Mutex
 	trashLocks       map[string]*sync.RWMutex
 	bgWG             sync.WaitGroup
@@ -115,23 +118,26 @@ func NewServer(devMode bool, gatewayPrefix string, st *store.Store, cipher *conf
 	wsHub := NewWSHub()
 	wsHub.devMode = devMode
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	notifHTTP := newSharedNotificationHTTPClient()
 	return &Server{
-		devMode:          devMode,
-		gatewayPrefix:    gatewayPrefix,
-		startedAt:        time.Now(),
-		store:            st,
-		cipher:           cipher,
-		fnosMgr:          fnosMgr,
-		wsHub:            wsHub,
-		oauthSessions:    newOAuthSessionStore(),
-		updateChecker:    newUpdateChecker(),
-		updateHTTP:       newUpdateCheckHTTPClient(15 * time.Second),
-		notificationWake: make(chan struct{}, 1),
-		autoBackupWake:   make(chan struct{}, 1),
-		notificationHTTP: newSharedNotificationHTTPClient(),
-		trashLocks:       make(map[string]*sync.RWMutex),
-		bgCtx:            bgCtx,
-		bgCancel:         bgCancel,
+		devMode:           devMode,
+		gatewayPrefix:     gatewayPrefix,
+		startedAt:         time.Now(),
+		store:             st,
+		cipher:            cipher,
+		fnosMgr:           fnosMgr,
+		wsHub:             wsHub,
+		oauthSessions:     newOAuthSessionStore(),
+		updateChecker:     newUpdateChecker(),
+		updateHTTP:        newUpdateCheckHTTPClient(15 * time.Second),
+		notificationWake:  make(chan struct{}, 1),
+		autoBackupWake:    make(chan struct{}, 1),
+		notificationHTTP:  notifHTTP,
+		defaultNotifyHTTP: notifHTTP,
+		notifyPool:        notify.NewClientPool(notifHTTP),
+		trashLocks:        make(map[string]*sync.RWMutex),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 	}
 }
 
@@ -180,6 +186,9 @@ func (s *Server) Close() {
 	}
 	if s.wsHub != nil {
 		s.wsHub.Close()
+	}
+	if s.notifyPool != nil {
+		s.notifyPool.Close()
 	}
 	if s.notificationHTTP != nil {
 		s.notificationHTTP.CloseIdleConnections()

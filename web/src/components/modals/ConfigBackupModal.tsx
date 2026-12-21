@@ -120,7 +120,7 @@ function ExportPanel({
       <Banner
         type="info"
         fullMode={false}
-        description="备份包含网盘连接凭据、同步任务和可选的全局设置。同步文件和基线不在备份范围内。文件整体使用 Argon2id 和 AES-256-GCM 加密，手动导出采用本次输入的恢复口令。"
+        description="备份包含网盘连接凭据、同步任务和可选的全局设置与通知推送渠道。同步文件和基线不在备份范围内。文件整体使用 Argon2id 和 AES-256-GCM 加密，手动导出采用本次输入的恢复口令。"
       />
       <BackupStatus />
       <div style={{ width: '100%' }}>
@@ -164,7 +164,7 @@ function ExportPanel({
         )}
       </div>
       <Checkbox checked={includeSettings} disabled={exporting} onChange={(e) => setIncludeSettings(Boolean(e.target.checked))}>
-        同时导出全局设置（代理、限速、保留策略等）
+        同时导出全局设置与通知渠道（代理、限速、保留策略、推送渠道及凭据）
       </Checkbox>
       <Button
         theme="solid"
@@ -195,6 +195,7 @@ function ImportPanel({
   const [selectedTasks, setSelectedTasks] = useState<Set<string>>(new Set());
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [importSettings, setImportSettings] = useState(false);
+  const [importNotifications, setImportNotifications] = useState(false);
   const [checking, setChecking] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState('');
@@ -228,6 +229,7 @@ function ImportPanel({
     setPlan(null);
     setSelectedTasks(new Set());
     setImportSettings(false);
+    setImportNotifications(false);
   };
 
   const invalidatePreview = () => {
@@ -266,6 +268,9 @@ function ImportPanel({
     });
     if (!keepSelection || !next.has_settings) {
       setImportSettings(false);
+    }
+    if (!keepSelection || !next.has_notifications) {
+      setImportNotifications(false);
     }
   };
 
@@ -321,6 +326,7 @@ function ImportPanel({
     [selectedTasks, readyTaskIdSet],
   );
   const effectiveImportSettings = Boolean(plan?.has_settings && importSettings);
+  const effectiveImportNotifications = Boolean(plan?.has_notifications && importNotifications);
 
   const handleImport = async () => {
     if (!plan || !checkedPayload || checking || importing) return;
@@ -331,23 +337,34 @@ function ImportPanel({
     onBusyChangeRef.current?.(true);
     setError('');
     try {
-      const result = await api.importConfig(
-        {
-          ...checkedPayload,
-          task_ids: selectedReadyTaskIds,
-          import_settings: effectiveImportSettings,
-        },
-        controller.signal,
-      );
+      const importPayload: ConfigImportPayload = {
+        ...checkedPayload,
+        task_ids: selectedReadyTaskIds,
+        import_settings: effectiveImportSettings,
+      };
+      if (plan.has_notifications) {
+        importPayload.import_notifications = effectiveImportNotifications;
+      }
+      const result = await api.importConfig(importPayload, controller.signal);
       if (controller.signal.aborted || !mountedRef.current) return;
       const imported = result.tasks.filter((t) => t.status === 'ready').length;
+      const extras = [
+        ...(result.settings_imported ? ['全局设置'] : []),
+        ...(result.notifications_imported ? ['通知配置'] : []),
+      ];
+      const extraText = extras.length > 0 ? `和${extras.join('、')}` : '';
       notify.success(
-        `已导入 ${result.remotes.length} 个连接、${imported} 个同步任务${result.settings_imported ? '和全局设置' : ''}。任务处于暂停状态，确认本地目录无误后手动启动。`,
+        `已导入 ${result.remotes.length} 个连接、${imported} 个同步任务${extraText}。任务处于暂停状态，确认本地目录无误后手动启动。`,
         { duration: 6 },
       );
       void queryClient.invalidateQueries({ queryKey: ['remotes'] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       if (result.settings_imported) void queryClient.invalidateQueries({ queryKey: ['settings'] });
+      if (result.notifications_imported) {
+        void queryClient.invalidateQueries({ queryKey: ['notification-settings'] });
+        void queryClient.invalidateQueries({ queryKey: ['notification-channels'] });
+        void queryClient.invalidateQueries({ queryKey: ['notification-deliveries'] });
+      }
       onDone();
     } catch (err) {
       if (!controller.signal.aborted && mountedRef.current) {
@@ -551,6 +568,18 @@ function ImportPanel({
             </div>
           )}
 
+          {plan.has_notifications && (
+            <div style={{ marginTop: plan.has_settings ? 8 : 16 }}>
+              <Checkbox
+                checked={effectiveImportNotifications}
+                disabled={importing}
+                onChange={(e) => setImportNotifications(Boolean(e.target.checked))}
+              >
+                {`同时导入通知设置与推送渠道（含 ${plan.notification_channel_count ?? 0} 个渠道，会覆盖当前通知配置）`}
+              </Checkbox>
+            </div>
+          )}
+
           <Button
             theme="solid"
             type="primary"
@@ -559,7 +588,10 @@ function ImportPanel({
               !checkedPayload ||
               checking ||
               importing ||
-              (plan.remotes.length === 0 && selectedReadyTaskIds.length === 0 && !effectiveImportSettings)
+              (plan.remotes.length === 0 &&
+                selectedReadyTaskIds.length === 0 &&
+                !effectiveImportSettings &&
+                !effectiveImportNotifications)
             }
             loading={importing}
             onClick={() => void handleImport()}

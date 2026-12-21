@@ -4,21 +4,29 @@
 
 ## 实现入口
 
-- `internal/store/migrations.go` 的 29 号迁移创建持久通知事件、通知投递队列、通知设置和自动备份索引。
-- `internal/store/notifications.go` 提供通知事件去重、已读标记、投递重试状态、健康指标查询、自动备份元数据和本机主密钥加密口令存储。
+- `internal/notify/` 提供统一的 12 渠道通知驱动框架（钉钉、飞书/Lark、企业微信机器人、企业微信应用、Telegram、Bark、Server 酱、PushPlus、Gotify、ntfy、SMTP、通用 Webhook），含元数据 schema、严格 URL/域名校验、凭据绑定（`SecretBindings`）、`ClientPool` 代理客户端池和消息格式化。
+- `internal/store/migrations.go` 的 29 号迁移创建持久通知事件、通知投递队列、通知设置和自动备份索引，后续迁移新增 `notification_channels`（v2 多渠道表）。
+- `internal/store/notifications.go` 提供 v1->v2 幂等迁移、通知渠道 CRUD（本机主密钥加密 `secrets_enc`）、渠道健康度统计、投递队列查询/重试/清理、事件去重、已读标记、健康指标查询及自动备份元数据存储。
 - `internal/api/handlers_d_features.go` 注册以下受保护接口。
   - `GET /api/v1/notifications?status=open|all`
   - `POST /api/v1/notifications/read`
-  - `GET|PUT /api/v1/system/notification-settings`
-  - `POST /api/v1/system/notification-test`
+  - `GET /api/v1/system/notification-providers`
+  - `GET|PUT /api/v1/system/notification-settings`（v2 全局开关与默认事件订阅）
+  - `GET|POST /api/v1/system/notification-channels`
+  - `PUT|DELETE /api/v1/system/notification-channels/{id}`
+  - `POST /api/v1/system/notification-channels/{id}/test`
+  - `POST /api/v1/system/notification-channels/test`（草稿测试，不落库）
+  - `POST /api/v1/system/notification-test`（应用内或指定已保存渠道 ID）
+  - `GET|DELETE /api/v1/system/notification-deliveries`
+  - `POST /api/v1/system/notification-deliveries/retry`
   - `GET /api/v1/system/health`
   - `GET /api/v1/system/pending`
   - `GET /api/v1/remotes/credential-expiry`
   - `GET|PUT /api/v1/system/config/auto-backup`
   - `POST /api/v1/system/config/auto-backup/run`
-- `internal/api/notification_delivery.go` 将 WebSocket 事件接入持久状态刷新，并实现应用内、Webhook、企业微信机器人和 SMTP 渠道。投递使用幂等键，失败按退避时间重试。外部渠道测试只对用户配置的地址发送测试消息。开发环境没有配置渠道时使用本地应用内模拟通知。
+- `internal/api/notification_delivery.go` 将 WebSocket 事件接入持久状态刷新，按全局默认或单渠道事件覆盖路由投递任务。投递引擎按渠道串行保序、跨渠道并发（上限 4），支持 `direct` / 继承全局 / 自定义代理路由（`notify.ClientPool`），失败按指数退避重试，最多 12 次后保留 `last_error` 并置 `due_at=0` 供人工重试或清理，同时更新渠道健康度。
 - `internal/api/handlers_phase3.go` 支持 `GET /api/v1/system/diagnostics?privacy=share`。分享模式对连接名称、本地路径、远端路径和日志中的同一路径使用一致代号。默认导出不回显凭据，原有秘密字段清理仍然执行。
-- `internal/api/handlers_config_backup.go` 在成功手动导出后记录配置指纹和导出时间，用于设置页提示后续配置是否发生变化。
+- `internal/api/handlers_config_backup.go` 在 `include_settings: true` 的 `.osbak` 加密备份中同时包含 v2 通知全局设置和渠道配置/密钥（剔除运行期健康时间字段，避免状态刷新导致指纹误报），并在导入预览中仅返回数量元数据（`has_notifications`、`notification_channel_count`），导入时支持通过 `import_notifications` 单独控制是否覆盖通知配置。
 - `cmd/opensync/main.go` 启动自动备份循环。循环每分钟检查周期，使用 `os.Root`、临时文件、同步、原子改名和写后解密校验。旧文件只在元数据、大小和 SHA-256 均匹配时轮换删除。
 - `web/src/components/modals/NotificationSettingsPanel.tsx` 提供全局通知事件和渠道设置。
 - `web/src/components/modals/AutomaticBackupPanel.tsx` 提供自动备份目录、周期、保留份数、独立恢复口令和立即执行入口。

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,28 +20,67 @@ import (
 	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/fnos"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/notify"
+	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
 
-type notificationChannel struct {
-	Enabled    bool   `json:"enabled"`
-	Credential string `json:"credential,omitempty"`
-	Sender     string `json:"sender,omitempty"`
-	Recipient  string `json:"recipient,omitempty"`
-	Address    string `json:"address,omitempty"`
-	Username   string `json:"username,omitempty"`
+type notificationGlobalSettingsDTO struct {
+	Enabled bool            `json:"enabled"`
+	Events  map[string]bool `json:"events"`
 }
 
-type notificationSettings struct {
-	Enabled  bool                           `json:"enabled"`
-	Events   map[string]bool                `json:"events"`
-	Channels map[string]notificationChannel `json:"channels"`
+type notificationChannelResponse struct {
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Type          string            `json:"type"`
+	Enabled       bool              `json:"enabled"`
+	Config        map[string]string `json:"config"`
+	SecretStatus  map[string]bool   `json:"secret_status"`
+	Events        map[string]bool   `json:"events"`
+	ProxyURL      string            `json:"proxy_url"`
+	SortOrder     int               `json:"sort_order"`
+	LastSuccessAt int64             `json:"last_success_at"`
+	LastErrorAt   int64             `json:"last_error_at"`
+	LastError     string            `json:"last_error"`
+	PendingCount  int               `json:"pending_count"`
+	CreatedAt     int64             `json:"created_at"`
+	UpdatedAt     int64             `json:"updated_at"`
 }
 
-type notificationSettingsResponse struct {
-	Enabled  bool                      `json:"enabled"`
-	Events   map[string]bool           `json:"events"`
-	Channels map[string]map[string]any `json:"channels"`
+type notificationChannelUpsertRequest struct {
+	Name         string            `json:"name"`
+	Type         string            `json:"type"`
+	Enabled      bool              `json:"enabled"`
+	Config       map[string]string `json:"config"`
+	Secrets      map[string]string `json:"secrets"`
+	ClearSecrets []string          `json:"clear_secrets"`
+	Events       map[string]bool   `json:"events"` // omitted or null => nil (inherit global); {} => custom empty override
+	ProxyURL     string            `json:"proxy_url"`
+	SortOrder    *int              `json:"sort_order"`
+}
+
+type notificationChannelDraftTestRequest struct {
+	ID           string            `json:"id"`
+	Type         string            `json:"type"`
+	Config       map[string]string `json:"config"`
+	Secrets      map[string]string `json:"secrets"`
+	ClearSecrets []string          `json:"clear_secrets"`
+	ProxyURL     string            `json:"proxy_url"`
+}
+
+type notificationDeliveryResponse struct {
+	EventID        string `json:"event_id"`
+	Channel        string `json:"channel"`
+	ChannelName    string `json:"channel_name,omitempty"`
+	Phase          string `json:"phase"`
+	EventType      string `json:"event_type"`
+	Title          string `json:"title"`
+	Message        string `json:"message"`
+	DueAt          int64  `json:"due_at"`
+	Attempts       int    `json:"attempts"`
+	LastError      string `json:"last_error"`
+	EventCreatedAt int64  `json:"event_created_at"`
 }
 
 type credentialExpiry struct {
@@ -88,9 +128,19 @@ type pendingItem struct {
 func (s *Server) RegisterDFeatureRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/notifications", s.handleListNotifications)
 	mux.HandleFunc("POST /api/v1/notifications/read", s.handleReadNotifications)
+	mux.HandleFunc("GET /api/v1/system/notification-providers", s.handleListNotificationProviders)
 	mux.HandleFunc("GET /api/v1/system/notification-settings", s.handleGetNotificationSettings)
 	mux.HandleFunc("PUT /api/v1/system/notification-settings", s.handlePutNotificationSettings)
+	mux.HandleFunc("GET /api/v1/system/notification-channels", s.handleListNotificationChannels)
+	mux.HandleFunc("POST /api/v1/system/notification-channels", s.handleCreateNotificationChannel)
+	mux.HandleFunc("PUT /api/v1/system/notification-channels/{id}", s.handleUpdateNotificationChannel)
+	mux.HandleFunc("DELETE /api/v1/system/notification-channels/{id}", s.handleDeleteNotificationChannel)
+	mux.HandleFunc("POST /api/v1/system/notification-channels/{id}/test", s.handleTestSavedNotificationChannel)
+	mux.HandleFunc("POST /api/v1/system/notification-channels/test", s.handleTestDraftNotificationChannel)
 	mux.HandleFunc("POST /api/v1/system/notification-test", s.handleNotificationTest)
+	mux.HandleFunc("GET /api/v1/system/notification-deliveries", s.handleListNotificationDeliveries)
+	mux.HandleFunc("POST /api/v1/system/notification-deliveries/retry", s.handleRetryNotificationDeliveries)
+	mux.HandleFunc("DELETE /api/v1/system/notification-deliveries", s.handleClearNotificationDeliveries)
 	mux.HandleFunc("GET /api/v1/system/health", s.handleHealthReport)
 	mux.HandleFunc("GET /api/v1/system/pending", s.handlePendingCenter)
 	mux.HandleFunc("GET /api/v1/remotes/credential-expiry", s.handleCredentialExpiry)
@@ -139,17 +189,165 @@ func (s *Server) handleReadNotifications(w http.ResponseWriter, r *http.Request)
 	writeData(w, http.StatusOK, map[string]int{"read": len(req.IDs)})
 }
 
+func (s *Server) ensureNotificationV2Locked(ctx context.Context) error {
+	return s.store.EnsureNotificationSettingsV2(ctx, s.cipher)
+}
+
+func (s *Server) ensureNotificationV2(ctx context.Context) error {
+	s.notificationMu.Lock()
+	defer s.notificationMu.Unlock()
+	return s.ensureNotificationV2Locked(ctx)
+}
+
+func normalizeChannelProxy(p notify.Provider, raw string) (string, error) {
+	if !p.Meta().SupportsProxy {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "direct") {
+		return "direct", nil
+	}
+	if trimmed != "" {
+		if err := provider.ValidateProxySetting(trimmed); err != nil {
+			return "", errors.New("代理地址无效，仅支持 http、https、socks5、socks5h 或 direct")
+		}
+	}
+	return trimmed, nil
+}
+
+func cloneStrMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneBoolMap(in map[string]bool) map[string]bool {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeNotificationSecrets(p notify.Provider, oldCfg, newCfg, oldSecrets, incomingSecrets map[string]string, clearSecrets []string) (map[string]string, error) {
+	merged, err := notify.MergeSecrets(p, oldCfg, newCfg, oldSecrets, incomingSecrets, clearSecrets)
+	if err != nil {
+		return nil, err
+	}
+	bindings := p.SecretBindings()
+	if len(bindings) == 0 {
+		return merged, nil
+	}
+	meta := p.Meta()
+	secKeys := notify.SecretKeys(meta)
+	labels := make(map[string]string, len(meta.Fields))
+	for _, f := range meta.Fields {
+		if strings.TrimSpace(f.Label) != "" {
+			labels[f.Key] = f.Label
+		} else {
+			labels[f.Key] = f.Key
+		}
+	}
+	clearSet := make(map[string]bool, len(clearSecrets))
+	for _, k := range clearSecrets {
+		if t := strings.TrimSpace(k); t != "" {
+			clearSet[t] = true
+		}
+	}
+	_, normOldSec := p.Normalize(nil, cloneStrMap(oldSecrets))
+	_, normNewSec := p.Normalize(nil, cloneStrMap(merged))
+	for _, f := range meta.Fields {
+		if !f.Secret {
+			continue
+		}
+		secKey := f.Key
+		if incomingSecrets[secKey] != "" || clearSet[secKey] || oldSecrets[secKey] == "" {
+			continue
+		}
+		var changed []string
+		seen := make(map[string]bool)
+		for _, boundKey := range bindings[secKey] {
+			if !secKeys[boundKey] {
+				continue
+			}
+			if normOldSec[boundKey] != normNewSec[boundKey] {
+				lbl := labels[boundKey]
+				if lbl == "" {
+					lbl = boundKey
+				}
+				if !seen[lbl] {
+					seen[lbl] = true
+					changed = append(changed, lbl)
+				}
+			}
+		}
+		if len(changed) > 0 {
+			return nil, fmt.Errorf("%w: 更改 %s 后请重新输入%s",
+				notify.ErrSecretReentryRequired,
+				strings.Join(changed, "、"),
+				labels[secKey],
+			)
+		}
+	}
+	return merged, nil
+}
+
+func publicNotificationChannel(ch store.NotificationChannelRecord, pendingCount int) notificationChannelResponse {
+	cfg := ch.Config
+	if cfg == nil {
+		cfg = map[string]string{}
+	}
+	status := map[string]bool{}
+	if p, ok := notify.Get(ch.Type); ok {
+		status = notify.SecretStatus(p.Meta(), ch.Secrets)
+	}
+	return notificationChannelResponse{
+		ID:            ch.ID,
+		Name:          ch.Name,
+		Type:          ch.Type,
+		Enabled:       ch.Enabled,
+		Config:        cfg,
+		SecretStatus:  status,
+		Events:        ch.Events,
+		ProxyURL:      ch.ProxyURL,
+		SortOrder:     ch.SortOrder,
+		LastSuccessAt: ch.LastSuccessAt,
+		LastErrorAt:   ch.LastErrorAt,
+		LastError:     ch.LastError,
+		PendingCount:  pendingCount,
+		CreatedAt:     ch.CreatedAt,
+		UpdatedAt:     ch.UpdatedAt,
+	}
+}
+
+func (s *Server) handleListNotificationProviders(w http.ResponseWriter, r *http.Request) {
+	writeData(w, http.StatusOK, notify.ListMeta())
+}
+
 func (s *Server) handleGetNotificationSettings(w http.ResponseWriter, r *http.Request) {
-	settings, err := s.loadNotificationSettings(r.Context())
+	ctx := r.Context()
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_SETTINGS_READ_FAILED", err.Error())
+		return
+	}
+	settings, err := s.store.GetNotificationGlobalSettings(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "NOTIFICATION_SETTINGS_READ_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusOK, publicNotificationSettings(settings))
+	writeData(w, http.StatusOK, notificationGlobalSettingsDTO{
+		Enabled: settings.Enabled,
+		Events:  settings.Events,
+	})
 }
 
 func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Request) {
-	var req notificationSettings
+	var req notificationGlobalSettingsDTO
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
@@ -157,43 +355,346 @@ func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Re
 	if req.Events == nil {
 		req.Events = map[string]bool{}
 	}
-	if req.Channels == nil {
-		req.Channels = map[string]notificationChannel{}
-	}
+	ctx := r.Context()
 	s.notificationMu.Lock()
 	defer s.notificationMu.Unlock()
-	previous, err := s.loadNotificationSettings(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "NOTIFICATION_SETTINGS_READ_FAILED", "无法读取通知设置")
-		return
-	}
-	for name, channel := range req.Channels {
-		if len(channel.Credential) > 4096 {
-			writeError(w, http.StatusBadRequest, "NOTIFICATION_CREDENTIAL_TOO_LARGE", "通知渠道凭据过长")
-			return
-		}
-		if channel.Credential == "" {
-			old := previous.Channels[name]
-			if name == "smtp" && old.Credential != "" && (channel.Address != old.Address || channel.Username != old.Username) {
-				if channel.Username != "" {
-					writeError(w, http.StatusBadRequest, "SMTP_PASSWORD_REQUIRED", "更改 SMTP 服务器或用户名后请重新输入密码")
-					return
-				}
-			} else {
-				channel.Credential = old.Credential
-			}
-		}
-		if err := validateNotificationChannel(name, channel); err != nil {
-			writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
-			return
-		}
-		req.Channels[name] = channel
-	}
-	if err := s.saveNotificationSettings(r.Context(), req); err != nil {
+	if err := s.ensureNotificationV2Locked(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, "NOTIFICATION_SETTINGS_SAVE_FAILED", err.Error())
 		return
 	}
-	writeData(w, http.StatusOK, publicNotificationSettings(req))
+	settings := store.NotificationGlobalSettings{
+		SchemaVersion: 2,
+		Enabled:       req.Enabled,
+		Events:        req.Events,
+	}
+	if err := s.store.SaveNotificationGlobalSettings(ctx, settings); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_SETTINGS_SAVE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, notificationGlobalSettingsDTO{
+		Enabled: settings.Enabled,
+		Events:  settings.Events,
+	})
+}
+
+func (s *Server) handleListNotificationChannels(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNELS_READ_FAILED", err.Error())
+		return
+	}
+	channels, err := s.store.ListNotificationChannels(ctx, s.cipher)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNELS_READ_FAILED", err.Error())
+		return
+	}
+	pendingCounts, err := s.store.CountPendingNotificationDeliveriesByChannel(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNELS_READ_FAILED", err.Error())
+		return
+	}
+	items := make([]notificationChannelResponse, 0, len(channels))
+	for _, ch := range channels {
+		items = append(items, publicNotificationChannel(ch, pendingCounts[ch.ID]))
+	}
+	writeData(w, http.StatusOK, items)
+}
+
+func validateNotificationChannelName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", errors.New("请填写通知渠道名称")
+	}
+	if len([]rune(name)) > 64 {
+		return "", errors.New("通知渠道名称不能超过 64 个字符")
+	}
+	return name, nil
+}
+
+func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	var req notificationChannelUpsertRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	p, ok := notify.Get(strings.TrimSpace(req.Type))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "不支持的通知渠道")
+		return
+	}
+	name, err := validateNotificationChannelName(req.Name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	proxyURL, err := normalizeChannelProxy(p, req.ProxyURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	cfg, secrets, err := notify.FilterMaps(p.Meta(), req.Config, req.Secrets)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	normCfg, normSecrets := p.Normalize(cfg, secrets)
+	if err := p.Validate(normCfg, normSecrets); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	ctx := r.Context()
+	s.notificationMu.Lock()
+	defer s.notificationMu.Unlock()
+	if err := s.ensureNotificationV2Locked(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_SAVE_FAILED", err.Error())
+		return
+	}
+	sortOrder := 0
+	if req.SortOrder != nil {
+		sortOrder = *req.SortOrder
+	} else if existing, err := s.store.ListNotificationChannels(ctx, s.cipher); err == nil {
+		sortOrder = len(existing)
+	}
+	now := time.Now().Unix()
+	rec := store.NotificationChannelRecord{
+		ID:        ulid.Make().String(),
+		Name:      name,
+		Type:      p.Meta().Type,
+		Enabled:   req.Enabled,
+		Config:    normCfg,
+		Secrets:   normSecrets,
+		Events:    cloneBoolMap(req.Events),
+		ProxyURL:  proxyURL,
+		SortOrder: sortOrder,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.store.CreateNotificationChannel(ctx, s.cipher, rec); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_SAVE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusCreated, publicNotificationChannel(rec, 0))
+}
+
+func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "缺少通知渠道 ID")
+		return
+	}
+	var req notificationChannelUpsertRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	ctx := r.Context()
+	s.notificationMu.Lock()
+	defer s.notificationMu.Unlock()
+	if err := s.ensureNotificationV2Locked(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_SAVE_FAILED", err.Error())
+		return
+	}
+	existing, err := s.store.GetNotificationChannel(ctx, s.cipher, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "NOTIFICATION_CHANNEL_NOT_FOUND", "通知渠道不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_READ_FAILED", err.Error())
+		return
+	}
+	reqType := strings.TrimSpace(req.Type)
+	if reqType != "" && reqType != existing.Type {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "不支持更改已有通知渠道的类型")
+		return
+	}
+	p, ok := notify.Get(existing.Type)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "不支持的通知渠道")
+		return
+	}
+	name, err := validateNotificationChannelName(req.Name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	proxyURL, err := normalizeChannelProxy(p, req.ProxyURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	cfg, secrets, err := notify.FilterMaps(p.Meta(), req.Config, req.Secrets)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	mergedSecrets, err := mergeNotificationSecrets(p, existing.Config, cfg, existing.Secrets, secrets, req.ClearSecrets)
+	if err != nil {
+		if errors.Is(err, notify.ErrSecretReentryRequired) {
+			writeError(w, http.StatusBadRequest, "NOTIFICATION_SECRET_REQUIRED", err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	normCfg, normSecrets := p.Normalize(cfg, mergedSecrets)
+	if err := p.Validate(normCfg, normSecrets); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	updated := existing
+	updated.Name = name
+	updated.Enabled = req.Enabled
+	updated.Config = normCfg
+	updated.Secrets = normSecrets
+	updated.Events = cloneBoolMap(req.Events)
+	updated.ProxyURL = proxyURL
+	if req.SortOrder != nil {
+		updated.SortOrder = *req.SortOrder
+	}
+	updated.UpdatedAt = time.Now().Unix()
+	if err := s.store.UpdateNotificationChannel(ctx, s.cipher, updated); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOTIFICATION_CHANNEL_NOT_FOUND", "通知渠道不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_SAVE_FAILED", err.Error())
+		return
+	}
+	pendingCount := 0
+	if counts, err := s.store.CountPendingNotificationDeliveriesByChannel(ctx); err == nil {
+		pendingCount = counts[updated.ID]
+	}
+	writeData(w, http.StatusOK, publicNotificationChannel(updated, pendingCount))
+}
+
+func (s *Server) handleDeleteNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "缺少通知渠道 ID")
+		return
+	}
+	ctx := r.Context()
+	s.notificationMu.Lock()
+	defer s.notificationMu.Unlock()
+	if err := s.ensureNotificationV2Locked(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_DELETE_FAILED", err.Error())
+		return
+	}
+	if err := s.store.DeleteNotificationChannel(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOTIFICATION_CHANNEL_NOT_FOUND", "通知渠道不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_CHANNEL_DELETE_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleTestSavedNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "缺少通知渠道 ID")
+		return
+	}
+	ctx := r.Context()
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
+		return
+	}
+	ch, err := s.store.GetNotificationChannel(ctx, s.cipher, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "NOTIFICATION_CHANNEL_NOT_FOUND", "通知渠道不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
+		return
+	}
+	testMsg := notify.BuildMessage("test-"+ulid.Make().String(), "test", string(notify.PhaseTest), "OpenSync 测试通知", "这是一条渠道测试消息", time.Now())
+	err = s.deliverToChannel(ctx, ch, testMsg)
+	errStr := ""
+	if err != nil {
+		errStr = notify.ClampErrorMessage(err.Error(), 256)
+	}
+	_ = s.store.RecordNotificationChannelHealth(ctx, ch.ID, err == nil, errStr, time.Now().Unix())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "NOTIFICATION_TEST_FAILED", errStr)
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{"ok": true, "channel": ch.ID, "message": "测试通知已发送"})
+}
+
+func (s *Server) handleTestDraftNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	var req notificationChannelDraftTestRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	p, ok := notify.Get(strings.TrimSpace(req.Type))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "不支持的通知渠道")
+		return
+	}
+	proxyURL, err := normalizeChannelProxy(p, req.ProxyURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
+		return
+	}
+	cfg, secrets, err := notify.FilterMaps(p.Meta(), req.Config, req.Secrets)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	ctx := r.Context()
+	if id := strings.TrimSpace(req.ID); id != "" {
+		if err := s.ensureNotificationV2(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
+			return
+		}
+		existing, err := s.store.GetNotificationChannel(ctx, s.cipher, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOTIFICATION_CHANNEL_NOT_FOUND", "通知渠道不存在")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
+			return
+		}
+		if existing.Type != p.Meta().Type {
+			writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", "不支持更改已有通知渠道的类型")
+			return
+		}
+		secrets, err = mergeNotificationSecrets(p, existing.Config, cfg, existing.Secrets, secrets, req.ClearSecrets)
+		if err != nil {
+			if errors.Is(err, notify.ErrSecretReentryRequired) {
+				writeError(w, http.StatusBadRequest, "NOTIFICATION_SECRET_REQUIRED", err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+			return
+		}
+	}
+	normCfg, normSecrets := p.Normalize(cfg, secrets)
+	if err := p.Validate(normCfg, normSecrets); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NOTIFICATION_CHANNEL", err.Error())
+		return
+	}
+	draft := store.NotificationChannelRecord{
+		ID:       strings.TrimSpace(req.ID),
+		Type:     p.Meta().Type,
+		Enabled:  true,
+		Config:   normCfg,
+		Secrets:  normSecrets,
+		ProxyURL: proxyURL,
+	}
+	testMsg := notify.BuildMessage("test-"+ulid.Make().String(), "test", string(notify.PhaseTest), "OpenSync 测试通知", "这是一条渠道测试消息", time.Now())
+	if err := s.deliverToChannel(ctx, draft, testMsg); err != nil {
+		writeError(w, http.StatusBadGateway, "NOTIFICATION_TEST_FAILED", notify.ClampErrorMessage(err.Error(), 256))
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{"ok": true, "channel": p.Meta().Type, "message": "测试通知已发送"})
 }
 
 func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) {
@@ -208,88 +709,119 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 	if channel == "" {
 		channel = "in_app"
 	}
+	ctx := r.Context()
 	if channel == "in_app" {
 		test := newAlert("test", ulid.Make().String(), "测试通知", "应用内通知已送达")
 		test.Status = "summary"
-		if err := s.store.SaveNotificationEvent(r.Context(), test, nil); err != nil {
+		if err := s.store.SaveNotificationEvent(ctx, test, nil); err != nil {
 			writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", "无法写入测试通知")
 			return
 		}
-	} else {
-		settings, err := s.loadNotificationSettings(r.Context())
-		if err == nil {
-			err = s.deliverNotification(r.Context(), channel, settings.Channels[channel], "test-"+ulid.Make().String(), "OpenSync 测试通知", "这是一条渠道测试消息")
-		}
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "NOTIFICATION_TEST_FAILED", err.Error())
-			return
-		}
+		writeData(w, http.StatusOK, map[string]any{"ok": true, "channel": channel, "message": "测试通知已发送"})
+		return
+	}
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
+		return
+	}
+	ch, err := s.store.GetNotificationChannel(ctx, s.cipher, channel)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "NOTIFICATION_CHANNEL_NOT_FOUND", "通知渠道不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
+		return
+	}
+	testMsg := notify.BuildMessage("test-"+ulid.Make().String(), "test", string(notify.PhaseTest), "OpenSync 测试通知", "这是一条渠道测试消息", time.Now())
+	err = s.deliverToChannel(ctx, ch, testMsg)
+	errStr := ""
+	if err != nil {
+		errStr = notify.ClampErrorMessage(err.Error(), 256)
+	}
+	_ = s.store.RecordNotificationChannelHealth(ctx, ch.ID, err == nil, errStr, time.Now().Unix())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "NOTIFICATION_TEST_FAILED", errStr)
+		return
 	}
 	writeData(w, http.StatusOK, map[string]any{"ok": true, "channel": channel, "message": "测试通知已发送"})
 }
 
-func (s *Server) loadNotificationSettings(ctx context.Context) (notificationSettings, error) {
-	raw, err := s.store.GetNotificationSettings(ctx)
+func (s *Server) handleListNotificationDeliveries(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_DELIVERIES_READ_FAILED", err.Error())
+		return
+	}
+	deliveries, err := s.store.ListNotificationDeliveries(ctx, 200)
 	if err != nil {
-		return notificationSettings{}, err
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_DELIVERIES_READ_FAILED", err.Error())
+		return
 	}
-	settings := notificationSettings{}
-	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
-		return notificationSettings{}, err
+	channels, err := s.store.ListNotificationChannels(ctx, s.cipher)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_DELIVERIES_READ_FAILED", err.Error())
+		return
 	}
-	if settings.Events == nil {
-		settings.Events = map[string]bool{}
+	names := make(map[string]string, len(channels))
+	for _, ch := range channels {
+		names[ch.ID] = ch.Name
 	}
-	if settings.Channels == nil {
-		settings.Channels = map[string]notificationChannel{}
+	items := make([]notificationDeliveryResponse, 0, len(deliveries))
+	for _, d := range deliveries {
+		items = append(items, notificationDeliveryResponse{
+			EventID:        d.EventID,
+			Channel:        d.Channel,
+			ChannelName:    names[d.Channel],
+			Phase:          d.Phase,
+			EventType:      d.EventType,
+			Title:          d.Title,
+			Message:        d.Message,
+			DueAt:          d.DueAt,
+			Attempts:       d.Attempts,
+			LastError:      d.LastError,
+			EventCreatedAt: d.EventCreatedAt,
+		})
 	}
-	for name, channel := range settings.Channels {
-		if channel.Credential != "" {
-			encoded, err := hex.DecodeString(channel.Credential)
-			if err != nil {
-				return notificationSettings{}, err
-			}
-			plain, err := s.cipher.Decrypt(encoded)
-			if err != nil {
-				return notificationSettings{}, err
-			}
-			channel.Credential = string(plain)
-			clear(plain)
-		}
-		settings.Channels[name] = channel
-	}
-	return settings, nil
+	writeData(w, http.StatusOK, items)
 }
 
-func (s *Server) saveNotificationSettings(ctx context.Context, settings notificationSettings) error {
-	stored := settings
-	stored.Channels = make(map[string]notificationChannel, len(settings.Channels))
-	for name, channel := range settings.Channels {
-		if channel.Credential != "" {
-			enc, err := s.cipher.Encrypt([]byte(channel.Credential))
-			if err != nil {
-				return err
-			}
-			channel.Credential = hex.EncodeToString(enc)
-		}
-		stored.Channels[name] = channel
+func (s *Server) handleRetryNotificationDeliveries(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EventID string `json:"event_id"`
+		Channel string `json:"channel"`
+		Phase   string `json:"phase"`
 	}
-	raw, err := json.Marshal(stored)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	retried, err := s.store.RetryNotificationDeliveries(
+		r.Context(),
+		strings.TrimSpace(req.EventID),
+		strings.TrimSpace(req.Channel),
+		strings.TrimSpace(req.Phase),
+	)
 	if err != nil {
-		return err
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_DELIVERIES_RETRY_FAILED", err.Error())
+		return
 	}
-	return s.store.SaveNotificationSettings(ctx, string(raw))
+	if retried > 0 {
+		select {
+		case s.notificationWake <- struct{}{}:
+		default:
+		}
+	}
+	writeData(w, http.StatusOK, map[string]int64{"retried": retried})
 }
 
-func publicNotificationSettings(settings notificationSettings) notificationSettingsResponse {
-	channels := make(map[string]map[string]any, len(settings.Channels))
-	for name, channel := range settings.Channels {
-		channels[name] = map[string]any{
-			"enabled": channel.Enabled, "configured": channel.Credential != "",
-			"sender": channel.Sender, "recipient": channel.Recipient, "address": channel.Address, "username": channel.Username,
-		}
+func (s *Server) handleClearNotificationDeliveries(w http.ResponseWriter, r *http.Request) {
+	cleared, err := s.store.ClearFailedNotificationDeliveries(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NOTIFICATION_DELIVERIES_CLEAR_FAILED", err.Error())
+		return
 	}
-	return notificationSettingsResponse{Enabled: settings.Enabled, Events: settings.Events, Channels: channels}
+	writeData(w, http.StatusOK, map[string]int64{"cleared": cleared})
 }
 
 func newAlert(eventType, key, title, message string) store.NotificationEvent {
@@ -297,14 +829,21 @@ func newAlert(eventType, key, title, message string) store.NotificationEvent {
 }
 
 func (s *Server) refreshPersistentAlerts(ctx context.Context) error {
-	settings, err := s.loadNotificationSettings(ctx)
+	if err := s.ensureNotificationV2(ctx); err != nil {
+		return err
+	}
+	settings, err := s.store.GetNotificationGlobalSettings(ctx)
 	if err != nil {
 		return err
 	}
-	return s.refreshPersistentAlertsWithSettings(ctx, settings)
+	channels, err := s.store.ListNotificationChannels(ctx, s.cipher)
+	if err != nil {
+		return err
+	}
+	return s.refreshPersistentAlertsWithSettings(ctx, settings, channels)
 }
 
-func (s *Server) refreshPersistentAlertsWithSettings(ctx context.Context, settings notificationSettings) error {
+func (s *Server) refreshPersistentAlertsWithSettings(ctx context.Context, settings store.NotificationGlobalSettings, channels []store.NotificationChannelRecord) error {
 	remotes, err := s.store.ListRemotes(ctx, s.cipher)
 	if err != nil {
 		return err
@@ -409,7 +948,7 @@ func (s *Server) refreshPersistentAlertsWithSettings(ctx context.Context, settin
 		alerts = append(alerts, summary)
 	}
 	for _, alert := range alerts {
-		if err := s.store.SaveNotificationEvent(ctx, alert, notificationChannels(settings, alert.EventType)); err != nil {
+		if err := s.store.SaveNotificationEvent(ctx, alert, resolveNotificationChannels(settings, channels, alert.EventType)); err != nil {
 			return err
 		}
 	}
@@ -594,6 +1133,7 @@ func (s *Server) handleGetAutomaticBackup(w http.ResponseWriter, r *http.Request
 			response.ChangedSinceBackup = s.configChanged(payload, settings.ConfigFingerprint)
 			if !manual.IncludeSettings {
 				payload.Settings = nil
+				payload.Notifications = nil
 			}
 			response.ChangedSinceExport = s.configChanged(payload, manual.Fingerprint)
 		}

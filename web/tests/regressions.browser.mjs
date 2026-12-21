@@ -42,14 +42,91 @@ test('1. GlobalSettingsModal preserves unsaved edits across refetches and cancel
   assert.equal(await page.evaluate(() => window.counters.savedCalls), 1);
 });
 
+const NOTIFICATION_PROVIDERS = [
+  {
+    type: 'dingtalk',
+    name: '钉钉机器人',
+    category: 'im',
+    description: '通过钉钉群自定义机器人发送通知',
+    supports_proxy: true,
+    default_proxy_mode: 'direct',
+    fields: [
+      { key: 'webhook_url', label: 'Webhook 地址', input_type: 'url', secret: false, required: true, placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=...', group: 'basic' },
+      { key: 'secret', label: '加签密钥', input_type: 'password', secret: true, required: false, group: 'security' },
+      { key: 'keyword', label: '自定义关键词', input_type: 'text', secret: false, required: false, group: 'security' },
+      {
+        key: 'msg_type',
+        label: '消息格式',
+        input_type: 'select',
+        secret: false,
+        required: false,
+        default_value: 'markdown',
+        options: [
+          { label: 'Markdown', value: 'markdown' },
+          { label: '纯文本', value: 'text' },
+        ],
+        group: 'advanced',
+      },
+    ],
+  },
+  {
+    type: 'telegram',
+    name: 'Telegram',
+    category: 'push',
+    description: '通过 Telegram Bot API 发送通知',
+    supports_proxy: true,
+    default_proxy_mode: 'inherit',
+    fields: [
+      { key: 'bot_token', label: 'Bot Token', input_type: 'password', secret: true, required: true, group: 'basic' },
+      { key: 'chat_id', label: 'Chat ID', input_type: 'text', secret: false, required: true, group: 'basic' },
+      { key: 'api_base_url', label: 'API 基础地址', input_type: 'url', secret: false, required: false, group: 'advanced' },
+    ],
+  },
+  {
+    type: 'webhook',
+    name: 'Webhook',
+    category: 'webhook',
+    description: '发送 JSON 请求到自定义 Webhook 地址',
+    supports_proxy: true,
+    default_proxy_mode: 'inherit',
+    fields: [
+      { key: 'url', label: 'Webhook 地址', input_type: 'url', secret: false, required: true, group: 'basic' },
+      {
+        key: 'method',
+        label: '请求方法',
+        input_type: 'select',
+        secret: false,
+        required: false,
+        default_value: 'POST',
+        options: [
+          { label: 'POST', value: 'POST' },
+          { label: 'PUT', value: 'PUT' },
+        ],
+        group: 'advanced',
+      },
+      { key: 'signing_secret', label: '签名密钥', input_type: 'password', secret: true, required: false, group: 'security' },
+      { key: 'auth_header', label: '认证请求头', input_type: 'password', secret: true, required: false, group: 'security' },
+    ],
+  },
+];
+
 test('2. GlobalSettingsModal keeps NotificationSettingsPanel edits across tabs and guards footer & close', async (t) => {
   const saveGate = Promise.withResolvers();
-  let savedNotifications = { enabled: false, events: {}, channels: {} };
+  let savedNotifications = { enabled: false, events: {} };
   let settingsPuts = 0;
   const page = await setup(t, async (req, path) => {
     if (path.endsWith('/settings')) {
       if (req.method() === 'PUT') settingsPuts += 1;
       return { json: { data: { bandwidth_up_kbps: 0 } } };
+    }
+    if (path.endsWith('/notification-providers')) {
+      return { json: { data: NOTIFICATION_PROVIDERS } };
+    }
+    if (path.endsWith('/notification-channels')) {
+      return { json: { data: [] } };
+    }
+    if (path.endsWith('/notification-deliveries')) {
+      return { json: { data: [] } };
     }
     if (path.endsWith('/notification-settings')) {
       if (req.method() === 'PUT') {
@@ -100,53 +177,225 @@ test('2. GlobalSettingsModal keeps NotificationSettingsPanel edits across tabs a
   assert.equal(settingsPuts, 0);
 });
 
-test('3. NotificationSettingsPanel recomputes dirty when edits are reverted and re-enables test button', async (t) => {
-  const page = await setup(t, (_, path) => {
+test('3. NotificationSettingsPanel v2 manages global dirty state, channel CRUD, draft test, secret clearing, and delivery actions', async (t) => {
+  const draftTestPayloads = [];
+  const createPayloads = [];
+  const updatePayloads = [];
+  const deletedIds = [];
+  const retryPayloads = [];
+  let clearDeliveriesCalls = 0;
+
+  let channels = [];
+  let deliveries = [
+    {
+      event_id: 'evt-1',
+      channel: 'ch-legacy',
+      channel_name: '旧推送渠道',
+      phase: 'alert',
+      event_type: 'remote_error',
+      title: '云端连接异常告警',
+      message: 'remote unreachable',
+      due_at: 0,
+      attempts: 3,
+      last_error: 'HTTP 502 Bad Gateway',
+      event_created_at: 1700000000,
+    },
+  ];
+
+  const page = await setup(t, (req, path) => {
+    const method = req.method();
+    if (path.endsWith('/notification-providers')) {
+      return { json: { data: NOTIFICATION_PROVIDERS } };
+    }
     if (path.endsWith('/notification-settings')) {
       return {
         json: {
           data: {
             enabled: true,
             events: { task_error: false },
-            channels: { webhook: { enabled: true, configured: true } },
           },
         },
       };
+    }
+    if (path.endsWith('/notification-channels/test') && method === 'POST') {
+      draftTestPayloads.push(req.postDataJSON());
+      return { json: { data: { ok: true, channel: 'dingtalk', message: '钉钉测试消息已发送' } } };
+    }
+    if (path.endsWith('/notification-channels')) {
+      if (method === 'POST') {
+        const body = req.postDataJSON();
+        createPayloads.push(body);
+        const created = {
+          id: 'ch-ding-1',
+          name: body.name,
+          type: body.type,
+          enabled: body.enabled,
+          config: body.config,
+          secret_status: { secret: Boolean(body.secrets?.secret) },
+          events: body.events,
+          proxy_url: body.proxy_url,
+          sort_order: 1,
+          last_success_at: 0,
+          last_error_at: 0,
+          last_error: '',
+          pending_count: 0,
+          created_at: 1700000100,
+          updated_at: 1700000100,
+        };
+        channels = [created];
+        return { json: { data: created } };
+      }
+      return { json: { data: channels } };
+    }
+    if (path.includes('/notification-channels/')) {
+      const id = decodeURIComponent(path.split('/notification-channels/')[1]);
+      if (method === 'PUT') {
+        const body = req.postDataJSON();
+        updatePayloads.push({ id, body });
+        const existing = channels.find((c) => c.id === id);
+        const nextSecretStatus = { ...(existing?.secret_status ?? {}) };
+        for (const key of body.clear_secrets ?? []) {
+          nextSecretStatus[key] = false;
+        }
+        if (body.secrets) {
+          for (const [key, value] of Object.entries(body.secrets)) {
+            if (value) nextSecretStatus[key] = true;
+          }
+        }
+        const updated = {
+          ...existing,
+          name: body.name,
+          type: body.type,
+          enabled: body.enabled,
+          config: body.config,
+          secret_status: nextSecretStatus,
+          events: body.events,
+          proxy_url: body.proxy_url,
+          sort_order: body.sort_order ?? existing.sort_order,
+          updated_at: 1700000200,
+        };
+        channels = channels.map((c) => (c.id === id ? updated : c));
+        return { json: { data: updated } };
+      }
+      if (method === 'DELETE') {
+        deletedIds.push(id);
+        channels = channels.filter((c) => c.id !== id);
+        return { json: { data: { deleted: true } } };
+      }
+    }
+    if (path.endsWith('/notification-deliveries/retry') && method === 'POST') {
+      retryPayloads.push(req.postDataJSON());
+      return { json: { data: { retried: deliveries.length } } };
+    }
+    if (path.endsWith('/notification-deliveries')) {
+      if (method === 'DELETE') {
+        clearDeliveriesCalls += 1;
+        const cleared = deliveries.length;
+        deliveries = [];
+        return { json: { data: { cleared } } };
+      }
+      return { json: { data: deliveries } };
     }
   });
 
   await page.evaluate(() => window.show('notifications'));
   const enabledSwitch = page.getByLabel('启用站外通知');
-  const testWebhookBtn = page.getByRole('button', { name: '发送测试通知' }).first();
   const saveBtn = page.getByRole('button', { name: '保存通知设置' });
   await enabledSwitch.waitFor();
 
-  assert.equal(await testWebhookBtn.isDisabled(), false);
+  // Global dirty tracking recomputes back to clean when reverted
   assert.equal(await saveBtn.isDisabled(), true);
-
-  // Toggle switch off and back on
   await enabledSwitch.click();
-  assert.equal(await testWebhookBtn.isDisabled(), true);
   assert.equal(await saveBtn.isDisabled(), false);
-
   await enabledSwitch.click();
-  assert.equal(await testWebhookBtn.isDisabled(), false);
   assert.equal(await saveBtn.isDisabled(), true);
 
-  // Toggle event checkbox on and back off
   const taskErrorCheckbox = page.getByText('同步失败', { exact: true });
   await taskErrorCheckbox.click();
-  assert.equal(await testWebhookBtn.isDisabled(), true);
+  assert.equal(await saveBtn.isDisabled(), false);
   await taskErrorCheckbox.click();
-  assert.equal(await testWebhookBtn.isDisabled(), false);
-
-  // Type and clear webhook credential
-  const webhookInput = page.getByLabel('Webhook 地址').first();
-  await webhookInput.fill('https://example.invalid/hook');
-  assert.equal(await testWebhookBtn.isDisabled(), true);
-  await webhookInput.fill('');
-  assert.equal(await testWebhookBtn.isDisabled(), false);
   assert.equal(await saveBtn.isDisabled(), true);
+
+  // Add a new DingTalk channel and run draft test before saving
+  await page.getByRole('button', { name: '添加推送渠道' }).click();
+  const modal = page.getByRole('dialog');
+  await modal.getByRole('button', { name: /钉钉机器人/ }).click();
+
+  const webhookUrl = 'https://oapi.dingtalk.com/robot/send?access_token=test-token';
+  await modal.getByLabel('Webhook 地址').fill(webhookUrl);
+  await modal.getByLabel('加签密钥').fill('SEC-test');
+
+  await modal.getByRole('button', { name: '发送测试消息' }).click();
+  await modal.getByText('钉钉测试消息已发送', { exact: true }).waitFor();
+  assert.equal(draftTestPayloads.length, 1);
+  assert.deepEqual(draftTestPayloads[0], {
+    type: 'dingtalk',
+    config: { webhook_url: webhookUrl, keyword: '', msg_type: 'markdown' },
+    secrets: { secret: 'SEC-test' },
+    proxy_url: 'direct',
+  });
+  // Modal must remain open after draft test
+  assert.equal(await modal.getByRole('button', { name: '添加渠道' }).isVisible(), true);
+
+  const waitForDialogClosed = () =>
+    page.waitForFunction(() =>
+      Array.from(document.querySelectorAll('[role="dialog"]')).every((el) =>
+        el.classList.contains('semi-modal-content-animate-hide'),
+      ),
+    );
+
+  // Save channel and verify tags in channel list
+  await modal.getByRole('button', { name: '添加渠道' }).click();
+  await waitForDialogClosed();
+  assert.equal(createPayloads.length, 1);
+  assert.equal(createPayloads[0].type, 'dingtalk');
+  assert.equal(createPayloads[0].events, null);
+  assert.equal(createPayloads[0].proxy_url, 'direct');
+  assert.deepEqual(createPayloads[0].secrets, { secret: 'SEC-test' });
+
+  await page.getByText('跟随全局', { exact: true }).waitFor();
+  await page.getByText('直连', { exact: true }).waitFor();
+
+  // Inline enable toggle sends PUT without secrets
+  const channelSwitch = page.getByLabel('启用钉钉机器人');
+  assert.equal(await channelSwitch.getAttribute('aria-checked'), 'true');
+  await channelSwitch.click();
+  await page.waitForFunction(
+    () => document.querySelector('[aria-label="启用钉钉机器人"]')?.getAttribute('aria-checked') === 'false',
+  );
+  assert.equal(updatePayloads.length, 1);
+  assert.equal(updatePayloads[0].id, 'ch-ding-1');
+  assert.equal(updatePayloads[0].body.enabled, false);
+  assert.equal('secrets' in updatePayloads[0].body, false);
+
+  // Edit channel and clear optional saved secret
+  await page.getByRole('button', { name: '编辑' }).click();
+  const editModal = page.getByRole('dialog');
+  await editModal.getByRole('button', { name: '清除已保存密钥' }).click();
+  await editModal.getByText('保存后将清除已保存的密钥', { exact: true }).waitFor();
+  await editModal.getByRole('button', { name: '保存渠道' }).click();
+  await waitForDialogClosed();
+  assert.equal(updatePayloads.length, 2);
+  assert.deepEqual(updatePayloads[1].body.clear_secrets, ['secret']);
+  assert.equal('secrets' in updatePayloads[1].body, false);
+
+  // Delete channel via confirm modal
+  await page.getByRole('button', { name: '删除' }).click();
+  const confirmDialog = page.getByRole('dialog').filter({ hasText: '删除推送渠道' });
+  await confirmDialog.waitFor();
+  await confirmDialog.getByRole('button', { name: '删除' }).click();
+  await page.getByText('尚未配置站外推送渠道', { exact: true }).waitFor();
+  assert.deepEqual(deletedIds, ['ch-ding-1']);
+
+  // Failed delivery retry and clear actions
+  await page.getByText('云端连接异常告警', { exact: true }).waitFor();
+  await page.getByText('HTTP 502 Bad Gateway', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '全部重试' }).click();
+  await page.getByText('已重新入队 1 条投递', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '清除记录' }).click();
+  await page.getByText('待重试与失败投递', { exact: true }).waitFor({ state: 'detached' });
+  assert.deepEqual(retryPayloads, [{}]);
+  assert.equal(clearDeliveriesCalls, 1);
 });
 
 test('4. ConnectionSettingsTab keeps partial edits and preserves concurrent unedited remote updates', async (t) => {

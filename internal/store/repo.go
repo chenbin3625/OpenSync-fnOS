@@ -1112,6 +1112,12 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t SyncTask) error {
 // ImportConfig inserts restored remotes and tasks, and optionally replaces global settings,
 // in a single transaction so a failed import leaves no partial configuration behind.
 func (s *Store) ImportConfig(ctx context.Context, cipher *config.Cipher, remotes []Remote, tasks []SyncTask, settings *config.AppSettings, resetTaskIDs []string) error {
+	return s.ImportConfigWithNotifications(ctx, cipher, remotes, tasks, settings, resetTaskIDs, nil)
+}
+
+// ImportConfigWithNotifications inserts restored remotes and tasks, and optionally replaces
+// global settings and v2 notification settings/channels, in a single transaction.
+func (s *Store) ImportConfigWithNotifications(ctx context.Context, cipher *config.Cipher, remotes []Remote, tasks []SyncTask, settings *config.AppSettings, resetTaskIDs []string, notifBundle *NotificationBackupBundle) error {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin config import: %w", err)
@@ -1130,6 +1136,22 @@ func (s *Store) ImportConfig(ctx context.Context, cipher *config.Cipher, remotes
 	if settings != nil {
 		if err := saveSettingsAndResetTasksTx(ctx, tx, *settings, resetTaskIDs); err != nil {
 			return fmt.Errorf("import settings: %w", err)
+		}
+	}
+	if notifBundle != nil {
+		if err := saveNotificationGlobalSettingsTx(ctx, tx, notifBundle.Global); err != nil {
+			return fmt.Errorf("import notification global settings: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM notification_deliveries WHERE due_at > 0;`); err != nil {
+			return fmt.Errorf("clear pending notification deliveries: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM notification_channels;`); err != nil {
+			return fmt.Errorf("clear notification channels: %w", err)
+		}
+		for _, ch := range notifBundle.Channels {
+			if err := insertNotificationChannelTx(ctx, tx, cipher, ch, false); err != nil {
+				return fmt.Errorf("import notification channel %q: %w", ch.ID, err)
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

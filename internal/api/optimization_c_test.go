@@ -262,9 +262,20 @@ func TestTransferSpaceTriggersLocalNotification(t *testing.T) {
 	if err := db.CreateTask(ctx, store.SyncTask{ID: taskID, RemoteID: "notice-remote", LocalPath: allowed, Mode: "download_only", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.saveNotificationSettings(ctx, notificationSettings{
-		Enabled: true, Events: map[string]bool{"capacity": true},
-		Channels: map[string]notificationChannel{"webhook": {Enabled: true, Credential: "http://127.0.0.1/mock-webhook"}},
+	if err := db.SaveNotificationGlobalSettings(ctx, store.NotificationGlobalSettings{
+		SchemaVersion: 2,
+		Enabled:       true,
+		Events:        map[string]bool{"capacity": true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateNotificationChannel(ctx, cipher, store.NotificationChannelRecord{
+		ID:      "webhook",
+		Name:    "Webhook",
+		Type:    "webhook",
+		Enabled: true,
+		Config:  map[string]string{"method": "POST"},
+		Secrets: map[string]string{"url": "http://127.0.0.1/mock-webhook"},
 	}); err != nil {
 		t.Fatal(err)
 	}

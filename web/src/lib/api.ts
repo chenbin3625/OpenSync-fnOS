@@ -1025,6 +1025,9 @@ export interface ConfigImportPlan {
   tasks: ConfigImportTaskPlan[];
   has_settings: boolean;
   settings_imported: boolean;
+  has_notifications?: boolean;
+  notification_channel_count?: number;
+  notifications_imported?: boolean;
 }
 
 export interface ConfigImportPayload {
@@ -1034,6 +1037,7 @@ export interface ConfigImportPayload {
   task_ids?: string[];
   local_path_overrides?: Record<string, string>;
   import_settings?: boolean;
+  import_notifications?: boolean;
 }
 
 export type AuditItemStatus = 'match' | 'mismatch' | 'unverifiable' | 'skipped' | 'error';
