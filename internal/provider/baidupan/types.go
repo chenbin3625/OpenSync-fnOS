@@ -28,6 +28,7 @@ const (
 	DefaultUserAgent          = "pan.baidu.com"
 
 	DefaultListLimit         = 1000
+	DefaultListPageTimeout   = 2 * time.Minute
 	DefaultUploadConcurrency = 3
 	MaxUploadConcurrency     = 32
 	DefaultCacheTTL          = 30 * time.Second

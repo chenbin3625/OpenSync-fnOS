@@ -2088,3 +2088,86 @@ func TestErrorClassificationAndPacerRateLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestListDirPageTimeoutResetsPerPage(t *testing.T) {
+	t.Parallel()
+
+	const pageSize = DefaultListLimit
+	const total = pageSize + 5
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/2.0/xpan/file" || r.URL.Query().Get("method") != "list" {
+			http.NotFound(w, r)
+			return
+		}
+		// Each page takes longer than half the per-page timeout, so the whole
+		// listing exceeds one timeout even though every page is within it.
+		time.Sleep(70 * time.Millisecond)
+		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		end := start + limit
+		if end > total {
+			end = total
+		}
+		items := make([]map[string]any, 0, end-start)
+		for i := start; i < end; i++ {
+			items = append(items, map[string]any{
+				"fs_id":           20000 + i,
+				"path":            fmt.Sprintf("/big/dir-%05d", i),
+				"server_filename": fmt.Sprintf("dir-%05d", i),
+				"isdir":           1,
+				"server_mtime":    1700000000,
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": items})
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(provider.BaiduPanOptions{
+		AccessToken: "tok",
+		RootPath:    "/big",
+		APIBaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+	c.listPageTimeout = 100 * time.Millisecond
+
+	entries, err := c.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List failed across multiple pages: %v", err)
+	}
+	if len(entries) != total {
+		t.Fatalf("List len = %d, want %d", len(entries), total)
+	}
+}
+
+func TestListDirSinglePageTimeoutFails(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": []any{}})
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(provider.BaiduPanOptions{
+		AccessToken: "tok",
+		RootPath:    "/big",
+		APIBaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+	c.listPageTimeout = 40 * time.Millisecond
+
+	_, err = c.List(context.Background(), "")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("List error = %v, want context.DeadlineExceeded", err)
+	}
+}

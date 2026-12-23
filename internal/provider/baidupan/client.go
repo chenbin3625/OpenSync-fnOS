@@ -30,6 +30,7 @@ type Client struct {
 	uploadConcurrency    int
 	userAgent            string
 	rateLimitQPS         float64
+	listPageTimeout      time.Duration
 	pacer                *provider.AdaptivePacer
 	onTokenUpdate        func(accessToken, refreshToken string, expiresAt time.Time)
 	session              *provider.BaiduPanSession
@@ -178,6 +179,7 @@ func NewClient(opts provider.BaiduPanOptions) (*Client, error) {
 		uploadConcurrency:    conc,
 		userAgent:            ua,
 		rateLimitQPS:         qps,
+		listPageTimeout:      DefaultListPageTimeout,
 		pacer:                pacer,
 		onTokenUpdate:        opts.OnTokenUpdate,
 		session:              session,
@@ -429,9 +431,9 @@ func (c *Client) listDirAbs(ctx context.Context, absDir string) ([]baiduFile, er
 	c.cache.mu.Unlock()
 
 	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		entries, err := c.fetchDirAbs(fetchCtx, absDir)
+		// Each page has its own timeout inside fetchDirAbs, so large directories
+		// are not cut off by a single deadline covering the whole listing.
+		entries, err := c.fetchDirAbs(context.WithoutCancel(ctx), absDir)
 		c.cache.mu.Lock()
 		if c.cache.inFlight[absDir] == flight {
 			delete(c.cache.inFlight, absDir)
@@ -459,17 +461,25 @@ func (c *Client) fetchDirAbs(ctx context.Context, absDir string) ([]baiduFile, e
 	const maxListPages = 10000
 	start := 0
 	limit := DefaultListLimit
+	pageTimeout := c.listPageTimeout
+	if pageTimeout <= 0 {
+		pageTimeout = DefaultListPageTimeout
+	}
 	var all []baiduFile
 
 	for page := 0; page < maxListPages; page++ {
+		// Reset the timeout on every page so large directories can finish as
+		// long as each individual page responds in time.
+		pageCtx, cancel := context.WithTimeout(ctx, pageTimeout)
 		var resp listResp
-		_, err := c.doXpanGet(ctx, "/rest/2.0/xpan/file", map[string]string{
+		_, err := c.doXpanGet(pageCtx, "/rest/2.0/xpan/file", map[string]string{
 			"method": "list",
 			"dir":    absDir,
 			"start":  strconv.Itoa(start),
 			"limit":  strconv.Itoa(limit),
 			"web":    "web",
 		}, &resp)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
