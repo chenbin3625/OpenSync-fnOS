@@ -153,7 +153,7 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 	handler := srv.Handler()
 	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
 
-	// 1. Default setting must be 7 days (168h).
+	// 1. Default setting must be 30 days (720h).
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/system/settings", nil))
 	if rec.Code != http.StatusOK {
@@ -165,11 +165,11 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode GET settings: %v", err)
 	}
-	if resp.Data.FullRescanIntervalDays != 7 {
-		t.Fatalf("default full_rescan_interval_days = %d, want 7", resp.Data.FullRescanIntervalDays)
+	if resp.Data.FullRescanIntervalDays != 30 {
+		t.Fatalf("default full_rescan_interval_days = %d, want 30", resp.Data.FullRescanIntervalDays)
 	}
-	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 168*time.Hour {
-		t.Fatalf("default GlobalFullRescanInterval = %v, want 168h", got)
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 30*24*time.Hour {
+		t.Fatalf("default GlobalFullRescanInterval = %v, want 720h", got)
 	}
 
 	// 2. Updating to 14 days persists and propagates to StoreEngineAdapter.
@@ -182,14 +182,14 @@ func TestGlobalFullRescanIntervalSettingsAPI(t *testing.T) {
 		t.Fatalf("updated GlobalFullRescanInterval = %v, want 336h", got)
 	}
 
-	// 3. Invalid/out-of-range values are normalized (0 -> 7, 999 -> 365).
+	// 3. Invalid/out-of-range values are normalized (0 -> 30, 999 -> 365).
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/system/settings", strings.NewReader(`{"full_rescan_interval_days":0}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT settings 0 failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 168*time.Hour {
-		t.Fatalf("zero normalized GlobalFullRescanInterval = %v, want 168h", got)
+	if got := adapter.GlobalFullRescanInterval(context.Background()); got != 30*24*time.Hour {
+		t.Fatalf("zero normalized GlobalFullRescanInterval = %v, want 720h", got)
 	}
 
 	rec = httptest.NewRecorder()

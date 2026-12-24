@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chenbin3625/OpenSync-fnOS/internal/engine"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/provider"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/store"
 )
@@ -232,6 +233,37 @@ func TestRemoteCapabilitiesFallBackToDriverDefaults(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/remotes/missing/capabilities", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("missing remote status = %d", rec.Code)
+	}
+}
+
+func TestCapabilityReportMirrorTasksUseDeltaInterval(t *testing.T) {
+	rem := store.Remote{ID: "rem-od", Driver: string(provider.DriverOneDrive), PollingIntervalSec: 1800}
+	caps := provider.DefaultCapabilities(provider.DriverOneDrive)
+	if !caps.SupportsDelta {
+		t.Fatal("onedrive should support delta")
+	}
+	tasks := []store.SyncTask{
+		{ID: "mirror-up", Mode: string(engine.ModeMirrorUpload), ScanIntervalSec: 2400, DeltaIntervalSec: 300, Enabled: true},
+		{ID: "mirror-down", Mode: string(engine.ModeMirrorDownload), ScanIntervalSec: 3600, DeltaIntervalSec: 600, Enabled: true},
+	}
+	report := buildCapabilityReport(rem, provider.DriverOneDrive, caps, tasks, 7*24*time.Hour)
+	// Mirror tasks discover remote changes through delta, so the slowest delta
+	// interval (600s) bounds the delay instead of the slower scan intervals.
+	if report.RemoteDetectDelaySec != 600 {
+		t.Fatalf("mirror detect delay = %d, want slowest delta interval 600", report.RemoteDetectDelaySec)
+	}
+	if d := capabilityItemByKey(t, report, "delta"); !strings.Contains(d.Impact, "每 10 分钟拉取一次增量变更") {
+		t.Fatalf("mirror delta item = %+v", d)
+	}
+
+	// Compression disables delta for that task, so its scan interval applies.
+	tasks = append(tasks, store.SyncTask{
+		ID: "mirror-compressed", Mode: string(engine.ModeMirrorUpload), CompressionEnabled: true,
+		ScanIntervalSec: 7200, DeltaIntervalSec: 60, Enabled: true,
+	})
+	report = buildCapabilityReport(rem, provider.DriverOneDrive, caps, tasks, 7*24*time.Hour)
+	if report.RemoteDetectDelaySec != 7200 {
+		t.Fatalf("compressed mirror detect delay = %d, want scan interval 7200", report.RemoteDetectDelaySec)
 	}
 }
 

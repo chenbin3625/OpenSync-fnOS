@@ -615,6 +615,7 @@ func (a *StoreEngineAdapter) LoadLocalTree(ctx context.Context, taskID string) (
 			HashAlgo:   r.HashAlgo,
 			Hash:       r.Hash,
 			SnapshotID: r.SnapshotID,
+			Skipped:    r.Skipped,
 		}
 	}
 	return out, nil
@@ -691,6 +692,7 @@ func localTreeRow(taskID string, gen int64, e engine.LocalEntry) store.TreeLocal
 		Hash:       e.Hash,
 		SnapshotID: e.SnapshotID,
 		ScanGen:    gen,
+		Skipped:    e.Skipped,
 	}
 }
 
@@ -739,6 +741,7 @@ func (a *StoreEngineAdapter) LoadRemoteTree(ctx context.Context, taskID string) 
 			HashAlgo:       r.HashAlgo,
 			Hash:           r.Hash,
 			ETag:           r.ETag,
+			Skipped:        r.Skipped,
 		}
 	}
 	return out, nil
@@ -759,6 +762,7 @@ func remoteTreeRow(taskID string, gen int64, e engine.RemoteEntry) store.TreeRem
 		Hash:           e.Hash,
 		ETag:           e.ETag,
 		ScanGen:        gen,
+		Skipped:        e.Skipped,
 	}
 }
 

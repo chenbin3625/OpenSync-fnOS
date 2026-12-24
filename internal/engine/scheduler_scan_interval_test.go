@@ -13,8 +13,11 @@ func TestTaskFullScanIntervalOverride(t *testing.T) {
 		t.Fatalf("inherited full scan interval = %v, want %v", got, global)
 	}
 	inheritZero := &taskRuntime{spec: TaskSpec{}}
-	if got := inheritZero.effectiveFullScanInterval(0); got != defaultFullRescanInterval {
-		t.Fatalf("default full scan interval = %v, want %v", got, defaultFullRescanInterval)
+	if want := 30 * 24 * time.Hour; defaultFullRescanInterval != want {
+		t.Fatalf("defaultFullRescanInterval = %v, want 30-day default %v", defaultFullRescanInterval, want)
+	}
+	if got := inheritZero.effectiveFullScanInterval(0); got != 30*24*time.Hour {
+		t.Fatalf("default full scan interval = %v, want 30 days", got)
 	}
 
 	override := &taskRuntime{spec: TaskSpec{FullScanIntervalSec: 3600}}

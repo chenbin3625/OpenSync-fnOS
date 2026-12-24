@@ -250,7 +250,7 @@ func TestWatchDeltaDoesNotResetFullScanClock(t *testing.T) {
 	if !recorded.Equal(lastFull) {
 		t.Error("watch-triggered delta updated the full reconciliation time")
 	}
-	// 1 hour elapsed is well within the 3-day default full-rescan interval, so delta stays active.
+	// 1 hour elapsed is well within the 30-day default full-rescan interval, so delta stays active.
 	scheduler.mu.Lock()
 	scheduler.tasks["delta"].lastFullAt = time.Now().Add(-time.Hour)
 	scheduler.mu.Unlock()
@@ -263,11 +263,11 @@ func TestWatchDeltaDoesNotResetFullScanClock(t *testing.T) {
 	select {
 	case <-deltaRan:
 	default:
-		t.Fatal("watch run unexpectedly triggered full reconciliation before 3-day interval elapsed")
+		t.Fatal("watch run unexpectedly triggered full reconciliation before 30-day interval elapsed")
 	}
-	// Once past the 3-day full-rescan interval, reconciliation must force a full BFS instead of delta.
+	// Once past the 30-day default full-rescan interval, reconciliation must force a full BFS instead of delta.
 	scheduler.mu.Lock()
-	scheduler.tasks["delta"].lastFullAt = time.Now().Add(-4 * 24 * time.Hour)
+	scheduler.tasks["delta"].lastFullAt = time.Now().Add(-(defaultFullRescanInterval + 24*time.Hour))
 	scheduler.mu.Unlock()
 	if err := scheduler.RunNow(ctx, "delta", TriggerWatch); err != nil {
 		t.Fatal(err)

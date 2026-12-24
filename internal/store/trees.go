@@ -52,6 +52,7 @@ type TreeLocalRow struct {
 	SnapshotID string `json:"snapshot_id,omitempty"`
 	ScanGen    int64  `json:"scan_gen"`
 	Dirty      bool   `json:"dirty"`
+	Skipped    bool   `json:"skipped"`
 }
 
 // TreeRemoteRow maps directly to a row in the tree_remote table.
@@ -69,6 +70,7 @@ type TreeRemoteRow struct {
 	Hash           string `json:"hash"`
 	ETag           string `json:"etag"`
 	ScanGen        int64  `json:"scan_gen"`
+	Skipped        bool   `json:"skipped"`
 }
 
 // TaskRuntimeState bundles a SyncTask with its incremental cursor and scan generation counters.
@@ -135,7 +137,7 @@ const upsertBaselineSQL = upsertBaselinePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 const upsertLocalTreePrefix = `
 	INSERT INTO tree_local(
 		task_id, rel_path, raw_rel_path, parent_path, entry_type, size, mtime_ns,
-		dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty
+		dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty, skipped
 	) VALUES `
 
 const upsertLocalTreeSuffix = `
@@ -151,15 +153,16 @@ const upsertLocalTreeSuffix = `
 		hash         = excluded.hash,
 		snapshot_id  = excluded.snapshot_id,
 		scan_gen     = excluded.scan_gen,
-		dirty        = excluded.dirty;
+		dirty        = excluded.dirty,
+		skipped      = excluded.skipped;
 `
 
-const upsertLocalTreeSQL = upsertLocalTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsertLocalTreeSuffix
+const upsertLocalTreeSQL = upsertLocalTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsertLocalTreeSuffix
 
 const upsertRemoteTreePrefix = `
 	INSERT INTO tree_remote(
 		task_id, rel_path, raw_rel_path, parent_path, entry_type, remote_id, remote_parent_id,
-		size, mtime_ns, hash_algo, hash, etag, scan_gen
+		size, mtime_ns, hash_algo, hash, etag, scan_gen, skipped
 	) VALUES `
 
 const upsertRemoteTreeSuffix = `
@@ -174,15 +177,16 @@ const upsertRemoteTreeSuffix = `
 		hash_algo        = excluded.hash_algo,
 		hash             = excluded.hash,
 		etag             = excluded.etag,
-		scan_gen         = excluded.scan_gen;
+		scan_gen         = excluded.scan_gen,
+		skipped          = excluded.skipped;
 `
 
-const upsertRemoteTreeSQL = upsertRemoteTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsertRemoteTreeSuffix
+const upsertRemoteTreeSQL = upsertRemoteTreePrefix + `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` + upsertRemoteTreeSuffix
 
 var (
 	upsertBaselineBatchSQL   = buildMultiRowUpsertSQL(upsertBaselinePrefix, 17, multiRowUpsertBatchSize, upsertBaselineSuffix)
-	upsertLocalTreeBatchSQL  = buildMultiRowUpsertSQL(upsertLocalTreePrefix, 14, multiRowUpsertBatchSize, upsertLocalTreeSuffix)
-	upsertRemoteTreeBatchSQL = buildMultiRowUpsertSQL(upsertRemoteTreePrefix, 13, multiRowUpsertBatchSize, upsertRemoteTreeSuffix)
+	upsertLocalTreeBatchSQL  = buildMultiRowUpsertSQL(upsertLocalTreePrefix, 15, multiRowUpsertBatchSize, upsertLocalTreeSuffix)
+	upsertRemoteTreeBatchSQL = buildMultiRowUpsertSQL(upsertRemoteTreePrefix, 14, multiRowUpsertBatchSize, upsertRemoteTreeSuffix)
 
 	deleteBaselineBatchSQL   = buildBatchDeleteSQL("tree_baseline", batchDeleteChunkSize)
 	deleteLocalTreeBatchSQL  = buildBatchDeleteSQL("tree_local", batchDeleteChunkSize)
@@ -331,6 +335,7 @@ func appendLocalTreeUpsertArgs(dst []any, taskID string, scanGen int64, row *Tre
 		row.SnapshotID,
 		scanGen,
 		boolToInt(row.Dirty),
+		boolToInt(row.Skipped),
 	)
 }
 
@@ -353,6 +358,7 @@ func appendRemoteTreeUpsertArgs(dst []any, taskID string, scanGen int64, row *Tr
 		row.Hash,
 		row.ETag,
 		gen,
+		boolToInt(row.Skipped),
 	)
 }
 
@@ -1469,7 +1475,7 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 
 	rows, err := s.readDB.QueryContext(ctx, `
 			SELECT rel_path, raw_rel_path, parent_path, entry_type, size, mtime_ns,
-			       dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty
+			       dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty, skipped
 		FROM tree_local WHERE task_id = ?;
 	`, taskID)
 	if err != nil {
@@ -1481,10 +1487,10 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 	parentIntern := make(map[string]string)
 	var row TreeLocalRow
 	var dev, ino int64
-	var dirtyFlag int
+	var dirtyFlag, skippedFlag int
 	dest := []any{
 		&row.RelPath, &row.RawRelPath, &row.ParentPath, &row.EntryType, &row.Size, &row.ModTimeNs,
-		&dev, &ino, &row.HashAlgo, &row.Hash, &row.SnapshotID, &row.ScanGen, &dirtyFlag,
+		&dev, &ino, &row.HashAlgo, &row.Hash, &row.SnapshotID, &row.ScanGen, &dirtyFlag, &skippedFlag,
 	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
@@ -1497,13 +1503,14 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 		row.Dev = uint64(dev)
 		row.Ino = uint64(ino)
 		row.Dirty = dirtyFlag != 0
+		row.Skipped = skippedFlag != 0
 		res[row.RelPath] = row
 	}
 	return res, rows.Err()
 }
 
 func upsertLocalTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeLocalRow) error {
-	return upsertChunkTx(ctx, tx, "tree_local", 14, upsertLocalTreeBatchSQL, upsertLocalTreeSQL, chunk,
+	return upsertChunkTx(ctx, tx, "tree_local", 15, upsertLocalTreeBatchSQL, upsertLocalTreeSQL, chunk,
 		func(dst []any, row *TreeLocalRow) []any {
 			return appendLocalTreeUpsertArgs(dst, taskID, scanGen, row)
 		},
@@ -1621,7 +1628,7 @@ func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]T
 
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT rel_path, raw_rel_path, parent_path, entry_type, remote_id, remote_parent_id,
-		       size, mtime_ns, hash_algo, hash, etag, scan_gen
+		       size, mtime_ns, hash_algo, hash, etag, scan_gen, skipped
 		FROM tree_remote WHERE task_id = ?;
 	`, taskID)
 	if err != nil {
@@ -1633,9 +1640,10 @@ func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]T
 	parentIntern := make(map[string]string)
 	remoteParentIntern := make(map[string]string)
 	var row TreeRemoteRow
+	var skippedFlag int
 	dest := []any{
 		&row.RelPath, &row.RawRelPath, &row.ParentPath, &row.EntryType, &row.RemoteID, &row.RemoteParentID,
-		&row.Size, &row.ModTimeNs, &row.HashAlgo, &row.Hash, &row.ETag, &row.ScanGen,
+		&row.Size, &row.ModTimeNs, &row.HashAlgo, &row.Hash, &row.ETag, &row.ScanGen, &skippedFlag,
 	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
@@ -1646,13 +1654,14 @@ func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]T
 		row.RemoteParentID = internShortCache(remoteParentIntern, row.RemoteParentID)
 		row.EntryType = internEntryType(row.EntryType)
 		row.HashAlgo = internHashAlgo(row.HashAlgo)
+		row.Skipped = skippedFlag != 0
 		res[row.RelPath] = row
 	}
 	return res, rows.Err()
 }
 
 func upsertRemoteTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeRemoteRow) error {
-	return upsertChunkTx(ctx, tx, "tree_remote", 13, upsertRemoteTreeBatchSQL, upsertRemoteTreeSQL, chunk,
+	return upsertChunkTx(ctx, tx, "tree_remote", 14, upsertRemoteTreeBatchSQL, upsertRemoteTreeSQL, chunk,
 		func(dst []any, row *TreeRemoteRow) []any {
 			return appendRemoteTreeUpsertArgs(dst, taskID, scanGen, row)
 		},

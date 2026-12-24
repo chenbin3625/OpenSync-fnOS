@@ -251,7 +251,7 @@ func buildCapabilityReport(rem store.Remote, driver provider.DriverType, caps pr
 			continue
 		}
 		interval := scan
-		if caps.SupportsDelta && !t.CompressionEnabled && !engine.SyncMode(t.Mode).IsMirror() {
+		if caps.SupportsDelta && !t.CompressionEnabled {
 			interval = delta
 		}
 		detectDelay = max(detectDelay, interval)
@@ -277,7 +277,7 @@ func capabilityItems(rem store.Remote, driver provider.DriverType, caps provider
 	delta.Supported = caps.SupportsDelta
 	if caps.SupportsDelta {
 		delta.Value = "支持"
-		delta.Impact = fmt.Sprintf("支持 Delta：每 %s拉取一次增量变更，无需列举全部远端目录%s。启用客户端压缩的任务不使用 Delta。",
+		delta.Impact = fmt.Sprintf("支持 Delta：每 %s拉取一次增量变更（含镜像任务），无需列举全部远端目录%s。启用客户端压缩的任务不使用 Delta。",
 			formatSecondsZH(detectDelay), fullRescanText)
 	} else {
 		delta.Value = "不支持"

@@ -278,6 +278,32 @@ func scanRemotePartialDirsWithIssues(
 	normalizeNFC bool,
 	recoverSwaps bool,
 ) (map[string]RemoteEntry, []PathIssue, error) {
+	return scanRemotePartialDirsWithOptions(
+		ctx, backend, caps, ignore, existing, dirtyDirs, baseline, sizeFilter,
+		normalizeNFC, recoverSwaps, false, false,
+	)
+}
+
+// scanRemotePartialDirsWithOptions is scanRemotePartialDirsWithIssues with
+// mirror-specific options that match scanRemoteFullBFS semantics:
+//   - keepExcluded keeps reserved/ignored/virtual-doc entries as Skipped=true in
+//     the returned tree instead of silently dropping them.
+//   - allowMissingRoot treats a missing remote root as an empty remote tree
+//     instead of returning ErrNotFound.
+func scanRemotePartialDirsWithOptions(
+	ctx context.Context,
+	backend provider.Backend,
+	caps provider.Capabilities,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	dirtyDirs []string,
+	baseline map[string]BaselineEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+	recoverSwaps bool,
+	keepExcluded bool,
+	allowMissingRoot bool,
+) (map[string]RemoteEntry, []PathIssue, error) {
 	out := applyRemoteSizeLimit(existing, sizeFilter)
 	var issues []PathIssue
 
@@ -340,6 +366,11 @@ func scanRemotePartialDirsWithIssues(
 	workers := remoteListConcurrency(backend, caps)
 	listed, listErrs, fatalErr := listRemoteDirBatchAllowNotFound(ctx, backend, targets, workers)
 	if fatalErr != nil {
+		if allowMissingRoot && errors.Is(fatalErr, provider.ErrNotFound) {
+			// The remote root itself is gone; the tree is empty, matching
+			// scanRemoteFullBFS's allowMissingRoot behavior.
+			return map[string]RemoteEntry{}, issues, nil
+		}
 		return nil, issues, fatalErr
 	}
 
@@ -351,6 +382,9 @@ func scanRemotePartialDirsWithIssues(
 			continue
 		}
 		if err := listErrs[i]; err != nil {
+			if errors.Is(err, provider.ErrNotFound) && dir == "" && allowMissingRoot {
+				return map[string]RemoteEntry{}, issues, nil
+			}
 			if errors.Is(err, provider.ErrNotFound) && dir != "" {
 				delete(out, dir)
 				prefix := dir + "/"
@@ -366,7 +400,7 @@ func scanRemotePartialDirsWithIssues(
 		}
 
 		filtered, resolved, conflictRels, dirIssues, err := processRemoteDirListing(
-			ctx, backend, caps, ignore, baseline, out, sizeFilter, normalizeNFC, false, recoverSwaps,
+			ctx, backend, caps, ignore, baseline, out, sizeFilter, normalizeNFC, keepExcluded, recoverSwaps,
 			rawDir, dir, listed[i],
 		)
 		if err != nil {
@@ -389,7 +423,13 @@ func scanRemotePartialDirsWithIssues(
 			if strings.HasPrefix(path.Base(rawRel), swapTempPrefix) {
 				continue
 			}
-			if isReservedRemotePath(rel) || (ignore != nil && ignore.skipScan(rel, it.IsDir)) {
+			if isReservedRemotePath(rel) || (ignore != nil && ignore.skipScan(rel, it.IsDir)) || provider.IsGoogleVirtualDoc(it.MimeType) {
+				if keepExcluded {
+					entry := remoteEntryFromListed(rel, rawRel, it, sizeFilter)
+					entry.Skipped = true
+					seenNow[rel] = true
+					out[rel] = entry
+				}
 				continue
 			}
 			if conflictRels[rel] {
@@ -522,10 +562,28 @@ func applyDeltaChanges(
 	sizeFilter FileSizeFilter,
 	normalizeNFC bool,
 ) (map[string]RemoteEntry, bool /* needFullRescan */) {
+	return applyDeltaChangesWithOptions(existing, changes, ignore, sizeFilter, normalizeNFC, false)
+}
+
+// applyDeltaChangesWithOptions merges remote delta changes into existing.
+// When keepExcluded is true, ignored/reserved entries are retained in the
+// returned tree with Skipped=true and unknown descendants under ignored
+// folders stay resolvable instead of forcing a full rescan.
+func applyDeltaChangesWithOptions(
+	existing map[string]RemoteEntry,
+	changes []provider.DeltaChange,
+	ignore *IgnoreMatcher,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+	keepExcluded bool,
+) (map[string]RemoteEntry, bool /* needFullRescan */) {
 	out := make(map[string]RemoteEntry, len(existing))
 	idToPath := make(map[string]string, len(existing))
 	ignoredIDToPath := make(map[string]string)
 	rootParentIDs := make(map[string]bool)
+	isExcludedPath := func(rel string, isDir bool) bool {
+		return isReservedRemotePath(rel) || (ignore != nil && ignore.skipScan(rel, isDir))
+	}
 
 	for k, e := range existing {
 		p := e.RelPath
@@ -541,9 +599,14 @@ func applyDeltaChanges(
 		if ParentPath(p) == "" && e.RemoteParentID != "" {
 			rootParentIDs[e.RemoteParentID] = true
 		}
-		if isReservedRemotePath(p) || (ignore != nil && ignore.skipScan(p, e.EntryType == EntryDir)) {
+		if isExcludedPath(p, e.EntryType == EntryDir) {
 			if e.RemoteID != "" {
 				ignoredIDToPath[e.RemoteID] = p
+			}
+			if keepExcluded {
+				e.RelPath = p
+				e.Skipped = true
+				out[p] = e
 			}
 			continue
 		}
@@ -561,6 +624,9 @@ func applyDeltaChanges(
 	// (handles both root parent detection and any nested entries whose parent dir ID wasn't mapped yet).
 	for p, e := range out {
 		if e.RemoteParentID == "" {
+			continue
+		}
+		if isExcludedPath(p, e.EntryType == EntryDir) {
 			continue
 		}
 		parent := ParentPath(p)
@@ -720,11 +786,16 @@ func applyDeltaChanges(
 			var prevParentID string
 			existingAtRel, hadExistingAtRel := out[rel]
 			if hadExistingAtRel {
-				if existingAtRel.RemoteID != "" && ch.RemoteID != "" && existingAtRel.RemoteID != ch.RemoteID {
+				excludedUpdate := isExcludedPath(rel, etype == EntryDir)
+				if !excludedUpdate && existingAtRel.RemoteID != "" && ch.RemoteID != "" && existingAtRel.RemoteID != ch.RemoteID {
 					return nil, true
 				}
-				if ch.RemoteID == "" && existingAtRel.ActualPath() != rawRel {
+				if !excludedUpdate && ch.RemoteID == "" && existingAtRel.ActualPath() != rawRel {
 					return nil, true
+				}
+				if excludedUpdate && existingAtRel.RemoteID != "" && existingAtRel.RemoteID != ch.RemoteID {
+					delete(idToPath, existingAtRel.RemoteID)
+					delete(ignoredIDToPath, existingAtRel.RemoteID)
 				}
 				prevParentID = existingAtRel.RemoteParentID
 				// Dir -> File replacement must drop any orphaned descendants.
@@ -736,10 +807,16 @@ func applyDeltaChanges(
 			// Handle remote rename/move identified by stable RemoteID.
 			existedByID := false
 			if ch.RemoteID != "" {
-				if _, wasIgnored := ignoredIDToPath[ch.RemoteID]; wasIgnored && etype == EntryDir {
-					// A previously ignored folder moved or unignored into the tracked
-					// tree may contain untracked descendants.
-					return nil, true
+				if oldIgnoredPath, wasIgnored := ignoredIDToPath[ch.RemoteID]; wasIgnored {
+					if etype == EntryDir {
+						// A previously ignored folder moved or unignored into the tracked
+						// tree may contain untracked descendants.
+						return nil, true
+					}
+					if keepExcluded && oldIgnoredPath != rel {
+						delete(out, oldIgnoredPath)
+					}
+					delete(ignoredIDToPath, ch.RemoteID)
 				}
 				if oldPath, existed := idToPath[ch.RemoteID]; existed && oldPath != rel {
 					existedByID = true
@@ -792,8 +869,32 @@ func applyDeltaChanges(
 				}
 			}
 
-			if isReservedRemotePath(rel) || (ignore != nil && ignore.skipScan(rel, etype == EntryDir)) {
-				delete(out, rel)
+			if isExcludedPath(rel, etype == EntryDir) {
+				if keepExcluded {
+					sz := ch.Size
+					if etype == EntryDir {
+						sz = 0
+					}
+					remoteParentID := ch.ParentID
+					if remoteParentID == "" {
+						remoteParentID = prevParentID
+					}
+					out[rel] = RemoteEntry{
+						RelPath:        rel,
+						RawRelPath:     rawPathIfDiff(rawRel, rel),
+						EntryType:      etype,
+						RemoteID:       ch.RemoteID,
+						RemoteParentID: remoteParentID,
+						Size:           sz,
+						ModTimeNs:      timeToUnixNano(ch.ModTime),
+						HashAlgo:       normalizeHashAlgo(ch.HashAlgo),
+						Hash:           ch.Hash,
+						ETag:           ch.ETag,
+						Skipped:        true,
+					}
+				} else {
+					delete(out, rel)
+				}
 				if ch.RemoteID != "" {
 					delete(idToPath, ch.RemoteID)
 					ignoredIDToPath[ch.RemoteID] = rel

@@ -24,7 +24,7 @@ const (
 	defaultTickInterval       = 15 * time.Second
 	defaultScanIntervalSec    = 1800
 	defaultDeltaIntervalSec   = 120
-	defaultFullRescanInterval = 72 * time.Hour
+	defaultFullRescanInterval = 30 * 24 * time.Hour
 	maxPartialWatchDirs       = 16
 	defaultFailureBackoffBase = time.Minute
 	defaultFailureBackoffMax  = 30 * time.Minute
@@ -753,7 +753,7 @@ func (s *Scheduler) upsertTaskRuntimeLocked(spec TaskSpec, now time.Time, fullAu
 		tr.lastDeltaAt = now
 		tr.lastAuditAt = fullAudit
 		tr.lastHashlessAuditAt = hashlessAudit
-		tr.supportsDelta = spec.SupportsDelta && !spec.Mode.IsMirror()
+		tr.supportsDelta = spec.SupportsDelta
 		tr.resumePending = !spec.Mode.IsMirror() && hasResumable
 		tr.uploadHashAlgo = spec.PreferredHash
 		return tr, false
@@ -777,7 +777,7 @@ func (s *Scheduler) upsertTaskRuntimeLocked(spec TaskSpec, now time.Time, fullAu
 			tr.resumePending = !spec.Mode.IsMirror() && hasResumable
 		}
 		if spec.Mode != tr.spec.Mode {
-			tr.supportsDelta = spec.SupportsDelta && !spec.Mode.IsMirror()
+			tr.supportsDelta = spec.SupportsDelta
 			if spec.Mode.IsMirror() || tr.spec.Mode.IsMirror() {
 				tr.clearDeletePlan()
 			}
@@ -2447,10 +2447,17 @@ func (s *Scheduler) executeTaskRun(
 	mirror := spec.Mode.IsMirror()
 
 	s.mu.Lock()
-	tr.supportsDelta = caps.SupportsDelta && !mirror
+	// Mirror tasks also use provider delta cursors for routine incremental passes;
+	// periodic full verification and manual rescan still do a full BFS.
+	tr.supportsDelta = caps.SupportsDelta
 	// Continuous watch runs can occupy every scheduler tick. Let the watch run
-	// cover the whole remote tree when the bidirectional poll is due.
-	pollRemote := triggerType == TriggerWatch && spec.Mode == ModeBidirectional && !tr.supportsDelta && tr.pollDue(time.Now())
+	// cover the whole remote tree when the periodic remote poll is due for
+	// non-delta modes that detect remote changes (bidirectional, download_only,
+	// mirror_upload, mirror_download). upload_only keeps its separate local-poll
+	// semantics.
+	pollRemote := triggerType == TriggerWatch && !tr.supportsDelta &&
+		(spec.Mode == ModeBidirectional || spec.Mode == ModeDownloadOnly || spec.Mode.IsMirror()) &&
+		tr.pollDue(time.Now())
 	tr.uploadHashAlgo = caps.PreferredHash
 	siblingAlgos := s.siblingUploadHashAlgosLocked(spec, caps.PreferredHash)
 	s.mu.Unlock()
@@ -2484,7 +2491,7 @@ func (s *Scheduler) executeTaskRun(
 		err           error
 	}
 	var prefetchedDelta prefetchedDeltaState
-	canDeltaFastPath := triggerType == TriggerDelta && !forceFullScan && !mirror &&
+	canDeltaFastPath := triggerType == TriggerDelta && !forceFullScan &&
 		retry == nil && !checkingCircuit && spec.RemoteCursor != "" && caps.SupportsDelta &&
 		!spec.RestorePending && !spec.MirrorPending &&
 		!flags.hadResume && !flags.hadConflictScan && !flags.hadVerification && !flags.hadPartialRetry &&
@@ -2680,7 +2687,7 @@ func (s *Scheduler) executeTaskRun(
 	switch {
 	case forceFullScan:
 		localFullReason = fullScanReason
-	case triggerType == TriggerManual:
+	case triggerType == TriggerManual && !mirror:
 		localFullReason = "手动同步执行完整本地扫描"
 	case triggerType == TriggerResume:
 		localFullReason = "任务恢复后需要检查暂停期间的本地变更"
@@ -2701,8 +2708,20 @@ func (s *Scheduler) executeTaskRun(
 		}
 	}
 	dirtyPaths := dirty.Paths
-	// Remote refresh may only rely on the dirty set when it describes every local change.
-	dirtyKnown := localFullReason == "" || (triggerType == TriggerWatch && !dirty.Overflow)
+	// Routine mirror passes refresh only locally changed paths from the cached
+	// tree. Only periodic/manual full verification or untrusted watch/cache state
+	// walks the whole local tree.
+	mirrorLocalFull := mirror && (forceFullScan ||
+		!hasLocalTreeLoad || (!hasCompletedFull && len(existingLocal) == 0) ||
+		!spec.WatchEnabled || w == nil || !watchComplete ||
+		!watchSynced || watchEpoch != watchSyncedEpoch || dirty.Overflow || resumeLocalMutated)
+	if mirror && !mirrorLocalFull {
+		localFullReason = ""
+	}
+	// Remote refresh may only rely on the dirty set when it describes every local
+	// change: a missing/disabled/partial watch, overflow, or a cache that needs a
+	// full rebuild all invalidate the tracked dirty set.
+	dirtyKnown := localFullReason == ""
 	if !dirtyKnown {
 		dirtyPaths = nil
 	}
@@ -2747,8 +2766,8 @@ func (s *Scheduler) executeTaskRun(
 		committedFromPersisted bool
 	)
 	runLocalScan := func() {
-		if mirror {
-			run.LocalScanType, run.LocalScanReason = LocalScanFull, "镜像同步需要核对完整目录"
+		if mirrorLocalFull {
+			run.LocalScanType, run.LocalScanReason = LocalScanFull, "镜像完整核对本地目录"
 			localSnap, localReport, localErr = scanLocalRootWithExclusions(scanCtx, localRoot, ignore, nil, provider.HashNone, sizeFilter, spec.NormalizeNFC, true)
 			localFull = localErr == nil
 			if localErr != nil {
@@ -2781,7 +2800,11 @@ func (s *Scheduler) executeTaskRun(
 				run.LocalScanType = LocalScanIncremental
 				run.LocalScanReason = fmt.Sprintf("实时监听记录 %d 个变更路径，逐个刷新", len(dirtyPaths))
 			default:
-				localSnap = filterLocalIgnored(applyLocalSizeLimit(existingLocal, sizeFilter), ignore)
+				if mirror {
+					localSnap = applyLocalSizeLimit(existingLocal, sizeFilter)
+				} else {
+					localSnap = filterLocalIgnored(applyLocalSizeLimit(existingLocal, sizeFilter), ignore)
+				}
 				localFull = false
 				localFiltered = true
 				localReusedUnchanged = true
@@ -2925,19 +2948,94 @@ func (s *Scheduler) executeTaskRun(
 			defer scanWG.Done()
 			if mirror {
 				recoverTargetSwaps := retry == nil && spec.Mode == ModeMirrorUpload && !spec.MirrorPending && !spec.RestorePending && !checkingCircuit
-				remoteSnap, remoteIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(remoteScanCtx), backend, caps, ignore, spec.Mode == ModeMirrorUpload,
-					baseline, sizeFilter, spec.NormalizeNFC, nil, false, true, recoverTargetSwaps)
-				remoteFull = remoteErr == nil
+				// 非 Delta 网盘的镜像增量：本地监听已知变更时只刷新受影响的远端脏目录
+				// （无脏路径则复用缓存）；周期/手动/恢复触发、全量重扫或监听不可靠时仍走全量 BFS 兜底。
+				if triggerType == TriggerWatch && !forceFullScan && !caps.SupportsDelta && hasCachedRemote && !pollRemote &&
+					dirtyKnown {
+					dirtyDirs := collectDirtyRemoteDirs(dirty.Dirs, dirtyPaths, spec.NormalizeNFC)
+					switch {
+					case len(dirtyDirs) == 0:
+						remoteSnap = applyRemoteSizeLimit(existingRemote, sizeFilter)
+						remoteFull = false
+						remoteReusedUnchanged = true
+						return
+					case len(dirtyDirs) <= max(maxPartialWatchDirs, dirty.DirLimit):
+						var partialIssues []PathIssue
+						remoteSnap, partialIssues, remoteErr = scanRemotePartialDirsWithOptions(
+							remoteScanCtx, backend, caps, ignore, existingRemote, dirtyDirs, baseline,
+							sizeFilter, spec.NormalizeNFC, recoverTargetSwaps, true, spec.Mode == ModeMirrorUpload,
+						)
+						remoteIssues = append(remoteIssues, partialIssues...)
+						remoteFull = false
+						if remoteErr != nil {
+							cancelScan()
+						}
+						return
+					}
+					// 脏目录超过局部刷新上限时落到后续全量 BFS。
+				}
+				if prefetchedDelta.available {
+					if prefetchedDelta.err == nil && !prefetchedDelta.resetRequired {
+						merged, needFull := mergeMirrorRemoteDelta(existingRemote, prefetchedDelta.changes, ignore, sizeFilter, spec.NormalizeNFC)
+						if !needFull {
+							remoteSnap = merged
+							nextCursor = prefetchedDelta.nextCursor
+							if nextCursor == "" {
+								nextCursor = cursor
+							}
+							remoteFull = false
+							return
+						}
+					}
+					// 预取游标过期、重置或需要全量时丢弃旧游标，避免重复请求并重新初始化。
+					cursor = ""
+				}
+				if !forceFullScan && caps.SupportsDelta && cursor != "" {
+					remoteSnap, nextCursor, remoteFull, remoteIssues, remoteErr = scanMirrorRemoteDeltaWithIssues(remoteScanCtx, backend, ignore, existingRemote, cursor, baseline, sizeFilter, spec.NormalizeNFC, recoverTargetSwaps, spec.Mode == ModeMirrorUpload)
+				} else {
+					// 在 BFS 之前初始化游标，保证列举期间发生的远端变更仍能在下一轮回放。
+					if caps.SupportsDelta {
+						var (
+							initCursor    string
+							resetRequired bool
+						)
+						deltaErr := scanRemoteRetry(remoteScanCtx, backend, func() error {
+							var derr error
+							if initer, ok := backend.(provider.DeltaCursorInitializer); ok {
+								initCursor, derr = initer.InitDeltaCursor(remoteScanCtx)
+								resetRequired = false
+								return derr
+							}
+							_, initCursor, resetRequired, derr = backend.DeltaList(remoteScanCtx, "")
+							return derr
+						})
+						if deltaErr != nil {
+							if errors.Is(deltaErr, provider.ErrAuthExpired) {
+								remoteErr = deltaErr
+								cancelScan()
+								return
+							}
+							// 非鉴权游标初始化失败降级为无游标，下次运行重新全量。
+						} else if !resetRequired {
+							nextCursor = initCursor
+						}
+					}
+					remoteSnap, remoteIssues, remoteErr = scanRemoteFullBFS(provider.WithFreshMetadata(remoteScanCtx), backend, caps, ignore, spec.Mode == ModeMirrorUpload,
+						baseline, sizeFilter, spec.NormalizeNFC, nil, false, true, recoverTargetSwaps)
+					remoteFull = remoteErr == nil
+				}
 				if remoteErr != nil {
 					cancelScan()
 				}
 				return
 			}
-			// For watch-triggered upload_only and bidirectional runs on non-delta providers,
-			// avoid a full remote BFS on every local save by refreshing only the touched
-			// parent directories (or reusing the cached remote tree under upload_only+local_wins).
+			// For watch-triggered upload_only, bidirectional, and download_only runs on
+			// non-delta providers, avoid a full remote BFS on every local save by
+			// refreshing only the touched parent directories (or reusing the cached
+			// remote tree under upload_only+local_wins). pollRemote keeps a due
+			// periodic full poll from being shadowed by this partial refresh.
 			if triggerType == TriggerWatch && !forceFullScan && !pollRemote && !caps.SupportsDelta &&
-				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional) && hasCachedRemote {
+				(spec.Mode == ModeUploadOnly || spec.Mode == ModeBidirectional || spec.Mode == ModeDownloadOnly) && hasCachedRemote {
 				dirtyDirs := collectDirtyRemoteDirs(dirty.Dirs, dirtyPaths, spec.NormalizeNFC)
 				if dirtyKnown && len(dirtyDirs) > 0 && len(dirtyDirs) <= max(maxPartialWatchDirs, dirty.DirLimit) {
 					var partialIssues []PathIssue
@@ -3015,7 +3113,9 @@ func (s *Scheduler) executeTaskRun(
 	// Full scans that bypass the shared snapshot cache still need provenance
 	// for tree_local rows. Give all rows from this local scan one stable ID;
 	// entries materialized from the cache already carry their snapshot key.
-	stampLocalSnapshotIDs(localSnap)
+	if !mirror || localFull {
+		stampLocalSnapshotIDs(localSnap)
+	}
 
 	diffCaps := ProviderCapsFromBackend(caps, spec.CryptEnabled)
 	diffCaps.CompressionEnabled = compressionEnabled
@@ -3087,7 +3187,7 @@ func (s *Scheduler) executeTaskRun(
 	// current rules ignore. Filter the final snapshots unconditionally before
 	// asking ComputeDiff to reuse them without its own filtering copies.
 	if mirror {
-		if !localFull || !remoteFull || localReport.PermissionDeniedCount > 0 || len(remoteIssues) > 0 {
+		if localReport.PermissionDeniedCount > 0 || len(remoteIssues) > 0 || (!localFull && dirty.Overflow) {
 			s.recordPathIssueConflicts(runCtx, spec.ID, run.ID, remoteIssues)
 			summary := joinSummaryParts(formatPermissionDeniedSummary(localReport), formatPathIssueSummary(remoteIssues))
 			finishRun(RunStatusFailed, StatusError, joinSummaryParts("镜像同步需要完整、可读的两端目录", summary))
@@ -3097,8 +3197,15 @@ func (s *Scheduler) executeTaskRun(
 		diffOpts.MirrorPending = spec.MirrorPending || spec.RestorePending || checkingCircuit
 		executor.refreshBandwidth(runCtx)
 		taskDown := NewBandwidthLimiter(spec.BandwidthDownKBps)
-		diffOpts.MirrorVerifiedFiles, err = verifyMirrorFiles(runCtx, localRoot, backend, baseline, localSnap, remoteSnap, diffCaps,
-			taskDown, executor.globalDownLimiter)
+		var skipUnchanged func(string, LocalEntry, RemoteEntry) bool
+		if !localFull || !remoteFull {
+			skipUnchanged = func(rel string, loc LocalEntry, rem RemoteEntry) bool {
+				base, hasBase := baseline[rel]
+				return mirrorPairUnchangedSinceBaseline(base, hasBase, loc, rem, diffCaps)
+			}
+		}
+		diffOpts.MirrorVerifiedFiles, err = verifyMirrorFilesScoped(runCtx, localRoot, backend, baseline, localSnap, remoteSnap, diffCaps,
+			taskDown, executor.globalDownLimiter, skipUnchanged)
 		if err == nil {
 			diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 			if diffRes.CircuitOpen || approved != nil {
@@ -3179,6 +3286,19 @@ func (s *Scheduler) executeTaskRun(
 			}
 		}
 		diffOpts.Quarantine = quarantineRoots(remoteIssues)
+		if mirror {
+			// Circuit verification must re-check every candidate file, not reuse
+			// the partial pass's hash-skip map.
+			taskDown := NewBandwidthLimiter(spec.BandwidthDownKBps)
+			executor.refreshBandwidth(runCtx)
+			diffOpts.MirrorVerifiedFiles, err = verifyMirrorFiles(runCtx, localRoot, backend, baseline, localSnap, remoteSnap, diffCaps, taskDown, executor.globalDownLimiter)
+			if err != nil {
+				if !finishIfCanceled() {
+					finishRun(RunStatusFailed, StatusError, fmt.Sprintf("verify mirror files: %v", err))
+				}
+				return
+			}
+		}
 		diffRes = ComputeDiff(baseline, localSnap, remoteSnap, diffOpts)
 	}
 	if !spec.DeleteGuardDisabled && spec.LocalRootIno == 0 && len(localSnap) == 0 && diffRes.RemoteDeleteCount > 0 {
@@ -3294,19 +3414,20 @@ func (s *Scheduler) executeTaskRun(
 		}
 	}
 	// The persisted trees now include the changes from this drain.
+	dirtyOverflow := dirty.Overflow
 	dirty = DirtySnapshot{}
 	// The previous snapshots are no longer needed once the new trees are
 	// persisted. Release them before the executor starts so their maps can be
 	// collected while transfers run.
 	existingLocal = nil
 	existingRemote = nil
-	if localFull {
+	if localFull || (mirror && hasLocalTreeLoad) {
 		stillComplete, epochNow := false, uint64(0)
 		if watchComplete && w != nil {
 			stillComplete, epochNow = w.TaskWatchState(spec.ID)
 		}
 		s.mu.Lock()
-		if watchComplete && stillComplete && epochNow == watchEpoch {
+		if watchComplete && stillComplete && epochNow == watchEpoch && (localFull || (!dirtyOverflow && tr.localWatchEpoch == watchEpoch && tr.localWatchSynced)) {
 			tr.localWatchSynced = true
 			tr.localWatchEpoch = watchEpoch
 		} else {
@@ -3913,7 +4034,8 @@ func localPersistedEqual(a, b LocalEntry) bool {
 		a.Dev == b.Dev &&
 		a.Ino == b.Ino &&
 		a.HashAlgo == b.HashAlgo &&
-		a.Hash == b.Hash
+		a.Hash == b.Hash &&
+		a.Skipped == b.Skipped
 	// SnapshotID is provenance for the last persisted scan, not file content.
 	// Treating an ID-only change as a row update would rewrite the whole tree
 	// after every full scan.
@@ -3928,7 +4050,8 @@ func remotePersistedEqual(a, b RemoteEntry) bool {
 		a.ModTimeNs == b.ModTimeNs &&
 		a.HashAlgo == b.HashAlgo &&
 		a.Hash == b.Hash &&
-		a.ETag == b.ETag
+		a.ETag == b.ETag &&
+		a.Skipped == b.Skipped
 }
 
 func diffLocalChangedParentDirs(prev, next map[string]LocalEntry, baseline map[string]BaselineEntry) []string {

@@ -54,9 +54,9 @@ const (
 )
 
 // DefaultFullRescanIntervalDays is the default number of days between periodic
-// full local+remote directory tree reconciliation rescans.
+// full local+remote directory tree reconciliation rescans (30 days).
 const (
-	DefaultFullRescanIntervalDays = 7
+	DefaultFullRescanIntervalDays = 30
 	MinFullRescanIntervalDays     = 1
 	MaxFullRescanIntervalDays     = 365
 )
@@ -195,7 +195,7 @@ func (s AppSettings) EffectiveRemoteBatchSize() int {
 }
 
 // EffectiveFullRescanInterval returns the configured full-rescan reconciliation
-// interval, defaulting to DefaultFullRescanIntervalDays (7 days) when unset.
+// interval, defaulting to DefaultFullRescanIntervalDays (30 days) when unset.
 func (s AppSettings) EffectiveFullRescanInterval() time.Duration {
 	days := s.FullRescanIntervalDays
 	if days < MinFullRescanIntervalDays {

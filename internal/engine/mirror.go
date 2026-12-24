@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -178,9 +179,9 @@ func computeMirrorDiff(baseline map[string]BaselineEntry, local map[string]Local
 		if targetPath != "" && !replace {
 			equal := sourceType == EntryDir || sameFileContent(loc, rem, opts.Caps)
 			if sourceType == EntryFile {
-				if opts.MirrorVerifiedFiles != nil {
-					equal = opts.MirrorVerifiedFiles[sourcePath]
-				} else if !equal && !opts.Caps.CryptEnabled && !opts.Caps.CompressionEnabled && opts.Caps.RemoteHashUnreliable && loc.Hash != "" {
+				if verified, ok := opts.MirrorVerifiedFiles[sourcePath]; opts.MirrorVerifiedFiles != nil && ok {
+					equal = verified
+				} else if !equal && opts.MirrorVerifiedFiles == nil && !opts.Caps.CryptEnabled && !opts.Caps.CompressionEnabled && opts.Caps.RemoteHashUnreliable && loc.Hash != "" {
 					if base, hasBase := baseline[sourcePath]; hasBase {
 						equal = mirrorBaselineMatchesUnreliableRemote(base, loc, rem, provider.HashAlgo(loc.HashAlgo), loc.Hash, opts.Caps)
 					}
@@ -298,6 +299,14 @@ func mirrorBaselineMatchesUnreliableRemote(base BaselineEntry, loc LocalEntry, r
 }
 
 func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Backend, baseline map[string]BaselineEntry, local map[string]LocalEntry, remote map[string]RemoteEntry, caps ProviderCaps, taskLimit, globalLimit *BandwidthLimiter) (map[string]bool, error) {
+	return verifyMirrorFilesScoped(ctx, root, backend, baseline, local, remote, caps, taskLimit, globalLimit, nil)
+}
+
+// verifyMirrorFilesScoped verifies candidate pairs. When skipUnchanged is non-nil,
+// entries for which skipUnchanged returns true are trusted as unchanged from the
+// baseline and marked verified without reading file content, so computeMirrorDiff
+// does not fall back to cached hash comparison (absent for hashless pairs).
+func verifyMirrorFilesScoped(ctx context.Context, root *os.Root, backend provider.Backend, baseline map[string]BaselineEntry, local map[string]LocalEntry, remote map[string]RemoteEntry, caps ProviderCaps, taskLimit, globalLimit *BandwidthLimiter, skipUnchanged func(rel string, loc LocalEntry, rem RemoteEntry) bool) (map[string]bool, error) {
 	verified := make(map[string]bool)
 	transformed := caps.CryptEnabled || caps.CompressionEnabled
 	type verifyJob struct {
@@ -324,6 +333,14 @@ func verifyMirrorFiles(ctx context.Context, root *os.Root, backend provider.Back
 				verified[rel] = true
 				continue
 			}
+			if skipUnchanged != nil && skipUnchanged(rel, loc, rem) {
+				// 命中未变化基线时直接信任元数据一致，不依赖可能缺失的缓存哈希。
+				verified[rel] = true
+				continue
+			}
+		} else if skipUnchanged != nil && skipUnchanged(rel, loc, rem) {
+			verified[rel] = true
+			continue
 		}
 		algo := provider.HashAlgo(rem.HashAlgo)
 		sum := rem.Hash
@@ -696,4 +713,140 @@ func (s *execState) verifyMirrorReplacementSources(directories, transfers []queu
 		}
 	}
 	return nil
+}
+
+// mergeMirrorRemoteDelta pulls remote delta changes into the cached mirror tree
+// while retaining excluded entries (ignored/reserved/virtual docs) with
+// Skipped=true, matching scanRemoteFullBFS's keepExcluded semantics.
+func mergeMirrorRemoteDelta(existing map[string]RemoteEntry, changes []provider.DeltaChange, ignore *IgnoreMatcher, sizeFilter FileSizeFilter, normalizeNFC bool) (map[string]RemoteEntry, bool) {
+	merged, needFull := applyDeltaChangesWithOptions(existing, changes, ignore, sizeFilter, normalizeNFC, true)
+	if needFull {
+		return nil, true
+	}
+	return merged, false
+}
+
+// mirrorPairUnchangedSinceBaseline reports whether both sides' metadata still
+// matches the last converged baseline, so skipping content hashing in incremental
+// mirror passes is safe.
+func mirrorPairUnchangedSinceBaseline(base BaselineEntry, hasBase bool, loc LocalEntry, rem RemoteEntry, caps ProviderCaps) bool {
+	if !hasBase {
+		return false
+	}
+	if base.EntryType != EntryFile || loc.EntryType != EntryFile || rem.EntryType != EntryFile {
+		return false
+	}
+	transformed := caps.CryptEnabled || caps.CompressionEnabled
+	if transformed {
+		// Ciphertext/compressed representation sizes differ from plaintext sizes,
+		// so compare each side against its own baseline metadata.
+		if loc.Size != base.Size || rem.Size != base.RemoteSize {
+			return false
+		}
+	} else if loc.Size != base.Size || rem.Size != base.RemoteSize || base.RemoteSize != base.Size {
+		return false
+	}
+	if loc.ModTimeNs != base.LocalModTimeNs || rem.ModTimeNs != base.RemoteModTimeNs {
+		return false
+	}
+	if loc.Dev != 0 && loc.Ino != 0 && (loc.Dev != base.LocalDev || loc.Ino != base.LocalIno) {
+		return false
+	}
+	if base.RemoteID != "" && rem.RemoteID != "" && base.RemoteID != rem.RemoteID {
+		return false
+	}
+	if base.RemoteETag != "" && rem.ETag != "" && base.RemoteETag != rem.ETag {
+		return false
+	}
+	if caps.RemoteHashUnreliable {
+		// Only trust a matching baseline/current hash pair; missing hashes must be
+		// content-verified rather than inferred from metadata alone.
+		return base.RemoteHash != "" && rem.Hash != "" && strings.EqualFold(base.RemoteHash, rem.Hash)
+	}
+	if base.RemoteHash != "" && rem.Hash != "" {
+		// 两端都有哈希时必须一致；不一致说明远端内容已变化，不得跳过校验。
+		return strings.EqualFold(base.RemoteHash, rem.Hash)
+	}
+	// Without a comparable hash, require an unchanged size+modtime pair; the next
+	// periodic full scan still re-verifies content hashes for full certainty.
+	return true
+}
+
+// scanMirrorRemoteDeltaWithIssues pulls remote changes via DeltaList(cursor) and
+// merges them into the cached mirror remote tree. Cursor expiry, reset requests,
+// or unsafe merge cases fall back to a fresh full BFS with a new cursor.
+func scanMirrorRemoteDeltaWithIssues(
+	ctx context.Context,
+	backend provider.Backend,
+	ignore *IgnoreMatcher,
+	existing map[string]RemoteEntry,
+	cursor string,
+	baseline map[string]BaselineEntry,
+	sizeFilter FileSizeFilter,
+	normalizeNFC bool,
+	recoverSwaps bool,
+	allowMissingRoot bool,
+) (entries map[string]RemoteEntry, nextCursor string, full bool, issues []PathIssue, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", false, nil, err
+	}
+	caps := backend.Capabilities()
+	if caps.SupportsDelta && cursor != "" {
+		var changes []provider.DeltaChange
+		var deltaNext string
+		var resetRequired bool
+		deltaErr := scanRemoteRetry(ctx, backend, func() error {
+			var derr error
+			changes, deltaNext, resetRequired, derr = backend.DeltaList(ctx, cursor)
+			return derr
+		})
+		if deltaErr != nil {
+			if !errors.Is(deltaErr, provider.ErrCursorExpired) {
+				return nil, cursor, false, nil, deltaErr
+			}
+			resetRequired = true
+		}
+		if !resetRequired {
+			merged, needFull := mergeMirrorRemoteDelta(existing, changes, ignore, sizeFilter, normalizeNFC)
+			if !needFull {
+				if deltaNext == "" {
+					deltaNext = cursor
+				}
+				return merged, deltaNext, false, nil, nil
+			}
+		}
+	}
+
+	// Start the cursor before listing so changes during BFS remain replayable.
+	nextCursor = ""
+	if caps.SupportsDelta {
+		var (
+			initCursor    string
+			resetRequired bool
+		)
+		deltaErr := scanRemoteRetry(ctx, backend, func() error {
+			var derr error
+			if initer, ok := backend.(provider.DeltaCursorInitializer); ok {
+				initCursor, derr = initer.InitDeltaCursor(ctx)
+				resetRequired = false
+				return derr
+			}
+			_, initCursor, resetRequired, derr = backend.DeltaList(ctx, "")
+			return derr
+		})
+		if deltaErr != nil {
+			if errors.Is(deltaErr, provider.ErrAuthExpired) {
+				return nil, "", false, nil, deltaErr
+			}
+			// Non-auth cursor initialization failure degrades cleanly to BFS next run.
+		} else if !resetRequired {
+			nextCursor = initCursor
+		}
+	}
+	entries, issues, err = scanRemoteFullBFS(provider.WithFreshMetadata(ctx), backend, caps, ignore, allowMissingRoot,
+		baseline, sizeFilter, normalizeNFC, existing, false, true, recoverSwaps)
+	if err != nil {
+		return nil, "", false, issues, err
+	}
+	return entries, nextCursor, true, issues, nil
 }

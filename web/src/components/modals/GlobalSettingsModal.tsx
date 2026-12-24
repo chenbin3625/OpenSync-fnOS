@@ -76,7 +76,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   log_retention_days: 30,
   log_retention_max_entries: 100000,
   trash_retention_days: 14,
-  full_rescan_interval_days: 7,
+  full_rescan_interval_days: 30,
   sync_folders_per_remote: 2,
   transfer_memory_mb: 0,
   remote_batch_size: 30,
@@ -144,7 +144,7 @@ function normalizeSettings(raw?: AppSettings): AppSettings {
     full_rescan_interval_days:
       raw.full_rescan_interval_days && raw.full_rescan_interval_days >= 1
         ? raw.full_rescan_interval_days
-        : 7,
+        : 30,
     sync_folders_per_remote: raw.sync_folders_per_remote ?? DEFAULT_SETTINGS.sync_folders_per_remote,
     transfer_memory_mb:
       raw.transfer_memory_mb === undefined ? 0 : Math.max(0, raw.transfer_memory_mb),
@@ -886,12 +886,12 @@ export default function GlobalSettingsModal({
                         onChange={(val) =>
                           setForm((prev) => ({
                             ...prev,
-                            full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 7)),
+                            full_rescan_interval_days: Math.max(1, Math.min(365, Number(val) || 30)),
                           }))
                         }
                       />
                       <Text size="small" type="tertiary">
-                        平时长期复用本地与远端持久化目录树并增量维护；到达该周期后自动执行一次全量重扫校验一致性（默认 7 天）。
+                        平时长期复用本地与远端持久化目录树并增量维护；到达该周期后所有同步模式（含镜像）自动执行一次全量重扫校验一致性（默认 30 天）。
                       </Text>
                     </div>
                   </Col>

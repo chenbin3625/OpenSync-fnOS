@@ -309,8 +309,8 @@ const TaskSettingsSection = memo(function TaskSettingsSection({
       <Collapse>
         <Collapse.Panel header="高级设置：任务级轮询覆盖" itemKey="task-interval-overrides">
           <Text size="small" type="tertiary" style={{ display: 'block', marginBottom: 12 }}>
-            默认值为 0，表示跟随所属连接的处理周期（当前 {remote?.polling_interval_sec ?? '—'} 秒）；
-            只有特殊任务才需要单独覆盖。
+            定时与增量间隔为 0 时跟随所属连接的处理周期（当前 {remote?.polling_interval_sec ?? '—'} 秒）；
+            全量校验间隔为 0 时跟随全局设置；只有特殊任务才需要单独覆盖。
           </Text>
           <Row gutter={[12, 12]}>
             <Col xs={24} sm={12}>
@@ -329,56 +329,54 @@ const TaskSettingsSection = memo(function TaskSettingsSection({
                   style={{ width: '100%' }}
                 />
                 <Text size="small" type="tertiary">
-                  {mirrorMode
-                    ? '镜像同步按此间隔全量核对两端目录。'
-                    : '无增量接口的双向/下载同步或未开启实时监听时生效。'}
+                  支持 Delta 且未开启压缩/加密的任务不使用此项（见「增量轮询间隔」）；其他任务按此间隔周期检查：
+                  双向、仅下载与镜像任务列举远端目录，本地监听关闭或不完整时执行本地全量扫描；仅上传且实时监听完整时不周期轮询。
                 </Text>
               </div>
             </Col>
 
-            {!mirrorMode && (
-              <Col xs={24} sm={12}>
-                <div className="cs-field">
-                  <label className="cs-field-label">增量轮询间隔（秒）</label>
-                  <InputNumber
-                    min={0}
-                    max={86400}
-                    step={30}
-                    value={deltaIntervalSec}
-                    placeholder="0 = 跟随连接"
-                    onChange={(v) => {
-                      const next = Math.max(0, Number(v) || 0);
-                      onDeltaIntervalSecChange(next > 0 && next < 10 ? 10 : next);
-                    }}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-              </Col>
-            )}
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">增量轮询间隔（秒）</label>
+                <InputNumber
+                  min={0}
+                  max={86400}
+                  step={30}
+                  value={deltaIntervalSec}
+                  placeholder="0 = 跟随连接"
+                  onChange={(v) => {
+                    const next = Math.max(0, Number(v) || 0);
+                    onDeltaIntervalSecChange(next > 0 && next < 10 ? 10 : next);
+                  }}
+                  style={{ width: '100%' }}
+                />
+                <Text size="small" type="tertiary">
+                  支持 Delta 且未开启压缩/加密的任务（含镜像）按此间隔拉取远端增量变更；其他连接不适用。
+                </Text>
+              </div>
+            </Col>
 
-            {!mirrorMode && (
-              <Col xs={24} sm={12}>
-                <div className="cs-field">
-                  <label className="cs-field-label">全量校验间隔（秒）</label>
-                  <InputNumber
-                    min={0}
-                    max={2592000}
-                    step={3600}
-                    value={fullScanIntervalSec}
-                    placeholder="0 = 跟随全局设置"
-                    onChange={(v) => {
-                      const next = Math.max(0, Number(v) || 0);
-                      onFullScanIntervalSecChange(next > 0 && next < 10 ? 10 : next);
-                    }}
-                    style={{ width: '100%' }}
-                  />
-                  <Text size="small" type="tertiary">
-                    每隔该周期强制执行一次完整的远端目录树校验（忽略目录缓存）；
-                    0 表示跟随「全局设置」中的全量重扫周期。
-                  </Text>
-                </div>
-              </Col>
-            )}
+            <Col xs={24} sm={12}>
+              <div className="cs-field">
+                <label className="cs-field-label">全量校验间隔（秒）</label>
+                <InputNumber
+                  min={0}
+                  max={2592000}
+                  step={3600}
+                  value={fullScanIntervalSec}
+                  placeholder="0 = 跟随全局设置"
+                  onChange={(v) => {
+                    const next = Math.max(0, Number(v) || 0);
+                    onFullScanIntervalSecChange(next > 0 && next < 10 ? 10 : next);
+                  }}
+                  style={{ width: '100%' }}
+                />
+                <Text size="small" type="tertiary">
+                  所有模式（含镜像）每隔该周期强制执行一次完整的本地与远端目录树校验（忽略目录缓存与增量游标）；
+                  0 表示跟随「全局设置」中的目录树全量重扫周期。
+                </Text>
+              </div>
+            </Col>
           </Row>
         </Collapse.Panel>
       </Collapse>

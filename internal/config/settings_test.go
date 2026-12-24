@@ -42,6 +42,25 @@ func TestNormalizeHashlessAuditSamplePercent(t *testing.T) {
 	}
 }
 
+func TestEffectiveFullRescanInterval(t *testing.T) {
+	if got := DefaultAppSettings().EffectiveFullRescanInterval(); got != 30*24*time.Hour {
+		t.Fatalf("default full rescan interval = %v, want 30 days", got)
+	}
+	for _, tc := range []struct {
+		days int
+		want time.Duration
+	}{
+		{0, 30 * 24 * time.Hour},
+		{7, 7 * 24 * time.Hour},
+		{999, 365 * 24 * time.Hour},
+	} {
+		got := AppSettings{FullRescanIntervalDays: tc.days}.EffectiveFullRescanInterval()
+		if got != tc.want {
+			t.Fatalf("EffectiveFullRescanInterval(%d days) = %v, want %v", tc.days, got, tc.want)
+		}
+	}
+}
+
 func TestAppSettingsNormalize(t *testing.T) {
 	s := AppSettings{
 		FullRescanIntervalDays:     999,

@@ -656,6 +656,21 @@ CREATE INDEX IF NOT EXISTS idx_notification_channels_enabled
     ON notification_channels(enabled, sort_order, created_at);
 `,
 	},
+	{
+		version: 36,
+		name:    "persist_tree_skipped_flag",
+		sql: `
+ALTER TABLE tree_local ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tree_remote ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+-- Cached mirror trees written before this migration lack transient Skipped flags
+-- (e.g. Google virtual docs), so rebuild them from a full scan once.
+DELETE FROM tree_local WHERE task_id IN (SELECT id FROM sync_tasks WHERE mode IN ('mirror_upload','mirror_download'));
+DELETE FROM tree_remote WHERE task_id IN (SELECT id FROM sync_tasks WHERE mode IN ('mirror_upload','mirror_download'));
+UPDATE sync_tasks
+SET remote_cursor = '', cursor_updated_at = 0, last_full_scan_at = 0
+WHERE mode IN ('mirror_upload','mirror_download');
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

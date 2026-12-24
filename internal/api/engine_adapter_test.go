@@ -108,3 +108,62 @@ func TestLocalWinsConflictsAreAcknowledgedOnInsert(t *testing.T) {
 		t.Fatalf("skipped conflict = status %q resolved_at %d, want open", record.Status, record.ResolvedAt)
 	}
 }
+
+func TestStoreEngineAdapterTreeSkippedRoundTrip(t *testing.T) {
+	srv, localPath := setupTestServer(t, true)
+	ctx := context.Background()
+	if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{ID: "remote", Name: "Test", Driver: "quark"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateTask(ctx, store.SyncTask{
+		ID: "task", RemoteID: "remote", LocalPath: localPath, RemotePath: "/mirror",
+		Mode: string(engine.ModeMirrorUpload), Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewStoreEngineAdapter(srv.store, srv.cipher, nil)
+
+	if err := adapter.ReplaceLocalTree(ctx, "task", map[string]engine.LocalEntry{
+		"normal.txt":  {RelPath: "normal.txt", EntryType: engine.EntryFile, Size: 3},
+		"symlink.txt": {RelPath: "symlink.txt", EntryType: engine.EntryFile, Skipped: true},
+	}); err != nil {
+		t.Fatalf("ReplaceLocalTree: %v", err)
+	}
+	if err := adapter.ApplyLocalTreeDelta(ctx, "task", []engine.LocalEntry{
+		{RelPath: "fifo", EntryType: engine.EntryFile, Skipped: true},
+	}, nil); err != nil {
+		t.Fatalf("ApplyLocalTreeDelta: %v", err)
+	}
+	loc, err := adapter.LoadLocalTree(ctx, "task")
+	if err != nil {
+		t.Fatalf("LoadLocalTree: %v", err)
+	}
+	if !loc["symlink.txt"].Skipped || !loc["fifo"].Skipped {
+		t.Fatalf("local Skipped flags lost through adapter: %+v", loc)
+	}
+	if loc["normal.txt"].Skipped {
+		t.Fatalf("local normal entry marked Skipped: %+v", loc["normal.txt"])
+	}
+
+	if err := adapter.ReplaceRemoteTree(ctx, "task", map[string]engine.RemoteEntry{
+		"keep.txt":     {RelPath: "keep.txt", EntryType: engine.EntryFile, RemoteID: "r1", Size: 5},
+		"virtual.gdoc": {RelPath: "virtual.gdoc", EntryType: engine.EntryFile, RemoteID: "r2", Skipped: true},
+	}); err != nil {
+		t.Fatalf("ReplaceRemoteTree: %v", err)
+	}
+	if err := adapter.ApplyRemoteTreeDelta(ctx, "task", []engine.RemoteEntry{
+		{RelPath: "keep.tmp", EntryType: engine.EntryFile, RemoteID: "r3", Skipped: true},
+	}, nil); err != nil {
+		t.Fatalf("ApplyRemoteTreeDelta: %v", err)
+	}
+	rem, err := adapter.LoadRemoteTree(ctx, "task")
+	if err != nil {
+		t.Fatalf("LoadRemoteTree: %v", err)
+	}
+	if !rem["virtual.gdoc"].Skipped || !rem["keep.tmp"].Skipped {
+		t.Fatalf("remote Skipped flags lost through adapter: %+v", rem)
+	}
+	if rem["keep.txt"].Skipped {
+		t.Fatalf("remote normal entry marked Skipped: %+v", rem["keep.txt"])
+	}
+}
