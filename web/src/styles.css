@@ -749,8 +749,10 @@ h5.semi-typography.semi-modal-title,
   min-width: 0;
 }
 
+/* Equal card heights come from grid stretch. Do NOT add height: 100% on grid
+   items: Safari 16.x (iOS 16 WKWebView) inflates auto grid rows for
+   percentage-height items, overflowing the grid and overlapping later cards. */
 .cs-settings-grid > .semi-card {
-  height: 100%;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -928,8 +930,9 @@ h5.semi-typography.semi-modal-title,
   align-items: stretch;
 }
 
+/* Equal card heights come from align-items: stretch. Avoid height: 100% on
+   grid items (Safari 16.x grid row inflation causes card overlap). */
 .cs-overview-split > .semi-card {
-  height: 100%;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -947,9 +950,9 @@ h5.semi-typography.semi-modal-title,
   align-items: stretch;
 }
 
+/* Stretched by align-items: stretch; no height: 100% (Safari 16.x grid bug). */
 .cs-kpi-grid > * {
   min-width: 0;
-  height: 100%;
 }
 
 .cs-cold-start {
@@ -2024,10 +2027,10 @@ h5.semi-typography.semi-modal-title,
   padding: 0 2px;
 }
 
+/* Card height comes from grid stretch; body/button fill it via height: 100%. */
 .cs-metrics-grid .cs-metric-card.semi-card {
   border-radius: 12px;
   min-width: 0;
-  height: 100%;
   background-color: var(--semi-color-bg-0);
 }
 
