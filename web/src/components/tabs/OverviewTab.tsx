@@ -1140,7 +1140,7 @@ export default function OverviewTab({
             flex: 1,
             minHeight: 0,
           }}
-          style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+          style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
           {hasOverallProgress && (
             <div className="cs-overview-progress">
@@ -1244,7 +1244,7 @@ export default function OverviewTab({
             flex: 1,
             minHeight: 0,
           }}
-          style={{ height: '100%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+          style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}
         >
           {tasksLoading && tasks.length === 0 ? (
             <ListSkeleton rows={3} />
