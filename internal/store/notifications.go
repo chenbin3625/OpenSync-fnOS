@@ -24,8 +24,13 @@ type TaskHealthMetrics struct {
 	LatestError    string
 }
 
-func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMetrics, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
+// readHealthMetricsSQL aggregates per-task health in one pass over the
+// non-retry terminal runs. It intentionally avoids correlated subqueries:
+// previously a per-row scalar subquery over sync_runs made this query O(N^2),
+// pegging a core when the 30-second notification loop polled it against large
+// run histories. The trailing failure streak is bounded by the newest
+// success/circuit_open run, which the window's failure_end already finds.
+const readHealthMetricsSQL = `
 		WITH recent AS (
 			SELECT r.task_id, r.status, r.error_summary,
 				ROW_NUMBER() OVER (PARTITION BY r.task_id ORDER BY r.rowid DESC) AS position
@@ -33,13 +38,6 @@ func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMet
 			WHERE r.trigger_type <> 'file_retry'
 			  AND r.status IN ('success', 'failed', 'partial', 'circuit_open')
 			  AND r.finished_at > 0
-			  AND r.rowid >= COALESCE((
-				SELECT MAX(ok.rowid) FROM sync_runs ok
-				WHERE ok.task_id = r.task_id
-				  AND ok.trigger_type <> 'file_retry'
-				  AND ok.status IN ('success', 'circuit_open')
-				  AND ok.finished_at > 0
-			  ), 0)
 		), runs AS (
 			SELECT task_id, MIN(CASE WHEN status NOT IN ('failed','partial') THEN position END) AS failure_end,
 				COUNT(*) AS number, MAX(CASE WHEN position=1 THEN status END) AS latest,
@@ -57,7 +55,10 @@ func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMet
 			COALESCE(c.number,0), COALESCE(a.number,0), COALESCE(r.latest,''), COALESCE(r.latest_error,'')
 		FROM sync_tasks t LEFT JOIN runs r ON r.task_id=t.id LEFT JOIN task_last_success last ON last.task_id=t.id
 		LEFT JOIN task_first_run first_run ON first_run.task_id=t.id
-		LEFT JOIN conflict_counts c ON c.task_id=t.id LEFT JOIN action_counts a ON a.task_id=t.id`)
+		LEFT JOIN conflict_counts c ON c.task_id=t.id LEFT JOIN action_counts a ON a.task_id=t.id`
+
+func (s *Store) ReadHealthMetrics(ctx context.Context) (map[string]TaskHealthMetrics, error) {
+	rows, err := s.readDB.QueryContext(ctx, readHealthMetricsSQL)
 	if err != nil {
 		return nil, err
 	}
